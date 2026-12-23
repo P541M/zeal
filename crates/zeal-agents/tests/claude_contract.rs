@@ -1,0 +1,413 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio_util::sync::CancellationToken;
+use zeal_agents::claude::{ClaudeCodeBackend, ClaudeCodeConfig, run_stdio_protocol};
+use zeal_agents::process::{ManagedChild, scrubbed_child_env};
+use zeal_agents::{
+    AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply, BackendTurnRequest,
+};
+
+const STREAMING_FIXTURE: &str = include_str!("fixtures/claude_streaming_turn.ndjson");
+const PERMISSION_FIXTURE: &str = include_str!("fixtures/claude_permission_turn.ndjson");
+
+#[tokio::test]
+async fn parses_recorded_streaming_turn_and_ignores_unknown_events() {
+    let (mut child_stdin_read, app_stdin_write) = tokio::io::duplex(8192);
+    let (mut child_stdout_write, app_stdout_read) = tokio::io::duplex(8192);
+
+    let writer = tokio::spawn(async move {
+        let mut lines = BufReader::new(&mut child_stdin_read).lines();
+        let _first = lines
+            .next_line()
+            .await
+            .expect("read prompt")
+            .expect("prompt");
+        child_stdout_write
+            .write_all(STREAMING_FIXTURE.as_bytes())
+            .await
+            .expect("write fixture");
+        child_stdout_write.shutdown().await.expect("shutdown");
+    });
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let on_perm = Arc::new(|_q: BackendPermissionQuery| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+            as std::pin::Pin<Box<dyn std::future::Future<Output = BackendPermissionReply> + Send>>
+    });
+
+    run_stdio_protocol(
+        BufReader::new(app_stdout_read),
+        app_stdin_write,
+        "hi".to_string(),
+        tx,
+        on_perm,
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("run_stdio_protocol");
+
+    writer.await.expect("writer join");
+
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.push(ev);
+    }
+
+    assert_eq!(
+        events[0],
+        BackendEvent::ExternalSessionId("claude-sess-123".to_string())
+    );
+    assert_eq!(
+        events[1],
+        BackendEvent::ThinkingDelta("Inspecting repo".to_string())
+    );
+    assert_eq!(events[2], BackendEvent::TokenDelta("Hello ".to_string()));
+    assert!(matches!(
+        &events[3],
+        BackendEvent::ToolCallStarted {
+            call_id,
+            tool_name,
+            input_summary,
+        } if call_id == "toolu_1" && tool_name == "Bash" && input_summary.contains("cargo test")
+    ));
+    assert!(matches!(
+        &events[4],
+        BackendEvent::ToolCallCompleted {
+            call_id,
+            is_error: false,
+            ..
+        } if call_id == "toolu_1"
+    ));
+    assert_eq!(events[5], BackendEvent::TokenDelta("world!".to_string()));
+    assert_eq!(
+        events[6],
+        BackendEvent::UsageUpdated {
+            input_tokens: Some(100),
+            cached_tokens: Some(20),
+            output_tokens: Some(15),
+            cost_micros: Some(12_300),
+        }
+    );
+    assert_eq!(events[7], BackendEvent::TurnCompleted);
+    assert_eq!(events.len(), 8);
+}
+
+#[tokio::test]
+async fn routes_can_use_tool_control_request_and_writes_allow_or_deny_response() {
+    for allow in [true, false] {
+        let (child_stdin_read, app_stdin_write) = tokio::io::duplex(8192);
+        let (mut child_stdout_write, app_stdout_read) = tokio::io::duplex(8192);
+
+        let reply_handle = tokio::spawn(async move {
+            let mut reader = BufReader::new(child_stdin_read).lines();
+            let _prompt = reader
+                .next_line()
+                .await
+                .expect("prompt line")
+                .expect("some");
+            let fixture_lines: Vec<&str> = PERMISSION_FIXTURE.lines().collect();
+            child_stdout_write
+                .write_all(format!("{}\n{}\n", fixture_lines[0], fixture_lines[1]).as_bytes())
+                .await
+                .expect("write init + control_request");
+            child_stdout_write.flush().await.expect("flush");
+
+            let control_resp_line = reader
+                .next_line()
+                .await
+                .expect("read control_response")
+                .expect("some line");
+            let parsed: serde_json::Value =
+                serde_json::from_str(&control_resp_line).expect("parse control_response");
+
+            child_stdout_write
+                .write_all(format!("{}\n{}\n", fixture_lines[2], fixture_lines[3]).as_bytes())
+                .await
+                .expect("write rest");
+            child_stdout_write.shutdown().await.expect("shutdown");
+            parsed
+        });
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let on_perm = Arc::new(move |q: BackendPermissionQuery| {
+            let input = q.input.clone();
+            Box::pin(async move {
+                assert_eq!(q.request_id, "req-bash-1");
+                assert_eq!(q.tool_name, "Bash");
+                if allow {
+                    BackendPermissionReply::Allow {
+                        updated_input: Some(input),
+                    }
+                } else {
+                    BackendPermissionReply::Deny {
+                        message: "denied by broker".to_string(),
+                    }
+                }
+            })
+                as std::pin::Pin<
+                    Box<dyn std::future::Future<Output = BackendPermissionReply> + Send>,
+                >
+        });
+
+        run_stdio_protocol(
+            BufReader::new(app_stdout_read),
+            app_stdin_write,
+            "run tests".to_string(),
+            tx,
+            on_perm,
+            Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("protocol ok");
+
+        let resp_json = reply_handle.await.expect("reply join");
+        assert_eq!(resp_json["type"], "control_response");
+        assert_eq!(resp_json["response"]["subtype"], "success");
+        assert_eq!(resp_json["response"]["request_id"], "req-bash-1");
+        if allow {
+            assert_eq!(resp_json["response"]["response"]["behavior"], "allow");
+            assert_eq!(
+                resp_json["response"]["response"]["updatedInput"]["command"],
+                "cargo test"
+            );
+        } else {
+            assert_eq!(resp_json["response"]["response"]["behavior"], "deny");
+            assert_eq!(
+                resp_json["response"]["response"]["message"],
+                "denied by broker"
+            );
+        }
+
+        let mut saw_completed = false;
+        while let Some(ev) = rx.recv().await {
+            if ev == BackendEvent::TurnCompleted {
+                saw_completed = true;
+            }
+        }
+        assert!(saw_completed);
+    }
+}
+
+#[tokio::test]
+async fn fails_closed_when_permission_callback_times_out_or_cancelled() {
+    // 1. Timeout case: writes deny control_response and returns PermissionTimeout.
+    {
+        let (child_stdin_read, app_stdin_write) = tokio::io::duplex(8192);
+        let (mut child_stdout_write, app_stdout_read) = tokio::io::duplex(8192);
+
+        let reader_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(child_stdin_read).lines();
+            let _prompt = reader.next_line().await.expect("prompt");
+            child_stdout_write
+                .write_all(
+                    b"{\"type\":\"control_request\",\"request_id\":\"req-timeout\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"rm -rf /\"}}}\n",
+                )
+                .await
+                .expect("write");
+            child_stdout_write.flush().await.expect("flush");
+            let line = reader
+                .next_line()
+                .await
+                .expect("read deny")
+                .expect("line present");
+            serde_json::from_str::<serde_json::Value>(&line).expect("json")
+        });
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let on_perm = Arc::new(|_q: BackendPermissionQuery| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                BackendPermissionReply::Allow {
+                    updated_input: None,
+                }
+            })
+                as std::pin::Pin<
+                    Box<dyn std::future::Future<Output = BackendPermissionReply> + Send>,
+                >
+        });
+
+        let res = run_stdio_protocol(
+            BufReader::new(app_stdout_read),
+            app_stdin_write,
+            "go".to_string(),
+            tx,
+            on_perm,
+            Duration::from_millis(50),
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert!(matches!(res, Err(AgentError::PermissionTimeout)));
+        let deny_json = reader_task.await.expect("reader join");
+        assert_eq!(deny_json["response"]["request_id"], "req-timeout");
+        assert_eq!(deny_json["response"]["response"]["behavior"], "deny");
+    }
+
+    // 2. Cancel case: returns Cancelled promptly.
+    {
+        let (child_stdin_read, app_stdin_write) = tokio::io::duplex(8192);
+        let (mut child_stdout_write, app_stdout_read) = tokio::io::duplex(8192);
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(child_stdin_read).lines();
+            let _prompt = reader.next_line().await;
+            let _ = child_stdout_write
+                .write_all(
+                    b"{\"type\":\"control_request\",\"request_id\":\"req-cancel\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Edit\",\"input\":{}}}\n",
+                )
+                .await;
+            let _ = child_stdout_write.flush().await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel_trigger.cancel();
+        });
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let on_perm = Arc::new(|_q: BackendPermissionQuery| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                BackendPermissionReply::Allow {
+                    updated_input: None,
+                }
+            })
+                as std::pin::Pin<
+                    Box<dyn std::future::Future<Output = BackendPermissionReply> + Send>,
+                >
+        });
+
+        let res = run_stdio_protocol(
+            BufReader::new(app_stdout_read),
+            app_stdin_write,
+            "go".to_string(),
+            tx,
+            on_perm,
+            Duration::from_secs(5),
+            cancel,
+        )
+        .await;
+
+        assert!(matches!(res, Err(AgentError::Cancelled)));
+    }
+}
+
+#[test]
+fn build_claude_args_never_uses_bypass_and_scrubs_zeal_env() {
+    let backend = ClaudeCodeBackend::new(ClaudeCodeConfig::default());
+    let req = BackendTurnRequest {
+        session_id: "s1".to_string(),
+        workspace_root: PathBuf::from("."),
+        prompt: "hello".to_string(),
+        external_session_id: Some("claude-prev-99".to_string()),
+        model: Some("sonnet".to_string()),
+        effort: Some("high".to_string()),
+    };
+
+    let args = backend.build_args(&req);
+    for expected in [
+        "-p",
+        "--verbose",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--include-partial-messages",
+        "--permission-prompt-tool",
+        "stdio",
+        "--permission-mode",
+        "manual",
+        "--resume",
+        "claude-prev-99",
+        "--model",
+        "sonnet",
+        "--effort",
+        "high",
+    ] {
+        assert!(
+            args.iter().any(|a| a == expected),
+            "missing arg `{expected}` in {args:?}"
+        );
+    }
+
+    for forbidden in ["--dangerously-skip-permissions", "bypassPermissions"] {
+        assert!(
+            !args.iter().any(|a| a.contains(forbidden)),
+            "forbidden arg `{forbidden}` found in {args:?}"
+        );
+    }
+
+    let env_vars = vec![
+        ("PATH".to_string(), "C:\\bin".to_string()),
+        ("ZEAL_STATE_DIR".to_string(), "C:\\secret".to_string()),
+        ("zeal_control_token".to_string(), "tok".to_string()),
+        ("HOME".to_string(), "C:\\Users\\demo".to_string()),
+    ];
+    let scrubbed = scrubbed_child_env(env_vars);
+    assert!(scrubbed.iter().any(|(k, _)| k == "PATH"));
+    assert!(scrubbed.iter().any(|(k, _)| k == "HOME"));
+    assert!(
+        !scrubbed
+            .iter()
+            .any(|(k, _)| k.to_ascii_uppercase().starts_with("ZEAL_"))
+    );
+}
+
+#[tokio::test]
+async fn job_object_terminates_spawned_child_tree_on_drop() {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("cmd");
+        c.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("sleep");
+        c.arg("30");
+        c
+    };
+
+    let managed = ManagedChild::spawn(&mut cmd).expect("spawn managed child");
+    let pid = managed.id().expect("child pid");
+    assert!(pid > 0);
+    drop(managed);
+
+    // Wait briefly for OS termination and confirm the process is no longer alive.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if !process_is_alive(pid) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "child pid {pid} still alive after ManagedChild drop"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(windows)]
+fn process_is_alive(pid: u32) -> bool {
+    let output = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output();
+    output
+        .map(|o| {
+            let s = String::from_utf8_lossy(&o.stdout);
+            s.contains(&pid.to_string())
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn process_is_alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}

@@ -1,0 +1,4 @@
+{"type":"system","subtype":"init","session_id":"claude-sess-perm"}
+{"type":"control_request","request_id":"req-bash-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"cargo test"}}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"All tests passed."}]}}
+{"type":"result","subtype":"success","session_id":"claude-sess-perm","usage":{"input_tokens":50,"output_tokens":10}}
