@@ -30,9 +30,14 @@ tokio = "1"
 tokio-util = "0.7"
 toml = "0.8"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dirs = "6"
 rusqlite = { version = "0.32", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
+ratatui = "0.29"
+crossterm = "0.28"
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
