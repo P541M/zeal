@@ -80,6 +80,9 @@ async fn two_clients_mirror_live_echo_session_in_lockstep() {
         .send_command(ClientCommand::CreateSession {
             workspace_root: dir.path().to_string_lossy().into_owned(),
             title: Some("Lockstep".to_string()),
+            backend: None,
+            model: None,
+            autonomy_mode: None,
         })
         .await
         .expect("create session");
@@ -173,6 +176,9 @@ async fn late_client_replays_missed_events_and_joins_live() {
         .send_command(ClientCommand::CreateSession {
             workspace_root: dir.path().to_string_lossy().into_owned(),
             title: Some("Replay".to_string()),
+            backend: None,
+            model: None,
+            autonomy_mode: None,
         })
         .await
         .expect("create session");
@@ -340,6 +346,9 @@ async fn rejects_privileged_command_from_registered_child_descendant() {
         .send_command(ClientCommand::CreateSession {
             workspace_root: dir.path().to_string_lossy().into_owned(),
             title: Some("ChildTest".to_string()),
+            backend: None,
+            model: None,
+            autonomy_mode: None,
         })
         .await
         .expect("create session");
@@ -438,6 +447,9 @@ async fn recv_event_is_cancel_safe_across_timeout_and_select() {
         .send_command(ClientCommand::CreateSession {
             workspace_root: dir.path().to_string_lossy().into_owned(),
             title: Some("CancelSafe".to_string()),
+            backend: None,
+            model: None,
+            autonomy_mode: None,
         })
         .await
         .expect("create session");

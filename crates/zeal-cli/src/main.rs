@@ -145,6 +145,9 @@ async fn run_send(
             conn.send_command(ClientCommand::CreateSession {
                 workspace_root,
                 title: None,
+                backend: None,
+                model: None,
+                autonomy_mode: None,
             })
             .await?;
 

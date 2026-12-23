@@ -84,6 +84,7 @@ impl TuiApp {
             ServerEvent::SessionUpdated {
                 session_id,
                 autonomy_mode,
+                ..
             } => {
                 self.session_id = Some(session_id);
                 self.streaming_assistant = false;
@@ -130,6 +131,7 @@ impl TuiApp {
                 });
                 self.scroll_from_bottom = 0;
             }
+            _ => {}
         }
     }
 

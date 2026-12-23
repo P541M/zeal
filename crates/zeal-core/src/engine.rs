@@ -97,6 +97,7 @@ impl CoreEngine {
             ClientCommand::CreateSession {
                 workspace_root,
                 title,
+                ..
             } => {
                 let _guard = self.write_lock.lock().await;
                 let store = Arc::clone(&self.store);
@@ -182,6 +183,8 @@ impl CoreEngine {
                         &ServerEvent::SessionUpdated {
                             session_id: sid.clone(),
                             autonomy_mode: mode,
+                            active_backend: zeal_protocol::BackendKind::Echo,
+                            model: None,
                         },
                     )
                 })
@@ -194,7 +197,10 @@ impl CoreEngine {
                 })
             }
 
-            ClientCommand::ApprovePermission { .. }
+            ClientCommand::ListSessions
+            | ClientCommand::ApprovePermission { .. }
+            | ClientCommand::DenyPermission { .. }
+            | ClientCommand::SetSessionBackend { .. }
             | ClientCommand::TrustWorkspace { .. }
             | ClientCommand::UpdateSettings { .. } => {
                 Ok(CommandOutcome::Accepted { session_id: None })

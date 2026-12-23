@@ -334,10 +334,20 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
     match event {
         ServerEvent::SessionCreated { .. } => "session_created",
         ServerEvent::SessionUpdated { .. } => "session_updated",
+        ServerEvent::SessionList { .. } => "session_list",
+        ServerEvent::ReplayComplete { .. } => "replay_complete",
         ServerEvent::UserMessage { .. } => "user_message",
         ServerEvent::AgentStateChanged { .. } => "agent_state_changed",
+        ServerEvent::ThinkingDelta { .. } => "thinking_delta",
         ServerEvent::TokenDelta { .. } => "token_delta",
+        ServerEvent::ToolCallStarted { .. } => "tool_call_started",
+        ServerEvent::ToolCallOutput { .. } => "tool_call_output",
+        ServerEvent::ToolCallCompleted { .. } => "tool_call_completed",
+        ServerEvent::PermissionRequested { .. } => "permission_requested",
+        ServerEvent::PermissionResolved { .. } => "permission_resolved",
+        ServerEvent::UsageUpdated { .. } => "usage_updated",
         ServerEvent::TurnCompleted => "turn_completed",
+        ServerEvent::Error { .. } => "error",
         ServerEvent::CommandRejected { .. } => "command_rejected",
     }
 }

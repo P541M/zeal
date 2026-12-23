@@ -27,6 +27,9 @@ async fn in_process_client_runs_echo_session() {
         .send_command(ClientCommand::CreateSession {
             workspace_root: "/workspace/echo".to_string(),
             title: Some("Echo Session".to_string()),
+            backend: None,
+            model: None,
+            autonomy_mode: None,
         })
         .await
         .expect("send CreateSession");
@@ -127,6 +130,9 @@ async fn in_process_client_replays_missed_events_without_duplicates() {
             ClientCommand::CreateSession {
                 workspace_root: "/workspace/replay".to_string(),
                 title: Some("Replay".to_string()),
+                backend: None,
+                model: None,
+                autonomy_mode: None,
             },
             true,
         )
