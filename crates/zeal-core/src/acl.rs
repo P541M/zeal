@@ -1,0 +1,258 @@
+use crate::CoreError;
+use std::io::Write;
+use std::path::Path;
+
+/// Writes `bytes` to `path` with owner-only filesystem permissions.
+///
+/// The file is created/truncated and restricted to the current user *before*
+/// `bytes` are written so sensitive material (such as the daemon control token)
+/// is never written under permissive inherited ACLs.
+pub fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    let mut file = options.open(path).map_err(|source| CoreError::Io {
+        path: Some(path.to_path_buf()),
+        source,
+    })?;
+
+    restrict_path_to_owner(path)?;
+
+    file.write_all(bytes).map_err(|source| CoreError::Io {
+        path: Some(path.to_path_buf()),
+        source,
+    })?;
+    file.flush().map_err(|source| CoreError::Io {
+        path: Some(path.to_path_buf()),
+        source,
+    })?;
+
+    Ok(())
+}
+
+/// Restricts an existing file or directory at `path` so that only the current
+/// user can access it.
+///
+/// - On Unix, sets mode `0o700` for directories and `0o600` for files.
+/// - On Windows, applies a protected DACL granting `GENERIC_ALL` solely to the
+///   current process user's SID.
+pub fn restrict_path_to_owner(path: &Path) -> Result<(), CoreError> {
+    #[cfg(unix)]
+    {
+        restrict_path_to_owner_unix(path)
+    }
+
+    #[cfg(windows)]
+    {
+        restrict_path_to_owner_windows(path)
+    }
+}
+
+#[cfg(unix)]
+fn restrict_path_to_owner_unix(path: &Path) -> Result<(), CoreError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = std::fs::metadata(path).map_err(|source| CoreError::Io {
+        path: Some(path.to_path_buf()),
+        source,
+    })?;
+    let mode = if metadata.is_dir() { 0o700 } else { 0o600 };
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|source| {
+        CoreError::Io {
+            path: Some(path.to_path_buf()),
+            source,
+        }
+    })
+}
+
+#[cfg(windows)]
+fn restrict_path_to_owner_windows(path: &Path) -> Result<(), CoreError> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GetLastError, HANDLE, HLOCAL,
+        LocalFree,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is a valid handle owned by this guard.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct LocalAllocGuard(HLOCAL);
+    impl Drop for LocalAllocGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by a Windows API returning LocalAlloc memory.
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    // Verify path exists before applying security descriptor.
+    let _ = std::fs::metadata(path).map_err(|source| CoreError::Io {
+        path: Some(path.to_path_buf()),
+        source,
+    })?;
+
+    // 1. Open current process token.
+    let mut raw_token: HANDLE = null_mut();
+    // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `raw_token` is a valid out-pointer.
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        return Err(CoreError::Acl(format!(
+            "OpenProcessToken failed with error {code}"
+        )));
+    }
+    let token = HandleGuard(raw_token);
+
+    // 2. Query TOKEN_USER to obtain the current user's SID.
+    let mut needed: u32 = 0;
+    // SAFETY: Querying required buffer size with null buffer is standard Win32 usage.
+    let _ = unsafe { GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut needed) };
+    let last_err = unsafe { GetLastError() };
+    if last_err != ERROR_INSUFFICIENT_BUFFER || needed == 0 {
+        return Err(CoreError::Acl(format!(
+            "GetTokenInformation(size) failed with error {last_err}"
+        )));
+    }
+
+    let mut token_buf = vec![0u8; needed as usize];
+    // SAFETY: `token_buf` has `needed` writable bytes for `TOKEN_USER`.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            token_buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        return Err(CoreError::Acl(format!(
+            "GetTokenInformation failed with error {code}"
+        )));
+    }
+
+    // SAFETY: `token_buf` was populated with a valid `TOKEN_USER` struct by `GetTokenInformation`.
+    let user_sid = unsafe { (*(token_buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+    if user_sid.is_null() {
+        return Err(CoreError::Acl(
+            "current process token returned a null user SID".to_string(),
+        ));
+    }
+
+    // 3. Convert SID to SDDL string.
+    let mut sid_ptr: *mut u16 = null_mut();
+    // SAFETY: `user_sid` is a valid SID pointer inside `token_buf`.
+    let ok = unsafe { ConvertSidToStringSidW(user_sid, &mut sid_ptr) };
+    if ok == 0 || sid_ptr.is_null() {
+        let code = unsafe { GetLastError() };
+        return Err(CoreError::Acl(format!(
+            "ConvertSidToStringSidW failed with error {code}"
+        )));
+    }
+    let _sid_guard = LocalAllocGuard(sid_ptr.cast());
+
+    let sid_str = {
+        let mut len = 0usize;
+        // SAFETY: `ConvertSidToStringSidW` returns a NUL-terminated UTF-16 string.
+        unsafe {
+            while *sid_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(sid_ptr, len);
+            String::from_utf16(slice).map_err(|err| {
+                CoreError::Acl(format!(
+                    "ConvertSidToStringSidW produced invalid UTF-16: {err}"
+                ))
+            })?
+        }
+    };
+
+    // 4. Build protected DACL granting GENERIC_ALL solely to the current user SID.
+    let sddl = format!("D:P(A;;GA;;;{sid_str})");
+    let sddl_wide: Vec<u16> = OsStr::new(&sddl).encode_wide().chain(Some(0)).collect();
+
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `sddl_wide` is NUL-terminated UTF-16; `sd` receives LocalAlloc-owned descriptor.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        let code = unsafe { GetLastError() };
+        return Err(CoreError::Acl(format!(
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW failed with error {code}"
+        )));
+    }
+    let _sd_guard = LocalAllocGuard(sd.cast());
+
+    let mut dacl_present: i32 = 0;
+    let mut dacl: *mut ACL = null_mut();
+    let mut dacl_defaulted: i32 = 0;
+    // SAFETY: `sd` is a valid security descriptor owned by `_sd_guard`.
+    let ok =
+        unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) };
+    if ok == 0 || dacl_present == 0 || dacl.is_null() {
+        let code = unsafe { GetLastError() };
+        return Err(CoreError::Acl(format!(
+            "GetSecurityDescriptorDacl failed with error {code}"
+        )));
+    }
+
+    // 5. Apply protected DACL to the target path.
+    let mut wide_path: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide_path` is NUL-terminated UTF-16 and `dacl` points inside live `_sd_guard`.
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            wide_path.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            dacl,
+            null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(CoreError::Acl(format!(
+            "SetNamedSecurityInfoW failed for '{}' with error {status}",
+            path.display()
+        )));
+    }
+
+    Ok(())
+}
