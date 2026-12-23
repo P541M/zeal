@@ -1,8 +1,8 @@
 use tokio::io::AsyncWriteExt;
 use zeal_protocol::{
     AutonomyMode, BackendKind, ClientCommand, ClientKind, EventEnvelope, Hello, HelloResponse,
-    MAX_FRAME_BYTES, PROTOCOL_VERSION, PermissionDecision, PermissionScope, ProtocolError,
-    ServerEvent, SessionSummary, read_frame, write_frame,
+    LlmProviderKind, MAX_FRAME_BYTES, PROTOCOL_VERSION, PermissionDecision, PermissionScope,
+    ProtocolError, ServerEvent, SessionSummary, read_frame, write_frame,
 };
 
 #[tokio::test]
@@ -59,7 +59,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 2);
+    assert_eq!(PROTOCOL_VERSION, 3);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -157,6 +157,54 @@ async fn roundtrip_phase_1a_commands_and_events() {
         let decoded: Option<EventEnvelope> = read_frame(&mut client).await.unwrap();
         assert_eq!(decoded, Some(env));
     }
+}
+
+#[tokio::test]
+async fn roundtrip_phase_1b_backends_and_rate_limit() {
+    let (mut client, mut server) = tokio::io::duplex(4096);
+
+    assert_eq!(BackendKind::Native.as_str(), "native");
+    assert_eq!(BackendKind::Claude.as_str(), "claude");
+    assert_eq!(BackendKind::Codex.as_str(), "codex");
+    assert_eq!(BackendKind::Echo.as_str(), "echo");
+
+    for backend in [BackendKind::Native, BackendKind::Codex] {
+        let cmd = ClientCommand::SetSessionBackend {
+            session_id: "sess-1b".to_string(),
+            backend,
+            model: Some("test-model".to_string()),
+        };
+        write_frame(&mut client, &cmd).await.unwrap();
+        let decoded: Option<ClientCommand> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(cmd));
+    }
+
+    assert_eq!(LlmProviderKind::Anthropic.as_str(), "anthropic");
+    assert_eq!(LlmProviderKind::OpenAi.as_str(), "openai");
+    assert_eq!(LlmProviderKind::Gemini.as_str(), "gemini");
+
+    for provider in [
+        LlmProviderKind::Anthropic,
+        LlmProviderKind::OpenAi,
+        LlmProviderKind::Gemini,
+    ] {
+        write_frame(&mut client, &provider).await.unwrap();
+        let decoded: Option<LlmProviderKind> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(provider));
+    }
+
+    let rate_limit_env = EventEnvelope {
+        session_id: "sess-1b".to_string(),
+        seq: 1,
+        event: ServerEvent::RateLimitHit {
+            backend: BackendKind::Codex,
+            reset_at_unix: Some(1_760_000_000),
+            message: "quota reached".to_string(),
+        },
+    };
+    write_frame(&mut server, &rate_limit_env).await.unwrap();
+    let decoded: Option<EventEnvelope> = read_frame(&mut client).await.unwrap();
+    assert_eq!(decoded, Some(rate_limit_env));
 }
 
 #[test]

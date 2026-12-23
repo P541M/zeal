@@ -58,7 +58,9 @@ impl ModelModeOption {
                 "Mode: Auto-Workspace (auto edits + safe shell)"
             }
             Self::SetAutonomy(AutonomyMode::Yolo) => "Mode: Yolo (auto-approve non-protected)",
+            Self::SetBackend(BackendKind::Native) => "Backend: Native Rust Agent",
             Self::SetBackend(BackendKind::Claude) => "Backend: Claude Code",
+            Self::SetBackend(BackendKind::Codex) => "Backend: Codex CLI",
             Self::SetBackend(BackendKind::Echo) => "Backend: Echo",
         }
     }
@@ -418,6 +420,22 @@ impl TuiApp {
                 if let Some(out) = output_tokens {
                     self.output_tokens = self.output_tokens.saturating_add(out);
                 }
+            }
+            ServerEvent::RateLimitHit {
+                backend,
+                reset_at_unix,
+                message,
+            } => {
+                self.streaming_assistant = false;
+                self.streaming_thinking = false;
+                let reset_suffix = reset_at_unix
+                    .map(|ts| format!(" (resets at {ts})"))
+                    .unwrap_or_default();
+                self.items.push(TranscriptItem::System(format!(
+                    "rate limit ({}): {message}{reset_suffix}",
+                    backend.as_str()
+                )));
+                self.scroll_from_bottom.set(0);
             }
             ServerEvent::TurnCompleted => {
                 self.streaming_assistant = false;

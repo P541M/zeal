@@ -647,7 +647,9 @@ fn autonomy_mode_from_str(s: &str) -> Result<AutonomyMode, CoreError> {
 
 fn backend_kind_from_str(s: &str) -> Result<BackendKind, CoreError> {
     match s {
+        "native" => Ok(BackendKind::Native),
         "claude" => Ok(BackendKind::Claude),
+        "codex" => Ok(BackendKind::Codex),
         "echo" => Ok(BackendKind::Echo),
         other => Err(CoreError::InvalidData(format!(
             "unknown active_backend in SQLite: '{other}'"
@@ -690,6 +692,7 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::PermissionRequested { .. } => "permission_requested",
         ServerEvent::PermissionResolved { .. } => "permission_resolved",
         ServerEvent::UsageUpdated { .. } => "usage_updated",
+        ServerEvent::RateLimitHit { .. } => "rate_limit_hit",
         ServerEvent::TurnCompleted => "turn_completed",
         ServerEvent::Error { .. } => "error",
         ServerEvent::CommandRejected { .. } => "command_rejected",
