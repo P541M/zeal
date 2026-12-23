@@ -1,8 +1,9 @@
 use tokio::io::AsyncWriteExt;
 use zeal_protocol::{
-    AutonomyMode, BackendKind, ClientCommand, ClientKind, EventEnvelope, Hello, HelloResponse,
-    LlmProviderKind, MAX_FRAME_BYTES, PROTOCOL_VERSION, PermissionDecision, PermissionScope,
-    ProtocolError, ServerEvent, SessionSummary, read_frame, write_frame,
+    AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, ClientCommand, ClientKind,
+    EventEnvelope, Hello, HelloResponse, HookStage, LlmProviderKind, MAX_FRAME_BYTES,
+    PROTOCOL_VERSION, PermissionDecision, PermissionScope, ProjectConfigFile, ProtocolError,
+    ServerEvent, SessionSummary, WorkspaceRef, WorkspaceTrustState, read_frame, write_frame,
 };
 
 #[tokio::test]
@@ -59,7 +60,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 3);
+    assert_eq!(PROTOCOL_VERSION, 4);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -223,7 +224,19 @@ fn privileged_command_classification() {
             mode: AutonomyMode::AutoWorkspace,
         },
         ClientCommand::TrustWorkspace {
-            workspace_id: "ws-1".to_string(),
+            workspace: WorkspaceRef::Session {
+                session_id: "sess-1".to_string(),
+            },
+            bundle_sha256: "ab".repeat(32),
+        },
+        ClientCommand::RevokeWorkspaceTrust {
+            workspace: WorkspaceRef::Path {
+                workspace_root: "C:\\repo".to_string(),
+            },
+        },
+        ClientCommand::RestoreCheckpoint {
+            session_id: "sess-1".to_string(),
+            checkpoint_id: "cp-1".to_string(),
         },
         ClientCommand::UpdateSettings {
             raw_toml: "autonomy = \"supervised\"".to_string(),
@@ -258,6 +271,17 @@ fn privileged_command_classification() {
             session_id: "sess-1".to_string(),
             backend: BackendKind::Claude,
             model: None,
+        },
+        ClientCommand::GetWorkspaceTrust {
+            workspace: WorkspaceRef::Session {
+                session_id: "sess-1".to_string(),
+            },
+        },
+        ClientCommand::ResyncSession {
+            session_id: "sess-1".to_string(),
+        },
+        ClientCommand::ListCheckpoints {
+            session_id: "sess-1".to_string(),
         },
     ];
 
@@ -312,4 +336,78 @@ async fn clean_eof_and_truncated_frame() {
         matches!(trunc_payload, Err(ProtocolError::UnexpectedEof)),
         "expected UnexpectedEof on truncated payload, got: {trunc_payload:?}"
     );
+}
+
+#[tokio::test]
+async fn roundtrip_phase_2a_events() {
+    let checkpoint = CheckpointSummary {
+        checkpoint_id: "cp-1".to_string(),
+        kind: CheckpointKind::PreShell,
+        summary: "Before: cargo test".to_string(),
+        created_at: 1_760_000_000,
+        skipped_files: 2,
+    };
+    let events = [
+        ServerEvent::WorkspaceTrustStatus {
+            workspace_root: "C:\\repo".to_string(),
+            state: WorkspaceTrustState::Changed,
+            bundle_sha256: Some("ab".repeat(32)),
+            files: vec![ProjectConfigFile {
+                path: ".zeal/hooks.toml".to_string(),
+                content: "[[on_stop]]".to_string(),
+            }],
+            notices: vec!["ignored key: llm".to_string()],
+        },
+        ServerEvent::CheckpointCreated {
+            checkpoint: checkpoint.clone(),
+        },
+        ServerEvent::CheckpointFailed {
+            kind: CheckpointKind::Turn,
+            reason: "git not found".to_string(),
+        },
+        ServerEvent::CheckpointList {
+            session_id: "sess-1".to_string(),
+            checkpoints: vec![checkpoint],
+        },
+        ServerEvent::CheckpointRestored {
+            checkpoint_id: "cp-1".to_string(),
+            safety_checkpoint_id: "cp-2".to_string(),
+            restored_files: 3,
+            deleted_files: 1,
+            skipped: vec!["big.bin".to_string()],
+        },
+        ServerEvent::HookCompleted {
+            stage: HookStage::PostEdit,
+            hook: "fmt".to_string(),
+            ok: true,
+            detail: String::new(),
+        },
+        ServerEvent::VerificationFailed {
+            hook: "tests".to_string(),
+            attempt: 1,
+            max_attempts: 3,
+            feedback: "tests failed".to_string(),
+        },
+    ];
+
+    for (idx, event) in events.into_iter().enumerate() {
+        let (mut client, mut server) = tokio::io::duplex(16 * 1024);
+        let envelope = EventEnvelope {
+            session_id: "sess-1".to_string(),
+            seq: idx as u64 + 1,
+            event,
+        };
+        write_frame(&mut server, &envelope).await.unwrap();
+        let decoded: Option<EventEnvelope> = read_frame(&mut client).await.unwrap();
+        assert_eq!(decoded, Some(envelope));
+    }
+}
+
+#[test]
+fn restricted_trust_states() {
+    assert!(!WorkspaceTrustState::NotRequired.is_restricted());
+    assert!(!WorkspaceTrustState::Trusted.is_restricted());
+    assert!(WorkspaceTrustState::Untrusted.is_restricted());
+    assert!(WorkspaceTrustState::Changed.is_restricted());
+    assert!(WorkspaceTrustState::Invalid.is_restricted());
 }

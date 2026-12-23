@@ -238,15 +238,26 @@ async fn handle_connection(
                 };
 
                 match cmd {
-                    ClientCommand::SubscribeSession {
-                        session_id,
-                        last_seen_seq,
-                    } => {
-                        let existing_sub = subscriptions.get(&session_id).copied().unwrap_or(0);
-                        let existing_delivered =
-                            delivered_seq.get(&session_id).copied().unwrap_or(0);
-                        let mut high_water =
-                            last_seen_seq.max(existing_sub).max(existing_delivered);
+                    replay_cmd @ (ClientCommand::SubscribeSession { .. }
+                    | ClientCommand::ResyncSession { .. }) => {
+                        let (session_id, last_seen_seq, from_start) = match replay_cmd {
+                            ClientCommand::SubscribeSession {
+                                session_id,
+                                last_seen_seq,
+                            } => (session_id, last_seen_seq, false),
+                            ClientCommand::ResyncSession { session_id } => (session_id, 0, true),
+                            _ => continue,
+                        };
+                        let already_seen = subscriptions
+                            .get(&session_id)
+                            .copied()
+                            .unwrap_or(0)
+                            .max(delivered_seq.get(&session_id).copied().unwrap_or(0));
+                        let mut high_water = if from_start {
+                            0
+                        } else {
+                            last_seen_seq.max(already_seen)
+                        };
 
                         match engine.events_since(&session_id, high_water).await {
                             Ok(events) => {
@@ -262,6 +273,9 @@ async fn handle_connection(
                                         }
                                     }
                                 }
+                                high_water = high_water.max(already_seen);
+                                subscriptions.insert(session_id.clone(), high_water);
+                                delivered_seq.insert(session_id.clone(), high_water);
                                 let replay_done = EventEnvelope {
                                     session_id: session_id.clone(),
                                     seq: high_water,
@@ -338,6 +352,17 @@ async fn handle_connection(
                                     session_id: String::new(),
                                     seq: 0,
                                     event: ServerEvent::SessionList { sessions },
+                                };
+                                if write_frame(&mut writer, &env).await.is_err() {
+                                    reader_task.abort();
+                                    return;
+                                }
+                            }
+                            Ok(CommandOutcome::Direct(event)) => {
+                                let env = EventEnvelope {
+                                    session_id: String::new(),
+                                    seq: 0,
+                                    event,
                                 };
                                 if write_frame(&mut writer, &env).await.is_err() {
                                     reader_task.abort();

@@ -696,5 +696,12 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::TurnCompleted => "turn_completed",
         ServerEvent::Error { .. } => "error",
         ServerEvent::CommandRejected { .. } => "command_rejected",
+        ServerEvent::WorkspaceTrustStatus { .. } => "workspace_trust_status",
+        ServerEvent::CheckpointCreated { .. } => "checkpoint_created",
+        ServerEvent::CheckpointFailed { .. } => "checkpoint_failed",
+        ServerEvent::CheckpointList { .. } => "checkpoint_list",
+        ServerEvent::CheckpointRestored { .. } => "checkpoint_restored",
+        ServerEvent::HookCompleted { .. } => "hook_completed",
+        ServerEvent::VerificationFailed { .. } => "verification_failed",
     }
 }

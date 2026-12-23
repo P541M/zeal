@@ -464,7 +464,69 @@ impl TuiApp {
                 )));
                 self.scroll_from_bottom.set(0);
             }
+            ServerEvent::WorkspaceTrustStatus { state, .. } => {
+                if state.is_restricted() {
+                    self.push_system(format!(
+                        "project configuration is not trusted ({state:?}); running read-only"
+                    ));
+                }
+            }
+            ServerEvent::CheckpointCreated { .. } | ServerEvent::CheckpointList { .. } => {}
+            ServerEvent::CheckpointFailed { reason, .. } => {
+                self.push_system(format!("no checkpoint taken: {reason}"));
+            }
+            ServerEvent::CheckpointRestored {
+                restored_files,
+                deleted_files,
+                skipped,
+                ..
+            } => {
+                let mut text = format!(
+                    "rewound: {restored_files} file(s) restored, {deleted_files} file(s) removed"
+                );
+                if !skipped.is_empty() {
+                    text.push_str(&format!("\nleft untouched: {}", skipped.join(", ")));
+                }
+                self.push_system(text);
+            }
+            ServerEvent::HookCompleted {
+                stage,
+                hook,
+                ok,
+                detail,
+            } => {
+                let verdict = if ok { "passed" } else { "failed" };
+                let mut text = format!("{} hook '{hook}' {verdict}", stage.as_str());
+                if !ok && !detail.is_empty() {
+                    text.push('\n');
+                    text.push_str(&detail);
+                }
+                self.push_system(text);
+            }
+            ServerEvent::VerificationFailed {
+                hook,
+                attempt,
+                max_attempts,
+                ..
+            } => {
+                let next = if attempt < max_attempts {
+                    "; sent back to the agent"
+                } else {
+                    ""
+                };
+                self.push_system(format!(
+                    "verification '{hook}' failed (attempt {attempt}/{max_attempts}){next}"
+                ));
+            }
         }
+    }
+
+    /// Appends a system line and ends any streaming assistant or thinking block.
+    fn push_system(&mut self, text: String) {
+        self.streaming_assistant = false;
+        self.streaming_thinking = false;
+        self.items.push(TranscriptItem::System(text));
+        self.scroll_from_bottom.set(0);
     }
 
     fn find_tool_mut(&mut self, call_id: &str) -> Option<&mut ToolActivity> {

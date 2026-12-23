@@ -107,6 +107,8 @@ pub enum CommandOutcome {
         events: Vec<EventEnvelope>,
     },
     Sessions(Vec<SessionSummary>),
+    /// Reply sent only to the requesting client, never persisted or broadcast.
+    Direct(ServerEvent),
     Rejected {
         reason: String,
     },
@@ -414,6 +416,11 @@ impl CoreEngine {
                 Ok(CommandOutcome::Replay { session_id, events })
             }
 
+            ClientCommand::ResyncSession { session_id } => {
+                let events = self.events_since(&session_id, 0).await?;
+                Ok(CommandOutcome::Replay { session_id, events })
+            }
+
             ClientCommand::SendMessage {
                 session_id,
                 content,
@@ -603,8 +610,20 @@ impl CoreEngine {
                 })
             }
 
-            ClientCommand::TrustWorkspace { .. } | ClientCommand::UpdateSettings { .. } => {
+            ClientCommand::UpdateSettings { .. } => {
                 Ok(CommandOutcome::Accepted { session_id: None })
+            }
+
+            ClientCommand::GetWorkspaceTrust { .. }
+            | ClientCommand::TrustWorkspace { .. }
+            | ClientCommand::RevokeWorkspaceTrust { .. } => Ok(CommandOutcome::Rejected {
+                reason: "workspace trust is not available yet".to_string(),
+            }),
+
+            ClientCommand::ListCheckpoints { .. } | ClientCommand::RestoreCheckpoint { .. } => {
+                Ok(CommandOutcome::Rejected {
+                    reason: "checkpoints are not enabled".to_string(),
+                })
             }
         }
     }
