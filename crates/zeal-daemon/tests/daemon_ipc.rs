@@ -1,0 +1,409 @@
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+use zeal_core::{CoreEngine, EventStore, ZealConfig, ZealPaths};
+use zeal_daemon::{DaemonClient, DaemonError, DaemonServer, ipc};
+use zeal_protocol::{
+    AutonomyMode, ClientCommand, ClientKind, EventEnvelope, Hello, HelloResponse, PROTOCOL_VERSION,
+    ServerEvent, read_frame, write_frame,
+};
+
+fn test_paths(dir: &TempDir) -> ZealPaths {
+    let id = Uuid::new_v4();
+    #[cfg(windows)]
+    let endpoint = format!(r"\\.\pipe\zeal-test-{id}");
+    #[cfg(not(windows))]
+    let endpoint = dir
+        .path()
+        .join(format!("daemon-{id}.sock"))
+        .to_string_lossy()
+        .into_owned();
+
+    ZealPaths::from_dirs(
+        dir.path().join("config"),
+        dir.path().join("state"),
+        endpoint,
+    )
+}
+
+fn new_test_engine(paths: &ZealPaths) -> Arc<CoreEngine> {
+    paths.ensure_dirs().expect("ensure dirs");
+    let store = EventStore::open(&paths.db_file).expect("open event store");
+    Arc::new(CoreEngine::new(store, ZealConfig::default()))
+}
+
+async fn recv_with_timeout(client: &mut DaemonClient) -> EventEnvelope {
+    timeout(Duration::from_secs(5), client.recv_event())
+        .await
+        .expect("timed out waiting for event")
+        .expect("recv_event failed")
+        .expect("unexpected EOF on daemon stream")
+}
+
+async fn collect_until_idle(client: &mut DaemonClient) -> Vec<EventEnvelope> {
+    let mut events = Vec::new();
+    loop {
+        let env = recv_with_timeout(client).await;
+        let is_idle = matches!(
+            &env.event,
+            ServerEvent::AgentStateChanged { state } if state == "idle"
+        );
+        events.push(env);
+        if is_idle {
+            break;
+        }
+    }
+    events
+}
+
+#[tokio::test]
+async fn two_clients_mirror_live_echo_session_in_lockstep() {
+    let dir = TempDir::new().expect("tempdir");
+    let paths = test_paths(&dir);
+    let engine = new_test_engine(&paths);
+
+    let server = DaemonServer::bind(paths.clone(), Arc::clone(&engine)).expect("bind server");
+    let shutdown = CancellationToken::new();
+    let server_task = tokio::spawn(server.serve(shutdown.clone()));
+
+    let mut client_a = DaemonClient::connect(&paths, ClientKind::Tui)
+        .await
+        .expect("connect client A");
+    let mut client_b = DaemonClient::connect(&paths, ClientKind::Gui)
+        .await
+        .expect("connect client B");
+
+    client_a
+        .send_command(ClientCommand::CreateSession {
+            workspace_root: dir.path().to_string_lossy().into_owned(),
+            title: Some("Lockstep".to_string()),
+        })
+        .await
+        .expect("create session");
+
+    let created = recv_with_timeout(&mut client_a).await;
+    let session_id = match created.event {
+        ServerEvent::SessionCreated { session_id, .. } => session_id,
+        other => panic!("expected SessionCreated, got {other:?}"),
+    };
+
+    client_a
+        .send_command(ClientCommand::SubscribeSession {
+            session_id: session_id.clone(),
+            last_seen_seq: 0,
+        })
+        .await
+        .expect("subscribe A");
+    client_b
+        .send_command(ClientCommand::SubscribeSession {
+            session_id: session_id.clone(),
+            last_seen_seq: 0,
+        })
+        .await
+        .expect("subscribe B");
+
+    // Client B receives the replayed SessionCreated event (seq 1).
+    let b_created = recv_with_timeout(&mut client_b).await;
+    assert_eq!(b_created.seq, 1);
+    assert!(matches!(
+        b_created.event,
+        ServerEvent::SessionCreated { .. }
+    ));
+
+    client_a
+        .send_command(ClientCommand::SendMessage {
+            session_id: session_id.clone(),
+            content: "hello from A".to_string(),
+        })
+        .await
+        .expect("send message");
+
+    let (events_a, events_b) = tokio::join!(
+        collect_until_idle(&mut client_a),
+        collect_until_idle(&mut client_b)
+    );
+
+    assert_eq!(events_a, events_b);
+    assert!(!events_a.is_empty());
+
+    // Strict monotonic seq order starting after SessionCreated (seq 1).
+    let mut echoed = String::new();
+    let mut saw_turn_completed = false;
+    for (expected_seq, env) in (2u64..).zip(events_a.iter()) {
+        assert_eq!(env.session_id, session_id);
+        assert_eq!(env.seq, expected_seq);
+        match &env.event {
+            ServerEvent::TokenDelta { text } => echoed.push_str(text),
+            ServerEvent::TurnCompleted => saw_turn_completed = true,
+            _ => {}
+        }
+    }
+    assert_eq!(echoed, "echo: hello from A");
+    assert!(saw_turn_completed);
+    assert!(matches!(
+        events_a.last().map(|e| &e.event),
+        Some(ServerEvent::AgentStateChanged { state }) if state == "idle"
+    ));
+
+    shutdown.cancel();
+    server_task
+        .await
+        .expect("server join")
+        .expect("server exit");
+}
+
+#[tokio::test]
+async fn late_client_replays_missed_events_and_joins_live() {
+    let dir = TempDir::new().expect("tempdir");
+    let paths = test_paths(&dir);
+    let engine = new_test_engine(&paths);
+
+    let server = DaemonServer::bind(paths.clone(), Arc::clone(&engine)).expect("bind server");
+    let shutdown = CancellationToken::new();
+    let server_task = tokio::spawn(server.serve(shutdown.clone()));
+
+    let mut client_a = DaemonClient::connect(&paths, ClientKind::Tui)
+        .await
+        .expect("connect client A");
+
+    client_a
+        .send_command(ClientCommand::CreateSession {
+            workspace_root: dir.path().to_string_lossy().into_owned(),
+            title: Some("Replay".to_string()),
+        })
+        .await
+        .expect("create session");
+
+    let created = recv_with_timeout(&mut client_a).await;
+    let session_id = match created.event {
+        ServerEvent::SessionCreated { session_id, .. } => session_id,
+        other => panic!("expected SessionCreated, got {other:?}"),
+    };
+
+    client_a
+        .send_command(ClientCommand::SubscribeSession {
+            session_id: session_id.clone(),
+            last_seen_seq: 0,
+        })
+        .await
+        .expect("subscribe A");
+
+    client_a
+        .send_command(ClientCommand::SendMessage {
+            session_id: session_id.clone(),
+            content: "first turn".to_string(),
+        })
+        .await
+        .expect("send first message");
+
+    let first_turn_a = collect_until_idle(&mut client_a).await;
+    let first_turn_last_seq = first_turn_a.last().expect("non-empty").seq;
+
+    // Late client connects after first turn has completed.
+    let mut client_b = DaemonClient::connect(&paths, ClientKind::Gui)
+        .await
+        .expect("connect client B");
+    client_b
+        .send_command(ClientCommand::SubscribeSession {
+            session_id: session_id.clone(),
+            last_seen_seq: 0,
+        })
+        .await
+        .expect("subscribe B");
+
+    let replayed_b = collect_until_idle(&mut client_b).await;
+    assert_eq!(replayed_b.first().expect("first").seq, 1);
+    assert_eq!(replayed_b.last().expect("last").seq, first_turn_last_seq);
+    for (idx, env) in replayed_b.iter().enumerate() {
+        assert_eq!(env.seq, (idx as u64) + 1);
+    }
+
+    // Now send a live second message from Client A; Client B must receive it with no gaps/dupes.
+    client_a
+        .send_command(ClientCommand::SendMessage {
+            session_id: session_id.clone(),
+            content: "second turn".to_string(),
+        })
+        .await
+        .expect("send second message");
+
+    let (second_a, second_b) = tokio::join!(
+        collect_until_idle(&mut client_a),
+        collect_until_idle(&mut client_b)
+    );
+
+    assert_eq!(second_a, second_b);
+    assert_eq!(
+        second_b.first().expect("first live").seq,
+        first_turn_last_seq + 1
+    );
+    let mut echoed = String::new();
+    for (idx, env) in second_b.iter().enumerate() {
+        assert_eq!(env.seq, first_turn_last_seq + 1 + (idx as u64));
+        if let ServerEvent::TokenDelta { text } = &env.event {
+            echoed.push_str(text);
+        }
+    }
+    assert_eq!(echoed, "echo: second turn");
+
+    shutdown.cancel();
+    server_task
+        .await
+        .expect("server join")
+        .expect("server exit");
+}
+
+#[tokio::test]
+async fn rejects_invalid_token_and_wrong_protocol_version() {
+    let dir = TempDir::new().expect("tempdir");
+    let paths = test_paths(&dir);
+    let engine = new_test_engine(&paths);
+
+    let server = DaemonServer::bind(paths.clone(), Arc::clone(&engine)).expect("bind server");
+    let valid_token = server.control_token().as_str().to_string();
+    let shutdown = CancellationToken::new();
+    let server_task = tokio::spawn(server.serve(shutdown.clone()));
+
+    // 1. Wrong control token -> HelloResponse::Rejected and immediate EOF.
+    {
+        let mut raw = ipc::connect_raw(&paths.ipc_endpoint)
+            .await
+            .expect("connect raw 1");
+        write_frame(
+            &mut raw,
+            &Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_kind: ClientKind::Test,
+                control_token: "0".repeat(64),
+            },
+        )
+        .await
+        .expect("write bad token hello");
+
+        let resp: Option<HelloResponse> = read_frame(&mut raw).await.expect("read hello response");
+        assert!(matches!(resp, Some(HelloResponse::Rejected { .. })));
+
+        let eof: Option<EventEnvelope> = read_frame(&mut raw).await.expect("expect clean eof");
+        assert!(eof.is_none());
+    }
+
+    // 2. Wrong protocol version with valid token -> HelloResponse::Rejected and immediate EOF.
+    {
+        let mut raw = ipc::connect_raw(&paths.ipc_endpoint)
+            .await
+            .expect("connect raw 2");
+        write_frame(
+            &mut raw,
+            &Hello {
+                protocol_version: 999,
+                client_kind: ClientKind::Test,
+                control_token: valid_token,
+            },
+        )
+        .await
+        .expect("write bad version hello");
+
+        let resp: Option<HelloResponse> = read_frame(&mut raw).await.expect("read hello response");
+        assert!(matches!(resp, Some(HelloResponse::Rejected { .. })));
+
+        let eof: Option<EventEnvelope> = read_frame(&mut raw).await.expect("expect clean eof");
+        assert!(eof.is_none());
+    }
+
+    shutdown.cancel();
+    server_task
+        .await
+        .expect("server join")
+        .expect("server exit");
+}
+
+#[tokio::test]
+async fn rejects_privileged_command_from_registered_child_descendant() {
+    let dir = TempDir::new().expect("tempdir");
+    let paths = test_paths(&dir);
+    let engine = new_test_engine(&paths);
+
+    let server = DaemonServer::bind(paths.clone(), Arc::clone(&engine)).expect("bind server");
+    server.child_registry().register_child(std::process::id());
+    let shutdown = CancellationToken::new();
+    let server_task = tokio::spawn(server.serve(shutdown.clone()));
+
+    let mut client = DaemonClient::connect(&paths, ClientKind::Test)
+        .await
+        .expect("connect client");
+
+    // Non-privileged commands still succeed.
+    client
+        .send_command(ClientCommand::CreateSession {
+            workspace_root: dir.path().to_string_lossy().into_owned(),
+            title: Some("ChildTest".to_string()),
+        })
+        .await
+        .expect("create session");
+
+    let created = recv_with_timeout(&mut client).await;
+    let session_id = match created.event {
+        ServerEvent::SessionCreated { session_id, .. } => session_id,
+        other => panic!("expected SessionCreated, got {other:?}"),
+    };
+
+    client
+        .send_command(ClientCommand::SubscribeSession {
+            session_id: session_id.clone(),
+            last_seen_seq: 0,
+        })
+        .await
+        .expect("subscribe");
+
+    // Privileged command must be rejected and leave SQLite autonomy_mode unchanged.
+    client
+        .send_command(ClientCommand::SetAutonomyMode {
+            session_id: session_id.clone(),
+            mode: AutonomyMode::Yolo,
+        })
+        .await
+        .expect("send privileged command");
+
+    let rejected = recv_with_timeout(&mut client).await;
+    assert!(
+        matches!(rejected.event, ServerEvent::CommandRejected { .. }),
+        "expected CommandRejected, got {:?}",
+        rejected.event
+    );
+
+    let sessions = engine.list_sessions().await.expect("list sessions");
+    let record = sessions
+        .into_iter()
+        .find(|s| s.id == session_id)
+        .expect("session exists");
+    assert_eq!(record.autonomy_mode, AutonomyMode::Supervised);
+
+    shutdown.cancel();
+    server_task
+        .await
+        .expect("server join")
+        .expect("server exit");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_first_pipe_instance_prevents_squatting() {
+    let dir = TempDir::new().expect("tempdir");
+    let paths = test_paths(&dir);
+    let engine_a = new_test_engine(&paths);
+    let engine_b = new_test_engine(&paths);
+
+    let _server_a = DaemonServer::bind(paths.clone(), engine_a).expect("first bind succeeds");
+
+    let err = match DaemonServer::bind(paths.clone(), engine_b) {
+        Ok(_) => panic!("second bind on the same named pipe must fail"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, DaemonError::PipeAlreadyBound(_)),
+        "expected PipeAlreadyBound, got {err:?}"
+    );
+}
