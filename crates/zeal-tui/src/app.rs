@@ -175,6 +175,18 @@ impl TuiApp {
         &self.active_modal
     }
 
+    /// Returns whether tool activity groups are currently expanded.
+    #[must_use]
+    pub fn is_tool_tree_expanded(&self) -> bool {
+        self.tool_tree_expanded
+    }
+
+    /// Returns the current requested scroll offset from the bottom in wrapped lines.
+    #[must_use]
+    pub fn scroll_from_bottom(&self) -> u16 {
+        self.scroll_from_bottom.get()
+    }
+
     /// Returns the cached session list for the `Ctrl+B` drawer.
     #[must_use]
     pub fn sessions(&self) -> &[SessionSummary] {

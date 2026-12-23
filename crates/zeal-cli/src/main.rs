@@ -8,7 +8,7 @@ use tracing_subscriber::EnvFilter;
 use zeal_core::{CoreEngine, EventStore, InProcessClient, ZealConfig, ZealPaths};
 use zeal_daemon::{DaemonClient, DaemonServer};
 use zeal_protocol::{ClientCommand, ClientKind, ServerEvent};
-use zeal_tui::{ClientConnection, run_tui};
+use zeal_tui::{ClientConnection, TuiLaunchOptions, run_tui};
 
 /// Quiet window used to drain historical replay events when attaching to an
 /// existing session in headless `zeal send --session <id>` mode.
@@ -219,7 +219,17 @@ async fn main() -> Result<()> {
         None => {
             let workspace_root = current_workspace_root()?;
             let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Tui).await?;
-            run_tui(conn, cli.session, workspace_root).await?;
+            run_tui(
+                conn,
+                TuiLaunchOptions {
+                    session_id: cli.session,
+                    workspace_root,
+                    backend: None,
+                    model: None,
+                    autonomy_mode: None,
+                },
+            )
+            .await?;
             Ok(())
         }
     }

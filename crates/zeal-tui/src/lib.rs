@@ -3,10 +3,13 @@
 pub mod app;
 pub mod markdown;
 
-pub use app::{ConnectionMode, TuiApp};
+pub use app::{ActiveModal, ConnectionMode, MODEL_MODE_OPTIONS, ModelModeOption, TuiApp};
 pub use zeal_protocol::PROTOCOL_VERSION;
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -22,10 +25,38 @@ use tokio::sync::mpsc;
 use tracing::debug;
 use zeal_core::{CoreError, InProcessClient};
 use zeal_daemon::{DaemonClient, DaemonError};
-use zeal_protocol::{ClientCommand, EventEnvelope, ServerEvent};
+use zeal_protocol::{
+    AutonomyMode, BackendKind, ClientCommand, EventEnvelope, PermissionScope, ServerEvent,
+};
 
 /// Poll interval for the background terminal input thread.
 const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Number of wrapped display lines scrolled per mouse wheel notch.
+const MOUSE_WHEEL_LINES: u16 = 3;
+
+/// Number of wrapped display lines scrolled per `PgUp`/`PgDn`.
+const PAGE_SCROLL_LINES: u16 = 10;
+
+/// Options controlling how [`run_tui`] creates or attaches to a session.
+#[derive(Debug, Clone)]
+pub struct TuiLaunchOptions {
+    pub session_id: Option<String>,
+    pub workspace_root: String,
+    pub backend: Option<BackendKind>,
+    pub model: Option<String>,
+    pub autonomy_mode: Option<AutonomyMode>,
+}
+
+/// High-level action produced by [`handle_terminal_event`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiAction {
+    None,
+    Quit,
+    SendCommand(ClientCommand),
+    SwitchSession(String),
+    CreateNewSession,
+}
 
 /// Errors returned by `zeal-tui` transport and terminal rendering operations.
 #[derive(Debug, Error)]
@@ -78,14 +109,15 @@ impl ClientConnection {
     }
 }
 
-/// RAII guard that restores terminal raw mode and exits the alternate screen
-/// when dropped, even on error or early return.
+/// RAII guard that enables raw mode, alternate screen, and mouse capture on
+/// entry, and always restores terminal state on drop.
 struct TerminalGuard;
 
 impl TerminalGuard {
     fn enter() -> Result<Self, TuiError> {
         enable_raw_mode()?;
-        if let Err(err) = execute!(io::stdout(), EnterAlternateScreen) {
+        if let Err(err) = execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture) {
+            let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
             let _ = disable_raw_mode();
             return Err(TuiError::Io(err));
         }
@@ -95,8 +127,8 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
     }
 }
 
@@ -144,22 +176,231 @@ impl Drop for InputThreadGuard {
     }
 }
 
+/// Pure event dispatcher mapping terminal keyboard and mouse events to state
+/// transitions and [`UiAction`]s.
+pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
+    match event {
+        Event::Mouse(mouse) => match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                app.scroll_up_by(MOUSE_WHEEL_LINES);
+                UiAction::None
+            }
+            MouseEventKind::ScrollDown => {
+                app.scroll_down_by(MOUSE_WHEEL_LINES);
+                UiAction::None
+            }
+            _ => UiAction::None,
+        },
+
+        Event::Key(key) if key.kind == KeyEventKind::Press => {
+            // Ctrl+C always detaches cleanly without killing the daemon.
+            if matches!(key.code, KeyCode::Char('c'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                return UiAction::Quit;
+            }
+
+            // Global modal toggles and tool tree toggle.
+            if matches!(key.code, KeyCode::Char('o'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                app.toggle_tool_tree();
+                return UiAction::None;
+            }
+            if matches!(key.code, KeyCode::Char('b'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                if matches!(app.active_modal(), ActiveModal::Sessions { .. }) {
+                    app.close_modal();
+                    return UiAction::None;
+                }
+                app.open_sessions_modal();
+                return UiAction::SendCommand(ClientCommand::ListSessions);
+            }
+            if matches!(key.code, KeyCode::Char('p'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                if matches!(app.active_modal(), ActiveModal::ModelMode { .. }) {
+                    app.close_modal();
+                } else {
+                    app.open_model_mode_modal();
+                }
+                return UiAction::None;
+            }
+
+            // Modal-active navigation precedence.
+            match *app.active_modal() {
+                ActiveModal::Sessions { selected } => match key.code {
+                    KeyCode::Esc => {
+                        app.close_modal();
+                        return UiAction::None;
+                    }
+                    KeyCode::Up => {
+                        app.modal_move_up();
+                        return UiAction::None;
+                    }
+                    KeyCode::Down => {
+                        app.modal_move_down();
+                        return UiAction::None;
+                    }
+                    KeyCode::Enter => {
+                        app.close_modal();
+                        if let Some(sess) = app.sessions().get(selected) {
+                            return UiAction::SwitchSession(sess.session_id.clone());
+                        }
+                        return UiAction::CreateNewSession;
+                    }
+                    _ => return UiAction::None,
+                },
+                ActiveModal::ModelMode { selected } => match key.code {
+                    KeyCode::Esc => {
+                        app.close_modal();
+                        return UiAction::None;
+                    }
+                    KeyCode::Up => {
+                        app.modal_move_up();
+                        return UiAction::None;
+                    }
+                    KeyCode::Down => {
+                        app.modal_move_down();
+                        return UiAction::None;
+                    }
+                    KeyCode::Enter => {
+                        app.close_modal();
+                        if let (Some(sid), Some(opt)) = (
+                            app.session_id().map(str::to_string),
+                            MODEL_MODE_OPTIONS.get(selected),
+                        ) {
+                            return match opt {
+                                ModelModeOption::SetAutonomy(mode) => {
+                                    UiAction::SendCommand(ClientCommand::SetAutonomyMode {
+                                        session_id: sid,
+                                        mode: *mode,
+                                    })
+                                }
+                                ModelModeOption::SetBackend(backend) => {
+                                    UiAction::SendCommand(ClientCommand::SetSessionBackend {
+                                        session_id: sid,
+                                        backend: *backend,
+                                        model: None,
+                                    })
+                                }
+                            };
+                        }
+                        return UiAction::None;
+                    }
+                    _ => return UiAction::None,
+                },
+                ActiveModal::None => {}
+            }
+
+            // Esc cancels an active turn when no modal is open.
+            if key.code == KeyCode::Esc {
+                if app.agent_state() != "idle"
+                    && let Some(sid) = app.session_id().map(str::to_string)
+                {
+                    return UiAction::SendCommand(ClientCommand::CancelTurn { session_id: sid });
+                }
+                return UiAction::None;
+            }
+
+            // Inline permission approval hotkeys (y / a / n) when a card is active.
+            if let Some(pending) = app.pending_approval()
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT)
+            {
+                let request_id = pending.request_id.clone();
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        return UiAction::SendCommand(ClientCommand::ApprovePermission {
+                            request_id,
+                            scope: PermissionScope::Once,
+                        });
+                    }
+                    KeyCode::Char('a') | KeyCode::Char('A') => {
+                        return UiAction::SendCommand(ClientCommand::ApprovePermission {
+                            request_id,
+                            scope: PermissionScope::Session,
+                        });
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') => {
+                        return UiAction::SendCommand(ClientCommand::DenyPermission {
+                            request_id,
+                            reason: Some("denied in TUI".to_string()),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+
+            match key.code {
+                KeyCode::Enter
+                    if key.modifiers.contains(KeyModifiers::SHIFT)
+                        || key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    app.insert_newline();
+                    UiAction::None
+                }
+                KeyCode::Enter => {
+                    if let Some(sid) = app.session_id().map(str::to_string) {
+                        let content = app.take_input();
+                        let trimmed = content.trim();
+                        if !trimmed.is_empty() {
+                            return UiAction::SendCommand(ClientCommand::SendMessage {
+                                session_id: sid,
+                                content: trimmed.to_string(),
+                            });
+                        }
+                    }
+                    UiAction::None
+                }
+                KeyCode::Backspace => {
+                    app.handle_backspace();
+                    UiAction::None
+                }
+                KeyCode::Up => {
+                    app.scroll_up();
+                    UiAction::None
+                }
+                KeyCode::Down => {
+                    app.scroll_down();
+                    UiAction::None
+                }
+                KeyCode::PageUp => {
+                    app.scroll_up_by(PAGE_SCROLL_LINES);
+                    UiAction::None
+                }
+                KeyCode::PageDown => {
+                    app.scroll_down_by(PAGE_SCROLL_LINES);
+                    UiAction::None
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    app.handle_input_char(c);
+                    UiAction::None
+                }
+                _ => UiAction::None,
+            }
+        }
+
+        _ => UiAction::None,
+    }
+}
+
 /// Runs the interactive ratatui shell over `conn` until the user detaches
-/// (`Esc` or `Ctrl+C`) or the backend connection closes.
-pub async fn run_tui(
-    mut conn: ClientConnection,
-    session_id: Option<String>,
-    workspace_root: String,
-) -> Result<(), TuiError> {
+/// (`Ctrl+C`) or the backend connection closes.
+pub async fn run_tui(mut conn: ClientConnection, opts: TuiLaunchOptions) -> Result<(), TuiError> {
     let _terminal_guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let mut app = TuiApp::new(conn.mode(), session_id.clone());
+    let mut app = TuiApp::new(conn.mode(), opts.session_id.clone());
     let mut subscribed_session: Option<String> = None;
 
-    if let Some(sid) = session_id {
+    if let Some(sid) = opts.session_id.clone() {
         conn.send_command(ClientCommand::SubscribeSession {
             session_id: sid.clone(),
             last_seen_seq: 0,
@@ -168,11 +409,11 @@ pub async fn run_tui(
         subscribed_session = Some(sid);
     } else {
         conn.send_command(ClientCommand::CreateSession {
-            workspace_root,
+            workspace_root: opts.workspace_root.clone(),
             title: None,
-            backend: None,
-            model: None,
-            autonomy_mode: None,
+            backend: opts.backend,
+            model: opts.model.clone(),
+            autonomy_mode: opts.autonomy_mode,
         })
         .await?;
     }
@@ -216,40 +457,203 @@ pub async fn run_tui(
                     return Ok(());
                 };
 
-                if let Event::Key(key) = ev
-                    && key.kind == KeyEventKind::Press
-                {
-                    match key.code {
-                        KeyCode::Esc => return Ok(()),
-                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            return Ok(());
-                        }
-                        KeyCode::Enter => {
-                            if let Some(sid) = app.session_id().map(str::to_string) {
-                                let content = app.take_input();
-                                let trimmed = content.trim();
-                                if !trimmed.is_empty() {
-                                    conn.send_command(ClientCommand::SendMessage {
-                                        session_id: sid,
-                                        content: trimmed.to_string(),
-                                    })
-                                    .await?;
-                                }
-                            }
-                        }
-                        KeyCode::Backspace => app.handle_backspace(),
-                        KeyCode::Up => app.scroll_up(),
-                        KeyCode::Down => app.scroll_down(),
-                        KeyCode::Char(c)
-                            if !key.modifiers.contains(KeyModifiers::CONTROL)
-                                && !key.modifiers.contains(KeyModifiers::ALT) =>
-                        {
-                            app.handle_input_char(c);
-                        }
-                        _ => {}
+                match handle_terminal_event(&mut app, ev) {
+                    UiAction::None => {}
+                    UiAction::Quit => return Ok(()),
+                    UiAction::SendCommand(cmd) => {
+                        conn.send_command(cmd).await?;
+                    }
+                    UiAction::SwitchSession(sid) => {
+                        app.reset_for_session(Some(sid.clone()));
+                        subscribed_session = Some(sid.clone());
+                        conn.send_command(ClientCommand::SubscribeSession {
+                            session_id: sid,
+                            last_seen_seq: 0,
+                        })
+                        .await?;
+                    }
+                    UiAction::CreateNewSession => {
+                        app.reset_for_session(None);
+                        subscribed_session = None;
+                        conn.send_command(ClientCommand::CreateSession {
+                            workspace_root: opts.workspace_root.clone(),
+                            title: None,
+                            backend: opts.backend,
+                            model: opts.model.clone(),
+                            autonomy_mode: opts.autonomy_mode,
+                        })
+                        .await?;
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyEvent, MouseEvent, MouseEventKind};
+    use zeal_protocol::PermissionScope;
+
+    fn press(code: KeyCode, modifiers: KeyModifiers) -> Event {
+        Event::Key(KeyEvent::new_with_kind(
+            code,
+            modifiers,
+            KeyEventKind::Press,
+        ))
+    }
+
+    fn wheel(kind: MouseEventKind) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 10,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_transcript_and_ctrl_o_toggles_tool_tree() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::ToolCallStarted {
+                call_id: "c1".to_string(),
+                tool_name: "Bash".to_string(),
+                input_summary: "cargo test".to_string(),
+            },
+        });
+
+        assert_eq!(app.scroll_from_bottom(), 0);
+        assert_eq!(
+            handle_terminal_event(&mut app, wheel(MouseEventKind::ScrollUp)),
+            UiAction::None
+        );
+        assert_eq!(app.scroll_from_bottom(), MOUSE_WHEEL_LINES);
+        assert_eq!(
+            handle_terminal_event(&mut app, wheel(MouseEventKind::ScrollDown)),
+            UiAction::None
+        );
+        assert_eq!(app.scroll_from_bottom(), 0);
+
+        assert!(app.is_tool_tree_expanded());
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+            UiAction::None
+        );
+        assert!(!app.is_tool_tree_expanded());
+    }
+
+    #[test]
+    fn approval_hotkeys_emit_approve_or_deny_commands_when_card_active() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+
+        // Without pending approval, y/a/n type normally.
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(app.take_input(), "y");
+
+        // With pending approval, y/a/n emit privileged permission commands.
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::PermissionRequested {
+                request_id: "req-42".to_string(),
+                session_id: "s1".to_string(),
+                tool_name: "Bash".to_string(),
+                summary: "Run cargo test".to_string(),
+                detail: "{}".to_string(),
+            },
+        });
+
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            UiAction::SendCommand(ClientCommand::ApprovePermission {
+                request_id: "req-42".to_string(),
+                scope: PermissionScope::Once,
+            })
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::NONE)),
+            UiAction::SendCommand(ClientCommand::ApprovePermission {
+                request_id: "req-42".to_string(),
+                scope: PermissionScope::Session,
+            })
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('n'), KeyModifiers::NONE)),
+            UiAction::SendCommand(ClientCommand::DenyPermission {
+                request_id: "req-42".to_string(),
+                reason: Some("denied in TUI".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn modals_and_esc_precedence() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+
+        // Ctrl+B opens Sessions modal and emits ListSessions.
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+            UiAction::SendCommand(ClientCommand::ListSessions)
+        );
+        assert!(matches!(app.active_modal(), ActiveModal::Sessions { .. }));
+
+        // Esc closes modal without quitting or cancelling.
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Esc, KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert!(matches!(app.active_modal(), ActiveModal::None));
+
+        // Esc while streaming cancels active turn without quitting.
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::AgentStateChanged {
+                state: "streaming".to_string(),
+            },
+        });
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Esc, KeyModifiers::NONE)),
+            UiAction::SendCommand(ClientCommand::CancelTurn {
+                session_id: "s1".to_string(),
+            })
+        );
+
+        // Ctrl+C always detaches/quits.
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            UiAction::Quit
+        );
+    }
+
+    #[test]
+    fn shift_enter_and_alt_enter_insert_newline_while_enter_sends() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Enter, KeyModifiers::SHIFT)),
+            UiAction::None
+        );
+        handle_terminal_event(&mut app, press(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Enter, KeyModifiers::ALT)),
+            UiAction::None
+        );
+        handle_terminal_event(&mut app, press(KeyCode::Char('c'), KeyModifiers::NONE));
+
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Enter, KeyModifiers::NONE)),
+            UiAction::SendCommand(ClientCommand::SendMessage {
+                session_id: "s1".to_string(),
+                content: "a\nb\nc".to_string(),
+            })
+        );
     }
 }
