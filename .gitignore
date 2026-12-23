@@ -17,6 +17,7 @@
 !.env.example
 
 # OS / Editor artifacts
+.superpowers/
 .DS_Store
 Thumbs.db
 desktop.ini
