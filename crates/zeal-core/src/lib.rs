@@ -25,7 +25,9 @@ pub use permissions::{
     BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest,
     canonicalize_with_ancestors, redact_secrets,
 };
-pub use store::{EventStore, PermissionAuditRecord, SessionRecord};
+pub use store::{
+    CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,
+};
 pub use transport::InProcessClient;
 pub use zeal_protocol::PROTOCOL_VERSION;
 
