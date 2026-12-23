@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
     "crates/zeal-protocol",
+    "crates/zeal-llm",
+    "crates/zeal-tools",
     "crates/zeal-agents",
     "crates/zeal-core",
     "crates/zeal-daemon",
@@ -18,10 +20,22 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 zeal-protocol = { path = "crates/zeal-protocol" }
+zeal-llm = { path = "crates/zeal-llm" }
+zeal-tools = { path = "crates/zeal-tools" }
 zeal-agents = { path = "crates/zeal-agents" }
 zeal-core = { path = "crates/zeal-core" }
 zeal-daemon = { path = "crates/zeal-daemon" }
 zeal-tui = { path = "crates/zeal-tui" }
+eventsource-stream = "0.2"
+futures-util = "0.3"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
+keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
+portable-pty = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+sha2 = "0.10"
+similar = "2"
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

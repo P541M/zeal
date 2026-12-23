@@ -5,24 +5,49 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
-use zeal_agents::ClaudeCodeConfig;
+use zeal_agents::{ClaudeCodeConfig, CodexConfig};
 use zeal_core::{BackendRegistry, CoreEngine, EventStore, InProcessClient, ZealConfig, ZealPaths};
 use zeal_daemon::{DaemonClient, DaemonServer};
-use zeal_protocol::{AutonomyMode, BackendKind, ClientCommand, ClientKind, ServerEvent};
+use zeal_llm::{KeyringSecretStore, SecretStore, SecretString};
+use zeal_protocol::{
+    AutonomyMode, BackendKind, ClientCommand, ClientKind, LlmProviderKind, ServerEvent,
+};
 use zeal_tui::{ClientConnection, TuiLaunchOptions, run_tui};
 
 /// CLI value enum selecting the agent backend for a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum BackendArg {
+    Native,
     Claude,
+    Codex,
     Echo,
 }
 
 impl From<BackendArg> for BackendKind {
     fn from(value: BackendArg) -> Self {
         match value {
+            BackendArg::Native => Self::Native,
             BackendArg::Claude => Self::Claude,
+            BackendArg::Codex => Self::Codex,
             BackendArg::Echo => Self::Echo,
+        }
+    }
+}
+
+/// CLI value enum selecting a direct LLM provider for `zeal auth`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ProviderArg {
+    Anthropic,
+    Openai,
+    Gemini,
+}
+
+impl From<ProviderArg> for LlmProviderKind {
+    fn from(value: ProviderArg) -> Self {
+        match value {
+            ProviderArg::Anthropic => Self::Anthropic,
+            ProviderArg::Openai => Self::OpenAi,
+            ProviderArg::Gemini => Self::Gemini,
         }
     }
 }
@@ -94,6 +119,27 @@ enum Commands {
         /// Message text to send to the session.
         message: String,
     },
+    /// Manage LLM provider API keys stored in the OS Keychain.
+    Auth {
+        #[command(subcommand)]
+        action: AuthAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuthAction {
+    /// Show which providers have an API key configured without printing secrets.
+    Status,
+    /// Store an API key for a provider in the OS Keychain (reads piped stdin or prompts).
+    SetKey {
+        #[arg(value_enum)]
+        provider: ProviderArg,
+    },
+    /// Remove a stored API key for a provider from the OS Keychain.
+    ClearKey {
+        #[arg(value_enum)]
+        provider: ProviderArg,
+    },
 }
 
 fn init_tracing(level: &str) {
@@ -116,15 +162,128 @@ fn current_workspace_root() -> Result<String> {
 
 fn build_engine(paths: &ZealPaths, config: ZealConfig) -> Result<Arc<CoreEngine>> {
     paths.ensure_dirs()?;
-    let store = EventStore::open(&paths.db_file)?;
-    let registry = BackendRegistry::default_with_claude_and_echo(ClaudeCodeConfig::default());
-    Ok(Arc::new(CoreEngine::with_backends(
+    let store = Arc::new(EventStore::open(&paths.db_file)?);
+    let mut codex_config = CodexConfig::default();
+    if let Some(ref bin) = config.codex.binary
+        && !bin.trim().is_empty()
+    {
+        codex_config.binary = std::path::PathBuf::from(bin);
+    }
+    codex_config.extra_args = config.codex.extra_args.clone();
+    let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::new());
+    let registry = BackendRegistry::default_all(
+        Arc::clone(&store),
+        &config,
+        paths.config_dir.clone(),
+        ClaudeCodeConfig::default(),
+        codex_config,
+        secrets,
+    );
+    Ok(Arc::new(CoreEngine::with_shared_store(
         store,
         config,
         paths.state_dir.clone(),
         registry,
         BackendKind::Claude,
     )))
+}
+
+fn read_hidden_line() -> Result<String> {
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+
+    struct RawModeGuard;
+    impl Drop for RawModeGuard {
+        fn drop(&mut self) {
+            let _ = disable_raw_mode();
+        }
+    }
+
+    enable_raw_mode().context("failed to disable terminal echo")?;
+    let _guard = RawModeGuard;
+    let mut buf = String::new();
+    loop {
+        if let Event::Key(key) = event::read().context("failed to read key event")?
+            && key.kind == KeyEventKind::Press
+        {
+            match key.code {
+                KeyCode::Enter => return Ok(buf),
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    bail!("cancelled");
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    buf.push(c);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn run_auth(action: AuthAction) -> Result<()> {
+    let store = KeyringSecretStore::new();
+    match action {
+        AuthAction::Status => {
+            for provider in [
+                LlmProviderKind::Anthropic,
+                LlmProviderKind::OpenAi,
+                LlmProviderKind::Gemini,
+            ] {
+                match store.key_source(provider) {
+                    Ok(Some(source)) => {
+                        println!("{}: configured ({source})", provider.as_str());
+                    }
+                    Ok(None) => {
+                        println!("{}: not configured", provider.as_str());
+                    }
+                    Err(err) => {
+                        println!("{}: unavailable ({err})", provider.as_str());
+                    }
+                }
+            }
+            Ok(())
+        }
+        AuthAction::SetKey { provider } => {
+            let kind: LlmProviderKind = provider.into();
+            let raw = if std::io::stdin().is_terminal() {
+                eprint!("Enter API key for {} (hidden): ", kind.as_str());
+                std::io::stderr().flush()?;
+                let entered = read_hidden_line()?;
+                eprintln!();
+                entered
+            } else {
+                let mut buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .context("failed to read API key from stdin")?;
+                buf
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("API key must not be empty");
+            }
+            let secret = SecretString::new(trimmed.to_string());
+            store
+                .set_api_key(kind, &secret)
+                .context("failed to store API key in OS Keychain")?;
+            println!("{}: saved to OS Keychain", kind.as_str());
+            Ok(())
+        }
+        AuthAction::ClearKey { provider } => {
+            let kind: LlmProviderKind = provider.into();
+            store
+                .delete_api_key(kind)
+                .context("failed to delete API key from OS Keychain")?;
+            println!("{}: cleared from OS Keychain", kind.as_str());
+            Ok(())
+        }
+    }
 }
 
 async fn connect_client(
@@ -457,6 +616,7 @@ async fn main() -> Result<()> {
             )
             .await
         }
+        Some(Commands::Auth { action }) => run_auth(action),
         None => {
             let workspace_root = current_workspace_root()?;
             let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Tui).await?;

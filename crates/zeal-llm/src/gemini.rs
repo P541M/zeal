@@ -1,0 +1,272 @@
+//! Google Gemini Generative Language API direct SSE streaming provider.
+
+use crate::secrets::SecretString;
+use crate::{
+    ContentBlock, LlmError, LlmProvider, LlmRequest, LlmStreamEvent, MessageRole, TokenUsage,
+    estimate_cost_micros, handle_error_response, next_sse_event,
+};
+use eventsource_stream::Eventsource;
+use reqwest::Client;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use zeal_protocol::LlmProviderKind;
+
+const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+
+/// Direct Google Gemini streaming provider (`POST /v1beta/models/{model}:streamGenerateContent?alt=sse`).
+pub struct GeminiProvider {
+    client: Client,
+    api_key: SecretString,
+    base_url: String,
+}
+
+impl GeminiProvider {
+    /// Creates a new [`GeminiProvider`].
+    #[must_use]
+    pub fn new(api_key: SecretString, base_url: Option<String>) -> Self {
+        let resolved_base = base_url
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+            .trim_end_matches('/')
+            .to_string();
+        Self {
+            client: crate::build_http_client(&resolved_base),
+            api_key,
+            base_url: resolved_base,
+        }
+    }
+}
+
+impl LlmProvider for GeminiProvider {
+    fn kind(&self) -> LlmProviderKind {
+        LlmProviderKind::Gemini
+    }
+
+    fn stream<'a>(
+        &'a self,
+        req: LlmRequest,
+        tx: mpsc::Sender<LlmStreamEvent>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), LlmError>> + Send + 'a>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/v1beta/models/{}:streamGenerateContent?alt=sse",
+                self.base_url, req.model
+            );
+            let body = build_request_body(&req);
+
+            let resp = tokio::select! {
+                () = cancel.cancelled() => return Err(LlmError::Cancelled),
+                res = self.client
+                    .post(&url)
+                    .header("x-goog-api-key", self.api_key.expose_secret())
+                    .header("content-type", "application/json")
+                    .json(&body)
+                    .send() => res?,
+            };
+
+            if !resp.status().is_success() {
+                return Err(handle_error_response(resp, &tx).await);
+            }
+
+            let mut sse_stream = resp.bytes_stream().eventsource();
+            let mut usage: Option<TokenUsage> = None;
+            let mut call_counter: usize = 0;
+            let mut saw_any_event = false;
+            let mut saw_finish_reason = false;
+
+            while let Some(ev) = next_sse_event(&mut sse_stream, &cancel).await? {
+                let data = ev.data.trim();
+                if data.is_empty() {
+                    continue;
+                }
+                let val: Value = serde_json::from_str(data).map_err(|err| {
+                    LlmError::StreamParse(format!("invalid Gemini SSE JSON: {err}"))
+                })?;
+                saw_any_event = true;
+
+                if let Some(meta) = val.get("usageMetadata") {
+                    let input_tokens = meta.get("promptTokenCount").and_then(Value::as_u64);
+                    let cached_tokens = meta.get("cachedContentTokenCount").and_then(Value::as_u64);
+                    let output_tokens = meta.get("candidatesTokenCount").and_then(Value::as_u64);
+                    let cost_micros = estimate_cost_micros(
+                        &req.model,
+                        input_tokens.unwrap_or(0),
+                        cached_tokens.unwrap_or(0),
+                        output_tokens.unwrap_or(0),
+                    );
+                    usage = Some(TokenUsage {
+                        input_tokens,
+                        cached_tokens,
+                        output_tokens,
+                        cost_micros,
+                    });
+                }
+
+                if let Some(finish) = val
+                    .pointer("/candidates/0/finishReason")
+                    .and_then(Value::as_str)
+                    && !finish.is_empty()
+                {
+                    saw_finish_reason = true;
+                }
+
+                if let Some(parts) = val
+                    .pointer("/candidates/0/content/parts")
+                    .and_then(Value::as_array)
+                {
+                    for part in parts {
+                        let is_thought = part
+                            .get("thought")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if let Some(text) = part.get("text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            let event = if is_thought {
+                                LlmStreamEvent::ThinkingDelta(text.to_string())
+                            } else {
+                                LlmStreamEvent::TextDelta(text.to_string())
+                            };
+                            if tx.send(event).await.is_err() {
+                                return Err(LlmError::Cancelled);
+                            }
+                        }
+
+                        if let Some(fc) = part.get("functionCall") {
+                            let name = fc
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let input = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                            let id = fc
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| {
+                                    call_counter += 1;
+                                    format!("gemini_call_{call_counter}")
+                                });
+                            if tx
+                                .send(LlmStreamEvent::ToolUseComplete { id, name, input })
+                                .await
+                                .is_err()
+                            {
+                                return Err(LlmError::Cancelled);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !saw_any_event || !saw_finish_reason {
+                return Err(LlmError::StreamParse(
+                    "Gemini SSE stream ended before finishReason".to_string(),
+                ));
+            }
+
+            if let Some(u) = usage {
+                let _ = tx.send(LlmStreamEvent::Usage(u)).await;
+            }
+            let _ = tx.send(LlmStreamEvent::Done).await;
+            Ok(())
+        })
+    }
+}
+
+fn build_request_body(req: &LlmRequest) -> Value {
+    let mut tool_names_by_id: HashMap<String, String> = HashMap::new();
+    for msg in &req.messages {
+        for block in &msg.content {
+            if let ContentBlock::ToolUse { id, name, .. } = block {
+                tool_names_by_id.insert(id.clone(), name.clone());
+            }
+        }
+    }
+
+    let contents: Vec<Value> = req
+        .messages
+        .iter()
+        .map(|msg| {
+            let role = match msg.role {
+                MessageRole::User => "user",
+                MessageRole::Assistant => "model",
+            };
+            let parts: Vec<Value> = msg
+                .content
+                .iter()
+                .map(|block| match block {
+                    ContentBlock::Text { text } => json!({ "text": text }),
+                    ContentBlock::Thinking { text, .. } => {
+                        json!({ "thought": true, "text": text })
+                    }
+                    ContentBlock::ToolUse { name, input, .. } => json!({
+                        "functionCall": {
+                            "name": name,
+                            "args": input,
+                        }
+                    }),
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } => {
+                        let name = tool_names_by_id
+                            .get(tool_use_id)
+                            .map(String::as_str)
+                            .unwrap_or("tool");
+                        let response = if *is_error {
+                            json!({ "error": content })
+                        } else {
+                            json!({ "result": content })
+                        };
+                        json!({
+                            "functionResponse": {
+                                "name": name,
+                                "response": response,
+                            }
+                        })
+                    }
+                })
+                .collect();
+            json!({ "role": role, "parts": parts })
+        })
+        .collect();
+
+    let mut body = json!({
+        "contents": contents,
+        "generationConfig": {
+            "maxOutputTokens": req.max_tokens,
+        }
+    });
+
+    if let Some(system) = req.system.as_deref()
+        && !system.is_empty()
+    {
+        body["systemInstruction"] = json!({
+            "parts": [{ "text": system }]
+        });
+    }
+
+    if !req.tools.is_empty() {
+        let decls: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.input_schema,
+                })
+            })
+            .collect();
+        body["tools"] = json!([{ "functionDeclarations": decls }]);
+    }
+
+    body
+}

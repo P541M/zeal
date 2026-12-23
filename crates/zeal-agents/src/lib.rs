@@ -1,10 +1,12 @@
 //! Unified agent backend trait and external CLI adapters for Zeal.
 
 pub mod claude;
+pub mod codex;
 pub mod echo;
 pub mod process;
 
 pub use claude::{ClaudeCodeBackend, ClaudeCodeConfig};
+pub use codex::{CodexBackend, CodexConfig};
 pub use echo::EchoBackend;
 
 use std::future::Future;
@@ -104,6 +106,10 @@ pub enum BackendEvent {
         cached_tokens: Option<u64>,
         output_tokens: Option<u64>,
         cost_micros: Option<u64>,
+    },
+    RateLimitHit {
+        reset_at_unix: Option<i64>,
+        message: String,
     },
     TurnCompleted,
 }

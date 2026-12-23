@@ -391,3 +391,153 @@ fn cli_run_against_daemon_reuses_session_via_replay_complete() {
         "second run must not reprint replayed turn 1:\n{second_stdout}"
     );
 }
+
+#[test]
+fn cli_help_lists_native_codex_backends_and_auth_subcommand() {
+    let top = Command::new(zeal_bin())
+        .arg("--help")
+        .output()
+        .expect("zeal --help");
+    assert!(top.status.success());
+    let top_stdout = String::from_utf8_lossy(&top.stdout);
+    assert!(
+        top_stdout.contains("auth"),
+        "zeal --help missing `auth`:\n{top_stdout}"
+    );
+
+    let run_help = Command::new(zeal_bin())
+        .args(["run", "--help"])
+        .output()
+        .expect("zeal run --help");
+    assert!(run_help.status.success());
+    let run_stdout = String::from_utf8_lossy(&run_help.stdout);
+    for expected in ["native", "claude", "codex", "echo"] {
+        assert!(
+            run_stdout.contains(expected),
+            "zeal run --help missing backend `{expected}`:\n{run_stdout}"
+        );
+    }
+}
+
+#[test]
+fn cli_auth_status_reports_env_key_without_leaking_secret() {
+    let state_dir = TempDir::new().expect("state");
+    let config_dir = TempDir::new().expect("config");
+    let fake_secret = "sk-ant-test-supersecret-12345";
+
+    let output = Command::new(zeal_bin())
+        .args(["auth", "status"])
+        .env("ZEAL_STATE_DIR", state_dir.path())
+        .env("ZEAL_CONFIG_DIR", config_dir.path())
+        .env("ANTHROPIC_API_KEY", fake_secret)
+        .output()
+        .expect("zeal auth status");
+    assert!(
+        output.status.success(),
+        "zeal auth status failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("anthropic: configured"),
+        "unexpected auth status stdout:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains(fake_secret),
+        "stdout leaked secret!\n{stdout}"
+    );
+    assert!(
+        !stderr.contains(fake_secret),
+        "stderr leaked secret!\n{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn cli_run_native_backend_against_mock_http_sse_server() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12,\"cache_read_input_tokens\":0}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello from native!\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.expect("accept");
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+            sse.len()
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+        let _ = sock.shutdown().await;
+    });
+
+    let state_dir = TempDir::new().expect("state");
+    let config_dir = TempDir::new().expect("config");
+    std::fs::write(
+        config_dir.path().join("config.toml"),
+        format!("[llm]\nanthropic_base_url = \"http://{addr}\"\n"),
+    )
+    .expect("write config.toml");
+
+    let bin = zeal_bin();
+    let state_path = state_dir.path().to_path_buf();
+    let config_path = config_dir.path().to_path_buf();
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args([
+                "run",
+                "--no-daemon",
+                "--backend",
+                "native",
+                "--model",
+                "claude-sonnet-4-20250514",
+                "--json",
+                "say hi",
+            ])
+            .env("ZEAL_STATE_DIR", state_path)
+            .env("ZEAL_CONFIG_DIR", config_path)
+            .env("ANTHROPIC_API_KEY", "test-key")
+            .output()
+            .expect("run zeal native")
+    })
+    .await
+    .expect("join blocking");
+    let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+
+    assert!(
+        output.status.success(),
+        "zeal run --backend native failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut text = String::new();
+    let mut saw_completed = false;
+    for line in stdout.lines() {
+        let env: zeal_protocol::EventEnvelope =
+            serde_json::from_str(line).unwrap_or_else(|e| panic!("bad JSON `{line}`: {e}"));
+        match env.event {
+            zeal_protocol::ServerEvent::TokenDelta { text: t } => text.push_str(&t),
+            zeal_protocol::ServerEvent::TurnCompleted => saw_completed = true,
+            _ => {}
+        }
+    }
+    assert_eq!(text, "Hello from native!");
+    assert!(saw_completed, "expected TurnCompleted in NDJSON");
+}

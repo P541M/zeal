@@ -7,7 +7,7 @@ pub use frame::{MAX_FRAME_BYTES, ProtocolError, read_frame, write_frame};
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Kind of client connecting to `zeal-daemon`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,8 +59,10 @@ pub enum AutonomyMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendKind {
+    Native,
     #[default]
     Claude,
+    Codex,
     Echo,
 }
 
@@ -69,8 +71,31 @@ impl BackendKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Native => "native",
             Self::Claude => "claude",
+            Self::Codex => "codex",
             Self::Echo => "echo",
+        }
+    }
+}
+
+/// Direct LLM API provider supported by Zeal's native agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmProviderKind {
+    Anthropic,
+    OpenAi,
+    Gemini,
+}
+
+impl LlmProviderKind {
+    /// Returns the stable lowercase string identifier for this provider.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAi => "openai",
+            Self::Gemini => "gemini",
         }
     }
 }
@@ -247,6 +272,11 @@ pub enum ServerEvent {
         output_tokens: Option<u64>,
         cost_micros: Option<u64>,
     },
+    RateLimitHit {
+        backend: BackendKind,
+        reset_at_unix: Option<i64>,
+        message: String,
+    },
     TurnCompleted,
     Error {
         message: String,
@@ -262,7 +292,7 @@ mod tests {
 
     #[test]
     fn protocol_version_is_nonzero() {
-        assert_eq!(PROTOCOL_VERSION, 2);
+        assert_eq!(PROTOCOL_VERSION, 3);
     }
 
     #[test]
