@@ -5,6 +5,7 @@ pub mod config;
 pub mod engine;
 pub mod paths;
 pub mod store;
+pub mod transport;
 
 use std::path::PathBuf;
 use thiserror::Error;
@@ -14,6 +15,7 @@ pub use config::{DaemonConfig, LoggingConfig, ZealConfig};
 pub use engine::{CommandOutcome, CoreEngine};
 pub use paths::ZealPaths;
 pub use store::{EventStore, SessionRecord};
+pub use transport::InProcessClient;
 pub use zeal_protocol::PROTOCOL_VERSION;
 
 /// Errors returned by `zeal-core` operations.
