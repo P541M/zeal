@@ -21,6 +21,7 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, hea
 - [Engineering Guidelines](AGENTS.md) — Crate boundaries, coding conventions, Windows-first rules, and testing standards.
 - [Phase 0 Implementation Plan](docs/superpowers/plans/2026-12-23-phase-0-workspace-and-daemon-ipc.md) — Completed task-by-task plan for Phase 0.
 - [Phase 1A Design](docs/superpowers/specs/2026-12-23-phase-1a-design.md) & [Phase 1A Implementation Plan](docs/superpowers/plans/2026-12-23-phase-1a-tui-broker-claude.md) — Completed design and task-by-task plan for Phase 1A.
+- [Phase 1B Design](docs/superpowers/specs/2026-12-23-phase-1b-design.md) & [Phase 1B Implementation Plan](docs/superpowers/plans/2026-12-23-phase-1b-native-agent-and-codex.md) — Native Rust agent (`zeal-llm`, `zeal-tools`, native loop) and Codex CLI (`app-server`) adapter.
 
 ## Roadmap
 
@@ -28,7 +29,7 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, hea
 | :--- | :--- | :--- |
 | **Phase 0** | Cargo workspace skeleton, local daemon IPC (authenticated named pipe / Unix socket), `--no-daemon`, SQLite event store | Complete |
 | **Phase 1A** | Daily-driver `ratatui` TUI, authoritative Permission Broker, Claude Code adapter (`stream-json`), `zeal run` | Complete |
-| **Phase 1B** | Native Rust agent (`zeal-llm` + `zeal-tools`), Codex CLI adapter (`app-server`) | Planned |
+| **Phase 1B** | Native Rust agent (`zeal-llm` + `zeal-tools`), Codex CLI adapter (`app-server`) | Planning |
 | **Phase 2** | Workspace Trust, shadow Git checkpoints & rewind, `tree-sitter` repo map, LSP-on-edit, hooks, Side Chat, MCP/Plugins & `@` mentions | Planned |
 | **Phase 3** | Baseline OS `SandboxRunner`, smart Git worktrees & hunk review, delegation, background task queue, handoff, cross-agent review, ACP | Planned |
 | **Phase 4** | Pure Rust `gpui` desktop app (3-pane Mission Control, Settings, Profile heatmap) with full TUI parity | Planned |
