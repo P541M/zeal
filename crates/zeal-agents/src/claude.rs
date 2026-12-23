@@ -178,7 +178,7 @@ impl AgentBackend for ClaudeCodeBackend {
                 event_tx,
                 on_permission,
                 self.config.permission_timeout,
-                cancel,
+                cancel.clone(),
             )
             .await;
 
@@ -189,7 +189,15 @@ impl AgentBackend for ClaudeCodeBackend {
                 return proto_res;
             }
 
-            let status = managed.wait().await?;
+            let status = tokio::select! {
+                () = cancel.cancelled() => {
+                    managed.kill_tree();
+                    let _ = managed.wait().await;
+                    stderr_task.abort();
+                    return Err(AgentError::Cancelled);
+                }
+                res = managed.wait() => res?,
+            };
             let stderr_text = stderr_task.await.unwrap_or_default();
             if !status.success() {
                 return Err(AgentError::ProcessExited {
@@ -354,6 +362,23 @@ pub fn parse_stream_line(line: &str) -> Result<Option<ParsedClaudeLine>, AgentEr
         }
 
         "result" => {
+            let is_error = value
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let subtype = value
+                .get("subtype")
+                .and_then(Value::as_str)
+                .unwrap_or("success");
+            if is_error || (!subtype.is_empty() && subtype != "success") {
+                let detail = value
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .unwrap_or(subtype);
+                return Err(AgentError::Protocol(format!(
+                    "Claude turn failed ({subtype}): {detail}"
+                )));
+            }
             let mut events = Vec::new();
             if let Some(usage) = value.get("usage") {
                 let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
@@ -431,6 +456,9 @@ where
         let parsed = match parse_stream_line(&line) {
             Ok(Some(parsed)) => parsed,
             Ok(None) => continue,
+            Err(AgentError::Protocol(msg)) if msg.starts_with("Claude turn failed") => {
+                return Err(AgentError::Protocol(msg));
+            }
             Err(err) => {
                 warn!(error = %err, "ignoring malformed Claude NDJSON line");
                 continue;
@@ -467,7 +495,11 @@ where
                 let reply = tokio::select! {
                     () = cancel.cancelled() => {
                         let deny = build_deny_control_response(&request_id, "turn cancelled");
-                        let _ = write_ndjson(&mut stdin_writer, &deny).await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(250),
+                            write_ndjson(&mut stdin_writer, &deny),
+                        )
+                        .await;
                         return Err(AgentError::Cancelled);
                     }
                     timed = tokio::time::timeout(permission_timeout, reply_fut) => {
@@ -478,7 +510,11 @@ where
                                     &request_id,
                                     "permission request timed out",
                                 );
-                                let _ = write_ndjson(&mut stdin_writer, &deny).await;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(250),
+                                    write_ndjson(&mut stdin_writer, &deny),
+                                )
+                                .await;
                                 return Err(AgentError::PermissionTimeout);
                             }
                         }
@@ -507,6 +543,11 @@ where
     }
 
     let _ = stdin_writer.shutdown().await;
+    if !saw_turn_completed {
+        return Err(AgentError::Protocol(
+            "Claude stream ended before result event".to_string(),
+        ));
+    }
     Ok(())
 }
 

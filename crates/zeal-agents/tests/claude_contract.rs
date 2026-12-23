@@ -411,3 +411,88 @@ fn process_is_alive(pid: u32) -> bool {
 fn process_is_alive(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
+
+#[tokio::test]
+async fn premature_eof_and_error_result_fail_closed() {
+    // 1. Truncated stream without `result` event returns Protocol error.
+    {
+        let (mut child_stdin_read, app_stdin_write) = tokio::io::duplex(4096);
+        let (mut child_stdout_write, app_stdout_read) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(&mut child_stdin_read).lines();
+            let _ = lines.next_line().await;
+            let _ = child_stdout_write
+                .write_all(
+                    b"{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-trunc\"}\n",
+                )
+                .await;
+            let _ = child_stdout_write.shutdown().await;
+        });
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let on_perm = Arc::new(|_q: BackendPermissionQuery| {
+            Box::pin(async {
+                BackendPermissionReply::Deny {
+                    message: "no".into(),
+                }
+            })
+                as std::pin::Pin<
+                    Box<dyn std::future::Future<Output = BackendPermissionReply> + Send>,
+                >
+        });
+        let res = run_stdio_protocol(
+            BufReader::new(app_stdout_read),
+            app_stdin_write,
+            "hi".to_string(),
+            tx,
+            on_perm,
+            Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            matches!(res, Err(AgentError::Protocol(_))),
+            "expected Protocol error on premature EOF, got {res:?}"
+        );
+    }
+
+    // 2. `result` with `is_error: true` returns Protocol error instead of TurnCompleted.
+    {
+        let (mut child_stdin_read, app_stdin_write) = tokio::io::duplex(4096);
+        let (mut child_stdout_write, app_stdout_read) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(&mut child_stdin_read).lines();
+            let _ = lines.next_line().await;
+            let _ = child_stdout_write
+                .write_all(
+                    b"{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"API boom\"}\n",
+                )
+                .await;
+            let _ = child_stdout_write.shutdown().await;
+        });
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let on_perm = Arc::new(|_q: BackendPermissionQuery| {
+            Box::pin(async {
+                BackendPermissionReply::Deny {
+                    message: "no".into(),
+                }
+            })
+                as std::pin::Pin<
+                    Box<dyn std::future::Future<Output = BackendPermissionReply> + Send>,
+                >
+        });
+        let res = run_stdio_protocol(
+            BufReader::new(app_stdout_read),
+            app_stdin_write,
+            "hi".to_string(),
+            tx,
+            on_perm,
+            Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            matches!(res, Err(AgentError::Protocol(ref msg)) if msg.contains("API boom")),
+            "expected Protocol error on is_error result, got {res:?}"
+        );
+    }
+}

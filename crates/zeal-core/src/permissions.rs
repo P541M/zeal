@@ -52,7 +52,27 @@ const CONTROL_FILE_NAMES: &[&str] = &[".mcp.json"];
 
 /// Shell chaining, subshell, and redirection operators that disqualify a command
 /// from prefix-based auto-approval in `AutoWorkspace` mode.
-const SHELL_CHAIN_OPERATORS: &[&str] = &["&&", "||", ";", "|", "$(", "`", ">", "<", "\n", "\r"];
+const SHELL_CHAIN_OPERATORS: &[&str] =
+    &["&&", "||", "&", ";", "|", "$(", "`", ">", "<", "\n", "\r"];
+
+/// Dangerous flags or protected names that disqualify a shell command from
+/// prefix-based auto-approval in `AutoWorkspace` mode.
+const SHELL_UNSAFE_ALLOWLIST_TOKENS: &[&str] = &[
+    "--output",
+    "--no-index",
+    "--ext-diff",
+    "--exec",
+    "--manifest-path",
+    "--config",
+    ".env",
+    ".git",
+    ".zeal",
+    ".ssh",
+    ".aws",
+    ".claude",
+    ".agents",
+    ".mcp.json",
+];
 
 /// Authoritative permission broker shared across sessions.
 pub struct PermissionBroker {
@@ -110,6 +130,17 @@ impl PermissionBroker {
             return BrokerVerdict::Deny {
                 reason: format!("command matched shell denylist pattern '{pattern}'"),
                 rule_matched: format!("shell_denylist:{pattern}"),
+            };
+        }
+
+        // 1b. Enforce read-only Plan mode denials before control-path/escape asks
+        // and before any session-scoped allow grants.
+        if mode == AutonomyMode::Plan
+            && matches!(req.action, ToolActionKind::Edit | ToolActionKind::Shell)
+        {
+            return BrokerVerdict::Deny {
+                reason: format!("{} is disabled in Plan mode", req.tool_name),
+                rule_matched: "plan:read_only".to_string(),
             };
         }
 
@@ -241,7 +272,7 @@ impl PermissionBroker {
             if let Some(val) = input.get(key).and_then(serde_json::Value::as_str)
                 && !val.is_empty()
             {
-                let p = PathBuf::from(val);
+                let p = expand_tilde(val).unwrap_or_else(|| PathBuf::from(val));
                 if p.is_absolute() {
                     paths.push(p);
                 } else {
@@ -302,6 +333,19 @@ impl PermissionBroker {
         if trimmed.is_empty() || SHELL_CHAIN_OPERATORS.iter().any(|op| trimmed.contains(op)) {
             return None;
         }
+        let lower = trimmed.to_ascii_lowercase();
+        if SHELL_UNSAFE_ALLOWLIST_TOKENS
+            .iter()
+            .any(|tok| lower.contains(tok))
+        {
+            return None;
+        }
+        if lower
+            .split_whitespace()
+            .any(|arg| arg == "-o" || arg == "-c")
+        {
+            return None;
+        }
         self.config
             .shell_allowlist
             .iter()
@@ -340,7 +384,7 @@ impl PermissionBroker {
         }
 
         if let Some(name) = canonical_target.file_name().and_then(|n| n.to_str()) {
-            let lower = name.to_ascii_lowercase();
+            let lower = normalize_windows_filename(name);
             if lower == ".env"
                 || lower.starts_with(".env.")
                 || lower.ends_with(".pem")
@@ -387,52 +431,57 @@ fn is_control_path(canonical_target: &Path, canonical_ws: &Path) -> bool {
     let Some(rel) = strip_path_prefix(canonical_target, canonical_ws) else {
         return false;
     };
-    let mut components = rel.components();
-    let Some(Component::Normal(first)) = components.next() else {
-        return false;
-    };
-    let first_lower = first.to_string_lossy().to_ascii_lowercase();
-    if CONTROL_DIR_NAMES.contains(&first_lower.as_str()) {
-        return true;
+    for comp in rel.components() {
+        if let Component::Normal(name) = comp {
+            let lower = normalize_windows_filename(&name.to_string_lossy());
+            if CONTROL_DIR_NAMES.contains(&lower.as_str())
+                || CONTROL_FILE_NAMES.contains(&lower.as_str())
+            {
+                return true;
+            }
+        }
     }
-    CONTROL_FILE_NAMES.contains(&first_lower.as_str()) && components.next().is_none()
+    false
 }
 
-/// Canonicalizes `path` by resolving it directly if it exists, or walking up to
-/// the nearest existing ancestor, canonicalizing that ancestor, and re-attaching
-/// the remaining normalized components.
+fn expand_tilde(raw: &str) -> Option<PathBuf> {
+    if raw == "~" {
+        return dirs::home_dir();
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix(r"~\")) {
+        return dirs::home_dir().map(|h| h.join(rest));
+    }
+    None
+}
+
+fn normalize_windows_filename(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    #[cfg(windows)]
+    {
+        lower.trim_end_matches(['.', ' ']).to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        lower
+    }
+}
+
+/// Canonicalizes `path` by walking components incrementally, resolving symlinks
+/// (including dangling symlinks up to a bounded depth) *before* collapsing `..`,
+/// and normalizing Windows `\\?\` extended prefixes.
 #[must_use]
 pub fn canonicalize_with_ancestors(path: &Path) -> PathBuf {
-    let normalized_input = normalize_lexically(path);
-    if let Ok(resolved) = std::fs::canonicalize(&normalized_input) {
+    let resolved = resolve_incremental(path, 0);
+    strip_windows_verbatim_prefix(resolved)
+}
+
+const MAX_SYMLINK_DEPTH: u8 = 16;
+
+fn resolve_incremental(path: &Path, depth: u8) -> PathBuf {
+    if let Ok(resolved) = std::fs::canonicalize(path) {
         return strip_windows_verbatim_prefix(resolved);
     }
 
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cursor = normalized_input.as_path();
-
-    loop {
-        if cursor.exists()
-            && let Ok(resolved) = std::fs::canonicalize(cursor)
-        {
-            let mut base = strip_windows_verbatim_prefix(resolved);
-            for part in tail.into_iter().rev() {
-                base.push(part);
-            }
-            return base;
-        }
-
-        match (cursor.file_name(), cursor.parent()) {
-            (Some(name), Some(parent)) if parent != cursor => {
-                tail.push(name.to_os_string());
-                cursor = parent;
-            }
-            _ => return normalized_input,
-        }
-    }
-}
-
-fn normalize_lexically(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -440,10 +489,32 @@ fn normalize_lexically(path: &Path) -> PathBuf {
             Component::ParentDir => {
                 out.pop();
             }
+            Component::Normal(name) => {
+                out.push(name);
+                if depth < MAX_SYMLINK_DEPTH
+                    && let Ok(meta) = std::fs::symlink_metadata(&out)
+                    && meta.file_type().is_symlink()
+                    && let Ok(target) = std::fs::read_link(&out)
+                {
+                    let joined = if target.is_absolute() {
+                        target
+                    } else if let Some(parent) = out.parent() {
+                        parent.join(target)
+                    } else {
+                        target
+                    };
+                    out = resolve_incremental(&joined, depth + 1);
+                }
+            }
             other => out.push(other.as_os_str()),
         }
     }
-    out
+
+    if let Ok(resolved) = std::fs::canonicalize(&out) {
+        strip_windows_verbatim_prefix(resolved)
+    } else {
+        strip_windows_verbatim_prefix(out)
+    }
 }
 
 fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
@@ -531,7 +602,7 @@ fn redact_private_key_blocks(input: &str) -> String {
                 }
             }
             result.push_str("[REDACTED]");
-            rest = &after_begin[search_from..];
+            rest = "";
         } else {
             result.push_str("-----BEGIN ");
             rest = &rest[start + "-----BEGIN ".len()..];
@@ -552,7 +623,15 @@ fn redact_bearer_tokens(input: &str) -> String {
         if let Some(rel) = lower[idx..].find(needle) {
             let pos = idx + rel;
             out.push_str(&input[idx..pos + needle.len()]);
-            let token_start = pos + needle.len();
+            let mut token_start = pos + needle.len();
+            while let Some(ch) = input[token_start..].chars().next() {
+                if ch == ' ' || ch == '\t' {
+                    out.push(ch);
+                    token_start += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
             let mut token_end = token_start;
             for (off, ch) in input[token_start..].char_indices() {
                 if is_token_char(ch) {
@@ -583,7 +662,10 @@ fn redact_prefixed_tokens(input: &str, prefix: &str, min_total_len: usize) -> St
     while idx < input.len() {
         if let Some(rel) = input[idx..].find(prefix) {
             let pos = idx + rel;
-            let prev_is_token = input[..pos].chars().next_back().is_some_and(is_token_char);
+            let prev_is_token = input[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric());
             if prev_is_token {
                 out.push_str(&input[idx..pos + prefix.len()]);
                 idx = pos + prefix.len();
@@ -628,7 +710,7 @@ fn redact_hex64_tokens(input: &str) -> String {
             if !next_is_hex && let Some(start) = run_start.take() {
                 let end = idx + ch.len_utf8();
                 out.push_str(&input[last_end..start]);
-                if end - start == 64 {
+                if end - start >= 64 {
                     out.push_str("[REDACTED]");
                 } else {
                     out.push_str(&input[start..end]);

@@ -462,3 +462,130 @@ async fn session_persists_external_session_id_and_resumes_on_second_turn() {
     assert_eq!(sessions[0].active_backend, BackendKind::Echo);
     assert_eq!(sessions[0].external_session_id, None);
 }
+
+#[tokio::test]
+async fn dropped_permission_future_cleans_up_pending_and_emits_resolved() {
+    struct DroppingPermBackend;
+    impl AgentBackend for DroppingPermBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Claude
+        }
+        fn run_turn<'a>(
+            &'a self,
+            _req: BackendTurnRequest,
+            _event_tx: mpsc::Sender<BackendEvent>,
+            on_permission: PermissionCallback,
+            _on_spawn: Option<ChildPidCallback>,
+            _cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+            Box::pin(async move {
+                let fut = on_permission(BackendPermissionQuery {
+                    request_id: "req-drop".to_string(),
+                    tool_name: "Edit".to_string(),
+                    input: json!({ "file_path": "src/lib.rs" }),
+                });
+                let _ = tokio::time::timeout(Duration::from_millis(30), fut).await;
+                Err(AgentError::PermissionTimeout)
+            })
+        }
+    }
+
+    let ws = TempDir::new().expect("ws tempdir");
+    let state = TempDir::new().expect("state tempdir");
+    let store = EventStore::open(&state.path().join("zeal.db")).expect("open store");
+    let mut registry = BackendRegistry::new();
+    registry.register(Arc::new(DroppingPermBackend));
+
+    let engine = CoreEngine::with_backends(
+        store,
+        ZealConfig::default(),
+        state.path().to_path_buf(),
+        registry,
+        BackendKind::Claude,
+    );
+    let mut rx = engine.subscribe_broadcast();
+
+    let session_id = match engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws.path().to_string_lossy().into_owned(),
+                title: Some("DropTest".to_string()),
+                backend: Some(BackendKind::Claude),
+                model: None,
+                autonomy_mode: Some(AutonomyMode::Supervised),
+            },
+            true,
+        )
+        .await
+        .expect("create")
+    {
+        CommandOutcome::Accepted {
+            session_id: Some(id),
+        } => id,
+        other => panic!("expected Accepted, got {other:?}"),
+    };
+
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: session_id.clone(),
+                content: "go".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send");
+
+    let mut request_id = String::new();
+    let mut saw_resolved = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await.expect("recv").event {
+                ServerEvent::PermissionRequested {
+                    request_id: rid, ..
+                } => {
+                    request_id = rid;
+                }
+                ServerEvent::PermissionResolved {
+                    request_id: rid,
+                    decision,
+                    decided_by,
+                } if rid == request_id => {
+                    assert_eq!(decision, PermissionDecision::Deny);
+                    assert_ne!(decided_by, "user");
+                    saw_resolved = true;
+                }
+                ServerEvent::AgentStateChanged { state } if state == "idle" => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for idle");
+
+    assert!(
+        saw_resolved,
+        "dropped permission future must emit PermissionResolved"
+    );
+    let stale_approve = engine
+        .handle_command(
+            ClientCommand::ApprovePermission {
+                request_id,
+                scope: PermissionScope::Session,
+            },
+            true,
+        )
+        .await
+        .expect("stale approve");
+    assert!(
+        matches!(stale_approve, CommandOutcome::Rejected { .. }),
+        "stale request_id must be removed from pending_permissions: {stale_approve:?}"
+    );
+    let audit = engine
+        .list_permission_audit(&session_id)
+        .await
+        .expect("audit");
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].decision, PermissionDecision::Deny);
+    assert_ne!(audit[0].decided_by, "user");
+}

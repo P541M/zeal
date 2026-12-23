@@ -383,7 +383,17 @@ async fn run_send(
         match conn.recv_event().await? {
             Some(env) => match env.event {
                 ServerEvent::TokenDelta { text } => response.push_str(&text),
+                ServerEvent::PermissionRequested { request_id, .. } => {
+                    conn.send_command(ClientCommand::DenyPermission {
+                        request_id,
+                        reason: Some(
+                            "non-interactive zeal send cannot prompt for approval".to_string(),
+                        ),
+                    })
+                    .await?;
+                }
                 ServerEvent::TurnCompleted => break,
+                ServerEvent::AgentStateChanged { state } if state == "idle" => break,
                 ServerEvent::CommandRejected { reason } => {
                     bail!("command rejected: {reason}");
                 }

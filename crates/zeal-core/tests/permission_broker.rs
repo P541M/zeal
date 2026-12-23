@@ -375,3 +375,172 @@ fn audit_log_persists_with_secret_redaction() {
     );
     assert!(!stored_args.contains(hex_tok), "hex token leaked");
 }
+
+#[test]
+fn redaction_covers_prefixed_env_assignments_pem_and_double_space_bearer() {
+    let input = "\
+ANTHROPIC_API_KEY=sk-ant-api03-secretvalue1234567890
+--token=ghp_1234567890abcdef
+?key=AIzaSy1234567890abcd
+https://ghp_urlsecret1234567@github.com/org/repo
+Authorization: Bearer  eyJhbGciOiJIUzI1NiJ9.double.space
+-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEAunclosedkeybody";
+
+    let redacted = zeal_core::redact_secrets(input);
+    for secret in [
+        "sk-ant-api03-secretvalue1234567890",
+        "ghp_1234567890abcdef",
+        "AIzaSy1234567890abcd",
+        "ghp_urlsecret1234567",
+        "eyJhbGciOiJIUzI1NiJ9.double.space",
+        "MIIEowIBAAKCAQEAunclosedkeybody",
+    ] {
+        assert!(
+            !redacted.contains(secret),
+            "secret `{secret}` leaked in redacted output:\n{redacted}"
+        );
+    }
+}
+
+#[test]
+fn shell_allowlist_blocks_single_ampersand_and_dangerous_flags() {
+    let ws = TempDir::new().expect("ws tempdir");
+    let state = TempDir::new().expect("state tempdir");
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+
+    for cmd in [
+        "cargo test & whoami",
+        "git diff --output=.git/hooks/pre-commit",
+        "git diff --no-index .env /dev/null",
+        "cargo test --manifest-path ../outside/Cargo.toml",
+    ] {
+        let req = make_request("s1", "Bash", ToolActionKind::Shell, vec![], Some(cmd));
+        let verdict = broker.evaluate(AutonomyMode::AutoWorkspace, ws.path(), &req);
+        assert!(
+            matches!(verdict, BrokerVerdict::Ask { .. }),
+            "expected Ask for `{cmd}` in AutoWorkspace, got {verdict:?}"
+        );
+    }
+}
+
+#[test]
+fn plan_mode_denies_session_grants_control_paths_and_outside_edits() {
+    let ws = TempDir::new().expect("ws tempdir");
+    let outside = TempDir::new().expect("outside tempdir");
+    let state = TempDir::new().expect("state tempdir");
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+
+    broker.grant_session_allow("s1", "Edit", ToolActionKind::Edit);
+    broker.grant_session_allow("s1", "Bash", ToolActionKind::Shell);
+
+    let normal = ws.path().join("src").join("lib.rs");
+    let edit_normal = make_request("s1", "Edit", ToolActionKind::Edit, vec![normal], None);
+    let edit_git = make_request(
+        "s1",
+        "Edit",
+        ToolActionKind::Edit,
+        vec![ws.path().join(".git").join("hooks").join("pre-commit")],
+        None,
+    );
+    let edit_outside = make_request(
+        "s1",
+        "Edit",
+        ToolActionKind::Edit,
+        vec![outside.path().join("outside.rs")],
+        None,
+    );
+    let bash_req = make_request(
+        "s1",
+        "Bash",
+        ToolActionKind::Shell,
+        vec![],
+        Some("cargo test"),
+    );
+
+    for req in [edit_normal, edit_git, edit_outside, bash_req] {
+        let verdict = broker.evaluate(AutonomyMode::Plan, ws.path(), &req);
+        assert!(
+            matches!(verdict, BrokerVerdict::Deny { .. }),
+            "Plan mode must Deny {:?}, got {verdict:?}",
+            req.tool_name
+        );
+    }
+}
+
+#[test]
+fn nested_control_paths_and_tilde_paths_are_protected() {
+    let ws = TempDir::new().expect("ws tempdir");
+    let state = TempDir::new().expect("state tempdir");
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+
+    let nested_git = ws
+        .path()
+        .join("packages")
+        .join("sub")
+        .join(".git")
+        .join("config");
+    let nested_mcp = ws.path().join("packages").join("sub").join(".mcp.json");
+    for path in [nested_git, nested_mcp] {
+        let req = make_request(
+            "s1",
+            "Write",
+            ToolActionKind::Edit,
+            vec![path.clone()],
+            None,
+        );
+        let verdict = broker.evaluate(AutonomyMode::AutoWorkspace, ws.path(), &req);
+        assert!(
+            matches!(verdict, BrokerVerdict::Ask { .. }),
+            "nested control path {} must ask, got {verdict:?}",
+            path.display()
+        );
+    }
+
+    let (_, paths, _) = PermissionBroker::classify_claude_tool(
+        "Read",
+        &json!({ "file_path": "~/.ssh/id_rsa" }),
+        ws.path(),
+    );
+    let ssh_req = make_request("s1", "Read", ToolActionKind::Read, paths, None);
+    let verdict = broker.evaluate(AutonomyMode::AutoWorkspace, ws.path(), &ssh_req);
+    assert!(
+        !matches!(verdict, BrokerVerdict::Allow { .. }),
+        "tilde ~/.ssh/id_rsa must never auto-allow, got {verdict:?}"
+    );
+}
+
+#[test]
+fn symlink_parent_traversal_and_dangling_symlink_are_blocked() {
+    let ws = TempDir::new().expect("ws tempdir");
+    let outside = TempDir::new().expect("outside tempdir");
+    let state = TempDir::new().expect("state tempdir");
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+
+    let nested_outside = outside.path().join("inner");
+    fs::create_dir_all(&nested_outside).expect("mkdir inner");
+    let link_dir = ws.path().join("link");
+    if create_dir_link(&link_dir, &nested_outside) {
+        let via_parent = link_dir.join("..").join("secret.txt");
+        let req = make_request("s1", "Write", ToolActionKind::Edit, vec![via_parent], None);
+        let verdict = broker.evaluate(AutonomyMode::AutoWorkspace, ws.path(), &req);
+        assert!(
+            matches!(verdict, BrokerVerdict::Ask { .. }),
+            "symlink + `..` must not collapse across symlink, got {verdict:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let dangling = ws.path().join("env_link");
+        let target = ws.path().join(".env");
+        if std::os::unix::fs::symlink(&target, &dangling).is_ok() {
+            let req = make_request("s1", "Write", ToolActionKind::Edit, vec![dangling], None);
+            let verdict = broker.evaluate(AutonomyMode::AutoWorkspace, ws.path(), &req);
+            assert!(
+                matches!(verdict, BrokerVerdict::Ask { .. }),
+                "dangling symlink to .env must ask, got {verdict:?}"
+            );
+        }
+    }
+}

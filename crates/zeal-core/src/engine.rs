@@ -86,8 +86,13 @@ pub enum CommandOutcome {
     },
 }
 
+struct QueuedTurn {
+    content: String,
+    backend: Arc<dyn AgentBackend>,
+}
+
 struct SessionTurnState {
-    turn_lock: Arc<Mutex<()>>,
+    queue_tx: mpsc::UnboundedSender<QueuedTurn>,
     active_cancel: Option<CancellationToken>,
 }
 
@@ -95,7 +100,83 @@ struct PendingPermission {
     session_id: String,
     tool_name: String,
     action: ToolActionKind,
-    responder: oneshot::Sender<(PermissionDecision, Option<String>)>,
+    responder: oneshot::Sender<(PermissionDecision, Option<String>, &'static str)>,
+}
+
+/// Ensures that if `evaluate_and_await_permission` is dropped early (e.g., by
+/// `tokio::select!` on timeout or cancel in an adapter), the pending request is
+/// evicted, audited, and resolved with `Deny` so the TUI never hangs.
+struct PendingPermissionGuard {
+    pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    cleanup_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    store: Arc<EventStore>,
+    write_lock: Arc<Mutex<()>>,
+    tx: broadcast::Sender<EventEnvelope>,
+    request_id: String,
+    session_id: String,
+    backend_name: String,
+    tool_name: String,
+    raw_args_json: String,
+    rule_matched: String,
+    completed: bool,
+}
+
+impl Drop for PendingPermissionGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let pending_permissions = Arc::clone(&self.pending_permissions);
+        let store = Arc::clone(&self.store);
+        let write_lock = Arc::clone(&self.write_lock);
+        let tx = self.tx.clone();
+        let request_id = self.request_id.clone();
+        let session_id = self.session_id.clone();
+        let backend_name = self.backend_name.clone();
+        let tool_name = self.tool_name.clone();
+        let raw_args_json = self.raw_args_json.clone();
+        let rule_matched = self.rule_matched.clone();
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let task = handle.spawn(async move {
+                {
+                    let mut map = pending_permissions.lock().await;
+                    map.remove(&request_id);
+                }
+                record_audit(
+                    &store,
+                    PermissionAuditRecord {
+                        id: Uuid::new_v4().to_string(),
+                        session_id: session_id.clone(),
+                        agent_id: None,
+                        backend: backend_name,
+                        tool_name,
+                        args_json: raw_args_json,
+                        decision: PermissionDecision::Deny,
+                        rule_matched,
+                        decided_by: "cancelled_or_timeout".to_string(),
+                        created_at: now_unix_secs(),
+                    },
+                )
+                .await;
+                let _ = persist_and_broadcast(
+                    &store,
+                    &write_lock,
+                    &tx,
+                    &session_id,
+                    ServerEvent::PermissionResolved {
+                        request_id,
+                        decision: PermissionDecision::Deny,
+                        decided_by: "cancelled_or_timeout".to_string(),
+                    },
+                )
+                .await;
+            });
+            if let Ok(mut tasks) = self.cleanup_tasks.lock() {
+                tasks.push(task);
+            }
+        }
+    }
 }
 
 /// Core session command processor backed by [`EventStore`], [`PermissionBroker`],
@@ -111,13 +192,14 @@ pub struct CoreEngine {
     backends: Arc<BackendRegistry>,
     default_backend: BackendKind,
     child_pid_hook: Arc<std::sync::Mutex<Option<ChildPidCallback>>>,
+    child_pid_exit_hook: Arc<std::sync::Mutex<Option<ChildPidCallback>>>,
     session_turns: Arc<Mutex<HashMap<String, SessionTurnState>>>,
     pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
 }
 
 impl CoreEngine {
     /// Creates a new [`CoreEngine`] defaulting to [`EchoBackend`] for Phase 0
-    /// compatibility and lightweight tests.
+    /// compatibility and lightweight tests only.
     #[must_use]
     pub fn new(store: EventStore, config: ZealConfig) -> Self {
         let state_dir = std::env::temp_dir().join("zeal-default-state");
@@ -151,6 +233,7 @@ impl CoreEngine {
             backends: Arc::new(backends),
             default_backend,
             child_pid_hook: Arc::new(std::sync::Mutex::new(None)),
+            child_pid_exit_hook: Arc::new(std::sync::Mutex::new(None)),
             session_turns: Arc::new(Mutex::new(HashMap::new())),
             pending_permissions: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -160,6 +243,14 @@ impl CoreEngine {
     /// subprocess (used by `zeal-daemon` to register child PIDs for D18 checks).
     pub fn set_child_pid_hook(&self, hook: ChildPidCallback) {
         if let Ok(mut slot) = self.child_pid_hook.lock() {
+            *slot = Some(hook);
+        }
+    }
+
+    /// Installs a callback invoked after a backend turn exits so spawned child
+    /// PIDs can be unregistered from `ChildPidRegistry` (avoiding PID-reuse lockouts).
+    pub fn set_child_pid_exit_hook(&self, hook: ChildPidCallback) {
+        if let Ok(mut slot) = self.child_pid_exit_hook.lock() {
             *slot = Some(hook);
         }
     }
@@ -282,7 +373,6 @@ impl CoreEngine {
                 session_id,
                 content,
             } => {
-                // Validate session exists and load metadata.
                 let store = Arc::clone(&self.store);
                 let sid_check = session_id.clone();
                 let session = tokio::task::spawn_blocking(move || store.get_session(&sid_check))
@@ -298,9 +388,7 @@ impl CoreEngine {
                     });
                 };
 
-                // Persist UserMessage synchronously before spawning the background turn
-                // so callers immediately see the message persisted and rapid back-to-back
-                // SendMessage calls preserve exact ordering.
+                // Persist UserMessage synchronously before enqueuing the turn.
                 persist_and_broadcast(
                     &self.store,
                     &self.write_lock,
@@ -312,325 +400,12 @@ impl CoreEngine {
                 )
                 .await?;
 
-                let turn_lock = {
-                    let mut turns = self.session_turns.lock().await;
-                    let entry =
-                        turns
-                            .entry(session_id.clone())
-                            .or_insert_with(|| SessionTurnState {
-                                turn_lock: Arc::new(Mutex::new(())),
-                                active_cancel: None,
-                            });
-                    Arc::clone(&entry.turn_lock)
-                };
-
-                let store = Arc::clone(&self.store);
-                let write_lock = Arc::clone(&self.write_lock);
-                let tx = self.tx.clone();
-                let broker = Arc::clone(&self.broker);
-                let pending_permissions = Arc::clone(&self.pending_permissions);
-                let session_turns = Arc::clone(&self.session_turns);
-                let child_pid_hook = self
-                    .child_pid_hook
-                    .lock()
-                    .ok()
-                    .and_then(|slot| slot.clone());
-                let sid_task = session_id.clone();
-
-                tokio::spawn(async move {
-                    let _turn_guard = turn_lock.lock().await;
-                    let cancel = CancellationToken::new();
-                    {
-                        let mut turns = session_turns.lock().await;
-                        if let Some(state) = turns.get_mut(&sid_task) {
-                            state.active_cancel = Some(cancel.clone());
-                        }
-                    }
-
-                    // Reload latest session state (external_session_id, model, mode) right
-                    // before running this turn so queued turns see prior turn updates.
-                    let store_reload = Arc::clone(&store);
-                    let sid_reload = sid_task.clone();
-                    let latest = match tokio::task::spawn_blocking(move || {
-                        store_reload.get_session(&sid_reload)
-                    })
-                    .await
-                    {
-                        Ok(Ok(rec)) => rec,
-                        Ok(Err(err)) => {
-                            let _ = persist_and_broadcast(
-                                &store,
-                                &write_lock,
-                                &tx,
-                                &sid_task,
-                                ServerEvent::Error {
-                                    message: err.to_string(),
-                                },
-                            )
-                            .await;
-                            clear_active_cancel(&session_turns, &sid_task).await;
-                            return;
-                        }
-                        Err(err) => {
-                            let _ = persist_and_broadcast(
-                                &store,
-                                &write_lock,
-                                &tx,
-                                &sid_task,
-                                ServerEvent::Error {
-                                    message: format!("failed to reload session: {err}"),
-                                },
-                            )
-                            .await;
-                            clear_active_cancel(&session_turns, &sid_task).await;
-                            return;
-                        }
-                    };
-
-                    let _ = persist_and_broadcast(
-                        &store,
-                        &write_lock,
-                        &tx,
-                        &sid_task,
-                        ServerEvent::AgentStateChanged {
-                            state: "streaming".to_string(),
-                        },
-                    )
-                    .await;
-
-                    let (ev_tx, mut ev_rx) = mpsc::channel::<BackendEvent>(TURN_EVENT_CAPACITY);
-                    let workspace_root = PathBuf::from(&latest.workspace_root);
-                    let backend_name = latest.active_backend.as_str().to_string();
-                    let autonomy_mode = latest.autonomy_mode;
-
-                    let on_permission: PermissionCallback = {
-                        let store = Arc::clone(&store);
-                        let write_lock = Arc::clone(&write_lock);
-                        let tx = tx.clone();
-                        let broker = Arc::clone(&broker);
-                        let pending_permissions = Arc::clone(&pending_permissions);
-                        let sid = sid_task.clone();
-                        let ws = workspace_root.clone();
-                        let backend_name = backend_name.clone();
-                        let cancel = cancel.clone();
-
-                        Arc::new(move |query: BackendPermissionQuery| {
-                            let store = Arc::clone(&store);
-                            let write_lock = Arc::clone(&write_lock);
-                            let tx = tx.clone();
-                            let broker = Arc::clone(&broker);
-                            let pending_permissions = Arc::clone(&pending_permissions);
-                            let sid = sid.clone();
-                            let ws = ws.clone();
-                            let backend_name = backend_name.clone();
-                            let cancel = cancel.clone();
-
-                            Box::pin(async move {
-                                evaluate_and_await_permission(
-                                    store,
-                                    write_lock,
-                                    tx,
-                                    broker,
-                                    pending_permissions,
-                                    sid,
-                                    ws,
-                                    backend_name,
-                                    autonomy_mode,
-                                    query,
-                                    cancel,
-                                )
-                                .await
-                            })
-                        })
-                    };
-
-                    let turn_req = BackendTurnRequest {
-                        session_id: sid_task.clone(),
-                        workspace_root,
-                        prompt: content,
-                        external_session_id: latest.external_session_id,
-                        model: latest.model,
-                        effort: None,
-                    };
-
-                    let forward_store = Arc::clone(&store);
-                    let forward_write_lock = Arc::clone(&write_lock);
-                    let forward_tx = tx.clone();
-                    let forward_sid = sid_task.clone();
-                    let forward_task = tokio::spawn(async move {
-                        let mut saw_completed = false;
-                        while let Some(ev) = ev_rx.recv().await {
-                            match ev {
-                                BackendEvent::ExternalSessionId(ext_id) => {
-                                    let s = Arc::clone(&forward_store);
-                                    let sid_c = forward_sid.clone();
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        s.update_external_session_id(&sid_c, Some(&ext_id))
-                                    })
-                                    .await;
-                                }
-                                BackendEvent::ThinkingDelta(text) => {
-                                    let _ = persist_and_broadcast(
-                                        &forward_store,
-                                        &forward_write_lock,
-                                        &forward_tx,
-                                        &forward_sid,
-                                        ServerEvent::ThinkingDelta { text },
-                                    )
-                                    .await;
-                                }
-                                BackendEvent::TokenDelta(text) => {
-                                    let _ = persist_and_broadcast(
-                                        &forward_store,
-                                        &forward_write_lock,
-                                        &forward_tx,
-                                        &forward_sid,
-                                        ServerEvent::TokenDelta { text },
-                                    )
-                                    .await;
-                                }
-                                BackendEvent::ToolCallStarted {
-                                    call_id,
-                                    tool_name,
-                                    input_summary,
-                                } => {
-                                    let _ = persist_and_broadcast(
-                                        &forward_store,
-                                        &forward_write_lock,
-                                        &forward_tx,
-                                        &forward_sid,
-                                        ServerEvent::ToolCallStarted {
-                                            call_id,
-                                            tool_name,
-                                            input_summary,
-                                        },
-                                    )
-                                    .await;
-                                }
-                                BackendEvent::ToolCallOutput {
-                                    call_id,
-                                    chunk,
-                                    is_error,
-                                } => {
-                                    let _ = persist_and_broadcast(
-                                        &forward_store,
-                                        &forward_write_lock,
-                                        &forward_tx,
-                                        &forward_sid,
-                                        ServerEvent::ToolCallOutput {
-                                            call_id,
-                                            chunk,
-                                            is_error,
-                                        },
-                                    )
-                                    .await;
-                                }
-                                BackendEvent::ToolCallCompleted {
-                                    call_id,
-                                    is_error,
-                                    summary,
-                                } => {
-                                    let _ = persist_and_broadcast(
-                                        &forward_store,
-                                        &forward_write_lock,
-                                        &forward_tx,
-                                        &forward_sid,
-                                        ServerEvent::ToolCallCompleted {
-                                            call_id,
-                                            is_error,
-                                            summary,
-                                        },
-                                    )
-                                    .await;
-                                }
-                                BackendEvent::UsageUpdated {
-                                    input_tokens,
-                                    cached_tokens,
-                                    output_tokens,
-                                    cost_micros,
-                                } => {
-                                    let _ = persist_and_broadcast(
-                                        &forward_store,
-                                        &forward_write_lock,
-                                        &forward_tx,
-                                        &forward_sid,
-                                        ServerEvent::UsageUpdated {
-                                            input_tokens,
-                                            cached_tokens,
-                                            output_tokens,
-                                            cost_micros,
-                                        },
-                                    )
-                                    .await;
-                                }
-                                BackendEvent::TurnCompleted => {
-                                    saw_completed = true;
-                                    let _ = persist_and_broadcast(
-                                        &forward_store,
-                                        &forward_write_lock,
-                                        &forward_tx,
-                                        &forward_sid,
-                                        ServerEvent::TurnCompleted,
-                                    )
-                                    .await;
-                                }
-                            }
-                        }
-                        saw_completed
-                    });
-
-                    let run_res = backend
-                        .run_turn(
-                            turn_req,
-                            ev_tx,
-                            on_permission,
-                            child_pid_hook,
-                            cancel.clone(),
-                        )
-                        .await;
-                    let saw_completed = forward_task.await.unwrap_or(false);
-
-                    match run_res {
-                        Ok(()) => {
-                            if !saw_completed {
-                                let _ = persist_and_broadcast(
-                                    &store,
-                                    &write_lock,
-                                    &tx,
-                                    &sid_task,
-                                    ServerEvent::TurnCompleted,
-                                )
-                                .await;
-                            }
-                        }
-                        Err(AgentError::Cancelled) => {}
-                        Err(err) => {
-                            let _ = persist_and_broadcast(
-                                &store,
-                                &write_lock,
-                                &tx,
-                                &sid_task,
-                                ServerEvent::Error {
-                                    message: err.to_string(),
-                                },
-                            )
-                            .await;
-                        }
-                    }
-
-                    let _ = persist_and_broadcast(
-                        &store,
-                        &write_lock,
-                        &tx,
-                        &sid_task,
-                        ServerEvent::AgentStateChanged {
-                            state: "idle".to_string(),
-                        },
-                    )
-                    .await;
-
-                    clear_active_cancel(&session_turns, &sid_task).await;
-                });
+                let queue_tx = self.ensure_session_worker(&session_id).await;
+                queue_tx
+                    .send(QueuedTurn { content, backend })
+                    .map_err(|_| {
+                        CoreError::Internal("session turn worker closed unexpectedly".to_string())
+                    })?;
 
                 Ok(CommandOutcome::Accepted {
                     session_id: Some(session_id),
@@ -646,7 +421,6 @@ impl CoreEngine {
                     cancel.cancel();
                 }
 
-                // Also unblock any pending permission prompts belonging to this session.
                 let pending_for_session: Vec<PendingPermission> = {
                     let mut map = self.pending_permissions.lock().await;
                     let keys: Vec<String> = map
@@ -657,9 +431,11 @@ impl CoreEngine {
                     keys.into_iter().filter_map(|k| map.remove(&k)).collect()
                 };
                 for entry in pending_for_session {
-                    let _ = entry
-                        .responder
-                        .send((PermissionDecision::Deny, Some("turn cancelled".to_string())));
+                    let _ = entry.responder.send((
+                        PermissionDecision::Deny,
+                        Some("turn cancelled".to_string()),
+                        "cancelled",
+                    ));
                 }
 
                 Ok(CommandOutcome::Accepted {
@@ -680,6 +456,12 @@ impl CoreEngine {
                     });
                 };
 
+                if pending.responder.is_closed() {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: format!("permission request '{request_id}' is no longer active"),
+                    });
+                }
+
                 let decision = match scope {
                     PermissionScope::Once => PermissionDecision::AllowOnce,
                     PermissionScope::Session => {
@@ -692,7 +474,7 @@ impl CoreEngine {
                     }
                 };
                 let sid = pending.session_id.clone();
-                let _ = pending.responder.send((decision, None));
+                let _ = pending.responder.send((decision, None, "user"));
                 Ok(CommandOutcome::Accepted {
                     session_id: Some(sid),
                 })
@@ -712,7 +494,9 @@ impl CoreEngine {
                 };
 
                 let sid = pending.session_id.clone();
-                let _ = pending.responder.send((PermissionDecision::Deny, reason));
+                let _ = pending
+                    .responder
+                    .send((PermissionDecision::Deny, reason, "user"));
                 Ok(CommandOutcome::Accepted {
                     session_id: Some(sid),
                 })
@@ -779,16 +563,388 @@ impl CoreEngine {
             }
         }
     }
+
+    async fn ensure_session_worker(&self, session_id: &str) -> mpsc::UnboundedSender<QueuedTurn> {
+        let mut turns = self.session_turns.lock().await;
+        if let Some(existing) = turns.get(session_id) {
+            return existing.queue_tx.clone();
+        }
+
+        let (queue_tx, mut queue_rx) = mpsc::unbounded_channel::<QueuedTurn>();
+        turns.insert(
+            session_id.to_string(),
+            SessionTurnState {
+                queue_tx: queue_tx.clone(),
+                active_cancel: None,
+            },
+        );
+        drop(turns);
+
+        let store = Arc::clone(&self.store);
+        let write_lock = Arc::clone(&self.write_lock);
+        let tx = self.tx.clone();
+        let broker = Arc::clone(&self.broker);
+        let pending_permissions = Arc::clone(&self.pending_permissions);
+        let session_turns = Arc::clone(&self.session_turns);
+        let child_pid_hook = Arc::clone(&self.child_pid_hook);
+        let child_pid_exit_hook = Arc::clone(&self.child_pid_exit_hook);
+        let sid_worker = session_id.to_string();
+
+        tokio::spawn(async move {
+            while let Some(queued) = queue_rx.recv().await {
+                let cancel = CancellationToken::new();
+                {
+                    let mut turns = session_turns.lock().await;
+                    if let Some(state) = turns.get_mut(&sid_worker) {
+                        state.active_cancel = Some(cancel.clone());
+                    }
+                }
+
+                run_single_turn(
+                    &store,
+                    &write_lock,
+                    &tx,
+                    &broker,
+                    &pending_permissions,
+                    &child_pid_hook,
+                    &child_pid_exit_hook,
+                    &sid_worker,
+                    queued,
+                    cancel,
+                )
+                .await;
+
+                let mut turns = session_turns.lock().await;
+                if let Some(state) = turns.get_mut(&sid_worker) {
+                    state.active_cancel = None;
+                }
+            }
+        });
+
+        queue_tx
+    }
 }
 
-async fn clear_active_cancel(
-    session_turns: &Mutex<HashMap<String, SessionTurnState>>,
-    session_id: &str,
+#[allow(clippy::too_many_arguments)]
+async fn run_single_turn(
+    store: &Arc<EventStore>,
+    write_lock: &Arc<Mutex<()>>,
+    tx: &broadcast::Sender<EventEnvelope>,
+    broker: &Arc<PermissionBroker>,
+    pending_permissions: &Arc<Mutex<HashMap<String, PendingPermission>>>,
+    child_pid_hook: &Arc<std::sync::Mutex<Option<ChildPidCallback>>>,
+    child_pid_exit_hook: &Arc<std::sync::Mutex<Option<ChildPidCallback>>>,
+    sid_task: &str,
+    queued: QueuedTurn,
+    cancel: CancellationToken,
 ) {
-    let mut turns = session_turns.lock().await;
-    if let Some(state) = turns.get_mut(session_id) {
-        state.active_cancel = None;
+    let store_reload = Arc::clone(store);
+    let sid_reload = sid_task.to_string();
+    let latest =
+        match tokio::task::spawn_blocking(move || store_reload.get_session(&sid_reload)).await {
+            Ok(Ok(rec)) => rec,
+            Ok(Err(err)) => {
+                let _ = persist_and_broadcast(
+                    store,
+                    write_lock,
+                    tx,
+                    sid_task,
+                    ServerEvent::Error {
+                        message: err.to_string(),
+                    },
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                let _ = persist_and_broadcast(
+                    store,
+                    write_lock,
+                    tx,
+                    sid_task,
+                    ServerEvent::Error {
+                        message: format!("failed to reload session: {err}"),
+                    },
+                )
+                .await;
+                return;
+            }
+        };
+
+    let _ = persist_and_broadcast(
+        store,
+        write_lock,
+        tx,
+        sid_task,
+        ServerEvent::AgentStateChanged {
+            state: "streaming".to_string(),
+        },
+    )
+    .await;
+
+    let (ev_tx, mut ev_rx) = mpsc::channel::<BackendEvent>(TURN_EVENT_CAPACITY);
+    let workspace_root = PathBuf::from(&latest.workspace_root);
+    let backend_name = latest.active_backend.as_str().to_string();
+    let autonomy_mode = latest.autonomy_mode;
+
+    let cleanup_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let on_permission: PermissionCallback = {
+        let store = Arc::clone(store);
+        let write_lock = Arc::clone(write_lock);
+        let tx = tx.clone();
+        let broker = Arc::clone(broker);
+        let pending_permissions = Arc::clone(pending_permissions);
+        let cleanup_tasks = Arc::clone(&cleanup_tasks);
+        let sid = sid_task.to_string();
+        let ws = workspace_root.clone();
+        let backend_name = backend_name.clone();
+        let cancel = cancel.clone();
+
+        Arc::new(move |query: BackendPermissionQuery| {
+            let store = Arc::clone(&store);
+            let write_lock = Arc::clone(&write_lock);
+            let tx = tx.clone();
+            let broker = Arc::clone(&broker);
+            let pending_permissions = Arc::clone(&pending_permissions);
+            let cleanup_tasks = Arc::clone(&cleanup_tasks);
+            let sid = sid.clone();
+            let ws = ws.clone();
+            let backend_name = backend_name.clone();
+            let cancel = cancel.clone();
+
+            Box::pin(async move {
+                evaluate_and_await_permission(
+                    store,
+                    write_lock,
+                    tx,
+                    broker,
+                    pending_permissions,
+                    cleanup_tasks,
+                    sid,
+                    ws,
+                    backend_name,
+                    autonomy_mode,
+                    query,
+                    cancel,
+                )
+                .await
+            })
+        })
+    };
+
+    let spawned_pids: Arc<std::sync::Mutex<Vec<u32>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let spawn_hook: Option<ChildPidCallback> = {
+        let outer = child_pid_hook.lock().ok().and_then(|s| s.clone());
+        let recorded = Arc::clone(&spawned_pids);
+        Some(Arc::new(move |pid| {
+            if let Ok(mut list) = recorded.lock() {
+                list.push(pid);
+            }
+            if let Some(ref hook) = outer {
+                hook(pid);
+            }
+        }))
+    };
+
+    let turn_req = BackendTurnRequest {
+        session_id: sid_task.to_string(),
+        workspace_root,
+        prompt: queued.content,
+        external_session_id: latest.external_session_id,
+        model: latest.model,
+        effort: None,
+    };
+
+    let forward_store = Arc::clone(store);
+    let forward_write_lock = Arc::clone(write_lock);
+    let forward_tx = tx.clone();
+    let forward_sid = sid_task.to_string();
+    let forward_task = tokio::spawn(async move {
+        let mut saw_completed = false;
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                BackendEvent::ExternalSessionId(ext_id) => {
+                    let s = Arc::clone(&forward_store);
+                    let sid_c = forward_sid.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        s.update_external_session_id(&sid_c, Some(&ext_id))
+                    })
+                    .await;
+                }
+                BackendEvent::ThinkingDelta(text) => {
+                    let _ = persist_and_broadcast(
+                        &forward_store,
+                        &forward_write_lock,
+                        &forward_tx,
+                        &forward_sid,
+                        ServerEvent::ThinkingDelta { text },
+                    )
+                    .await;
+                }
+                BackendEvent::TokenDelta(text) => {
+                    let _ = persist_and_broadcast(
+                        &forward_store,
+                        &forward_write_lock,
+                        &forward_tx,
+                        &forward_sid,
+                        ServerEvent::TokenDelta { text },
+                    )
+                    .await;
+                }
+                BackendEvent::ToolCallStarted {
+                    call_id,
+                    tool_name,
+                    input_summary,
+                } => {
+                    let _ = persist_and_broadcast(
+                        &forward_store,
+                        &forward_write_lock,
+                        &forward_tx,
+                        &forward_sid,
+                        ServerEvent::ToolCallStarted {
+                            call_id,
+                            tool_name,
+                            input_summary: redact_secrets(&input_summary),
+                        },
+                    )
+                    .await;
+                }
+                BackendEvent::ToolCallOutput {
+                    call_id,
+                    chunk,
+                    is_error,
+                } => {
+                    let _ = persist_and_broadcast(
+                        &forward_store,
+                        &forward_write_lock,
+                        &forward_tx,
+                        &forward_sid,
+                        ServerEvent::ToolCallOutput {
+                            call_id,
+                            chunk: redact_secrets(&chunk),
+                            is_error,
+                        },
+                    )
+                    .await;
+                }
+                BackendEvent::ToolCallCompleted {
+                    call_id,
+                    is_error,
+                    summary,
+                } => {
+                    let _ = persist_and_broadcast(
+                        &forward_store,
+                        &forward_write_lock,
+                        &forward_tx,
+                        &forward_sid,
+                        ServerEvent::ToolCallCompleted {
+                            call_id,
+                            is_error,
+                            summary: redact_secrets(&summary),
+                        },
+                    )
+                    .await;
+                }
+                BackendEvent::UsageUpdated {
+                    input_tokens,
+                    cached_tokens,
+                    output_tokens,
+                    cost_micros,
+                } => {
+                    let _ = persist_and_broadcast(
+                        &forward_store,
+                        &forward_write_lock,
+                        &forward_tx,
+                        &forward_sid,
+                        ServerEvent::UsageUpdated {
+                            input_tokens,
+                            cached_tokens,
+                            output_tokens,
+                            cost_micros,
+                        },
+                    )
+                    .await;
+                }
+                BackendEvent::TurnCompleted => {
+                    saw_completed = true;
+                    let _ = persist_and_broadcast(
+                        &forward_store,
+                        &forward_write_lock,
+                        &forward_tx,
+                        &forward_sid,
+                        ServerEvent::TurnCompleted,
+                    )
+                    .await;
+                }
+            }
+        }
+        saw_completed
+    });
+
+    let run_res = queued
+        .backend
+        .run_turn(turn_req, ev_tx, on_permission, spawn_hook, cancel)
+        .await;
+    let saw_completed = forward_task.await.unwrap_or(false);
+
+    // Ensure any dropped permission cleanup tasks complete before reporting `idle`.
+    let pending_cleanups = cleanup_tasks
+        .lock()
+        .map(|mut v| std::mem::take(&mut *v))
+        .unwrap_or_default();
+    for task in pending_cleanups {
+        let _ = task.await;
     }
+
+    // Unregister every spawned PID now that the backend turn has exited (avoid PID reuse lockouts).
+    if let Some(exit_hook) = child_pid_exit_hook.lock().ok().and_then(|s| s.clone())
+        && let Ok(pids) = spawned_pids.lock()
+    {
+        for pid in pids.iter().copied() {
+            exit_hook(pid);
+        }
+    }
+
+    match run_res {
+        Ok(()) => {
+            if !saw_completed {
+                let _ = persist_and_broadcast(
+                    store,
+                    write_lock,
+                    tx,
+                    sid_task,
+                    ServerEvent::TurnCompleted,
+                )
+                .await;
+            }
+        }
+        Err(AgentError::Cancelled) => {}
+        Err(err) => {
+            let _ = persist_and_broadcast(
+                store,
+                write_lock,
+                tx,
+                sid_task,
+                ServerEvent::Error {
+                    message: err.to_string(),
+                },
+            )
+            .await;
+        }
+    }
+
+    let _ = persist_and_broadcast(
+        store,
+        write_lock,
+        tx,
+        sid_task,
+        ServerEvent::AgentStateChanged {
+            state: "idle".to_string(),
+        },
+    )
+    .await;
 }
 
 async fn persist_and_broadcast(
@@ -816,6 +972,7 @@ async fn evaluate_and_await_permission(
     tx: broadcast::Sender<EventEnvelope>,
     broker: Arc<PermissionBroker>,
     pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    cleanup_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     session_id: String,
     workspace_root: PathBuf,
     backend_name: String,
@@ -901,6 +1058,21 @@ async fn evaluate_and_await_permission(
                 );
             }
 
+            let mut guard = PendingPermissionGuard {
+                pending_permissions: Arc::clone(&pending_permissions),
+                cleanup_tasks,
+                store: Arc::clone(&store),
+                write_lock: Arc::clone(&write_lock),
+                tx: tx.clone(),
+                request_id: request_id.clone(),
+                session_id: session_id.clone(),
+                backend_name: backend_name.clone(),
+                tool_name: query.tool_name.clone(),
+                raw_args_json: raw_args_json.clone(),
+                rule_matched: rule_matched.clone(),
+                completed: false,
+            };
+
             let _ = persist_and_broadcast(
                 &store,
                 &write_lock,
@@ -923,10 +1095,12 @@ async fn evaluate_and_await_permission(
                     (PermissionDecision::Deny, Some("turn cancelled".to_string()), "cancelled")
                 }
                 res = resp_rx => match res {
-                    Ok((dec, reason)) => (dec, reason, "user"),
+                    Ok((dec, reason, who)) => (dec, reason, who),
                     Err(_) => (PermissionDecision::Deny, Some("permission channel closed".to_string()), "cancelled"),
                 }
             };
+
+            guard.completed = true;
 
             record_audit(
                 &store,

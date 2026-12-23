@@ -253,8 +253,23 @@ impl TuiApp {
 
     /// Applies an incoming [`EventEnvelope`] to the UI state.
     pub fn apply_event(&mut self, envelope: EventEnvelope) {
-        if self.session_id.is_none() && !envelope.session_id.is_empty() {
-            self.session_id = Some(envelope.session_id.clone());
+        let is_global = matches!(
+            envelope.event,
+            ServerEvent::SessionList { .. }
+                | ServerEvent::SessionCreated { .. }
+                | ServerEvent::CommandRejected { .. }
+        );
+        if !is_global
+            && !envelope.session_id.is_empty()
+            && self.session_id.as_deref() != Some(envelope.session_id.as_str())
+        {
+            return;
+        }
+        if matches!(envelope.event, ServerEvent::CommandRejected { .. })
+            && !envelope.session_id.is_empty()
+            && self.session_id.as_deref() != Some(envelope.session_id.as_str())
+        {
+            return;
         }
 
         match envelope.event {
@@ -638,15 +653,21 @@ impl TuiApp {
         for item in &self.items {
             match item {
                 TranscriptItem::User(content) => {
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            "You: ".to_string(),
-                            Style::default()
-                                .fg(Color::Green)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::raw(content.clone()),
-                    ]));
+                    for (idx, part) in content.split('\n').enumerate() {
+                        if idx == 0 {
+                            lines.push(Line::from(vec![
+                                Span::styled(
+                                    "You: ".to_string(),
+                                    Style::default()
+                                        .fg(Color::Green)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::raw(part.to_string()),
+                            ]));
+                        } else {
+                            lines.push(Line::from(Span::raw(part.to_string())));
+                        }
+                    }
                 }
                 TranscriptItem::Assistant(content) => {
                     let md_lines = render_markdown_lines(content);
@@ -666,21 +687,34 @@ impl TuiApp {
                     }
                 }
                 TranscriptItem::Thinking(content) => {
-                    lines.push(Line::from(Span::styled(
-                        format!("Thinking: {content}"),
-                        Style::default().fg(Color::DarkGray),
-                    )));
+                    for (idx, part) in content.split('\n').enumerate() {
+                        let text = if idx == 0 {
+                            format!("Thinking: {part}")
+                        } else {
+                            format!("  {part}")
+                        };
+                        lines.push(Line::from(Span::styled(
+                            text,
+                            Style::default().fg(Color::DarkGray),
+                        )));
+                    }
                 }
                 TranscriptItem::System(content) => {
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            "System: ".to_string(),
-                            Style::default()
-                                .fg(Color::Yellow)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::raw(content.clone()),
-                    ]));
+                    for (idx, part) in content.split('\n').enumerate() {
+                        if idx == 0 {
+                            lines.push(Line::from(vec![
+                                Span::styled(
+                                    "System: ".to_string(),
+                                    Style::default()
+                                        .fg(Color::Yellow)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::raw(part.to_string()),
+                            ]));
+                        } else {
+                            lines.push(Line::from(Span::raw(part.to_string())));
+                        }
+                    }
                 }
                 TranscriptItem::ToolGroup(group) => {
                     if self.tool_tree_expanded {
@@ -851,7 +885,7 @@ fn wrapped_line_count(lines: &[Line<'_>], max_width: u16) -> u16 {
         let mut row_count: usize = 1;
 
         for token in text.split_inclusive(char::is_whitespace) {
-            let tok_len = token.chars().count();
+            let tok_len = Span::raw(token).width();
             if tok_len <= width {
                 if col > 0 && col + tok_len > width {
                     row_count = row_count.saturating_add(1);
@@ -1210,5 +1244,42 @@ mod tests {
 
         app.close_modal();
         assert!(matches!(app.active_modal(), ActiveModal::None));
+    }
+
+    #[test]
+    fn ignores_events_from_other_sessions_after_switch() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("sess-b".to_string()));
+        app.apply_event(EventEnvelope {
+            session_id: "sess-a".to_string(),
+            seq: 1,
+            event: ServerEvent::TokenDelta {
+                text: "LEAK_FROM_A".to_string(),
+            },
+        });
+        app.apply_event(EventEnvelope {
+            session_id: "sess-a".to_string(),
+            seq: 2,
+            event: ServerEvent::PermissionRequested {
+                request_id: "req-a".to_string(),
+                session_id: "sess-a".to_string(),
+                tool_name: "Bash".to_string(),
+                summary: "EVIL_A".to_string(),
+                detail: "{}".to_string(),
+            },
+        });
+
+        let rendered = render_to_string(&app, 80, 24);
+        assert!(!rendered.contains("LEAK_FROM_A"), "{rendered}");
+        assert!(app.pending_approval().is_none());
+
+        app.reset_for_session(None);
+        app.apply_event(EventEnvelope {
+            session_id: "sess-a".to_string(),
+            seq: 3,
+            event: ServerEvent::TokenDelta {
+                text: "HIJACK".to_string(),
+            },
+        });
+        assert_eq!(app.session_id(), None);
     }
 }

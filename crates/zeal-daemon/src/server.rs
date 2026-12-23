@@ -43,6 +43,10 @@ impl DaemonServer {
         engine.set_child_pid_hook(Arc::new(move |pid| {
             hook_registry.register_child(pid);
         }));
+        let exit_registry = Arc::clone(&child_registry);
+        engine.set_child_pid_exit_hook(Arc::new(move |pid| {
+            exit_registry.unregister_child(pid);
+        }));
 
         Ok(Self {
             paths,
