@@ -1,12 +1,13 @@
 use crate::CoreError;
 use crate::acl::restrict_path_to_owner;
+use crate::permissions::redact_secrets;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
-use zeal_protocol::{AutonomyMode, EventEnvelope, ServerEvent};
+use zeal_protocol::{AutonomyMode, EventEnvelope, PermissionDecision, ServerEvent};
 
 /// Persisted metadata for a Zeal session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +16,21 @@ pub struct SessionRecord {
     pub workspace_id: String,
     pub title: String,
     pub autonomy_mode: AutonomyMode,
+    pub created_at: i64,
+}
+
+/// Persisted redacted audit record for a tool permission decision (§11.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionAuditRecord {
+    pub id: String,
+    pub session_id: String,
+    pub agent_id: Option<String>,
+    pub backend: String,
+    pub tool_name: String,
+    pub args_json: String,
+    pub decision: PermissionDecision,
+    pub rule_matched: String,
+    pub decided_by: String,
     pub created_at: i64,
 }
 
@@ -78,6 +94,19 @@ impl EventStore {
                 superseded_by_checkpoint_id TEXT,
                 created_at INTEGER NOT NULL,
                 PRIMARY KEY (session_id, seq)
+            );
+
+            CREATE TABLE IF NOT EXISTS permission_audit (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id),
+                agent_id TEXT,
+                backend TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                args_json TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                rule_matched TEXT NOT NULL,
+                decided_by TEXT NOT NULL,
+                created_at INTEGER NOT NULL
             );",
         )?;
 
@@ -295,6 +324,100 @@ impl EventStore {
         Ok(())
     }
 
+    /// Persists a permission audit entry after redacting secrets in `args_json`.
+    pub fn record_permission_audit(&self, entry: &PermissionAuditRecord) -> Result<(), CoreError> {
+        let redacted_args = redact_secrets(&entry.args_json);
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO permission_audit (
+                id, session_id, agent_id, backend, tool_name, args_json,
+                decision, rule_matched, decided_by, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                entry.id,
+                entry.session_id,
+                entry.agent_id,
+                entry.backend,
+                entry.tool_name,
+                redacted_args,
+                permission_decision_to_str(entry.decision),
+                entry.rule_matched,
+                entry.decided_by,
+                entry.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lists persisted permission audit records for `session_id` in chronological order.
+    pub fn list_permission_audit(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<PermissionAuditRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, agent_id, backend, tool_name, args_json,
+                    decision, rule_matched, decided_by, created_at
+             FROM permission_audit
+             WHERE session_id = ?1
+             ORDER BY created_at ASC, id ASC",
+        )?;
+
+        let rows = stmt.query_map(params![session_id], |row| {
+            let id: String = row.get(0)?;
+            let sid: String = row.get(1)?;
+            let agent_id: Option<String> = row.get(2)?;
+            let backend: String = row.get(3)?;
+            let tool_name: String = row.get(4)?;
+            let args_json: String = row.get(5)?;
+            let decision_str: String = row.get(6)?;
+            let rule_matched: String = row.get(7)?;
+            let decided_by: String = row.get(8)?;
+            let created_at: i64 = row.get(9)?;
+            Ok((
+                id,
+                sid,
+                agent_id,
+                backend,
+                tool_name,
+                args_json,
+                decision_str,
+                rule_matched,
+                decided_by,
+                created_at,
+            ))
+        })?;
+
+        let mut records = Vec::new();
+        for row in rows {
+            let (
+                id,
+                sid,
+                agent_id,
+                backend,
+                tool_name,
+                args_json,
+                decision_str,
+                rule_matched,
+                decided_by,
+                created_at,
+            ) = row?;
+            records.push(PermissionAuditRecord {
+                id,
+                session_id: sid,
+                agent_id,
+                backend,
+                tool_name,
+                args_json,
+                decision: permission_decision_from_str(&decision_str)?,
+                rule_matched,
+                decided_by,
+                created_at,
+            });
+        }
+        Ok(records)
+    }
+
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, CoreError> {
         self.conn
             .lock()
@@ -326,6 +449,25 @@ fn autonomy_mode_from_str(s: &str) -> Result<AutonomyMode, CoreError> {
         "yolo" => Ok(AutonomyMode::Yolo),
         other => Err(CoreError::InvalidData(format!(
             "unknown autonomy_mode in SQLite: '{other}'"
+        ))),
+    }
+}
+
+fn permission_decision_to_str(decision: PermissionDecision) -> &'static str {
+    match decision {
+        PermissionDecision::AllowOnce => "allow_once",
+        PermissionDecision::AllowSession => "allow_session",
+        PermissionDecision::Deny => "deny",
+    }
+}
+
+fn permission_decision_from_str(s: &str) -> Result<PermissionDecision, CoreError> {
+    match s {
+        "allow_once" => Ok(PermissionDecision::AllowOnce),
+        "allow_session" => Ok(PermissionDecision::AllowSession),
+        "deny" => Ok(PermissionDecision::Deny),
+        other => Err(CoreError::InvalidData(format!(
+            "unknown permission decision in SQLite: '{other}'"
         ))),
     }
 }
