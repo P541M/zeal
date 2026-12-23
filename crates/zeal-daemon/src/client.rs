@@ -92,7 +92,10 @@ impl DaemonClient {
                 Err(err) if should_retry_after_spawn(&err) => {
                     let now = Instant::now();
                     if now >= deadline {
-                        return Err(DaemonError::SpawnTimeout);
+                        return match err {
+                            DaemonError::AuthRejected(_) => Err(err),
+                            _ => Err(DaemonError::SpawnTimeout),
+                        };
                     }
                     let sleep_for = backoff.min(deadline.saturating_duration_since(now));
                     tokio::time::sleep(sleep_for).await;
@@ -145,7 +148,7 @@ fn should_retry_after_spawn(err: &DaemonError) -> bool {
                 | std::io::ErrorKind::ConnectionReset
                 | std::io::ErrorKind::PermissionDenied
         ),
-        DaemonError::Closed => true,
+        DaemonError::Closed | DaemonError::AuthRejected(_) => true,
         _ => false,
     }
 }
@@ -169,4 +172,47 @@ fn spawn_detached_daemon(paths: &ZealPaths, exe_path: &Path) -> Result<(), Daemo
 
     let _child = cmd.spawn()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_retry_after_spawn_retries_stale_token_auth_rejected_and_transient_io() {
+        assert!(should_retry_after_spawn(&DaemonError::AuthRejected(
+            "invalid control token".to_string()
+        )));
+        assert!(should_retry_after_spawn(&DaemonError::Closed));
+        assert!(should_retry_after_spawn(&DaemonError::Io(
+            std::io::Error::new(std::io::ErrorKind::NotFound, "not found")
+        )));
+        assert!(should_retry_after_spawn(&DaemonError::Io(
+            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused")
+        )));
+        assert!(should_retry_after_spawn(&DaemonError::Io(
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")
+        )));
+
+        assert!(!should_retry_after_spawn(&DaemonError::PipeAlreadyBound(
+            "pipe".to_string()
+        )));
+        assert!(!should_retry_after_spawn(&DaemonError::SpawnTimeout));
+        assert!(!should_retry_after_spawn(&DaemonError::Security(
+            "acl".to_string()
+        )));
+    }
+
+    #[test]
+    fn should_spawn_on_error_does_not_spawn_on_auth_rejected() {
+        assert!(!should_spawn_on_error(&DaemonError::AuthRejected(
+            "invalid control token".to_string()
+        )));
+        assert!(should_spawn_on_error(&DaemonError::Io(
+            std::io::Error::new(std::io::ErrorKind::NotFound, "missing pipe")
+        )));
+        assert!(should_spawn_on_error(&DaemonError::Io(
+            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused")
+        )));
+    }
 }

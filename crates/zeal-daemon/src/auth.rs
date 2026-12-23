@@ -136,7 +136,9 @@ fn has_registered_ancestor(peer_pid: u32, registered: &HashSet<u32>) -> bool {
     // SAFETY: `CreateToolhelp32Snapshot` with `TH32CS_SNAPPROCESS` takes no pointers.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
-        return false;
+        // Fail closed (D18): when daemon-spawned child PIDs are registered and we
+        // cannot inspect the process tree, treat the peer as an unprivileged descendant.
+        return !registered.is_empty();
     }
     let _guard = HandleGuard(snapshot);
 
@@ -148,6 +150,10 @@ fn has_registered_ancestor(peer_pid: u32, registered: &HashSet<u32>) -> bool {
     let mut parent_by_pid = HashMap::new();
     // SAFETY: `snapshot` is valid and `entry.dwSize` is initialized.
     let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) };
+    if ok == 0 {
+        // Fail closed (D18) if snapshot enumeration fails unexpectedly.
+        return !registered.is_empty();
+    }
     while ok != 0 {
         parent_by_pid.insert(entry.th32ProcessID, entry.th32ParentProcessID);
         // SAFETY: `snapshot` is valid and `entry.dwSize` remains initialized.
