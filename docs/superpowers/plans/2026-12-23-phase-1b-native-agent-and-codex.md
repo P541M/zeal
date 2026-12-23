@@ -49,28 +49,28 @@
   - `pub enum LlmProviderKind { Anthropic, OpenAi, Gemini }` (`as_str()` returns `"anthropic"`, `"openai"`, `"gemini"`)
   - `ServerEvent::RateLimitHit { backend: BackendKind, reset_at_unix: Option<i64>, message: String }`
 
-- [ ] **Step 1: Write failing protocol v3 tests**
+- [x] **Step 1: Write failing protocol v3 tests**
 
 In `crates/zeal-protocol/tests/protocol_roundtrip.rs` and `crates/zeal-protocol/src/lib.rs`:
 - Update `protocol_version_is_nonzero` to assert `PROTOCOL_VERSION == 3`.
 - Add `roundtrip_phase_1b_backends_and_rate_limit`: roundtrips `BackendKind::Native`, `BackendKind::Codex`, `LlmProviderKind::{Anthropic, OpenAi, Gemini}`, and `ServerEvent::RateLimitHit { backend: BackendKind::Codex, reset_at_unix: Some(1_760_000_000), message: "quota reached".into() }` through `write_frame` / `read_frame`.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-protocol`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement protocol v3 additions and update exhaustive matches**
+- [x] **Step 3: Implement protocol v3 additions and update exhaustive matches**
 
 - Add `Native` and `Codex` to `BackendKind`, add `LlmProviderKind`, add `ServerEvent::RateLimitHit`, bump `PROTOCOL_VERSION = 3`.
 - Update match arms in `zeal-core/src/store.rs` (`backend_kind_to_str` / `str_to_backend_kind`), `zeal-core/src/engine.rs`, `zeal-tui/src/app.rs`, and `zeal-cli/src/main.rs` so the entire workspace compiles cleanly.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-protocol crates/zeal-core crates/zeal-tui crates/zeal-cli
@@ -112,7 +112,7 @@ git commit -m "feat(protocol): bump protocol to v3 with Native/Codex backends an
   - `GeminiProvider::new(api_key: SecretString, base_url: Option<String>)`
   - `pub fn infer_provider_from_model(model: &str) -> LlmProviderKind` (`claude*` -> Anthropic, `gemini*` -> Gemini, `gpt*`/`o1*`/`o3*`/`o4*`/`codex*` -> OpenAi, plus explicit `"anthropic/..."`, `"openai/..."`, `"gemini/..."` prefix stripping via `parse_provider_and_model(&str) -> (LlmProviderKind, String)`)
 
-- [ ] **Step 1: Write failing mock-HTTP SSE & secret-redaction tests**
+- [x] **Step 1: Write failing mock-HTTP SSE & secret-redaction tests**
 
 In `crates/zeal-llm/tests/provider_streaming.rs`, spin up an in-process `tokio::net::TcpListener` serving deterministic SSE responses and write tests:
 - `secret_string_redacts_debug_and_display`: verifies `format!("{s:?}")` and `format!("{s}")` output `"<redacted>"` and never contain the raw key.
@@ -121,23 +121,23 @@ In `crates/zeal-llm/tests/provider_streaming.rs`, spin up an in-process `tokio::
 - `gemini_streams_thought_text_function_call_and_usage`: asserts `x-goog-api-key` header and SSE `candidates[].content.parts` (`thought: true`, `text`, `functionCall`) + `usageMetadata` map cleanly to `ThinkingDelta`, `TextDelta`, `ToolUseComplete`, `Usage`, and `Done`.
 - `http_429_with_retry_after_emits_rate_limited_and_malformed_sse_errors_cleanly`: tests HTTP 429 with `Retry-After: 42` emitting `LlmStreamEvent::RateLimited` (and returning `Err(LlmError::RateLimited { retry_after_secs: Some(42), .. })`), and tests truncated/malformed JSON SSE payload returning `Err(LlmError::StreamParse(_))` without panicking.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-llm`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `zeal-llm` (`secrets.rs`, `anthropic.rs`, `openai.rs`, `gemini.rs`, `lib.rs`)**
+- [x] **Step 3: Implement `zeal-llm` (`secrets.rs`, `anthropic.rs`, `openai.rs`, `gemini.rs`, `lib.rs`)**
 
 - Use `reqwest` with `default-features = false, features = ["rustls-tls", "json", "stream"]` so Windows CI needs zero OpenSSL toolchain.
 - Race `stream.next()` against `cancel.cancelled()` in every provider so `CancelTurn` aborts in-flight HTTP streams immediately.
 - Estimate `cost_micros` using a clean best-effort table for known Claude/OpenAI/Gemini models (returning `None` for unknown models rather than guessing).
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add Cargo.toml Cargo.lock crates/zeal-llm
@@ -182,7 +182,7 @@ git commit -m "feat(llm): add Anthropic, OpenAI, and Gemini SSE providers and Ke
   - `pub type SpawnPidHook = Arc<dyn Fn(u32) + Send + Sync>;`
   - `pub async fn run_shell(workspace_root: &Path, args: &RunShellArgs, on_output: Option<OutputChunkCallback>, on_spawn: Option<SpawnPidHook>, cancel: CancellationToken) -> Result<ShellOutput, ToolError>`
 
-- [ ] **Step 1: Write failing file, ripgrep, and PTY shell tool tests**
+- [x] **Step 1: Write failing file, ripgrep, and PTY shell tool tests**
 
 In `crates/zeal-tools/tests/native_tools.rs`, write tests (all inside isolated `TempDir`s):
 - `read_and_edit_file_preserves_crlf_and_rejects_stale_sha256`: writes a CRLF file `"line1\r\nline2\r\nline3\r\n"`, reads it via `read_file` getting `sha256`, edits `line2 -> LINE2` with `expected_sha256: Some(sha256)`, verifies raw bytes still contain `\r\n` (no `\n`-only corruption), then attempts a second edit with the old `sha256` and asserts `Err(ToolError::StaleFile { .. })`.
@@ -192,23 +192,23 @@ In `crates/zeal-tools/tests/native_tools.rs`, write tests (all inside isolated `
   - Runs a shell command printing an env check (confirming `ZEAL_CONTROL_TOKEN` / `ZEAL_TEST_SECRET` set in parent or scrubbed env is absent in child output!) and a known marker string, verifying `on_output` receives chunks and `on_spawn` receives a non-zero PID.
   - Runs a long-sleeping command with `timeout_secs: Some(1)` (or cancelled `CancellationToken`) and asserts it terminates promptly without hanging or leaving an orphan process.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-tools`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `fs_tools.rs`, `search.rs`, `shell.rs`, and `lib.rs`**
+- [x] **Step 3: Implement `fs_tools.rs`, `search.rs`, `shell.rs`, and `lib.rs`**
 
 - `fs_tools.rs`: normalize line endings internally to `\n` for search/replace and unified patch application, detect whether original file used `\r\n`, and restore `\r\n` before writing back; compute unified diff via `similar::TextDiff::from_lines`.
 - `search.rs`: use `ignore::WalkBuilder::new(search_root)` with `.add_custom_ignore_filename(".zealignore")`, `.hidden(false)` + explicit `.filter_entry(...)` blocking `.git`, `.zeal`, and any filename starting with `.env` (`.env`, `.env.*`) or ending in `.pem`/`.key`.
 - `shell.rs`: run command via `portable-pty::native_pty_system().openpty(...)` spawning `cmd.exe /C <command>` (or `powershell.exe -NoProfile -Command` — prefer `cmd.exe /C` on Windows for POSIX-free fast startup and standard shell semantics, `sh -c` on Unix) after clearing and copying scrubbed env vars (removing every `ZEAL_*` case-insensitively), invoking `on_spawn(pid)`, streaming PTY reader chunks on a blocking thread via `mpsc`, and killing the process tree (Windows Job Object / Unix process group kill + `child.kill()`) on timeout or `cancel.cancelled()`.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add Cargo.toml Cargo.lock crates/zeal-tools
@@ -233,7 +233,7 @@ git commit -m "feat(tools): add surgical file tools, ripgrep search, and ConPTY/
   - `pub struct CodexConfig { pub binary: PathBuf, pub extra_args: Vec<String>, pub permission_timeout: Duration }` (`Default`: `binary: "codex"`, `permission_timeout: Duration::from_secs(300)`)
   - `pub struct CodexBackend` (implements `AgentBackend` returning `BackendKind::Codex`, plus `run_jsonrpc_protocol<R, W>(...)` for deterministic duplex-stream contract tests and `build_args(&self) -> Vec<String>`)
 
-- [ ] **Step 1: Write failing Codex JSON-RPC contract tests**
+- [x] **Step 1: Write failing Codex JSON-RPC contract tests**
 
 In `crates/zeal-agents/tests/fixtures/` and `crates/zeal-agents/tests/codex_contract.rs`:
 - `codex_streaming_turn.ndjson`: server responses/notifications for `initialize` result, `thread/start` result (`thread.id = "thr_123"`), `turn/start` result, `item/reasoning/summaryTextDelta`, `item/started` (command execution), `item/commandExecution/outputDelta`, `item/completed`, `item/agentMessage/delta`, an unknown future notification (`{"jsonrpc":"2.0","method":"future/unknownEvent","params":{}}`), `thread/tokenUsage/updated`, `account/rateLimits/updated` (with exhausted/reset timestamp), and `turn/completed`.
@@ -245,24 +245,24 @@ In `crates/zeal-agents/tests/fixtures/` and `crates/zeal-agents/tests/codex_cont
   - `fails_closed_on_codex_approval_timeout_or_cancel`: asserts timeout writes `{"decision":"decline"}` and cancel sends `turn/interrupt` + returns `Err(AgentError::Cancelled)` without hanging.
   - `build_codex_args_uses_app_server_without_bypass`: verifies `CodexBackend::build_args` starts with `["app-server"]` and never includes `--dangerously-bypass-approvals-and-sandbox` or `never`.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-agents --test codex_contract`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `crates/zeal-agents/src/codex.rs`**
+- [x] **Step 3: Implement `crates/zeal-agents/src/codex.rs`**
 
 - Spawn `codex app-server` via `ManagedChild::spawn` with `apply_scrubbed_env` and `on_spawn(pid)`.
 - Send JSON-RPC 2.0 `initialize` (`clientInfo: { name: "zeal", version }`), await response, send `initialized` notification, send `thread/start` (with `cwd`, `model`, `approvalPolicy: "on-request"`) or `thread/resume` (with `threadId`), then `turn/start` (with `threadId`, `input: [{ type: "text", text: prompt }]`).
 - Normalize `item/commandExecution/requestApproval` into `BackendPermissionQuery { tool_name: "Bash", input: { "command": ..., "cwd": ... } }` and `item/fileChange/requestApproval` into `BackendPermissionQuery { tool_name: "Edit", input: { "paths": [...], "changes": ... } }` so `PermissionBroker` evaluates them uniformly!
 - Tolerate unknown notification methods and unknown JSON fields cleanly (debug-logged, never aborting).
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-agents
@@ -289,30 +289,30 @@ git commit -m "feat(agents): add Codex CLI app-server JSON-RPC adapter and contr
     - `pub fn render_system_prompt(&self, workspace_root: &Path) -> String` (includes discovered `AGENTS.md` / `CLAUDE.md` / `.zeal/rules/*.md` content capped cleanly, plus ONLY the progressive-disclosure skill catalog: `name` + `description` + instruction to call `load_skill`, never dumping full `SKILL.md` bodies upfront!)
     - `pub fn load_skill_body(&self, name: &str) -> Result<Option<String>, CoreError>` (reads full `SKILL.md` body on demand for a discovered skill by exact name)
 
-- [ ] **Step 1: Write failing instructions & progressive-disclosure skill tests**
+- [x] **Step 1: Write failing instructions & progressive-disclosure skill tests**
 
 In `crates/zeal-core/tests/instructions_and_skills.rs`, write tests:
 - `discovers_agents_claude_and_zeal_rules_in_deterministic_order`: creates `AGENTS.md`, `CLAUDE.md`, and `.zeal/rules/01-rust.md` in a temp workspace, calls `ProjectContext::discover`, and verifies all three appear in `render_system_prompt` in deterministic order.
 - `progressive_disclosure_lists_skill_metadata_without_inlining_body`: creates `.zeal/skills/demo/SKILL.md` with YAML frontmatter (`name: demo-skill`, `description: Handles demo tasks`) and body `"SECRET_BODY_ONLY_WHEN_LOADED"`, plus a global skill in `<config_dir>/skills/global-skill/SKILL.md` and a project override with the same name; asserts `render_system_prompt` includes `demo-skill` and `Handles demo tasks` and does NOT include `SECRET_BODY_ONLY_WHEN_LOADED`, project skill overrides global skill of the same name, and `load_skill_body("demo-skill")` returns the full body.
 - `malformed_skill_frontmatter_is_skipped_gracefully`: verifies a broken `SKILL.md` missing frontmatter doesn't crash discovery for other valid skills.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-core --test instructions_and_skills`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `crates/zeal-core/src/instructions.rs`**
+- [x] **Step 3: Implement `crates/zeal-core/src/instructions.rs`**
 
 - Discover instruction files: `<workspace>/AGENTS.md`, `<workspace>/CLAUDE.md`, sorted `<workspace>/.zeal/rules/*.md`.
 - Discover skills (project precedence over global): `<workspace>/.zeal/skills/*/SKILL.md`, `<workspace>/.agents/skills/*/SKILL.md`, `<workspace>/.claude/skills/*/SKILL.md`, `<config_dir>/skills/*/SKILL.md`.
 - Parse minimal YAML frontmatter between leading `---` markers (`name:` and `description:`, supporting single-line or folded `>`/`>-` descriptions) without pulling in a heavy YAML crate.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-core
@@ -343,7 +343,7 @@ git commit -m "feat(core): add AGENTS.md/CLAUDE.md/rules discovery and SKILL.md 
   - `BackendRegistry::default_all(store: Arc<EventStore>, config: &ZealConfig, config_dir: PathBuf, claude_config: ClaudeCodeConfig, codex_config: CodexConfig, secrets: Arc<dyn SecretStore>) -> Self`
   - `CoreEngine::with_shared_store(store: Arc<EventStore>, config: ZealConfig, state_dir: PathBuf, backends: BackendRegistry, default_backend: BackendKind) -> Self` (so `zeal-cli` shares one `Arc<EventStore>` between `NativeAgentBackend` and `CoreEngine` without opening `zeal.db` twice)
 
-- [ ] **Step 1: Write failing native agent loop & generalized permission classification tests**
+- [x] **Step 1: Write failing native agent loop & generalized permission classification tests**
 
 In `crates/zeal-core/tests/native_agent_loop.rs`, write tests using a deterministic scripted mock `LlmProvider` wired through `CoreEngine`:
 - `native_agent_reads_edits_file_and_completes_through_permission_broker`:
@@ -357,12 +357,12 @@ In `crates/zeal-core/tests/native_agent_loop.rs`, write tests using a determinis
 - `classify_tool_handles_native_claude_and_codex_paths`:
   - Asserts `classify_tool` maps `read_file`/`load_skill` -> `Read`, `search_files`/`list_files` -> `Search`, `edit_file`/`write_file` -> `Edit`, `run_shell` -> `Shell`, and extracts Codex `paths: [".env", "src/lib.rs"]` arrays into `target_paths`.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-core --test native_agent_loop`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `native_agent.rs`, `classify_tool`, and `CoreEngine` updates**
+- [x] **Step 3: Implement `native_agent.rs`, `classify_tool`, and `CoreEngine` updates**
 
 - Define the 7 native `ToolDefinition` JSON schemas (`read_file`, `edit_file`, `write_file`, `search_files`, `list_files`, `run_shell`, `load_skill`).
 - Loop up to `config.max_steps`:
@@ -372,12 +372,12 @@ Expected: FAIL.
   4. For every tool call, call `on_permission` first; if `Deny { message }`, skip execution and push `ContentBlock::ToolResult { is_error: true, content: message }`. If `Allow`, emit `ToolCallStarted`, execute tool (forwarding `run_shell` output chunks as `ToolCallOutput` and PID via `on_spawn`), emit `ToolCallCompleted`, and push `ContentBlock::ToolResult`.
 - In `engine.rs`, map `BackendEvent::RateLimitHit` to persisted & broadcast `ServerEvent::RateLimitHit`.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-core
@@ -409,7 +409,7 @@ git commit -m "feat(core): implement NativeAgentBackend loop and generalized too
       - `zeal auth set-key <anthropic|openai|gemini>`: reads key from piped stdin (trimmed) or prompts on stderr, saves to OS Keychain via `KeyringSecretStore`.
       - `zeal auth clear-key <anthropic|openai|gemini>`: deletes key from OS Keychain.
 
-- [ ] **Step 1: Write failing TUI multi-backend & CLI `auth` / `--backend` tests**
+- [x] **Step 1: Write failing TUI multi-backend & CLI `auth` / `--backend` tests**
 
 In `crates/zeal-tui/src/app.rs` and `crates/zeal-cli/tests/cli_modes.rs`:
 - `tui_model_mode_modal_switches_between_claude_codex_native_and_renders_rate_limit`: asserts `Ctrl+P` modal lists `Claude`, `Codex`, `Native`, `Echo`, selecting `Native` / `Codex` emits `SetSessionBackend`, and `ServerEvent::RateLimitHit` renders cleanly in the transcript/status bar.
@@ -417,17 +417,17 @@ In `crates/zeal-tui/src/app.rs` and `crates/zeal-cli/tests/cli_modes.rs`:
 - `cli_auth_status_reports_env_key_without_leaking_secret`: runs `zeal auth status` with `ANTHROPIC_API_KEY=sk-ant-test-supersecret-12345`, asserts exit 0, stdout shows `anthropic: configured`, and stdout/stderr NEVER contain `sk-ant-test-supersecret-12345`.
 - `cli_run_native_backend_against_mock_http_sse_server`: starts a local mock Anthropic SSE HTTP server in the test, sets `ZEAL_CONFIG_DIR` with `anthropic_base_url` pointing to the mock server + `ANTHROPIC_API_KEY=test-key`, runs `zeal run --no-daemon --backend native --model claude-sonnet-4-20250514 --json "say hi"`, and asserts exit 0 with streamed `TokenDelta`s and `TurnCompleted`!
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-tui -p zeal-cli`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement multi-backend TUI picker, `RateLimitHit` display, and `zeal auth` CLI**
+- [x] **Step 3: Implement multi-backend TUI picker, `RateLimitHit` display, and `zeal auth` CLI**
 
 - Update `zeal-tui/src/app.rs` and `zeal-tui/src/lib.rs` for `Native`/`Codex` backend selection in `Ctrl+P` and `RateLimitHit` rendering.
 - Update `zeal-cli/src/main.rs` with `BackendArg::{Native, Claude, Codex, Echo}`, `BackendRegistry::default_all`, and `Commands::Auth { Status | SetKey | ClearKey }`.
 
-- [ ] **Step 4: Run full workspace verification**
+- [x] **Step 4: Run full workspace verification**
 
 Run:
 ```powershell
@@ -437,7 +437,7 @@ cargo test --workspace
 ```
 Expected: All tests pass, 0 clippy warnings, formatting clean.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-tui crates/zeal-cli
@@ -448,9 +448,9 @@ git commit -m "feat(tui,cli): wire Native/Codex backend selection, RateLimitHit 
 
 ## Phase 1B Exit Checklist
 
-- [ ] `zeal-llm` streams responses, thinking, tool calls, usage, and 429 rate limits for Anthropic, OpenAI, and Gemini with OS Keychain + env-var `SecretStore` and mock-HTTP SSE tests.
-- [ ] `zeal-tools` provides `read_file` (line-ranged + SHA-256), `edit_file` (search/replace + unified patch, stale-hash check, CRLF/LF preservation), `write_file`, secret-safe `.gitignore`/`.zealignore` `search_files` & `list_files`, and scrubbed ConPTY/PTY `run_shell` with process-tree cleanup.
-- [ ] `NativeAgentBackend` runs the full tool-calling loop with `AGENTS.md`/`CLAUDE.md`/rules discovery, `SKILL.md` progressive disclosure (`load_skill`), parallel read / sequential write execution, and `PermissionBroker` mediation.
-- [ ] `CodexBackend` drives `codex app-server` JSON-RPC with fail-closed `requestApproval` routing, thread resume, usage/rate-limit parsing, and recorded-transcript contract tests.
-- [ ] Native, Claude Code, Codex, and Echo backends are selectable peers in `zeal` TUI and `zeal run`, with `zeal auth` for Keychain API keys.
-- [ ] All workspace checks (`fmt`, `clippy -D warnings`, `test`) pass cleanly on Windows CI.
+- [x] `zeal-llm` streams responses, thinking, tool calls, usage, and 429 rate limits for Anthropic, OpenAI, and Gemini with OS Keychain + env-var `SecretStore` and mock-HTTP SSE tests.
+- [x] `zeal-tools` provides `read_file` (line-ranged + SHA-256), `edit_file` (search/replace + unified patch, stale-hash check, CRLF/LF preservation), `write_file`, secret-safe `.gitignore`/`.zealignore` `search_files` & `list_files`, and scrubbed ConPTY/PTY `run_shell` with process-tree cleanup.
+- [x] `NativeAgentBackend` runs the full tool-calling loop with `AGENTS.md`/`CLAUDE.md`/rules discovery, `SKILL.md` progressive disclosure (`load_skill`), parallel read / sequential write execution, and `PermissionBroker` mediation.
+- [x] `CodexBackend` drives `codex app-server` JSON-RPC with fail-closed `requestApproval` routing, thread resume, usage/rate-limit parsing, and recorded-transcript contract tests.
+- [x] Native, Claude Code, Codex, and Echo backends are selectable peers in `zeal` TUI and `zeal run`, with `zeal auth` for Keychain API keys.
+- [x] All workspace checks (`fmt`, `clippy -D warnings`, `test`) pass cleanly on Windows CI.
