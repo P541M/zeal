@@ -1,0 +1,684 @@
+# Harness — Architecture & Feature Specification
+
+> **Working Name:** `harness` (renameable at any time)  
+> **Language:** 100% Pure Rust  
+> **Frontends:** Interactive TUI (`ratatui`, ships first) · Headless CLI · GPUI Desktop App (`gpui`, Phase 4)  
+> **Core Differentiator:** A fast, polished native Rust UI (TUI first, GPUI later) over a unified `AgentBackend` layer that treats its own native agent engine and your subscribed CLI agents (Claude Code and Codex CLI via bespoke Rust adapters; Gemini CLI, OpenCode, and custom agents via ACP) as equal, first-class peers—unifying multi-agent orchestration, Git worktree isolation, LSP/AST code intelligence, shadow checkpoints, and permissions under one roof.  
+> **Audience:** The author + a small group of open-source power users / early adopters.  
+> **Primary Platform:** Windows (macOS & Linux supported, CI on all three).  
+> **License:** Dual Apache-2.0 / MIT.
+
+---
+
+## 1. Vision & Design Principles
+
+1. **Headless Core, Thin Frontends:** All agent loops, tool execution, ACP orchestration, Git worktree management, permissions, and session persistence live in an embedded local daemon (`harness-daemon` / `harness-core`). The GPUI Desktop App and the `ratatui` TUI are thin clients that can attach to the **same live sessions simultaneously**.
+2. **Native + External Agents as Equal Peers:** Your native Rust agent and external agents implement the exact same internal `AgentBackend` trait. Claude Code and Codex are driven by **bespoke Rust adapters** (Claude Code `stream-json` I/O, Codex `app-server` JSON-RPC); Gemini CLI, OpenCode, and any custom binary are driven through a generic **ACP adapter**. The native agent uses direct provider APIs (API keys); your subscriptions are reached only by driving the official CLI binaries.
+3. **Code Intelligence Built In:** Don't rely purely on `cat` and `grep`. Bake `tree-sitter` repo maps, live LSP diagnostics injected on edit, `ripgrep`-grade in-process search, and shadow Git checkpoints directly into the core—and share them with external ACP agents via an **Internal MCP Bridge**.
+4. **Safe Parallelism by Default:** Read-only agents share the workspace; parallel writing agents automatically get isolated Git worktrees and branches, funneling changes into an interactive hunk-by-hunk diff review before merge.
+5. **Windows-First, Cross-Platform Rust:** Windows is the primary development and test target (named pipes, ConPTY, Job Objects); macOS and Linux are supported with CI on all three. Zero Electron/Node runtime.
+6. **UI Is the Wedge:** The first thing that must be excellent is the daily-driver experience—fast, keyboard-first, calm streaming output, instant attach—before breadth of features. Every phase must leave the TUI usable as a daily driver.
+
+### 1.1 Decision Log
+
+| # | Decision | Rationale |
+| :--- | :--- | :--- |
+| D1 | **Audience:** author + small open-source power-user group | Optimize for depth and daily use, not onboarding polish or broad compatibility. |
+| D2 | **First differentiator to ship:** native UI speed/polish (TUI now, GPUI in Phase 4) | The UI is what makes users switch away from vendor CLIs on day one. |
+| D3 | **Native agent and external CLIs are equal peers**, both in the first usable release | Full harness control via APIs *and* access to existing subscriptions. |
+| D4 | **Internal `AgentBackend` trait is the core abstraction**; ACP is one adapter (Gemini CLI, OpenCode, custom) plus `acp-serve` | Claude Code and Codex do not speak ACP natively; third-party adapters would cap fidelity. |
+| D5 | **Bespoke Rust adapters** for Claude Code (`stream-json`) and Codex (`app-server`) | Full fidelity on tool events, permissions, usage, rate limits, and session resume/fork. |
+| D6 | **Permission Broker is authoritative** for every backend | One safety model; external CLIs run in "ask" mode and route every prompt to the broker. |
+| D7 | **Harness event log is the display source of truth**; each CLI keeps its own native session | Avoids lossy transcript replay; rewind = filesystem restore + fresh/forked CLI session seeded with a summary. |
+| D8 | **Checkpoint granularity:** per agent turn + before every shell command in non-sandboxed modes | Shell commands are the main way files change outside edit tools. |
+| D9 | **Daemon from day 1**, with `--no-daemon` in-process mode | Multi-client attach is core; in-process mode keeps debugging/testing simple. |
+| D10 | **Plugins = MCP servers + `@`-mention providers + skills** | Vendors already ship official MCP servers; bespoke OAuth connectors are a maintenance sink. Native Rust connectors stay on the backburner. |
+| D11 | **Swarm message board cut from v1**; hierarchical delegation only | Swarms are hard to make useful; delegation + task queue cover the real workflows. |
+| D12 | **Browser deferred until after GPUI**; CDP-only when built, `wry` preview is a stretch goal | Large surface, not core to the wedge; external browser MCP servers fill the gap. |
+| D13 | **New multi-subscription features:** background task queue, mid-session backend handoff, cross-agent review, reactive rate-limit fallback | These lean into the unique advantage of owning several subscriptions. |
+| D14 | **Rate-limit routing is best-effort and reactive** | CLIs expose quota inconsistently; no predictive quota modeling. |
+| D15 | **Background tasks:** isolation/autonomy configurable per task | Different tasks warrant different risk levels. |
+| D16 | **Primary OS: Windows**; repo lives outside OneDrive | OneDrive sync interferes with Git worktrees, file locks, and file watchers. |
+| D17 | **License:** Apache-2.0 / MIT dual | Standard for Rust ecosystem; compatible with `gpui` (Apache-2.0). |
+| D18 | **Authenticated UI Control Plane** + capability-scoped Internal MCP Bridge | Same-SID child processes (PTY tools, external CLIs, MCP servers) must never impersonate a UI client to self-approve permissions or escalate delegated subagents. |
+| D19 | **Explicit Workspace Trust** + monotonic project configs | Untrusted repos cannot execute arbitrary LSPs, MCP servers, or lifecycle hooks on open, nor weaken global safety rules. |
+| D20 | **Baseline OS sandboxing wraps full child process trees** before unattended background tasks (Phase 3) | Cooperative CLI prompts and regex command allowlists are insufficient once tasks run unattended; sandboxing must wrap external CLIs and `stdio` MCP servers, not just the native PTY tool. |
+
+### 1.2 Non-Goals (for v1)
+- Swarm / shared message board topologies.
+- Integrated browser (until after GPUI) and the `wry` native webview preview.
+- Bespoke native Rust OAuth connectors for third-party services (MCP covers them).
+- Predictive quota modeling for subscriptions.
+- Using consumer subscription OAuth tokens from the native agent (see §5.2).
+- Remote/SSH daemon attach (design should not preclude it).
+
+---
+
+## 2. High-Level System Architecture
+
+```mermaid
+flowchart TB
+    subgraph Frontends["Frontends (Thin Clients)"]
+        GPUI["GPUI Desktop App\n(3-Pane Mission Control)"]
+        TUI["Interactive TUI\n(ratatui)"]
+        CLI["Headless CLI\n(harness run / pipes)"]
+    end
+
+    subgraph IPC["Local IPC Layer"]
+        SOCK["Unix Socket / Windows Named Pipe\n(Typed ClientCommand <-> ServerEvent)"]
+    end
+
+    subgraph Daemon["harness-daemon (Auto-spawned Embedded Daemon)"]
+        CORE["harness-core\nSession Manager · Side Chat · Compaction · Memory · Hooks"]
+        PERM["Unified Permission Broker\nPlan / Supervised / Auto-Workspace / YOLO"]
+        ORCH["Multi-Agent Orchestrator\nDelegation · Task Queue · Handoff · Cross-Review · Rate-Limit Fallback"]
+        WS["harness-workspace\nSmart Git Worktrees · Shadow Checkpoints · Diffs"]
+        BROW["harness-browser (Phase 5)\nCDP Automation · Screenshots · Console/Network"]
+        MCP_BRIDGE["Internal MCP Bridge\nExposes spawn, message, memory, LSP, repo-map"]
+        ACP_SRV["ACP Server Mode\n(For Zed / JetBrains / External Hosts)"]
+    end
+
+    subgraph Backends["Unified AgentBackend Trait"]
+        NATIVE["Native Rust Agent\nharness-llm (Anthropic / OpenAI / Gemini)\nharness-tools (Edit, Ripgrep, PTY, LSP, Tree-sitter)"]
+        EXT1["Claude Code\n(Rust adapter · stream-json)"]
+        EXT2["Codex CLI\n(Rust adapter · app-server)"]
+        EXT3["Gemini CLI / OpenCode / Custom\n(Generic ACP adapter)"]
+    end
+
+    subgraph Storage["Persistence & External"]
+        DB["SQLite + FTS5\n(Sessions, Events, Memory, Tasks)"]
+        EXT_MCP["External MCP Servers\n(stdio / Streamable HTTP)"]
+    end
+
+    GPUI <--> SOCK
+    TUI <--> SOCK
+    CLI <--> SOCK
+    SOCK <--> CORE
+
+    CORE <--> PERM
+    CORE <--> ORCH
+    CORE <--> WS
+    CORE <--> BROW
+    CORE <--> DB
+    CORE <--> EXT_MCP
+
+    ORCH <--> NATIVE
+    ORCH <--> EXT1
+    ORCH <--> EXT2
+    ORCH <--> EXT3
+
+    EXT1 -.->|MCP callbacks| MCP_BRIDGE
+    EXT2 -.->|MCP callbacks| MCP_BRIDGE
+    EXT3 -.->|MCP callbacks| MCP_BRIDGE
+    MCP_BRIDGE <--> CORE
+    ACP_SRV <--> CORE
+```
+
+---
+
+## 3. Cargo Workspace & Crate Boundaries
+
+```text
+harness/
+├── Cargo.toml                  # Workspace root + shared dependency versions
+├── docs/
+│   └── ARCHITECTURE_SPEC.md    # This document
+├── crates/
+│   ├── harness-protocol/       # Shared IPC types, ClientCommand, ServerEvent, ACP JSON-RPC types
+│   ├── harness-llm/            # Direct LLM providers (Anthropic, OpenAI, Gemini), streaming, token accounting
+│   ├── harness-tools/          # File read/edit/patch, ripgrep search, PTY shell, LSP client, tree-sitter, sandbox
+│   ├── harness-browser/        # (Phase 5) CDP browser automation, DOM/console/network capture, live screencast stream
+│   ├── harness-workspace/      # Git worktree manager, shadow git checkpoints, unified/hunk diff engine
+│   ├── harness-mcp/            # MCP client (stdio + HTTP) + Internal MCP Bridge server
+│   ├── harness-plugins/        # Plugin manifest loader (MCP server + @-mention provider + skills), keychain auth, @-mention resolver
+│   ├── harness-agents/         # AgentBackend trait, Claude Code & Codex Rust adapters, generic ACP adapter, acp-serve, health/rate-limit monitor
+│   ├── harness-core/           # Native agent loop, orchestrator (delegation, task queue, handoff, cross-review), permissions, hooks, memory, SQLite
+│   ├── harness-daemon/         # Local IPC server, auto-spawn lifecycle, event fan-out to attached clients
+│   ├── harness-tui/            # Full-featured ratatui interactive TUI
+│   ├── harness-gui/            # Pure Rust GPUI desktop application
+│   └── harness-cli/            # Unified binary entrypoint (`harness` -> GUI/TUI/daemon/run/acp-serve)
+```
+
+### Recommended Rust Crate Stack
+
+| Subsystem | Recommended Crates | Notes |
+| :--- | :--- | :--- |
+| **Async & Serialization** | `tokio`, `serde`, `serde_json`, `toml`, `thiserror`, `tracing` | Structured async runtime & logging |
+| **Local IPC** | `interprocess` (or `tokio::net::UnixStream` + Windows Named Pipes) | Cross-platform local daemon IPC |
+| **HTTP / Streaming** | `reqwest`, `eventsource-stream`, `futures-util` | Direct SSE streaming for Anthropic/OpenAI/Gemini |
+| **Code Search & AST** | `ignore`, `grep-searcher`, `grep-regex`, `tree-sitter` (+ language grammars) | In-process `ripgrep` speed + AST repo maps |
+| **LSP Integration** | `lsp-types` + lightweight JSON-RPC `stdio` client | Warm background `rust-analyzer`, `tsserver`, `pyright`, etc. |
+| **Git & Diffs** | System `git` CLI (`GIT_DIR`/`GIT_WORK_TREE` + `git worktree`), `similar`, `gix` *(optional read-only)* | Reliable Windows/CRLF/worktree handling via `git`; pure-Rust hunk diff/patch via `similar` |
+| **Terminal / PTY** | `portable-pty`, `vt100` (or `alacritty_terminal`) | Interactive shell tool & embedded GPUI terminal |
+| **Agent Adapters** | `tokio::process`, `serde_json`, `agent-client-protocol` (ACP Rust SDK) | Bespoke Claude Code / Codex adapters + generic ACP client & server |
+| **Browser / CDP** *(Phase 5)* | `chromiumoxide` (or custom CDP over `tokio-tungstenite`) | Agent browser control + screencast (`wry` preview is a stretch goal) |
+| **Testing** | `insta`, `cargo-nextest`, recorded CLI transcript fixtures | Adapter contract tests, protocol tests, TUI snapshot tests |
+| **Persistence & Memory** | `rusqlite` (bundled + FTS5) | Zero-config single-file DB for sessions, events, memory, usage |
+| **Secrets & OS Integration** | `keyring`, `oauth2`, `notify-rust`, `rodio` (optional) | OS keychain for API keys/OAuth tokens, PKCE loopback auth, native notifications & chimes |
+| **Desktop GUI** | `gpui`, `gpui-component` (Longbridge) | 120fps GPU-rendered native Rust desktop app |
+| **TUI & CLI** | `ratatui`, `crossterm`, `clap` | Daily-driver TUI + headless CLI |
+
+---
+
+## 4. Embedded Daemon & Client IPC Protocol
+
+### 4.1 Lifecycle
+- Running `harness` (GUI or TUI) checks for an active daemon socket (`~/.local/state/harness/daemon.sock` on Unix, `\\.\pipe\harness-daemon` on Windows).
+- If no daemon is running, the client automatically spawns `harness daemon --background` and connects once ready.
+- Closing a TUI or GPUI window does **not** kill running agents or queued tasks; re-opening either client re-attaches cleanly to live streams.
+- Optional idle shutdown timer when zero clients are attached and zero agents (or queued tasks) are actively running.
+- **`--no-daemon` In-Process Mode:** `harness --no-daemon` (and `harness run --no-daemon`) links `harness-core` directly into the client process over an in-memory channel transport implementing the same `ClientCommand` / `ServerEvent` protocol—used for debugging, profiling, and tests. Multi-client attach is unavailable in this mode.
+- **IPC Control-Plane Security & Squatting Protection (D18):**
+  - **Windows Named Pipe Hardening:** Created with `FILE_FLAG_FIRST_PIPE_INSTANCE` and an explicit per-user SID DACL (`0600` directory/socket permissions on Unix) to prevent pipe squatting and cross-user access. All paths are handled as long-path-safe (`\\?\` prefix where needed).
+  - **Client Authentication & Child-Process Rejection:** Because agent PTY commands, external CLIs, and `stdio` MCP servers run under the same user SID, SID-only ACLs are not enough to stop a child process from connecting as a client and sending `ApprovePermission` or `SetAutonomyMode`. On startup, `harness-daemon` writes a 256-bit random **UI control token** to a protected state file (never exported into spawned PTY, external CLI, or MCP child environments, which have `HARNESS_*` control variables scrubbed) and checks peer PID ancestry (`GetNamedPipeClientProcessId` / `SO_PEERCRED` / `LOCAL_PEERPID`), rejecting privileged `ClientCommand`s (`ApprovePermission`, `SetAutonomyMode`, `TrustWorkspace`, `UpdateSettings`) from any descendant of a daemon-spawned tool or agent process.
+
+### 4.2 Event-Sourced Sync Model
+- Every session maintains an append-only event sequence (`seq: u64`) stored in SQLite.
+- On attach, a client sends `SubscribeSession { session_id, last_seen_seq }` and receives any missed events followed by live streaming deltas.
+- This guarantees **exact state parity** when both the GPUI Desktop App and the TUI are attached to the same workspace/session at the same time.
+
+### 4.3 Core Protocol Primitives
+- **`ClientCommand`:** `CreateSession`, `SendMessage`, `SendSideChatMessage`, `PromoteSideChatToMain`, `CancelTurn`, `ApprovePermission`, `DenyPermission`, `TrustWorkspace`, `SetAutonomyMode`, `PinContext`, `CompactSession`, `RestoreCheckpoint`, `SpawnAgent`, `EnqueueTask`, `CancelTask`, `SwitchBackend`, `RequestCrossReview`, `ApplyDiffHunk`, `MergeWorktree`, `RunTerminalInput`, `BrowserNavigate` / `BrowserUserInput` / `BrowserTakeover` *(Phase 5)*, `ToggleSkill`, `ConnectPlugin`, `DisconnectPlugin`, `ResolveMentionQuery`, `UpdateSettings`.
+- **`ServerEvent`:** `SessionUpdated`, `AgentStateChanged`, `TokenDelta`, `ThinkingDelta`, `SideChatDelta`, `ToolCallStarted`, `ToolCallOutput`, `ToolCallCompleted`, `PermissionRequested`, `CheckpointCreated`, `DiffUpdated`, `WorktreeStatusChanged`, `TaskQueueUpdated`, `HandoffCreated`, `CrossReviewCompleted`, `RateLimitHit`, `BrowserFrame` / `BrowserConsoleEvent` *(Phase 5)*, `MentionSuggestions`, `PluginStatusChanged`, `ProviderHealthUpdated`, `UsageUpdated`, `SettingsReloaded`.
+- **Protocol Versioning & Auth Handshake:** Every connection opens with `Hello { protocol_version, client_kind, control_token }`; the daemon verifies the UI control token (and peer PID non-descendant status) and rejects incompatible or unauthenticated clients before accepting commands.
+
+---
+
+## 5. Native Rust Agent Engine
+
+### 5.1 Agent Loop State Machine
+```text
+Idle -> Thinking -> Streaming -> [ToolCalls?]
+                                    ├── No  -> Run OnStop Hooks -> Idle
+                                    └── Yes -> Permission Check -> Execute Tools (parallel where safe)
+                                                    -> Inject LSP Diagnostics & PostEdit Hooks
+                                                    -> Append Tool Results -> Thinking
+```
+
+### 5.2 Direct LLM Providers (`harness-llm`)
+First-class direct adapters behind a unified `LlmProvider` trait:
+- **Anthropic** (Messages API, prompt caching headers, extended thinking blocks, streaming tool use)
+- **OpenAI** (Responses / Chat Completions API, reasoning effort controls, structured tool calls)
+- **Google Gemini** (GenerateContent streaming API, thought signatures, function calling)
+
+Each provider reports normalized token usage (input, cached input, output, reasoning) and estimated cost per turn.
+
+> **Auth constraint:** The native agent authenticates with **API keys only** (stored in the OS keychain). It does not reuse consumer subscription OAuth tokens (e.g., Claude Pro/Max)—Anthropic's terms prohibit this for third-party clients. Subscriptions are consumed exclusively by driving the official CLIs through their adapters (§7.1). Phase 1 provider priority: Anthropic first, then OpenAI, then Gemini.
+
+### 5.3 Code Intelligence & Tools (`harness-tools`)
+1. **Surgical File Editing:**
+   - Supports both **exact search/replace blocks** and **unified diff patches** with fuzzy-context fallback and line-ending preservation.
+   - Prevents stale edits via file content hashes (detects if a user or another process edited the file mid-turn).
+2. **Automatic LSP Diagnostics on Edit:**
+   - `LspManager` lazily starts language servers per workspace root (`rust-analyzer`, `typescript-language-server`, `pyright`, `gopls`, etc.).
+   - After any file write/edit tool completes, the harness sends `didChange`, waits briefly (configurable, e.g., 300–800ms) for `publishDiagnostics`, and appends newly introduced errors/warnings directly to the tool output so the agent self-corrects immediately.
+3. **Tree-sitter AST Repo Map & Structural Search:**
+   - Parses tracked project files with `tree-sitter` to build a compact symbol index (modules, structs, traits, functions, signatures, call sites) ranked by graph centrality / recent edits.
+   - Exposed both as an auto-injected context summary and as a `symbol_search` / `ast_outline` tool.
+4. **Fast Search & File Inspection:**
+   - In-process `ripgrep` (`ignore` + `grep-searcher`) respecting `.gitignore` and `.harnessignore`.
+   - Line-ranged file reading with byte/line caps to protect the context window.
+5. **Interactive PTY Shell:**
+   - Runs commands inside a real PTY (`portable-pty`) with live streaming output, timeout controls, background task promotion, and clean process-tree teardown.
+
+### 5.4 Context, Memory & Extensibility
+- **Project & Skill Conventions:**
+  - Automatically discovers `AGENTS.md`, `CLAUDE.md`, and `.harness/rules/*.md` hierarchically from repo root to active directory.
+  - Supports `SKILL.md` progressive disclosure (lists skill names/descriptions in system prompt; loads full `SKILL.md` body only when triggered).
+- **Aggressive Auto-Compaction with Pinned Context:**
+  - Tracks live token budget per session. Users can **pin** specific files, decisions, or rules so they are *never* dropped during compaction.
+  - Automatically summarizes older tool outputs and turns when approaching threshold (or on manual `/compact`), preserving pinned items, active plan, and recent diffs.
+- **Cross-Session Persistent Memory:**
+  - SQLite + FTS5 memory store scoped by `global` and `workspace`.
+  - Records verified repo facts (e.g., build/test commands, architecture quirks, user style preferences) with provenance and manual edit/delete controls in the UI.
+  - **Anti-Poisoning Guardrail:** Agents may propose `workspace`-scoped memories automatically (tagged with `source_session_id` and untrusted provenance if external content was ingested in-turn), but writing to `global` cross-repository memory always requires explicit user approval (or manual creation) so indirect prompt injection in one repo cannot poison future sessions elsewhere.
+- **Full MCP Client (`harness-mcp`):**
+  - Connects to external MCP servers over `stdio` and Streamable HTTP/SSE.
+  - Dynamically registers discovered MCP tools and resources into the native agent's toolset, subject to the Unified Permission Broker.
+
+### 5.5 Side Chat / Quick Questions (Zero-Pollution Ask)
+Inspired by Antigravity's side-chat workflow, **Side Chat** lets you ask quick questions, explore ideas, or clarify code/diffs **without polluting the main agent's context window or interrupting an active multi-agent run**:
+- **Context-Aware, Read-Only by Default:** Can optionally attach a snapshot of the main thread summary, currently highlighted code lines, a specific diff hunk, terminal error output, or the active Browser tab's DOM/console errors.
+- **Fast Model Routing:** Configurable to use a low-latency model (e.g., Haiku / Flash / Mini) independently of the heavy reasoning model driving the main thread.
+- **Promote or Discard:** Keep side chats ephemeral, save them as a linked Q&A thread attached to the session, or click **"Send to Main Thread"** / **"Turn into Task"** to hand an insight directly to the primary agent.
+- **Available Everywhere:** Dedicated **Side Chat** tab in the GPUI Right Pane (and a quick toggleable split/modal in the TUI).
+
+### 5.6 Integrated Browser & Agent Web Automation (`harness-browser`) — *Deferred to Phase 5*
+> **Deferred until after the GPUI app ships (D12).** Until then, users who need browser automation can attach an external browser MCP server (e.g., Chrome DevTools MCP or Playwright MCP) via §5.4. When built, v1 is **CDP-only** (agent automation + screencast into a GPUI canvas). The `wry` Interactive Preview Mode below is a stretch goal: native child-window overlays on GPUI are fragile (especially on Windows), and `wry` is not pure Rust (WebView2 / WKWebView / WebKitGTK).
+
+The design combines **Chrome DevTools Protocol (CDP)** for agent automation with a dual-mode viewport in the Right Pane:
+- **Agent Browser Engine (CDP):**
+  - Launches a dedicated Chromium-based browser instance (Chrome, Edge, Brave, or managed Chromium) using an **isolated per-workspace `--user-data-dir` profile** (never attaching to the user's primary daily browser profile/cookie jar by default) and communicates via **CDP over stdio pipes (`--remote-debugging-pipe`)** rather than an exposed localhost TCP `--remote-debugging-port` wherever supported.
+  - Exposes structured tools to the native agent (and external ACP agents via the Internal MCP Bridge): `browser_open`, `browser_click`, `browser_type`, `browser_scroll`, `browser_screenshot`, `browser_dom_snapshot`, `browser_eval_js`, `browser_console_logs`, and `browser_network_requests`.
+  - Automatically captures uncaught page exceptions, failed HTTP requests, and console errors so agents can verify frontend changes end-to-end (`dev server → browser → console/DOM → fix`).
+- **Dual-Mode GPUI Right-Pane Viewport:**
+  1. **Agent Live View (CDP Screencast Canvas):** Streams live frames from the agent-controlled browser straight into a native GPUI canvas, complete with visual click/cursor overlays, console/network sub-tabs, and a **"Take Control"** button so the user can manually sign in, complete a flow, or inspect an element and hand control back to the agent.
+  2. **Interactive Preview Mode (Native OS WebView via `wry`):** Embeds a lightweight native OS WebView child window synced to the Right Pane's bounds for crisp 60fps local app preview (`localhost:3000`, documentation, Storybooks) with URL bar, viewport presets (Desktop / Tablet / Mobile), reload, and element-picker-to-chat.
+- **Browser Safety:** Respects origin allowlists/denylists, isolates browser profiles per workspace (or ephemeral incognito profiles), and routes sensitive actions (e.g., navigating outside `localhost` or submitting external forms) through the Unified Permission Broker.
+
+### 5.7 Unified `@` Mention & Workspace Context Engine
+Typing `@` anywhere in the **Main Chat** or **Side Chat** composer (in both GPUI and `ratatui` TUI) opens a single fast fuzzy-search palette scoped to the **active thread's selected workspace/worktree**—unifying local repository context with connected external plugins:
+
+- **Local Workspace & Repo Mentions (Instant, `.gitignore`-Aware Index):**
+  - **`@file` (Direct Fuzzy File Search):** Typing `@composer` or `@src/llm` immediately matches files in the active workspace/worktree (powered by `ignore` + fast fuzzy matcher like `nucleo-matcher`, ranked by git recency and open tabs).
+  - **Line-Range Mentions (`@path/to/file.rs:42-95`):** Attach an exact slice of a file (or select lines in the Right Pane Code Viewer and press a shortcut to drop a `@file:L42-L95` pill straight into Main Chat or Side Chat).
+  - **`@folder` (`@crates/harness-agents/`):** Attaches a compact directory tree & `tree-sitter` outline of all files inside that folder without blowing up the context window.
+  - **`@symbol` (`@symbol:AgentLoop`):** Fuzzy-searches the `tree-sitter` AST symbol index across the repo to attach a specific struct, trait, function, or class definition directly.
+  - **Git Mentions:** `@git-diff` (working tree changes), `@git-staged`, `@git-branch` (diff against `main`), and `@commit:<sha>` (fuzzy commit picker).
+  - **Live Environment Mentions:** `@terminal` (recent PTY output/errors), `@diagnostics` (current LSP compiler/type errors), `@browser` (active Right-Pane page DOM, console errors, or screenshot), and `@thread` (reference a summary from another session).
+- **Connected Plugin Mentions:** `@github`, `@figma`, `@gdrive`, `@linear`, `@notion`, `@slack`, etc. (detailed in §10.3) appear in the exact same `@` menu so there is one unified mental model.
+- **Smart Context Pills & Token Guardrails:**
+  - Each resolved mention renders as a clickable pill (with language/source icon and estimated token badge, e.g., `composer.rs · 1.4k`).
+  - Supports **One-Turn Attach** (default) vs. **Pin to Session** (persists across auto-compaction).
+  - Large files/folders automatically degrade gracefully (e.g., passing line-numbered excerpts or AST outlines + full path so the agent can read remaining lines on demand), and mentions also work cleanly when dispatching to external ACP agents (serialized as relative workspace paths or structured context blocks).
+
+---
+
+## 6. Workspace Isolation, Diffs & Time-Travel Checkpoints
+
+### 6.1 Shadow Git Checkpoints
+- Maintains a hidden shadow Git repository per workspace (stored under `~/.local/state/harness/shadows/<workspace-hash>/`, never touching the project's real `.git/` history or staging area). Driven via system `git` (`GIT_DIR=<shadow>` + `GIT_WORK_TREE=<workspace>`) rather than `libgit2`/`gix` to avoid Windows CRLF, symlink, and index-lock quirks.
+- **Secret Exclusion & State Protection:** Shadow staging explicitly excludes protected secret globs (`.env*`, `*.pem`, `*.key`, credentials files) and `.harnessignore` patterns so local secrets are never permanently committed into shadow history. All paths under `~/.local/state/harness/` (`shadows/`, `harness.db`, IPC state) are hardcoded onto the global read/write deny list for agent file/search tools.
+- **Granularity (D8):** Before every agent turn, the daemon snapshots the working tree into a shadow commit linked to the conversation's `turn_id`. In non-sandboxed modes, an **additional snapshot is taken before every shell command**, since shell commands can mutate files outside the edit tools' view. Snapshots are deduplicated (no-op when the tree is unchanged).
+- **Backend-Agnostic:** Snapshots apply equally to Claude Code, Codex, and ACP agents—adapters emit turn-start and tool-call events that trigger snapshots, so checkpoints never depend on a backend's own undo features.
+- **1-Click Time Travel:** Rewinding to any prior turn restores both the conversation state **and** the exact filesystem state (with an automatic safety snapshot taken right before rewinding so even a rewind can be undone).
+- **Rewind Semantics per Backend (D7):**
+  - **Native agent:** the conversation is truncated to the target turn and the filesystem is restored—an exact rewind.
+  - **External CLIs (Claude Code, Codex, ACP):** each CLI owns its own transcript. Rewind restores the filesystem, marks later harness events as `superseded`, and starts a **new or forked CLI session** (using the CLI's native fork/resume where supported) seeded with a generated summary of the conversation up to the target turn. The harness event log remains the source of truth for what the UI displays.
+
+### 6.2 Smart Git Worktrees
+- **Default Policy:**
+  - **Read-only agents** (researchers, code reviewers, planners) share the primary workspace with zero overhead.
+  - **Parallel writing agents** automatically receive an isolated `git worktree` under `.harness/worktrees/<agent-id>` on a dedicated branch (`harness/<session>/<agent>`).
+- **Interactive Hunk-by-Hunk Diff Review:**
+  - Computes unified diffs between a worktree branch and the base branch.
+  - Users can inspect diffs side-by-side, accept or reject **individual hunks**, and apply/merge accepted changes back into the primary workspace cleanly.
+
+---
+
+## 7. Multi-Agent Orchestration
+
+Unifying your native Rust engine and your external subscribed CLIs behind one trait, one Permission Broker, and one event log.
+
+### 7.1 Unified `AgentBackend` Trait & Adapters (`harness-agents`)
+Every agent—native or external—conforms to the same internal Rust trait (`start_session`, `resume_session`, `fork_session`, `send_prompt`, `cancel`, `respond_permission`, `stream_events`, `capabilities`). ACP is **not** the universal wire; it is one adapter among several (D4). Each adapter normalizes its backend's stream into harness events (text/thinking deltas, tool calls, permission requests, usage, rate-limit signals, session ids).
+
+- **Native Rust Agent:** Runs in-process inside `harness-core` as a first-class peer.
+- **Claude Code Adapter (bespoke Rust):** Spawns the official `claude` binary with `--input-format stream-json --output-format stream-json` (headless/print mode), parses the event stream, resumes sessions by id, and routes permission prompts to the harness broker via `--permission-prompt-tool` pointing at the Internal MCP Bridge.
+- **Codex Adapter (bespoke Rust):** Drives `codex app-server` over JSON-RPC (threads/turns, streamed items, approval requests, token usage, and rate-limit snapshots), answering approval requests from the harness broker.
+- **Generic ACP Adapter:** For Gemini CLI, OpenCode, and any ACP-compliant binary (via the `agent-client-protocol` Rust crate).
+- **Adapter Contract Tests & Fail-Closed Handshake:** Each bespoke adapter ships recorded transcript fixtures and a CI job that runs against pinned CLI versions. On startup, the adapter verifies that its permission-interception hook (e.g., Claude Code `--permission-prompt-tool` round-trip or Codex `app-server` approval channel) is active; if an unverified CLI update alters or breaks permission routing, the backend **fails closed** (refusing `Auto-Workspace`/unattended execution and surfacing an explicit warning) rather than running unbrokered.
+- **Optional Spin-off:** The Claude Code and Codex adapters may later be published as standalone ACP binaries for other tools.
+- **Generic Custom ACP Registry:** Users can register any future ACP-compliant binary in `config.toml` (`command`, `args`, `env`, `capabilities`).
+- **Subscription & Provider Health Monitor:**
+  - Periodically checks (and tracks on-demand) whether each CLI is installed, authenticated, active, or currently rate-limited—surfaced cleanly in the GPUI sidebar and TUI status bar so you know which subscriptions are ready to dispatch.
+
+### 7.2 Collaboration Topologies
+1. **Hierarchical Delegation (Parent → Child):**
+   - Any lead agent (your Native Rust agent, or an external ACP agent via the Internal MCP Bridge) can spawn a child subagent targeting a specific provider/model (e.g., Native/Claude plans → delegates implementation to Codex CLI → delegates security review to Gemini CLI).
+   - Child runs in its own clean context window (and isolated worktree if writing) and returns a structured summary + diff reference to the parent.
+2. **Background Task Queue:**
+   - Queue prompts (`harness queue add`, TUI/GPUI queue panel) that run unattended against a chosen backend, with native notifications on completion, failure, or permission requests.
+   - **Per-task configuration (D15):** isolation (`worktree` default, or `local`), autonomy mode, backend (or `auto` routing), verification gate, and max concurrency. Permission requests **park** the task and notify instead of blocking others.
+   - Completed tasks land as reviewable worktree diffs (§6.2) rather than auto-merging.
+3. **Mid-Session Backend Handoff:**
+   - `SwitchBackend` moves a live session to another backend (e.g., Claude Code hits a rate limit → continue on Codex). The harness generates a structured **handoff bundle** (goal, recent user turns, files touched, `git diff --stat`, current plan/todos, last assistant message) and seeds a fresh session on the target backend in the same workspace/worktree.
+   - **Zero-LLM Default:** The structured handoff bundle is assembled deterministically from the harness event log + Git state with zero extra API calls (crucial when the user has no direct API key configured or is rate-limited), with optional fast-model polishing when a native API key is available.
+   - Handoffs are recorded as events so the timeline shows exactly where a session changed hands.
+4. **Cross-Agent Review:**
+   - Before merge (or on demand), send an agent's diff to a **different provider** for review. Configurable as manual, or automatic as a `pre_merge` gate.
+   - Review findings render as inline comments on the hunk review UI; the author agent can be asked to address them in one click.
+5. **Rate-Limit-Aware Routing (Best-Effort, D14):**
+   - Adapters parse rate-limit signals reactively (Codex `app-server` rate-limit snapshots; Claude Code limit errors/messages; HTTP 429s for native providers) and record the reset time.
+   - Rate-limited backends show a countdown in the status bar; `auto` routing and queued tasks skip them and fall back along a user-defined order. No predictive quota modeling.
+
+> **Non-goal (D11):** Swarm / shared message board topologies are cut from v1. Delegation + task queue cover the target workflows; swarms may be revisited later.
+
+### 7.3 Internal MCP Bridge
+When `harness-daemon` spawns an external agent (Claude Code, Codex, or ACP), it automatically injects a connection to the daemon's **Internal MCP Bridge**, exposing:
+- `harness_spawn_agent` / `harness_message_agent` (cross-provider delegation)
+- `harness_repo_map` / `harness_lsp_diagnostics` (gives external agents your Rust AST/LSP superpowers!)
+- `harness_permission_prompt` (the permission-prompt tool used by the Claude Code adapter to route approvals to the broker)
+- *(Phase 5)* `harness_browser_*` (lets external agents inspect localhost previews, read console errors, and take screenshots!)
+- `harness_plugin_*` (optionally shares connected Plugins—Figma, GitHub, Google Workspace, Linear, etc.—with external ACP agents when enabled by the user)
+- `harness_memory_search` / `harness_memory_save` (shared cross-agent project memory)
+
+#### Bridge Capability Tokens & Monotonic Privilege Attenuation (D18)
+- **Per-Agent Scoped Auth:** Every spawned external agent connects to the Internal MCP Bridge over a private `stdio`/named-pipe channel or presents a one-time cryptographic bearer token bound to its `agent_id`, `session_id`, `worktree_path`, `autonomy_mode`, and enabled plugin subset. Unauthenticated localhost processes (and browser SSRF requests) cannot invoke bridge tools.
+- **No Delegation Escalation:** `harness_spawn_agent` and `harness_message_agent` enforce **monotonic privilege attenuation** (`child_permissions ⊆ parent_permissions`). A `Plan` (read-only) or `Cross-Review` agent cannot spawn a writing child (`Auto-Workspace` / `YOLO`), widen command allowlists, access plugins disabled on the parent, or write to `global` memory.
+
+### 7.4 ACP Server Mode
+Running `harness acp-serve` exposes your native Rust harness as a standard **ACP Server** over JSON-RPC `stdio`, allowing editors like **Zed** or **JetBrains** (or other orchestrators) to drive your Rust agent natively.
+
+---
+
+## 8. Safety, Permissions, Hooks & OS Sandboxing
+
+### 8.1 Unified Permission Broker & Workspace Trust
+All tool calls—whether from the Native Rust agent, an MCP server, or an external CLI/ACP agent—route through a single policy engine before reaching the UI:
+
+| Mode | In-Workspace Reads / Search *(non-protected)* | Protected / Out-of-Workspace Reads | File Edits (In Workspace) | Control-File Edits (`.git/`, `.harness/`, etc.) | Shell Commands | External / Destructive Actions |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Plan** | Auto-allow | Ask user (or Denied for secrets) | Denied (strict read-only) | Denied | Denied | Denied |
+| **Supervised** | Auto-allow | Ask user | Ask user | Ask user | Ask user | Ask user |
+| **Auto-Workspace** | Auto-allow | Ask user | Auto-allow (inside workspace/worktree) | **Ask user (immutable by default)** | Allowlisted only; else Ask | Ask user |
+| **YOLO** | Auto-allow | Ask user (for global secrets/state) | Auto-allow | **Ask user** | Auto-allow (unless denylisted) | Ask (configurable) |
+
+- **Canonical Path & Symlink/Junction Enforcement:** All filesystem reads, searches (`ripgrep`, `@file`, `tree-sitter`), and edits resolve final canonical handles (`GetFinalPathNameByHandleW` on Windows / `openat` + `canonicalize` on Unix) at access time so unprivileged Windows directory junctions (`mklink /J`) or Git symlinks inside a repo cannot escape the workspace root or suffer TOCTOU swaps.
+- **Hard-Protected Control & Secret Paths:**
+  - **Immutable Control Paths:** `.git/**` (including `.git/hooks` and `.git/config`), `.harness/**` (`config.toml`, `hooks.toml`), `.claude/**`, `.agents/**`, and `.mcp.json` are write-protected even in `Auto-Workspace` and `YOLO` modes so an agent cannot convert a file-edit grant into RCE by modifying hooks, MCP servers, or Git config.
+  - **Protected Secret & State Globs:** `.env*`, `~/.ssh/**`, `~/.aws/**`, cloud credential stores, and `~/.local/state/harness/**` (`harness.db`, `shadows/`) block **both auto-reads and writes** across all modes, mitigating indirect prompt-injection exfiltration when untrusted `@github`/`@slack`/web content is in context.
+- **Workspace Trust & Monotonic Project Configs (D19):**
+  - Opening a new or modified repository starts in **Untrusted Workspace** state (`Plan` / safe inspection only): repo-local executable configs (`<repo>/.harness/config.toml` LSP binary overrides, project `stdio` MCP servers, custom ACP binaries, and `.harness/hooks.toml` commands) are **inert** until the user explicitly grants Workspace Trust, pinning the SHA-256 hash of those config files (any later modification re-prompts).
+  - **Monotonic Policy Merge:** Project-level `.harness/config.toml` can *tighten* permissions (add denylists, add protected globs, lower default autonomy), never *loosen* global security policy (cannot silently elevate to `Auto-Workspace`/`YOLO` or inject auto-approved shell allowlists without explicit user confirmation).
+- **Authoritative for External Agents (D6):** Claude Code, Codex, and ACP agents are launched in their own "ask" permission modes, and every prompt is routed to the broker (Claude Code via `--permission-prompt-tool` → Internal MCP Bridge; Codex via `app-server` approval requests; ACP via `session/request_permission`). The broker applies the same mode table and lists, then either auto-answers or surfaces a unified approval card. Backends are never launched in their own bypass/YOLO modes by default.
+- **Audit Log (with Secret Redaction):** Every decision (auto or manual) is recorded with backend, tool, redacted arguments, and rule matched.
+
+### 8.2 Deterministic Lifecycle Hooks
+Configured in `.harness/hooks.toml` (active only in **Trusted Workspaces** with hash-pinned approval) or `~/.config/harness/hooks.toml`:
+- `pre_tool`: Inspect or block a tool call before execution (e.g., block `git push --force` or edits to locked files).
+- `post_edit`: Triggered after file modifications (e.g., auto-run `cargo fmt`, `prettier`, or fast linters).
+- `pre_merge`: Run checks before merging an agent's Git worktree into the main workspace.
+- `on_stop`: **Verification gate**—run a configured command (e.g., `cargo check` or unit tests); if it fails, feed the failure back into the agent loop so it cannot declare the task complete until green.
+
+### 8.3 OS-Level Process-Tree Sandboxing (Baseline in Phase 3, Hardened in Phase 5)
+Cross-platform `SandboxRunner` abstraction wrapping **both** native PTY shell commands **and** external CLI backend / `stdio` MCP server process trees (D20), closing the gap where regex command allowlists or cooperative external CLI prompts could be bypassed:
+- **Windows:** Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + process/memory quotas) paired with Restricted Tokens / filesystem write-ACL & AppContainer-style capability profiles (scoping writes to the active workspace/worktree + `%TEMP%` while keeping standard dev toolchains like `git` and `cargo` functional; Windows Filtering Platform / firewall rules or proxy gating for optional network blocking).
+- **macOS:** Seatbelt (`sandbox-exec` profile restricting write paths to workspace/worktree + temp dirs, blocking protected home-dir credential paths, and gating network).
+- **Linux:** Landlock LSM + `bubblewrap` / `seccomp` user/mount/network namespaces.
+
+---
+
+## 9. Frontend Specifications
+
+### 9.1 GPUI Desktop App (`harness-gui`)
+Built in pure Rust with `gpui` for 120fps scrolling, instant startup, and native GPU-accelerated rendering—defaulting to a **clean solid theme surface** (Light or Dark) with an optional **Frosted Background** surface mode (native OS vibrancy/Mica/Acrylic blur via GPUI `WindowBackgroundAppearance::Blurred`, or a custom frosted wallpaper with adjustable blur/tint opacity) supported in both Light and Dark themes.
+
+#### Top Chrome & Collapsible 3-Pane Mission Control
+- **Minimal Top Titlebar:**
+  - **Left:** `[Left Pane Toggle]` · `←` `→` thread history navigation · `+` New Thread · `🔍` **Thread Search** (opens instant full-text & fuzzy thread search across titles, workspaces, branches, and past messages via SQLite FTS5) · active session title with provider badge and subtle `workspace @ device-hostname` slug (e.g., `harness @ personal-metal`).
+  - **Right:** `[Right Pane Toggle]` (symmetrical top-left & top-right sliding pane triggers).
+- **Minimalist Focus Mode:** Both Left and Right panes slide out smoothly on demand; with both collapsed, the app defaults to an ultra-clean centered reading/composer canvas.
+
+```text
+┌───────────────────┬───────────────────────────────────────┬─────────────────────────────────┐
+│  LEFT PANE        │  [◧] ← → + 🔍 Session Title repo@host │                       [◨]       │
+│  (Slide-in)       ├───────────────────────────────────────┼─────────────────────────────────┤
+│  • Workspaces     │  Centered Reading Column (~720px)     │  RIGHT PANE (Slide-in)          │
+│  • Threads        │   • User Pill Bubble (right-aligned)  │  Tabs:                          │
+│  • Active Tasks   │   • Collapsible Activity Tree         │  [Side Chat] [Diffs] [Files]    │
+│    & Subagents    │     > Ran 1 cmd · read 5 files        │  [Worktrees] [Checkpoints]      │
+│  • Provider / ACP │   • Smooth 120fps Streaming Markdown  │  [Terminal] [Browser (Ph. 5)]   │
+│    Health Badges  │   • Inline Permission Approval Cards  │                                 │
+│  • Settings ⚙     │   • Task Queue · Subagents View       │  • Side Chat (Quick Ask + Pin)  │
+│                   │  ───────────────────────────────────  │  • Split/Hunk Diff Review       │
+│                   │  [ Do anything...   ✦ Model · High ·  │  • File Tree & Code Viewer      │
+│                   │                     200K  📎  (●)   ] │  • Checkpoints & Embedded PTY   │
+│                   │  📁 Local checkout   ⎇ main      ◔    │  • Browser Live View (Phase 5)  │
+└───────────────────┴───────────────────────────────────────┴─────────────────────────────────┘
+```
+
+#### Centered Initial New-Chat State (Zero-Clutter Launch)
+When starting a fresh session (before the first message is sent), the center canvas presents a vertically & horizontally centered launchpad (`max-width: ~720px`):
+```text
+                    📁 comet  @ personal-metal
+        ┌───────────────────────────────────────────────────┐
+        │ Do anything...         ✦ Model · High · 200K 📎 ⬆ │
+        └───────────────────────────────────────────────────┘
+          📁 Local checkout   ⎇ main                    ◔
+```
+- **Workspace & Device Header:** Shows the active folder/repo name alongside the dimmed host device slug (`@ <hostname>`, extensible to remote daemon/SSH hosts later).
+- **Inline Composer Controls:** `@` mention autocomplete (`@files`, `@plugins`), `/` slash commands, inline **Provider + Model + Reasoning Mode + Context Window** selector pill (e.g., `Claude Opus · High · 200K` or an ACP backend badge), attachment clip, and circular Send/Stop button.
+- **Subtle Composer Footer Strip:**
+  - **Checkout Mode Selector:** `Local checkout` vs. `Worktree` (auto-creates an isolated Git worktree if chosen).
+  - **Git Branch Selector:** Displays the active branch (`main`) with quick branch switching.
+  - **Context Window Gauge Ring (`◔`):** Compact radial ring showing live context utilization (hover for token breakdown, click to `/compact`).
+- **Smooth Dock Transition:** Submitting the first prompt smoothly animates the composer down to the bottom of the center column while transitioning the canvas into the live conversation stream.
+
+#### Signature Streaming Text & Collapsible Tool Activity Tree
+- **120fps Incremental Streaming Reveal:**
+  - Tokens stream into a clean, generous reading column with live incremental Markdown parsing (headings, bold lead-ins, accent-colored numbered lists, inline code, syntax-highlighted code blocks) so formatting settles in real time with zero layout jitter.
+  - Newly arrived trailing text runs use a subtle per-span GPU alpha reveal (~120–180ms ease-in) so the stream feels fluid and calm rather than choppy line jumps.
+  - A subtle live status indicator (`✦ Thinking... 5s` / `Pondering... 10s`) sits beneath active output with an elapsed timer and disappears cleanly upon completion.
+- **Auto-Folding Activity Tree (Tool Grouping):**
+  - While tools execute, they stream live inside a hairline tree-indented group (`├` / `└`) with a dynamic summary header (e.g., `v Ran 1 command · read 5 files · searched 1 time`):
+    - **`Read` rows:** Soft pill badge with language/file-type icon (`composer.rs`, `shell.rs`)—clickable to open directly in the Right Pane File Viewer.
+    - **`Search` rows:** Magnifying glass + query pattern & scope.
+    - **`Run` rows:** Terminal icon + exact command (expandable to inspect live output).
+    - **`Plugin` / `Browser` / `Subagent` rows:** Uniformly styled pills for `@figma`, `@github`, CDP actions, and delegated ACP subagents.
+  - **Auto-Fold on Response:** As soon as the agent finishes its tool batch and begins writing its answer, the tree **automatically collapses** into a single crisp disclosure row (`> Ran 1 command · read 5 files · searched 1 time`), keeping the conversation spotless while staying one click away to inspect.
+
+- **Keyboard-First Command Palette (`Ctrl/Cmd+K`):** Quick-switch sessions, open Side Chat with selected text, open a URL in the Browser tab, spawn an ACP agent, toggle autonomy mode, rewind a checkpoint, open Settings (`Ctrl/Cmd+,`), or jump to any file/diff.
+
+### 9.2 Interactive TUI (`harness-tui`) & Headless CLI (`harness-cli`)
+- **Daily-Driver TUI (`ratatui`) — the Phase 1 product and the project's wedge (D2):**
+  - Target budgets: fast attach to a running daemon (sub-100ms), input latency under one frame, flicker-free streaming on Windows Terminal / ConPTY.
+  - Full functional parity with the core workflows: streaming chat, syntax-highlighted diffs, Side Chat split/popup, inline permission prompts, task queue/subagent status drawer, rate-limit countdowns, checkpoint rewind, Settings screen, and Vim-style navigation (`j/k`, `Ctrl+d/u`, leader keys).
+  - Connects to the same `harness-daemon` so you can watch or steer an agent you kicked off in GPUI (and vice versa).
+- **Headless CLI Mode:**
+  - `harness run "fix failing tests in crate X" --agent native --mode auto-workspace --json`
+  - Supports piping stdin (`git diff | harness run "review this"`), exit codes tied to verification gates, and scriptable automation.
+  - Background queue: `harness queue add "..." --agent codex --isolation worktree --mode auto-workspace`, `harness queue ls`, `harness queue cancel <id>`.
+
+---
+
+## 10. Settings & Skills Manager Architecture
+
+Settings are accessible via `Ctrl/Cmd+,` (GPUI full settings view or TUI settings modal), persisted cleanly to `~/.config/harness/config.toml` (global) and `<repo>/.harness/config.toml` (project overrides), with **instant hot-reload** broadcast from `harness-daemon` to all attached clients.
+
+### 10.1 Settings Sections
+
+| Section | What You Can Configure & Inspect |
+| :--- | :--- |
+| **1. Profile & Activity** | Personal developer activity dashboard: **GitHub-style 90-day daily token heatmap**, total token breakdown per agent backend & per model, and lifetime/90-day counters for **Skill calls**, **Subagent calls**, and **MCP calls** (detailed in §10.4 below). |
+| **2. General** | Startup behavior (auto-spawn daemon, restore last workspace, idle shutdown timeout), default shell, default new-session workspace behavior, diff style (split vs. unified), auto-update channel, diagnostics/log level. |
+| **3. Appearance & Themes** | **Mode:** Light / Dark / System + custom TOML themes. **Window Surface:** Solid (default) vs. **Frosted Glass** (works in both Light & Dark mode—using native OS vibrancy/Mica/Acrylic blur via GPUI `WindowBackgroundAppearance::Blurred`, or an optional custom frosted background image with blur radius & tint opacity sliders). Plus accent color picker, separate font family & size controls (UI, code/diff monospace, terminal), syntax highlighting theme, UI density (Compact / Comfortable), default pane layout & slide-over behavior, and reduced-motion toggle. |
+| **4. Notifications & Sounds** | Native OS notifications (`notify-rust`) per trigger: agent finished, permission requested, queued task finished/parked, cross-review completed, verification gate failed, rate-limit hit; optional subtle audio chimes; focus-aware suppression (mute when window is active); Do Not Disturb schedule. |
+| **5. Models & Providers** | API key management backed by **OS Keychain** (`keyring` crate—never written in plaintext to `config.toml`), default model per role (**Main Agent**, **Side Chat / Quick Ask**, **Compaction / Summarizer**, **Commit Messages**), reasoning effort defaults, prompt caching toggle, custom base URLs / proxy settings. |
+| **6. Agents & Subscriptions** | Enable/disable backends (Claude Code & Codex via Rust adapters with binary path + verified-version check; Gemini CLI, OpenCode & custom via ACP), rate-limit fallback order, default cross-review provider, task queue concurrency, register custom ACP binaries (`command`, `args`, `env`), live auth & health check button, subscription rate-limit status, default isolation mode (Shared vs. Worktree), default delegation preferences. |
+| **7. Skills Hub (Manager)** | Full visual manager for installed skills (detailed in §10.2 below). |
+| **8. Plugins & Connections** | Connect external accounts (Figma, Google Workspace, GitHub, Linear, Notion, Slack, etc.), manage OAuth/multi-account labels, configure `@` mention providers, and install/toggle plugin bundles (detailed in §10.3 below). |
+| **9. MCP Servers** | Add/edit/remove custom external MCP servers (`stdio` or Streamable HTTP), live connection indicator, inspect every tool/resource each server exposes, per-tool auto-approve vs. ask overrides, toggle which capabilities are exposed on the **Internal MCP Bridge**. |
+| **10. Permissions, Safety & Sandbox** | Default autonomy mode (`Plan` / `Supervised` / `Auto-Workspace` / `YOLO`), visual editor for global & project command allowlists/denylists, protected file globs (`.env*`, `~/.ssh/**`), OS sandbox policy (restrict writes to workspace, toggle shell network access), recent permission audit log. |
+| **11. Hooks & Verification Gates** | Visual editor for `pre_tool`, `post_edit`, `pre_merge`, and `on_stop` hooks—enable/disable switches, timeout settings, "Test Hook" button, and live stdout/stderr history from recent runs. |
+| **12. Context, Memory & LSP** | Auto-compaction trigger threshold (e.g., 80% context window), default auto-pinned files/rules, `AGENTS.md`/`CLAUDE.md` discovery toggle, **Memory Browser** (search, edit, delete persistent global & workspace facts), LSP language server paths & diagnostic wait timeout. |
+| **13. Browser & Preview** *(Phase 5)* | Detected Chromium/Chrome/Edge/Brave binary selector, default viewport preset (Desktop/Mobile), headless vs. interactive mode, allowed/blocked origin rules, auto-attach console errors toggle, clear ephemeral browser profile cache. |
+| **14. Usage, Quotas & Billing** | Cost & budget controls: soft spend alerts & daily/monthly caps, prompt-cache hit rate & dollars saved, per-workspace cost export (CSV/JSON), and external ACP CLI rate-limit activity log. |
+| **15. Keybindings & Shortcuts** | Preset selector (Standard, Vim-first, Emacs-friendly), searchable shortcut table covering both GPUI and TUI (pane toggles, Side Chat, Command Palette, approvals, checkpoint rewind), custom binding overrides with conflict detection. |
+| **16. Data, Storage & Backup** | Disk usage breakdown (SQLite DB, shadow Git repos, active worktrees, browser cache), shadow checkpoint retention policy (max days / max GB), one-click orphan worktree cleanup, export/import settings & session transcripts (JSON/Markdown). |
+
+### 10.2 Skills Hub (Built into Settings & Command Palette)
+A dedicated **Skills Hub** that makes managing reusable agent workflows effortless and interoperable across tools:
+- **Multi-Source Discovery:** Automatically indexes skills from:
+  - Global Harness skills (`~/.config/harness/skills/*/SKILL.md`)
+  - Project skills (`<repo>/.harness/skills/*/SKILL.md`)
+  - Interoperable directories (`.agents/skills/`, `.claude/skills/`, custom paths) so existing skills work immediately with zero migration.
+- **Rich Inspection & Editing:**
+  - Card/list view showing skill name, scope badge (`Global` / `Project` / `External`), trigger description, estimated token footprint, and enabled/disabled switch (global or per-workspace).
+  - Built-in split **SKILL.md viewer/editor** with YAML frontmatter validation and live preview of bundled scripts/references.
+- **Install, Create & Share:**
+  - **"New Skill" wizard** generating a clean `SKILL.md` scaffold.
+  - **Import from Git URL or Local Folder** (clones/copies and pins version/commit with one-click update check).
+- **Session Telemetry:** Shows which skills were actually triggered and loaded inside any session, helping you prune noisy skills and tune trigger descriptions.
+
+### 10.3 Plugins, Connections & `@` Mentionable Context (`harness-plugins`)
+A unified **Plugins & Connections** system lets users connect external services once and pull them straight into any chat—both **Main Chat** and **Side Chat**—using `@` mentions.
+
+#### How a Plugin Works
+> **Decision (D10):** A plugin is an **MCP server + `@`-mention provider + optional skills/commands**. There are no bespoke native Rust API connectors in v1; they remain on the backburner for services where MCP proves inadequate.
+
+Each plugin is defined by a lightweight `plugin.toml` bundle (built-in preset or user-installed from a Git URL / local path) combining up to 4 capabilities:
+1. **Authentication & Multi-Account Support:** Implements **MCP's standard OAuth 2.1 / PKCE client flow** (localhost loopback `127.0.0.1`) for remote Streamable HTTP MCP servers—plus PAT/API key support for `stdio` MCP servers—persisted securely in the **OS Keychain** (`keyring`). One standard auth implementation covers GitHub, Linear, Figma, Sentry, Notion, etc., with multi-account labels (e.g., `work`, `personal`).
+2. **Tool & Resource Backend:** Backed by a managed MCP server (`stdio` / Streamable HTTP, using MCP's OAuth flow for remote servers), automatically governed by the Unified Permission Broker (e.g., default **Read-Only** vs. **Ask Before Write** when posting a Slack message or creating a PR).
+3. **`@` Mention Provider (Live Composer Autocomplete):**
+   - Typing `@` in the GPUI or TUI composer opens a unified picker showing local context (`@file`, `@folder`, `@symbol`, `@git-diff`) **alongside every connected plugin**.
+   - Selecting a plugin (e.g., `@figma`, `@github`, `@gdrive`, `@linear`) switches into live fuzzy search against that service (e.g., `@github:pr/142`, `@figma:Checkout-Modal`, `@gdrive:Architecture-Doc`, `@linear:ENG-204`).
+   - Picking an item attaches a compact, structured context pill to the prompt (fetched & bounded in tokens, or passed as an addressable URI so the agent can drill deeper via tools).
+   - You can also `@mention` a plugin broadly (e.g., `"@figma turn this frame into GPUI components and open a draft @github PR"`) to explicitly activate that plugin's tools and skills for the turn.
+4. **Optional Bundled Skills & Slash Commands:** A plugin can ship its own `SKILL.md` best practices and `/commands`, and users can toggle whether external ACP agents (Claude Code, Codex, Gemini CLI) can access that plugin through the **Internal MCP Bridge**.
+
+#### Curated Starter Catalog (MCP-Backed Presets)
+Each entry is a preset `plugin.toml` pointing at the vendor's official MCP server where one exists (remote Streamable HTTP with OAuth preferred, otherwise `stdio`), plus a mention provider. Entries without a solid official MCP server are lower priority.
+
+| Category | Plugin | `@` Mention(s) | What It Pulls & Does in Chat |
+| :--- | :--- | :--- | :--- |
+| **Code & Issues** | **GitHub** | `@github` | Search/attach PRs, issues, review comments, CI workflow logs; create branches, PRs, and reviews. |
+| **Code & Issues** | **Linear** | `@linear` | Attach issues, cycles, and project specs (`@linear:ENG-123`); update statuses and post progress comments. |
+| **Code & Issues** | **Jira** | `@jira` | Pull ticket descriptions, acceptance criteria, and sprint context; transition issues and log comments. |
+| **Design & Docs** | **Figma** | `@figma` | Pull design files, frames/nodes, layout/CSS tokens, and visual snapshots for pixel-accurate UI builds. |
+| **Design & Docs** | **Google Workspace** | `@gdrive`, `@gdocs`, `@gsheets`, `@gmail`, `@gcal` | Single Google OAuth connection with per-app toggles: search Drive files, read Docs/Sheets specs, pull email threads, check Calendar context. |
+| **Design & Docs** | **Notion** | `@notion` | Search and attach wiki pages, product specs, and database rows; append or update engineering docs. |
+| **Communication** | **Slack** | `@slack` | Pull channel discussions, bug report threads, and pasted stack traces; draft/send status updates (approval-gated). |
+| **Communication** | **Discord** | `@discord` | Pull dev server threads, community bug reports, and release channels. |
+| **Cloud & Infra** | **Vercel** | `@vercel` | Inspect deployments, build/runtime error logs, preview URLs, and project environment configs. |
+| **Cloud & Infra** | **Cloudflare** | `@cloudflare` | Inspect Workers, Pages, D1/KV/R2 bindings, and live deployment logs. |
+| **Databases** | **Supabase** | `@supabase` | Inspect Postgres schemas, RLS policies, migrations, Edge Functions, and query/error logs. |
+| **Observability** | **Sentry** | `@sentry` | Attach live error groups, full stack traces, breadcrumbs, and release regressions directly to debug prompts. |
+
+### 10.4 Profile & Activity Heatmap (Local-First Developer Stats)
+Lives as the top **Profile** section inside Settings (100% locally computed from SQLite—nothing leaves your machine) and renders natively in both GPUI and the `ratatui` TUI:
+
+```text
+  Tokens Used — Last 90 Days (14.8M total · 19-day streak)
+  Mon  ░ ▒ ▓ █ ▒ ░ ▓ █ █ ▒ ▓ ▓ █
+  Wed  ▒ ▓ █ ▓ ░ ▒ █ █ ▓ ▒ ░ █ █       Less ░ ▒ ▓ █ More
+  Fri  ░ ▒ ▒ ▓ ▒ ▓ █ ▓ ▒ ▓ █ ▓ ▒
+
+  ┌──────────────────┐  ┌──────────────────┐  ┌──────────────────┐
+  │  Skill Calls     │  │  Subagent Calls  │  │  MCP Tool Calls  │
+  │     342          │  │      189         │  │     1,204        │
+  └──────────────────┘  └──────────────────┘  └──────────────────┘
+```
+
+- **GitHub-Style 90-Day Token Contribution Heatmap:**
+  - A 7×13 calendar grid (Mon–Sun rows across the past 90 days) colored in 5 intensity levels (adaptive to your active Light/Dark accent theme).
+  - Hovering any square shows a crisp tooltip with **date, total tokens (input / cached / output), top agent/model used, and session count**; clicking a day filters the breakdown below to that day.
+- **Total Token Usage by Agent & Model:**
+  - Toggleable **By Agent Backend** (Native Rust Agent, Claude Code, Codex CLI, Gemini CLI, OpenCode, custom ACP) and **By Model** (`claude-opus`, `gpt-5`, `gemini-pro`, etc.) with horizontal proportion bars, exact token totals, cache hit %, and time-range filter (`7d` / `30d` / `90d` / `All Time`).
+  - **Graceful ACP Fallback:** Native providers, Claude Code (`stream-json`), and Codex (`app-server`) report exact token counts; for generic ACP backends that omit token usage, the ledger records `turn_count` (and marks tokens as nullable/estimated) so activity still appears cleanly on the 90-day heatmap.
+- **Harness Invocation Counters (with Drill-Downs):**
+  - **Skill Calls:** Total skill activations + top most-used skills.
+  - **Subagent Calls:** Total delegated subagent spawns & queued tasks + breakdown by target backend.
+  - **MCP Calls:** Total MCP tool invocations + breakdown across external MCP servers, connected Plugins (`@figma`, `@github`, etc.), and the Internal MCP Bridge.
+
+---
+
+## 11. Configuration & Data Model
+
+### 11.1 Configuration Hierarchy
+1. Global: `~/.config/harness/config.toml` (providers, ACP registry presets, global hooks, UI theme/keybinds, global allowlists, browser & notification prefs)
+2. Project: `<repo>/.harness/config.toml` (monotonic safety rules; executable fields such as project LSP overrides, verification gates/hooks, and project `stdio` MCP servers require hash-pinned **Workspace Trust**)
+3. Secrets: OS Keychain via `keyring` (API keys, MCP auth tokens, UI control token fallback); `harness.db` stored with `0600`/per-user SID file ACLs and automatic high-entropy token/secret-pattern scrubbing on persisted `events` and `permission_audit.args_json`
+4. Instructions & Skills: `AGENTS.md`, `CLAUDE.md`, `.harness/skills/*/SKILL.md`, `.agents/skills/*/SKILL.md`
+
+### 11.2 SQLite Schema Overview (`harness.db`)
+- `workspaces` (`id`, `root_path`, `shadow_repo_path`, `trusted`, `trusted_config_sha256`, `trusted_at`, `created_at`)
+- `sessions` (`id`, `workspace_id`, `title`, `autonomy_mode`, `active_backend`, `pinned_context_json`, `created_at`)
+- `events` (`session_id`, `seq`, `agent_id`, `event_type`, `payload_json`, `superseded_by_checkpoint_id`, `created_at`)
+- `side_chats` (`id`, `session_id`, `anchor_context_json`, `model`, `messages_json`, `created_at`)
+- `checkpoints` (`id`, `session_id`, `turn_seq`, `shadow_commit_oid`, `summary`, `created_at`)
+- `agents` (`id`, `session_id`, `parent_agent_id`, `backend_type`, `external_session_id`, `cli_version`, `worktree_path`, `branch_name`, `status`, `rate_limited_until`)
+- `tasks` (`id`, `workspace_id`, `prompt`, `backend`, `isolation`, `autonomy_mode`, `verification_gate`, `status` [`queued` | `running` | `parked` | `done` | `failed` | `cancelled`], `session_id`, `created_at`, `finished_at`)
+- `handoffs` (`id`, `session_id`, `from_agent_id`, `to_agent_id`, `reason`, `summary_md`, `created_at`)
+- `cross_reviews` (`id`, `session_id`, `author_agent_id`, `reviewer_backend`, `diff_ref`, `findings_json`, `status`, `created_at`)
+- `permission_audit` (`id`, `session_id`, `agent_id`, `tool`, `args_json`, `decision`, `rule_matched`, `decided_by`, `created_at`)
+- `memories` (`id`, `scope`, `workspace_id`, `content`, `provenance` [`user` | `verified_turn` | `external_tainted`], `source_session_id`, `updated_at`) + `memories_fts` (FTS5 virtual table)
+- `usage_ledger` (`id`, `session_id`, `workspace_id`, `agent_backend`, `provider`, `model`, `input_tokens` *(nullable)*, `cached_tokens` *(nullable)*, `output_tokens` *(nullable)*, `turn_count`, `cost_usd` *(nullable)*, `day_bucket`, `created_at`)
+- `activity_events` (`id`, `session_id`, `workspace_id`, `kind` [`skill_call` | `subagent_call` | `mcp_call`], `target_name`, `agent_backend`, `day_bucket`, `created_at`)
+- `skills_state` (`skill_id`, `scope`, `workspace_id`, `source_path`, `enabled`, `last_triggered_at`)
+- `plugin_connections` (`plugin_id`, `account_id`, `label`, `auth_kind`, `scopes_json`, `permission_level`, `expose_to_external_agents`, `enabled`, `last_synced_at`)
+
+---
+
+## 12. Phased Implementation Roadmap
+
+> Every phase must leave the TUI usable as a daily driver (D2). Windows CI runs from Phase 0; macOS/Linux CI from Phase 1.
+
+### Phase 0 — Workspace Skeleton & Daemon IPC
+- Move the repo out of OneDrive (D16). Set up the Cargo workspace (`harness-protocol`, `harness-core` stub, `harness-daemon`, `harness-cli`, `harness-tui` stub).
+- Cross-platform local IPC (Windows named pipe with `FILE_FLAG_FIRST_PIPE_INSTANCE` + user-SID DACL first, `0600` Unix socket second) with auto-spawn daemon, `Hello` version + **UI control-token & peer-PID ancestry handshake (D18)**, and typed `ClientCommand` / `ServerEvent` streaming.
+- `--no-daemon` in-process transport implementing the same protocol.
+- SQLite event store (`0600`/user-SID ACLs, `seq` replay on attach) + basic `config.toml` loader + `tracing` logs.
+- **Exit Criteria:** Two TUI clients attach to the same daemon session and mirror a live echo session in lockstep; unauthenticated or child-descendant processes attempting privileged `ClientCommand`s are rejected; the same flow works with `--no-daemon`.
+
+### Phase 1A — First Daily-Driver TUI + Claude Code Adapter + Permission Broker
+- `harness-tui` daily-driver shell: streaming markdown, collapsible tool activity tree, inline permission prompts, session list, backend/model picker, status bar.
+- `harness-agents`: `AgentBackend` trait + **Claude Code adapter** (`stream-json`, session resume, `--permission-prompt-tool`, fail-closed permission handshake) with recorded-transcript contract tests.
+- **Authoritative Permission Broker** (`Plan` / `Supervised` / `Auto-Workspace`), canonical path + symlink/junction checks, hard-protected `.git`/`.harness`/secret globs, secret-redacted audit log, and minimal Internal MCP Bridge (`harness_permission_prompt` with per-agent bearer token).
+- `harness run` headless CLI with `--json` and stdin piping.
+- **Exit Criteria:** You use the TUI daily on this repo driving your Claude Code subscription, with every permission prompt flowing through the broker UI.
+
+### Phase 1B — Native Rust Agent + Codex Adapter
+- `harness-llm` (Anthropic first, then OpenAI, Gemini) + core `harness-tools` (file read, search/replace + diff patch edit with stale-hash protection, in-process ripgrep, ConPTY/PTY shell with scrubbed `HARNESS_*` control env vars).
+- `harness-core` native agent loop + `AGENTS.md`/`CLAUDE.md`/`SKILL.md` loader wired through the same Permission Broker.
+- `harness-agents`: **Codex adapter** (`app-server`, approvals, usage, rate-limit snapshots) with recorded-transcript contract tests.
+- **Exit Criteria:** All three core backends (Native Rust Agent, Claude Code, Codex) run seamlessly as equal peers in the same TUI and headless CLI under one Permission Broker.
+
+### Phase 2 — Safety Net & Code Intelligence
+- **Workspace Trust gate (D19)** with SHA-256 pinning for repo-local `.harness/config.toml` and `.harness/hooks.toml` + monotonic policy merging.
+- Shadow Git checkpoints (per turn + pre-shell in non-sandboxed modes, excluding `.env*`/secret globs) and rewind for all backends (exact for native; filesystem restore + forked/fresh session with summary for external CLIs).
+- `tree-sitter` repo map & symbol search; background `LspManager` injecting diagnostics into edit results (gated on Workspace Trust for custom project LSP paths).
+- Lifecycle hooks (`pre_tool`, `post_edit`, `on_stop` verification gate).
+- Context compaction with pinned context; SQLite FTS5 memory (with `global`-write user confirmation & provenance tagging); usage ledger.
+- Side Chat (fast model routing, promote-to-main).
+- MCP client + plugin manifests (MCP + `@`-mention providers) + local `@file` / `@folder` / `@symbol` / `@git-*` mentions; Skills Hub backend discovery.
+- **Exit Criteria:** Native agent self-corrects compiler errors via LSP on edit; untrusted repos prompt before activating project hooks/MCPs; rewind works for every backend; `on_stop` gates block completion until green; `@github:pr/123` attaches context via an MCP-backed plugin.
+
+### Phase 3 — Multi-Subscription Orchestration & Baseline Process-Tree Sandboxing
+- **Baseline `SandboxRunner` (D20):** filesystem write-scoping to active workspace/worktree + Job Object/process-tree containment wrapping native PTY shells, external CLI backends, and `stdio` MCP servers before unattended tasks run.
+- Smart Git worktrees + hunk-by-hunk diff review and merge.
+- Hierarchical delegation (native or external parent → any backend child), exposed via the Internal MCP Bridge (`harness_spawn_agent`, `harness_message_agent`, repo-map, LSP, memory, plugins) with **per-agent capability tokens and monotonic privilege attenuation**.
+- **Background task queue** with per-task isolation/autonomy/backend, parked-on-permission behavior, and notifications.
+- **Mid-session backend handoff** with generated handoff summaries.
+- **Cross-agent review** (manual or as a `pre_merge` gate) with inline findings on hunks.
+- **Reactive rate-limit detection & fallback routing.**
+- Generic ACP adapter (Gemini CLI, OpenCode, custom) + `harness acp-serve`.
+- **Exit Criteria:** Queue three tasks across three different backends in isolated worktrees under `SandboxRunner`; one hits a rate limit and falls back automatically; each result is cross-reviewed by a different provider; you merge selected hunks from the TUI.
+
+### Phase 4 — GPUI Desktop App
+- `harness-gui` (`gpui` + `gpui-component`) wired to the same daemon.
+- Collapsible 3-pane Mission Control (Left: workspaces/threads/tasks/health; Center: streaming markdown, activity tree, inline approvals, `@` autocomplete; Right: Side Chat, Diffs, Files, Worktrees, Checkpoints, Terminal, Task Queue) + Focus Mode + Command Palette.
+- Full Settings UI (all sections incl. Profile & heatmap, Skills Hub, Plugins, MCP Servers, Usage, keychain API keys, Solid / Frosted surfaces, hot-reload) with TUI settings parity.
+- **Exit Criteria:** GPUI and TUI attached to the same live sessions simultaneously with full parity of core workflows on Windows.
+
+### Phase 5 — Browser, Advanced Sandbox Network Policies & Release
+- `harness-browser` CDP automation (isolated per-workspace `--user-data-dir` over `--remote-debugging-pipe`) + screencast into the GPUI Right Pane (+ "Take Control"); `harness_browser_*` on the Internal MCP Bridge. `wry` preview only if overlay issues are solved.
+- Advanced `SandboxRunner` hardening (fine-grained network allowlists/proxy gating on Windows/macOS/Linux, `seccomp`/AppContainer tightening).
+- Packaging (single binary / installer, auto-update), performance profiling, keybinding & theme polish.
+- *(Backburner)* Native Rust connectors for services where MCP proves inadequate; remote/SSH daemon attach; revisit swarms.
+
+---
+
+## 13. Risks & Open Questions
+
+### 13.1 Key Risks
+| Risk | Impact | Mitigation |
+| :--- | :--- | :--- |
+| **CLI protocol churn** — Claude Code `stream-json` and Codex `app-server` change frequently | Adapters break on CLI updates | Recorded-transcript contract tests, pinned "verified" CLI versions, health monitor warns on unverified versions, tolerant parsing of unknown event types. |
+| **Scope** — native-agent parity *and* multi-backend orchestration *and* two frontends | Nothing reaches daily-driver quality | Strict phase exit criteria; the TUI must stay usable every phase; non-goals list (§1.2) is enforced. |
+| **Native agent quality vs. vendor CLIs** (D3) | Native agent feels worse than Claude Code/Codex | Lean on harness-unique advantages (LSP-on-edit, repo map, checkpoints); benchmark against the same tasks on all backends. |
+| **Subscription vs. API key economics** | Native agent costs real money per token; subscriptions only usable via CLIs | Clear cost display per turn; default heavy work to subscription-backed backends where appropriate. |
+| **Permission routing gaps** — a CLI may perform actions without emitting a prompt | Broker is bypassed | Never launch CLIs in bypass modes; fail-closed permission-hook startup check; pre-shell checkpoints; worktree isolation for writers; Phase 3 baseline `SandboxRunner` wrapping the entire external CLI process tree. |
+| **Prompt injection & untrusted repos** — malicious PRs, issues (`@github`), or repo configs attempt RCE or exfiltration | Secret exfiltration or silent RCE on repo open | Hash-pinned Workspace Trust before loading repo hooks/LSP/MCP; immutable `.git`/`.harness` paths; handle-canonicalized read/write checks blocking `.env*` and out-of-workspace reads; monotonic child delegation tokens; user confirmation for `global` memory writes. |
+| **Rewind fidelity for external CLIs** | Forked session lacks nuance of original context | High-quality summary generation; prefer native fork/resume where the CLI supports it. |
+| **Windows specifics** — ConPTY quirks, long paths, file locking, AV scanning of worktrees | Flaky shell/worktree behavior | Windows-first CI, long-path handling, repo outside OneDrive, retry-on-lock for Git operations. |
+| **GPUI maturity on Windows** | Phase 4 slips | TUI-first plan means the product is usable regardless. |
+
+### 13.2 Open Questions (to refine next)
+- **Native agent tool design:** exact tool set, edit format (search/replace vs. patch default), parallel tool execution rules, and system prompt strategy.
+- **TUI layout & keymap:** pane model, how the activity tree and approvals render in a terminal, leader-key scheme.
+- **Config format:** concrete `config.toml` / `plugin.toml` / `hooks.toml` schemas and project-vs-global merge rules.
+- **Handoff summary polish:** exact deterministic template structure and when to invoke optional fast-model summarization.
+- **Cross-review defaults:** which provider reviews which, and whether review is blocking by default.
+- **Task queue concurrency:** global vs. per-backend limits, and interaction with rate-limit fallback.
+- **Project name:** `harness` is a placeholder (see candidate shortlist in §13.3).
+
+### 13.3 Candidate Project Names (Shortlist for Co-Developer Review)
+All candidates blend letters from **Zafir** and **Eleazar** while staying short, ergonomic as a daily CLI command, and clean as a Rust crate prefix:
+
+| Candidate | CLI / Crate Feel | Vibe / Notes |
+| :--- | :--- | :--- |
+| **`zeal`** | `zeal`, `zeal-core`, `zeal-gui` | Real English word (energy/drive); 4 letters, effortless to type. |
+| **`ezra`** | `ezra`, `ezra-core`, `ezra-gui` | Clean, classic, memorable 4-letter name. |
+| **`zephr`** | `zephr`, `zephr-core`, `zephr-gui` | Stylishly clipped play on *zephyr* (fast, lightweight breeze); fits a 120fps Rust/GPUI tool. |
+| **`zela`** | `zela`, `zela-core`, `zela-gui` | Short, modern, punchy 4-letter blend. |
