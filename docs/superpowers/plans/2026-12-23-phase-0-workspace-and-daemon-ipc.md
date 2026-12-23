@@ -54,7 +54,7 @@
   - `pub async fn write_frame<W, T>(writer: &mut W, value: &T) -> Result<(), ProtocolError>`
   - `pub async fn read_frame<R, T>(reader: &mut R) -> Result<Option<T>, ProtocolError>`
 
-- [ ] **Step 1: Write failing protocol & framing tests**
+- [x] **Step 1: Write failing protocol & framing tests**
 
 In `crates/zeal-protocol/tests/protocol_roundtrip.rs`, write tests:
 - `roundtrip_hello_and_commands`: serializes and deserializes `Hello`, `HelloResponse`, `ClientCommand::CreateSession`, `ClientCommand::SendMessage`, and `EventEnvelope` over an in-memory `tokio::io::duplex` stream using `write_frame` / `read_frame`.
@@ -62,24 +62,24 @@ In `crates/zeal-protocol/tests/protocol_roundtrip.rs`, write tests:
 - `rejects_oversized_frame_without_allocating`: writes a 4-byte big-endian length header of `(MAX_FRAME_BYTES as u32) + 1` to a duplex stream and asserts `read_frame` returns `Err(ProtocolError::FrameTooLarge { .. })`.
 - `clean_eof_and_truncated_frame`: asserts EOF at frame boundary returns `Ok(None)`, while EOF mid-payload returns `Err(ProtocolError::UnexpectedEof)`.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-protocol`
 Expected: FAIL (missing types/functions).
 
-- [ ] **Step 3: Implement protocol types and framing**
+- [x] **Step 3: Implement protocol types and framing**
 
 Implement `crates/zeal-protocol/src/lib.rs` and `crates/zeal-protocol/src/frame.rs`:
 - 4-byte big-endian length prefix (`u32`) followed by UTF-8 JSON payload.
 - Validate `len as usize <= MAX_FRAME_BYTES` *before* allocating the buffer.
 - Derive `Debug, Clone, PartialEq, Eq, Serialize, Deserialize` on all wire types with `#[serde(tag = "type", rename_all = "snake_case")]` on enums.
 
-- [ ] **Step 4: Run tests and clippy**
+- [x] **Step 4: Run tests and clippy**
 
 Run: `cargo test -p zeal-protocol; cargo clippy -p zeal-protocol --all-targets -- -D warnings`
 Expected: PASS (4 tests green, 0 warnings).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-protocol
@@ -108,7 +108,7 @@ git commit -m "feat(protocol): add wire types, privilege classification, and fra
   - `pub fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), CoreError>`
   - `pub fn restrict_path_to_owner(path: &Path) -> Result<(), CoreError>`
 
-- [ ] **Step 1: Write failing config, path, and ACL tests**
+- [x] **Step 1: Write failing config, path, and ACL tests**
 
 In `crates/zeal-core/tests/config_and_paths.rs`, write tests:
 - `missing_config_returns_defaults`: loading from a nonexistent path in a `TempDir` returns `ZealConfig::default()` without error.
@@ -116,22 +116,22 @@ In `crates/zeal-core/tests/config_and_paths.rs`, write tests:
 - `invalid_toml_returns_error_with_path`: malformed TOML returns `Err(CoreError::ConfigParse { path, .. })` containing the file path.
 - `ensure_dirs_and_owner_only_file_roundtrip`: creates nested state/config dirs, writes a secret token via `write_owner_only_file`, verifies content matches, and on Unix asserts mode `0o600` (on Windows asserts the DACL restricts access to the current user SID).
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-core --test config_and_paths`
 Expected: FAIL (missing modules/types).
 
-- [ ] **Step 3: Implement `paths.rs`, `config.rs`, and `acl.rs`**
+- [x] **Step 3: Implement `paths.rs`, `config.rs`, and `acl.rs`**
 
 - `ZealPaths::resolve()` honors `ZEAL_CONFIG_DIR`, `ZEAL_STATE_DIR`, and `ZEAL_IPC_ENDPOINT` env overrides; otherwise uses OS-standard paths (`~/.config/zeal`, `~/.local/state/zeal`, and `\\.\pipe\zeal-daemon` on Windows or `<state_dir>/daemon.sock` on Unix).
 - `acl.rs`: on Unix uses `PermissionsExt::from_mode(0o600)` (and `0o700` for dirs); on Windows uses `windows-sys` (`ConvertStringSecurityDescriptorToSecurityDescriptorW` / `SetNamedSecurityInfoW`) to set a protected DACL granting `GENERIC_ALL` solely to the current user SID.
 
-- [ ] **Step 4: Run tests and clippy**
+- [x] **Step 4: Run tests and clippy**
 
 Run: `cargo test -p zeal-core --test config_and_paths; cargo clippy -p zeal-core --all-targets -- -D warnings`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-core
@@ -156,7 +156,7 @@ git commit -m "feat(core): add config loader, state path resolution, and owner-o
   - `pub struct CoreEngine`
   - `impl CoreEngine { pub fn new(store: EventStore, config: ZealConfig) -> Self; pub async fn handle_command(&self, cmd: ClientCommand, allow_privileged: bool) -> Result<CommandOutcome, CoreError>; pub fn subscribe_broadcast(&self) -> tokio::sync::broadcast::Receiver<EventEnvelope> }`
 
-- [ ] **Step 1: Write failing store & engine tests**
+- [x] **Step 1: Write failing store & engine tests**
 
 In `crates/zeal-core/tests/event_store_and_engine.rs`, write tests:
 - `events_append_with_monotonic_seq_and_replay_since`: creates a session, appends 3 events, asserts `seq` is `1, 2, 3`, asserts `events_since(id, 1)` returns `[2, 3]` in order, and asserts data survives reopening the SQLite file.
@@ -164,23 +164,23 @@ In `crates/zeal-core/tests/event_store_and_engine.rs`, write tests:
 - `subscribe_while_appending_has_no_gaps_or_duplicates`: subscribes with `last_seen_seq = 1` while new events are appended concurrently and asserts deduplicating by `seq > last_seen_seq` yields a contiguous `2..=N` sequence with no gaps or duplicates.
 - `unprivileged_caller_rejected_on_privileged_command`: calls `handle_command(SetAutonomyMode { .. }, false)` and asserts `ServerEvent::CommandRejected` is returned and no state mutation occurs.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-core --test event_store_and_engine`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `store.rs` and `engine.rs`**
+- [x] **Step 3: Implement `store.rs` and `engine.rs`**
 
 - `EventStore::open`: enables WAL mode and `foreign_keys = ON`, applies `restrict_path_to_owner(db_path)`, creates `workspaces`, `sessions`, and `events` tables matching §11.2 (`PRIMARY KEY (session_id, seq)`).
 - `append_event`: runs inside an immediate transaction computing `COALESCE(MAX(seq), 0) + 1` for the session so `seq` is strictly monotonic.
 - `CoreEngine`: protects DB writes cleanly (e.g., `tokio::sync::Mutex<EventStore>` or `spawn_blocking`) and broadcasts every persisted `EventEnvelope` on a `tokio::sync::broadcast::Sender<EventEnvelope>` *after* committing to SQLite.
 
-- [ ] **Step 4: Run tests and clippy**
+- [x] **Step 4: Run tests and clippy**
 
 Run: `cargo test -p zeal-core; cargo clippy -p zeal-core --all-targets -- -D warnings`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-core
@@ -203,27 +203,27 @@ git commit -m "feat(core): add SQLite event store and Phase 0 echo engine"
   - `pub struct InProcessClient`
   - `impl InProcessClient { pub async fn connect(engine: Arc<CoreEngine>) -> Result<Self, CoreError> }`
 
-- [ ] **Step 1: Write failing in-process transport test**
+- [x] **Step 1: Write failing in-process transport test**
 
 In `crates/zeal-core/tests/in_process_transport.rs`, write `in_process_client_runs_echo_session`:
 - Creates a `CoreEngine` backed by a temp SQLite DB, connects `InProcessClient`, sends `CreateSession`, `SubscribeSession { last_seen_seq: 0 }`, and `SendMessage { content: "ping" }`, and asserts the client receives the full echo event stream ending in `TurnCompleted`.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-core --test in_process_transport`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `transport.rs`**
+- [x] **Step 3: Implement `transport.rs`**
 
 - `InProcessClient` spawns a background task bridged by `tokio::sync::mpsc` channels so `zeal-tui` and `zeal-cli` consume the exact same `ClientCommand` / `EventEnvelope` interface whether running against `zeal-daemon` or `--no-daemon`.
 - On `SubscribeSession { session_id, last_seen_seq }`, subscribes to the broadcast channel *before* querying `events_since`, forwards backlog events, then forwards live events with `seq > high_water_mark` to prevent gaps or duplicates.
 
-- [ ] **Step 4: Run tests and clippy**
+- [x] **Step 4: Run tests and clippy**
 
 Run: `cargo test -p zeal-core; cargo clippy -p zeal-core --all-targets -- -D warnings`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-core
@@ -251,7 +251,7 @@ git commit -m "feat(core): add in-process --no-daemon transport"
   - `pub struct DaemonServer` — `bind(paths: ZealPaths, engine: Arc<CoreEngine>) -> Result<Self, DaemonError>`, `serve(self, shutdown: CancellationToken) -> Result<(), DaemonError>`, `child_registry(&self) -> Arc<ChildPidRegistry>`
   - `pub struct DaemonClient` — `connect(paths: &ZealPaths, kind: ClientKind) -> Result<Self, DaemonError>`, `connect_or_spawn(paths: &ZealPaths, exe_path: &Path, kind: ClientKind) -> Result<Self, DaemonError>`, `send_command(&self, cmd: ClientCommand)`, `recv_event(&mut self) -> Result<Option<EventEnvelope>, DaemonError>`
 
-- [ ] **Step 1: Write failing daemon IPC & security tests**
+- [x] **Step 1: Write failing daemon IPC & security tests**
 
 In `crates/zeal-daemon/tests/daemon_ipc.rs`, write tests:
 - `two_clients_mirror_live_echo_session_in_lockstep`: starts `DaemonServer` on a unique test pipe/socket in a `TempDir`, connects Client A and Client B, Client A creates a session, both subscribe, Client A sends `"hello from A"`, and asserts both Client A and Client B receive the exact same `seq`-ordered `EventEnvelope` stream.
@@ -260,12 +260,12 @@ In `crates/zeal-daemon/tests/daemon_ipc.rs`, write tests:
 - `rejects_privileged_command_from_registered_child_descendant`: registers the test process's own PID (or a spawned child helper's PID) in `ChildPidRegistry`, connects with a valid token, sends `SetAutonomyMode`, and asserts `ServerEvent::CommandRejected` is returned while non-privileged `SubscribeSession` still works.
 - `windows_first_pipe_instance_prevents_squatting` (`#[cfg(windows)]`): attempts to bind a second `DaemonServer` on the exact same named pipe path and asserts it returns an error rather than hijacking the pipe.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-daemon --test daemon_ipc`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `auth.rs`, `ipc.rs`, `server.rs`, and `client.rs`**
+- [x] **Step 3: Implement `auth.rs`, `ipc.rs`, `server.rs`, and `client.rs`**
 
 - `ipc.rs`:
   - Windows: `tokio::net::windows::named_pipe::ServerOptions::new().first_pipe_instance(true)` with a `SECURITY_ATTRIBUTES` DACL restricting access to the current user SID; read peer PID via `GetNamedPipeClientProcessId`.
@@ -273,12 +273,12 @@ Expected: FAIL.
 - `server.rs`: generates a 256-bit `ControlToken` on bind, writes it via `write_owner_only_file(&paths.control_token_file, ...)`, verifies `Hello` before accepting commands, computes `allow_privileged = !child_registry.is_descendant(peer_pid)`, and fans out `EventEnvelope`s per subscribed session.
 - `client.rs`: `connect_or_spawn` tries `connect`; if not running, spawns `<exe> daemon --background` (detached) and polls with short exponential backoff up to 3s.
 
-- [ ] **Step 4: Run tests and clippy**
+- [x] **Step 4: Run tests and clippy**
 
 Run: `cargo test -p zeal-daemon; cargo clippy -p zeal-daemon --all-targets -- -D warnings`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-daemon
@@ -307,23 +307,23 @@ git commit -m "feat(daemon): add authenticated local IPC server, peer-PID check,
     - `zeal daemon [--background]` — runs the daemon IPC server
     - `zeal send --session <id> "<message>"` (helper subcommand for scripted/two-client verification)
 
-- [ ] **Step 1: Write failing TUI reducer & CLI integration tests**
+- [x] **Step 1: Write failing TUI reducer & CLI integration tests**
 
 In `crates/zeal-tui/src/app.rs` (unit tests) and `crates/zeal-cli/tests/cli_modes.rs`:
 - `tui_app_renders_streamed_echo_events`: feeds `UserMessage`, `TokenDelta("echo: hi")`, `TurnCompleted` into `TuiApp`, renders onto `ratatui::backend::TestBackend`, and asserts the buffer contains `"echo: hi"` and the session header.
 - `cli_daemon_and_no_daemon_smoke`: runs `zeal --help` and verifies `--no-daemon`, `daemon`, and `--session` flags parse cleanly; verifies a headless round-trip against both `zeal daemon` and `--no-daemon`.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-tui -p zeal-cli`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `zeal-tui` and `zeal-cli`**
+- [x] **Step 3: Implement `zeal-tui` and `zeal-cli`**
 
 - `TuiApp` renders a clean 3-region `ratatui` layout: status bar (connection mode `daemon` vs `in-process`, session ID, state), scrollable message transcript, and single-line input box (`Enter` sends `SendMessage`, `Esc`/`Ctrl+C` detaches without killing the daemon).
 - `zeal-cli` initializes `tracing` (file/stderr only), resolves `ZealPaths`, and dispatches subcommands cleanly.
 
-- [ ] **Step 4: Run full workspace verification**
+- [x] **Step 4: Run full workspace verification**
 
 Run:
 ```powershell
@@ -333,7 +333,7 @@ cargo test --workspace
 ```
 Expected: All tests pass, 0 clippy warnings, formatting clean.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-tui crates/zeal-cli
@@ -344,8 +344,8 @@ git commit -m "feat(tui,cli): add minimal attachable ratatui shell and zeal entr
 
 ## Phase 0 Exit Checklist
 
-- [ ] Two `zeal` TUI clients attach to the same daemon session and mirror a live echo session in lockstep.
-- [ ] Closing a TUI client leaves the daemon and session alive; re-attaching replays missed events.
-- [ ] Unauthenticated clients and daemon-spawned child descendants attempting privileged `ClientCommand`s are rejected.
-- [ ] `zeal --no-daemon` mirrors the same echo flow in-process.
-- [ ] GitHub Actions Windows CI (`fmt`, `clippy`, `test`) is green on `main`.
+- [x] Two `zeal` TUI clients attach to the same daemon session and mirror a live echo session in lockstep.
+- [x] Closing a TUI client leaves the daemon and session alive; re-attaching replays missed events.
+- [x] Unauthenticated clients and daemon-spawned child descendants attempting privileged `ClientCommand`s are rejected.
+- [x] `zeal --no-daemon` mirrors the same echo flow in-process.
+- [x] GitHub Actions Windows CI (`fmt`, `clippy`, `test`) is green on `main`.
