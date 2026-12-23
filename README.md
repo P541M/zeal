@@ -5,7 +5,7 @@
 
 A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, headless CLI, and `gpui` desktop app later) that treats its own native Rust agent engine and subscribed CLI agents (**Claude Code**, **Codex CLI**, **Gemini CLI**, **OpenCode**, and custom ACP agents) as equal, first-class peers.
 
-> **Status:** Early development — **Phase 0 complete**, now planning **Phase 1A (Daily-Driver TUI + Permission Broker + Claude Code Adapter)**.
+> **Status:** Early development — **Phase 0 & Phase 1A complete**, next up **Phase 1B (Native Rust Agent + Codex CLI Adapter)**.
 
 ## Why Zeal?
 
@@ -20,14 +20,14 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, hea
 - [Architecture & Feature Specification](docs/ARCHITECTURE_SPEC.md) — Full design, security model, protocol, and data schema.
 - [Engineering Guidelines](AGENTS.md) — Crate boundaries, coding conventions, Windows-first rules, and testing standards.
 - [Phase 0 Implementation Plan](docs/superpowers/plans/2026-12-23-phase-0-workspace-and-daemon-ipc.md) — Completed task-by-task plan for Phase 0.
-- [Phase 1A Design](docs/superpowers/specs/2026-12-23-phase-1a-design.md) & [Phase 1A Implementation Plan](docs/superpowers/plans/2026-12-23-phase-1a-tui-broker-claude.md) — Daily-driver TUI, Permission Broker, Claude Code adapter, and `zeal run`.
+- [Phase 1A Design](docs/superpowers/specs/2026-12-23-phase-1a-design.md) & [Phase 1A Implementation Plan](docs/superpowers/plans/2026-12-23-phase-1a-tui-broker-claude.md) — Completed design and task-by-task plan for Phase 1A.
 
 ## Roadmap
 
 | Phase | Focus | Status |
 | :--- | :--- | :--- |
 | **Phase 0** | Cargo workspace skeleton, local daemon IPC (authenticated named pipe / Unix socket), `--no-daemon`, SQLite event store | Complete |
-| **Phase 1A** | Daily-driver `ratatui` TUI, authoritative Permission Broker, Claude Code adapter (`stream-json`), `zeal run` | Planning |
+| **Phase 1A** | Daily-driver `ratatui` TUI, authoritative Permission Broker, Claude Code adapter (`stream-json`), `zeal run` | Complete |
 | **Phase 1B** | Native Rust agent (`zeal-llm` + `zeal-tools`), Codex CLI adapter (`app-server`) | Planned |
 | **Phase 2** | Workspace Trust, shadow Git checkpoints & rewind, `tree-sitter` repo map, LSP-on-edit, hooks, Side Chat, MCP/Plugins & `@` mentions | Planned |
 | **Phase 3** | Baseline OS `SandboxRunner`, smart Git worktrees & hunk review, delegation, background task queue, handoff, cross-agent review, ACP | Planned |

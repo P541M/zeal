@@ -66,29 +66,29 @@
     - New: `SessionList { sessions: Vec<SessionSummary> }`, `ReplayComplete { session_id: String, last_seq: u64 }`, `ThinkingDelta { text: String }`, `ToolCallStarted { call_id: String, tool_name: String, input_summary: String }`, `ToolCallOutput { call_id: String, chunk: String, is_error: bool }`, `ToolCallCompleted { call_id: String, is_error: bool, summary: String }`, `PermissionRequested { request_id: String, session_id: String, tool_name: String, summary: String, detail: String }`, `PermissionResolved { request_id: String, decision: PermissionDecision, decided_by: String }`, `UsageUpdated { input_tokens: Option<u64>, cached_tokens: Option<u64>, output_tokens: Option<u64>, cost_micros: Option<u64> }`, `Error { message: String }`
 - **Note on workspace compilation:** Because `ClientCommand::CreateSession`, `ApprovePermission`, and `ServerEvent::SessionUpdated` gain fields, update existing match/construction sites in `zeal-core`, `zeal-daemon`, `zeal-tui`, and `zeal-cli` minimally in this task so `cargo test --workspace` stays green.
 
-- [ ] **Step 1: Write failing protocol tests for Phase 1A wire types**
+- [x] **Step 1: Write failing protocol tests for Phase 1A wire types**
 
 In `crates/zeal-protocol/tests/protocol_roundtrip.rs`, add tests:
 - `roundtrip_phase_1a_commands_and_events`: roundtrips `ListSessions`, `ApprovePermission { scope: PermissionScope::Session }`, `DenyPermission`, `SetSessionBackend`, `SessionList`, `ReplayComplete`, `ThinkingDelta`, `ToolCallStarted`, `ToolCallOutput`, `ToolCallCompleted`, `PermissionRequested`, `PermissionResolved`, `UsageUpdated`, and `Error` through `write_frame` / `read_frame`.
 - Update `privileged_command_classification` to assert `DenyPermission` is privileged and `ListSessions` / `SetSessionBackend` are non-privileged.
 - Update `protocol_version_is_nonzero` to assert `PROTOCOL_VERSION == 2`.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-protocol`
 Expected: FAIL (missing variants/types).
 
-- [ ] **Step 3: Implement Phase 1A wire types and minimal workspace call-site updates**
+- [x] **Step 3: Implement Phase 1A wire types and minimal workspace call-site updates**
 
 - Update `crates/zeal-protocol/src/lib.rs` with all new types and variants, keeping `Debug, Clone, PartialEq, Eq, Serialize, Deserialize` and `#[serde(tag = "type", rename_all = "snake_case")]`.
 - Update existing `CreateSession`, `ApprovePermission`, and `ServerEvent::SessionUpdated` pattern matches in `zeal-core`, `zeal-daemon`, `zeal-tui`, and `zeal-cli` cleanly so the whole workspace compiles and passes existing tests.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS (0 warnings, all tests green).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-protocol crates/zeal-core crates/zeal-daemon crates/zeal-tui crates/zeal-cli
@@ -126,7 +126,7 @@ git commit -m "feat(protocol): bump protocol to v2 with Phase 1A tool, permissio
   - `pub fn redact_secrets(input: &str) -> String` (redacts `sk-ant-...`, `sk-...`, `ghp_...`, `AIza...`, `Bearer ...`, `-----BEGIN ... PRIVATE KEY-----`, and 64-char hex tokens)
   - `EventStore`: adds `permission_audit` table (§11.2) + `record_permission_audit(&self, entry: &PermissionAuditRecord) -> Result<(), CoreError>` + `list_permission_audit(&self, session_id: &str) -> Result<Vec<PermissionAuditRecord>, CoreError>`
 
-- [ ] **Step 1: Write failing Permission Broker, path escape, and redaction tests**
+- [x] **Step 1: Write failing Permission Broker, path escape, and redaction tests**
 
 In `crates/zeal-core/tests/permission_broker.rs`, write tests:
 - `mode_matrix_enforces_plan_supervised_auto_workspace`: tests `Read`, `Edit`, `Shell` (allowlisted vs non-allowlisted vs denylisted), and `External` inside a temp workspace across `Plan`, `Supervised`, and `AutoWorkspace` matching §8.1.
@@ -135,24 +135,24 @@ In `crates/zeal-core/tests/permission_broker.rs`, write tests:
 - `session_grant_allows_subsequent_non_protected_calls_but_never_protected_paths`: calls `grant_session_allow(sid, "Edit", ToolActionKind::Edit)`, verifies a normal workspace edit in `Supervised` mode becomes `Allow`, while editing `.git/config` or `.env` still returns `Ask`.
 - `audit_log_persists_with_secret_redaction`: records an audit entry whose `raw_args_json` contains an Anthropic-style key (`sk-ant-api03-secretvalue1234567890`), a `Bearer eyJ...` token, and a 64-hex token; asserts `list_permission_audit` returns the entry with all three replaced by `[REDACTED]` and none of the raw secrets present.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-core --test permission_broker`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `permissions.rs`, `PermissionsConfig`, and `permission_audit` in `store.rs`**
+- [x] **Step 3: Implement `permissions.rs`, `PermissionsConfig`, and `permission_audit` in `store.rs`**
 
 - Canonicalize target paths by resolving the path itself if it exists, or walking up to the nearest existing ancestor, canonicalizing that ancestor, and re-attaching the remaining non-existent components (normalizing Windows `\\?\` extended prefixes before comparing against canonicalized `workspace_root` and `state_dir`).
 - Check hard-protected secret globs (`.env`, `.env.*`, `*.pem`, `*.key`, `~/.ssh/**`, `~/.aws/**`, `<state_dir>/**`) and immutable control paths (`.git/**`, `.zeal/**`, `.claude/**`, `.agents/**`, `.mcp.json`) *before* checking `AutoWorkspace`, `Yolo`, or session allow grants.
 - Shell matching: split/trim command, reject denylist matches first, check allowlist prefixes (rejecting shell chaining operators `&&`, `||`, `;`, `|`, `$(`, `` ` ``, `>`, `<` from auto-allow in `AutoWorkspace` so an allowlisted `cargo test && rm -rf ...` always falls through to `Ask`!).
 - Always run `redact_secrets` inside `EventStore::record_permission_audit` before inserting `args_json`.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-core
@@ -191,7 +191,7 @@ git commit -m "feat(core): add authoritative PermissionBroker, canonical path gu
   - `pub struct ClaudeCodeConfig { pub binary: PathBuf, pub extra_args: Vec<String>, pub permission_timeout: Duration }` (`Default`: `binary: "claude"`, `permission_timeout: Duration::from_secs(300)`)
   - `pub struct ClaudeCodeBackend` (implements `AgentBackend`, plus public `parse_stream_line(line: &str) -> Result<Option<ParsedClaudeLine>, AgentError>` and `run_stdio_protocol<R, W>(...)` so contract tests exercise the exact state machine deterministically over duplex streams without needing live `claude.exe`!)
 
-- [ ] **Step 1: Write failing recorded-transcript contract tests & process-scrubbing tests**
+- [x] **Step 1: Write failing recorded-transcript contract tests & process-scrubbing tests**
 
 In `crates/zeal-agents/tests/claude_contract.rs` and fixtures:
 - `claude_streaming_turn.ndjson`: recorded Claude Code `stream-json` sequence containing `system` (`init` with `session_id`), `stream_event` (`thinking_delta` + `text_delta`), `assistant` (`tool_use`), `user` (`tool_result`), an unknown future event type (`{"type":"rate_limit_info","future":true}`), and `result` (with `usage` + `total_cost_usd`).
@@ -203,12 +203,12 @@ In `crates/zeal-agents/tests/claude_contract.rs` and fixtures:
   - `build_claude_args_never_uses_bypass_and_scrubs_zeal_env`: verifies `ClaudeCodeBackend::build_args` includes `-p`, `--verbose`, `--input-format`, `stream-json`, `--output-format`, `stream-json`, `--include-partial-messages`, `--permission-prompt-tool`, `stdio`, `--permission-mode`, `manual`, `--resume` when `external_session_id` is `Some`, never includes `--dangerously-skip-permissions` or `bypassPermissions`, and `scrubbed_child_env` strips every `ZEAL_*` variable.
   - `job_object_terminates_spawned_child_tree_on_drop`: spawns a short-lived idle subprocess (`cmd /C ping ...` or `powershell` / `sleep`) wrapped in `ManagedChild` (`process.rs`), drops/cancels it, and verifies the child exits promptly without hanging.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-agents`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `zeal-agents` (`lib.rs`, `echo.rs`, `process.rs`, `claude.rs`)**
+- [x] **Step 3: Implement `zeal-agents` (`lib.rs`, `echo.rs`, `process.rs`, `claude.rs`)**
 
 - `process.rs`: `ManagedChild` wrapping `tokio::process::Child`; scrubs all `ZEAL_*` env vars before spawn; on Windows creates a Job Object (`CreateJobObjectW` + `SetInformationJobObject(JobObjectExtendedLimitInformation)` with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and assigns the child handle (`AssignProcessToJobObject`) using RAII handle guards; on Unix spawns in its own process group (`process_group(0)`) and sends `SIGKILL` to `-pgid` on cancel/drop.
 - `claude.rs`:
@@ -217,12 +217,12 @@ Expected: FAIL.
   - Handles `control_request` (`subtype == "can_use_tool"`): invokes `on_permission` bounded by `permission_timeout` and `cancel`; writes `control_response` back to `stdin` and flushes. On timeout, fails closed by writing `{"behavior":"deny","message":"permission request timed out"}`.
   - Calls `on_spawn(pid)` immediately after spawning `claude` (before sending prompt!).
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add Cargo.toml Cargo.lock crates/zeal-agents
@@ -251,7 +251,7 @@ git commit -m "feat(agents): add AgentBackend trait, EchoBackend, and Claude Cod
   - `CoreEngine::set_child_pid_hook(&self, hook: ChildPidCallback)` (called by `DaemonServer::bind` to auto-register every spawned backend PID in `ChildPidRegistry`)
   - `CommandOutcome`: add `Sessions(Vec<SessionSummary>)` alongside `Accepted`, `Replay`, `Rejected`
 
-- [ ] **Step 1: Write failing orchestration, permission-approval, and D18 tests**
+- [x] **Step 1: Write failing orchestration, permission-approval, and D18 tests**
 
 In `crates/zeal-core/tests/turn_orchestration.rs`, write tests using a mock `AgentBackend`:
 - `supervised_tool_call_pauses_for_approval_without_deadlocking_other_commands`: mock backend invokes `on_permission` for `Edit` on a workspace file; test asserts `PermissionRequested` is broadcast, a concurrent `ListSessions` / `SubscribeSession` succeeds immediately while pending, sending `ApprovePermission { request_id, scope: PermissionScope::Once }` unblocks the backend with `Allow`, emits `PermissionResolved`, writes a redacted `permission_audit` row, and finishes with `TurnCompleted`.
@@ -261,12 +261,12 @@ In `crates/zeal-core/tests/turn_orchestration.rs`, write tests using a mock `Age
   - `subscribe_emits_replay_complete_after_backlog`: asserts `ServerEvent::ReplayComplete { session_id, last_seq }` arrives right after replayed events.
   - `registered_child_pid_cannot_approve_pending_permission`: verifies `ApprovePermission` from a registered child PID returns `CommandRejected` and leaves the permission unresolved.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-core --test turn_orchestration; cargo test -p zeal-daemon --test daemon_ipc`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement async turn orchestration, broker wiring, and daemon hook**
+- [x] **Step 3: Implement async turn orchestration, broker wiring, and daemon hook**
 
 - `store.rs`: add `model TEXT` and `external_session_id TEXT` columns on `sessions` (with `ALTER TABLE` migration guard if opening an existing Phase 0 `zeal.db` so existing DBs upgrade seamlessly!).
 - `engine.rs`:
@@ -278,12 +278,12 @@ Expected: FAIL.
     - `Ask` → create `request_id = Uuid::new_v4()`, insert oneshot into `pending_permissions`, persist & broadcast `ServerEvent::PermissionRequested`, await oneshot racing with `cancel.cancelled()`, record audit row (`decided_by: "user"` or `"cancelled"`), persist & broadcast `ServerEvent::PermissionResolved`, and return `Allow` / `Deny` (failing closed on cancel/drop!).
 - `DaemonServer::bind` registers `child_registry.register_child(pid)` via `engine.set_child_pid_hook(...)` (and cleans up or tracks spawned PIDs).
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-core crates/zeal-daemon
@@ -311,7 +311,7 @@ git commit -m "feat(core,daemon): wire async turn orchestration, PermissionBroke
       - Tracks `autonomy_mode`, `active_backend`, `model`, `usage` (`input_tokens`, `output_tokens`), `sessions: Vec<SessionSummary>`, `active_modal: ActiveModal`, `pending_approval: Option<PendingApproval>`, `tool_tree_expanded: bool` (auto-expands while tools run, auto-folds when assistant `TokenDelta` arrives after tools, toggled via `toggle_tool_tree()`), multi-line `input` (`insert_newline()`), and wrapped display-line scroll clamping (`scroll_up_by(lines)`, `scroll_down_by(lines)`, clamped against computed wrapped height using `Paragraph::line_count(width)`!).
       - Helper methods: `pending_approval(&self) -> Option<&PendingApproval>`, `active_modal(&self) -> &ActiveModal`, `open_sessions_modal()`, `open_model_mode_modal()`, `close_modal()`, `modal_move_up()`, `modal_move_down()`.
 
-- [ ] **Step 1: Write failing Markdown, activity tree, approval card, modal, and scroll-clamping tests**
+- [x] **Step 1: Write failing Markdown, activity tree, approval card, modal, and scroll-clamping tests**
 
 In `crates/zeal-tui/src/markdown.rs` and `crates/zeal-tui/src/app.rs`:
 - `markdown_renders_headings_code_blocks_bold_and_unclosed_fence`: asserts headings, inline bold/code, fenced code blocks, and a half-streamed unclosed ```` ```rust ```` block render cleanly without panic.
@@ -320,12 +320,12 @@ In `crates/zeal-tui/src/markdown.rs` and `crates/zeal-tui/src/app.rs`:
 - `scroll_offset_clamps_to_wrapped_height_and_recovers_on_single_scroll_down`: feeds long wrapping content, calls `scroll_up_by(500)` on an 80×24 `TestBackend`, renders, calls `scroll_down_by(1)`, and asserts the offset moves immediately rather than needing 500 down-scrolls.
 - `sessions_and_model_mode_modals_render_and_navigate`: opens `Sessions` and `ModelMode` modals, navigates selection, asserts overlay titles and selected rows render cleanly.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-tui`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `markdown.rs` and upgraded `TuiApp` in `app.rs`**
+- [x] **Step 3: Implement `markdown.rs` and upgraded `TuiApp` in `app.rs`**
 
 - Implement Option A minimalist single-column layout:
   1. Top status bar (1 line): `Zeal | <backend>[/<model>] | <mode> | <session> | <state> | <tokens>`
@@ -335,12 +335,12 @@ Expected: FAIL.
   5. Centered modal overlay (`Clear` + bordered list) when `active_modal != ActiveModal::None`.
 - Use `ratatui`'s `Paragraph::line_count(inner_width)` to compute accurate wrapped scroll height and clamp `scroll_from_bottom` inside `Cell<u16>` or before render.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-tui
@@ -363,7 +363,7 @@ git commit -m "feat(tui): add Markdown renderer, auto-folding tool tree, inline 
   - `pub async fn run_tui(conn: ClientConnection, opts: TuiLaunchOptions) -> Result<(), TuiError>`
   - Pure key/mouse dispatcher helper `pub fn handle_terminal_event(app: &mut TuiApp, event: crossterm::event::Event) -> UiAction` (making keyboard shortcuts, mouse-wheel scrolling, approval hotkeys `y`/`a`/`n`, `Ctrl+O`, `Ctrl+B`, `Ctrl+P`, `Shift+Enter`/`Alt+Enter`, `Esc` cancel/close, and `Ctrl+C` detach 100% unit-testable without a real TTY!)
 
-- [ ] **Step 1: Write failing interactive event-handling tests**
+- [x] **Step 1: Write failing interactive event-handling tests**
 
 In `crates/zeal-tui/src/lib.rs` (`#[cfg(test)]`), write tests:
 - `mouse_wheel_scrolls_transcript_and_ctrl_o_toggles_tool_tree`: sends `Event::Mouse(ScrollUp)` / `ScrollDown` and `Ctrl+O` through `handle_terminal_event` and verifies scroll offset changes and tool-tree toggle flips.
@@ -371,22 +371,22 @@ In `crates/zeal-tui/src/lib.rs` (`#[cfg(test)]`), write tests:
 - `modals_and_esc_precedence`: pressing `Ctrl+B` opens Sessions modal (emitting `ListSessions`), `Esc` closes modal without quitting; pressing `Esc` while `agent_state != "idle"` emits `CancelTurn` without quitting; `Ctrl+C` emits `UiAction::Quit`.
 - `shift_enter_and_alt_enter_insert_newline_while_enter_sends`: verifies `Shift+Enter` and `Alt+Enter` insert `\n` into the composer while bare `Enter` returns `UiAction::SendCommand(SendMessage { .. })`.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-tui`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `EnableMouseCapture`/`DisableMouseCapture` in `TerminalGuard`, `handle_terminal_event`, and `run_tui`**
+- [x] **Step 3: Implement `EnableMouseCapture`/`DisableMouseCapture` in `TerminalGuard`, `handle_terminal_event`, and `run_tui`**
 
 - Update `TerminalGuard::enter()` to execute `EnterAlternateScreen` + `EnableMouseCapture` (rolling back cleanly on error) and `TerminalGuard::drop()` to execute `DisableMouseCapture` + `LeaveAlternateScreen` + `disable_raw_mode()`.
 - Wire `Ctrl+B` (request `ListSessions`, pick existing session or `+ New session` to send `SubscribeSession` / `CreateSession`), `Ctrl+P` (switch `AutonomyMode`: `Plan` / `Supervised` / `AutoWorkspace` or backend/model), `y`/`a`/`n` inline approval actions, `PgUp`/`PgDn`/mouse-wheel scroll (3 lines per wheel notch), and `Esc` cancel-turn.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-tui crates/zeal-cli
@@ -414,7 +414,7 @@ git commit -m "feat(tui): wire mouse-wheel scroll, inline approvals, modals, and
       - Fails closed on `PermissionRequested` in non-interactive `zeal run` by sending `DenyPermission { reason: Some("non-interactive zeal run cannot prompt for approval") }` and returning a non-zero exit code on `ServerEvent::Error` or `CommandRejected`.
     - Keep `zeal send` working (or delegate through the deterministic `ReplayComplete` path with `--backend echo` default so Phase 0 tests remain green).
 
-- [ ] **Step 1: Write failing `zeal run` integration tests**
+- [x] **Step 1: Write failing `zeal run` integration tests**
 
 In `crates/zeal-cli/tests/cli_modes.rs`, add tests:
 - `cli_help_lists_run_and_phase_1a_flags`: verifies `zeal --help` and `zeal run --help` list `run`, `--json`, `--backend`, `--model`, `--mode`, `--no-daemon`, `--session`.
@@ -422,18 +422,18 @@ In `crates/zeal-cli/tests/cli_modes.rs`, add tests:
 - `cli_run_reads_piped_stdin_and_combines_with_prompt`: pipes `"diff line 1\ndiff line 2"` to `zeal run --no-daemon --backend echo "review this"`, verifies exit 0 and stdout includes both `"review this"` and `"diff line 1"`.
 - `cli_run_against_daemon_reuses_session_via_replay_complete`: runs two consecutive `zeal run --backend echo` invocations against a live `zeal daemon` (passing `--session <id>` on the second), verifying deterministic replay handling and second turn output.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-cli`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `zeal run` and Phase 1A CLI/daemon wiring in `crates/zeal-cli/src/main.rs`**
+- [x] **Step 3: Implement `zeal run` and Phase 1A CLI/daemon wiring in `crates/zeal-cli/src/main.rs`**
 
 - Wire `CoreEngine::with_backends` in both `connect_client` (`--no-daemon`) and `run_daemon` using `BackendRegistry::default_with_claude_and_echo(...)`.
 - Remove the 50ms `REPLAY_DRAIN_WINDOW` heuristic in favor of waiting for `ServerEvent::ReplayComplete`.
 - In `run_headless`: support `--json` (printing `serde_json::to_string(&envelope)?` per line to stdout) and plain text mode (streaming `TokenDelta` text cleanly to stdout), and fail closed if `PermissionRequested` arrives in non-interactive mode.
 
-- [ ] **Step 4: Run full workspace verification**
+- [x] **Step 4: Run full workspace verification**
 
 Run:
 ```powershell
@@ -443,7 +443,7 @@ cargo test --workspace
 ```
 Expected: All tests pass, 0 clippy warnings, formatting clean.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-cli
@@ -454,9 +454,9 @@ git commit -m "feat(cli): add headless zeal run with --json, stdin piping, and d
 
 ## Phase 1A Exit Checklist
 
-- [ ] `zeal` launches the daily-driver Option A `ratatui` TUI (streaming Markdown, auto-folding tool tree, inline permission approval card, mouse-wheel scroll, `Ctrl+B` sessions modal, `Ctrl+P` mode/model modal).
-- [ ] `zeal-agents` drives `claude` via `stream-json` + `--permission-prompt-tool stdio` + `--permission-mode manual`, with `ZEAL_*` env scrubbing, Windows Job Object process-tree cleanup, and deterministic recorded-transcript contract tests.
-- [ ] `PermissionBroker` enforces `Plan` / `Supervised` / `Auto-Workspace`, blocks canonical symlink/junction escapes and hard-protected `.git`/`.zeal`/`.env*`/`<state_dir>` paths, and persists secret-redacted audit logs in SQLite.
-- [ ] Spawned external CLI PIDs are registered in `zeal-daemon`'s `ChildPidRegistry`, rejecting privileged IPC commands from child descendants (D18).
-- [ ] `zeal run` supports positional prompts, piped `stdin`, `--backend`, `--model`, `--mode`, `--session`, and `--json` NDJSON output.
-- [ ] All workspace checks (`fmt`, `clippy -D warnings`, `test`) pass cleanly on Windows.
+- [x] `zeal` launches the daily-driver Option A `ratatui` TUI (streaming Markdown, auto-folding tool tree, inline permission approval card, mouse-wheel scroll, `Ctrl+B` sessions modal, `Ctrl+P` mode/model modal).
+- [x] `zeal-agents` drives `claude` via `stream-json` + `--permission-prompt-tool stdio` + `--permission-mode manual`, with `ZEAL_*` env scrubbing, Windows Job Object process-tree cleanup, and deterministic recorded-transcript contract tests.
+- [x] `PermissionBroker` enforces `Plan` / `Supervised` / `Auto-Workspace`, blocks canonical symlink/junction escapes and hard-protected `.git`/`.zeal`/`.env*`/`<state_dir>` paths, and persists secret-redacted audit logs in SQLite.
+- [x] Spawned external CLI PIDs are registered in `zeal-daemon`'s `ChildPidRegistry`, rejecting privileged IPC commands from child descendants (D18).
+- [x] `zeal run` supports positional prompts, piped `stdin`, `--backend`, `--model`, `--mode`, `--session`, and `--json` NDJSON output.
+- [x] All workspace checks (`fmt`, `clippy -D warnings`, `test`) pass cleanly on Windows.
