@@ -1,18 +1,49 @@
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use std::io::{IsTerminal, Read, Write};
 use std::sync::Arc;
-use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
-use zeal_core::{CoreEngine, EventStore, InProcessClient, ZealConfig, ZealPaths};
+use zeal_agents::ClaudeCodeConfig;
+use zeal_core::{BackendRegistry, CoreEngine, EventStore, InProcessClient, ZealConfig, ZealPaths};
 use zeal_daemon::{DaemonClient, DaemonServer};
-use zeal_protocol::{ClientCommand, ClientKind, ServerEvent};
+use zeal_protocol::{AutonomyMode, BackendKind, ClientCommand, ClientKind, ServerEvent};
 use zeal_tui::{ClientConnection, TuiLaunchOptions, run_tui};
 
-/// Quiet window used to drain historical replay events when attaching to an
-/// existing session in headless `zeal send --session <id>` mode.
-const REPLAY_DRAIN_WINDOW: Duration = Duration::from_millis(50);
+/// CLI value enum selecting the agent backend for a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum BackendArg {
+    Claude,
+    Echo,
+}
+
+impl From<BackendArg> for BackendKind {
+    fn from(value: BackendArg) -> Self {
+        match value {
+            BackendArg::Claude => Self::Claude,
+            BackendArg::Echo => Self::Echo,
+        }
+    }
+}
+
+/// CLI value enum selecting the autonomy mode for a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ModeArg {
+    Plan,
+    Supervised,
+    AutoWorkspace,
+}
+
+impl From<ModeArg> for AutonomyMode {
+    fn from(value: ModeArg) -> Self {
+        match value {
+            ModeArg::Plan => Self::Plan,
+            ModeArg::Supervised => Self::Supervised,
+            ModeArg::AutoWorkspace => Self::AutoWorkspace,
+        }
+    }
+}
 
 /// Zeal local-first AI coding workspace CLI.
 #[derive(Debug, Parser)]
@@ -26,6 +57,18 @@ struct Cli {
     #[arg(long, global = true, value_name = "ID")]
     session: Option<String>,
 
+    /// Agent backend to use for newly created sessions.
+    #[arg(long, global = true, value_enum)]
+    backend: Option<BackendArg>,
+
+    /// Optional model name passed to the selected backend.
+    #[arg(long, global = true, value_name = "NAME")]
+    model: Option<String>,
+
+    /// Autonomy mode for newly created sessions.
+    #[arg(long, global = true, value_enum)]
+    mode: Option<ModeArg>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -37,6 +80,14 @@ enum Commands {
         /// Run in background mode (used by client auto-spawn).
         #[arg(long)]
         background: bool,
+    },
+    /// Execute a prompt headlessly (reads piped stdin when non-TTY).
+    Run {
+        /// Emit newline-delimited JSON EventEnvelope objects to stdout.
+        #[arg(long)]
+        json: bool,
+        /// Optional prompt text (combined with piped stdin when present).
+        prompt: Option<String>,
     },
     /// Send a single message headlessly and print the session ID and reply.
     Send {
@@ -63,6 +114,19 @@ fn current_workspace_root() -> Result<String> {
     Ok(cwd.to_string_lossy().into_owned())
 }
 
+fn build_engine(paths: &ZealPaths, config: ZealConfig) -> Result<Arc<CoreEngine>> {
+    paths.ensure_dirs()?;
+    let store = EventStore::open(&paths.db_file)?;
+    let registry = BackendRegistry::default_with_claude_and_echo(ClaudeCodeConfig::default());
+    Ok(Arc::new(CoreEngine::with_backends(
+        store,
+        config,
+        paths.state_dir.clone(),
+        registry,
+        BackendKind::Claude,
+    )))
+}
+
 async fn connect_client(
     paths: &ZealPaths,
     config: ZealConfig,
@@ -70,9 +134,7 @@ async fn connect_client(
     client_kind: ClientKind,
 ) -> Result<ClientConnection> {
     if no_daemon {
-        paths.ensure_dirs()?;
-        let store = EventStore::open(&paths.db_file)?;
-        let engine = Arc::new(CoreEngine::new(store, config));
+        let engine = build_engine(paths, config)?;
         let client = InProcessClient::connect(engine).await?;
         Ok(ClientConnection::InProcess(client))
     } else {
@@ -84,9 +146,7 @@ async fn connect_client(
 }
 
 async fn run_daemon(paths: ZealPaths, config: ZealConfig, background: bool) -> Result<()> {
-    paths.ensure_dirs()?;
-    let store = EventStore::open(&paths.db_file)?;
-    let engine = Arc::new(CoreEngine::new(store, config));
+    let engine = build_engine(&paths, config)?;
     let server = DaemonServer::bind(paths, engine)?;
 
     info!(
@@ -110,13 +170,19 @@ async fn run_daemon(paths: ZealPaths, config: ZealConfig, background: bool) -> R
     Ok(())
 }
 
-async fn run_send(
-    mut conn: ClientConnection,
+struct SessionTarget {
     session: Option<String>,
     workspace_root: String,
-    message: String,
-) -> Result<()> {
-    let session_id = match session {
+    backend: Option<BackendKind>,
+    model: Option<String>,
+    autonomy_mode: Option<AutonomyMode>,
+}
+
+async fn attach_or_create_session(
+    conn: &mut ClientConnection,
+    target: SessionTarget,
+) -> Result<String> {
+    match target.session {
         Some(sid) => {
             conn.send_command(ClientCommand::SubscribeSession {
                 session_id: sid.clone(),
@@ -124,30 +190,32 @@ async fn run_send(
             })
             .await?;
 
-            // Drain historical replay frames before sending the new message so
-            // TurnCompleted from prior turns cannot terminate this turn early.
+            // Wait deterministically for ReplayComplete before sending the new turn.
             loop {
-                match tokio::time::timeout(REPLAY_DRAIN_WINDOW, conn.recv_event()).await {
-                    Ok(Ok(Some(env))) => {
-                        if let ServerEvent::CommandRejected { reason } = env.event {
+                match conn.recv_event().await? {
+                    Some(env) => match env.event {
+                        ServerEvent::ReplayComplete { .. } => break,
+                        ServerEvent::CommandRejected { reason } => {
                             bail!("command rejected: {reason}");
                         }
-                    }
-                    Ok(Ok(None)) => bail!("connection closed while subscribing to session"),
-                    Ok(Err(err)) => return Err(err.into()),
-                    Err(_) => break,
+                        ServerEvent::Error { message } => {
+                            bail!("error while subscribing: {message}");
+                        }
+                        _ => {}
+                    },
+                    None => bail!("connection closed while subscribing to session"),
                 }
             }
 
-            sid
+            Ok(sid)
         }
         None => {
             conn.send_command(ClientCommand::CreateSession {
-                workspace_root,
+                workspace_root: target.workspace_root,
                 title: None,
-                backend: None,
-                model: None,
-                autonomy_mode: None,
+                backend: target.backend,
+                model: target.model,
+                autonomy_mode: target.autonomy_mode,
             })
             .await?;
 
@@ -159,6 +227,9 @@ async fn run_send(
                         }
                         ServerEvent::CommandRejected { reason } => {
                             bail!("command rejected: {reason}");
+                        }
+                        ServerEvent::Error { message } => {
+                            bail!("error creating session: {message}");
                         }
                         _ => {}
                     },
@@ -172,9 +243,134 @@ async fn run_send(
             })
             .await?;
 
-            sid
+            // Drain the empty ReplayComplete acknowledgement.
+            loop {
+                match conn.recv_event().await? {
+                    Some(env) => match env.event {
+                        ServerEvent::ReplayComplete { .. } => break,
+                        ServerEvent::CommandRejected { reason } => {
+                            bail!("command rejected: {reason}");
+                        }
+                        _ => {}
+                    },
+                    None => bail!("connection closed while subscribing to created session"),
+                }
+            }
+
+            Ok(sid)
         }
+    }
+}
+
+fn read_prompt(positional: Option<String>) -> Result<String> {
+    let stdin_text = if !std::io::stdin().is_terminal() {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .context("failed to read piped stdin")?;
+        let trimmed = buf.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    } else {
+        None
     };
+
+    match (positional, stdin_text) {
+        (Some(p), Some(s)) if !p.trim().is_empty() => Ok(format!("{p}\n\n{s}")),
+        (Some(p), _) if !p.trim().is_empty() => Ok(p),
+        (_, Some(s)) => Ok(s),
+        _ => bail!("no prompt provided (pass a positional prompt or pipe stdin)"),
+    }
+}
+
+async fn run_headless(
+    mut conn: ClientConnection,
+    target: SessionTarget,
+    json_mode: bool,
+    prompt: String,
+) -> Result<()> {
+    let session_id = attach_or_create_session(&mut conn, target).await?;
+
+    conn.send_command(ClientCommand::SendMessage {
+        session_id,
+        content: prompt,
+    })
+    .await?;
+
+    let mut stdout = std::io::stdout();
+    let mut saw_error: Option<String> = None;
+
+    loop {
+        match conn.recv_event().await? {
+            Some(env) => {
+                if json_mode {
+                    let line = serde_json::to_string(&env)
+                        .context("failed to serialize EventEnvelope as JSON")?;
+                    writeln!(stdout, "{line}")?;
+                    stdout.flush()?;
+                }
+
+                match env.event {
+                    ServerEvent::TokenDelta { text } => {
+                        if !json_mode {
+                            write!(stdout, "{text}")?;
+                            stdout.flush()?;
+                        }
+                    }
+                    ServerEvent::PermissionRequested { request_id, .. } => {
+                        // Fail closed in non-interactive mode.
+                        conn.send_command(ClientCommand::DenyPermission {
+                            request_id,
+                            reason: Some(
+                                "non-interactive zeal run cannot prompt for approval".to_string(),
+                            ),
+                        })
+                        .await?;
+                    }
+                    ServerEvent::TurnCompleted => {
+                        if !json_mode {
+                            writeln!(stdout)?;
+                            stdout.flush()?;
+                        }
+                        break;
+                    }
+                    ServerEvent::AgentStateChanged { state } if state == "idle" => {
+                        if !json_mode {
+                            writeln!(stdout)?;
+                            stdout.flush()?;
+                        }
+                        break;
+                    }
+                    ServerEvent::CommandRejected { reason } => {
+                        saw_error = Some(format!("command rejected: {reason}"));
+                        break;
+                    }
+                    ServerEvent::Error { message } => {
+                        saw_error = Some(message);
+                    }
+                    _ => {}
+                }
+            }
+            None => bail!("connection closed before turn completed"),
+        }
+    }
+
+    if let Some(err) = saw_error {
+        bail!("{err}");
+    }
+    Ok(())
+}
+
+async fn run_send(
+    mut conn: ClientConnection,
+    mut target: SessionTarget,
+    message: String,
+) -> Result<()> {
+    target.backend = Some(target.backend.unwrap_or(BackendKind::Echo));
+    let session_id = attach_or_create_session(&mut conn, target).await?;
 
     conn.send_command(ClientCommand::SendMessage {
         session_id: session_id.clone(),
@@ -190,6 +386,9 @@ async fn run_send(
                 ServerEvent::TurnCompleted => break,
                 ServerEvent::CommandRejected { reason } => {
                     bail!("command rejected: {reason}");
+                }
+                ServerEvent::Error { message } => {
+                    bail!("{message}");
                 }
                 _ => {}
             },
@@ -209,12 +408,44 @@ async fn main() -> Result<()> {
     let config = ZealConfig::load_or_default(&paths.config_file)?;
     init_tracing(&config.logging.level);
 
+    let backend = cli.backend.map(Into::into);
+    let autonomy_mode = cli.mode.map(Into::into);
+
     match cli.command {
         Some(Commands::Daemon { background }) => run_daemon(paths, config, background).await,
+        Some(Commands::Run { json, prompt }) => {
+            let combined_prompt = read_prompt(prompt)?;
+            let workspace_root = current_workspace_root()?;
+            let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Cli).await?;
+            run_headless(
+                conn,
+                SessionTarget {
+                    session: cli.session,
+                    workspace_root,
+                    backend,
+                    model: cli.model,
+                    autonomy_mode,
+                },
+                json,
+                combined_prompt,
+            )
+            .await
+        }
         Some(Commands::Send { message }) => {
             let workspace_root = current_workspace_root()?;
             let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Cli).await?;
-            run_send(conn, cli.session, workspace_root, message).await
+            run_send(
+                conn,
+                SessionTarget {
+                    session: cli.session,
+                    workspace_root,
+                    backend,
+                    model: cli.model,
+                    autonomy_mode,
+                },
+                message,
+            )
+            .await
         }
         None => {
             let workspace_root = current_workspace_root()?;
@@ -224,9 +455,9 @@ async fn main() -> Result<()> {
                 TuiLaunchOptions {
                     session_id: cli.session,
                     workspace_root,
-                    backend: None,
-                    model: None,
-                    autonomy_mode: None,
+                    backend,
+                    model: cli.model,
+                    autonomy_mode,
                 },
             )
             .await?;

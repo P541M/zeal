@@ -191,3 +191,203 @@ fn cli_send_auto_spawns_daemon_and_reuses_session() {
         "zeal daemon should still be running after client commands complete"
     );
 }
+
+#[test]
+fn cli_help_lists_run_and_phase_1a_flags() {
+    let top = Command::new(zeal_bin())
+        .arg("--help")
+        .output()
+        .expect("run zeal --help");
+    assert!(top.status.success());
+    let top_stdout = String::from_utf8_lossy(&top.stdout);
+    for expected in [
+        "run",
+        "--no-daemon",
+        "--session",
+        "--backend",
+        "--model",
+        "--mode",
+    ] {
+        assert!(
+            top_stdout.contains(expected),
+            "zeal --help missing `{expected}`:\n{top_stdout}"
+        );
+    }
+
+    let run_help = Command::new(zeal_bin())
+        .args(["run", "--help"])
+        .output()
+        .expect("run zeal run --help");
+    assert!(run_help.status.success());
+    let run_stdout = String::from_utf8_lossy(&run_help.stdout);
+    for expected in ["--json", "--backend", "--model", "--mode", "--session"] {
+        assert!(
+            run_stdout.contains(expected),
+            "zeal run --help missing `{expected}`:\n{run_stdout}"
+        );
+    }
+}
+
+#[test]
+fn cli_run_json_streams_ndjson_envelopes_and_clean_stdout() {
+    let state_dir = TempDir::new().expect("create state temp dir");
+    let config_dir = TempDir::new().expect("create config temp dir");
+
+    let output = Command::new(zeal_bin())
+        .args([
+            "run",
+            "--no-daemon",
+            "--backend",
+            "echo",
+            "--json",
+            "hello json",
+        ])
+        .env("ZEAL_STATE_DIR", state_dir.path())
+        .env("ZEAL_CONFIG_DIR", config_dir.path())
+        .output()
+        .expect("run zeal run --json");
+
+    assert!(
+        output.status.success(),
+        "zeal run --json failed: status={:?}, stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.trim().is_empty(),
+        "expected NDJSON output on stdout"
+    );
+
+    let mut echoed = String::new();
+    let mut saw_completed = false;
+    for line in stdout.lines() {
+        let env: zeal_protocol::EventEnvelope = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("non-JSON stdout line `{line}`: {e}"));
+        match env.event {
+            zeal_protocol::ServerEvent::TokenDelta { text } => echoed.push_str(&text),
+            zeal_protocol::ServerEvent::TurnCompleted => saw_completed = true,
+            _ => {}
+        }
+    }
+    assert_eq!(echoed, "echo: hello json");
+    assert!(saw_completed, "expected TurnCompleted envelope in NDJSON");
+}
+
+#[test]
+fn cli_run_reads_piped_stdin_and_combines_with_prompt() {
+    use std::io::Write;
+    let state_dir = TempDir::new().expect("create state temp dir");
+    let config_dir = TempDir::new().expect("create config temp dir");
+
+    let mut child = Command::new(zeal_bin())
+        .args(["run", "--no-daemon", "--backend", "echo", "review this"])
+        .env("ZEAL_STATE_DIR", state_dir.path())
+        .env("ZEAL_CONFIG_DIR", config_dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn zeal run");
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin pipe")
+        .write_all(b"diff line 1\ndiff line 2")
+        .expect("write stdin");
+    drop(child.stdin.take());
+
+    let output = child.wait_with_output().expect("wait zeal run");
+    assert!(
+        output.status.success(),
+        "zeal run with stdin failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("review this"),
+        "stdout missing prompt: {stdout}"
+    );
+    assert!(
+        stdout.contains("diff line 1"),
+        "stdout missing stdin: {stdout}"
+    );
+}
+
+#[test]
+fn cli_run_against_daemon_reuses_session_via_replay_complete() {
+    let state_dir = TempDir::new().expect("create state temp dir");
+    let config_dir = TempDir::new().expect("create config temp dir");
+    let endpoint = unique_ipc_endpoint(state_dir.path());
+
+    let daemon_child = Command::new(zeal_bin())
+        .arg("daemon")
+        .env("ZEAL_STATE_DIR", state_dir.path())
+        .env("ZEAL_CONFIG_DIR", config_dir.path())
+        .env("ZEAL_IPC_ENDPOINT", &endpoint)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn zeal daemon");
+    let mut daemon = ChildGuard::new(daemon_child);
+
+    let token_path = state_dir.path().join("control.token");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !token_path.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(daemon.is_running());
+
+    let first = Command::new(zeal_bin())
+        .args(["run", "--backend", "echo", "--json", "first run"])
+        .env("ZEAL_STATE_DIR", state_dir.path())
+        .env("ZEAL_CONFIG_DIR", config_dir.path())
+        .env("ZEAL_IPC_ENDPOINT", &endpoint)
+        .output()
+        .expect("first run");
+    assert!(
+        first.status.success(),
+        "first run failed: stderr={}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_stdout = String::from_utf8_lossy(&first.stdout);
+    let first_env: zeal_protocol::EventEnvelope = first_stdout
+        .lines()
+        .find_map(|line| serde_json::from_str::<zeal_protocol::EventEnvelope>(line).ok())
+        .expect("first envelope");
+    let session_id = first_env.session_id;
+    assert!(!session_id.is_empty());
+
+    let second = Command::new(zeal_bin())
+        .args([
+            "run",
+            "--backend",
+            "echo",
+            "--session",
+            &session_id,
+            "second run",
+        ])
+        .env("ZEAL_STATE_DIR", state_dir.path())
+        .env("ZEAL_CONFIG_DIR", config_dir.path())
+        .env("ZEAL_IPC_ENDPOINT", &endpoint)
+        .output()
+        .expect("second run");
+    assert!(
+        second.status.success(),
+        "second run failed: stderr={}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let second_stdout = String::from_utf8_lossy(&second.stdout);
+    assert!(
+        second_stdout.contains("echo: second run"),
+        "missing second turn output:\n{second_stdout}"
+    );
+    assert!(
+        !second_stdout.contains("echo: first run"),
+        "second run must not reprint replayed turn 1:\n{second_stdout}"
+    );
+}
