@@ -150,7 +150,7 @@ impl PermissionBroker {
             let candidate = if raw_path.is_absolute() {
                 raw_path.clone()
             } else {
-                workspace_root.join(raw_path)
+                canonical_ws.join(raw_path)
             };
             let canonical_target = canonicalize_with_ancestors(&candidate);
 
@@ -491,9 +491,9 @@ fn resolve_incremental(path: &Path, depth: u8) -> PathBuf {
             }
             Component::Normal(name) => {
                 out.push(name);
-                if depth < MAX_SYMLINK_DEPTH
-                    && let Ok(meta) = std::fs::symlink_metadata(&out)
-                    && meta.file_type().is_symlink()
+                if let Ok(resolved) = std::fs::canonicalize(&out) {
+                    out = strip_windows_verbatim_prefix(resolved);
+                } else if depth < MAX_SYMLINK_DEPTH
                     && let Ok(target) = std::fs::read_link(&out)
                 {
                     let joined = if target.is_absolute() {

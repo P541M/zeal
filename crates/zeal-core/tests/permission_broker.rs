@@ -544,3 +544,72 @@ fn symlink_parent_traversal_and_dangling_symlink_are_blocked() {
         }
     }
 }
+
+#[test]
+fn nonexistent_path_under_aliased_workspace_ancestor_stays_inside_workspace() {
+    let real_parent = TempDir::new().expect("real parent tempdir");
+    let alias_parent = TempDir::new().expect("alias parent tempdir");
+    let state = TempDir::new().expect("state tempdir");
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+
+    let real_ws = real_parent.path().join("workspace-long-name");
+    fs::create_dir_all(&real_ws).expect("mkdir real_ws");
+
+    // Simulate an aliased ancestor (e.g., Windows 8.3 short path like RUNNER~1
+    // or a Windows junction / Unix symlink) where `workspace_root` exists but
+    // the target file (`src/lib.rs`) does not exist yet.
+    let aliased_ws = alias_parent.path().join("ws_alias");
+    assert!(
+        create_dir_link(&aliased_ws, &real_ws),
+        "failed to create workspace alias link"
+    );
+
+    let nonexistent_file = aliased_ws.join("src").join("lib.rs");
+    let edit_req = make_request(
+        "s1",
+        "Edit",
+        ToolActionKind::Edit,
+        vec![nonexistent_file],
+        None,
+    );
+
+    let verdict = broker.evaluate(AutonomyMode::AutoWorkspace, &aliased_ws, &edit_req);
+    assert!(
+        matches!(verdict, BrokerVerdict::Allow { .. }),
+        "non-existent file under aliased workspace must be allowed in AutoWorkspace, got {verdict:?}"
+    );
+
+    broker.grant_session_allow("s1", "Edit", ToolActionKind::Edit);
+    let verdict = broker.evaluate(AutonomyMode::Supervised, &aliased_ws, &edit_req);
+    assert!(
+        matches!(verdict, BrokerVerdict::Allow { .. }),
+        "session grant must allow non-existent file under aliased workspace, got {verdict:?}"
+    );
+
+    // On Windows, also verify 8.3 short paths (e.g. `C:\Users\RUNNER~1\...` on GitHub Actions)
+    // where `meta.file_type().is_symlink()` is false but `std::fs::canonicalize` expands the
+    // short name to the long name.
+    #[cfg(windows)]
+    {
+        let short_root = PathBuf::from(r"C:\PROGRA~1");
+        if short_root.exists() {
+            let short_nonexistent = short_root
+                .join("zeal-nonexistent-dir")
+                .join("src")
+                .join("lib.rs");
+            let short_req = make_request(
+                "s1",
+                "Edit",
+                ToolActionKind::Edit,
+                vec![short_nonexistent],
+                None,
+            );
+            let verdict = broker.evaluate(AutonomyMode::Supervised, &short_root, &short_req);
+            assert!(
+                matches!(verdict, BrokerVerdict::Allow { .. }),
+                "session grant must allow non-existent file under Windows 8.3 short path {}, got {verdict:?}",
+                short_root.display()
+            );
+        }
+    }
+}
