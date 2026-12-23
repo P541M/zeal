@@ -72,6 +72,8 @@ pub const MODEL_MODE_OPTIONS: &[ModelModeOption] = &[
     ModelModeOption::SetAutonomy(AutonomyMode::Supervised),
     ModelModeOption::SetAutonomy(AutonomyMode::AutoWorkspace),
     ModelModeOption::SetBackend(BackendKind::Claude),
+    ModelModeOption::SetBackend(BackendKind::Codex),
+    ModelModeOption::SetBackend(BackendKind::Native),
     ModelModeOption::SetBackend(BackendKind::Echo),
 ];
 
@@ -114,6 +116,7 @@ pub struct TuiApp {
     model: Option<String>,
     input_tokens: u64,
     output_tokens: u64,
+    rate_limit_notice: Option<String>,
     items: Vec<TranscriptItem>,
     streaming_assistant: bool,
     streaming_thinking: bool,
@@ -141,6 +144,7 @@ impl TuiApp {
             model: None,
             input_tokens: 0,
             output_tokens: 0,
+            rate_limit_notice: None,
             items: Vec::new(),
             streaming_assistant: false,
             streaming_thinking: false,
@@ -199,6 +203,7 @@ impl TuiApp {
     pub fn reset_for_session(&mut self, session_id: Option<String>) {
         self.session_id = session_id;
         self.agent_state = "idle".to_string();
+        self.rate_limit_notice = None;
         self.items.clear();
         self.streaming_assistant = false;
         self.streaming_thinking = false;
@@ -306,6 +311,7 @@ impl TuiApp {
             ServerEvent::UserMessage { content } => {
                 self.streaming_assistant = false;
                 self.streaming_thinking = false;
+                self.rate_limit_notice = None;
                 self.items.push(TranscriptItem::User(content));
                 self.scroll_from_bottom.set(0);
             }
@@ -428,6 +434,7 @@ impl TuiApp {
             } => {
                 self.streaming_assistant = false;
                 self.streaming_thinking = false;
+                self.rate_limit_notice = Some(format!("LIMIT:{}", backend.as_str()));
                 let reset_suffix = reset_at_unix
                     .map(|ts| format!(" (resets at {ts})"))
                     .unwrap_or_default();
@@ -440,6 +447,7 @@ impl TuiApp {
             ServerEvent::TurnCompleted => {
                 self.streaming_assistant = false;
                 self.streaming_thinking = false;
+                self.rate_limit_notice = None;
             }
             ServerEvent::Error { message } => {
                 self.streaming_assistant = false;
@@ -540,8 +548,13 @@ impl TuiApp {
             Some(m) => format!("{}/{m}", self.active_backend.as_str()),
             None => self.active_backend.as_str().to_string(),
         };
+        let limit_suffix = self
+            .rate_limit_notice
+            .as_deref()
+            .map(|n| format!(" | {n}"))
+            .unwrap_or_default();
         let status_text = format!(
-            "Zeal | {} | {} | {:?} | {} | {} | tok:{}/{}",
+            "Zeal | {} | {} | {:?} | {} | {} | tok:{}/{}{limit_suffix}",
             self.mode.as_str(),
             backend_label,
             self.autonomy_mode,
@@ -1299,5 +1312,63 @@ mod tests {
             },
         });
         assert_eq!(app.session_id(), None);
+    }
+
+    #[test]
+    fn tui_model_mode_modal_switches_between_claude_codex_native_and_renders_rate_limit() {
+        use crate::{UiAction, handle_terminal_event};
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+        assert!(MODEL_MODE_OPTIONS.contains(&ModelModeOption::SetBackend(BackendKind::Claude)));
+        assert!(MODEL_MODE_OPTIONS.contains(&ModelModeOption::SetBackend(BackendKind::Codex)));
+        assert!(MODEL_MODE_OPTIONS.contains(&ModelModeOption::SetBackend(BackendKind::Native)));
+        assert!(MODEL_MODE_OPTIONS.contains(&ModelModeOption::SetBackend(BackendKind::Echo)));
+
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        let native_idx = MODEL_MODE_OPTIONS
+            .iter()
+            .position(|opt| *opt == ModelModeOption::SetBackend(BackendKind::Native))
+            .expect("native option");
+
+        app.open_model_mode_modal();
+        for _ in 0..native_idx {
+            app.modal_move_down();
+        }
+        let action = handle_terminal_event(
+            &mut app,
+            crossterm::event::Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                KeyEventKind::Press,
+            )),
+        );
+        assert_eq!(
+            action,
+            UiAction::SendCommand(zeal_protocol::ClientCommand::SetSessionBackend {
+                session_id: "s1".to_string(),
+                backend: BackendKind::Native,
+                model: None,
+            })
+        );
+
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 10,
+            event: ServerEvent::RateLimitHit {
+                backend: BackendKind::Codex,
+                reset_at_unix: Some(1_760_000_000),
+                message: "quota hit".to_string(),
+            },
+        });
+        let rendered = render_to_string(&app, 120, 24);
+        assert!(
+            rendered.contains("rate limit (codex): quota hit"),
+            "transcript missing rate limit notice:\n{rendered}"
+        );
+        let first_line = rendered.lines().next().unwrap_or("");
+        assert!(
+            first_line.contains("LIMIT"),
+            "status bar missing rate limit notice:\n{first_line}"
+        );
     }
 }
