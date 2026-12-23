@@ -4,6 +4,7 @@ members = [
     "crates/zeal-protocol",
     "crates/zeal-llm",
     "crates/zeal-tools",
+    "crates/zeal-workspace",
     "crates/zeal-agents",
     "crates/zeal-core",
     "crates/zeal-daemon",
@@ -22,6 +23,7 @@ rust-version = "1.85"
 zeal-protocol = { path = "crates/zeal-protocol" }
 zeal-llm = { path = "crates/zeal-llm" }
 zeal-tools = { path = "crates/zeal-tools" }
+zeal-workspace = { path = "crates/zeal-workspace" }
 zeal-agents = { path = "crates/zeal-agents" }
 zeal-core = { path = "crates/zeal-core" }
 zeal-daemon = { path = "crates/zeal-daemon" }

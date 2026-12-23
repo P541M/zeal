@@ -2910,6 +2910,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeal-workspace"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "thiserror 2.0.24",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "zerocopy"
 version = "0.8.66"
 source = "registry+https://github.com/rust-lang/crates.io-index"
