@@ -1,0 +1,331 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+use zeal_tools::{
+    EditFileArgs, ListFilesArgs, ReadFileArgs, RunShellArgs, SearchFilesArgs, ToolError,
+    WriteFileArgs, edit_file, list_files, read_file, run_shell, search_files, write_file,
+};
+
+#[test]
+fn read_and_edit_file_preserves_crlf_and_rejects_stale_sha256() {
+    let dir = TempDir::new().expect("tempdir");
+    let file_path = dir.path().join("crlf.txt");
+    std::fs::write(&file_path, b"line1\r\nline2\r\nline3\r\n").expect("write seed");
+
+    let read = read_file(
+        dir.path(),
+        &ReadFileArgs {
+            path: "crlf.txt".to_string(),
+            start_line: Some(1),
+            end_line: Some(3),
+        },
+    )
+    .expect("read_file");
+    assert_eq!(read.total_lines, 3);
+    assert!(!read.truncated);
+    assert!(read.content.contains("line2"));
+
+    let edited = edit_file(
+        dir.path(),
+        &EditFileArgs {
+            path: "crlf.txt".to_string(),
+            old_text: Some("line2".to_string()),
+            new_text: Some("LINE2".to_string()),
+            patch: None,
+            replace_all: false,
+            expected_sha256: Some(read.sha256.clone()),
+        },
+    )
+    .expect("edit_file");
+    assert_eq!(edited.replacements, 1);
+    assert_ne!(edited.sha256, read.sha256);
+    assert!(edited.unified_diff.contains("-line2"));
+    assert!(edited.unified_diff.contains("+LINE2"));
+
+    let raw = std::fs::read_to_string(&file_path).expect("read raw");
+    assert_eq!(raw, "line1\r\nLINE2\r\nline3\r\n", "CRLF must be preserved");
+
+    let stale = edit_file(
+        dir.path(),
+        &EditFileArgs {
+            path: "crlf.txt".to_string(),
+            old_text: Some("line3".to_string()),
+            new_text: Some("LINE3".to_string()),
+            patch: None,
+            replace_all: false,
+            expected_sha256: Some(read.sha256),
+        },
+    );
+    assert!(
+        matches!(stale, Err(ToolError::StaleFile { .. })),
+        "expected StaleFile, got: {stale:?}"
+    );
+
+    // Also verify write_file rejects stale hash and preserves CRLF on existing CRLF file.
+    let wrote = write_file(
+        dir.path(),
+        &WriteFileArgs {
+            path: "crlf.txt".to_string(),
+            content: "a\nb\n".to_string(),
+            expected_sha256: Some(edited.sha256),
+        },
+    )
+    .expect("write_file");
+    assert!(!wrote.sha256.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&file_path).expect("read after write"),
+        "a\r\nb\r\n"
+    );
+}
+
+#[test]
+fn edit_file_supports_unified_diff_patch_and_rejects_ambiguous_replace() {
+    let dir = TempDir::new().expect("tempdir");
+    let file_path = dir.path().join("sample.rs");
+    std::fs::write(
+        &file_path,
+        "fn main() {\n    let x = 1;\n    let y = 2;\n    println!(\"{x} {y}\");\n}\n",
+    )
+    .expect("seed");
+
+    let patch = concat!(
+        "--- a/sample.rs\n",
+        "+++ b/sample.rs\n",
+        "@@ -1,5 +1,5 @@\n",
+        " fn main() {\n",
+        "-    let x = 1;\n",
+        "+    let x = 42;\n",
+        "     let y = 2;\n",
+        "     println!(\"{x} {y}\");\n",
+        " }\n"
+    );
+    let patched = edit_file(
+        dir.path(),
+        &EditFileArgs {
+            path: "sample.rs".to_string(),
+            old_text: None,
+            new_text: None,
+            patch: Some(patch.to_string()),
+            replace_all: false,
+            expected_sha256: None,
+        },
+    )
+    .expect("apply patch");
+    assert_eq!(patched.replacements, 1);
+    assert!(
+        std::fs::read_to_string(&file_path)
+            .expect("read patched")
+            .contains("let x = 42;")
+    );
+
+    // Ambiguous old_text must be rejected when replace_all is false.
+    let dup = dir.path().join("dup.txt");
+    std::fs::write(&dup, "foo\nbar\nfoo\n").expect("seed dup");
+    let res = edit_file(
+        dir.path(),
+        &EditFileArgs {
+            path: "dup.txt".to_string(),
+            old_text: Some("foo".to_string()),
+            new_text: Some("baz".to_string()),
+            patch: None,
+            replace_all: false,
+            expected_sha256: None,
+        },
+    );
+    assert!(
+        matches!(res, Err(ToolError::EditMismatch(_))),
+        "expected EditMismatch for ambiguous replace, got: {res:?}"
+    );
+}
+
+#[test]
+fn search_and_list_respect_gitignore_zealignore_and_exclude_secrets() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    std::fs::write(root.join(".gitignore"), "ignored.txt\n").expect(".gitignore");
+    std::fs::write(root.join(".zealignore"), "zeal_ignored.txt\n").expect(".zealignore");
+    std::fs::write(root.join("ignored.txt"), "NEEDLE ignored\n").expect("ignored");
+    std::fs::write(root.join("zeal_ignored.txt"), "NEEDLE zeal_ignored\n").expect("zeal_ignored");
+    std::fs::write(root.join(".env"), "SECRET=NEEDLE\n").expect(".env");
+    std::fs::write(root.join(".env.local"), "SECRET=NEEDLE\n").expect(".env.local");
+
+    std::fs::create_dir_all(root.join(".git")).expect(".git dir");
+    std::fs::write(root.join(".git/config"), "NEEDLE git\n").expect(".git/config");
+
+    std::fs::create_dir_all(root.join(".zeal")).expect(".zeal dir");
+    std::fs::write(root.join(".zeal/config.toml"), "NEEDLE zeal\n").expect(".zeal/config.toml");
+
+    std::fs::create_dir_all(root.join("src")).expect("src dir");
+    std::fs::write(root.join("src/lib.rs"), "pub const X: &str = \"NEEDLE\";\n")
+        .expect("src/lib.rs");
+
+    let matches = search_files(
+        root,
+        &SearchFilesArgs {
+            query: "NEEDLE".to_string(),
+            path: None,
+            regex: false,
+            case_insensitive: false,
+            max_results: Some(50),
+        },
+    )
+    .expect("search_files");
+    assert_eq!(matches.len(), 1, "unexpected matches: {matches:?}");
+    assert_eq!(matches[0].path, "src/lib.rs");
+    assert_eq!(matches[0].line_number, 1);
+
+    let files = list_files(
+        root,
+        &ListFilesArgs {
+            path: None,
+            max_results: Some(50),
+        },
+    )
+    .expect("list_files");
+    assert!(
+        files.iter().any(|f| f == "src/lib.rs"),
+        "missing src/lib.rs in {files:?}"
+    );
+    for forbidden in [
+        ".env",
+        ".env.local",
+        ".git/config",
+        ".zeal/config.toml",
+        "ignored.txt",
+        "zeal_ignored.txt",
+    ] {
+        assert!(
+            !files.iter().any(|f| f == forbidden),
+            "forbidden file leaked in list_files: {forbidden} in {files:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn run_shell_streams_output_scrubs_zeal_env_and_enforces_timeout_or_cancel() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    // Verify scrubbing of ZEAL_* env vars and output/pid hooks.
+    // Safety: scoped test env var name unique to this test.
+    unsafe {
+        std::env::set_var("ZEAL_TEST_SECRET_MARKER", "SHOULD_BE_SCRUBBED_987");
+    }
+    let chunks = Arc::new(Mutex::new(Vec::<String>::new()));
+    let chunks_cb = Arc::clone(&chunks);
+    let spawned_pid = Arc::new(Mutex::new(None::<u32>));
+    let spawned_cb = Arc::clone(&spawned_pid);
+
+    #[cfg(windows)]
+    let check_cmd =
+        "echo MARKER_OK && if defined ZEAL_TEST_SECRET_MARKER (echo LEAKED) else (echo CLEAN)"
+            .to_string();
+    #[cfg(not(windows))]
+    let check_cmd =
+        "echo MARKER_OK; [ -z \"$ZEAL_TEST_SECRET_MARKER\" ] && echo CLEAN || echo LEAKED"
+            .to_string();
+
+    let out = run_shell(
+        root,
+        &RunShellArgs {
+            command: check_cmd,
+            cwd: None,
+            timeout_secs: Some(10),
+        },
+        Some(Arc::new(move |chunk| {
+            chunks_cb.lock().expect("chunks").push(chunk);
+        })),
+        Some(Arc::new(move |pid| {
+            *spawned_cb.lock().expect("pid") = Some(pid);
+        })),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("run_shell check");
+
+    unsafe {
+        std::env::remove_var("ZEAL_TEST_SECRET_MARKER");
+    }
+
+    assert!(
+        !out.timed_out,
+        "timed out; exit={:?}, chunks={:?}, output={:?}",
+        out.exit_code,
+        *chunks.lock().expect("chunks"),
+        out.output
+    );
+    assert!(out.output.contains("MARKER_OK"), "output: {}", out.output);
+    assert!(out.output.contains("CLEAN"), "output: {}", out.output);
+    assert!(!out.output.contains("LEAKED"), "output: {}", out.output);
+    assert!(
+        spawned_pid.lock().expect("pid").is_some_and(|p| p > 0),
+        "expected non-zero spawned PID"
+    );
+    assert!(
+        !chunks.lock().expect("chunks").is_empty(),
+        "expected streamed chunks"
+    );
+
+    // Timeout enforcement.
+    #[cfg(windows)]
+    let sleep_cmd = "powershell -NoProfile -Command \"Start-Sleep -Seconds 15\"".to_string();
+    #[cfg(not(windows))]
+    let sleep_cmd = "sleep 15".to_string();
+
+    let start = Instant::now();
+    let timed = run_shell(
+        root,
+        &RunShellArgs {
+            command: sleep_cmd.clone(),
+            cwd: None,
+            timeout_secs: Some(1),
+        },
+        None,
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("run_shell timeout returns Ok with timed_out=true");
+    assert!(
+        timed.timed_out,
+        "expected timed_out=true; exit={:?}, output={:?}",
+        timed.exit_code, timed.output
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(6),
+        "timeout took too long: {:?}",
+        start.elapsed()
+    );
+
+    // Cancel enforcement.
+    let cancel = CancellationToken::new();
+    let cancel_soon = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cancel_soon.cancel();
+    });
+    let cancel_start = Instant::now();
+    let cancelled = run_shell(
+        root,
+        &RunShellArgs {
+            command: sleep_cmd,
+            cwd: None,
+            timeout_secs: Some(30),
+        },
+        None,
+        None,
+        cancel,
+    )
+    .await;
+    assert!(
+        matches!(cancelled, Err(ToolError::Cancelled)),
+        "expected Cancelled, got: {cancelled:?}"
+    );
+    assert!(
+        cancel_start.elapsed() < Duration::from_secs(6),
+        "cancel took too long: {:?}",
+        cancel_start.elapsed()
+    );
+}
