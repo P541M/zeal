@@ -7,6 +7,8 @@
 .zeal/worktrees/
 .zeal/state/
 .zeal/cache/
+.worktrees/
+.superpowers/
 *.db
 *.db-wal
 *.db-shm
@@ -17,7 +19,6 @@
 !.env.example
 
 # OS / Editor artifacts
-.superpowers/
 .DS_Store
 Thumbs.db
 desktop.ini
