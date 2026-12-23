@@ -3,6 +3,7 @@
 pub mod acl;
 pub mod config;
 pub mod engine;
+pub mod instructions;
 pub mod paths;
 pub mod permissions;
 pub mod store;
@@ -14,6 +15,7 @@ use thiserror::Error;
 pub use acl::{restrict_path_to_owner, write_owner_only_file};
 pub use config::{DaemonConfig, LoggingConfig, PermissionsConfig, ZealConfig};
 pub use engine::{BackendRegistry, CommandOutcome, CoreEngine};
+pub use instructions::{InstructionFile, ProjectContext, SkillMeta};
 pub use paths::ZealPaths;
 pub use permissions::{
     BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest,
