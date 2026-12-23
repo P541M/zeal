@@ -1,0 +1,439 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use zeal_llm::{
+    AnthropicProvider, ContentBlock, GeminiProvider, LlmError, LlmMessage, LlmProvider, LlmRequest,
+    LlmStreamEvent, MessageRole, OpenAiProvider, SecretString, ToolDefinition,
+    infer_provider_from_model, parse_provider_and_model,
+};
+use zeal_protocol::LlmProviderKind;
+
+struct MockResponse {
+    status: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+async fn spawn_mock_server(
+    response: MockResponse,
+) -> (
+    String,
+    Arc<Mutex<Option<(String, HashMap<String, String>, String)>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let addr = listener.local_addr().expect("mock local_addr");
+    let captured = Arc::new(Mutex::new(None));
+    let captured_clone = Arc::clone(&captured);
+
+    let handle = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut buf = Vec::new();
+        let mut temp = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_length = 0usize;
+
+        loop {
+            let n = stream.read(&mut temp).await.expect("read request");
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&temp[..n]);
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let end = pos + 4;
+                header_end = Some(end);
+                let head = String::from_utf8_lossy(&buf[..pos]);
+                for line in head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(end) = header_end
+                && buf.len() >= end + content_length
+            {
+                break;
+            }
+        }
+
+        let end = header_end.unwrap_or(buf.len());
+        let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+        let mut lines = head.lines();
+        let request_line = lines.next().unwrap_or_default().to_string();
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        let body = String::from_utf8_lossy(&buf[end..]).into_owned();
+        *captured_clone.lock().expect("lock captured") = Some((request_line, headers, body));
+
+        let mut resp = format!("HTTP/1.1 {}\r\n", response.status);
+        for (k, v) in response.headers {
+            resp.push_str(&format!("{k}: {v}\r\n"));
+        }
+        resp.push_str(&format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+            response.body.len(),
+            response.body
+        ));
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    });
+
+    (format!("http://{addr}"), captured, handle)
+}
+
+fn sample_request(model: &str, prompt_caching: bool) -> LlmRequest {
+    LlmRequest {
+        model: model.to_string(),
+        system: Some("You are Zeal.".to_string()),
+        messages: vec![LlmMessage {
+            role: MessageRole::User,
+            content: vec![ContentBlock::Text {
+                text: "Read Cargo.toml".to_string(),
+            }],
+        }],
+        tools: vec![ToolDefinition {
+            name: "read_file".to_string(),
+            description: "Reads a file".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }),
+        }],
+        max_tokens: 1024,
+        reasoning_effort: None,
+        prompt_caching,
+    }
+}
+
+#[test]
+fn secret_string_redacts_debug_and_display() {
+    let raw = "sk-ant-api03-supersecret-value-123456";
+    let secret = SecretString::new(raw.to_string());
+    assert_eq!(secret.expose_secret(), raw);
+    assert_eq!(format!("{secret:?}"), "<redacted>");
+    assert_eq!(format!("{secret}"), "<redacted>");
+    assert!(!format!("{secret:?}").contains(raw));
+    assert!(!format!("{secret}").contains(raw));
+
+    assert_eq!(
+        infer_provider_from_model("claude-sonnet-4-20250514"),
+        LlmProviderKind::Anthropic
+    );
+    assert_eq!(infer_provider_from_model("gpt-5"), LlmProviderKind::OpenAi);
+    assert_eq!(
+        infer_provider_from_model("gemini-2.5-pro"),
+        LlmProviderKind::Gemini
+    );
+    assert_eq!(
+        parse_provider_and_model("openai/o3-mini"),
+        (LlmProviderKind::OpenAi, "o3-mini".to_string())
+    );
+}
+
+#[tokio::test]
+async fn anthropic_streams_thinking_text_tool_use_and_usage() {
+    let sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":40}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Need to inspect\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_abc\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Let me read it.\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"Cargo.toml\\\"}\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":25}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+
+    let (base_url, captured, handle) = spawn_mock_server(MockResponse {
+        status: "200 OK".to_string(),
+        headers: vec![("Content-Type".to_string(), "text/event-stream".to_string())],
+        body: sse.to_string(),
+    })
+    .await;
+
+    let provider = AnthropicProvider::new(SecretString::new("ant-key-123".into()), Some(base_url));
+    let (tx, mut rx) = mpsc::channel(32);
+    provider
+        .stream(
+            sample_request("claude-sonnet-4-20250514", true),
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("anthropic stream ok");
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("server timeout")
+        .expect("server join");
+
+    let (_, headers, body) = captured
+        .lock()
+        .expect("lock")
+        .take()
+        .expect("captured request");
+    assert_eq!(
+        headers.get("x-api-key").map(String::as_str),
+        Some("ant-key-123")
+    );
+    assert!(headers.contains_key("anthropic-version"));
+    assert!(
+        body.contains("cache_control"),
+        "missing cache_control: {body}"
+    );
+
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.push(ev);
+    }
+    assert!(events.contains(&LlmStreamEvent::ThinkingDelta("Need to inspect".into())));
+    assert!(events.contains(&LlmStreamEvent::ThinkingSignature("sig_abc".into())));
+    assert!(events.contains(&LlmStreamEvent::TextDelta("Let me read it.".into())));
+    assert!(events.contains(&LlmStreamEvent::ToolUseComplete {
+        id: "toolu_1".into(),
+        name: "read_file".into(),
+        input: serde_json::json!({ "path": "Cargo.toml" }),
+    }));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        LlmStreamEvent::Usage(u) if u.input_tokens == Some(100) && u.cached_tokens == Some(40) && u.output_tokens == Some(25)
+    )));
+    assert_eq!(events.last(), Some(&LlmStreamEvent::Done));
+}
+
+#[tokio::test]
+async fn openai_streams_text_tool_calls_and_usage() {
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Checking...\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Cargo.toml\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":80,\"prompt_tokens_details\":{\"cached_tokens\":16},\"completion_tokens\":20}}\n\n",
+        "data: [DONE]\n\n"
+    );
+
+    let (base_url, captured, handle) = spawn_mock_server(MockResponse {
+        status: "200 OK".to_string(),
+        headers: vec![("Content-Type".to_string(), "text/event-stream".to_string())],
+        body: sse.to_string(),
+    })
+    .await;
+
+    let provider = OpenAiProvider::new(SecretString::new("oai-key-999".into()), Some(base_url));
+    let (tx, mut rx) = mpsc::channel(32);
+    provider
+        .stream(sample_request("gpt-5", false), tx, CancellationToken::new())
+        .await
+        .expect("openai stream ok");
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("server timeout")
+        .expect("server join");
+
+    let (_, headers, _) = captured
+        .lock()
+        .expect("lock")
+        .take()
+        .expect("captured request");
+    assert_eq!(
+        headers.get("authorization").map(String::as_str),
+        Some("Bearer oai-key-999")
+    );
+
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.push(ev);
+    }
+    assert!(events.contains(&LlmStreamEvent::TextDelta("Checking...".into())));
+    assert!(events.contains(&LlmStreamEvent::ToolUseComplete {
+        id: "call_1".into(),
+        name: "read_file".into(),
+        input: serde_json::json!({ "path": "Cargo.toml" }),
+    }));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        LlmStreamEvent::Usage(u) if u.input_tokens == Some(80) && u.cached_tokens == Some(16) && u.output_tokens == Some(20)
+    )));
+    assert_eq!(events.last(), Some(&LlmStreamEvent::Done));
+}
+
+#[tokio::test]
+async fn gemini_streams_thought_text_function_call_and_usage() {
+    let sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"Thinking first\"},{\"text\":\"Reading now.\"},{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"path\":\"Cargo.toml\"}}}]}}],\"usageMetadata\":{\"promptTokenCount\":60,\"cachedContentTokenCount\":12,\"candidatesTokenCount\":18}}\n\n";
+
+    let (base_url, captured, handle) = spawn_mock_server(MockResponse {
+        status: "200 OK".to_string(),
+        headers: vec![("Content-Type".to_string(), "text/event-stream".to_string())],
+        body: sse.to_string(),
+    })
+    .await;
+
+    let provider = GeminiProvider::new(SecretString::new("gem-key-777".into()), Some(base_url));
+    let (tx, mut rx) = mpsc::channel(32);
+    provider
+        .stream(
+            sample_request("gemini-2.5-pro", false),
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("gemini stream ok");
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("server timeout")
+        .expect("server join");
+
+    let (_, headers, _) = captured
+        .lock()
+        .expect("lock")
+        .take()
+        .expect("captured request");
+    assert_eq!(
+        headers.get("x-goog-api-key").map(String::as_str),
+        Some("gem-key-777")
+    );
+
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.push(ev);
+    }
+    assert!(events.contains(&LlmStreamEvent::ThinkingDelta("Thinking first".into())));
+    assert!(events.contains(&LlmStreamEvent::TextDelta("Reading now.".into())));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        LlmStreamEvent::ToolUseComplete { name, input, .. }
+            if name == "read_file" && *input == serde_json::json!({ "path": "Cargo.toml" })
+    )));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        LlmStreamEvent::Usage(u) if u.input_tokens == Some(60) && u.cached_tokens == Some(12) && u.output_tokens == Some(18)
+    )));
+    assert_eq!(events.last(), Some(&LlmStreamEvent::Done));
+}
+
+#[tokio::test]
+async fn http_429_with_retry_after_emits_rate_limited_and_malformed_sse_errors_cleanly() {
+    // 1. HTTP 429 with Retry-After
+    let (base_url_429, _, handle_429) = spawn_mock_server(MockResponse {
+        status: "429 Too Many Requests".to_string(),
+        headers: vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("Retry-After".to_string(), "42".to_string()),
+        ],
+        body: "{\"error\":\"rate limit exceeded\"}".to_string(),
+    })
+    .await;
+
+    let provider = OpenAiProvider::new(SecretString::new("k".into()), Some(base_url_429));
+    let (tx, mut rx) = mpsc::channel(16);
+    let err = provider
+        .stream(sample_request("gpt-5", false), tx, CancellationToken::new())
+        .await
+        .expect_err("expected 429 error");
+    tokio::time::timeout(Duration::from_secs(5), handle_429)
+        .await
+        .expect("429 server timeout")
+        .expect("join 429");
+    assert!(
+        matches!(
+            err,
+            LlmError::RateLimited {
+                retry_after_secs: Some(42),
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+    let ev = rx.recv().await.expect("rate limit event");
+    assert!(
+        matches!(
+            ev,
+            LlmStreamEvent::RateLimited {
+                reset_at_unix: Some(_),
+                ..
+            }
+        ),
+        "unexpected event: {ev:?}"
+    );
+
+    // 2. Malformed JSON SSE payload
+    let (base_url_bad, _, handle_bad) = spawn_mock_server(MockResponse {
+        status: "200 OK".to_string(),
+        headers: vec![("Content-Type".to_string(), "text/event-stream".to_string())],
+        body: "data: {not-valid-json\n\n".to_string(),
+    })
+    .await;
+    let provider_bad = OpenAiProvider::new(SecretString::new("k".into()), Some(base_url_bad));
+    let (tx2, _rx2) = mpsc::channel(16);
+    let err2 = provider_bad
+        .stream(
+            sample_request("gpt-5", false),
+            tx2,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("expected parse error");
+    tokio::time::timeout(Duration::from_secs(5), handle_bad)
+        .await
+        .expect("bad server timeout")
+        .expect("join bad");
+    assert!(
+        matches!(err2, LlmError::StreamParse(_)),
+        "expected StreamParse, got: {err2:?}"
+    );
+
+    // 3. Truncated Anthropic SSE stream (missing message_stop)
+    let (base_url_trunc, _, handle_trunc) = spawn_mock_server(MockResponse {
+        status: "200 OK".to_string(),
+        headers: vec![("Content-Type".to_string(), "text/event-stream".to_string())],
+        body: "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n".to_string(),
+    })
+    .await;
+    let provider_trunc =
+        AnthropicProvider::new(SecretString::new("k".into()), Some(base_url_trunc));
+    let (tx3, _rx3) = mpsc::channel(16);
+    let err3 = provider_trunc
+        .stream(
+            sample_request("claude-sonnet-4-20250514", false),
+            tx3,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("expected truncated stream error");
+    tokio::time::timeout(Duration::from_secs(5), handle_trunc)
+        .await
+        .expect("trunc server timeout")
+        .expect("join trunc");
+    assert!(
+        matches!(err3, LlmError::StreamParse(_)),
+        "expected StreamParse on truncated stream, got: {err3:?}"
+    );
+}
