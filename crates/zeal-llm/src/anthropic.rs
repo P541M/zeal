@@ -3,7 +3,7 @@
 use crate::secrets::SecretString;
 use crate::{
     ContentBlock, LlmError, LlmMessage, LlmProvider, LlmRequest, LlmStreamEvent, MessageRole,
-    TokenUsage, estimate_cost_micros, handle_error_response, next_sse_event,
+    TokenUsage, estimate_anthropic_cost_micros, handle_error_response, next_sse_event,
 };
 use eventsource_stream::Eventsource;
 use reqwest::Client;
@@ -223,7 +223,7 @@ impl LlmProvider for AnthropicProvider {
             }
 
             if input_tokens.is_some() || cached_tokens.is_some() || output_tokens.is_some() {
-                let cost_micros = estimate_cost_micros(
+                let cost_micros = estimate_anthropic_cost_micros(
                     &req.model,
                     input_tokens.unwrap_or(0),
                     cached_tokens.unwrap_or(0),

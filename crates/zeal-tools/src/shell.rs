@@ -99,21 +99,58 @@ pub async fn run_shell(
 
     let (chunk_tx, mut chunk_rx) = mpsc::channel::<String>(128);
     let reader_handle = std::thread::spawn(move || {
+        const DSR: &[u8] = b"\x1b[6n";
         let mut buf = [0u8; 4096];
+        let mut pending: Vec<u8> = Vec::new();
         loop {
             match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) | Err(_) => {
+                    if !pending.is_empty() {
+                        let tail = String::from_utf8_lossy(&pending).into_owned();
+                        let _ = chunk_tx.blocking_send(tail);
+                    }
+                    break;
+                }
                 Ok(n) => {
-                    let raw = String::from_utf8_lossy(&buf[..n]);
-                    // Windows ConPTY emits DSR (`ESC [ 6 n`) and blocks waiting for
-                    // a CPR reply (`ESC [ 1 ; 1 R`) from the PTY host.
-                    if raw.contains("\x1b[6n") {
+                    pending.extend_from_slice(&buf[..n]);
+                    // Answer Windows ConPTY DSR (`ESC [ 6 n`) with CPR (`ESC [ 1 ; 1 R`)
+                    // and strip complete DSR sequences across read boundaries.
+                    while let Some(pos) = pending.windows(DSR.len()).position(|w| w == DSR) {
                         let _ = writer.write_all(b"\x1b[1;1R");
                         let _ = writer.flush();
+                        pending.drain(pos..pos + DSR.len());
                     }
-                    let chunk = raw.replace("\x1b[6n", "");
-                    if !chunk.is_empty() && chunk_tx.blocking_send(chunk).is_err() {
-                        break;
+
+                    // Keep any trailing partial prefix of DSR (`\x1b`, `\x1b[`, `\x1b[6`).
+                    let dsr_holdback = (1..DSR.len())
+                        .rev()
+                        .find(|&k| pending.len() >= k && pending[pending.len() - k..] == DSR[..k])
+                        .unwrap_or(0);
+                    let emit_limit = pending.len() - dsr_holdback;
+                    if emit_limit == 0 {
+                        continue;
+                    }
+
+                    // Emit only complete UTF-8 sequences, carrying over trailing partial bytes.
+                    let slice = &pending[..emit_limit];
+                    let valid_bytes = match std::str::from_utf8(slice) {
+                        Ok(s) => s.len(),
+                        Err(e) => {
+                            if e.error_len().is_some() {
+                                // Invalid UTF-8 byte sequence: emit lossily up to emit_limit.
+                                emit_limit
+                            } else {
+                                // Incomplete multi-byte UTF-8 sequence at end of buffer.
+                                e.valid_up_to()
+                            }
+                        }
+                    };
+                    if valid_bytes > 0 {
+                        let chunk = String::from_utf8_lossy(&pending[..valid_bytes]).into_owned();
+                        pending.drain(..valid_bytes);
+                        if !chunk.is_empty() && chunk_tx.blocking_send(chunk).is_err() {
+                            return;
+                        }
                     }
                 }
             }
@@ -130,6 +167,7 @@ pub async fn run_shell(
     let mut output = String::new();
     let mut timed_out = false;
     let mut cancelled = false;
+    let mut reader_open = true;
     let mut exit_code: Option<i32> = None;
     let sleep = tokio::time::sleep(timeout);
     tokio::pin!(sleep);
@@ -148,12 +186,17 @@ pub async fn run_shell(
                 exit_code = res.ok().flatten();
                 break;
             }
-            maybe_chunk = chunk_rx.recv() => {
-                if let Some(chunk) = maybe_chunk {
-                    if let Some(ref cb) = on_output {
-                        cb(chunk.clone());
+            maybe_chunk = chunk_rx.recv(), if reader_open => {
+                match maybe_chunk {
+                    Some(chunk) => {
+                        if let Some(ref cb) = on_output {
+                            cb(chunk.clone());
+                        }
+                        append_bounded(&mut output, &chunk, MAX_SHELL_OUTPUT_BYTES);
                     }
-                    append_bounded(&mut output, &chunk, MAX_SHELL_OUTPUT_BYTES);
+                    None => {
+                        reader_open = false;
+                    }
                 }
             }
         }
@@ -176,6 +219,8 @@ pub async fn run_shell(
         }
         let _ = killer.kill();
         drop(pair.master);
+        // Drop receiver BEFORE joining reader thread so a full bounded channel never deadlocks.
+        drop(chunk_rx);
         let _ = reader_handle.join();
         if cancelled {
             return Err(ToolError::Cancelled);

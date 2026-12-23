@@ -681,3 +681,112 @@ fn classify_tool_handles_native_claude_and_codex_paths() {
     assert!(codex_paths[0].ends_with(".env"));
     assert!(codex_paths[1].ends_with("src/lib.rs") || codex_paths[1].ends_with("src\\lib.rs"));
 }
+
+#[tokio::test]
+async fn native_agent_merges_consecutive_user_messages_and_aborts_sequential_batch_on_cancel() {
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let cfg_dir = TempDir::new().expect("cfg");
+    let store = Arc::new(EventStore::open(&state.path().join("zeal.db")).expect("db"));
+
+    // Seed two consecutive UserMessage events (simulating a prior cancelled turn with no text).
+    let s = store
+        .create_session_with_options(
+            &ws.path().to_string_lossy(),
+            None,
+            BackendKind::Native,
+            None,
+            AutonomyMode::AutoWorkspace,
+        )
+        .expect("session");
+    store
+        .append_event(
+            &s.id,
+            None,
+            &ServerEvent::UserMessage {
+                content: "First orphan prompt".into(),
+            },
+        )
+        .expect("u1");
+    store
+        .append_event(
+            &s.id,
+            None,
+            &ServerEvent::UserMessage {
+                content: "Second prompt".into(),
+            },
+        )
+        .expect("u2");
+
+    let second_file = ws.path().join("must_not_exist.txt");
+    let (provider, captured) = ScriptedProvider::new(vec![vec![
+        LlmStreamEvent::ToolUseComplete {
+            id: "s1".into(),
+            name: "write_file".into(),
+            input: json!({ "path": "first.txt", "content": "one" }),
+        },
+        LlmStreamEvent::ToolUseComplete {
+            id: "s2".into(),
+            name: "write_file".into(),
+            input: json!({ "path": "must_not_exist.txt", "content": "two" }),
+        },
+        LlmStreamEvent::Done,
+    ]]);
+
+    let backend = NativeAgentBackend::with_provider_override(
+        Arc::clone(&store),
+        LlmConfig::default(),
+        cfg_dir.path().to_path_buf(),
+        Arc::new(provider),
+    );
+    let cancel = CancellationToken::new();
+    let cancel_in_perm = cancel.clone();
+    let perm_calls = Arc::new(Mutex::new(0usize));
+    let perm_calls_cb = Arc::clone(&perm_calls);
+    let on_perm: zeal_agents::PermissionCallback = Arc::new(move |_| {
+        let mut n = perm_calls_cb.lock().expect("lock");
+        *n += 1;
+        if *n == 1 {
+            cancel_in_perm.cancel();
+        }
+        Box::pin(async {
+            zeal_agents::BackendPermissionReply::Allow {
+                updated_input: None,
+            }
+        })
+    });
+
+    let (ev_tx, _ev_rx) = mpsc::channel(32);
+    let res = zeal_agents::AgentBackend::run_turn(
+        &backend,
+        zeal_agents::BackendTurnRequest {
+            session_id: s.id,
+            workspace_root: ws.path().to_path_buf(),
+            prompt: "Second prompt".into(),
+            external_session_id: None,
+            model: None,
+            effort: None,
+        },
+        ev_tx,
+        on_perm,
+        None,
+        cancel,
+    )
+    .await;
+    assert!(
+        matches!(res, Err(zeal_agents::AgentError::Cancelled)),
+        "expected Cancelled, got: {res:?}"
+    );
+    assert!(
+        !second_file.exists(),
+        "tool #2 must NOT execute after cancellation during tool #1"
+    );
+    let reqs = captured.lock().expect("cap");
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0].messages.len(),
+        1,
+        "consecutive UserMessages should merge into 1 message: {:?}",
+        reqs[0].messages
+    );
+}

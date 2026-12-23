@@ -197,11 +197,28 @@ pub fn parse_provider_and_model(spec: &str) -> (LlmProviderKind, String) {
 
 /// Estimates cost in micro-dollars (1e-6 USD) for known models, returning `None`
 /// for unrecognized models rather than guessing.
+///
+/// Expects `input_tokens` to INCLUDE `cached_tokens` (OpenAI/Gemini convention).
+/// For Anthropic (where `input_tokens` excludes `cache_read_input_tokens`), use
+/// [`estimate_anthropic_cost_micros`].
 #[must_use]
 pub fn estimate_cost_micros(
     model: &str,
     input_tokens: u64,
     cached_tokens: u64,
+    output_tokens: u64,
+) -> Option<u64> {
+    let uncached = input_tokens.saturating_sub(cached_tokens);
+    estimate_anthropic_cost_micros(model, uncached, cached_tokens, output_tokens)
+}
+
+/// Estimates cost in micro-dollars (1e-6 USD) when `uncached_input_tokens`
+/// already excludes `cached_read_tokens` (Anthropic Messages API convention).
+#[must_use]
+pub fn estimate_anthropic_cost_micros(
+    model: &str,
+    uncached_input_tokens: u64,
+    cached_read_tokens: u64,
     output_tokens: u64,
 ) -> Option<u64> {
     let lower = model.to_ascii_lowercase();
@@ -226,9 +243,8 @@ pub fn estimate_cost_micros(
         return None;
     };
 
-    let uncached = input_tokens.saturating_sub(cached_tokens) as f64;
-    let usd = (uncached * in_rate
-        + (cached_tokens as f64) * cache_rate
+    let usd = ((uncached_input_tokens as f64) * in_rate
+        + (cached_read_tokens as f64) * cache_rate
         + (output_tokens as f64) * out_rate)
         / 1_000_000.0;
     let micros = (usd * 1_000_000.0).round();
@@ -239,15 +255,40 @@ pub fn estimate_cost_micros(
     }
 }
 
+/// Returns `true` only when `base_url` parses as an exact loopback authority
+/// (`127.0.0.1`, `localhost`, or `[::1]`) without userinfo (`@`).
+#[must_use]
+pub fn is_loopback_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some(end_bracket) = after_bracket.find(']') else {
+            return false;
+        };
+        let inner = &after_bracket[..end_bracket];
+        let trailing = &after_bracket[end_bracket + 1..];
+        if !trailing.is_empty() && !trailing.starts_with(':') {
+            return false;
+        }
+        inner
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
 pub(crate) fn build_http_client(base_url: &str) -> Client {
-    let lower = base_url.trim().to_ascii_lowercase();
-    let is_loopback = lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("https://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("https://localhost")
-        || lower.starts_with("http://[::1]")
-        || lower.starts_with("https://[::1]");
-    if is_loopback {
+    if is_loopback_url(base_url) {
         Client::builder()
             .no_proxy()
             .build()
@@ -267,7 +308,8 @@ pub(crate) async fn handle_error_response(
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok());
-    let body = resp.text().await.unwrap_or_default();
+    let raw_body = resp.text().await.unwrap_or_default();
+    let body = sanitize_error_body(&raw_body);
 
     if status == StatusCode::TOO_MANY_REQUESTS {
         let now = SystemTime::now()
@@ -298,6 +340,24 @@ pub(crate) async fn handle_error_response(
         status: status.as_u16(),
         body,
     }
+}
+
+fn sanitize_error_body(raw: &str) -> String {
+    let mut out = raw.chars().take(1024).collect::<String>();
+    for prefix in ["sk-ant-", "sk-", "ghp_", "AIza"] {
+        while let Some(pos) = out.find(prefix) {
+            let end = out[pos..]
+                .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.'))
+                .map(|rel| pos + rel)
+                .unwrap_or(out.len());
+            if end - pos >= 12 {
+                out.replace_range(pos..end, "[REDACTED]");
+            } else {
+                break;
+            }
+        }
+    }
+    out
 }
 
 pub(crate) async fn next_sse_event<S, E>(

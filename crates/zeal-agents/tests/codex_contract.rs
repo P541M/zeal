@@ -500,3 +500,135 @@ fn build_codex_args_uses_app_server_without_bypass() {
     assert!(!args.iter().any(|a| a.contains("dangerously-bypass")));
     assert!(!args.iter().any(|a| a == "never"));
 }
+
+#[tokio::test]
+async fn codex_ignores_low_usage_rate_limits_fails_on_failed_turn_and_extracts_cached_or_map_paths()
+{
+    // 1. Low-usage rateLimits telemetry must NOT emit RateLimitHit; failed turn MUST error.
+    let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+    let (server_read, mut server_write) = tokio::io::split(server_io);
+    let (client_read, client_write) = tokio::io::split(client_io);
+
+    let mock_server = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read);
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+            .await
+            .expect("w");
+        let _ = read_json_line(&mut reader).await;
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"t1\"}}}\n")
+            .await
+            .expect("w");
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"u1\"}}}\n")
+            .await
+            .expect("w");
+        server_write.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"account/rateLimits/updated\",\"params\":{\"rateLimits\":{\"primary\":{\"usedPercent\":12,\"resetsAt\":1760000000}}}}\n").await.expect("w");
+        server_write.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"u1\",\"status\":\"failed\",\"error\":{\"message\":\"context limit exceeded\"}}}}\n").await.expect("w");
+    });
+
+    let (ev_tx, mut ev_rx) = mpsc::channel(16);
+    let on_perm: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    let err = run_jsonrpc_protocol(
+        BufReader::new(client_read),
+        client_write,
+        sample_req(None),
+        ev_tx,
+        on_perm,
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("failed turn must return Err");
+    mock_server.await.expect("mock");
+    assert!(
+        err.to_string().contains("context limit exceeded"),
+        "unexpected error: {err}"
+    );
+    while let Some(ev) = ev_rx.recv().await {
+        assert!(
+            !matches!(ev, BackendEvent::RateLimitHit { .. }),
+            "low-usage rateLimits must not emit RateLimitHit: {ev:?}"
+        );
+    }
+
+    // 2. fileChange approval with omitted changes uses cached item/started paths + grantRoot.
+    let (client_io2, server_io2) = tokio::io::duplex(32 * 1024);
+    let (server_read2, mut server_write2) = tokio::io::split(server_io2);
+    let (client_read2, client_write2) = tokio::io::split(client_io2);
+
+    let mock_server2 = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read2);
+        let _ = read_json_line(&mut reader).await;
+        server_write2
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+            .await
+            .expect("w");
+        let _ = read_json_line(&mut reader).await;
+        let _ = read_json_line(&mut reader).await;
+        server_write2
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"t2\"}}}\n")
+            .await
+            .expect("w");
+        let _ = read_json_line(&mut reader).await;
+        server_write2
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"u2\"}}}\n")
+            .await
+            .expect("w");
+        server_write2.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"item/started\",\"params\":{\"item\":{\"id\":\"fc_9\",\"type\":\"fileChange\",\"changes\":{\"src/secret.rs\":{\"kind\":\"update\"}}}}}\n").await.expect("w");
+        server_write2.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":501,\"method\":\"item/fileChange/requestApproval\",\"params\":{\"itemId\":\"fc_9\",\"grantRoot\":\"C:\\\\outside\"}}\n").await.expect("w");
+        let _ = read_json_line(&mut reader).await;
+        server_write2.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"u2\",\"status\":\"completed\"}}}\n").await.expect("w");
+    });
+
+    let captured_q = Arc::new(Mutex::new(None::<BackendPermissionQuery>));
+    let cq = Arc::clone(&captured_q);
+    let on_perm2: PermissionCallback = Arc::new(move |q| {
+        *cq.lock().expect("lock") = Some(q);
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "nope".into(),
+            }
+        })
+    });
+    let (ev_tx2, _ev_rx2) = mpsc::channel(16);
+    run_jsonrpc_protocol(
+        BufReader::new(client_read2),
+        client_write2,
+        sample_req(None),
+        ev_tx2,
+        on_perm2,
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("completed");
+    mock_server2.await.expect("mock2");
+    let q = captured_q.lock().expect("lock").clone().expect("query");
+    let paths: Vec<&str> = q
+        .input
+        .get("paths")
+        .and_then(Value::as_array)
+        .expect("paths array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        paths.contains(&"src/secret.rs"),
+        "missing cached object-map path: {paths:?}"
+    );
+    assert!(
+        paths.contains(&"C:\\outside"),
+        "missing grantRoot path: {paths:?}"
+    );
+}

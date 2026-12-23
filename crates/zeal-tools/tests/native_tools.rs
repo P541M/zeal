@@ -201,6 +201,37 @@ fn search_and_list_respect_gitignore_zealignore_and_exclude_secrets() {
             "forbidden file leaked in list_files: {forbidden} in {files:?}"
         );
     }
+
+    // Explicitly passing protected directories/files as `args.path` must still exclude them.
+    for blocked_path in [".git", ".git/config", ".zeal", ".zeal/config.toml", ".env"] {
+        let s = search_files(
+            root,
+            &SearchFilesArgs {
+                query: "NEEDLE".to_string(),
+                path: Some(blocked_path.to_string()),
+                regex: false,
+                case_insensitive: false,
+                max_results: Some(50),
+            },
+        )
+        .expect("search blocked path");
+        assert!(
+            s.is_empty(),
+            "search_files leaked protected path '{blocked_path}': {s:?}"
+        );
+        let l = list_files(
+            root,
+            &ListFilesArgs {
+                path: Some(blocked_path.to_string()),
+                max_results: Some(50),
+            },
+        )
+        .expect("list blocked path");
+        assert!(
+            l.is_empty(),
+            "list_files leaked protected path '{blocked_path}': {l:?}"
+        );
+    }
 }
 
 #[tokio::test]

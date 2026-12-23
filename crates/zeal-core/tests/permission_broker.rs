@@ -318,6 +318,34 @@ fn session_grant_allows_subsequent_non_protected_calls_but_never_protected_paths
         BrokerVerdict::Ask { .. }
     ));
 
+    // Read/Search on .git and .zeal must ask (never silently auto-allow).
+    for protected in [ws.path().join(".git"), ws.path().join(".zeal/config.toml")] {
+        for action in [ToolActionKind::Read, ToolActionKind::Search] {
+            let req = make_request("s1", "Read", action, vec![protected.clone()], None);
+            for mode in [
+                AutonomyMode::Plan,
+                AutonomyMode::Supervised,
+                AutonomyMode::AutoWorkspace,
+            ] {
+                assert!(
+                    matches!(
+                        broker.evaluate(mode, ws.path(), &req),
+                        BrokerVerdict::Ask { .. }
+                    ),
+                    "expected Ask for {action:?} on {} in {mode:?}",
+                    protected.display()
+                );
+            }
+        }
+    }
+
+    // AutoWorkspace Edit with empty target_paths must fail closed (Ask).
+    let empty_edit = make_request("s1", "Edit", ToolActionKind::Edit, vec![], None);
+    assert!(matches!(
+        broker.evaluate(AutonomyMode::AutoWorkspace, ws.path(), &empty_edit),
+        BrokerVerdict::Ask { .. }
+    ));
+
     // Clearing grants restores Ask behavior.
     broker.clear_session_grants("s1");
     assert!(matches!(

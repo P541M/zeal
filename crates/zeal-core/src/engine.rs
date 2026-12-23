@@ -991,7 +991,7 @@ async fn run_single_turn(
                 tx,
                 sid_task,
                 ServerEvent::Error {
-                    message: err.to_string(),
+                    message: redact_secrets(&err.to_string()),
                 },
             )
             .await;

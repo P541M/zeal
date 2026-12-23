@@ -2791,6 +2791,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "crossterm",
  "serde_json",
  "tempfile",
  "tokio",
@@ -2801,6 +2802,7 @@ dependencies = [
  "zeal-agents",
  "zeal-core",
  "zeal-daemon",
+ "zeal-llm",
  "zeal-protocol",
  "zeal-tui",
 ]

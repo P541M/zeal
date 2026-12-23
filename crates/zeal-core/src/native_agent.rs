@@ -163,14 +163,21 @@ impl AgentBackend for NativeAgentBackend {
 
                 let (stream_tx, mut stream_rx) = mpsc::channel::<LlmStreamEvent>(128);
                 let prov = Arc::clone(&provider);
-                let cancel_llm = cancel.clone();
+                let cancel_llm = cancel.child_token();
+                struct CancelOnDrop(CancellationToken);
+                impl Drop for CancelOnDrop {
+                    fn drop(&mut self) {
+                        self.0.cancel();
+                    }
+                }
+                let _llm_cancel_guard = CancelOnDrop(cancel_llm.clone());
                 let llm_task =
                     tokio::spawn(async move { prov.stream(llm_req, stream_tx, cancel_llm).await });
 
                 let mut assistant_blocks: Vec<ContentBlock> = Vec::new();
                 let mut text_buf = String::new();
                 let mut thinking_buf = String::new();
-                let mut thinking_sig: Option<String> = None;
+                let mut thinking_sig = String::new();
                 let mut tool_calls: Vec<(String, String, Value)> = Vec::new();
 
                 while let Some(ev) = stream_rx.recv().await {
@@ -186,7 +193,7 @@ impl AgentBackend for NativeAgentBackend {
                             }
                         }
                         LlmStreamEvent::ThinkingSignature(sig) => {
-                            thinking_sig = Some(sig);
+                            thinking_sig.push_str(&sig);
                         }
                         LlmStreamEvent::TextDelta(delta) => {
                             text_buf.push_str(&delta);
@@ -237,9 +244,14 @@ impl AgentBackend for NativeAgentBackend {
                 }
 
                 if !thinking_buf.is_empty() {
+                    let signature = if thinking_sig.is_empty() {
+                        None
+                    } else {
+                        Some(thinking_sig)
+                    };
                     assistant_blocks.push(ContentBlock::Thinking {
                         text: thinking_buf,
-                        signature: thinking_sig,
+                        signature,
                     });
                 }
                 if !text_buf.is_empty() {
@@ -269,46 +281,48 @@ impl AgentBackend for NativeAgentBackend {
                 let all_read_only = tool_calls
                     .iter()
                     .all(|(_, name, _)| is_read_only_tool(name));
-                let tool_results = if all_read_only {
+                let result_blocks = if all_read_only {
                     let futs = tool_calls.into_iter().map(|(id, name, input)| {
                         execute_single_tool(
                             id,
                             name,
                             input,
                             req.workspace_root.clone(),
-                            &project_ctx,
+                            project_ctx.clone(),
                             &event_tx,
                             &on_permission,
                             &on_spawn,
                             &cancel,
                         )
                     });
-                    join_all(futs).await
+                    let tool_results = join_all(futs).await;
+                    let mut out = Vec::with_capacity(tool_results.len());
+                    for res in tool_results {
+                        out.push(res?);
+                    }
+                    out
                 } else {
                     let mut out = Vec::with_capacity(tool_calls.len());
                     for (id, name, input) in tool_calls {
-                        out.push(
-                            execute_single_tool(
-                                id,
-                                name,
-                                input,
-                                req.workspace_root.clone(),
-                                &project_ctx,
-                                &event_tx,
-                                &on_permission,
-                                &on_spawn,
-                                &cancel,
-                            )
-                            .await,
-                        );
+                        if cancel.is_cancelled() {
+                            return Err(AgentError::Cancelled);
+                        }
+                        let block = execute_single_tool(
+                            id,
+                            name,
+                            input,
+                            req.workspace_root.clone(),
+                            project_ctx.clone(),
+                            &event_tx,
+                            &on_permission,
+                            &on_spawn,
+                            &cancel,
+                        )
+                        .await?;
+                        out.push(block);
                     }
                     out
                 };
-
-                let mut result_blocks = Vec::with_capacity(tool_results.len());
-                for res in tool_results {
-                    result_blocks.push(res?);
-                }
                 messages.push(LlmMessage {
                     role: MessageRole::User,
                     content: result_blocks,
@@ -349,13 +363,26 @@ impl NativeAgentBackend {
                             }],
                         });
                     }
-                    messages.push(LlmMessage {
-                        role: MessageRole::User,
-                        content: vec![ContentBlock::Text { text: content }],
-                    });
+                    if let Some(last) = messages.last_mut()
+                        && last.role == MessageRole::User
+                        && let Some(ContentBlock::Text { text }) = last.content.last_mut()
+                    {
+                        text.push_str("\n\n");
+                        text.push_str(&content);
+                    } else {
+                        messages.push(LlmMessage {
+                            role: MessageRole::User,
+                            content: vec![ContentBlock::Text { text: content }],
+                        });
+                    }
                 }
                 ServerEvent::TokenDelta { text } => {
                     assistant_buf.push_str(&text);
+                }
+                ServerEvent::ToolCallStarted { .. } => {
+                    if !assistant_buf.is_empty() && !assistant_buf.ends_with('\n') {
+                        assistant_buf.push('\n');
+                    }
                 }
                 ServerEvent::TurnCompleted if !assistant_buf.is_empty() => {
                     messages.push(LlmMessage {
@@ -378,18 +405,26 @@ impl NativeAgentBackend {
         }
 
         // CoreEngine persists UserMessage right before invoking run_turn; avoid
-        // duplicating the trailing user message if it already matches `current_prompt`.
+        // duplicating the trailing user message if it already matches or ends with `current_prompt`.
         let already_tail = messages.last().is_some_and(|m| {
             m.role == MessageRole::User
-                && matches!(m.content.as_slice(), [ContentBlock::Text { text }] if text == current_prompt)
+                && matches!(m.content.as_slice(), [ContentBlock::Text { text }] if text == current_prompt || text.ends_with(&format!("\n\n{current_prompt}")))
         });
         if !already_tail {
-            messages.push(LlmMessage {
-                role: MessageRole::User,
-                content: vec![ContentBlock::Text {
-                    text: current_prompt.to_string(),
-                }],
-            });
+            if let Some(last) = messages.last_mut()
+                && last.role == MessageRole::User
+                && let Some(ContentBlock::Text { text }) = last.content.last_mut()
+            {
+                text.push_str("\n\n");
+                text.push_str(current_prompt);
+            } else {
+                messages.push(LlmMessage {
+                    role: MessageRole::User,
+                    content: vec![ContentBlock::Text {
+                        text: current_prompt.to_string(),
+                    }],
+                });
+            }
         }
 
         Ok(messages)
@@ -402,18 +437,24 @@ async fn execute_single_tool(
     tool_name: String,
     input: Value,
     workspace_root: PathBuf,
-    project_ctx: &ProjectContext,
+    project_ctx: ProjectContext,
     event_tx: &mpsc::Sender<BackendEvent>,
     on_permission: &PermissionCallback,
     on_spawn: &Option<ChildPidCallback>,
     cancel: &CancellationToken,
 ) -> Result<ContentBlock, AgentError> {
+    if cancel.is_cancelled() {
+        return Err(AgentError::Cancelled);
+    }
     let query = BackendPermissionQuery {
         request_id: call_id.clone(),
         tool_name: tool_name.clone(),
         input: input.clone(),
     };
     let perm_reply = on_permission(query).await;
+    if cancel.is_cancelled() {
+        return Err(AgentError::Cancelled);
+    }
     if let BackendPermissionReply::Deny { message } = perm_reply {
         return Ok(ContentBlock::ToolResult {
             tool_use_id: call_id,
@@ -476,76 +517,103 @@ async fn run_tool_dispatch(
     tool_name: &str,
     input: &Value,
     workspace_root: &Path,
-    project_ctx: &ProjectContext,
+    project_ctx: ProjectContext,
     event_tx: &mpsc::Sender<BackendEvent>,
     on_spawn: &Option<ChildPidCallback>,
     cancel: &CancellationToken,
 ) -> (String, bool) {
+    let ws = workspace_root.to_path_buf();
+    let input_owned = input.clone();
     match tool_name {
-        "read_file" => match serde_json::from_value::<ReadFileArgs>(input.clone()) {
-            Ok(args) => match read_file(workspace_root, &args) {
-                Ok(out) => match serde_json::to_string_pretty(&out) {
-                    Ok(s) => (s, false),
-                    Err(e) => (e.to_string(), true),
+        "read_file" => {
+            spawn_tool_blocking(
+                move || match serde_json::from_value::<ReadFileArgs>(input_owned) {
+                    Ok(args) => match read_file(&ws, &args) {
+                        Ok(out) => serde_json::to_string_pretty(&out)
+                            .map(|s| (s, false))
+                            .unwrap_or_else(|e| (e.to_string(), true)),
+                        Err(e) => (e.to_string(), true),
+                    },
+                    Err(e) => (format!("invalid read_file arguments: {e}"), true),
                 },
-                Err(e) => (e.to_string(), true),
-            },
-            Err(e) => (format!("invalid read_file arguments: {e}"), true),
-        },
-        "edit_file" => match serde_json::from_value::<EditFileArgs>(input.clone()) {
-            Ok(args) => match edit_file(workspace_root, &args) {
-                Ok(out) => match serde_json::to_string_pretty(&out) {
-                    Ok(s) => (s, false),
-                    Err(e) => (e.to_string(), true),
+            )
+            .await
+        }
+        "edit_file" => {
+            spawn_tool_blocking(
+                move || match serde_json::from_value::<EditFileArgs>(input_owned) {
+                    Ok(args) => match edit_file(&ws, &args) {
+                        Ok(out) => serde_json::to_string_pretty(&out)
+                            .map(|s| (s, false))
+                            .unwrap_or_else(|e| (e.to_string(), true)),
+                        Err(e) => (e.to_string(), true),
+                    },
+                    Err(e) => (format!("invalid edit_file arguments: {e}"), true),
                 },
-                Err(e) => (e.to_string(), true),
-            },
-            Err(e) => (format!("invalid edit_file arguments: {e}"), true),
-        },
-        "write_file" => match serde_json::from_value::<WriteFileArgs>(input.clone()) {
-            Ok(args) => match write_file(workspace_root, &args) {
-                Ok(out) => match serde_json::to_string_pretty(&out) {
-                    Ok(s) => (s, false),
-                    Err(e) => (e.to_string(), true),
-                },
-                Err(e) => (e.to_string(), true),
-            },
-            Err(e) => (format!("invalid write_file arguments: {e}"), true),
-        },
-        "search_files" => match serde_json::from_value::<SearchFilesArgs>(input.clone()) {
-            Ok(args) => match search_files(workspace_root, &args) {
-                Ok(out) => match serde_json::to_string_pretty(&out) {
-                    Ok(s) => (s, false),
-                    Err(e) => (e.to_string(), true),
-                },
-                Err(e) => (e.to_string(), true),
-            },
-            Err(e) => (format!("invalid search_files arguments: {e}"), true),
-        },
-        "list_files" => match serde_json::from_value::<ListFilesArgs>(input.clone()) {
-            Ok(args) => match list_files(workspace_root, &args) {
-                Ok(out) => match serde_json::to_string_pretty(&out) {
-                    Ok(s) => (s, false),
-                    Err(e) => (e.to_string(), true),
-                },
-                Err(e) => (e.to_string(), true),
-            },
-            Err(e) => (format!("invalid list_files arguments: {e}"), true),
-        },
+            )
+            .await
+        }
+        "write_file" => {
+            spawn_tool_blocking(move || {
+                match serde_json::from_value::<WriteFileArgs>(input_owned) {
+                    Ok(args) => match write_file(&ws, &args) {
+                        Ok(out) => serde_json::to_string_pretty(&out)
+                            .map(|s| (s, false))
+                            .unwrap_or_else(|e| (e.to_string(), true)),
+                        Err(e) => (e.to_string(), true),
+                    },
+                    Err(e) => (format!("invalid write_file arguments: {e}"), true),
+                }
+            })
+            .await
+        }
+        "search_files" => {
+            spawn_tool_blocking(move || {
+                match serde_json::from_value::<SearchFilesArgs>(input_owned) {
+                    Ok(args) => match search_files(&ws, &args) {
+                        Ok(out) => serde_json::to_string_pretty(&out)
+                            .map(|s| (s, false))
+                            .unwrap_or_else(|e| (e.to_string(), true)),
+                        Err(e) => (e.to_string(), true),
+                    },
+                    Err(e) => (format!("invalid search_files arguments: {e}"), true),
+                }
+            })
+            .await
+        }
+        "list_files" => {
+            spawn_tool_blocking(move || {
+                match serde_json::from_value::<ListFilesArgs>(input_owned) {
+                    Ok(args) => match list_files(&ws, &args) {
+                        Ok(out) => serde_json::to_string_pretty(&out)
+                            .map(|s| (s, false))
+                            .unwrap_or_else(|e| (e.to_string(), true)),
+                        Err(e) => (e.to_string(), true),
+                    },
+                    Err(e) => (format!("invalid list_files arguments: {e}"), true),
+                }
+            })
+            .await
+        }
         "load_skill" => {
-            let Some(name) = input.get("name").and_then(Value::as_str) else {
+            let Some(name) = input
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            else {
                 return (
                     "invalid load_skill arguments: missing 'name'".to_string(),
                     true,
                 );
             };
-            match project_ctx.load_skill_body(name) {
+            spawn_tool_blocking(move || match project_ctx.load_skill_body(&name) {
                 Ok(Some(body)) => (body, false),
                 Ok(None) => (format!("skill '{name}' not found"), true),
                 Err(e) => (e.to_string(), true),
-            }
+            })
+            .await
         }
-        "run_shell" => match serde_json::from_value::<RunShellArgs>(input.clone()) {
+        "run_shell" => match serde_json::from_value::<RunShellArgs>(input_owned) {
             Ok(args) => {
                 let tx_chunk = event_tx.clone();
                 let cid = call_id.to_string();
@@ -570,6 +638,15 @@ async fn run_tool_dispatch(
         },
         other => (format!("unknown native tool: '{other}'"), true),
     }
+}
+
+async fn spawn_tool_blocking<F>(f: F) -> (String, bool)
+where
+    F: FnOnce() -> (String, bool) + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|err| (format!("tool task failed: {err}"), true))
 }
 
 fn is_read_only_tool(name: &str) -> bool {

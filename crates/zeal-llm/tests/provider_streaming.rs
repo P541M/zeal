@@ -287,7 +287,7 @@ async fn openai_streams_text_tool_calls_and_usage() {
 
 #[tokio::test]
 async fn gemini_streams_thought_text_function_call_and_usage() {
-    let sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"Thinking first\"},{\"text\":\"Reading now.\"},{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"path\":\"Cargo.toml\"}}}]}}],\"usageMetadata\":{\"promptTokenCount\":60,\"cachedContentTokenCount\":12,\"candidatesTokenCount\":18}}\n\n";
+    let sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"Thinking first\"},{\"text\":\"Reading now.\"},{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"path\":\"Cargo.toml\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":60,\"cachedContentTokenCount\":12,\"candidatesTokenCount\":18}}\n\n";
 
     let (base_url, captured, handle) = spawn_mock_server(MockResponse {
         status: "200 OK".to_string(),
@@ -436,4 +436,49 @@ async fn http_429_with_retry_after_emits_rate_limited_and_malformed_sse_errors_c
         matches!(err3, LlmError::StreamParse(_)),
         "expected StreamParse on truncated stream, got: {err3:?}"
     );
+
+    // 4. Truncated Gemini SSE stream (missing finishReason)
+    let (base_url_gem_trunc, _, handle_gem_trunc) = spawn_mock_server(MockResponse {
+        status: "200 OK".to_string(),
+        headers: vec![("Content-Type".to_string(), "text/event-stream".to_string())],
+        body: "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n\n"
+            .to_string(),
+    })
+    .await;
+    let provider_gem_trunc =
+        GeminiProvider::new(SecretString::new("k".into()), Some(base_url_gem_trunc));
+    let (tx4, _rx4) = mpsc::channel(16);
+    let err4 = provider_gem_trunc
+        .stream(
+            sample_request("gemini-2.5-pro", false),
+            tx4,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("expected truncated Gemini stream error");
+    tokio::time::timeout(Duration::from_secs(5), handle_gem_trunc)
+        .await
+        .expect("gem trunc timeout")
+        .expect("join gem trunc");
+    assert!(
+        matches!(err4, LlmError::StreamParse(_)),
+        "expected StreamParse on truncated Gemini stream, got: {err4:?}"
+    );
+}
+
+#[test]
+fn loopback_check_rejects_spoofed_hosts_and_anthropic_cost_does_not_double_subtract() {
+    use zeal_llm::{estimate_anthropic_cost_micros, is_loopback_url};
+
+    assert!(is_loopback_url("http://127.0.0.1:8080/v1"));
+    assert!(is_loopback_url("http://localhost:3000"));
+    assert!(is_loopback_url("http://[::1]:9000"));
+    assert!(!is_loopback_url("http://localhost.evil.com"));
+    assert!(!is_loopback_url("http://127.0.0.1.nip.io"));
+    assert!(!is_loopback_url("http://localhost@evil.com"));
+
+    // claude-sonnet: $3/M uncached input, $0.3/M cached read, $15/M output
+    // For Anthropic: input_tokens=100 is ALREADY uncached, cached=100, output=0 -> 300 + 30 = 330 micros
+    let cost = estimate_anthropic_cost_micros("claude-sonnet-4-20250514", 100, 100, 0);
+    assert_eq!(cost, Some(330));
 }

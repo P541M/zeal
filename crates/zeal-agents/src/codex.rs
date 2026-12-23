@@ -180,6 +180,8 @@ where
     let mut stage = ProtocolStage::AwaitingInit;
     let mut active_thread_id: Option<String> = None;
     let mut active_turn_id: Option<String> = None;
+    let mut file_change_paths: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
     let mut saw_completed = false;
     let mut line = String::new();
 
@@ -329,7 +331,26 @@ where
                 }
                 "item/fileChange/requestApproval" => {
                     let changes = params.get("changes").cloned().unwrap_or(Value::Null);
-                    let paths = extract_change_paths(&changes);
+                    let mut paths = extract_change_paths(&changes);
+                    if let Some(item_id) = params.get("itemId").and_then(Value::as_str)
+                        && let Some(cached) = file_change_paths.get(item_id)
+                    {
+                        for p in cached {
+                            if !paths.contains(p) {
+                                paths.push(p.clone());
+                            }
+                        }
+                    }
+                    if let Some(grant_root) = params
+                        .get("grantRoot")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let gr = grant_root.to_string();
+                        if !paths.contains(&gr) {
+                            paths.push(gr);
+                        }
+                    }
                     BackendPermissionQuery {
                         request_id: req_id.to_string(),
                         tool_name: "Edit".to_string(),
@@ -406,6 +427,30 @@ where
         // Handle notifications (has `method`, no `id`).
         if let Some(m) = method {
             let params = msg.get("params").unwrap_or(&Value::Null);
+            if m == "item/started"
+                && let Some(item) = params.get("item")
+                && item.get("type").and_then(Value::as_str) == Some("fileChange")
+                && let Some(item_id) = item.get("id").and_then(Value::as_str)
+            {
+                let paths = extract_change_paths(item.get("changes").unwrap_or(&Value::Null));
+                if !paths.is_empty() {
+                    file_change_paths.insert(item_id.to_string(), paths);
+                }
+            }
+            if m == "turn/completed"
+                && params.pointer("/turn/status").and_then(Value::as_str) == Some("failed")
+            {
+                let detail = params
+                    .pointer("/turn/error/message")
+                    .or_else(|| params.pointer("/turn/error"))
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(str::to_string)
+                            .or_else(|| Some(v.to_string()))
+                    })
+                    .unwrap_or_else(|| "turn failed".to_string());
+                return Err(AgentError::Protocol(format!("Codex turn failed: {detail}")));
+            }
             for ev in map_notification(m, params) {
                 if ev == BackendEvent::TurnCompleted {
                     saw_completed = true;
@@ -556,18 +601,23 @@ fn map_notification(method: &str, params: &Value) -> Vec<BackendEvent> {
                 .pointer("/rateLimits/primary/resetsAt")
                 .or_else(|| params.pointer("/rateLimits/secondary/resetsAt"))
                 .and_then(Value::as_i64);
-            let used = params
+            let primary_used = params
                 .pointer("/rateLimits/primary/usedPercent")
                 .and_then(Value::as_f64);
-            let message = params
-                .pointer("/rateLimits/message")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| match used {
-                    Some(pct) => format!("rate limit window at {pct:.0}%"),
-                    None => "rate limit updated".to_string(),
-                });
-            if used.is_some_and(|p| p >= 100.0) || reset_at_unix.is_some() {
+            let secondary_used = params
+                .pointer("/rateLimits/secondary/usedPercent")
+                .and_then(Value::as_f64);
+            let primary_hit = primary_used.is_some_and(|p| p >= 100.0);
+            let secondary_hit = secondary_used.is_some_and(|p| p >= 100.0);
+            if primary_hit || secondary_hit {
+                let message = params
+                    .pointer("/rateLimits/message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        let pct = primary_used.or(secondary_used).unwrap_or(100.0);
+                        format!("rate limit window at {pct:.0}%")
+                    });
                 vec![BackendEvent::RateLimitHit {
                     reset_at_unix,
                     message,
@@ -587,12 +637,14 @@ fn map_notification(method: &str, params: &Value) -> Vec<BackendEvent> {
 }
 
 fn extract_change_paths(changes: &Value) -> Vec<String> {
-    let Some(arr) = changes.as_array() else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter_map(|item| item.get("path").and_then(Value::as_str).map(str::to_string))
-        .collect()
+    match changes {
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|item| item.get("path").and_then(Value::as_str).map(str::to_string))
+            .collect(),
+        Value::Object(map) => map.keys().cloned().collect(),
+        _ => Vec::new(),
+    }
 }
 
 async fn send_turn_interrupt<W: AsyncWrite + Unpin>(

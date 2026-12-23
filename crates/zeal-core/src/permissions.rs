@@ -162,6 +162,20 @@ impl PermissionBroker {
                 };
             }
 
+            if is_strict_control_path(&canonical_target, &canonical_ws)
+                && matches!(req.action, ToolActionKind::Read | ToolActionKind::Search)
+            {
+                return BrokerVerdict::Ask {
+                    summary: format!(
+                        "{} protected control path {}",
+                        req.tool_name,
+                        raw_path.display()
+                    ),
+                    detail: redact_secrets(&req.raw_args_json),
+                    rule_matched: "protected_control_path".to_string(),
+                };
+            }
+
             if is_control_path(&canonical_target, &canonical_ws)
                 && matches!(req.action, ToolActionKind::Edit | ToolActionKind::Shell)
             {
@@ -188,6 +202,19 @@ impl PermissionBroker {
                 summary: format!("{} outside workspace: {target_list}", req.tool_name),
                 detail: redact_secrets(&req.raw_args_json),
                 rule_matched: "workspace_escape".to_string(),
+            };
+        }
+
+        // Fail closed when an Edit call carries no target paths (unknown target
+        // could be a protected path or outside the workspace), even with a session grant.
+        if req.action == ToolActionKind::Edit
+            && req.target_paths.is_empty()
+            && mode != AutonomyMode::Yolo
+        {
+            return BrokerVerdict::Ask {
+                summary: self.default_summary(req),
+                detail: redact_secrets(&req.raw_args_json),
+                rule_matched: "edit_unknown_target".to_string(),
             };
         }
 
@@ -451,6 +478,21 @@ impl PermissionBroker {
 
         false
     }
+}
+
+fn is_strict_control_path(canonical_target: &Path, canonical_ws: &Path) -> bool {
+    let Some(rel) = strip_path_prefix(canonical_target, canonical_ws) else {
+        return false;
+    };
+    for comp in rel.components() {
+        if let Component::Normal(name) = comp {
+            let lower = normalize_windows_filename(&name.to_string_lossy());
+            if lower == ".git" || lower == ".zeal" {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_control_path(canonical_target: &Path, canonical_ws: &Path) -> bool {

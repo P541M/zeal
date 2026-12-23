@@ -7,7 +7,7 @@ use grep_searcher::SearcherBuilder;
 use grep_searcher::sinks::UTF8;
 use ignore::{DirEntry, WalkBuilder};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Component, Path};
 
 const DEFAULT_MAX_SEARCH_RESULTS: usize = 200;
 const DEFAULT_MAX_LIST_RESULTS: usize = 500;
@@ -58,6 +58,10 @@ pub fn search_files(
         .map(|p| resolve_path(workspace_root, p))
         .unwrap_or_else(|| workspace_root.to_path_buf());
 
+    if is_hard_excluded_relative(workspace_root, &search_root) {
+        return Ok(Vec::new());
+    }
+
     let pattern = if args.regex {
         args.query.clone()
     } else {
@@ -73,7 +77,7 @@ pub fn search_files(
     let mut results = Vec::new();
     let mut searcher = SearcherBuilder::new().build();
 
-    for entry in build_safe_walker(&search_root).build() {
+    for entry in build_safe_walker(workspace_root, &search_root).build() {
         if results.len() >= cap {
             break;
         }
@@ -84,7 +88,7 @@ pub fn search_files(
             continue;
         }
         let file_path = entry.path();
-        if is_hard_excluded_path(file_path) {
+        if is_hard_excluded_relative(workspace_root, file_path) {
             continue;
         }
         let rel = format_relative_posix(workspace_root, file_path);
@@ -119,10 +123,14 @@ pub fn list_files(workspace_root: &Path, args: &ListFilesArgs) -> Result<Vec<Str
         .map(|p| resolve_path(workspace_root, p))
         .unwrap_or_else(|| workspace_root.to_path_buf());
 
+    if is_hard_excluded_relative(workspace_root, &search_root) {
+        return Ok(Vec::new());
+    }
+
     let cap = args.max_results.unwrap_or(DEFAULT_MAX_LIST_RESULTS);
     let mut files = Vec::new();
 
-    for entry in build_safe_walker(&search_root).build() {
+    for entry in build_safe_walker(workspace_root, &search_root).build() {
         if files.len() >= cap {
             break;
         }
@@ -133,7 +141,7 @@ pub fn list_files(workspace_root: &Path, args: &ListFilesArgs) -> Result<Vec<Str
             continue;
         }
         let file_path = entry.path();
-        if is_hard_excluded_path(file_path) {
+        if is_hard_excluded_relative(workspace_root, file_path) {
             continue;
         }
         files.push(format_relative_posix(workspace_root, file_path));
@@ -143,7 +151,8 @@ pub fn list_files(workspace_root: &Path, args: &ListFilesArgs) -> Result<Vec<Str
     Ok(files)
 }
 
-fn build_safe_walker(root: &Path) -> WalkBuilder {
+fn build_safe_walker(workspace_root: &Path, root: &Path) -> WalkBuilder {
+    let ws = workspace_root.to_path_buf();
     let mut builder = WalkBuilder::new(root);
     builder
         .hidden(false)
@@ -152,35 +161,35 @@ fn build_safe_walker(root: &Path) -> WalkBuilder {
         .git_exclude(true)
         .require_git(false)
         .add_custom_ignore_filename(".zealignore")
-        .filter_entry(|entry| !is_excluded_entry(entry));
+        .filter_entry(move |entry| !is_excluded_entry(&ws, entry));
     builder
 }
 
-fn is_excluded_entry(entry: &DirEntry) -> bool {
-    if entry.depth() == 0 {
-        return false;
+fn is_excluded_entry(workspace_root: &Path, entry: &DirEntry) -> bool {
+    is_hard_excluded_relative(workspace_root, entry.path())
+}
+
+fn is_hard_excluded_relative(workspace_root: &Path, path: &Path) -> bool {
+    let check_path = path.strip_prefix(workspace_root).unwrap_or(path);
+    for comp in check_path.components() {
+        if let Component::Normal(os_name) = comp {
+            let Some(name) = os_name.to_str() else {
+                // Fail closed on non-UTF-8 names.
+                return true;
+            };
+            if is_excluded_name(name) {
+                return true;
+            }
+        }
     }
-    let Some(name) = entry.file_name().to_str() else {
-        return false;
-    };
-    is_excluded_name(name, entry.file_type().is_some_and(|ft| ft.is_dir()))
+    false
 }
 
-fn is_hard_excluded_path(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    is_excluded_name(name, false)
-}
-
-fn is_excluded_name(name: &str, is_dir: bool) -> bool {
+fn is_excluded_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     #[cfg(windows)]
     let lower = lower.trim_end_matches(['.', ' ']).to_string();
 
-    if is_dir && (lower == ".git" || lower == ".zeal") {
-        return true;
-    }
     lower == ".git"
         || lower == ".zeal"
         || lower == ".env"

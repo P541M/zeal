@@ -188,6 +188,44 @@ fn build_engine(paths: &ZealPaths, config: ZealConfig) -> Result<Arc<CoreEngine>
     )))
 }
 
+fn read_hidden_line() -> Result<String> {
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+
+    struct RawModeGuard;
+    impl Drop for RawModeGuard {
+        fn drop(&mut self) {
+            let _ = disable_raw_mode();
+        }
+    }
+
+    enable_raw_mode().context("failed to disable terminal echo")?;
+    let _guard = RawModeGuard;
+    let mut buf = String::new();
+    loop {
+        if let Event::Key(key) = event::read().context("failed to read key event")?
+            && key.kind == KeyEventKind::Press
+        {
+            match key.code {
+                KeyCode::Enter => return Ok(buf),
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    bail!("cancelled");
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    buf.push(c);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 fn run_auth(action: AuthAction) -> Result<()> {
     let store = KeyringSecretStore::new();
     match action {
@@ -213,14 +251,19 @@ fn run_auth(action: AuthAction) -> Result<()> {
         }
         AuthAction::SetKey { provider } => {
             let kind: LlmProviderKind = provider.into();
-            if std::io::stdin().is_terminal() {
-                eprint!("Enter API key for {}: ", kind.as_str());
+            let raw = if std::io::stdin().is_terminal() {
+                eprint!("Enter API key for {} (hidden): ", kind.as_str());
                 std::io::stderr().flush()?;
-            }
-            let mut raw = String::new();
-            std::io::stdin()
-                .read_to_string(&mut raw)
-                .context("failed to read API key from stdin")?;
+                let entered = read_hidden_line()?;
+                eprintln!();
+                entered
+            } else {
+                let mut buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .context("failed to read API key from stdin")?;
+                buf
+            };
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 bail!("API key must not be empty");

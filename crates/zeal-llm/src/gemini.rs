@@ -77,6 +77,7 @@ impl LlmProvider for GeminiProvider {
             let mut usage: Option<TokenUsage> = None;
             let mut call_counter: usize = 0;
             let mut saw_any_event = false;
+            let mut saw_finish_reason = false;
 
             while let Some(ev) = next_sse_event(&mut sse_stream, &cancel).await? {
                 let data = ev.data.trim();
@@ -104,6 +105,14 @@ impl LlmProvider for GeminiProvider {
                         output_tokens,
                         cost_micros,
                     });
+                }
+
+                if let Some(finish) = val
+                    .pointer("/candidates/0/finishReason")
+                    .and_then(Value::as_str)
+                    && !finish.is_empty()
+                {
+                    saw_finish_reason = true;
                 }
 
                 if let Some(parts) = val
@@ -155,9 +164,9 @@ impl LlmProvider for GeminiProvider {
                 }
             }
 
-            if !saw_any_event {
+            if !saw_any_event || !saw_finish_reason {
                 return Err(LlmError::StreamParse(
-                    "Gemini SSE stream ended without any events".to_string(),
+                    "Gemini SSE stream ended before finishReason".to_string(),
                 ));
             }
 
