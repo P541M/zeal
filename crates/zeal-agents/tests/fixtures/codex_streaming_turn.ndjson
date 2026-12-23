@@ -1,0 +1,13 @@
+{"jsonrpc":"2.0","id":1,"result":{"userAgent":"codex-cli/0.40.0"}}
+{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr_123"}}}
+{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn_1","status":"inProgress"}}}
+{"jsonrpc":"2.0","method":"item/reasoning/summaryTextDelta","params":{"delta":"Inspecting repo layout"}}
+{"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"cmd_1","type":"commandExecution","command":"cargo test"}}}
+{"jsonrpc":"2.0","method":"item/commandExecution/outputDelta","params":{"itemId":"cmd_1","delta":"running 4 tests\n"}}
+{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"id":"cmd_1","type":"commandExecution","status":"completed","exitCode":0,"aggregatedOutput":"test result: ok. 4 passed"}}}
+{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"All tests "}}
+{"jsonrpc":"2.0","method":"future/unknownEvent","params":{"foo":"bar"}}
+{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"passed."}}
+{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"inputTokens":200,"cachedInputTokens":50,"outputTokens":40}}}}
+{"jsonrpc":"2.0","method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":100,"resetsAt":1760000000},"message":"primary window exhausted"}}}
+{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"turn_1","status":"completed"}}}

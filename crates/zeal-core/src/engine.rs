@@ -761,6 +761,7 @@ async fn run_single_turn(
     let forward_write_lock = Arc::clone(write_lock);
     let forward_tx = tx.clone();
     let forward_sid = sid_task.to_string();
+    let forward_backend = latest.active_backend;
     let forward_task = tokio::spawn(async move {
         let mut saw_completed = false;
         while let Some(ev) = ev_rx.recv().await {
@@ -863,6 +864,23 @@ async fn run_single_turn(
                             cached_tokens,
                             output_tokens,
                             cost_micros,
+                        },
+                    )
+                    .await;
+                }
+                BackendEvent::RateLimitHit {
+                    reset_at_unix,
+                    message,
+                } => {
+                    let _ = persist_and_broadcast(
+                        &forward_store,
+                        &forward_write_lock,
+                        &forward_tx,
+                        &forward_sid,
+                        ServerEvent::RateLimitHit {
+                            backend: forward_backend,
+                            reset_at_unix,
+                            message: redact_secrets(&message),
                         },
                     )
                     .await;

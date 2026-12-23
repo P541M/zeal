@@ -1,0 +1,7 @@
+{"jsonrpc":"2.0","id":1,"result":{"userAgent":"codex-cli/0.40.0"}}
+{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr_456"}}}
+{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn_2","status":"inProgress"}}}
+{"jsonrpc":"2.0","id":900,"method":"item/commandExecution/requestApproval","params":{"itemId":"cmd_9","command":"cargo test","cwd":"C:\\repo"}}
+{"jsonrpc":"2.0","id":901,"method":"item/fileChange/requestApproval","params":{"itemId":"fc_1","changes":[{"path":"src/lib.rs","kind":"update"},{"path":".env","kind":"update"}]}}
+{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"Done."}}
+{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"turn_2","status":"completed"}}}
