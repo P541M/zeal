@@ -1,5 +1,6 @@
 use crate::CoreError;
 use crate::config::ZealConfig;
+use crate::native_agent::NativeAgentBackend;
 use crate::permissions::{
     BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest, redact_secrets,
 };
@@ -12,9 +13,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeal_agents::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
-    BackendTurnRequest, ChildPidCallback, ClaudeCodeBackend, ClaudeCodeConfig, EchoBackend,
-    PermissionCallback,
+    BackendTurnRequest, ChildPidCallback, ClaudeCodeBackend, ClaudeCodeConfig, CodexBackend,
+    CodexConfig, EchoBackend, PermissionCallback,
 };
+use zeal_llm::SecretStore;
 use zeal_protocol::{
     BackendKind, ClientCommand, EventEnvelope, PermissionDecision, PermissionScope, ServerEvent,
     SessionSummary,
@@ -39,6 +41,30 @@ impl BackendRegistry {
         Self {
             backends: HashMap::new(),
         }
+    }
+
+    /// Creates a registry pre-populated with [`NativeAgentBackend`],
+    /// [`ClaudeCodeBackend`], [`CodexBackend`], and [`EchoBackend`].
+    #[must_use]
+    pub fn default_all(
+        store: Arc<EventStore>,
+        config: &ZealConfig,
+        config_dir: PathBuf,
+        claude_config: ClaudeCodeConfig,
+        codex_config: CodexConfig,
+        secrets: Arc<dyn SecretStore>,
+    ) -> Self {
+        let mut reg = Self::new();
+        reg.register(Arc::new(NativeAgentBackend::new(
+            store,
+            config.llm.clone(),
+            config_dir,
+            secrets,
+        )));
+        reg.register(Arc::new(ClaudeCodeBackend::new(claude_config)));
+        reg.register(Arc::new(CodexBackend::new(codex_config)));
+        reg.register(Arc::new(EchoBackend::new()));
+        reg
     }
 
     /// Creates a registry pre-populated with [`ClaudeCodeBackend`] and [`EchoBackend`].
@@ -222,10 +248,29 @@ impl CoreEngine {
         backends: BackendRegistry,
         default_backend: BackendKind,
     ) -> Self {
+        Self::with_shared_store(
+            Arc::new(store),
+            config,
+            state_dir,
+            backends,
+            default_backend,
+        )
+    }
+
+    /// Creates a new [`CoreEngine`] sharing an existing `Arc<EventStore>` (e.g.
+    /// shared with [`NativeAgentBackend`] so SQLite is opened only once).
+    #[must_use]
+    pub fn with_shared_store(
+        store: Arc<EventStore>,
+        config: ZealConfig,
+        state_dir: PathBuf,
+        backends: BackendRegistry,
+        default_backend: BackendKind,
+    ) -> Self {
         let (tx, _rx) = broadcast::channel(BROADCAST_CAPACITY);
         let broker = Arc::new(PermissionBroker::new(config.permissions.clone(), state_dir));
         Self {
-            store: Arc::new(store),
+            store,
             write_lock: Arc::new(Mutex::new(())),
             tx,
             config,
@@ -999,7 +1044,7 @@ async fn evaluate_and_await_permission(
     cancel: CancellationToken,
 ) -> BackendPermissionReply {
     let (action, target_paths, command) =
-        PermissionBroker::classify_claude_tool(&query.tool_name, &query.input, &workspace_root);
+        PermissionBroker::classify_tool(&query.tool_name, &query.input, &workspace_root);
     let raw_args_json = query.input.to_string();
     let perm_req = ToolPermissionRequest {
         session_id: session_id.clone(),

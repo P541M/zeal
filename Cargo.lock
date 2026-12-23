@@ -2810,6 +2810,7 @@ name = "zeal-core"
 version = "0.1.0"
 dependencies = [
  "dirs",
+ "futures-util",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2821,7 +2822,9 @@ dependencies = [
  "uuid",
  "windows-sys 0.59.0",
  "zeal-agents",
+ "zeal-llm",
  "zeal-protocol",
+ "zeal-tools",
 ]
 
 [[package]]

@@ -260,23 +260,37 @@ impl PermissionBroker {
         }
     }
 
-    /// Maps a Claude Code tool invocation into Zeal's action kind, target paths, and shell command.
+    /// Maps any tool invocation (Native, Claude Code, or Codex) into Zeal's
+    /// action kind, target paths, and shell command.
     #[must_use]
-    pub fn classify_claude_tool(
+    pub fn classify_tool(
         tool_name: &str,
         input: &serde_json::Value,
         workspace_root: &Path,
     ) -> (ToolActionKind, Vec<PathBuf>, Option<String>) {
         let mut paths = Vec::new();
-        for key in ["file_path", "path", "notebook_path"] {
+        for key in ["file_path", "path", "notebook_path", "cwd"] {
             if let Some(val) = input.get(key).and_then(serde_json::Value::as_str)
                 && !val.is_empty()
             {
-                let p = expand_tilde(val).unwrap_or_else(|| PathBuf::from(val));
-                if p.is_absolute() {
-                    paths.push(p);
-                } else {
-                    paths.push(workspace_root.join(p));
+                push_resolved_path(&mut paths, val, workspace_root);
+            }
+        }
+        if let Some(arr) = input.get("paths").and_then(serde_json::Value::as_array) {
+            for item in arr {
+                if let Some(val) = item.as_str()
+                    && !val.is_empty()
+                {
+                    push_resolved_path(&mut paths, val, workspace_root);
+                }
+            }
+        }
+        if let Some(changes) = input.get("changes").and_then(serde_json::Value::as_array) {
+            for item in changes {
+                if let Some(val) = item.get("path").and_then(serde_json::Value::as_str)
+                    && !val.is_empty()
+                {
+                    push_resolved_path(&mut paths, val, workspace_root);
                 }
             }
         }
@@ -287,14 +301,26 @@ impl PermissionBroker {
             .map(str::to_string);
 
         let action = match tool_name {
-            "Read" | "LS" | "View" => ToolActionKind::Read,
-            "Glob" | "Grep" => ToolActionKind::Search,
-            "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => ToolActionKind::Edit,
-            "Bash" | "Shell" => ToolActionKind::Shell,
+            "Read" | "LS" | "View" | "read_file" | "load_skill" => ToolActionKind::Read,
+            "Glob" | "Grep" | "search_files" | "list_files" => ToolActionKind::Search,
+            "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "edit_file" | "write_file" => {
+                ToolActionKind::Edit
+            }
+            "Bash" | "Shell" | "run_shell" => ToolActionKind::Shell,
             _ => ToolActionKind::External,
         };
 
         (action, paths, command)
+    }
+
+    /// Maps a Claude Code tool invocation into Zeal's action kind, target paths, and shell command.
+    #[must_use]
+    pub fn classify_claude_tool(
+        tool_name: &str,
+        input: &serde_json::Value,
+        workspace_root: &Path,
+    ) -> (ToolActionKind, Vec<PathBuf>, Option<String>) {
+        Self::classify_tool(tool_name, input, workspace_root)
     }
 
     fn has_session_grant(&self, session_id: &str, tool_name: &str, action: ToolActionKind) -> bool {
@@ -442,6 +468,18 @@ fn is_control_path(canonical_target: &Path, canonical_ws: &Path) -> bool {
         }
     }
     false
+}
+
+fn push_resolved_path(paths: &mut Vec<PathBuf>, val: &str, workspace_root: &Path) {
+    let p = expand_tilde(val).unwrap_or_else(|| PathBuf::from(val));
+    let resolved = if p.is_absolute() {
+        p
+    } else {
+        workspace_root.join(p)
+    };
+    if !paths.contains(&resolved) {
+        paths.push(resolved);
+    }
 }
 
 fn expand_tilde(raw: &str) -> Option<PathBuf> {

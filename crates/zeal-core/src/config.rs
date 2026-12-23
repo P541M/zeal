@@ -81,6 +81,50 @@ impl Default for PermissionsConfig {
     }
 }
 
+/// Configuration for Zeal's native direct-API Rust agent (`zeal-llm`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LlmConfig {
+    /// Default model identifier (supports optional `anthropic/`, `openai/`, `gemini/` prefix).
+    pub default_model: String,
+    /// Maximum output tokens per LLM call.
+    pub max_tokens: u32,
+    /// Maximum agentic tool-calling loop iterations per turn.
+    pub max_steps: usize,
+    /// Enable prompt caching hints (e.g. Anthropic `cache_control`) when supported.
+    pub prompt_caching: bool,
+    /// Optional base URL override for Anthropic API (primarily for proxies / tests).
+    pub anthropic_base_url: Option<String>,
+    /// Optional base URL override for OpenAI API.
+    pub openai_base_url: Option<String>,
+    /// Optional base URL override for Google Gemini API.
+    pub gemini_base_url: Option<String>,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            default_model: "claude-sonnet-4-20250514".to_string(),
+            max_tokens: 8192,
+            max_steps: 25,
+            prompt_caching: true,
+            anthropic_base_url: None,
+            openai_base_url: None,
+            gemini_base_url: None,
+        }
+    }
+}
+
+/// Optional configuration for the Codex CLI adapter.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CodexSettings {
+    /// Path or binary name for `codex` (defaults to `"codex"` on PATH).
+    pub binary: Option<String>,
+    /// Extra CLI arguments appended after `app-server`.
+    pub extra_args: Vec<String>,
+}
+
 /// Top-level Zeal configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -88,6 +132,8 @@ pub struct ZealConfig {
     pub daemon: DaemonConfig,
     pub logging: LoggingConfig,
     pub permissions: PermissionsConfig,
+    pub llm: LlmConfig,
+    pub codex: CodexSettings,
 }
 
 impl ZealConfig {

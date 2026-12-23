@@ -1,0 +1,703 @@
+//! Native Rust agent backend driving direct LLM SSE providers (`zeal-llm`),
+//! native file/search/shell tools (`zeal-tools`), and `SKILL.md` progressive disclosure.
+
+use crate::config::LlmConfig;
+use crate::instructions::ProjectContext;
+use crate::store::EventStore;
+use futures_util::future::join_all;
+use serde_json::{Value, json};
+use std::future::Future;
+use std::path::Path;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use zeal_agents::{
+    AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
+    BackendTurnRequest, ChildPidCallback, PermissionCallback,
+};
+use zeal_llm::{
+    AnthropicProvider, ContentBlock, GeminiProvider, LlmError, LlmMessage, LlmProvider, LlmRequest,
+    LlmStreamEvent, MessageRole, OpenAiProvider, SecretStore, ToolDefinition,
+    parse_provider_and_model,
+};
+use zeal_protocol::{BackendKind, LlmProviderKind, ServerEvent};
+use zeal_tools::{
+    EditFileArgs, ListFilesArgs, ReadFileArgs, RunShellArgs, SearchFilesArgs, WriteFileArgs,
+    edit_file, list_files, read_file, run_shell, search_files, write_file,
+};
+
+/// Native Rust agent backend implementing [`AgentBackend`] over `zeal-llm` and `zeal-tools`.
+pub struct NativeAgentBackend {
+    store: Arc<EventStore>,
+    config: LlmConfig,
+    config_dir: PathBuf,
+    secrets: Option<Arc<dyn SecretStore>>,
+    provider_override: Option<Arc<dyn LlmProvider>>,
+}
+
+impl NativeAgentBackend {
+    /// Creates a production [`NativeAgentBackend`] resolving API keys from `secrets`.
+    #[must_use]
+    pub fn new(
+        store: Arc<EventStore>,
+        config: LlmConfig,
+        config_dir: PathBuf,
+        secrets: Arc<dyn SecretStore>,
+    ) -> Self {
+        Self {
+            store,
+            config,
+            config_dir,
+            secrets: Some(secrets),
+            provider_override: None,
+        }
+    }
+
+    /// Creates a [`NativeAgentBackend`] backed by an explicit [`LlmProvider`]
+    /// (used for deterministic scripted tests).
+    #[must_use]
+    pub fn with_provider_override(
+        store: Arc<EventStore>,
+        config: LlmConfig,
+        config_dir: PathBuf,
+        provider: Arc<dyn LlmProvider>,
+    ) -> Self {
+        Self {
+            store,
+            config,
+            config_dir,
+            secrets: None,
+            provider_override: Some(provider),
+        }
+    }
+
+    fn resolve_provider(
+        &self,
+        model_spec: Option<&str>,
+    ) -> Result<(Arc<dyn LlmProvider>, String), AgentError> {
+        let raw_model = model_spec
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(self.config.default_model.as_str());
+        let (kind, model) = parse_provider_and_model(raw_model);
+
+        if let Some(ref ov) = self.provider_override {
+            return Ok((Arc::clone(ov), model));
+        }
+
+        let Some(ref secrets) = self.secrets else {
+            return Err(AgentError::Unavailable(
+                "no secret store configured for NativeAgentBackend".to_string(),
+            ));
+        };
+
+        let api_key = secrets
+            .get_api_key(kind)
+            .map_err(|err| AgentError::Unavailable(err.to_string()))?
+            .ok_or_else(|| {
+                AgentError::Unavailable(format!(
+                    "missing API key for '{}' (set env var or run `zeal auth set-key {}`)",
+                    kind.as_str(),
+                    kind.as_str()
+                ))
+            })?;
+
+        let provider: Arc<dyn LlmProvider> = match kind {
+            LlmProviderKind::Anthropic => Arc::new(AnthropicProvider::new(
+                api_key,
+                self.config.anthropic_base_url.clone(),
+            )),
+            LlmProviderKind::OpenAi => Arc::new(OpenAiProvider::new(
+                api_key,
+                self.config.openai_base_url.clone(),
+            )),
+            LlmProviderKind::Gemini => Arc::new(GeminiProvider::new(
+                api_key,
+                self.config.gemini_base_url.clone(),
+            )),
+        };
+        Ok((provider, model))
+    }
+}
+
+impl AgentBackend for NativeAgentBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Native
+    }
+
+    fn run_turn<'a>(
+        &'a self,
+        req: BackendTurnRequest,
+        event_tx: mpsc::Sender<BackendEvent>,
+        on_permission: PermissionCallback,
+        on_spawn: Option<ChildPidCallback>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        Box::pin(async move {
+            let (provider, model) = self.resolve_provider(req.model.as_deref())?;
+            let project_ctx =
+                ProjectContext::discover(&req.workspace_root, &self.config_dir).unwrap_or_default();
+            let system_prompt = project_ctx.render_system_prompt(&req.workspace_root);
+            let tools = native_tool_definitions();
+
+            let mut messages = self
+                .reconstruct_messages(&req.session_id, &req.prompt)
+                .await?;
+
+            let max_steps = self.config.max_steps.max(1);
+            for _step in 0..max_steps {
+                if cancel.is_cancelled() {
+                    return Err(AgentError::Cancelled);
+                }
+
+                let llm_req = LlmRequest {
+                    model: model.clone(),
+                    system: Some(system_prompt.clone()),
+                    messages: messages.clone(),
+                    tools: tools.clone(),
+                    max_tokens: self.config.max_tokens,
+                    reasoning_effort: req.effort.clone(),
+                    prompt_caching: self.config.prompt_caching,
+                };
+
+                let (stream_tx, mut stream_rx) = mpsc::channel::<LlmStreamEvent>(128);
+                let prov = Arc::clone(&provider);
+                let cancel_llm = cancel.clone();
+                let llm_task =
+                    tokio::spawn(async move { prov.stream(llm_req, stream_tx, cancel_llm).await });
+
+                let mut assistant_blocks: Vec<ContentBlock> = Vec::new();
+                let mut text_buf = String::new();
+                let mut thinking_buf = String::new();
+                let mut thinking_sig: Option<String> = None;
+                let mut tool_calls: Vec<(String, String, Value)> = Vec::new();
+
+                while let Some(ev) = stream_rx.recv().await {
+                    match ev {
+                        LlmStreamEvent::ThinkingDelta(delta) => {
+                            thinking_buf.push_str(&delta);
+                            if event_tx
+                                .send(BackendEvent::ThinkingDelta(delta))
+                                .await
+                                .is_err()
+                            {
+                                return Err(AgentError::Cancelled);
+                            }
+                        }
+                        LlmStreamEvent::ThinkingSignature(sig) => {
+                            thinking_sig = Some(sig);
+                        }
+                        LlmStreamEvent::TextDelta(delta) => {
+                            text_buf.push_str(&delta);
+                            if event_tx
+                                .send(BackendEvent::TokenDelta(delta))
+                                .await
+                                .is_err()
+                            {
+                                return Err(AgentError::Cancelled);
+                            }
+                        }
+                        LlmStreamEvent::ToolUseComplete { id, name, input } => {
+                            tool_calls.push((id, name, input));
+                        }
+                        LlmStreamEvent::Usage(u) => {
+                            let _ = event_tx
+                                .send(BackendEvent::UsageUpdated {
+                                    input_tokens: u.input_tokens,
+                                    cached_tokens: u.cached_tokens,
+                                    output_tokens: u.output_tokens,
+                                    cost_micros: u.cost_micros,
+                                })
+                                .await;
+                        }
+                        LlmStreamEvent::RateLimited {
+                            reset_at_unix,
+                            message,
+                        } => {
+                            let _ = event_tx
+                                .send(BackendEvent::RateLimitHit {
+                                    reset_at_unix,
+                                    message,
+                                })
+                                .await;
+                        }
+                        LlmStreamEvent::Done => {}
+                    }
+                }
+
+                let llm_res = llm_task
+                    .await
+                    .map_err(|err| AgentError::Protocol(format!("LLM task panicked: {err}")))?;
+                if let Err(err) = llm_res {
+                    return Err(match err {
+                        LlmError::Cancelled => AgentError::Cancelled,
+                        other => AgentError::Protocol(other.to_string()),
+                    });
+                }
+
+                if !thinking_buf.is_empty() {
+                    assistant_blocks.push(ContentBlock::Thinking {
+                        text: thinking_buf,
+                        signature: thinking_sig,
+                    });
+                }
+                if !text_buf.is_empty() {
+                    assistant_blocks.push(ContentBlock::Text { text: text_buf });
+                }
+                for (id, name, input) in &tool_calls {
+                    assistant_blocks.push(ContentBlock::ToolUse {
+                        id: id.clone(),
+                        name: name.clone(),
+                        input: input.clone(),
+                    });
+                }
+                if !assistant_blocks.is_empty() {
+                    messages.push(LlmMessage {
+                        role: MessageRole::Assistant,
+                        content: assistant_blocks,
+                    });
+                }
+
+                if tool_calls.is_empty() {
+                    let _ = event_tx.send(BackendEvent::TurnCompleted).await;
+                    return Ok(());
+                }
+
+                // Parallel execution when every tool call in the batch is read-only;
+                // sequential execution whenever any mutating or shell tool is present.
+                let all_read_only = tool_calls
+                    .iter()
+                    .all(|(_, name, _)| is_read_only_tool(name));
+                let tool_results = if all_read_only {
+                    let futs = tool_calls.into_iter().map(|(id, name, input)| {
+                        execute_single_tool(
+                            id,
+                            name,
+                            input,
+                            req.workspace_root.clone(),
+                            &project_ctx,
+                            &event_tx,
+                            &on_permission,
+                            &on_spawn,
+                            &cancel,
+                        )
+                    });
+                    join_all(futs).await
+                } else {
+                    let mut out = Vec::with_capacity(tool_calls.len());
+                    for (id, name, input) in tool_calls {
+                        out.push(
+                            execute_single_tool(
+                                id,
+                                name,
+                                input,
+                                req.workspace_root.clone(),
+                                &project_ctx,
+                                &event_tx,
+                                &on_permission,
+                                &on_spawn,
+                                &cancel,
+                            )
+                            .await,
+                        );
+                    }
+                    out
+                };
+
+                let mut result_blocks = Vec::with_capacity(tool_results.len());
+                for res in tool_results {
+                    result_blocks.push(res?);
+                }
+                messages.push(LlmMessage {
+                    role: MessageRole::User,
+                    content: result_blocks,
+                });
+            }
+
+            Err(AgentError::Protocol(format!(
+                "native agent exceeded max_steps ({max_steps}) without completing"
+            )))
+        })
+    }
+}
+
+impl NativeAgentBackend {
+    async fn reconstruct_messages(
+        &self,
+        session_id: &str,
+        current_prompt: &str,
+    ) -> Result<Vec<LlmMessage>, AgentError> {
+        let store = Arc::clone(&self.store);
+        let sid = session_id.to_string();
+        let events = tokio::task::spawn_blocking(move || store.events_since(&sid, 0))
+            .await
+            .map_err(|err| AgentError::Protocol(format!("failed to load history: {err}")))?
+            .map_err(|err| AgentError::Protocol(format!("failed to load history: {err}")))?;
+
+        let mut messages: Vec<LlmMessage> = Vec::new();
+        let mut assistant_buf = String::new();
+
+        for env in events {
+            match env.event {
+                ServerEvent::UserMessage { content } => {
+                    if !assistant_buf.is_empty() {
+                        messages.push(LlmMessage {
+                            role: MessageRole::Assistant,
+                            content: vec![ContentBlock::Text {
+                                text: std::mem::take(&mut assistant_buf),
+                            }],
+                        });
+                    }
+                    messages.push(LlmMessage {
+                        role: MessageRole::User,
+                        content: vec![ContentBlock::Text { text: content }],
+                    });
+                }
+                ServerEvent::TokenDelta { text } => {
+                    assistant_buf.push_str(&text);
+                }
+                ServerEvent::TurnCompleted if !assistant_buf.is_empty() => {
+                    messages.push(LlmMessage {
+                        role: MessageRole::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: std::mem::take(&mut assistant_buf),
+                        }],
+                    });
+                }
+                _ => {}
+            }
+        }
+        if !assistant_buf.is_empty() {
+            messages.push(LlmMessage {
+                role: MessageRole::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: assistant_buf,
+                }],
+            });
+        }
+
+        // CoreEngine persists UserMessage right before invoking run_turn; avoid
+        // duplicating the trailing user message if it already matches `current_prompt`.
+        let already_tail = messages.last().is_some_and(|m| {
+            m.role == MessageRole::User
+                && matches!(m.content.as_slice(), [ContentBlock::Text { text }] if text == current_prompt)
+        });
+        if !already_tail {
+            messages.push(LlmMessage {
+                role: MessageRole::User,
+                content: vec![ContentBlock::Text {
+                    text: current_prompt.to_string(),
+                }],
+            });
+        }
+
+        Ok(messages)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_single_tool(
+    call_id: String,
+    tool_name: String,
+    input: Value,
+    workspace_root: PathBuf,
+    project_ctx: &ProjectContext,
+    event_tx: &mpsc::Sender<BackendEvent>,
+    on_permission: &PermissionCallback,
+    on_spawn: &Option<ChildPidCallback>,
+    cancel: &CancellationToken,
+) -> Result<ContentBlock, AgentError> {
+    let query = BackendPermissionQuery {
+        request_id: call_id.clone(),
+        tool_name: tool_name.clone(),
+        input: input.clone(),
+    };
+    let perm_reply = on_permission(query).await;
+    if let BackendPermissionReply::Deny { message } = perm_reply {
+        return Ok(ContentBlock::ToolResult {
+            tool_use_id: call_id,
+            content: format!("Permission denied: {message}"),
+            is_error: true,
+        });
+    }
+
+    let effective_input = match perm_reply {
+        BackendPermissionReply::Allow {
+            updated_input: Some(updated),
+        } => updated,
+        _ => input,
+    };
+
+    let input_summary = summarize_input(&effective_input);
+    let _ = event_tx
+        .send(BackendEvent::ToolCallStarted {
+            call_id: call_id.clone(),
+            tool_name: tool_name.clone(),
+            input_summary,
+        })
+        .await;
+
+    let (output, is_error) = run_tool_dispatch(
+        &call_id,
+        &tool_name,
+        &effective_input,
+        &workspace_root,
+        project_ctx,
+        event_tx,
+        on_spawn,
+        cancel,
+    )
+    .await;
+
+    let summary = truncate_first_line(&output, 120);
+    let _ = event_tx
+        .send(BackendEvent::ToolCallCompleted {
+            call_id: call_id.clone(),
+            is_error,
+            summary,
+        })
+        .await;
+
+    if cancel.is_cancelled() {
+        return Err(AgentError::Cancelled);
+    }
+
+    Ok(ContentBlock::ToolResult {
+        tool_use_id: call_id,
+        content: output,
+        is_error,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_tool_dispatch(
+    call_id: &str,
+    tool_name: &str,
+    input: &Value,
+    workspace_root: &Path,
+    project_ctx: &ProjectContext,
+    event_tx: &mpsc::Sender<BackendEvent>,
+    on_spawn: &Option<ChildPidCallback>,
+    cancel: &CancellationToken,
+) -> (String, bool) {
+    match tool_name {
+        "read_file" => match serde_json::from_value::<ReadFileArgs>(input.clone()) {
+            Ok(args) => match read_file(workspace_root, &args) {
+                Ok(out) => match serde_json::to_string_pretty(&out) {
+                    Ok(s) => (s, false),
+                    Err(e) => (e.to_string(), true),
+                },
+                Err(e) => (e.to_string(), true),
+            },
+            Err(e) => (format!("invalid read_file arguments: {e}"), true),
+        },
+        "edit_file" => match serde_json::from_value::<EditFileArgs>(input.clone()) {
+            Ok(args) => match edit_file(workspace_root, &args) {
+                Ok(out) => match serde_json::to_string_pretty(&out) {
+                    Ok(s) => (s, false),
+                    Err(e) => (e.to_string(), true),
+                },
+                Err(e) => (e.to_string(), true),
+            },
+            Err(e) => (format!("invalid edit_file arguments: {e}"), true),
+        },
+        "write_file" => match serde_json::from_value::<WriteFileArgs>(input.clone()) {
+            Ok(args) => match write_file(workspace_root, &args) {
+                Ok(out) => match serde_json::to_string_pretty(&out) {
+                    Ok(s) => (s, false),
+                    Err(e) => (e.to_string(), true),
+                },
+                Err(e) => (e.to_string(), true),
+            },
+            Err(e) => (format!("invalid write_file arguments: {e}"), true),
+        },
+        "search_files" => match serde_json::from_value::<SearchFilesArgs>(input.clone()) {
+            Ok(args) => match search_files(workspace_root, &args) {
+                Ok(out) => match serde_json::to_string_pretty(&out) {
+                    Ok(s) => (s, false),
+                    Err(e) => (e.to_string(), true),
+                },
+                Err(e) => (e.to_string(), true),
+            },
+            Err(e) => (format!("invalid search_files arguments: {e}"), true),
+        },
+        "list_files" => match serde_json::from_value::<ListFilesArgs>(input.clone()) {
+            Ok(args) => match list_files(workspace_root, &args) {
+                Ok(out) => match serde_json::to_string_pretty(&out) {
+                    Ok(s) => (s, false),
+                    Err(e) => (e.to_string(), true),
+                },
+                Err(e) => (e.to_string(), true),
+            },
+            Err(e) => (format!("invalid list_files arguments: {e}"), true),
+        },
+        "load_skill" => {
+            let Some(name) = input.get("name").and_then(Value::as_str) else {
+                return (
+                    "invalid load_skill arguments: missing 'name'".to_string(),
+                    true,
+                );
+            };
+            match project_ctx.load_skill_body(name) {
+                Ok(Some(body)) => (body, false),
+                Ok(None) => (format!("skill '{name}' not found"), true),
+                Err(e) => (e.to_string(), true),
+            }
+        }
+        "run_shell" => match serde_json::from_value::<RunShellArgs>(input.clone()) {
+            Ok(args) => {
+                let tx_chunk = event_tx.clone();
+                let cid = call_id.to_string();
+                let on_output = Some(Arc::new(move |chunk: String| {
+                    let _ = tx_chunk.try_send(BackendEvent::ToolCallOutput {
+                        call_id: cid.clone(),
+                        chunk,
+                        is_error: false,
+                    });
+                }) as zeal_tools::OutputChunkCallback);
+                let spawn_hook = on_spawn.clone();
+                match run_shell(workspace_root, &args, on_output, spawn_hook, cancel.clone()).await
+                {
+                    Ok(out) => match serde_json::to_string_pretty(&out) {
+                        Ok(s) => (s, out.timed_out || out.exit_code.is_some_and(|c| c != 0)),
+                        Err(e) => (e.to_string(), true),
+                    },
+                    Err(e) => (e.to_string(), true),
+                }
+            }
+            Err(e) => (format!("invalid run_shell arguments: {e}"), true),
+        },
+        other => (format!("unknown native tool: '{other}'"), true),
+    }
+}
+
+fn is_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file" | "search_files" | "list_files" | "load_skill"
+    )
+}
+
+fn summarize_input(input: &Value) -> String {
+    if let Some(cmd) = input.get("command").and_then(Value::as_str) {
+        return truncate_first_line(cmd, 120);
+    }
+    if let Some(path) = input.get("path").and_then(Value::as_str) {
+        return truncate_first_line(path, 120);
+    }
+    if let Some(name) = input.get("name").and_then(Value::as_str) {
+        return truncate_first_line(name, 120);
+    }
+    truncate_first_line(&input.to_string(), 120)
+}
+
+fn truncate_first_line(s: &str, max_chars: usize) -> String {
+    let first = s.lines().next().unwrap_or("");
+    let mut iter = first.chars();
+    let head: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
+/// JSON Schema definitions for Zeal's built-in native agent tools.
+#[must_use]
+pub fn native_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: "read_file".to_string(),
+            description: "Read a UTF-8 file with optional 1-indexed line range. Returns content and raw sha256 for safe editing.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "start_line": { "type": "integer" },
+                    "end_line": { "type": "integer" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDefinition {
+            name: "edit_file".to_string(),
+            description: "Edit a file using exact old_text/new_text replacement or a unified diff patch. Pass expected_sha256 from read_file when available.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "old_text": { "type": "string" },
+                    "new_text": { "type": "string" },
+                    "patch": { "type": "string" },
+                    "replace_all": { "type": "boolean" },
+                    "expected_sha256": { "type": "string" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDefinition {
+            name: "write_file".to_string(),
+            description: "Create or overwrite a file with full UTF-8 contents, creating parent directories if needed.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" },
+                    "expected_sha256": { "type": "string" }
+                },
+                "required": ["path", "content"]
+            }),
+        },
+        ToolDefinition {
+            name: "search_files".to_string(),
+            description: "Search workspace files using in-process ripgrep (respects .gitignore/.zealignore and excludes secret files).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "path": { "type": "string" },
+                    "regex": { "type": "boolean" },
+                    "case_insensitive": { "type": "boolean" },
+                    "max_results": { "type": "integer" }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolDefinition {
+            name: "list_files".to_string(),
+            description: "List workspace files (respects .gitignore/.zealignore and excludes secret files).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "max_results": { "type": "integer" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "run_shell".to_string(),
+            description: "Execute a shell command inside a ConPTY/PTY with scrubbed env vars, timeout, and output streaming.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "timeout_secs": { "type": "integer" }
+                },
+                "required": ["command"]
+            }),
+        },
+        ToolDefinition {
+            name: "load_skill".to_string(),
+            description: "Load the full SKILL.md body for a discovered skill by exact name.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" }
+                },
+                "required": ["name"]
+            }),
+        },
+    ]
+}
