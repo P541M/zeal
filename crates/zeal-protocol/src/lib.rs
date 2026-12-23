@@ -20,11 +20,21 @@ pub enum ClientKind {
 }
 
 /// Initial handshake sent by every IPC client upon connecting to the daemon.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     pub protocol_version: u32,
     pub client_kind: ClientKind,
     pub control_token: String,
+}
+
+impl std::fmt::Debug for Hello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hello")
+            .field("protocol_version", &self.protocol_version)
+            .field("client_kind", &self.client_kind)
+            .field("control_token", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Daemon response to a client [`Hello`] handshake.
@@ -136,5 +146,18 @@ mod tests {
     #[test]
     fn protocol_version_is_nonzero() {
         assert_eq!(PROTOCOL_VERSION, 1);
+    }
+
+    #[test]
+    fn hello_debug_redacts_control_token() {
+        let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let hello = Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::Tui,
+            control_token: secret.to_string(),
+        };
+        let dbg = format!("{hello:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains(secret));
     }
 }

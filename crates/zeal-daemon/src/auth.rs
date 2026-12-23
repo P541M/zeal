@@ -215,10 +215,10 @@ fn linux_parent_pid(pid: u32) -> Option<u32> {
     ppid_str.parse::<u32>().ok()
 }
 
-#[cfg(all(not(windows), not(target_os = "linux")))]
-fn has_registered_ancestor(_peer_pid: u32, _registered: &HashSet<u32>) -> bool {
-    // Direct child PIDs are already matched before calling this helper.
-    false
+#[cfg(not(any(windows, target_os = "linux")))]
+fn has_registered_ancestor(_peer_pid: u32, registered: &HashSet<u32>) -> bool {
+    // Fail closed (D18): macOS `proc_pidinfo` will replace this before Phase 1 spawns child processes.
+    !registered.is_empty()
 }
 
 #[cfg(test)]

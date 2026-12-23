@@ -105,6 +105,11 @@ fn ensure_dirs_and_owner_only_file_roundtrip() {
     {
         assert_windows_dacl_owner_only(&paths.control_token_file);
         assert_windows_dacl_owner_only(&paths.state_dir);
+
+        // Verify newly created child files (e.g. SQLite -wal/-shm sidecars) inherit owner-only DACL.
+        let inherited_child = paths.state_dir.join("inherited-child.wal");
+        fs::write(&inherited_child, b"wal").expect("write child file");
+        assert_windows_dacl_owner_only(&inherited_child);
     }
 }
 
@@ -189,23 +194,31 @@ fn assert_windows_dacl_owner_only(path: &std::path::Path) {
             0,
             "GetAclInformation failed"
         );
-        assert_eq!(
-            size_info.AceCount, 1,
-            "expected exactly 1 ACE in protected owner-only DACL, found {}",
-            size_info.AceCount
+        assert!(
+            size_info.AceCount >= 1,
+            "expected at least 1 ACE in protected owner-only DACL, found 0"
         );
+        if !path.is_dir() {
+            assert_eq!(
+                size_info.AceCount, 1,
+                "expected exactly 1 ACE in protected owner-only file DACL, found {}",
+                size_info.AceCount
+            );
+        }
 
-        let mut ace_ptr: *mut std::ffi::c_void = null_mut();
-        assert_ne!(GetAce(dacl, 0, &mut ace_ptr), 0, "GetAce failed");
-        let ace = &*(ace_ptr as *const ACCESS_ALLOWED_ACE);
-        let ace_sid = (&ace.SidStart as *const u32)
-            .cast::<std::ffi::c_void>()
-            .cast_mut();
-        assert_ne!(
-            EqualSid(ace_sid, current_user_sid),
-            0,
-            "sole ACE SID must equal current user SID"
-        );
+        for idx in 0..size_info.AceCount {
+            let mut ace_ptr: *mut std::ffi::c_void = null_mut();
+            assert_ne!(GetAce(dacl, idx, &mut ace_ptr), 0, "GetAce failed");
+            let ace = &*(ace_ptr as *const ACCESS_ALLOWED_ACE);
+            let ace_sid = (&ace.SidStart as *const u32)
+                .cast::<std::ffi::c_void>()
+                .cast_mut();
+            assert_ne!(
+                EqualSid(ace_sid, current_user_sid),
+                0,
+                "every ACE SID must equal current user SID"
+            );
+        }
 
         if !sd.is_null() {
             LocalFree(sd.cast());

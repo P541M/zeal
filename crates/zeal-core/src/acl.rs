@@ -116,7 +116,7 @@ fn restrict_path_to_owner_windows(path: &Path) -> Result<(), CoreError> {
     }
 
     // Verify path exists before applying security descriptor.
-    let _ = std::fs::metadata(path).map_err(|source| CoreError::Io {
+    let metadata = std::fs::metadata(path).map_err(|source| CoreError::Io {
         path: Some(path.to_path_buf()),
         source,
     })?;
@@ -210,7 +210,13 @@ fn restrict_path_to_owner_windows(path: &Path) -> Result<(), CoreError> {
     };
 
     // 4. Build protected DACL granting GENERIC_ALL solely to the current user SID.
-    let sddl = format!("D:P(A;;GA;;;{sid_str})");
+    // Directories use OICI inheritance so newly created child files (such as SQLite
+    // -wal/-shm sidecars) inherit the protected owner-only DACL.
+    let sddl = if metadata.is_dir() {
+        format!("D:P(A;OICI;GA;;;{sid_str})")
+    } else {
+        format!("D:P(A;;GA;;;{sid_str})")
+    };
     let sddl_wide: Vec<u16> = OsStr::new(&sddl).encode_wide().chain(Some(0)).collect();
 
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
