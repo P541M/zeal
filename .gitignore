@@ -7,6 +7,8 @@
 .zeal/worktrees/
 .zeal/state/
 .zeal/cache/
+.worktrees/
+.superpowers/
 *.db
 *.db-wal
 *.db-shm
