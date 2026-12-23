@@ -99,6 +99,50 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// RAII guard that stops and joins the background terminal input thread when
+/// dropped. Declared *after* [`TerminalGuard`] so the input thread is always
+/// joined before raw mode is disabled, even on early `?` returns.
+struct InputThreadGuard {
+    stop_flag: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl InputThreadGuard {
+    fn spawn(input_tx: mpsc::UnboundedSender<Event>) -> Self {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop_flag);
+        let handle = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::Relaxed) {
+                match event::poll(INPUT_POLL_INTERVAL) {
+                    Ok(true) => match event::read() {
+                        Ok(ev) => {
+                            if input_tx.send(ev).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                    Ok(false) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            stop_flag,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for InputThreadGuard {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Runs the interactive ratatui shell over `conn` until the user detaches
 /// (`Esc` or `Ctrl+C`) or the backend connection closes.
 pub async fn run_tui(
@@ -129,28 +173,10 @@ pub async fn run_tui(
         .await?;
     }
 
-    let stop_input = Arc::new(AtomicBool::new(false));
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Event>();
-    let stop_flag = Arc::clone(&stop_input);
+    let _input_guard = InputThreadGuard::spawn(input_tx);
 
-    let input_thread = std::thread::spawn(move || {
-        while !stop_flag.load(Ordering::Relaxed) {
-            match event::poll(INPUT_POLL_INTERVAL) {
-                Ok(true) => match event::read() {
-                    Ok(ev) => {
-                        if input_tx.send(ev).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                },
-                Ok(false) => {}
-                Err(_) => break,
-            }
-        }
-    });
-
-    let result = loop {
+    loop {
         terminal.draw(|frame| app.render(frame))?;
 
         tokio::select! {
@@ -175,24 +201,24 @@ pub async fn run_tui(
                     }
                     Ok(None) => {
                         debug!("backend event stream closed");
-                        break Ok(());
+                        return Ok(());
                     }
-                    Err(err) => break Err(err),
+                    Err(err) => return Err(err),
                 }
             }
 
             maybe_ev = input_rx.recv() => {
                 let Some(ev) = maybe_ev else {
-                    break Ok(());
+                    return Ok(());
                 };
 
                 if let Event::Key(key) = ev
                     && key.kind == KeyEventKind::Press
                 {
                     match key.code {
-                        KeyCode::Esc => break Ok(()),
+                        KeyCode::Esc => return Ok(()),
                         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            break Ok(());
+                            return Ok(());
                         }
                         KeyCode::Enter => {
                             if let Some(sid) = app.session_id().map(str::to_string) {
@@ -221,10 +247,5 @@ pub async fn run_tui(
                 }
             }
         }
-    };
-
-    stop_input.store(true, Ordering::Relaxed);
-    let _ = input_thread.join();
-
-    result
+    }
 }

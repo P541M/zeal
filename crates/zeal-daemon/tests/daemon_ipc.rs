@@ -407,3 +407,79 @@ async fn windows_first_pipe_instance_prevents_squatting() {
         "expected PipeAlreadyBound, got {err:?}"
     );
 }
+
+#[tokio::test]
+async fn recv_event_is_cancel_safe_across_timeout_and_select() {
+    let dir = TempDir::new().expect("tempdir");
+    let paths = test_paths(&dir);
+    let engine = new_test_engine(&paths);
+
+    let server = DaemonServer::bind(paths.clone(), Arc::clone(&engine)).expect("bind server");
+    let shutdown = CancellationToken::new();
+    let server_task = tokio::spawn(server.serve(shutdown.clone()));
+
+    let mut client = DaemonClient::connect(&paths, ClientKind::Tui)
+        .await
+        .expect("connect client");
+
+    // Repeatedly cancel `recv_event()` via `timeout` and `select!` while idle.
+    for _ in 0..3 {
+        let timed_out = timeout(Duration::from_millis(10), client.recv_event()).await;
+        assert!(timed_out.is_err(), "expected idle recv_event to time out");
+    }
+
+    tokio::select! {
+        _ = client.recv_event() => panic!("unexpected event on idle stream"),
+        () = tokio::time::sleep(Duration::from_millis(10)) => {}
+    }
+
+    // Stream must remain completely uncorrupted after repeated cancellations.
+    client
+        .send_command(ClientCommand::CreateSession {
+            workspace_root: dir.path().to_string_lossy().into_owned(),
+            title: Some("CancelSafe".to_string()),
+        })
+        .await
+        .expect("create session");
+
+    let created = recv_with_timeout(&mut client).await;
+    let session_id = match created.event {
+        ServerEvent::SessionCreated { session_id, .. } => session_id,
+        other => panic!("expected SessionCreated, got {other:?}"),
+    };
+
+    client
+        .send_command(ClientCommand::SubscribeSession {
+            session_id: session_id.clone(),
+            last_seen_seq: created.seq,
+        })
+        .await
+        .expect("subscribe session");
+
+    // Cancel `recv_event()` again before sending a message.
+    let timed_out = timeout(Duration::from_millis(10), client.recv_event()).await;
+    assert!(timed_out.is_err(), "expected quiet subscribe to time out");
+
+    client
+        .send_command(ClientCommand::SendMessage {
+            session_id,
+            content: "cancel safe".to_string(),
+        })
+        .await
+        .expect("send message");
+
+    let events = collect_until_idle(&mut client).await;
+    let mut echoed = String::new();
+    for env in &events {
+        if let ServerEvent::TokenDelta { text } = &env.event {
+            echoed.push_str(text);
+        }
+    }
+    assert_eq!(echoed, "echo: cancel safe");
+
+    shutdown.cancel();
+    server_task
+        .await
+        .expect("server join")
+        .expect("server exit");
+}

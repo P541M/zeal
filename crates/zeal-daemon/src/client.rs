@@ -5,8 +5,9 @@ use crate::ipc::{self, IpcStream};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::io::{ReadHalf, WriteHalf};
-use tokio::sync::Mutex;
+use tokio::io::WriteHalf;
+use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinHandle;
 use zeal_core::ZealPaths;
 use zeal_core::paths::{ENV_CONFIG_DIR, ENV_IPC_ENDPOINT, ENV_STATE_DIR};
 use zeal_protocol::{
@@ -23,11 +24,21 @@ const SPAWN_INITIAL_BACKOFF: Duration = Duration::from_millis(25);
 /// Maximum retry interval while waiting for an auto-spawned daemon.
 const SPAWN_MAX_BACKOFF: Duration = Duration::from_millis(100);
 
+/// Capacity of the background IPC reader event channel.
+const EVENT_CHANNEL_CAPACITY: usize = 1024;
+
 /// Authenticated IPC client connected to a running `zeal-daemon`.
 pub struct DaemonClient {
-    reader: ReadHalf<IpcStream>,
+    event_rx: mpsc::Receiver<Result<EventEnvelope, DaemonError>>,
+    reader_task: JoinHandle<()>,
     writer: Mutex<WriteHalf<IpcStream>>,
     daemon_pid: u32,
+}
+
+impl Drop for DaemonClient {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
 }
 
 impl DaemonClient {
@@ -59,9 +70,31 @@ impl DaemonClient {
             None => return Err(DaemonError::Closed),
         };
 
-        let (reader, writer) = tokio::io::split(stream);
+        let (mut reader, writer) = tokio::io::split(stream);
+        let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+
+        // Dedicated reader task so `DaemonClient::recv_event` is cancel-safe
+        // when used inside `tokio::select!` or `tokio::time::timeout`.
+        let reader_task = tokio::spawn(async move {
+            loop {
+                match read_frame::<_, EventEnvelope>(&mut reader).await {
+                    Ok(Some(envelope)) => {
+                        if event_tx.send(Ok(envelope)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        let _ = event_tx.send(Err(DaemonError::Protocol(err))).await;
+                        break;
+                    }
+                }
+            }
+        });
+
         Ok(Self {
-            reader,
+            event_rx,
+            reader_task,
             writer: Mutex::new(writer),
             daemon_pid,
         })
@@ -121,9 +154,15 @@ impl DaemonClient {
 
     /// Receives the next [`EventEnvelope`] from the daemon, or `None` on clean
     /// stream EOF.
+    ///
+    /// This method is cancel-safe and may be used directly inside
+    /// `tokio::select!` or `tokio::time::timeout`.
     pub async fn recv_event(&mut self) -> Result<Option<EventEnvelope>, DaemonError> {
-        let envelope = read_frame(&mut self.reader).await?;
-        Ok(envelope)
+        match self.event_rx.recv().await {
+            Some(Ok(envelope)) => Ok(Some(envelope)),
+            Some(Err(err)) => Err(err),
+            None => Ok(None),
+        }
     }
 }
 
