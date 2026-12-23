@@ -13,7 +13,7 @@ use thiserror::Error;
 
 pub use acl::{restrict_path_to_owner, write_owner_only_file};
 pub use config::{DaemonConfig, LoggingConfig, PermissionsConfig, ZealConfig};
-pub use engine::{CommandOutcome, CoreEngine};
+pub use engine::{BackendRegistry, CommandOutcome, CoreEngine};
 pub use paths::ZealPaths;
 pub use permissions::{
     BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest,

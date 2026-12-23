@@ -106,6 +106,17 @@ async fn run_transport_loop(
                                         }
                                     }
                                 }
+                                let replay_done = EventEnvelope {
+                                    session_id: session_id.clone(),
+                                    seq: high_water,
+                                    event: ServerEvent::ReplayComplete {
+                                        session_id,
+                                        last_seq: high_water,
+                                    },
+                                };
+                                if event_tx.send(replay_done).await.is_err() {
+                                    return;
+                                }
                             }
                             Err(err) => {
                                 if !send_rejected(&event_tx, err.to_string()).await {
@@ -159,6 +170,16 @@ async fn run_transport_loop(
                                             return;
                                         }
                                     }
+                                }
+                            }
+                            Ok(CommandOutcome::Sessions(sessions)) => {
+                                let env = EventEnvelope {
+                                    session_id: String::new(),
+                                    seq: 0,
+                                    event: ServerEvent::SessionList { sessions },
+                                };
+                                if event_tx.send(env).await.is_err() {
+                                    return;
                                 }
                             }
                             Ok(CommandOutcome::Rejected { reason }) => {

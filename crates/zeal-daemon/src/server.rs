@@ -38,12 +38,18 @@ impl DaemonServer {
         let control_token = ControlToken::generate();
         write_owner_only_file(&paths.control_token_file, control_token.as_str().as_bytes())?;
 
+        let child_registry = Arc::new(ChildPidRegistry::new());
+        let hook_registry = Arc::clone(&child_registry);
+        engine.set_child_pid_hook(Arc::new(move |pid| {
+            hook_registry.register_child(pid);
+        }));
+
         Ok(Self {
             paths,
             engine,
             listener,
             control_token,
-            child_registry: Arc::new(ChildPidRegistry::new()),
+            child_registry,
         })
     }
 
@@ -252,6 +258,18 @@ async fn handle_connection(
                                         }
                                     }
                                 }
+                                let replay_done = EventEnvelope {
+                                    session_id: session_id.clone(),
+                                    seq: high_water,
+                                    event: ServerEvent::ReplayComplete {
+                                        session_id,
+                                        last_seq: high_water,
+                                    },
+                                };
+                                if write_frame(&mut writer, &replay_done).await.is_err() {
+                                    reader_task.abort();
+                                    return;
+                                }
                             }
                             Err(err) => {
                                 if !send_rejected(&mut writer, err.to_string()).await {
@@ -309,6 +327,17 @@ async fn handle_connection(
                                             return;
                                         }
                                     }
+                                }
+                            }
+                            Ok(CommandOutcome::Sessions(sessions)) => {
+                                let env = EventEnvelope {
+                                    session_id: String::new(),
+                                    seq: 0,
+                                    event: ServerEvent::SessionList { sessions },
+                                };
+                                if write_frame(&mut writer, &env).await.is_err() {
+                                    reader_task.abort();
+                                    return;
                                 }
                             }
                             Ok(CommandOutcome::Rejected { reason }) => {
