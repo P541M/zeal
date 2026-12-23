@@ -1,11 +1,13 @@
 //! Pure state reducer and ratatui renderer for the Zeal TUI.
 
+use crate::markdown::render_markdown_lines;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
-use zeal_protocol::{EventEnvelope, ServerEvent};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use std::cell::Cell;
+use zeal_protocol::{AutonomyMode, BackendKind, EventEnvelope, ServerEvent, SessionSummary};
 
 /// Transport mode displayed in the TUI status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,17 +27,78 @@ impl ConnectionMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MessageRole {
-    User,
-    Assistant,
-    System,
+/// Active overlay modal shown on top of the Option A single-column workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActiveModal {
+    #[default]
+    None,
+    Sessions {
+        selected: usize,
+    },
+    ModelMode {
+        selected: usize,
+    },
+}
+
+/// Option shown in the `Ctrl+P` Mode / Backend picker modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelModeOption {
+    SetAutonomy(AutonomyMode),
+    SetBackend(BackendKind),
+}
+
+impl ModelModeOption {
+    /// Returns the display label for this modal item.
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::SetAutonomy(AutonomyMode::Plan) => "Mode: Plan (read-only)",
+            Self::SetAutonomy(AutonomyMode::Supervised) => "Mode: Supervised (ask on edits/shell)",
+            Self::SetAutonomy(AutonomyMode::AutoWorkspace) => {
+                "Mode: Auto-Workspace (auto edits + safe shell)"
+            }
+            Self::SetAutonomy(AutonomyMode::Yolo) => "Mode: Yolo (auto-approve non-protected)",
+            Self::SetBackend(BackendKind::Claude) => "Backend: Claude Code",
+            Self::SetBackend(BackendKind::Echo) => "Backend: Echo",
+        }
+    }
+}
+
+/// Ordered items displayed inside the `Ctrl+P` modal.
+pub const MODEL_MODE_OPTIONS: &[ModelModeOption] = &[
+    ModelModeOption::SetAutonomy(AutonomyMode::Plan),
+    ModelModeOption::SetAutonomy(AutonomyMode::Supervised),
+    ModelModeOption::SetAutonomy(AutonomyMode::AutoWorkspace),
+    ModelModeOption::SetBackend(BackendKind::Claude),
+    ModelModeOption::SetBackend(BackendKind::Echo),
+];
+
+/// Inline permission prompt currently awaiting user action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApproval {
+    pub request_id: String,
+    pub tool_name: String,
+    pub summary: String,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TranscriptEntry {
-    role: MessageRole,
-    content: String,
+struct ToolActivity {
+    call_id: String,
+    tool_name: String,
+    input_summary: String,
+    output_preview: Option<String>,
+    completed: bool,
+    is_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TranscriptItem {
+    User(String),
+    Assistant(String),
+    Thinking(String),
+    System(String),
+    ToolGroup(Vec<ToolActivity>),
 }
 
 /// Pure UI state for the interactive Zeal terminal shell.
@@ -44,10 +107,23 @@ pub struct TuiApp {
     mode: ConnectionMode,
     session_id: Option<String>,
     agent_state: String,
-    messages: Vec<TranscriptEntry>,
+    autonomy_mode: AutonomyMode,
+    active_backend: BackendKind,
+    model: Option<String>,
+    input_tokens: u64,
+    output_tokens: u64,
+    items: Vec<TranscriptItem>,
     streaming_assistant: bool,
+    streaming_thinking: bool,
+    tool_tree_expanded: bool,
+    pending_approval: Option<PendingApproval>,
+    sessions: Vec<SessionSummary>,
+    active_modal: ActiveModal,
     input: String,
-    scroll_from_bottom: u16,
+    /// Distance in wrapped display lines from the bottom of the transcript.
+    /// Stored in a [`Cell`] so `render(&self, frame)` clamps it cleanly against
+    /// the rendered wrapped line count.
+    scroll_from_bottom: Cell<u16>,
 }
 
 impl TuiApp {
@@ -58,10 +134,20 @@ impl TuiApp {
             mode,
             session_id,
             agent_state: "idle".to_string(),
-            messages: Vec::new(),
+            autonomy_mode: AutonomyMode::Supervised,
+            active_backend: BackendKind::Claude,
+            model: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            items: Vec::new(),
             streaming_assistant: false,
+            streaming_thinking: false,
+            tool_tree_expanded: true,
+            pending_approval: None,
+            sessions: Vec::new(),
+            active_modal: ActiveModal::None,
             input: String::new(),
-            scroll_from_bottom: 0,
+            scroll_from_bottom: Cell::new(0),
         }
     }
 
@@ -69,6 +155,88 @@ impl TuiApp {
     #[must_use]
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
+    }
+
+    /// Returns the current agent state label (e.g. `"idle"`, `"streaming"`).
+    #[must_use]
+    pub fn agent_state(&self) -> &str {
+        &self.agent_state
+    }
+
+    /// Returns the active pending permission approval, if any.
+    #[must_use]
+    pub fn pending_approval(&self) -> Option<&PendingApproval> {
+        self.pending_approval.as_ref()
+    }
+
+    /// Returns the active overlay modal.
+    #[must_use]
+    pub fn active_modal(&self) -> &ActiveModal {
+        &self.active_modal
+    }
+
+    /// Returns the cached session list for the `Ctrl+B` drawer.
+    #[must_use]
+    pub fn sessions(&self) -> &[SessionSummary] {
+        &self.sessions
+    }
+
+    /// Clears transcript entries and pending state before switching sessions.
+    pub fn reset_for_session(&mut self, session_id: Option<String>) {
+        self.session_id = session_id;
+        self.agent_state = "idle".to_string();
+        self.items.clear();
+        self.streaming_assistant = false;
+        self.streaming_thinking = false;
+        self.tool_tree_expanded = true;
+        self.pending_approval = None;
+        self.scroll_from_bottom.set(0);
+    }
+
+    /// Opens the `Ctrl+B` Sessions overlay modal.
+    pub fn open_sessions_modal(&mut self) {
+        self.active_modal = ActiveModal::Sessions { selected: 0 };
+    }
+
+    /// Opens the `Ctrl+P` Mode / Backend overlay modal.
+    pub fn open_model_mode_modal(&mut self) {
+        self.active_modal = ActiveModal::ModelMode { selected: 0 };
+    }
+
+    /// Closes any active overlay modal.
+    pub fn close_modal(&mut self) {
+        self.active_modal = ActiveModal::None;
+    }
+
+    /// Moves modal selection upward by one row.
+    pub fn modal_move_up(&mut self) {
+        match &mut self.active_modal {
+            ActiveModal::None => {}
+            ActiveModal::Sessions { selected } | ActiveModal::ModelMode { selected } => {
+                *selected = selected.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Moves modal selection downward by one row, clamped to the active list length.
+    pub fn modal_move_down(&mut self) {
+        match &mut self.active_modal {
+            ActiveModal::None => {}
+            ActiveModal::Sessions { selected } => {
+                // Sessions list includes a trailing "+ New session" entry.
+                let max_idx = self.sessions.len();
+                *selected = (*selected + 1).min(max_idx);
+            }
+            ActiveModal::ModelMode { selected } => {
+                let max_idx = MODEL_MODE_OPTIONS.len().saturating_sub(1);
+                *selected = (*selected + 1).min(max_idx);
+            }
+        }
+    }
+
+    /// Toggles whether tool activity groups are expanded or collapsed.
+    pub fn toggle_tool_tree(&mut self) {
+        self.tool_tree_expanded = !self.tool_tree_expanded;
     }
 
     /// Applies an incoming [`EventEnvelope`] to the UI state.
@@ -84,60 +252,187 @@ impl TuiApp {
             ServerEvent::SessionUpdated {
                 session_id,
                 autonomy_mode,
-                ..
+                active_backend,
+                model,
             } => {
                 self.session_id = Some(session_id);
+                self.autonomy_mode = autonomy_mode;
+                self.active_backend = active_backend;
+                self.model = model;
                 self.streaming_assistant = false;
-                self.messages.push(TranscriptEntry {
-                    role: MessageRole::System,
-                    content: format!("autonomy mode set to {autonomy_mode:?}"),
-                });
-                self.scroll_from_bottom = 0;
+                self.streaming_thinking = false;
+                self.items.push(TranscriptItem::System(format!(
+                    "session updated: backend={} mode={autonomy_mode:?}",
+                    active_backend.as_str()
+                )));
+                self.scroll_from_bottom.set(0);
             }
+            ServerEvent::SessionList { sessions } => {
+                self.sessions = sessions;
+                if let ActiveModal::Sessions { selected } = &mut self.active_modal {
+                    *selected = (*selected).min(self.sessions.len());
+                }
+            }
+            ServerEvent::ReplayComplete { .. } => {}
             ServerEvent::UserMessage { content } => {
                 self.streaming_assistant = false;
-                self.messages.push(TranscriptEntry {
-                    role: MessageRole::User,
-                    content,
-                });
-                self.scroll_from_bottom = 0;
+                self.streaming_thinking = false;
+                self.items.push(TranscriptItem::User(content));
+                self.scroll_from_bottom.set(0);
             }
             ServerEvent::AgentStateChanged { state } => {
                 self.agent_state = state;
             }
-            ServerEvent::TokenDelta { text } => {
-                if self.streaming_assistant
-                    && let Some(last) = self.messages.last_mut()
-                    && last.role == MessageRole::Assistant
+            ServerEvent::ThinkingDelta { text } => {
+                if self.streaming_thinking
+                    && let Some(TranscriptItem::Thinking(buf)) = self.items.last_mut()
                 {
-                    last.content.push_str(&text);
+                    buf.push_str(&text);
+                } else {
+                    self.streaming_assistant = false;
+                    self.streaming_thinking = true;
+                    self.items.push(TranscriptItem::Thinking(text));
+                }
+                self.scroll_from_bottom.set(0);
+            }
+            ServerEvent::TokenDelta { text } => {
+                // Auto-fold tool activity groups once assistant text resumes after tools.
+                if matches!(self.items.last(), Some(TranscriptItem::ToolGroup(_))) {
+                    self.tool_tree_expanded = false;
+                }
+                self.streaming_thinking = false;
+                if self.streaming_assistant
+                    && let Some(TranscriptItem::Assistant(buf)) = self.items.last_mut()
+                {
+                    buf.push_str(&text);
                 } else {
                     self.streaming_assistant = true;
-                    self.messages.push(TranscriptEntry {
-                        role: MessageRole::Assistant,
-                        content: text,
-                    });
+                    self.items.push(TranscriptItem::Assistant(text));
                 }
-                self.scroll_from_bottom = 0;
+                self.scroll_from_bottom.set(0);
+            }
+            ServerEvent::ToolCallStarted {
+                call_id,
+                tool_name,
+                input_summary,
+            } => {
+                self.streaming_assistant = false;
+                self.streaming_thinking = false;
+                self.tool_tree_expanded = true;
+                let activity = ToolActivity {
+                    call_id,
+                    tool_name,
+                    input_summary,
+                    output_preview: None,
+                    completed: false,
+                    is_error: false,
+                };
+                if let Some(TranscriptItem::ToolGroup(group)) = self.items.last_mut() {
+                    group.push(activity);
+                } else {
+                    self.items.push(TranscriptItem::ToolGroup(vec![activity]));
+                }
+                self.scroll_from_bottom.set(0);
+            }
+            ServerEvent::ToolCallOutput {
+                call_id,
+                chunk,
+                is_error,
+            } => {
+                if let Some(tool) = self.find_tool_mut(&call_id) {
+                    tool.output_preview = Some(chunk);
+                    tool.is_error |= is_error;
+                }
+            }
+            ServerEvent::ToolCallCompleted {
+                call_id,
+                is_error,
+                summary,
+            } => {
+                if let Some(tool) = self.find_tool_mut(&call_id) {
+                    tool.completed = true;
+                    tool.is_error = is_error;
+                    if !summary.is_empty() {
+                        tool.output_preview = Some(summary);
+                    }
+                }
+            }
+            ServerEvent::PermissionRequested {
+                request_id,
+                tool_name,
+                summary,
+                detail,
+                ..
+            } => {
+                self.pending_approval = Some(PendingApproval {
+                    request_id,
+                    tool_name,
+                    summary,
+                    detail,
+                });
+            }
+            ServerEvent::PermissionResolved { request_id, .. } => {
+                if self
+                    .pending_approval
+                    .as_ref()
+                    .is_some_and(|p| p.request_id == request_id)
+                {
+                    self.pending_approval = None;
+                }
+            }
+            ServerEvent::UsageUpdated {
+                input_tokens,
+                output_tokens,
+                ..
+            } => {
+                if let Some(inp) = input_tokens {
+                    self.input_tokens = self.input_tokens.saturating_add(inp);
+                }
+                if let Some(out) = output_tokens {
+                    self.output_tokens = self.output_tokens.saturating_add(out);
+                }
             }
             ServerEvent::TurnCompleted => {
                 self.streaming_assistant = false;
+                self.streaming_thinking = false;
+            }
+            ServerEvent::Error { message } => {
+                self.streaming_assistant = false;
+                self.streaming_thinking = false;
+                self.items
+                    .push(TranscriptItem::System(format!("error: {message}")));
+                self.scroll_from_bottom.set(0);
             }
             ServerEvent::CommandRejected { reason } => {
                 self.streaming_assistant = false;
-                self.messages.push(TranscriptEntry {
-                    role: MessageRole::System,
-                    content: format!("command rejected: {reason}"),
-                });
-                self.scroll_from_bottom = 0;
+                self.streaming_thinking = false;
+                self.items.push(TranscriptItem::System(format!(
+                    "command rejected: {reason}"
+                )));
+                self.scroll_from_bottom.set(0);
             }
-            _ => {}
         }
+    }
+
+    fn find_tool_mut(&mut self, call_id: &str) -> Option<&mut ToolActivity> {
+        for item in self.items.iter_mut().rev() {
+            if let TranscriptItem::ToolGroup(group) = item
+                && let Some(found) = group.iter_mut().find(|t| t.call_id == call_id)
+            {
+                return Some(found);
+            }
+        }
+        None
     }
 
     /// Appends a character to the prompt input buffer.
     pub fn handle_input_char(&mut self, c: char) {
         self.input.push(c);
+    }
+
+    /// Inserts a newline into the multi-line prompt composer.
+    pub fn insert_newline(&mut self) {
+        self.input.push('\n');
     }
 
     /// Removes the last character from the prompt input buffer.
@@ -152,32 +447,63 @@ impl TuiApp {
 
     /// Scrolls the transcript upward by one line.
     pub fn scroll_up(&mut self) {
-        self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(1);
+        self.scroll_up_by(1);
     }
 
     /// Scrolls the transcript downward by one line toward the latest message.
     pub fn scroll_down(&mut self) {
-        self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(1);
+        self.scroll_down_by(1);
     }
 
-    /// Renders the 3-region TUI layout into `frame`.
+    /// Scrolls the transcript upward by `lines` wrapped display lines.
+    pub fn scroll_up_by(&mut self, lines: u16) {
+        let cur = self.scroll_from_bottom.get();
+        self.scroll_from_bottom.set(cur.saturating_add(lines));
+    }
+
+    /// Scrolls the transcript downward by `lines` wrapped display lines.
+    pub fn scroll_down_by(&mut self, lines: u16) {
+        let cur = self.scroll_from_bottom.get();
+        self.scroll_from_bottom.set(cur.saturating_sub(lines));
+    }
+
+    /// Renders the Option A single-column TUI layout into `frame`.
     pub fn render(&self, frame: &mut Frame) {
+        let input_lines = self.input.split('\n').count().clamp(1, 4);
+        let composer_height = u16::try_from(input_lines.saturating_add(2))
+            .unwrap_or(6)
+            .clamp(3, 6);
+        let approval_height = if self.pending_approval.is_some() {
+            5
+        } else {
+            0
+        };
+
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1),
                 Constraint::Min(3),
-                Constraint::Length(3),
+                Constraint::Length(approval_height),
+                Constraint::Length(composer_height),
             ])
             .split(frame.area());
 
         // 1. Top status bar (1 line)
         let session_label = self.session_id.as_deref().unwrap_or("<creating>");
+        let backend_label = match self.model.as_deref() {
+            Some(m) => format!("{}/{m}", self.active_backend.as_str()),
+            None => self.active_backend.as_str().to_string(),
+        };
         let status_text = format!(
-            "Zeal | mode: {} | session: {} | state: {}",
+            "Zeal | {} | {} | {:?} | {} | {} | tok:{}/{}",
             self.mode.as_str(),
+            backend_label,
+            self.autonomy_mode,
             session_label,
-            self.agent_state
+            self.agent_state,
+            self.input_tokens,
+            self.output_tokens,
         );
         let status_bar = Paragraph::new(status_text).style(
             Style::default()
@@ -187,69 +513,378 @@ impl TuiApp {
         );
         frame.render_widget(status_bar, chunks[0]);
 
-        // 2. Center transcript panel
-        let lines: Vec<Line<'_>> = self
-            .messages
-            .iter()
-            .map(|entry| {
-                let (prefix, style) = match entry.role {
-                    MessageRole::User => (
-                        "You: ",
-                        Style::default()
-                            .fg(Color::Green)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    MessageRole::Assistant => (
-                        "Zeal: ",
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    MessageRole::System => (
-                        "System: ",
+        // 2. Center scrollable transcript panel (Markdown + collapsible tool tree)
+        let lines = self.build_transcript_lines();
+        let inner_height = chunks[1].height.saturating_sub(2);
+        let inner_width = chunks[1].width.saturating_sub(2);
+
+        let wrapped_total = wrapped_line_count(&lines, inner_width);
+        let transcript = Paragraph::new(lines)
+            .block(Block::default().borders(Borders::ALL).title("Transcript"))
+            .wrap(Wrap { trim: false });
+
+        let max_scroll = wrapped_total.saturating_sub(inner_height);
+        let clamped_from_bottom = self.scroll_from_bottom.get().min(max_scroll);
+        self.scroll_from_bottom.set(clamped_from_bottom);
+        let effective_scroll = max_scroll.saturating_sub(clamped_from_bottom);
+
+        frame.render_widget(transcript.scroll((effective_scroll, 0)), chunks[1]);
+
+        // 3. Conditional inline permission approval card
+        if let Some(pending) = &self.pending_approval {
+            let approval_lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("{} ", pending.tool_name),
                         Style::default()
                             .fg(Color::Yellow)
                             .add_modifier(Modifier::BOLD),
                     ),
-                };
-                Line::from(vec![
-                    Span::styled(prefix, style),
-                    Span::raw(entry.content.as_str()),
-                ])
-            })
-            .collect();
+                    Span::raw(pending.summary.as_str()),
+                ]),
+                Line::from(Span::styled(
+                    truncate_single_line(&pending.detail, chunks[2].width.saturating_sub(4)),
+                    Style::default().fg(Color::Gray),
+                )),
+                Line::from(Span::styled(
+                    "[y] Allow once  [a] Allow session  [n] Deny",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                )),
+            ];
+            let card = Paragraph::new(approval_lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Yellow))
+                    .title("Permission Required"),
+            );
+            frame.render_widget(card, chunks[2]);
+        }
 
-        let inner_height = chunks[1].height.saturating_sub(2);
-        let total_lines = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-        let max_scroll = total_lines.saturating_sub(inner_height);
-        let effective_scroll = max_scroll.saturating_sub(self.scroll_from_bottom);
+        // 4. Multi-line bottom composer
+        let mut composer_text = String::new();
+        for (idx, line) in self.input.split('\n').enumerate() {
+            if idx > 0 {
+                composer_text.push('\n');
+            }
+            if idx == 0 {
+                composer_text.push_str("> ");
+            } else {
+                composer_text.push_str("  ");
+            }
+            composer_text.push_str(line);
+        }
+        let input_widget = Paragraph::new(composer_text).block(
+            Block::default().borders(Borders::ALL).title(
+                "Prompt (Enter: send | Alt+Enter: newline | Ctrl+O: tools | Ctrl+B: sessions | Ctrl+P: mode | Ctrl+C: detach)",
+            ),
+        );
+        frame.render_widget(input_widget, chunks[3]);
 
-        let transcript = Paragraph::new(lines)
-            .block(Block::default().borders(Borders::ALL).title("Transcript"))
-            .wrap(Wrap { trim: false })
-            .scroll((effective_scroll, 0));
-        frame.render_widget(transcript, chunks[1]);
+        // Place cursor at the end of the last composer line when no modal is open.
+        if self.active_modal == ActiveModal::None {
+            let all_lines: Vec<&str> = self.input.split('\n').collect();
+            let last_idx = all_lines.len().saturating_sub(1);
+            let last_len = all_lines.last().map_or(0, |s| s.chars().count());
+            let cursor_offset = u16::try_from(last_len).unwrap_or(u16::MAX);
+            let cursor_x = chunks[3]
+                .x
+                .saturating_add(3)
+                .saturating_add(cursor_offset)
+                .min(
+                    chunks[3]
+                        .x
+                        .saturating_add(chunks[3].width.saturating_sub(2)),
+                );
+            let cursor_y = chunks[3]
+                .y
+                .saturating_add(1)
+                .saturating_add(u16::try_from(last_idx).unwrap_or(0))
+                .min(
+                    chunks[3]
+                        .y
+                        .saturating_add(chunks[3].height.saturating_sub(2)),
+                );
+            frame.set_cursor_position((cursor_x, cursor_y));
+        }
 
-        // 3. Bottom input box (3 lines)
-        let input_widget = Paragraph::new(format!("> {}", self.input)).block(
+        // 5. Centered modal overlay
+        match self.active_modal {
+            ActiveModal::None => {}
+            ActiveModal::Sessions { selected } => {
+                self.render_sessions_modal(frame, selected);
+            }
+            ActiveModal::ModelMode { selected } => {
+                self.render_model_mode_modal(frame, selected);
+            }
+        }
+    }
+
+    fn build_transcript_lines(&self) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        for item in &self.items {
+            match item {
+                TranscriptItem::User(content) => {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            "You: ".to_string(),
+                            Style::default()
+                                .fg(Color::Green)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(content.clone()),
+                    ]));
+                }
+                TranscriptItem::Assistant(content) => {
+                    let md_lines = render_markdown_lines(content);
+                    for (idx, mut md_line) in md_lines.into_iter().enumerate() {
+                        if idx == 0 {
+                            md_line.spans.insert(
+                                0,
+                                Span::styled(
+                                    "Zeal: ".to_string(),
+                                    Style::default()
+                                        .fg(Color::Cyan)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                            );
+                        }
+                        lines.push(md_line);
+                    }
+                }
+                TranscriptItem::Thinking(content) => {
+                    lines.push(Line::from(Span::styled(
+                        format!("Thinking: {content}"),
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
+                TranscriptItem::System(content) => {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            "System: ".to_string(),
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(content.clone()),
+                    ]));
+                }
+                TranscriptItem::ToolGroup(group) => {
+                    if self.tool_tree_expanded {
+                        for tool in group {
+                            let status = if !tool.completed {
+                                "…"
+                            } else if tool.is_error {
+                                "✗"
+                            } else {
+                                "✓"
+                            };
+                            let status_color = if tool.is_error {
+                                Color::Red
+                            } else if tool.completed {
+                                Color::Green
+                            } else {
+                                Color::Yellow
+                            };
+                            lines.push(Line::from(vec![
+                                Span::styled(
+                                    format!("  {status} "),
+                                    Style::default().fg(status_color),
+                                ),
+                                Span::styled(
+                                    tool.tool_name.clone(),
+                                    Style::default().add_modifier(Modifier::BOLD),
+                                ),
+                                Span::raw(format!(" {}", tool.input_summary)),
+                            ]));
+                            if let Some(preview) = &tool.output_preview {
+                                lines.push(Line::from(Span::styled(
+                                    format!("      {preview}"),
+                                    Style::default().fg(Color::DarkGray),
+                                )));
+                            }
+                        }
+                    } else {
+                        let count = group.len();
+                        let noun = if count == 1 { "tool" } else { "tools" };
+                        let has_err = group.iter().any(|t| t.is_error);
+                        let label = if has_err {
+                            format!("> Ran {count} {noun} (with errors) [Ctrl+O to expand]")
+                        } else {
+                            format!("> Ran {count} {noun} [Ctrl+O to expand]")
+                        };
+                        lines.push(Line::from(Span::styled(
+                            label,
+                            Style::default().fg(Color::DarkGray),
+                        )));
+                    }
+                }
+            }
+        }
+        lines
+    }
+
+    fn render_sessions_modal(&self, frame: &mut Frame, selected: usize) {
+        let area = centered_rect(70, 60, frame.area());
+        frame.render_widget(Clear, area);
+
+        let mut lines = Vec::new();
+        for (idx, sess) in self.sessions.iter().enumerate() {
+            let marker = if idx == selected { "▶ " } else { "  " };
+            let style = if idx == selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "{marker}{} ({}, {:?})",
+                    sess.title,
+                    sess.active_backend.as_str(),
+                    sess.autonomy_mode
+                ),
+                style,
+            )));
+        }
+
+        let new_idx = self.sessions.len();
+        let new_marker = if selected == new_idx { "▶ " } else { "  " };
+        let new_style = if selected == new_idx {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Green)
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{new_marker}+ New session"),
+            new_style,
+        )));
+
+        let modal = Paragraph::new(lines).block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("Prompt (Enter: send | Esc/Ctrl+C: detach)"),
+                .title("Sessions (Enter: switch | Esc: close)"),
         );
-        frame.render_widget(input_widget, chunks[2]);
+        frame.render_widget(modal, area);
+    }
 
-        let cursor_offset = u16::try_from(self.input.chars().count()).unwrap_or(u16::MAX);
-        let cursor_x = chunks[2]
-            .x
-            .saturating_add(3)
-            .saturating_add(cursor_offset)
-            .min(
-                chunks[2]
-                    .x
-                    .saturating_add(chunks[2].width.saturating_sub(2)),
-            );
-        let cursor_y = chunks[2].y.saturating_add(1);
-        frame.set_cursor_position((cursor_x, cursor_y));
+    fn render_model_mode_modal(&self, frame: &mut Frame, selected: usize) {
+        let area = centered_rect(65, 50, frame.area());
+        frame.render_widget(Clear, area);
+
+        let mut lines = Vec::new();
+        for (idx, opt) in MODEL_MODE_OPTIONS.iter().enumerate() {
+            let marker = if idx == selected { "▶ " } else { "  " };
+            let style = if idx == selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{marker}{}", opt.label()),
+                style,
+            )));
+        }
+
+        let modal = Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Mode / Backend (Enter: apply | Esc: close)"),
+        );
+        frame.render_widget(modal, area);
+    }
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(area);
+
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vertical[1])[1]
+}
+
+fn wrapped_line_count(lines: &[Line<'_>], max_width: u16) -> u16 {
+    let width = usize::from(max_width.max(1));
+    let mut total: usize = 0;
+
+    for line in lines {
+        let line_width = line.width();
+        if line_width == 0 {
+            total = total.saturating_add(1);
+            continue;
+        }
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        let mut col: usize = 0;
+        let mut row_count: usize = 1;
+
+        for token in text.split_inclusive(char::is_whitespace) {
+            let tok_len = token.chars().count();
+            if tok_len <= width {
+                if col > 0 && col + tok_len > width {
+                    row_count = row_count.saturating_add(1);
+                    col = tok_len;
+                } else {
+                    col = col.saturating_add(tok_len);
+                }
+            } else {
+                // Hard-wrap tokens longer than the viewport width.
+                let mut remaining = tok_len;
+                if col > 0 {
+                    let take = width.saturating_sub(col);
+                    remaining = remaining.saturating_sub(take);
+                    if remaining > 0 {
+                        row_count = row_count.saturating_add(1);
+                    }
+                }
+                let extra_full = remaining / width;
+                let rem = remaining % width;
+                row_count = row_count.saturating_add(extra_full);
+                if extra_full > 0 && rem == 0 {
+                    row_count = row_count.saturating_sub(1);
+                    col = width;
+                } else {
+                    col = rem;
+                }
+            }
+        }
+        total = total.saturating_add(row_count);
+    }
+
+    u16::try_from(total).unwrap_or(u16::MAX)
+}
+
+fn truncate_single_line(s: &str, max_width: u16) -> String {
+    let limit = usize::from(max_width.max(1));
+    let first = s.lines().next().unwrap_or("");
+    let mut iter = first.chars();
+    let head: String = iter.by_ref().take(limit).collect();
+    if iter.next().is_some() && limit > 3 {
+        let mut trimmed: String = head.chars().take(limit - 3).collect();
+        trimmed.push_str("...");
+        trimmed
+    } else {
+        head
     }
 }
 
@@ -378,5 +1013,190 @@ mod tests {
 
         assert_eq!(app.take_input(), "hello");
         assert_eq!(app.take_input(), "");
+    }
+
+    #[test]
+    fn tool_activity_tree_auto_folds_on_assistant_text_and_toggles() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::ToolCallStarted {
+                call_id: "c1".to_string(),
+                tool_name: "Bash".to_string(),
+                input_summary: "cargo test".to_string(),
+            },
+        });
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 2,
+            event: ServerEvent::ToolCallCompleted {
+                call_id: "c1".to_string(),
+                is_error: false,
+                summary: "ok".to_string(),
+            },
+        });
+
+        let expanded = render_to_string(&app, 80, 24);
+        assert!(
+            expanded.contains("Bash") && expanded.contains("cargo test"),
+            "expected expanded tool row while running:\n{expanded}"
+        );
+
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 3,
+            event: ServerEvent::TokenDelta {
+                text: "Done.".to_string(),
+            },
+        });
+        let folded = render_to_string(&app, 80, 24);
+        assert!(
+            folded.contains("Ran 1 tool"),
+            "expected collapsed summary row after assistant text:\n{folded}"
+        );
+        assert!(
+            !folded.contains("cargo test"),
+            "detailed row should be hidden when folded:\n{folded}"
+        );
+
+        app.toggle_tool_tree();
+        let reopened = render_to_string(&app, 80, 24);
+        assert!(
+            reopened.contains("cargo test"),
+            "detailed row should reappear after toggle:\n{reopened}"
+        );
+    }
+
+    #[test]
+    fn inline_permission_card_renders_and_clears_on_resolution() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::PermissionRequested {
+                request_id: "req-1".to_string(),
+                session_id: "s1".to_string(),
+                tool_name: "Bash".to_string(),
+                summary: "Run cargo test".to_string(),
+                detail: "{\"command\":\"cargo test\"}".to_string(),
+            },
+        });
+
+        let with_card = render_to_string(&app, 80, 24);
+        assert!(app.pending_approval().is_some());
+        assert!(with_card.contains("Bash"), "{with_card}");
+        assert!(with_card.contains("Run cargo test"), "{with_card}");
+        assert!(
+            with_card.contains("[y] Allow once")
+                && with_card.contains("[a] Allow session")
+                && with_card.contains("[n] Deny"),
+            "missing approval hints:\n{with_card}"
+        );
+
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 2,
+            event: ServerEvent::PermissionResolved {
+                request_id: "req-1".to_string(),
+                decision: zeal_protocol::PermissionDecision::AllowOnce,
+                decided_by: "user".to_string(),
+            },
+        });
+
+        let cleared = render_to_string(&app, 80, 24);
+        assert!(app.pending_approval().is_none());
+        assert!(!cleared.contains("[y] Allow once"), "{cleared}");
+    }
+
+    #[test]
+    fn scroll_offset_clamps_to_wrapped_height_and_recovers_on_single_scroll_down() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        let long_text = (0..40)
+            .map(|i| format!("Line {i:02}: {}", "abcdefghij".repeat(6)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::TokenDelta { text: long_text },
+        });
+
+        let bottom = render_to_string(&app, 80, 24);
+        assert!(
+            bottom.contains("Line 39"),
+            "expected bottom line:\n{bottom}"
+        );
+
+        app.scroll_up_by(500);
+        let top = render_to_string(&app, 80, 24);
+        assert!(
+            top.contains("Line 00"),
+            "expected top line after large scroll:\n{top}"
+        );
+
+        app.scroll_down_by(1);
+        let moved = render_to_string(&app, 80, 24);
+        assert_ne!(
+            top, moved,
+            "single scroll_down_by(1) must move viewport immediately after clamping"
+        );
+    }
+
+    #[test]
+    fn sessions_and_model_mode_modals_render_and_navigate() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        app.apply_event(EventEnvelope {
+            session_id: String::new(),
+            seq: 0,
+            event: ServerEvent::SessionList {
+                sessions: vec![
+                    zeal_protocol::SessionSummary {
+                        session_id: "s1".to_string(),
+                        title: "First".to_string(),
+                        workspace_root: ".".to_string(),
+                        autonomy_mode: zeal_protocol::AutonomyMode::Supervised,
+                        active_backend: zeal_protocol::BackendKind::Claude,
+                        model: Some("sonnet".to_string()),
+                        created_at: 1,
+                    },
+                    zeal_protocol::SessionSummary {
+                        session_id: "s2".to_string(),
+                        title: "Second".to_string(),
+                        workspace_root: ".".to_string(),
+                        autonomy_mode: zeal_protocol::AutonomyMode::Plan,
+                        active_backend: zeal_protocol::BackendKind::Echo,
+                        model: None,
+                        created_at: 2,
+                    },
+                ],
+            },
+        });
+
+        app.open_sessions_modal();
+        assert!(matches!(
+            app.active_modal(),
+            ActiveModal::Sessions { selected: 0 }
+        ));
+        app.modal_move_down();
+        assert!(matches!(
+            app.active_modal(),
+            ActiveModal::Sessions { selected: 1 }
+        ));
+        let sessions_view = render_to_string(&app, 80, 24);
+        assert!(sessions_view.contains("Sessions"), "{sessions_view}");
+        assert!(sessions_view.contains("First") && sessions_view.contains("Second"));
+
+        app.open_model_mode_modal();
+        assert!(matches!(
+            app.active_modal(),
+            ActiveModal::ModelMode { selected: 0 }
+        ));
+        let mode_view = render_to_string(&app, 80, 24);
+        assert!(mode_view.contains("Mode / Backend"), "{mode_view}");
+        assert!(mode_view.contains("Plan") && mode_view.contains("Supervised"));
+
+        app.close_modal();
+        assert!(matches!(app.active_modal(), ActiveModal::None));
     }
 }

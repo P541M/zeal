@@ -1,6 +1,7 @@
 //! Interactive ratatui terminal frontend for Zeal.
 
 pub mod app;
+pub mod markdown;
 
 pub use app::{ConnectionMode, TuiApp};
 pub use zeal_protocol::PROTOCOL_VERSION;
