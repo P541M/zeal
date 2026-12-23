@@ -89,6 +89,9 @@ async fn echo_turn_persists_and_broadcasts_events() {
             ClientCommand::CreateSession {
                 workspace_root: "/workspace/echo".to_string(),
                 title: Some("Echo Test".to_string()),
+                backend: None,
+                model: None,
+                autonomy_mode: None,
             },
             true,
         )
@@ -209,6 +212,9 @@ async fn subscribe_while_appending_has_no_gaps_or_duplicates() {
             ClientCommand::CreateSession {
                 workspace_root: "/workspace/race".to_string(),
                 title: Some("Race Test".to_string()),
+                backend: None,
+                model: None,
+                autonomy_mode: None,
             },
             true,
         )
@@ -317,6 +323,9 @@ async fn unprivileged_caller_rejected_on_privileged_command() {
             ClientCommand::CreateSession {
                 workspace_root: "/workspace/sec".to_string(),
                 title: Some("Security Test".to_string()),
+                backend: None,
+                model: None,
+                autonomy_mode: None,
             },
             true,
         )
@@ -383,6 +392,8 @@ async fn unprivileged_caller_rejected_on_privileged_command() {
         ServerEvent::SessionUpdated {
             session_id,
             autonomy_mode: AutonomyMode::AutoWorkspace,
+            active_backend: zeal_protocol::BackendKind::Echo,
+            model: None,
         }
     );
 }

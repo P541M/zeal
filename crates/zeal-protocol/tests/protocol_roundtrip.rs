@@ -1,7 +1,8 @@
 use tokio::io::AsyncWriteExt;
 use zeal_protocol::{
-    AutonomyMode, ClientCommand, ClientKind, EventEnvelope, Hello, HelloResponse, MAX_FRAME_BYTES,
-    PROTOCOL_VERSION, ProtocolError, ServerEvent, read_frame, write_frame,
+    AutonomyMode, BackendKind, ClientCommand, ClientKind, EventEnvelope, Hello, HelloResponse,
+    MAX_FRAME_BYTES, PROTOCOL_VERSION, PermissionDecision, PermissionScope, ProtocolError,
+    ServerEvent, SessionSummary, read_frame, write_frame,
 };
 
 #[tokio::test]
@@ -17,6 +18,9 @@ async fn roundtrip_hello_and_commands() {
     let create_cmd = ClientCommand::CreateSession {
         workspace_root: "C:\\workspace\\demo".to_string(),
         title: Some("Initial session".to_string()),
+        backend: Some(BackendKind::Claude),
+        model: Some("sonnet".to_string()),
+        autonomy_mode: Some(AutonomyMode::Supervised),
     };
     let send_cmd = ClientCommand::SendMessage {
         session_id: "sess-1".to_string(),
@@ -51,11 +55,120 @@ async fn roundtrip_hello_and_commands() {
     assert_eq!(decoded_envelope, Some(envelope));
 }
 
+#[tokio::test]
+async fn roundtrip_phase_1a_commands_and_events() {
+    let (mut client, mut server) = tokio::io::duplex(16 * 1024);
+
+    assert_eq!(PROTOCOL_VERSION, 2);
+
+    let commands = [
+        ClientCommand::ListSessions,
+        ClientCommand::ApprovePermission {
+            request_id: "req-1".to_string(),
+            scope: PermissionScope::Session,
+        },
+        ClientCommand::DenyPermission {
+            request_id: "req-2".to_string(),
+            reason: Some("unsafe".to_string()),
+        },
+        ClientCommand::SetSessionBackend {
+            session_id: "sess-1".to_string(),
+            backend: BackendKind::Echo,
+            model: Some("echo-1".to_string()),
+        },
+    ];
+
+    for cmd in commands {
+        write_frame(&mut client, &cmd).await.unwrap();
+        let decoded: Option<ClientCommand> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(cmd));
+    }
+
+    let events = [
+        ServerEvent::SessionList {
+            sessions: vec![SessionSummary {
+                session_id: "sess-1".to_string(),
+                title: "Main".to_string(),
+                workspace_root: "C:\\repo".to_string(),
+                autonomy_mode: AutonomyMode::Supervised,
+                active_backend: BackendKind::Claude,
+                model: Some("sonnet".to_string()),
+                created_at: 1_700_000_000,
+            }],
+        },
+        ServerEvent::SessionUpdated {
+            session_id: "sess-1".to_string(),
+            autonomy_mode: AutonomyMode::AutoWorkspace,
+            active_backend: BackendKind::Claude,
+            model: None,
+        },
+        ServerEvent::ReplayComplete {
+            session_id: "sess-1".to_string(),
+            last_seq: 12,
+        },
+        ServerEvent::ThinkingDelta {
+            text: "hmm...".to_string(),
+        },
+        ServerEvent::ToolCallStarted {
+            call_id: "call-1".to_string(),
+            tool_name: "Bash".to_string(),
+            input_summary: "cargo test".to_string(),
+        },
+        ServerEvent::ToolCallOutput {
+            call_id: "call-1".to_string(),
+            chunk: "running 1 test".to_string(),
+            is_error: false,
+        },
+        ServerEvent::ToolCallCompleted {
+            call_id: "call-1".to_string(),
+            is_error: false,
+            summary: "ok".to_string(),
+        },
+        ServerEvent::PermissionRequested {
+            request_id: "req-1".to_string(),
+            session_id: "sess-1".to_string(),
+            tool_name: "Bash".to_string(),
+            summary: "Run cargo test".to_string(),
+            detail: "{\"command\":\"cargo test\"}".to_string(),
+        },
+        ServerEvent::PermissionResolved {
+            request_id: "req-1".to_string(),
+            decision: PermissionDecision::AllowSession,
+            decided_by: "user".to_string(),
+        },
+        ServerEvent::UsageUpdated {
+            input_tokens: Some(120),
+            cached_tokens: Some(40),
+            output_tokens: Some(30),
+            cost_micros: Some(4500),
+        },
+        ServerEvent::Error {
+            message: "backend failed".to_string(),
+        },
+    ];
+
+    for (idx, event) in events.into_iter().enumerate() {
+        let env = EventEnvelope {
+            session_id: "sess-1".to_string(),
+            seq: (idx as u64) + 1,
+            event,
+        };
+        write_frame(&mut server, &env).await.unwrap();
+        let decoded: Option<EventEnvelope> = read_frame(&mut client).await.unwrap();
+        assert_eq!(decoded, Some(env));
+    }
+}
+
 #[test]
 fn privileged_command_classification() {
     let privileged = [
         ClientCommand::ApprovePermission {
             request_id: "req-1".to_string(),
+            scope: PermissionScope::Once,
+        },
+        ClientCommand::DenyPermission {
+            request_id: "req-2".to_string(),
+            reason: None,
         },
         ClientCommand::SetAutonomyMode {
             session_id: "sess-1".to_string(),
@@ -77,7 +190,11 @@ fn privileged_command_classification() {
         ClientCommand::CreateSession {
             workspace_root: ".".to_string(),
             title: None,
+            backend: None,
+            model: None,
+            autonomy_mode: None,
         },
+        ClientCommand::ListSessions,
         ClientCommand::SubscribeSession {
             session_id: "sess-1".to_string(),
             last_seen_seq: 0,
@@ -88,6 +205,11 @@ fn privileged_command_classification() {
         },
         ClientCommand::CancelTurn {
             session_id: "sess-1".to_string(),
+        },
+        ClientCommand::SetSessionBackend {
+            session_id: "sess-1".to_string(),
+            backend: BackendKind::Claude,
+            model: None,
         },
     ];
 

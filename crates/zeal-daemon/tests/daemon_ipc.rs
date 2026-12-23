@@ -47,6 +47,9 @@ async fn collect_until_idle(client: &mut DaemonClient) -> Vec<EventEnvelope> {
     let mut events = Vec::new();
     loop {
         let env = recv_with_timeout(client).await;
+        if matches!(env.event, ServerEvent::ReplayComplete { .. }) {
+            continue;
+        }
         let is_idle = matches!(
             &env.event,
             ServerEvent::AgentStateChanged { state } if state == "idle"
@@ -80,6 +83,9 @@ async fn two_clients_mirror_live_echo_session_in_lockstep() {
         .send_command(ClientCommand::CreateSession {
             workspace_root: dir.path().to_string_lossy().into_owned(),
             title: Some("Lockstep".to_string()),
+            backend: None,
+            model: None,
+            autonomy_mode: None,
         })
         .await
         .expect("create session");
@@ -173,6 +179,9 @@ async fn late_client_replays_missed_events_and_joins_live() {
         .send_command(ClientCommand::CreateSession {
             workspace_root: dir.path().to_string_lossy().into_owned(),
             title: Some("Replay".to_string()),
+            backend: None,
+            model: None,
+            autonomy_mode: None,
         })
         .await
         .expect("create session");
@@ -340,6 +349,9 @@ async fn rejects_privileged_command_from_registered_child_descendant() {
         .send_command(ClientCommand::CreateSession {
             workspace_root: dir.path().to_string_lossy().into_owned(),
             title: Some("ChildTest".to_string()),
+            backend: None,
+            model: None,
+            autonomy_mode: None,
         })
         .await
         .expect("create session");
@@ -357,6 +369,15 @@ async fn rejects_privileged_command_from_registered_child_descendant() {
         })
         .await
         .expect("subscribe");
+
+    let replay_done = recv_with_timeout(&mut client).await;
+    assert_eq!(
+        replay_done.event,
+        ServerEvent::ReplayComplete {
+            session_id: session_id.clone(),
+            last_seq: 1,
+        }
+    );
 
     // Privileged command must be rejected and leave SQLite autonomy_mode unchanged.
     client
@@ -438,6 +459,9 @@ async fn recv_event_is_cancel_safe_across_timeout_and_select() {
         .send_command(ClientCommand::CreateSession {
             workspace_root: dir.path().to_string_lossy().into_owned(),
             title: Some("CancelSafe".to_string()),
+            backend: None,
+            model: None,
+            autonomy_mode: None,
         })
         .await
         .expect("create session");
@@ -455,6 +479,15 @@ async fn recv_event_is_cancel_safe_across_timeout_and_select() {
         })
         .await
         .expect("subscribe session");
+
+    let replay_done = recv_with_timeout(&mut client).await;
+    assert_eq!(
+        replay_done.event,
+        ServerEvent::ReplayComplete {
+            session_id: session_id.clone(),
+            last_seq: created.seq,
+        }
+    );
 
     // Cancel `recv_event()` again before sending a message.
     let timed_out = timeout(Duration::from_millis(10), client.recv_event()).await;
@@ -476,6 +509,105 @@ async fn recv_event_is_cancel_safe_across_timeout_and_select() {
         }
     }
     assert_eq!(echoed, "echo: cancel safe");
+
+    shutdown.cancel();
+    server_task
+        .await
+        .expect("server join")
+        .expect("server exit");
+}
+
+#[tokio::test]
+async fn subscribe_emits_replay_complete_after_backlog() {
+    let dir = TempDir::new().expect("tempdir");
+    let paths = test_paths(&dir);
+    let engine = new_test_engine(&paths);
+
+    let server = DaemonServer::bind(paths.clone(), Arc::clone(&engine)).expect("bind server");
+    let shutdown = CancellationToken::new();
+    let server_task = tokio::spawn(server.serve(shutdown.clone()));
+
+    let mut client = DaemonClient::connect(&paths, ClientKind::Cli)
+        .await
+        .expect("connect");
+
+    client
+        .send_command(ClientCommand::CreateSession {
+            workspace_root: dir.path().to_string_lossy().into_owned(),
+            title: Some("ReplayComplete".to_string()),
+            backend: None,
+            model: None,
+            autonomy_mode: None,
+        })
+        .await
+        .expect("create");
+    let created = recv_with_timeout(&mut client).await;
+    let session_id = match created.event {
+        ServerEvent::SessionCreated { session_id, .. } => session_id,
+        other => panic!("expected SessionCreated, got {other:?}"),
+    };
+
+    // A separate client subscribing from seq 0 receives the backlog followed by ReplayComplete.
+    let mut client_b = DaemonClient::connect(&paths, ClientKind::Cli)
+        .await
+        .expect("connect client B");
+    client_b
+        .send_command(ClientCommand::SubscribeSession {
+            session_id: session_id.clone(),
+            last_seen_seq: 0,
+        })
+        .await
+        .expect("subscribe B");
+
+    let replayed = recv_with_timeout(&mut client_b).await;
+    assert_eq!(replayed.seq, 1);
+    assert!(matches!(replayed.event, ServerEvent::SessionCreated { .. }));
+
+    let done = recv_with_timeout(&mut client_b).await;
+    assert_eq!(
+        done.event,
+        ServerEvent::ReplayComplete {
+            session_id,
+            last_seq: 1,
+        }
+    );
+
+    shutdown.cancel();
+    server_task
+        .await
+        .expect("server join")
+        .expect("server exit");
+}
+
+#[tokio::test]
+async fn registered_child_pid_cannot_approve_pending_permission() {
+    let dir = TempDir::new().expect("tempdir");
+    let paths = test_paths(&dir);
+    let engine = new_test_engine(&paths);
+
+    let server = DaemonServer::bind(paths.clone(), Arc::clone(&engine)).expect("bind server");
+    server.child_registry().register_child(std::process::id());
+    let shutdown = CancellationToken::new();
+    let server_task = tokio::spawn(server.serve(shutdown.clone()));
+
+    let mut client = DaemonClient::connect(&paths, ClientKind::Test)
+        .await
+        .expect("connect");
+
+    client
+        .send_command(ClientCommand::ApprovePermission {
+            request_id: "req-fake".to_string(),
+            scope: zeal_protocol::PermissionScope::Once,
+        })
+        .await
+        .expect("send approve");
+
+    let rejected = recv_with_timeout(&mut client).await;
+    assert!(
+        matches!(rejected.event, ServerEvent::CommandRejected { .. }),
+        "expected CommandRejected for child PID, got {:?}",
+        rejected.event
+    );
 
     shutdown.cancel();
     server_task

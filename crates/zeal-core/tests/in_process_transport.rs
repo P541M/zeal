@@ -27,6 +27,9 @@ async fn in_process_client_runs_echo_session() {
         .send_command(ClientCommand::CreateSession {
             workspace_root: "/workspace/echo".to_string(),
             title: Some("Echo Session".to_string()),
+            backend: None,
+            model: None,
+            autonomy_mode: None,
         })
         .await
         .expect("send CreateSession");
@@ -61,6 +64,9 @@ async fn in_process_client_runs_echo_session() {
     let mut events = Vec::new();
     loop {
         let env = recv_next(&mut client).await;
+        if matches!(env.event, ServerEvent::ReplayComplete { .. }) {
+            continue;
+        }
         assert_eq!(env.session_id, session_id);
         let is_idle = matches!(
             &env.event,
@@ -127,6 +133,9 @@ async fn in_process_client_replays_missed_events_without_duplicates() {
             ClientCommand::CreateSession {
                 workspace_root: "/workspace/replay".to_string(),
                 title: Some("Replay".to_string()),
+                backend: None,
+                model: None,
+                autonomy_mode: None,
             },
             true,
         )
@@ -174,6 +183,9 @@ async fn in_process_client_replays_missed_events_without_duplicates() {
     let mut idle_count = 0;
     while idle_count < 2 {
         let env = recv_next(&mut client).await;
+        if matches!(env.event, ServerEvent::ReplayComplete { .. }) {
+            continue;
+        }
         assert_eq!(env.session_id, session_id);
         if matches!(&env.event, ServerEvent::AgentStateChanged { state } if state == "idle") {
             idle_count += 1;

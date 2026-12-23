@@ -1,0 +1,135 @@
+//! Unified agent backend trait and external CLI adapters for Zeal.
+
+pub mod claude;
+pub mod echo;
+pub mod process;
+
+pub use claude::{ClaudeCodeBackend, ClaudeCodeConfig};
+pub use echo::EchoBackend;
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use thiserror::Error;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use zeal_protocol::BackendKind;
+
+/// Errors returned by [`AgentBackend`] implementations.
+#[derive(Debug, Error)]
+pub enum AgentError {
+    /// Failed to spawn the underlying backend subprocess.
+    #[error("failed to spawn agent process: {0}")]
+    SpawnFailed(String),
+
+    /// Underlying I/O error communicating with the backend.
+    #[error("agent I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// Unexpected or malformed backend wire message.
+    #[error("agent protocol error: {0}")]
+    Protocol(String),
+
+    /// A pending permission request timed out (fail closed).
+    #[error("permission request timed out")]
+    PermissionTimeout,
+
+    /// The active turn was cancelled by the caller.
+    #[error("turn cancelled")]
+    Cancelled,
+
+    /// The external backend process exited unexpectedly.
+    #[error("agent process exited (code={code:?}): {stderr}")]
+    ProcessExited { code: Option<i32>, stderr: String },
+
+    /// The requested backend is not available in this environment.
+    #[error("agent backend unavailable: {0}")]
+    Unavailable(String),
+}
+
+/// Request passed to [`AgentBackend::run_turn`].
+#[derive(Debug, Clone)]
+pub struct BackendTurnRequest {
+    pub session_id: String,
+    pub workspace_root: PathBuf,
+    pub prompt: String,
+    pub external_session_id: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// Permission query raised by an external backend (e.g. Claude `can_use_tool`).
+#[derive(Debug, Clone)]
+pub struct BackendPermissionQuery {
+    pub request_id: String,
+    pub tool_name: String,
+    pub input: serde_json::Value,
+}
+
+/// Decision returned to the backend for a [`BackendPermissionQuery`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendPermissionReply {
+    Allow {
+        updated_input: Option<serde_json::Value>,
+    },
+    Deny {
+        message: String,
+    },
+}
+
+/// Normalized streaming event emitted by an [`AgentBackend`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendEvent {
+    ExternalSessionId(String),
+    ThinkingDelta(String),
+    TokenDelta(String),
+    ToolCallStarted {
+        call_id: String,
+        tool_name: String,
+        input_summary: String,
+    },
+    ToolCallOutput {
+        call_id: String,
+        chunk: String,
+        is_error: bool,
+    },
+    ToolCallCompleted {
+        call_id: String,
+        is_error: bool,
+        summary: String,
+    },
+    UsageUpdated {
+        input_tokens: Option<u64>,
+        cached_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        cost_micros: Option<u64>,
+    },
+    TurnCompleted,
+}
+
+/// Async callback invoked by a backend whenever a tool permission check is required.
+pub type PermissionCallback = Arc<
+    dyn Fn(BackendPermissionQuery) -> Pin<Box<dyn Future<Output = BackendPermissionReply> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Synchronous hook invoked immediately after a backend spawns a child process.
+pub type ChildPidCallback = Arc<dyn Fn(u32) + Send + Sync>;
+
+/// Trait implemented by all Zeal agent backends.
+pub trait AgentBackend: Send + Sync {
+    /// Returns the [`BackendKind`] identifier for this backend.
+    fn kind(&self) -> BackendKind;
+
+    /// Executes one conversational turn, streaming [`BackendEvent`]s to `event_tx`.
+    fn run_turn<'a>(
+        &'a self,
+        req: BackendTurnRequest,
+        event_tx: mpsc::Sender<BackendEvent>,
+        on_permission: PermissionCallback,
+        on_spawn: Option<ChildPidCallback>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>>;
+}

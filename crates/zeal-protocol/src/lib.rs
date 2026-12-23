@@ -7,7 +7,7 @@ pub use frame::{MAX_FRAME_BYTES, ProtocolError, read_frame, write_frame};
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Kind of client connecting to `zeal-daemon`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +55,56 @@ pub enum AutonomyMode {
     Yolo,
 }
 
+/// Agent backend implementation driving a session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendKind {
+    #[default]
+    Claude,
+    Echo,
+}
+
+impl BackendKind {
+    /// Returns the stable lowercase string identifier for this backend.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Echo => "echo",
+        }
+    }
+}
+
+/// Scope applied when approving a pending permission request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionScope {
+    #[default]
+    Once,
+    Session,
+}
+
+/// Final recorded decision for a tool permission request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionDecision {
+    AllowOnce,
+    AllowSession,
+    Deny,
+}
+
+/// Summary metadata for a persisted session returned by `ListSessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub title: String,
+    pub workspace_root: String,
+    pub autonomy_mode: AutonomyMode,
+    pub active_backend: BackendKind,
+    pub model: Option<String>,
+    pub created_at: i64,
+}
+
 /// Commands sent from a client (TUI, GUI, CLI, or test harness) to `zeal-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -62,7 +112,14 @@ pub enum ClientCommand {
     CreateSession {
         workspace_root: String,
         title: Option<String>,
+        #[serde(default)]
+        backend: Option<BackendKind>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        autonomy_mode: Option<AutonomyMode>,
     },
+    ListSessions,
     SubscribeSession {
         session_id: String,
         last_seen_seq: u64,
@@ -76,10 +133,21 @@ pub enum ClientCommand {
     },
     ApprovePermission {
         request_id: String,
+        #[serde(default)]
+        scope: PermissionScope,
+    },
+    DenyPermission {
+        request_id: String,
+        reason: Option<String>,
     },
     SetAutonomyMode {
         session_id: String,
         mode: AutonomyMode,
+    },
+    SetSessionBackend {
+        session_id: String,
+        backend: BackendKind,
+        model: Option<String>,
     },
     TrustWorkspace {
         workspace_id: String,
@@ -97,6 +165,7 @@ impl ClientCommand {
         matches!(
             self,
             Self::ApprovePermission { .. }
+                | Self::DenyPermission { .. }
                 | Self::SetAutonomyMode { .. }
                 | Self::TrustWorkspace { .. }
                 | Self::UpdateSettings { .. }
@@ -123,6 +192,15 @@ pub enum ServerEvent {
     SessionUpdated {
         session_id: String,
         autonomy_mode: AutonomyMode,
+        active_backend: BackendKind,
+        model: Option<String>,
+    },
+    SessionList {
+        sessions: Vec<SessionSummary>,
+    },
+    ReplayComplete {
+        session_id: String,
+        last_seq: u64,
     },
     UserMessage {
         content: String,
@@ -130,10 +208,49 @@ pub enum ServerEvent {
     AgentStateChanged {
         state: String,
     },
+    ThinkingDelta {
+        text: String,
+    },
     TokenDelta {
         text: String,
     },
+    ToolCallStarted {
+        call_id: String,
+        tool_name: String,
+        input_summary: String,
+    },
+    ToolCallOutput {
+        call_id: String,
+        chunk: String,
+        is_error: bool,
+    },
+    ToolCallCompleted {
+        call_id: String,
+        is_error: bool,
+        summary: String,
+    },
+    PermissionRequested {
+        request_id: String,
+        session_id: String,
+        tool_name: String,
+        summary: String,
+        detail: String,
+    },
+    PermissionResolved {
+        request_id: String,
+        decision: PermissionDecision,
+        decided_by: String,
+    },
+    UsageUpdated {
+        input_tokens: Option<u64>,
+        cached_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        cost_micros: Option<u64>,
+    },
     TurnCompleted,
+    Error {
+        message: String,
+    },
     CommandRejected {
         reason: String,
     },
@@ -145,7 +262,7 @@ mod tests {
 
     #[test]
     fn protocol_version_is_nonzero() {
-        assert_eq!(PROTOCOL_VERSION, 1);
+        assert_eq!(PROTOCOL_VERSION, 2);
     }
 
     #[test]

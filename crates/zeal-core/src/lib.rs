@@ -4,6 +4,7 @@ pub mod acl;
 pub mod config;
 pub mod engine;
 pub mod paths;
+pub mod permissions;
 pub mod store;
 pub mod transport;
 
@@ -11,10 +12,14 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub use acl::{restrict_path_to_owner, write_owner_only_file};
-pub use config::{DaemonConfig, LoggingConfig, ZealConfig};
-pub use engine::{CommandOutcome, CoreEngine};
+pub use config::{DaemonConfig, LoggingConfig, PermissionsConfig, ZealConfig};
+pub use engine::{BackendRegistry, CommandOutcome, CoreEngine};
 pub use paths::ZealPaths;
-pub use store::{EventStore, SessionRecord};
+pub use permissions::{
+    BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest,
+    canonicalize_with_ancestors, redact_secrets,
+};
+pub use store::{EventStore, PermissionAuditRecord, SessionRecord};
 pub use transport::InProcessClient;
 pub use zeal_protocol::PROTOCOL_VERSION;
 

@@ -1,0 +1,616 @@
+//! Claude Code CLI adapter driving bidirectional `stream-json` stdio with
+//! `--permission-prompt-tool stdio` and `--permission-mode manual`.
+
+use crate::process::{ManagedChild, apply_scrubbed_env};
+use crate::{
+    AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
+    BackendTurnRequest, ChildPidCallback, PermissionCallback,
+};
+use serde_json::{Value, json};
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, warn};
+use zeal_protocol::BackendKind;
+
+/// Default timeout for waiting on a permission decision before failing closed.
+pub const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Configuration for [`ClaudeCodeBackend`].
+#[derive(Debug, Clone)]
+pub struct ClaudeCodeConfig {
+    pub binary: PathBuf,
+    pub extra_args: Vec<String>,
+    pub permission_timeout: Duration,
+}
+
+impl Default for ClaudeCodeConfig {
+    fn default() -> Self {
+        Self {
+            binary: PathBuf::from("claude"),
+            extra_args: Vec::new(),
+            permission_timeout: DEFAULT_PERMISSION_TIMEOUT,
+        }
+    }
+}
+
+/// Parsed subset of a single Claude Code `stream-json` NDJSON line.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParsedClaudeLine {
+    /// One or more normalized [`BackendEvent`]s extracted from the line.
+    Events(Vec<BackendEvent>),
+    /// Permission control request (`control_request` / `subtype == "can_use_tool"`).
+    PermissionRequest {
+        request_id: String,
+        tool_name: String,
+        input: Value,
+    },
+    /// Ignored/unknown event type (must never abort the turn).
+    Ignored,
+}
+
+/// Bespoke adapter driving the `claude` CLI over `stream-json` stdio.
+#[derive(Debug, Clone)]
+pub struct ClaudeCodeBackend {
+    config: ClaudeCodeConfig,
+}
+
+impl ClaudeCodeBackend {
+    /// Creates a new [`ClaudeCodeBackend`] with `config`.
+    #[must_use]
+    pub fn new(config: ClaudeCodeConfig) -> Self {
+        Self { config }
+    }
+
+    /// Builds the CLI argument vector for a turn.
+    ///
+    /// Never passes `--dangerously-skip-permissions` or `bypassPermissions`.
+    #[must_use]
+    pub fn build_args(&self, req: &BackendTurnRequest) -> Vec<String> {
+        let mut args = vec![
+            "-p".to_string(),
+            "--verbose".to_string(),
+            "--input-format".to_string(),
+            "stream-json".to_string(),
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--include-partial-messages".to_string(),
+            "--permission-prompt-tool".to_string(),
+            "stdio".to_string(),
+            "--permission-mode".to_string(),
+            "manual".to_string(),
+        ];
+
+        if let Some(ext_id) = req.external_session_id.as_deref()
+            && !ext_id.is_empty()
+        {
+            args.push("--resume".to_string());
+            args.push(ext_id.to_string());
+        }
+
+        if let Some(model) = req.model.as_deref()
+            && !model.is_empty()
+        {
+            args.push("--model".to_string());
+            args.push(model.to_string());
+        }
+
+        if let Some(effort) = req.effort.as_deref()
+            && !effort.is_empty()
+        {
+            args.push("--effort".to_string());
+            args.push(effort.to_string());
+        }
+
+        for extra in &self.config.extra_args {
+            args.push(extra.clone());
+        }
+
+        args
+    }
+}
+
+impl AgentBackend for ClaudeCodeBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Claude
+    }
+
+    fn run_turn<'a>(
+        &'a self,
+        req: BackendTurnRequest,
+        event_tx: mpsc::Sender<BackendEvent>,
+        on_permission: PermissionCallback,
+        on_spawn: Option<ChildPidCallback>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        Box::pin(async move {
+            let args = self.build_args(&req);
+            let mut cmd = Command::new(&self.config.binary);
+            cmd.args(&args)
+                .current_dir(&req.workspace_root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            apply_scrubbed_env(&mut cmd);
+
+            let mut managed = ManagedChild::spawn(&mut cmd).map_err(|err| {
+                AgentError::SpawnFailed(format!(
+                    "failed to spawn '{}': {err}",
+                    self.config.binary.display()
+                ))
+            })?;
+
+            // Immediately register child PID before sending the prompt (D18).
+            if let (Some(hook), Some(pid)) = (&on_spawn, managed.id()) {
+                hook(pid);
+            }
+
+            let stdin =
+                managed.child_mut().stdin.take().ok_or_else(|| {
+                    AgentError::SpawnFailed("claude stdin pipe missing".to_string())
+                })?;
+            let stdout =
+                managed.child_mut().stdout.take().ok_or_else(|| {
+                    AgentError::SpawnFailed("claude stdout pipe missing".to_string())
+                })?;
+            let mut stderr_pipe = managed.child_mut().stderr.take();
+
+            let stderr_task = tokio::spawn(async move {
+                let mut buf = String::new();
+                if let Some(ref mut stderr) = stderr_pipe {
+                    let _ = stderr.read_to_string(&mut buf).await;
+                }
+                buf
+            });
+
+            let proto_res = run_stdio_protocol(
+                BufReader::new(stdout),
+                stdin,
+                req.prompt,
+                event_tx,
+                on_permission,
+                self.config.permission_timeout,
+                cancel.clone(),
+            )
+            .await;
+
+            if proto_res.is_err() {
+                managed.kill_tree();
+                let _ = managed.wait().await;
+                let _ = stderr_task.await;
+                return proto_res;
+            }
+
+            let status = tokio::select! {
+                () = cancel.cancelled() => {
+                    managed.kill_tree();
+                    let _ = managed.wait().await;
+                    stderr_task.abort();
+                    return Err(AgentError::Cancelled);
+                }
+                res = managed.wait() => res?,
+            };
+            let stderr_text = stderr_task.await.unwrap_or_default();
+            if !status.success() {
+                return Err(AgentError::ProcessExited {
+                    code: status.code(),
+                    stderr: stderr_text.trim().to_string(),
+                });
+            }
+
+            Ok(())
+        })
+    }
+}
+
+/// Parses one NDJSON line emitted by Claude Code `stream-json`.
+///
+/// Unknown message types return [`ParsedClaudeLine::Ignored`] so future CLI
+/// additions never abort an active turn.
+pub fn parse_stream_line(line: &str) -> Result<Option<ParsedClaudeLine>, AgentError> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let value: Value = serde_json::from_str(trimmed)
+        .map_err(|err| AgentError::Protocol(format!("invalid Claude NDJSON line: {err}")))?;
+
+    let msg_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+    match msg_type {
+        "system" => {
+            if let Some(sid) = value.get("session_id").and_then(Value::as_str)
+                && !sid.is_empty()
+            {
+                return Ok(Some(ParsedClaudeLine::Events(vec![
+                    BackendEvent::ExternalSessionId(sid.to_string()),
+                ])));
+            }
+            Ok(Some(ParsedClaudeLine::Ignored))
+        }
+
+        "stream_event" => {
+            let delta = value.pointer("/event/delta");
+            let delta_type = delta
+                .and_then(|d| d.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match delta_type {
+                "text_delta" => {
+                    if let Some(text) = delta.and_then(|d| d.get("text")).and_then(Value::as_str)
+                        && !text.is_empty()
+                    {
+                        return Ok(Some(ParsedClaudeLine::Events(vec![
+                            BackendEvent::TokenDelta(text.to_string()),
+                        ])));
+                    }
+                }
+                "thinking_delta" => {
+                    if let Some(thinking) = delta
+                        .and_then(|d| d.get("thinking"))
+                        .and_then(Value::as_str)
+                        && !thinking.is_empty()
+                    {
+                        return Ok(Some(ParsedClaudeLine::Events(vec![
+                            BackendEvent::ThinkingDelta(thinking.to_string()),
+                        ])));
+                    }
+                }
+                _ => {}
+            }
+            Ok(Some(ParsedClaudeLine::Ignored))
+        }
+
+        "assistant" => {
+            let mut events = Vec::new();
+            if let Some(blocks) = value.pointer("/message/content").and_then(Value::as_array) {
+                for block in blocks {
+                    let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+                    if btype == "tool_use" {
+                        let call_id = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_string();
+                        let tool_name = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_string();
+                        let input_val = block.get("input").unwrap_or(&Value::Null);
+                        let input_summary = summarize_tool_input(input_val);
+                        events.push(BackendEvent::ToolCallStarted {
+                            call_id,
+                            tool_name,
+                            input_summary,
+                        });
+                    }
+                }
+            }
+            if events.is_empty() {
+                Ok(Some(ParsedClaudeLine::Ignored))
+            } else {
+                Ok(Some(ParsedClaudeLine::Events(events)))
+            }
+        }
+
+        "user" => {
+            let mut events = Vec::new();
+            if let Some(blocks) = value.pointer("/message/content").and_then(Value::as_array) {
+                for block in blocks {
+                    let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+                    if btype == "tool_result" {
+                        let call_id = block
+                            .get("tool_use_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_string();
+                        let is_error = block
+                            .get("is_error")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let summary = extract_tool_result_summary(block.get("content"));
+                        events.push(BackendEvent::ToolCallCompleted {
+                            call_id,
+                            is_error,
+                            summary,
+                        });
+                    }
+                }
+            }
+            if events.is_empty() {
+                Ok(Some(ParsedClaudeLine::Ignored))
+            } else {
+                Ok(Some(ParsedClaudeLine::Events(events)))
+            }
+        }
+
+        "control_request" => {
+            let request_id = value
+                .get("request_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let req_obj = value.get("request").unwrap_or(&Value::Null);
+            let subtype = req_obj.get("subtype").and_then(Value::as_str).unwrap_or("");
+            if subtype == "can_use_tool" && !request_id.is_empty() {
+                let tool_name = req_obj
+                    .get("tool_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                let input = req_obj.get("input").cloned().unwrap_or(Value::Null);
+                return Ok(Some(ParsedClaudeLine::PermissionRequest {
+                    request_id,
+                    tool_name,
+                    input,
+                }));
+            }
+            debug!(
+                subtype,
+                "ignoring unsupported Claude control_request subtype"
+            );
+            Ok(Some(ParsedClaudeLine::Ignored))
+        }
+
+        "result" => {
+            let is_error = value
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let subtype = value
+                .get("subtype")
+                .and_then(Value::as_str)
+                .unwrap_or("success");
+            if is_error || (!subtype.is_empty() && subtype != "success") {
+                let detail = value
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .unwrap_or(subtype);
+                return Err(AgentError::Protocol(format!(
+                    "Claude turn failed ({subtype}): {detail}"
+                )));
+            }
+            let mut events = Vec::new();
+            if let Some(usage) = value.get("usage") {
+                let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
+                let cached_tokens = usage.get("cache_read_input_tokens").and_then(Value::as_u64);
+                let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
+                let cost_micros = value
+                    .get("total_cost_usd")
+                    .and_then(Value::as_f64)
+                    .filter(|c| c.is_finite() && *c >= 0.0)
+                    .map(|usd| (usd * 1_000_000.0).round() as u64);
+
+                events.push(BackendEvent::UsageUpdated {
+                    input_tokens,
+                    cached_tokens,
+                    output_tokens,
+                    cost_micros,
+                });
+            }
+            events.push(BackendEvent::TurnCompleted);
+            Ok(Some(ParsedClaudeLine::Events(events)))
+        }
+
+        other => {
+            debug!(
+                event_type = other,
+                "ignoring unknown Claude stream-json event"
+            );
+            Ok(Some(ParsedClaudeLine::Ignored))
+        }
+    }
+}
+
+/// Runs the bidirectional Claude Code `stream-json` stdio state machine over
+/// generic async streams (used both in production and in recorded-transcript
+/// contract tests).
+pub async fn run_stdio_protocol<R, W>(
+    mut stdout_reader: R,
+    mut stdin_writer: W,
+    prompt: String,
+    event_tx: mpsc::Sender<BackendEvent>,
+    on_permission: PermissionCallback,
+    permission_timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<(), AgentError>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let prompt_frame = json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": prompt,
+        }
+    });
+    write_ndjson(&mut stdin_writer, &prompt_frame).await?;
+
+    let mut line = String::new();
+    let mut saw_turn_completed = false;
+
+    loop {
+        line.clear();
+        let read_res = tokio::select! {
+            () = cancel.cancelled() => {
+                return Err(AgentError::Cancelled);
+            }
+            res = stdout_reader.read_line(&mut line) => res,
+        };
+
+        let bytes = read_res?;
+        if bytes == 0 {
+            break;
+        }
+
+        let parsed = match parse_stream_line(&line) {
+            Ok(Some(parsed)) => parsed,
+            Ok(None) => continue,
+            Err(AgentError::Protocol(msg)) if msg.starts_with("Claude turn failed") => {
+                return Err(AgentError::Protocol(msg));
+            }
+            Err(err) => {
+                warn!(error = %err, "ignoring malformed Claude NDJSON line");
+                continue;
+            }
+        };
+
+        match parsed {
+            ParsedClaudeLine::Ignored => {}
+            ParsedClaudeLine::Events(events) => {
+                for ev in events {
+                    if ev == BackendEvent::TurnCompleted {
+                        saw_turn_completed = true;
+                    }
+                    if event_tx.send(ev).await.is_err() {
+                        return Err(AgentError::Cancelled);
+                    }
+                }
+                if saw_turn_completed {
+                    break;
+                }
+            }
+            ParsedClaudeLine::PermissionRequest {
+                request_id,
+                tool_name,
+                input,
+            } => {
+                let query = BackendPermissionQuery {
+                    request_id: request_id.clone(),
+                    tool_name,
+                    input: input.clone(),
+                };
+
+                let reply_fut = on_permission(query);
+                let reply = tokio::select! {
+                    () = cancel.cancelled() => {
+                        let deny = build_deny_control_response(&request_id, "turn cancelled");
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(250),
+                            write_ndjson(&mut stdin_writer, &deny),
+                        )
+                        .await;
+                        return Err(AgentError::Cancelled);
+                    }
+                    timed = tokio::time::timeout(permission_timeout, reply_fut) => {
+                        match timed {
+                            Ok(reply) => reply,
+                            Err(_) => {
+                                let deny = build_deny_control_response(
+                                    &request_id,
+                                    "permission request timed out",
+                                );
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(250),
+                                    write_ndjson(&mut stdin_writer, &deny),
+                                )
+                                .await;
+                                return Err(AgentError::PermissionTimeout);
+                            }
+                        }
+                    }
+                };
+
+                let response_frame = match reply {
+                    BackendPermissionReply::Allow { updated_input } => json!({
+                        "type": "control_response",
+                        "response": {
+                            "subtype": "success",
+                            "request_id": request_id,
+                            "response": {
+                                "behavior": "allow",
+                                "updatedInput": updated_input.unwrap_or(input),
+                            }
+                        }
+                    }),
+                    BackendPermissionReply::Deny { message } => {
+                        build_deny_control_response(&request_id, &message)
+                    }
+                };
+                write_ndjson(&mut stdin_writer, &response_frame).await?;
+            }
+        }
+    }
+
+    let _ = stdin_writer.shutdown().await;
+    if !saw_turn_completed {
+        return Err(AgentError::Protocol(
+            "Claude stream ended before result event".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn build_deny_control_response(request_id: &str, message: &str) -> Value {
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": {
+                "behavior": "deny",
+                "message": message,
+            }
+        }
+    })
+}
+
+async fn write_ndjson<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    value: &Value,
+) -> Result<(), AgentError> {
+    let mut encoded = serde_json::to_string(value)
+        .map_err(|err| AgentError::Protocol(format!("failed to encode Claude JSON: {err}")))?;
+    encoded.push('\n');
+    writer.write_all(encoded.as_bytes()).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+fn summarize_tool_input(input: &Value) -> String {
+    if let Some(cmd) = input.get("command").and_then(Value::as_str) {
+        return truncate_chars(cmd, 120);
+    }
+    if let Some(path) = input
+        .get("file_path")
+        .or_else(|| input.get("path"))
+        .and_then(Value::as_str)
+    {
+        return truncate_chars(path, 120);
+    }
+    truncate_chars(&input.to_string(), 120)
+}
+
+fn extract_tool_result_summary(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => truncate_chars(s, 120),
+        Some(Value::Array(items)) => items
+            .iter()
+            .find_map(|item| item.get("text").and_then(Value::as_str))
+            .map(|s| truncate_chars(s, 120))
+            .unwrap_or_default(),
+        Some(other) => truncate_chars(&other.to_string(), 120),
+        None => String::new(),
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let first_line = s.lines().next().unwrap_or("");
+    let mut iter = first_line.chars();
+    let collected: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{collected}...")
+    } else {
+        collected
+    }
+}
