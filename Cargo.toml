@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/zeal-protocol",
+    "crates/zeal-core",
+    "crates/zeal-daemon",
+    "crates/zeal-tui",
+    "crates/zeal-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/P541M/zeal"
+rust-version = "1.85"
+
+[workspace.dependencies]
+zeal-protocol = { path = "crates/zeal-protocol" }
+zeal-core = { path = "crates/zeal-core" }
+zeal-daemon = { path = "crates/zeal-daemon" }
+zeal-tui = { path = "crates/zeal-tui" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = "warn"

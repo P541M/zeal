@@ -1,0 +1,19 @@
+[package]
+name = "zeal-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "zeal"
+path = "src/main.rs"
+
+[dependencies]
+zeal-core.workspace = true
+zeal-daemon.workspace = true
+zeal-protocol.workspace = true
+zeal-tui.workspace = true
+
+[lints]
+workspace = true

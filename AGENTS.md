@@ -1,0 +1,61 @@
+# AGENTS.md — Zeal Engineering Guidelines
+
+This file defines the permanent engineering rules, crate boundaries, and safety invariants for contributors and coding agents working on **Zeal**.
+
+Always consult [docs/ARCHITECTURE_SPEC.md](docs/ARCHITECTURE_SPEC.md) for system design and the active phase plan under `docs/superpowers/plans/` before starting implementation work.
+
+---
+
+## 1. Core Principles
+
+- **Pure Rust, zero Node/Electron runtime.** Keep dependencies lean and avoid C/C++ build chains where pure Rust or bundled crates exist (e.g., `rusqlite` with `bundled`, `similar` for diffs).
+- **Headless core, thin frontends.** Business logic, permissions, persistence, and orchestration belong in `zeal-core` / `zeal-daemon`, never in `zeal-tui` or `zeal-gui`.
+- **Every phase leaves the TUI usable as a daily driver (D2).** Never merge changes that break interactive TUI attach or streaming.
+- **TDD and small commits.** Write a failing test first, implement the minimal change to pass it, verify `fmt` + `clippy` + `test`, and commit logical units.
+
+## 2. Crate Boundaries
+
+Respect strict one-way dependencies across the workspace:
+
+- `zeal-protocol` — Wire types (`ClientCommand`, `ServerEvent`, `Hello`, framing). Zero dependency on `zeal-core`, `zeal-daemon`, `rusqlite`, or UI crates.
+- `zeal-core` — Session state machine, SQLite event store, config loader, permission broker, orchestrator, native agent loop. Depends on `zeal-protocol` (and later `zeal-llm`, `zeal-tools`, `zeal-workspace`, `zeal-agents`, `zeal-mcp`, `zeal-plugins`). Never depends on `zeal-daemon`, `zeal-tui`, or `zeal-gui`.
+- `zeal-daemon` — Local IPC server/client, auto-spawn lifecycle, control-token auth, peer-PID ancestry checks, event fan-out. Depends on `zeal-protocol` and `zeal-core`.
+- `zeal-tui` — `ratatui` thin client speaking only `zeal-protocol` (via daemon IPC or `--no-daemon` in-process transport).
+- `zeal-gui` *(Phase 4)* — `gpui` thin client speaking only `zeal-protocol`.
+- `zeal-cli` — Thin binary entrypoint (`zeal`) wiring CLI flags (`clap`) to `zeal-daemon`, `zeal-tui`, and `zeal-core` (`--no-daemon`).
+
+## 3. Rust Coding Standards
+
+- **Edition:** Rust 2024 (workspace-inherited version, license `Apache-2.0 OR MIT`, repository metadata).
+- **Formatting & Lints:** All code must pass `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`.
+- **Errors:** Use `thiserror` for typed library errors (`zeal-protocol`, `zeal-core`, `zeal-daemon`); reserve `anyhow` for the top-level binary (`zeal-cli`) if needed. Never use `.unwrap()` or `.expect()` in library code outside tests.
+- **Logging:** Use `tracing` (`info!`, `warn!`, `error!`, `debug!`). Never write diagnostics to `stdout` when running TUI or `--json` modes; write logs to file or `stderr`.
+- **Secrets:** Never log, persist unredacted, or print API keys, OAuth tokens, or the daemon UI control token.
+
+## 4. Windows-First Engineering Rules (D16)
+
+Windows is the primary development and test target; macOS and Linux are supported.
+
+- **Paths:** Never assume `/` separators or case-sensitive filesystems. Use `std::path::Path` / `PathBuf` and handle Windows long paths (`\\?\`) cleanly.
+- **IPC:** Use Windows Named Pipes (`\\.\pipe\zeal-daemon` or test-scoped pipe names) with `FILE_FLAG_FIRST_PIPE_INSTANCE` and an explicit per-user SID DACL on Windows; `0600` Unix domain sockets on Unix.
+- **Line Endings:** Preserve existing file line endings when editing user files; keep repo source files LF (`.gitattributes` or editor defaults).
+- **File Locks & Temp Dirs:** In tests, always use isolated temporary state/config directories (`tempfile::TempDir`) and unique pipe/socket names so parallel tests never collide on Windows file locks.
+- **Process Trees:** Spawned shells and external CLIs must be cleaned up reliably (Job Objects on Windows, process groups on Unix) and must have `ZEAL_*` control environment variables scrubbed.
+
+## 5. Security Invariants (Non-Negotiable)
+
+- **D18 — Authenticated Control Plane:** `zeal-daemon` requires a 256-bit random UI control token in `Hello` and checks peer PID ancestry, rejecting privileged `ClientCommand`s (`ApprovePermission`, `SetAutonomyMode`, `TrustWorkspace`, `UpdateSettings`) from any descendant of a daemon-spawned child process.
+- **D19 — Explicit Workspace Trust:** Repo-local executable configs (`.zeal/config.toml` executable overrides, `.zeal/hooks.toml`, project `stdio` MCP servers) remain inert until hash-pinned user trust is granted. Project configs may only *tighten*, never loosen, global policy.
+- **D6 — Authoritative Permission Broker:** External CLIs (Claude Code, Codex, ACP) never run in bypass/YOLO mode by default; every permission prompt routes through Zeal's broker, and adapters fail closed if permission interception cannot be verified.
+- **Protected Paths:** `.git/**`, `.zeal/**`, `.env*`, and `~/.local/state/zeal/**` are protected from silent agent reads/writes.
+
+## 6. Testing & Verification
+
+- **Before every commit / PR:**
+  ```powershell
+  cargo fmt --all -- --check
+  cargo clippy --workspace --all-targets -- -D warnings
+  cargo test --workspace
+  ```
+- **External CLI Adapters (Phase 1A+):** Must include recorded-transcript contract tests in `tests/fixtures/` so CI verifies parsing and permission routing deterministically without requiring live API keys or subscriptions.
+- **No flaky timing tests:** Prefer event/channel synchronization over `sleep` in async tests.
