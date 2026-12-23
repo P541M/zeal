@@ -138,20 +138,25 @@ fn restrict_path_to_owner_windows(path: &Path) -> Result<(), CoreError> {
     // SAFETY: Querying required buffer size with null buffer is standard Win32 usage.
     let _ = unsafe { GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut needed) };
     let last_err = unsafe { GetLastError() };
-    if last_err != ERROR_INSUFFICIENT_BUFFER || needed == 0 {
+    if last_err != ERROR_INSUFFICIENT_BUFFER
+        || (needed as usize) < std::mem::size_of::<TOKEN_USER>()
+    {
         return Err(CoreError::Acl(format!(
-            "GetTokenInformation(size) failed with error {last_err}"
+            "GetTokenInformation(size) failed with error {last_err} (size {needed})"
         )));
     }
 
-    let mut token_buf = vec![0u8; needed as usize];
-    // SAFETY: `token_buf` has `needed` writable bytes for `TOKEN_USER`.
+    let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut token_buf = vec![0usize; words];
+    let buf_bytes = (token_buf.len() * std::mem::size_of::<usize>()) as u32;
+    // SAFETY: `token_buf` is `usize`-aligned (>= `align_of::<TOKEN_USER>()`) and has at least
+    // `needed` writable bytes for `TOKEN_USER`.
     let ok = unsafe {
         GetTokenInformation(
             token.0,
             TokenUser,
             token_buf.as_mut_ptr().cast(),
-            needed,
+            buf_bytes,
             &mut needed,
         )
     };
@@ -161,9 +166,15 @@ fn restrict_path_to_owner_windows(path: &Path) -> Result<(), CoreError> {
             "GetTokenInformation failed with error {code}"
         )));
     }
+    if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+        return Err(CoreError::Acl(format!(
+            "GetTokenInformation returned truncated TOKEN_USER ({needed} bytes)"
+        )));
+    }
 
-    // SAFETY: `token_buf` was populated with a valid `TOKEN_USER` struct by `GetTokenInformation`.
-    let user_sid = unsafe { (*(token_buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+    // SAFETY: `token_buf` is `usize`-aligned, has at least `size_of::<TOKEN_USER>()` bytes,
+    // and was populated with a valid `TOKEN_USER` struct by `GetTokenInformation`.
+    let user_sid = unsafe { (*token_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
     if user_sid.is_null() {
         return Err(CoreError::Acl(
             "current process token returned a null user SID".to_string(),

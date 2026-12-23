@@ -132,13 +132,29 @@ fn assert_windows_dacl_owner_only(path: &std::path::Path) {
         );
         let mut len: u32 = 0;
         GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
-        let mut buf = vec![0u8; len as usize];
+        assert!(
+            (len as usize) >= std::mem::size_of::<TOKEN_USER>(),
+            "GetTokenInformation returned unexpectedly small size: {len}"
+        );
+        let words = (len as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        let buf_bytes = (buf.len() * std::mem::size_of::<usize>()) as u32;
         assert_ne!(
-            GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len),
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                buf_bytes,
+                &mut len
+            ),
             0,
             "GetTokenInformation failed"
         );
-        let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+        assert!(
+            (len as usize) >= std::mem::size_of::<TOKEN_USER>(),
+            "GetTokenInformation returned truncated TOKEN_USER: {len}"
+        );
+        let token_user = &*buf.as_ptr().cast::<TOKEN_USER>();
         let current_user_sid = token_user.User.Sid;
 
         // Query file DACL
