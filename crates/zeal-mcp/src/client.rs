@@ -1,0 +1,111 @@
+//! Unified MCP client over stdio or Streamable HTTP transport.
+
+use crate::clean::Cleaner;
+use crate::http::HttpClient;
+use crate::stdio::StdioClient;
+use crate::{Limits, ManagerHooks, McpError, Resolver, ServerSpec, ToolInfo, ToolResult};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+/// Active MCP server connection (either stdio child process or Streamable HTTP endpoint).
+pub enum McpClient {
+    Stdio(StdioClient),
+    Http(HttpClient),
+}
+
+impl McpClient {
+    /// Resolves configured references, connects to the server, completes protocol detection
+    /// and handshake, and returns the connected client alongside its initial tool list.
+    pub async fn connect(
+        spec: &ServerSpec,
+        resolver: &Resolver,
+        hooks: &ManagerHooks,
+        limits: &Limits,
+    ) -> Result<(Self, Vec<ToolInfo>), McpError> {
+        let mut resolved_secrets: Vec<String> = Vec::new();
+        let mut resolved_env = BTreeMap::new();
+        let mut resolved_headers = BTreeMap::new();
+        let mut resolved_bearer: Option<String> = None;
+
+        for (k, vref) in &spec.config.env_from {
+            let val = resolver(vref)
+                .map_err(|msg| McpError::Start(Cleaner::default().clean_detail(&msg)))?;
+            resolved_secrets.push(val.clone());
+            resolved_env.insert(k.clone(), val);
+        }
+
+        for (k, vref) in &spec.config.headers_from {
+            let val = resolver(vref)
+                .map_err(|msg| McpError::Start(Cleaner::default().clean_detail(&msg)))?;
+            resolved_secrets.push(val.clone());
+            resolved_headers.insert(k.clone(), val);
+        }
+
+        if let Some(ref vref) = spec.config.bearer_from {
+            let val = resolver(vref)
+                .map_err(|msg| McpError::Start(Cleaner::default().clean_detail(&msg)))?;
+            resolved_secrets.push(val.clone());
+            resolved_bearer = Some(val);
+        }
+
+        let cleaner = Cleaner::new(resolved_secrets);
+
+        if !spec.config.command.is_empty() {
+            let (stdio, tools) =
+                StdioClient::start(spec, &resolved_env, cleaner, hooks, limits).await?;
+            Ok((Self::Stdio(stdio), tools))
+        } else if spec.config.url.is_some() {
+            let (http, tools) = HttpClient::start(
+                spec,
+                &resolved_headers,
+                resolved_bearer.as_deref(),
+                cleaner,
+                limits,
+            )
+            .await?;
+            Ok((Self::Http(http), tools))
+        } else {
+            Err(McpError::Start(
+                "MCP server has neither 'command' nor 'url'".to_string(),
+            ))
+        }
+    }
+
+    /// Invokes a tool on the connected server.
+    pub async fn call_tool(
+        &self,
+        tool: &str,
+        args: Value,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<ToolResult, McpError> {
+        match self {
+            Self::Stdio(s) => s.call_tool(tool, args, timeout, cancel).await,
+            Self::Http(h) => h.call_tool(tool, args, timeout, cancel).await,
+        }
+    }
+
+    /// Returns true if this client uses the stdio child-process transport.
+    #[must_use]
+    pub fn is_stdio(&self) -> bool {
+        matches!(self, Self::Stdio(_))
+    }
+
+    /// Returns true if the underlying transport has closed.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        match self {
+            Self::Stdio(s) => s.is_closed(),
+            Self::Http(_) => false,
+        }
+    }
+
+    /// Stops the server (terminates stdio process tree; no-op for stateless/HTTP).
+    pub async fn stop(&self) {
+        if let Self::Stdio(s) = self {
+            s.stop().await;
+        }
+    }
+}
