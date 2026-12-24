@@ -73,8 +73,9 @@ impl LlmProvider for AnthropicProvider {
             }
 
             let mut sse_stream = resp.bytes_stream().eventsource();
-            let mut input_tokens: Option<u64> = None;
+            let mut raw_input_tokens: Option<u64> = None;
             let mut cached_tokens: Option<u64> = None;
+            let mut cache_creation_tokens: Option<u64> = None;
             let mut output_tokens: Option<u64> = None;
             let mut active_tools: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
             let mut saw_message_stop = false;
@@ -96,9 +97,12 @@ impl LlmProvider for AnthropicProvider {
                 match event_type {
                     "message_start" => {
                         if let Some(usage) = val.pointer("/message/usage") {
-                            input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
+                            raw_input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
                             cached_tokens =
                                 usage.get("cache_read_input_tokens").and_then(Value::as_u64);
+                            cache_creation_tokens = usage
+                                .get("cache_creation_input_tokens")
+                                .and_then(Value::as_u64);
                         }
                     }
                     "content_block_start" => {
@@ -222,13 +226,20 @@ impl LlmProvider for AnthropicProvider {
                 ));
             }
 
+            let input_tokens = raw_input_tokens.map(|n| {
+                n.saturating_add(cached_tokens.unwrap_or(0))
+                    .saturating_add(cache_creation_tokens.unwrap_or(0))
+            });
             if input_tokens.is_some() || cached_tokens.is_some() || output_tokens.is_some() {
-                let cost_micros = estimate_anthropic_cost_micros(
-                    &req.model,
-                    input_tokens.unwrap_or(0),
-                    cached_tokens.unwrap_or(0),
-                    output_tokens.unwrap_or(0),
-                );
+                let cost_micros = match (raw_input_tokens, output_tokens) {
+                    (Some(raw_in), Some(out)) => estimate_anthropic_cost_micros(
+                        &req.model,
+                        raw_in.saturating_add(cache_creation_tokens.unwrap_or(0)),
+                        cached_tokens.unwrap_or(0),
+                        out,
+                    ),
+                    _ => None,
+                };
                 let _ = tx
                     .send(LlmStreamEvent::Usage(TokenUsage {
                         input_tokens,

@@ -425,8 +425,15 @@ pub fn parse_stream_line(line: &str) -> Result<Option<ParsedClaudeLine>, AgentEr
             }
             let mut events = Vec::new();
             if let Some(usage) = value.get("usage") {
-                let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
+                let raw_input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
                 let cached_tokens = usage.get("cache_read_input_tokens").and_then(Value::as_u64);
+                let cache_creation_tokens = usage
+                    .get("cache_creation_input_tokens")
+                    .and_then(Value::as_u64);
+                let input_tokens = raw_input_tokens.map(|n| {
+                    n.saturating_add(cached_tokens.unwrap_or(0))
+                        .saturating_add(cache_creation_tokens.unwrap_or(0))
+                });
                 let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
                 let cost_micros = value
                     .get("total_cost_usd")

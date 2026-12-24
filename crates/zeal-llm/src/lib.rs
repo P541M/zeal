@@ -119,9 +119,14 @@ pub struct LlmRequest {
 /// Normalized token and cost usage emitted by an [`LlmProvider`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TokenUsage {
+    /// Total input tokens, including cached reads and cache writes (`None` if unreported).
     pub input_tokens: Option<u64>,
+    /// Portion of input tokens served from the prompt cache (`None` if unreported).
     pub cached_tokens: Option<u64>,
+    /// Total output tokens, including reasoning/thinking tokens (`None` if unreported).
     pub output_tokens: Option<u64>,
+    /// Estimated or reported cost in micro-dollars (1e-6 USD), `None` if input or output
+    /// is unknown or the model pricing is unknown.
     pub cost_micros: Option<u64>,
 }
 

@@ -225,7 +225,7 @@ async fn anthropic_streams_thinking_text_tool_use_and_usage() {
     }));
     assert!(events.iter().any(|ev| matches!(
         ev,
-        LlmStreamEvent::Usage(u) if u.input_tokens == Some(100) && u.cached_tokens == Some(40) && u.output_tokens == Some(25)
+        LlmStreamEvent::Usage(u) if u.input_tokens == Some(140) && u.cached_tokens == Some(40) && u.output_tokens == Some(25)
     )));
     assert_eq!(events.last(), Some(&LlmStreamEvent::Done));
 }
@@ -481,4 +481,247 @@ fn loopback_check_rejects_spoofed_hosts_and_anthropic_cost_does_not_double_subtr
     // For Anthropic: input_tokens=100 is ALREADY uncached, cached=100, output=0 -> 300 + 30 = 330 micros
     let cost = estimate_anthropic_cost_micros("claude-sonnet-4-20250514", 100, 100, 0);
     assert_eq!(cost, Some(330));
+}
+
+#[tokio::test]
+async fn anthropic_input_includes_cache_reads_and_writes() {
+    use zeal_llm::estimate_anthropic_cost_micros;
+
+    let sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":40,\"cache_creation_input_tokens\":10}}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":25}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+
+    let (base_url, _captured, handle) = spawn_mock_server(MockResponse {
+        status: "200 OK".to_string(),
+        headers: vec![("Content-Type".to_string(), "text/event-stream".to_string())],
+        body: sse.to_string(),
+    })
+    .await;
+
+    let provider = AnthropicProvider::new(SecretString::new("ant-key-123".into()), Some(base_url));
+    let (tx, mut rx) = mpsc::channel(16);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        provider.stream(
+            sample_request("claude-sonnet-4-20250514", true),
+            tx,
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("stream timeout")
+    .expect("anthropic stream ok");
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("server timeout")
+        .expect("server join");
+
+    let mut usage = None;
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("recv timeout")
+    {
+        if let LlmStreamEvent::Usage(u) = ev {
+            usage = Some(u);
+        }
+    }
+    let usage = usage.expect("usage event");
+    assert_eq!(usage.input_tokens, Some(150));
+    assert_eq!(usage.cached_tokens, Some(40));
+    assert_eq!(usage.output_tokens, Some(25));
+    assert_eq!(
+        usage.cost_micros,
+        estimate_anthropic_cost_micros("claude-sonnet-4-20250514", 110, 40, 25)
+    );
+}
+
+#[tokio::test]
+async fn gemini_output_includes_thoughts() {
+    use zeal_llm::estimate_cost_micros;
+
+    let sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Done.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":60,\"cachedContentTokenCount\":12,\"candidatesTokenCount\":18,\"thoughtsTokenCount\":7}}\n\n";
+
+    let (base_url, _captured, handle) = spawn_mock_server(MockResponse {
+        status: "200 OK".to_string(),
+        headers: vec![("Content-Type".to_string(), "text/event-stream".to_string())],
+        body: sse.to_string(),
+    })
+    .await;
+
+    let provider = GeminiProvider::new(SecretString::new("gem-key-777".into()), Some(base_url));
+    let (tx, mut rx) = mpsc::channel(16);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        provider.stream(
+            sample_request("gemini-2.5-pro", false),
+            tx,
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("stream timeout")
+    .expect("gemini stream ok");
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("server timeout")
+        .expect("server join");
+
+    let mut usage = None;
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("recv timeout")
+    {
+        if let LlmStreamEvent::Usage(u) = ev {
+            usage = Some(u);
+        }
+    }
+    let usage = usage.expect("usage event");
+    assert_eq!(usage.input_tokens, Some(60));
+    assert_eq!(usage.cached_tokens, Some(12));
+    assert_eq!(usage.output_tokens, Some(25));
+    assert_eq!(
+        usage.cost_micros,
+        estimate_cost_micros("gemini-2.5-pro", 60, 12, 25)
+    );
+}
+
+#[tokio::test]
+async fn missing_output_gives_no_cost() {
+    // 1. Anthropic: missing output_tokens
+    {
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":20}}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let (base_url, _, handle) = spawn_mock_server(MockResponse {
+            status: "200 OK".to_string(),
+            headers: vec![("Content-Type".to_string(), "text/event-stream".to_string())],
+            body: sse.to_string(),
+        })
+        .await;
+        let provider = AnthropicProvider::new(SecretString::new("k".into()), Some(base_url));
+        let (tx, mut rx) = mpsc::channel(16);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            provider.stream(
+                sample_request("claude-sonnet-4-20250514", false),
+                tx,
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("anthropic timeout")
+        .expect("anthropic ok");
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("server timeout")
+            .expect("server join");
+
+        let mut usage = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("recv timeout")
+        {
+            if let LlmStreamEvent::Usage(u) = ev {
+                usage = Some(u);
+            }
+        }
+        let usage = usage.expect("anthropic usage");
+        assert_eq!(usage.input_tokens, Some(120));
+        assert_eq!(usage.cached_tokens, Some(20));
+        assert_eq!(usage.output_tokens, None);
+        assert_eq!(usage.cost_micros, None);
+    }
+
+    // 2. OpenAI: missing completion_tokens
+    {
+        let sse = concat!(
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":80,\"prompt_tokens_details\":{\"cached_tokens\":16}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (base_url, _, handle) = spawn_mock_server(MockResponse {
+            status: "200 OK".to_string(),
+            headers: vec![("Content-Type".to_string(), "text/event-stream".to_string())],
+            body: sse.to_string(),
+        })
+        .await;
+        let provider = OpenAiProvider::new(SecretString::new("k".into()), Some(base_url));
+        let (tx, mut rx) = mpsc::channel(16);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            provider.stream(sample_request("gpt-5", false), tx, CancellationToken::new()),
+        )
+        .await
+        .expect("openai timeout")
+        .expect("openai ok");
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("server timeout")
+            .expect("server join");
+
+        let mut usage = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("recv timeout")
+        {
+            if let LlmStreamEvent::Usage(u) = ev {
+                usage = Some(u);
+            }
+        }
+        let usage = usage.expect("openai usage");
+        assert_eq!(usage.input_tokens, Some(80));
+        assert_eq!(usage.cached_tokens, Some(16));
+        assert_eq!(usage.output_tokens, None);
+        assert_eq!(usage.cost_micros, None);
+    }
+
+    // 3. Gemini: missing candidatesTokenCount (even with thoughtsTokenCount present)
+    {
+        let sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Done.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":60,\"cachedContentTokenCount\":12,\"thoughtsTokenCount\":7}}\n\n";
+        let (base_url, _, handle) = spawn_mock_server(MockResponse {
+            status: "200 OK".to_string(),
+            headers: vec![("Content-Type".to_string(), "text/event-stream".to_string())],
+            body: sse.to_string(),
+        })
+        .await;
+        let provider = GeminiProvider::new(SecretString::new("k".into()), Some(base_url));
+        let (tx, mut rx) = mpsc::channel(16);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            provider.stream(
+                sample_request("gemini-2.5-pro", false),
+                tx,
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("gemini timeout")
+        .expect("gemini ok");
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("server timeout")
+            .expect("server join");
+
+        let mut usage = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("recv timeout")
+        {
+            if let LlmStreamEvent::Usage(u) = ev {
+                usage = Some(u);
+            }
+        }
+        let usage = usage.expect("gemini usage");
+        assert_eq!(usage.input_tokens, Some(60));
+        assert_eq!(usage.cached_tokens, Some(12));
+        assert_eq!(usage.output_tokens, None);
+        assert_eq!(usage.cost_micros, None);
+    }
 }

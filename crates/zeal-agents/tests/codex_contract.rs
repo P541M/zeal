@@ -840,3 +840,85 @@ async fn codex_tool_summary_redacts_secret_crossing_truncation_boundary() {
         "secret leaked in Codex tool summary: {summary}"
     );
 }
+
+#[tokio::test]
+async fn codex_missing_token_fields_stay_unknown() {
+    let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+    let (server_read, mut server_write) = tokio::io::split(server_io);
+    let (client_read, client_write) = tokio::io::split(client_io);
+
+    let mock = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read);
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+            .await
+            .expect("w");
+        let _ = read_json_line(&mut reader).await;
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"t1\"}}}\n")
+            .await
+            .expect("w");
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"u1\"}}}\n")
+            .await
+            .expect("w");
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"thread/tokenUsage/updated\",\"params\":{\"tokenUsage\":{\"last\":{\"inputTokens\":80}}}}\n")
+            .await
+            .expect("w");
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"u1\",\"status\":\"completed\"}}}\n")
+            .await
+            .expect("w");
+    });
+
+    let (ev_tx, mut ev_rx) = mpsc::channel(16);
+    let on_perm: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_jsonrpc_protocol(
+            BufReader::new(client_read),
+            client_write,
+            sample_req(None),
+            ev_tx,
+            on_perm,
+            Duration::from_secs(5),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("protocol timeout")
+    .expect("completed");
+    tokio::time::timeout(Duration::from_secs(5), mock)
+        .await
+        .expect("mock timeout")
+        .expect("mock");
+
+    let mut usage = None;
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), ev_rx.recv())
+        .await
+        .expect("recv timeout")
+    {
+        if matches!(ev, BackendEvent::UsageUpdated { .. }) {
+            usage = Some(ev);
+        }
+    }
+    assert_eq!(
+        usage,
+        Some(BackendEvent::UsageUpdated {
+            input_tokens: Some(80),
+            cached_tokens: None,
+            output_tokens: None,
+            cost_micros: None,
+        })
+    );
+}
