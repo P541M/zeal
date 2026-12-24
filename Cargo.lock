@@ -2805,6 +2805,7 @@ dependencies = [
  "zeal-daemon",
  "zeal-llm",
  "zeal-protocol",
+ "zeal-sandbox",
  "zeal-tui",
 ]
 
