@@ -240,13 +240,10 @@ impl ShadowGit {
         if output.status.success() || output.status.code() == Some(1) {
             return Ok(output.stdout);
         }
-        let text: String = String::from_utf8_lossy(&output.stderr)
-            .chars()
-            .take(500)
-            .collect();
+        let text = format_git_stderr(&output.stderr);
         Err(WorkspaceError::Git {
             command: "check-ignore".to_string(),
-            detail: format!("{}: {}", output.status, text.trim()),
+            detail: format!("{}: {text}", output.status),
         })
     }
 
@@ -282,11 +279,8 @@ impl ShadowGit {
 
         let output = run_with_timeout(&mut cmd, stdin, GIT_TIMEOUT).map_err(&fail)?;
         if !output.status.success() {
-            let text: String = String::from_utf8_lossy(&output.stderr)
-                .chars()
-                .take(500)
-                .collect();
-            return Err(fail(format!("{}: {}", output.status, text.trim())));
+            let text = format_git_stderr(&output.stderr);
+            return Err(fail(format!("{}: {text}", output.status)));
         }
         Ok(output.stdout)
     }
@@ -351,6 +345,163 @@ impl ShadowGit {
         }
         cmd
     }
+}
+
+/// Redacts secrets from git stderr before shortening it to 500 characters.
+fn format_git_stderr(stderr: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(stderr);
+    let redacted = redact_git_text(&raw);
+    redacted.trim().chars().take(500).collect()
+}
+
+fn redact_git_text(input: &str) -> String {
+    let mut out = redact_pem(input);
+    out = redact_bearer(&out);
+    for prefix in ["sk-ant-", "sk-", "ghp_", "AIza"] {
+        out = redact_prefixed(&out, prefix, 12);
+    }
+    redact_hex64(&out)
+}
+
+fn redact_pem(input: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("-----BEGIN ") {
+        result.push_str(&rest[..start]);
+        let after_begin = &rest[start..];
+        if let Some(end_marker) = after_begin.find("PRIVATE KEY-----") {
+            let search_from = end_marker + "PRIVATE KEY-----".len();
+            if let Some(close_idx) = after_begin[search_from..].find("-----END ") {
+                let tail = &after_begin[search_from + close_idx..];
+                if let Some(close_end) = tail.find("-----") {
+                    let after_end_label = &tail[close_end + 5..];
+                    if let Some(final_dashes) = after_end_label.find("-----") {
+                        result.push_str("[REDACTED]");
+                        rest = &after_end_label[final_dashes + 5..];
+                        continue;
+                    }
+                }
+            }
+            result.push_str("[REDACTED]");
+            rest = "";
+        } else {
+            result.push_str("-----BEGIN ");
+            rest = &rest[start + "-----BEGIN ".len()..];
+        }
+    }
+    result.push_str(rest);
+    result
+}
+
+fn redact_bearer(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let needle = "bearer ";
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+    while idx < input.len() {
+        if let Some(rel) = lower[idx..].find(needle) {
+            let pos = idx + rel;
+            out.push_str(&input[idx..pos + needle.len()]);
+            let mut token_start = pos + needle.len();
+            while let Some(ch) = input[token_start..].chars().next() {
+                if ch == ' ' || ch == '\t' {
+                    out.push(ch);
+                    token_start += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let mut token_end = token_start;
+            for (off, ch) in input[token_start..].char_indices() {
+                if is_token_char(ch) {
+                    token_end = token_start + off + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if token_end.saturating_sub(token_start) >= 8 {
+                out.push_str("[REDACTED]");
+            } else {
+                out.push_str(&input[token_start..token_end]);
+            }
+            idx = token_end;
+        } else {
+            out.push_str(&input[idx..]);
+            break;
+        }
+    }
+    out
+}
+
+fn redact_prefixed(input: &str, prefix: &str, min_total_len: usize) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+    while idx < input.len() {
+        if let Some(rel) = input[idx..].find(prefix) {
+            let pos = idx + rel;
+            let prev_is_token = input[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric());
+            if prev_is_token {
+                out.push_str(&input[idx..pos + prefix.len()]);
+                idx = pos + prefix.len();
+                continue;
+            }
+            out.push_str(&input[idx..pos]);
+            let mut end = pos + prefix.len();
+            for (off, ch) in input[end..].char_indices() {
+                if is_token_char(ch) {
+                    end = pos + prefix.len() + off + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if end.saturating_sub(pos) >= min_total_len {
+                out.push_str("[REDACTED]");
+            } else {
+                out.push_str(&input[pos..end]);
+            }
+            idx = end;
+        } else {
+            out.push_str(&input[idx..]);
+            break;
+        }
+    }
+    out
+}
+
+fn redact_hex64(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.char_indices().peekable();
+    let mut run_start: Option<usize> = None;
+    let mut last_end = 0;
+    while let Some((idx, ch)) = chars.next() {
+        if ch.is_ascii_hexdigit() {
+            if run_start.is_none() {
+                run_start = Some(idx);
+            }
+            let next_is_hex = chars.peek().is_some_and(|(_, nc)| nc.is_ascii_hexdigit());
+            if !next_is_hex && let Some(start) = run_start.take() {
+                let end = idx + ch.len_utf8();
+                out.push_str(&input[last_end..start]);
+                if end - start >= 64 {
+                    out.push_str("[REDACTED]");
+                } else {
+                    out.push_str(&input[start..end]);
+                }
+                last_end = end;
+            }
+        }
+    }
+    if last_end < input.len() {
+        out.push_str(&input[last_end..]);
+    }
+    out
+}
+
+fn is_token_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '+' | '/' | '=')
 }
 
 #[cfg(test)]
@@ -418,5 +569,17 @@ mod tests {
             matches!(&err, WorkspaceError::GitUnavailable(msg) if msg.contains("timed out")),
             "expected timeout error, got {err:?}"
         );
+    }
+
+    #[test]
+    fn git_stderr_redacts_secret_crossing_truncation_boundary() {
+        let secret = format!("sk-ant-{}", "q8".repeat(12));
+        let raw = format!("{} {secret} trailing", "e".repeat(490));
+        let formatted = format_git_stderr(raw.as_bytes());
+        assert!(
+            !formatted.contains(&secret) && !formatted.contains("sk-ant-"),
+            "secret leaked in git stderr: {formatted}"
+        );
+        assert!(formatted.chars().count() <= 500);
     }
 }

@@ -679,3 +679,45 @@ fn in_repo_junction_at_skills_is_followed_and_hashed() {
         eval.files
     );
 }
+
+#[test]
+fn toml_error_and_trust_notices_redact_secrets() {
+    let secret = format!("sk-ant-{}", "x9".repeat(12));
+
+    // 1. TOML parse error quoting a line with a secret.
+    let fx1 = Fixture::new();
+    fx1.write(
+        "config.toml",
+        format!("[permissions]\nkey = {secret} ???\n"),
+    );
+    let invalid = fx1.evaluate();
+    assert_eq!(invalid.state, WorkspaceTrustState::Invalid);
+    assert!(!invalid.notices.is_empty());
+    for notice in &invalid.notices {
+        assert!(
+            !notice.contains(&secret),
+            "secret leaked in notice: {notice}"
+        );
+        assert!(
+            !notice.contains("sk-ant-"),
+            "prefix leaked in notice: {notice}"
+        );
+    }
+
+    // 2. Ignored top-level section name containing a secret.
+    let fx2 = Fixture::new();
+    fx2.write("config.toml", format!("[\"{secret}\"]\na = 1\n"));
+    let eval = fx2.evaluate();
+    assert_eq!(eval.state, WorkspaceTrustState::Untrusted);
+    assert!(!eval.notices.is_empty());
+    for notice in &eval.notices {
+        assert!(
+            !notice.contains(&secret),
+            "secret leaked in notice: {notice}"
+        );
+        assert!(
+            !notice.contains("sk-ant-"),
+            "prefix leaked in notice: {notice}"
+        );
+    }
+}

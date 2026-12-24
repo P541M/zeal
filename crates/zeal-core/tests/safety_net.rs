@@ -1260,3 +1260,70 @@ async fn on_stop_relaunch_restricts_cli_when_agent_creates_codex_config() {
         "second attempt must launch restricted after .codex/config.toml appeared"
     );
 }
+
+#[tokio::test]
+async fn checkpoint_failed_reason_and_rewind_errors_redact_secrets() {
+    let secret = format!("sk-ant-{}", "k7".repeat(12));
+    let (dir, ws) = workspace();
+    let mut cfg = ZealConfig::default();
+    cfg.checkpoints.git_binary = Some(PathBuf::from(format!("missing-{secret}/git.exe")));
+
+    let mut h = Harness::in_dir(
+        dir,
+        ws,
+        cfg,
+        BackendKind::Claude,
+        AutonomyMode::Yolo,
+        vec![Vec::new()],
+    )
+    .await;
+    let events = h.turn("go").await;
+    let failed_reason = events
+        .iter()
+        .find_map(|e| match e {
+            ServerEvent::CheckpointFailed { reason, .. } => Some(reason.as_str()),
+            _ => None,
+        })
+        .expect("CheckpointFailed emitted");
+    assert!(
+        !failed_reason.contains(&secret) && !failed_reason.contains("sk-ant-"),
+        "secret leaked in CheckpointFailed.reason: {failed_reason}"
+    );
+
+    // Rewind error returned directly to the client must also redact secrets.
+    let (dir2, ws2) = workspace();
+    let mut h2 = Harness::in_dir(
+        dir2,
+        ws2,
+        ZealConfig::default(),
+        BackendKind::Claude,
+        AutonomyMode::Yolo,
+        vec![Vec::new()],
+    )
+    .await;
+    h2.write("a.txt", "1");
+    h2.turn("first").await;
+    let cp = h2.list().await[0].clone();
+    // Create a file whose name contains a secret and lock it so restore fails with Locked.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let locked_name = format!("file-{secret}.txt");
+        h2.write(&locked_name, "v2");
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(h2.ws.join(&locked_name))
+            .expect("lock");
+        let outcome = h2.rewind(&cp.checkpoint_id).await;
+        match outcome {
+            CommandOutcome::Rejected { reason } => {
+                assert!(
+                    !reason.contains(&secret) && !reason.contains("sk-ant-"),
+                    "secret leaked in rewind error: {reason}"
+                );
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+    }
+}

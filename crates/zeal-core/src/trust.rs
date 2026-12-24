@@ -2,7 +2,7 @@
 
 use crate::CoreError;
 use crate::hooks::{HookSet, HookSource};
-use crate::permissions::{PolicyOverlay, strip_windows_verbatim_prefix};
+use crate::permissions::{PolicyOverlay, redact_secrets, strip_windows_verbatim_prefix};
 use crate::store::EventStore;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -85,7 +85,7 @@ impl WorkspaceTrust {
             Ok(Some(bundle)) => bundle,
             Err(reason) => {
                 trust.restrict(WorkspaceTrustState::Invalid);
-                trust.notices.push(reason);
+                trust.notices.push(redact_secrets(&reason));
                 return trust;
             }
         };
@@ -99,11 +99,11 @@ impl WorkspaceTrust {
             Ok(parsed) => parsed,
             Err(reason) => {
                 trust.restrict(WorkspaceTrustState::Invalid);
-                trust.notices.push(reason);
+                trust.notices.push(redact_secrets(&reason));
                 return trust;
             }
         };
-        trust.notices = notices;
+        trust.notices = notices.into_iter().map(|n| redact_secrets(&n)).collect();
 
         match store.trusted_bundle(&key) {
             Ok(Some(trusted)) if trusted == sha => {
@@ -114,7 +114,9 @@ impl WorkspaceTrust {
             Ok(None) => trust.restrict(WorkspaceTrustState::Untrusted),
             Err(err) => {
                 trust.restrict(WorkspaceTrustState::Untrusted);
-                trust.notices.push(format!("trust lookup failed: {err}"));
+                trust
+                    .notices
+                    .push(redact_secrets(&format!("trust lookup failed: {err}")));
             }
         }
         trust.bundle_sha256 = Some(sha);

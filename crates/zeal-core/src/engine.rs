@@ -361,7 +361,7 @@ impl EngineShared {
     async fn checkpoint_before_shell(&self, scope: &TurnScope, command: &str) -> Option<String> {
         let service = self.checkpoints.as_ref()?;
         let request = scope.checkpoint(CheckpointKind::PreShell, one_line(command));
-        let reason = self.take_checkpoint(service, request).await.err()?;
+        let reason = redact_secrets(&self.take_checkpoint(service, request).await.err()?);
         self.emit(
             &scope.session_id,
             ServerEvent::CheckpointFailed {
@@ -1188,7 +1188,9 @@ impl CoreEngine {
                         Ok(()) => CommandOutcome::Accepted {
                             session_id: Some(session_id),
                         },
-                        Err(reason) => CommandOutcome::Rejected { reason },
+                        Err(reason) => CommandOutcome::Rejected {
+                            reason: redact_secrets(&reason),
+                        },
                     },
                 )
             }
@@ -1310,7 +1312,7 @@ async fn run_single_turn(
                 .emit(
                     sid_task,
                     ServerEvent::Error {
-                        message: err.to_string(),
+                        message: redact_secrets(&err.to_string()),
                     },
                 )
                 .await;
@@ -1390,7 +1392,7 @@ async fn run_single_turn(
                     sid_task,
                     ServerEvent::CheckpointFailed {
                         kind: CheckpointKind::Turn,
-                        reason,
+                        reason: redact_secrets(&reason),
                     },
                 )
                 .await;
@@ -1856,7 +1858,7 @@ fn require_approval_without_checkpoint(
 /// Identifies a shell command across the permission query, which has the full text,
 /// and the tool event, which has only its truncated first line.
 fn command_key(command: &str) -> String {
-    command
+    redact_secrets(command)
         .lines()
         .next()
         .unwrap_or("")

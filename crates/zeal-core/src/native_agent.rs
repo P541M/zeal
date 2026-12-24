@@ -684,7 +684,8 @@ fn summarize_input(input: &Value) -> String {
 }
 
 fn truncate_first_line(s: &str, max_chars: usize) -> String {
-    let first = s.lines().next().unwrap_or("");
+    let redacted = crate::permissions::redact_secrets(s);
+    let first = redacted.lines().next().unwrap_or("");
     let mut iter = first.chars();
     let head: String = iter.by_ref().take(max_chars).collect();
     if iter.next().is_some() {

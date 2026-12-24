@@ -3,7 +3,6 @@
 use crate::permissions::redact_secrets;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -309,33 +308,84 @@ pub async fn run_hook(
     }
 }
 
-/// Last [`MAX_OUTPUT_BYTES`] of a hook's output.
+/// Last [`MAX_OUTPUT_BYTES`] of a hook's redacted output, kept bounded while reading.
 #[derive(Default)]
 struct OutputTail {
-    bytes: VecDeque<u8>,
+    buf: String,
     truncated: bool,
+    in_pem: bool,
 }
 
 impl OutputTail {
     fn push(&mut self, chunk: &[u8]) {
-        self.bytes.extend(chunk);
-        let excess = self.bytes.len().saturating_sub(MAX_OUTPUT_BYTES);
-        if excess > 0 {
-            self.bytes.drain(..excess);
+        let piece = String::from_utf8_lossy(chunk);
+        if self.in_pem {
+            if let Some(after_end) = find_pem_end(&piece) {
+                self.in_pem = false;
+                self.buf.push_str(&piece[after_end..]);
+            }
+        } else {
+            self.buf.push_str(&piece);
+        }
+        // Compact once we exceed the retention window plus a chunk margin so
+        // secrets crossing chunk or cut boundaries are redacted before trimming.
+        if self.buf.len() > MAX_OUTPUT_BYTES + 4096 {
+            self.compact();
+        }
+    }
+
+    fn compact(&mut self) {
+        if has_unclosed_pem(&self.buf) {
+            self.in_pem = true;
+        }
+        self.buf = redact_secrets(&self.buf);
+        if self.buf.len() > MAX_OUTPUT_BYTES {
+            let cut = next_char_boundary(&self.buf, self.buf.len() - MAX_OUTPUT_BYTES);
+            self.buf.drain(..cut);
             self.truncated = true;
         }
     }
 
     fn text(&self) -> String {
-        let bytes: Vec<u8> = self.bytes.iter().copied().collect();
-        let text = String::from_utf8_lossy(&bytes);
-        let marker = if self.truncated {
+        let mut redacted = redact_secrets(&self.buf);
+        let mut truncated = self.truncated;
+        if redacted.len() > MAX_OUTPUT_BYTES {
+            let cut = next_char_boundary(&redacted, redacted.len() - MAX_OUTPUT_BYTES);
+            redacted.drain(..cut);
+            truncated = true;
+        }
+        let marker = if truncated {
             "[earlier output omitted]\n"
         } else {
             ""
         };
-        format!("{marker}{}", text.trim())
+        format!("{marker}{}", redacted.trim())
     }
+}
+
+fn next_char_boundary(s: &str, mut idx: usize) -> usize {
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn has_unclosed_pem(s: &str) -> bool {
+    let Some(start) = s.rfind("-----BEGIN ") else {
+        return false;
+    };
+    let tail = &s[start..];
+    let Some(marker) = tail.find("PRIVATE KEY-----") else {
+        return false;
+    };
+    find_pem_end(&tail[marker + "PRIVATE KEY-----".len()..]).is_none()
+}
+
+fn find_pem_end(s: &str) -> Option<usize> {
+    let close = s.find("-----END ")?;
+    let after_end = &s[close + 5..];
+    let final_dashes = after_end.find("-----")?;
+    Some(close + 5 + final_dashes + 5)
 }
 
 /// Reads `pipe` to its end, so the hook never blocks on a full pipe.
@@ -382,5 +432,43 @@ fn resolve_program(program: &str, workspace_root: &Path) -> PathBuf {
         workspace_root.join(path)
     } else {
         path.to_path_buf()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_tail_redacts_secrets_crossing_chunk_and_cut_boundaries() {
+        let mut tail = OutputTail::default();
+        let hex = "ab".repeat(32); // 64-char hex token
+        let sk = format!("sk-ant-{}", "z9".repeat(10));
+
+        // 1. Secret crossing the 16 KiB cut boundary (half evicted, half retained).
+        let filler_before = "x".repeat(4096);
+        tail.push(filler_before.as_bytes());
+        tail.push(b" ");
+        // Place `hex` and `sk` right at the boundary that will be cut once 16 KiB follows.
+        tail.push(&hex.as_bytes()[..20]);
+        tail.push(&hex.as_bytes()[20..]); // also crosses a chunk boundary
+        tail.push(b" ");
+        tail.push(&sk.as_bytes()[..10]);
+        tail.push(&sk.as_bytes()[10..]);
+        tail.push(b"\n");
+        // Push almost 16 KiB so the cut lands right inside `sk` if not redacted first.
+        let after = "y".repeat(MAX_OUTPUT_BYTES - 12);
+        for chunk in after.as_bytes().chunks(4096) {
+            tail.push(chunk);
+        }
+
+        let text = tail.text();
+        assert!(
+            !text.contains(&sk[18..]),
+            "sk tail leaked: {}",
+            &text[..text.len().min(200)]
+        );
+        assert!(!text.contains("sk-ant-"), "sk prefix leaked");
+        assert!(text.len() <= MAX_OUTPUT_BYTES + 64);
     }
 }

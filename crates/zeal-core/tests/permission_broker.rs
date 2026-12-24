@@ -775,3 +775,21 @@ fn codex_control_dir_is_protected() {
         BrokerVerdict::Ask { ref rule_matched, .. } if rule_matched == "protected_control_path"
     ));
 }
+
+#[test]
+fn default_summary_redacts_secret_crossing_80_char_boundary() {
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+    let secret = format!("sk-ant-{}", "r5".repeat(12));
+    let req = shell_request(&format!("{} {secret}", "x".repeat(70)));
+    match broker.evaluate(AutonomyMode::Supervised, ws.path(), &req) {
+        BrokerVerdict::Ask { summary, .. } => {
+            assert!(
+                !summary.contains(&secret) && !summary.contains("sk-ant-"),
+                "secret leaked in default_summary: {summary}"
+            );
+        }
+        other => panic!("expected Ask, got {other:?}"),
+    }
+}

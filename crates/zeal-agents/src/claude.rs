@@ -634,7 +634,8 @@ fn extract_tool_result_summary(content: Option<&Value>) -> String {
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let first_line = s.lines().next().unwrap_or("");
+    let redacted = zeal_protocol::redact_secrets(s);
+    let first_line = redacted.lines().next().unwrap_or("");
     let mut iter = first_line.chars();
     let collected: String = iter.by_ref().take(max_chars).collect();
     if iter.next().is_some() {

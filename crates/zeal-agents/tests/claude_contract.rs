@@ -440,6 +440,67 @@ fn claude_isolates_untrusted_project_config_and_neutralizes_extra_args() {
 }
 
 #[tokio::test]
+async fn claude_tool_summary_redacts_secret_crossing_truncation_boundary() {
+    let secret = format!("sk-ant-{}", "m3".repeat(12));
+    let cmd = format!("{} {secret}", "a".repeat(110));
+    let line = serde_json::json!({
+        "type": "assistant",
+        "message": {
+            "content": [{
+                "type": "tool_use",
+                "id": "tu_1",
+                "name": "Bash",
+                "input": { "command": cmd }
+            }]
+        }
+    })
+    .to_string();
+    let result_line = r#"{"type":"result","subtype":"success","is_error":false}"#;
+
+    let (_child_stdin_read, app_stdin_write) = tokio::io::duplex(8192);
+    let (mut child_stdout_write, app_stdout_read) = tokio::io::duplex(8192);
+    tokio::spawn(async move {
+        child_stdout_write
+            .write_all(format!("{line}\n{result_line}\n").as_bytes())
+            .await
+            .expect("write");
+        let _ = child_stdout_write.shutdown().await;
+    });
+
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel(16);
+    let on_perm: zeal_agents::PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    run_stdio_protocol(
+        BufReader::new(app_stdout_read),
+        app_stdin_write,
+        "hi".to_string(),
+        ev_tx,
+        on_perm,
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("protocol ok");
+
+    let mut summary = None;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let BackendEvent::ToolCallStarted { input_summary, .. } = ev {
+            summary = Some(input_summary);
+        }
+    }
+    let summary = summary.expect("ToolCallStarted");
+    assert!(
+        !summary.contains(&secret) && !summary.contains("sk-ant-"),
+        "secret leaked in Claude tool summary: {summary}"
+    );
+}
+
+#[tokio::test]
 async fn job_object_terminates_spawned_child_tree_on_drop() {
     #[cfg(windows)]
     let mut cmd = {

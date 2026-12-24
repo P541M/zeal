@@ -754,3 +754,85 @@ async fn codex_ignores_low_usage_rate_limits_fails_on_failed_turn_and_extracts_c
         "missing grantRoot path: {paths:?}"
     );
 }
+
+#[tokio::test]
+async fn codex_tool_summary_redacts_secret_crossing_truncation_boundary() {
+    let secret = format!("sk-ant-{}", "p4".repeat(12));
+    let cmd = format!("{} {secret}", "a".repeat(110));
+    let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+    let (server_read, mut server_write) = tokio::io::split(server_io);
+    let (client_read, client_write) = tokio::io::split(client_io);
+
+    let cmd_clone = cmd.clone();
+    let mock = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read);
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+            .await
+            .expect("w");
+        let _ = read_json_line(&mut reader).await;
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"t1\"}}}\n")
+            .await
+            .expect("w");
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"u1\"}}}\n")
+            .await
+            .expect("w");
+        let started = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "item/started",
+            "params": {
+                "item": {
+                    "id": "cmd_1",
+                    "type": "commandExecution",
+                    "command": cmd_clone,
+                }
+            }
+        });
+        server_write
+            .write_all(format!("{started}\n").as_bytes())
+            .await
+            .expect("w");
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"u1\",\"status\":\"completed\"}}}\n")
+            .await
+            .expect("w");
+    });
+
+    let (ev_tx, mut ev_rx) = mpsc::channel(16);
+    let on_perm: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    run_jsonrpc_protocol(
+        BufReader::new(client_read),
+        client_write,
+        sample_req(None),
+        ev_tx,
+        on_perm,
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("completed");
+    mock.await.expect("mock");
+
+    let mut found = None;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let BackendEvent::ToolCallStarted { input_summary, .. } = ev {
+            found = Some(input_summary);
+        }
+    }
+    let summary = found.expect("ToolCallStarted");
+    assert!(
+        !summary.contains(&secret) && !summary.contains("sk-ant-"),
+        "secret leaked in Codex tool summary: {summary}"
+    );
+}
