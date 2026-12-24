@@ -3,6 +3,7 @@
 pub mod app;
 pub mod diff_view;
 pub mod markdown;
+pub(crate) mod slash;
 pub mod trust_view;
 
 pub use app::{ActiveModal, ConnectionMode, MODEL_MODE_OPTIONS, ModelModeOption, TuiApp};
@@ -411,14 +412,21 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                 && !key.modifiers.contains(KeyModifiers::ALT)
             {
                 let request_id = pending.request_id.clone();
+                let is_memory = pending.is_memory_save();
                 match key.code {
                     KeyCode::Char('y') | KeyCode::Char('Y') => {
-                        return UiAction::SendCommand(ClientCommand::ApprovePermission {
-                            request_id,
-                            scope: PermissionScope::Once,
-                        });
+                        if app.can_approve_pending() {
+                            return UiAction::SendCommand(ClientCommand::ApprovePermission {
+                                request_id,
+                                scope: PermissionScope::Once,
+                            });
+                        }
+                        return UiAction::None;
                     }
                     KeyCode::Char('a') | KeyCode::Char('A') => {
+                        if is_memory {
+                            return UiAction::None;
+                        }
                         return UiAction::SendCommand(ClientCommand::ApprovePermission {
                             request_id,
                             scope: PermissionScope::Session,
@@ -444,13 +452,25 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                 }
                 KeyCode::Enter => {
                     if let Some(sid) = app.session_id().map(str::to_string) {
-                        let content = app.take_input();
-                        let trimmed = content.trim();
-                        if !trimmed.is_empty() {
-                            return UiAction::SendCommand(ClientCommand::SendMessage {
-                                session_id: sid,
-                                content: trimmed.to_string(),
-                            });
+                        match slash::parse(app.input(), &sid, app.active_backend()) {
+                            slash::SlashInput::Command(cmd) => {
+                                app.take_input();
+                                return UiAction::SendCommand(cmd);
+                            }
+                            slash::SlashInput::Usage(usage) => {
+                                app.show_notice(usage);
+                                return UiAction::None;
+                            }
+                            slash::SlashInput::NotACommand => {
+                                let content = app.take_input();
+                                let trimmed = content.trim();
+                                if !trimmed.is_empty() {
+                                    return UiAction::SendCommand(ClientCommand::SendMessage {
+                                        session_id: sid,
+                                        content: trimmed.to_string(),
+                                    });
+                                }
+                            }
                         }
                     }
                     UiAction::None
@@ -960,6 +980,319 @@ mod tests {
         assert!(
             rendered.contains("hunk_4_line_3"),
             "diff review must scroll so focused hunk 4 is visible:\n{rendered}"
+        );
+    }
+
+    fn type_and_enter(app: &mut TuiApp, text: &str) -> UiAction {
+        for c in text.chars() {
+            handle_terminal_event(app, press(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        handle_terminal_event(app, press(KeyCode::Enter, KeyModifiers::NONE))
+    }
+
+    fn draw_app(app: &TuiApp, width: u16, height: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|frame| app.render(frame)).expect("draw");
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..height {
+            for x in 0..width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn slash_commands_map_to_protocol_commands() {
+        use crate::slash::{SlashInput, parse};
+        use zeal_protocol::{MemoryScope, PinSource};
+
+        assert_eq!(
+            parse("/compact", "s1", BackendKind::Native),
+            SlashInput::Command(ClientCommand::CompactSession {
+                session_id: "s1".to_string(),
+            })
+        );
+        assert_eq!(
+            parse("/pin src/lib.rs", "s1", BackendKind::Native),
+            SlashInput::Command(ClientCommand::PinContext {
+                session_id: "s1".to_string(),
+                source: PinSource::File {
+                    path: "src/lib.rs".to_string(),
+                },
+            })
+        );
+        assert_eq!(
+            parse("/pin-text keep this invariant", "s1", BackendKind::Native),
+            SlashInput::Command(ClientCommand::PinContext {
+                session_id: "s1".to_string(),
+                source: PinSource::Text {
+                    content: "keep this invariant".to_string(),
+                },
+            })
+        );
+        assert_eq!(
+            parse("/pins", "s1", BackendKind::Native),
+            SlashInput::Command(ClientCommand::ListPins {
+                session_id: "s1".to_string(),
+            })
+        );
+        assert_eq!(
+            parse("/unpin abcd1234", "s1", BackendKind::Native),
+            SlashInput::Command(ClientCommand::UnpinContext {
+                session_id: "s1".to_string(),
+                pin_id: "abcd1234".to_string(),
+            })
+        );
+        assert_eq!(
+            parse("/remember use cargo test -j 2", "s1", BackendKind::Native),
+            SlashInput::Command(ClientCommand::SaveMemory {
+                session_id: "s1".to_string(),
+                scope: MemoryScope::Workspace,
+                content: "use cargo test -j 2".to_string(),
+            })
+        );
+        assert_eq!(
+            parse(
+                "/remember --global prefer pure rust",
+                "s1",
+                BackendKind::Native
+            ),
+            SlashInput::Command(ClientCommand::SaveMemory {
+                session_id: "s1".to_string(),
+                scope: MemoryScope::Global,
+                content: "prefer pure rust".to_string(),
+            })
+        );
+        assert_eq!(
+            parse("/memory", "s1", BackendKind::Native),
+            SlashInput::Command(ClientCommand::ListMemories {
+                session_id: "s1".to_string(),
+                query: None,
+            })
+        );
+        assert_eq!(
+            parse("/memory sqlite fts", "s1", BackendKind::Native),
+            SlashInput::Command(ClientCommand::ListMemories {
+                session_id: "s1".to_string(),
+                query: Some("sqlite fts".to_string()),
+            })
+        );
+        assert_eq!(
+            parse("/keep 12345678", "s1", BackendKind::Native),
+            SlashInput::Command(ClientCommand::ApproveMemory {
+                session_id: "s1".to_string(),
+                memory_id: "12345678".to_string(),
+            })
+        );
+        assert_eq!(
+            parse("/forget 12345678", "s1", BackendKind::Native),
+            SlashInput::Command(ClientCommand::DeleteMemory {
+                session_id: "s1".to_string(),
+                memory_id: "12345678".to_string(),
+            })
+        );
+        assert_eq!(
+            parse("/usage", "s1", BackendKind::Native),
+            SlashInput::Command(ClientCommand::GetUsage {
+                session_id: None,
+                days: 30,
+            })
+        );
+        assert_eq!(
+            parse("/usage 7", "s1", BackendKind::Native),
+            SlashInput::Command(ClientCommand::GetUsage {
+                session_id: None,
+                days: 7,
+            })
+        );
+    }
+
+    #[test]
+    fn unknown_slash_text_is_sent_as_a_message() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        assert_eq!(
+            type_and_enter(&mut app, "/unknown arg"),
+            UiAction::SendCommand(ClientCommand::SendMessage {
+                session_id: "s1".to_string(),
+                content: "/unknown arg".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn compact_is_passed_to_external_agents() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        // Default backend is Claude (external).
+        assert_eq!(
+            type_and_enter(&mut app, "/compact"),
+            UiAction::SendCommand(ClientCommand::SendMessage {
+                session_id: "s1".to_string(),
+                content: "/compact".to_string(),
+            })
+        );
+
+        // Switching to Native turns /compact into CompactSession.
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::SessionUpdated {
+                session_id: "s1".to_string(),
+                autonomy_mode: AutonomyMode::Supervised,
+                active_backend: BackendKind::Native,
+                model: None,
+                acp_agent: None,
+            },
+        });
+        assert_eq!(
+            type_and_enter(&mut app, "/compact"),
+            UiAction::SendCommand(ClientCommand::CompactSession {
+                session_id: "s1".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn missing_argument_keeps_the_input() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        assert_eq!(type_and_enter(&mut app, "/pin"), UiAction::None);
+        assert_eq!(app.input(), "/pin");
+        let rendered = draw_app(&app, 80, 24);
+        assert!(rendered.contains("usage: /pin <path>"), "{rendered}");
+
+        app.take_input();
+        assert_eq!(
+            type_and_enter(&mut app, "/remember --global"),
+            UiAction::None
+        );
+        assert_eq!(app.input(), "/remember --global");
+    }
+
+    #[test]
+    fn memory_approval_shows_the_full_text() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        let words: Vec<String> = (1..=30).map(|i| format!("token{i:02}xy")).collect();
+        let detail = words.join(" ");
+        assert_eq!(detail.chars().count(), 299);
+
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::PermissionRequested {
+                request_id: "req-mem-1".to_string(),
+                session_id: "s1".to_string(),
+                tool_name: "save_memory".to_string(),
+                summary: "Save global memory".to_string(),
+                detail: detail.clone(),
+            },
+        });
+
+        // Before the card is rendered, y and a must do nothing.
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            UiAction::None
+        );
+
+        let rendered = draw_app(&app, 80, 24);
+        for word in &words {
+            assert!(
+                rendered.contains(word.as_str()),
+                "word {word} missing from 80x24 approval card:\n{rendered}"
+            );
+        }
+        assert!(rendered.contains("[y] Allow once"), "{rendered}");
+        assert!(!rendered.contains("[a]"), "{rendered}");
+
+        // `a` must do nothing for save_memory even when fully shown.
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::NONE)),
+            UiAction::None
+        );
+
+        // `y` emits ApprovePermission { scope: Once }.
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            UiAction::SendCommand(ClientCommand::ApprovePermission {
+                request_id: "req-mem-1".to_string(),
+                scope: PermissionScope::Once,
+            })
+        );
+    }
+
+    #[test]
+    fn memory_approval_is_blocked_while_text_is_hidden() {
+        let words: Vec<String> = (1..=30).map(|i| format!("token{i:02}xy")).collect();
+        let detail = words.join(" ");
+
+        for (width, height) in [(40, 12), (80, 8), (35, 16), (25, 16), (30, 10)] {
+            let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+            app.apply_event(EventEnvelope {
+                session_id: "s1".to_string(),
+                seq: 1,
+                event: ServerEvent::PermissionRequested {
+                    request_id: "req-mem-small".to_string(),
+                    session_id: "s1".to_string(),
+                    tool_name: "save_memory".to_string(),
+                    summary: "Save global memory".to_string(),
+                    detail: detail.clone(),
+                },
+            });
+
+            let rendered = draw_app(&app, width, height);
+            if width >= 31 {
+                assert!(
+                    rendered.contains("enlarge the window to approve"),
+                    "expected enlarge notice at {width}x{height}:\n{rendered}"
+                );
+            } else {
+                assert!(
+                    rendered.contains("enlarge the window"),
+                    "expected enlarge notice at {width}x{height}:\n{rendered}"
+                );
+            }
+            assert_eq!(
+                handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+                UiAction::None,
+                "y must do nothing at {width}x{height}"
+            );
+            assert_eq!(
+                handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::NONE)),
+                UiAction::None,
+                "a must do nothing at {width}x{height}"
+            );
+            assert_eq!(
+                handle_terminal_event(&mut app, press(KeyCode::Char('n'), KeyModifiers::NONE)),
+                UiAction::SendCommand(ClientCommand::DenyPermission {
+                    request_id: "req-mem-small".to_string(),
+                    reason: Some("denied in TUI".to_string()),
+                }),
+                "n must always deny at {width}x{height}"
+            );
+        }
+
+        // Shrinking the terminal after a full render must block approval again.
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::PermissionRequested {
+                request_id: "req-mem-resize".to_string(),
+                session_id: "s1".to_string(),
+                tool_name: "save_memory".to_string(),
+                summary: "Save global memory".to_string(),
+                detail,
+            },
+        });
+        let _ = draw_app(&app, 80, 24);
+        assert!(app.can_approve_pending());
+        let _ = draw_app(&app, 40, 12);
+        assert!(!app.can_approve_pending());
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            UiAction::None
         );
     }
 }

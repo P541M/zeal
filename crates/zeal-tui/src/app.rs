@@ -11,7 +11,8 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use std::cell::Cell;
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, ClientCommand, EventEnvelope,
-    ServerEvent, SessionSummary, WorkspaceRef, WorkspaceTrustState,
+    MemoryChange, MemoryEntry, MemoryProvenance, MemoryScope, PinSource, PinnedItem, ServerEvent,
+    SessionSummary, UsageRow, WorkspaceRef, WorkspaceTrustState,
 };
 
 /// Transport mode displayed in the TUI status bar.
@@ -109,6 +110,14 @@ pub struct PendingApproval {
     pub detail: String,
 }
 
+impl PendingApproval {
+    /// Returns `true` when this approval is for saving a memory entry.
+    #[must_use]
+    pub fn is_memory_save(&self) -> bool {
+        self.tool_name == "save_memory"
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ToolActivity {
     call_id: String,
@@ -163,6 +172,8 @@ pub struct TuiApp {
     trust_fully_shown: Cell<bool>,
     /// Largest useful scroll offset of the review. Set while rendering.
     trust_max_scroll: Cell<usize>,
+    /// All text of the active `save_memory` approval card fit on screen. Set while rendering.
+    approval_fully_shown: Cell<bool>,
     input: String,
     /// Distance in wrapped display lines from the bottom of the transcript.
     /// Stored in a [`Cell`] so `render(&self, frame)` clamps it cleanly against
@@ -200,6 +211,7 @@ impl TuiApp {
             trust_requested: false,
             trust_fully_shown: Cell::new(false),
             trust_max_scroll: Cell::new(0),
+            approval_fully_shown: Cell::new(false),
             input: String::new(),
             scroll_from_bottom: Cell::new(0),
         }
@@ -217,10 +229,40 @@ impl TuiApp {
         &self.agent_state
     }
 
+    /// Returns the active backend of the current session.
+    #[must_use]
+    pub fn active_backend(&self) -> BackendKind {
+        self.active_backend
+    }
+
     /// Returns the active pending permission approval, if any.
     #[must_use]
     pub fn pending_approval(&self) -> Option<&PendingApproval> {
         self.pending_approval.as_ref()
+    }
+
+    /// Returns `true` when the active pending approval may be accepted.
+    ///
+    /// For `save_memory`, every character of the memory text must have been rendered
+    /// on screen in the latest frame.
+    #[must_use]
+    pub fn can_approve_pending(&self) -> bool {
+        match &self.pending_approval {
+            Some(pending) if pending.is_memory_save() => self.approval_fully_shown.get(),
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// Returns the current composer input buffer without clearing it.
+    #[must_use]
+    pub fn input(&self) -> &str {
+        &self.input
+    }
+
+    /// Appends a local system notice to the transcript.
+    pub fn show_notice(&mut self, text: impl Into<String>) {
+        self.push_system(text.into());
     }
 
     /// Returns the active overlay modal.
@@ -265,6 +307,7 @@ impl TuiApp {
         self.streaming_thinking = false;
         self.tool_tree_expanded = true;
         self.pending_approval = None;
+        self.approval_fully_shown.set(false);
         self.input_tokens = 0;
         self.output_tokens = 0;
         self.scroll_from_bottom.set(0);
@@ -620,6 +663,7 @@ impl TuiApp {
                 detail,
                 ..
             } => {
+                self.approval_fully_shown.set(false);
                 self.pending_approval = Some(PendingApproval {
                     request_id,
                     tool_name,
@@ -634,6 +678,7 @@ impl TuiApp {
                     .is_some_and(|p| p.request_id == request_id)
                 {
                     self.pending_approval = None;
+                    self.approval_fully_shown.set(false);
                 }
             }
             ServerEvent::UsageUpdated {
@@ -821,10 +866,20 @@ impl TuiApp {
             ServerEvent::ContextCompactionFailed { reason } => {
                 self.push_system(format!("context not compacted: {reason}"));
             }
-            ServerEvent::PinnedContext { .. }
-            | ServerEvent::MemoryList { .. }
-            | ServerEvent::MemoryChanged { .. }
-            | ServerEvent::UsageReport { .. } => {}
+            ServerEvent::PinnedContext { session_id, pins } => {
+                if self.session_id.as_deref() == Some(session_id.as_str()) {
+                    self.push_system(format_pins(&pins));
+                }
+            }
+            ServerEvent::MemoryList { memories } => {
+                self.push_system(format_memory_list(&memories));
+            }
+            ServerEvent::MemoryChanged { change, memory } => {
+                self.push_system(format_memory_changed(change, &memory));
+            }
+            ServerEvent::UsageReport { days, rows } => {
+                self.push_system(format_usage_report(days, &rows));
+            }
         }
     }
 
@@ -895,17 +950,43 @@ impl TuiApp {
         let composer_height = u16::try_from(input_lines.saturating_add(2))
             .unwrap_or(6)
             .clamp(3, 6);
-        let approval_height = if self.pending_approval.is_some() {
-            5
-        } else {
+        let approval_height = match &self.pending_approval {
+            None => 0,
+            Some(pending) if pending.is_memory_save() => {
+                let inner_width = usize::from(frame.area().width.saturating_sub(2));
+                let detail_lines = wrap_words(&escape_untrusted(&pending.detail), inner_width);
+                let desired =
+                    u16::try_from(detail_lines.len().saturating_add(4)).unwrap_or(u16::MAX);
+                let max_with_transcript = frame
+                    .area()
+                    .height
+                    .saturating_sub(composer_height.saturating_add(4));
+                let max_without_transcript = frame
+                    .area()
+                    .height
+                    .saturating_sub(composer_height.saturating_add(1));
+                desired
+                    .min(max_with_transcript.max(3))
+                    .min(max_without_transcript)
+            }
+            Some(_) => 5,
+        };
+        let transcript_min = if self.pending_approval.is_some()
+            && frame.area().height
+                < composer_height
+                    .saturating_add(approval_height)
+                    .saturating_add(4)
+        {
             0
+        } else {
+            3
         };
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1),
-                Constraint::Min(3),
+                Constraint::Min(transcript_min),
                 Constraint::Length(approval_height),
                 Constraint::Length(composer_height),
             ])
@@ -964,27 +1045,109 @@ impl TuiApp {
 
         // 3. Conditional inline permission approval card
         if let Some(pending) = &self.pending_approval {
-            let approval_lines = vec![
-                Line::from(vec![
-                    Span::styled(
-                        format!("{} ", pending.tool_name),
+            let inner_width = usize::from(chunks[2].width.saturating_sub(2));
+            let inner_height = usize::from(chunks[2].height.saturating_sub(2));
+            let approval_lines = if pending.is_memory_save() {
+                let escaped_detail = escape_untrusted(&pending.detail);
+                let detail_lines = wrap_words(&escaped_detail, inner_width);
+                let all_fit_width = inner_width > 0
+                    && detail_lines
+                        .iter()
+                        .all(|line| Span::raw(line.as_str()).width() <= inner_width);
+                let fully_shown =
+                    all_fit_width && inner_height >= detail_lines.len().saturating_add(2);
+                self.approval_fully_shown.set(fully_shown);
+
+                let mut card_lines = Vec::new();
+                if fully_shown {
+                    card_lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("{} ", pending.tool_name),
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(truncate_single_line(
+                            &escape_untrusted(&pending.summary),
+                            chunks[2].width.saturating_sub(
+                                u16::try_from(pending.tool_name.len() + 3).unwrap_or(u16::MAX),
+                            ),
+                        )),
+                    ]));
+                    for line in detail_lines {
+                        card_lines.push(Line::from(Span::styled(
+                            line,
+                            Style::default().fg(Color::Gray),
+                        )));
+                    }
+                    card_lines.push(Line::from(Span::styled(
+                        "[y] Allow once  [n] Deny",
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                } else if inner_height >= 2 {
+                    card_lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("{} ", pending.tool_name),
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(truncate_single_line(
+                            &escape_untrusted(&pending.summary),
+                            chunks[2].width.saturating_sub(
+                                u16::try_from(pending.tool_name.len() + 3).unwrap_or(u16::MAX),
+                            ),
+                        )),
+                    ]));
+                    for line in detail_lines
+                        .into_iter()
+                        .take(inner_height.saturating_sub(2))
+                    {
+                        card_lines.push(Line::from(Span::styled(
+                            line,
+                            Style::default().fg(Color::Gray),
+                        )));
+                    }
+                    card_lines.push(Line::from(Span::styled(
+                        "enlarge the window to approve  [n] Deny",
                         Style::default()
                             .fg(Color::Yellow)
                             .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(pending.summary.as_str()),
-                ]),
-                Line::from(Span::styled(
-                    truncate_single_line(&pending.detail, chunks[2].width.saturating_sub(4)),
-                    Style::default().fg(Color::Gray),
-                )),
-                Line::from(Span::styled(
-                    "[y] Allow once  [a] Allow session  [n] Deny",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                )),
-            ];
+                    )));
+                } else if inner_height == 1 {
+                    card_lines.push(Line::from(Span::styled(
+                        "enlarge the window to approve  [n] Deny",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                }
+                card_lines
+            } else {
+                vec![
+                    Line::from(vec![
+                        Span::styled(
+                            format!("{} ", pending.tool_name),
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(pending.summary.as_str()),
+                    ]),
+                    Line::from(Span::styled(
+                        truncate_single_line(&pending.detail, chunks[2].width.saturating_sub(4)),
+                        Style::default().fg(Color::Gray),
+                    )),
+                    Line::from(Span::styled(
+                        "[y] Allow once  [a] Allow session  [n] Deny",
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                ]
+            };
             let card = Paragraph::new(approval_lines).block(
                 Block::default()
                     .borders(Borders::ALL)
@@ -992,6 +1155,8 @@ impl TuiApp {
                     .title("Permission Required"),
             );
             frame.render_widget(card, chunks[2]);
+        } else {
+            self.approval_fully_shown.set(false);
         }
 
         // 4. Multi-line bottom composer
@@ -1009,7 +1174,7 @@ impl TuiApp {
         }
         let input_widget = Paragraph::new(composer_text).block(
             Block::default().borders(Borders::ALL).title(
-                "Prompt (Enter: send | Alt+Enter: newline | Ctrl+O: tools | Ctrl+B: sessions | Ctrl+P: mode | Ctrl+R: rewind | Ctrl+T: trust | Ctrl+C: detach)",
+                "Prompt (Enter: send | Alt+Enter: newline | /: commands | Ctrl+O: tools | Ctrl+B: sessions | Ctrl+P: mode | Ctrl+R: rewind | Ctrl+T: trust | Ctrl+C: detach)",
             ),
         );
         frame.render_widget(input_widget, chunks[3]);
@@ -1451,6 +1616,195 @@ fn format_approx_tokens(tokens: u64) -> String {
         format!("{}k", (tokens.saturating_add(500)) / 1_000)
     } else {
         tokens.to_string()
+    }
+}
+
+fn short_id(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+fn format_pins(pins: &[PinnedItem]) -> String {
+    if pins.is_empty() {
+        return "no pinned context".to_string();
+    }
+    let mut lines = vec![format!("pinned context ({}):", pins.len())];
+    for pin in pins {
+        let id = short_id(&pin.id);
+        match &pin.source {
+            PinSource::File { path } => {
+                lines.push(format!("  {id}  file  {}", escape_untrusted(path)));
+            }
+            PinSource::Text { content } => {
+                lines.push(format!("  {id}  text  {}", escape_untrusted(content)));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn memory_scope_str(scope: MemoryScope) -> &'static str {
+    match scope {
+        MemoryScope::Global => "global",
+        MemoryScope::Workspace => "workspace",
+    }
+}
+
+fn memory_provenance_str(provenance: MemoryProvenance) -> &'static str {
+    match provenance {
+        MemoryProvenance::User => "user",
+        MemoryProvenance::VerifiedTurn => "verified_turn",
+        MemoryProvenance::ExternalTainted => "external_tainted",
+    }
+}
+
+fn format_memory_line(entry: &MemoryEntry) -> String {
+    let approval = if entry.approved {
+        ""
+    } else {
+        ", needs approval"
+    };
+    format!(
+        "  {}  [{}, {}{approval}]  {}",
+        short_id(&entry.id),
+        memory_scope_str(entry.scope),
+        memory_provenance_str(entry.provenance),
+        escape_untrusted(&entry.content),
+    )
+}
+
+fn format_memory_list(memories: &[MemoryEntry]) -> String {
+    if memories.is_empty() {
+        return "no memories found".to_string();
+    }
+    let mut lines = vec![format!("memories ({}):", memories.len())];
+    for entry in memories {
+        lines.push(format_memory_line(entry));
+    }
+    lines.join("\n")
+}
+
+fn format_memory_changed(change: MemoryChange, memory: &MemoryEntry) -> String {
+    let verb = match change {
+        MemoryChange::Saved => "saved",
+        MemoryChange::Approved => "approved",
+        MemoryChange::Deleted => "deleted",
+    };
+    let approval = if memory.approved {
+        ""
+    } else {
+        ", needs approval"
+    };
+    format!(
+        "memory {verb}: {} [{}, {}{approval}] {}",
+        short_id(&memory.id),
+        memory_scope_str(memory.scope),
+        memory_provenance_str(memory.provenance),
+        escape_untrusted(&memory.content),
+    )
+}
+
+fn format_opt_tokens(value: Option<u64>, incomplete: bool) -> String {
+    match value {
+        None => "-".to_string(),
+        Some(n) if incomplete => format!("{n}+"),
+        Some(n) => n.to_string(),
+    }
+}
+
+fn format_opt_cost(cost_micros: Option<u64>, incomplete: bool) -> String {
+    match cost_micros {
+        None => "-".to_string(),
+        Some(micros) => {
+            let dollars = micros / 1_000_000;
+            let frac = (micros % 1_000_000) / 100;
+            let suffix = if incomplete { "+" } else { "" };
+            format!("${dollars}.{frac:04}{suffix}")
+        }
+    }
+}
+
+fn format_usage_report(days: u32, rows: &[UsageRow]) -> String {
+    if rows.is_empty() {
+        return format!("no usage recorded in the last {days} day(s)");
+    }
+    let mut lines = vec![
+        format!("usage (last {days} day(s)):"),
+        "  backend  model  turns  input  cached  output  cost".to_string(),
+    ];
+    for row in rows {
+        let incomplete = row.incomplete_turns > 0;
+        let model = row
+            .model
+            .as_deref()
+            .map(escape_untrusted)
+            .unwrap_or_else(|| "-".to_string());
+        lines.push(format!(
+            "  {}  {}  {}  {}  {}  {}  {}",
+            row.backend.as_str(),
+            model,
+            row.turns,
+            format_opt_tokens(row.input_tokens, incomplete),
+            format_opt_tokens(row.cached_tokens, incomplete),
+            format_opt_tokens(row.output_tokens, incomplete),
+            format_opt_cost(row.cost_micros, incomplete),
+        ));
+    }
+    lines.join("\n")
+}
+
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return vec![text.to_string()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_width: usize = 0;
+
+    for word in text.split_whitespace() {
+        let word_width = Span::raw(word).width();
+        if current.is_empty() {
+            if word_width <= width {
+                current.push_str(word);
+                current_width = word_width;
+            } else {
+                push_hard_wrapped(&mut lines, &mut current, &mut current_width, word, width);
+            }
+        } else if current_width + 1 + word_width <= width {
+            current.push(' ');
+            current.push_str(word);
+            current_width += 1 + word_width;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current_width = 0;
+            if word_width <= width {
+                current.push_str(word);
+                current_width = word_width;
+            } else {
+                push_hard_wrapped(&mut lines, &mut current, &mut current_width, word, width);
+            }
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn push_hard_wrapped(
+    lines: &mut Vec<String>,
+    current: &mut String,
+    current_width: &mut usize,
+    word: &str,
+    width: usize,
+) {
+    for c in word.chars() {
+        let cw = Span::raw(c.to_string()).width();
+        if *current_width + cw > width && !current.is_empty() {
+            lines.push(std::mem::take(current));
+            *current_width = 0;
+        }
+        current.push(c);
+        *current_width += cw;
     }
 }
 
@@ -2070,5 +2424,183 @@ mod tests {
         assert!(!rendered.contains("undone message"), "{rendered}");
         assert!(rendered.contains("2 file(s) restored"), "{rendered}");
         assert!(rendered.contains("big.bin"), "{rendered}");
+    }
+
+    #[test]
+    fn usage_report_shows_unknown_as_dash() {
+        let mut app = attached_app();
+        app.apply_event(direct(ServerEvent::UsageReport {
+            days: 30,
+            rows: vec![
+                zeal_protocol::UsageRow {
+                    backend: BackendKind::Echo,
+                    provider: None,
+                    model: None,
+                    turns: 1,
+                    incomplete_turns: 1,
+                    input_tokens: None,
+                    cached_tokens: None,
+                    output_tokens: None,
+                    cost_micros: None,
+                },
+                zeal_protocol::UsageRow {
+                    backend: BackendKind::Native,
+                    provider: Some("anthropic".to_string()),
+                    model: Some("claude-sonnet".to_string()),
+                    turns: 3,
+                    incomplete_turns: 1,
+                    input_tokens: Some(1200),
+                    cached_tokens: Some(300),
+                    output_tokens: Some(400),
+                    cost_micros: Some(15_000),
+                },
+            ],
+        }));
+
+        let rendered = render_to_string(&app, 120, 24);
+        let echo_line = rendered
+            .lines()
+            .find(|line| line.contains("echo"))
+            .expect("echo usage row");
+        assert!(echo_line.contains('-'), "{echo_line}");
+        assert!(
+            !echo_line.contains('0'),
+            "row of turn without reports must not contain 0: {echo_line}"
+        );
+
+        let native_line = rendered
+            .lines()
+            .find(|line| line.contains("claude-sonnet"))
+            .expect("native usage row");
+        assert!(native_line.contains("1200+"), "{native_line}");
+        assert!(native_line.contains("300+"), "{native_line}");
+        assert!(native_line.contains("400+"), "{native_line}");
+    }
+
+    #[test]
+    fn memory_list_marks_entries_that_need_approval() {
+        let mut app = attached_app();
+        app.apply_event(direct(ServerEvent::MemoryList {
+            memories: vec![
+                zeal_protocol::MemoryEntry {
+                    id: "aaaa1111bbbb2222".to_string(),
+                    scope: zeal_protocol::MemoryScope::Workspace,
+                    content: "build with -j 2".to_string(),
+                    provenance: zeal_protocol::MemoryProvenance::ExternalTainted,
+                    approved: false,
+                    source_session_id: Some("s1".to_string()),
+                    updated_at: 100,
+                },
+                zeal_protocol::MemoryEntry {
+                    id: "cccc3333dddd4444".to_string(),
+                    scope: zeal_protocol::MemoryScope::Global,
+                    content: "prefer pure rust".to_string(),
+                    provenance: zeal_protocol::MemoryProvenance::User,
+                    approved: true,
+                    source_session_id: None,
+                    updated_at: 200,
+                },
+            ],
+        }));
+
+        let rendered = render_to_string(&app, 120, 24);
+        let tainted_line = rendered
+            .lines()
+            .find(|line| line.contains("build with -j 2"))
+            .expect("tainted memory row");
+        assert!(tainted_line.contains("aaaa1111"), "{tainted_line}");
+        assert!(!tainted_line.contains("bbbb2222"), "{tainted_line}");
+        assert!(tainted_line.contains("workspace"), "{tainted_line}");
+        assert!(tainted_line.contains("needs approval"), "{tainted_line}");
+
+        let user_line = rendered
+            .lines()
+            .find(|line| line.contains("prefer pure rust"))
+            .expect("user memory row");
+        assert!(user_line.contains("cccc3333"), "{user_line}");
+        assert!(user_line.contains("global"), "{user_line}");
+        assert!(!user_line.contains("needs approval"), "{user_line}");
+    }
+
+    #[test]
+    fn compaction_events_are_reported_in_one_line() {
+        let mut app = attached_app();
+        app.apply_event(live(ServerEvent::ContextCompacted {
+            summary: "SECRET_SUMMARY_BODY_NOT_SHOWN".to_string(),
+            through_seq: 10,
+            tokens_before: 150_000,
+            tokens_after: 40_000,
+            automatic: true,
+        }));
+        app.apply_event(live(ServerEvent::ContextCompactionFailed {
+            reason: "provider timed out".to_string(),
+        }));
+
+        let rendered = render_to_string(&app, 120, 24);
+        assert!(
+            rendered.contains("context compacted: about 150k -> 40k tokens"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("SECRET_SUMMARY_BODY_NOT_SHOWN"),
+            "summary text must not be shown:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("context not compacted: provider timed out"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn pinned_context_and_memory_changed_render_and_ignore_other_sessions() {
+        let mut app = attached_app();
+        app.apply_event(direct(ServerEvent::PinnedContext {
+            session_id: "other-session".to_string(),
+            pins: vec![zeal_protocol::PinnedItem {
+                id: "9999888877776666".to_string(),
+                source: zeal_protocol::PinSource::File {
+                    path: "LEAKED.md".to_string(),
+                },
+            }],
+        }));
+        app.apply_event(direct(ServerEvent::PinnedContext {
+            session_id: "s1".to_string(),
+            pins: vec![
+                zeal_protocol::PinnedItem {
+                    id: "1111222233334444".to_string(),
+                    source: zeal_protocol::PinSource::File {
+                        path: "Cargo.toml".to_string(),
+                    },
+                },
+                zeal_protocol::PinnedItem {
+                    id: "5555666677778888".to_string(),
+                    source: zeal_protocol::PinSource::Text {
+                        content: "keep tests fast".to_string(),
+                    },
+                },
+            ],
+        }));
+        app.apply_event(direct(ServerEvent::MemoryChanged {
+            change: zeal_protocol::MemoryChange::Approved,
+            memory: zeal_protocol::MemoryEntry {
+                id: "deadbeefcafebabe".to_string(),
+                scope: zeal_protocol::MemoryScope::Workspace,
+                content: "approved fact".to_string(),
+                provenance: zeal_protocol::MemoryProvenance::ExternalTainted,
+                approved: true,
+                source_session_id: Some("s1".to_string()),
+                updated_at: 300,
+            },
+        }));
+
+        let rendered = render_to_string(&app, 120, 24);
+        assert!(!rendered.contains("LEAKED.md"), "{rendered}");
+        assert!(rendered.contains("11112222"), "{rendered}");
+        assert!(rendered.contains("Cargo.toml"), "{rendered}");
+        assert!(rendered.contains("55556666"), "{rendered}");
+        assert!(rendered.contains("keep tests fast"), "{rendered}");
+        assert!(rendered.contains("deadbeef"), "{rendered}");
+        assert!(rendered.contains("approved fact"), "{rendered}");
+        assert!(rendered.contains("/: commands"), "{rendered}");
     }
 }
