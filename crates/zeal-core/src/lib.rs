@@ -4,6 +4,7 @@ pub mod acl;
 mod checkpoints;
 pub mod config;
 pub mod engine;
+pub mod handoff;
 pub mod hooks;
 pub mod instructions;
 pub mod native_agent;
@@ -22,6 +23,7 @@ pub use config::{
     LoggingConfig, PermissionsConfig, SandboxSettings, ZealConfig,
 };
 pub use engine::{BackendRegistry, CommandOutcome, CoreEngine};
+pub use handoff::{HandoffRecord, MAX_HANDOFF_BYTES, build_handoff_bundle};
 pub use hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
 pub use instructions::{InstructionFile, ProjectContext, SkillMeta};
 pub use native_agent::{NativeAgentBackend, native_tool_definitions};

@@ -77,6 +77,15 @@ impl GitBinary {
         }
         Ok(output.stdout)
     }
+
+    /// Returns `git diff --stat HEAD` (falling back to `git diff --stat` when
+    /// the repository has no commits yet).
+    pub fn diff_stat(&self, cwd: &Path) -> Result<String, WorkspaceError> {
+        let out = self
+            .run_in_repo(cwd, ["diff", "--stat", "HEAD"])
+            .or_else(|_| self.run_in_repo(cwd, ["diff", "--stat"]))?;
+        Ok(String::from_utf8_lossy(&out).trim().to_string())
+    }
 }
 
 /// Locates `git`, either at the absolute path `configured` or on `PATH`.

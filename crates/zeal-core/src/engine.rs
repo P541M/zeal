@@ -1,6 +1,7 @@
 use crate::CoreError;
 use crate::checkpoints::{CheckpointService, TurnGuard};
 use crate::config::{SandboxSettings, ZealConfig};
+use crate::handoff::{HandoffRecord, build_handoff_bundle};
 use crate::hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
 use crate::native_agent::NativeAgentBackend;
 use crate::permissions::{
@@ -619,6 +620,7 @@ struct QueuedTurn {
 struct SessionTurnState {
     queue_tx: mpsc::UnboundedSender<QueuedTurn>,
     active_cancel: Option<CancellationToken>,
+    in_flight_turns: usize,
 }
 
 struct PendingPermission {
@@ -1056,16 +1058,29 @@ impl CoreEngine {
                 .await?;
 
                 let queue_tx = self.ensure_session_worker(&session_id).await;
-                queue_tx
+                {
+                    let mut turns = self.session_turns.lock().await;
+                    if let Some(state) = turns.get_mut(&session_id) {
+                        state.in_flight_turns = state.in_flight_turns.saturating_add(1);
+                    }
+                }
+                if queue_tx
                     .send(QueuedTurn {
                         content,
                         backend,
                         user_seq: user_event.seq,
                         workspace_guard,
                     })
-                    .map_err(|_| {
-                        CoreError::Internal("session turn worker closed unexpectedly".to_string())
-                    })?;
+                    .is_err()
+                {
+                    let mut turns = self.session_turns.lock().await;
+                    if let Some(state) = turns.get_mut(&session_id) {
+                        state.in_flight_turns = state.in_flight_turns.saturating_sub(1);
+                    }
+                    return Err(CoreError::Internal(
+                        "session turn worker closed unexpectedly".to_string(),
+                    ));
+                }
 
                 Ok(CommandOutcome::Accepted {
                     session_id: Some(session_id),
@@ -1475,9 +1490,127 @@ impl CoreEngine {
                 Ok(CommandOutcome::Accepted { session_id: None })
             }
 
-            ClientCommand::SwitchBackend { .. } => Ok(CommandOutcome::Rejected {
-                reason: "backend handoff not yet implemented".to_string(),
-            }),
+            ClientCommand::SwitchBackend {
+                session_id,
+                target_backend,
+                target_model,
+                target_acp_agent,
+                reason,
+            } => {
+                // Fast reject if a turn is currently running or queued.
+                {
+                    let turns = self.session_turns.lock().await;
+                    if let Some(state) = turns.get(&session_id)
+                        && (state.active_cancel.is_some() || state.in_flight_turns > 0)
+                    {
+                        return Ok(CommandOutcome::Rejected {
+                            reason: "cannot switch backend while a turn is active; cancel the turn first"
+                                .to_string(),
+                        });
+                    }
+                }
+
+                // Read session, non-superseded events, and optional `git diff --stat`.
+                let store_read = Arc::clone(&self.store);
+                let sid_read = session_id.clone();
+                let git_bin = self.config.checkpoints.git_binary.clone();
+                let resolved_reason = redact_secrets(
+                    reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("manual handoff"),
+                );
+                let handoff_reason = resolved_reason.clone();
+                let (from_backend, summary_md) = blocking(move || {
+                    let session = store_read.get_session(&sid_read)?;
+                    let active_events = store_read.events_since(&sid_read, 0)?;
+                    let ws_path = Path::new(&session.workspace_root);
+                    let git_diff_stat = find_git(git_bin.as_deref(), ws_path)
+                        .and_then(|git| git.diff_stat(ws_path))
+                        .ok();
+                    let summary = build_handoff_bundle(
+                        &session,
+                        &active_events,
+                        git_diff_stat.as_deref(),
+                        &resolved_reason,
+                    );
+                    Ok((session.active_backend, summary))
+                })
+                .await?;
+
+                // Acquire write_lock then session_turns so no turn can start while we swap.
+                let _wl_guard = self.write_lock.lock().await;
+                let _turns_guard = self.session_turns.lock().await;
+                if let Some(state) = _turns_guard.get(&session_id)
+                    && (state.active_cancel.is_some() || state.in_flight_turns > 0)
+                {
+                    return Ok(CommandOutcome::Rejected {
+                        reason:
+                            "cannot switch backend while a turn is active; cancel the turn first"
+                                .to_string(),
+                    });
+                }
+
+                let handoff_id = Uuid::new_v4().to_string();
+                let store_write = Arc::clone(&self.store);
+                let sid_write = session_id.clone();
+                let summary_for_db = summary_md.clone();
+                let reason_for_db = handoff_reason.clone();
+                let handoff_id_db = handoff_id.clone();
+                let (session_env, handoff_env) = blocking(move || {
+                    let updated = store_write.update_session_backend_with_acp(
+                        &sid_write,
+                        target_backend,
+                        target_model.as_deref(),
+                        target_acp_agent.as_deref(),
+                    )?;
+                    // Always reset external_session_id on handoff so the target never resumes stale state.
+                    store_write.update_external_session_id(&sid_write, None)?;
+                    let record = HandoffRecord {
+                        id: handoff_id_db.clone(),
+                        session_id: sid_write.clone(),
+                        from_backend,
+                        to_backend: target_backend,
+                        reason: reason_for_db.clone(),
+                        summary_md: summary_for_db.clone(),
+                        created_at: now_unix_secs(),
+                    };
+                    store_write.record_handoff(&record)?;
+                    store_write.set_handoff_seed(&sid_write, Some(&summary_for_db))?;
+                    let session_env = store_write.append_event(
+                        &sid_write,
+                        None,
+                        &ServerEvent::SessionUpdated {
+                            session_id: sid_write.clone(),
+                            autonomy_mode: updated.autonomy_mode,
+                            active_backend: updated.active_backend,
+                            model: updated.model,
+                            acp_agent: updated.acp_agent,
+                        },
+                    )?;
+                    let handoff_env = store_write.append_event(
+                        &sid_write,
+                        None,
+                        &ServerEvent::HandoffCreated {
+                            handoff_id: handoff_id_db,
+                            session_id: sid_write.clone(),
+                            from_backend,
+                            to_backend: target_backend,
+                            reason: reason_for_db,
+                            summary_md: summary_for_db,
+                        },
+                    )?;
+                    Ok((session_env, handoff_env))
+                })
+                .await?;
+
+                let _ = self.tx.send(session_env);
+                let _ = self.tx.send(handoff_env);
+                Ok(CommandOutcome::Accepted {
+                    session_id: Some(session_id),
+                })
+            }
 
             ClientCommand::CheckProviderHealth => Ok(CommandOutcome::Rejected {
                 reason: "provider health check not yet implemented".to_string(),
@@ -1601,6 +1734,7 @@ impl CoreEngine {
             SessionTurnState {
                 queue_tx: queue_tx.clone(),
                 active_cancel: None,
+                in_flight_turns: 0,
             },
         );
         drop(turns);
@@ -1624,6 +1758,7 @@ impl CoreEngine {
                 let mut turns = session_turns.lock().await;
                 if let Some(state) = turns.get_mut(&sid_worker) {
                     state.active_cancel = None;
+                    state.in_flight_turns = state.in_flight_turns.saturating_sub(1);
                 }
             }
         });
@@ -1767,14 +1902,27 @@ async fn run_single_turn(
     };
 
     let mut prompt = queued.content;
-    // The native agent rebuilds its history from the store, so only external CLIs
-    // lose the conversation when their session is replaced by a rewind.
-    if latest.rewind_seed_pending
+    let handoff_seed = {
+        let store = Arc::clone(&shared.store);
+        let sid = sid_task.to_string();
+        match blocking(move || store.take_handoff_seed(&sid)).await {
+            Ok(seed) => seed,
+            Err(err) => {
+                warn!(error = %err, "failed to load handoff seed for session");
+                None
+            }
+        }
+    };
+    if let Some(handoff_md) = handoff_seed {
+        prompt = format!("<handoff>\n{handoff_md}\n</handoff>\n\n{prompt}");
+    } else if latest.rewind_seed_pending
         && matches!(
             latest.active_backend,
             BackendKind::Claude | BackendKind::Codex | BackendKind::Acp
         )
     {
+        // The native agent rebuilds its history from the store, so only external CLIs
+        // lose the conversation when their session is replaced by a rewind.
         let store = Arc::clone(&shared.store);
         let sid = sid_task.to_string();
         let before = queued.user_seq;

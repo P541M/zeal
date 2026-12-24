@@ -413,7 +413,8 @@ impl NativeAgentBackend {
         }
 
         // CoreEngine persists UserMessage right before invoking run_turn; avoid
-        // duplicating the trailing user message if it already matches or ends with `current_prompt`.
+        // duplicating the trailing user message if it already matches, ends with
+        // `current_prompt`, or is wrapped with a one-shot `<handoff>` prefix.
         let already_tail = messages.last().is_some_and(|m| {
             m.role == MessageRole::User
                 && matches!(m.content.as_slice(), [ContentBlock::Text { text }] if text == current_prompt || text.ends_with(&format!("\n\n{current_prompt}")))
@@ -423,8 +424,14 @@ impl NativeAgentBackend {
                 && last.role == MessageRole::User
                 && let Some(ContentBlock::Text { text }) = last.content.last_mut()
             {
-                text.push_str("\n\n");
-                text.push_str(current_prompt);
+                if current_prompt.starts_with("<handoff>\n")
+                    && current_prompt.ends_with(&format!("\n\n{text}"))
+                {
+                    *text = current_prompt.to_string();
+                } else {
+                    text.push_str("\n\n");
+                    text.push_str(current_prompt);
+                }
             } else {
                 messages.push(LlmMessage {
                     role: MessageRole::User,
