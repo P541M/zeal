@@ -790,3 +790,124 @@ async fn native_agent_merges_consecutive_user_messages_and_aborts_sequential_bat
         reqs[0].messages
     );
 }
+
+/// Engine with checkpoints and one native session driven by a scripted provider.
+struct NativeSession {
+    dir: TempDir,
+    engine: CoreEngine,
+    store: Arc<EventStore>,
+    session_id: String,
+    requests: Arc<Mutex<Vec<LlmRequest>>>,
+}
+
+impl NativeSession {
+    async fn new(steps: Vec<Vec<LlmStreamEvent>>) -> Self {
+        let dir = TempDir::new().expect("tempdir");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let state = dir.path().join("state");
+        let config_dir = dir.path().join("config");
+        let (provider, requests) = ScriptedProvider::new(steps);
+        let store = Arc::new(EventStore::open(&state.join("zeal.db")).expect("db"));
+        let mut registry = BackendRegistry::new();
+        registry.register(Arc::new(NativeAgentBackend::with_provider_override(
+            Arc::clone(&store),
+            LlmConfig::default(),
+            config_dir.clone(),
+            Arc::new(provider),
+        )));
+        let engine = CoreEngine::with_shared_store(
+            Arc::clone(&store),
+            ZealConfig::default(),
+            state,
+            registry,
+            BackendKind::Native,
+        )
+        .with_safety_net();
+        engine
+            .handle_command(
+                ClientCommand::CreateSession {
+                    workspace_root: ws.to_string_lossy().into_owned(),
+                    title: None,
+                    backend: None,
+                    model: None,
+                    autonomy_mode: Some(AutonomyMode::Yolo),
+                },
+                true,
+            )
+            .await
+            .expect("create");
+        let session_id = store.list_sessions().expect("sessions")[0].id.clone();
+        Self {
+            dir,
+            engine,
+            store,
+            session_id,
+            requests,
+        }
+    }
+
+    /// Sends `prompt` and waits until the turn has ended.
+    async fn turn(&self, prompt: &str) {
+        let mut rx = self.engine.subscribe_broadcast();
+        self.engine
+            .handle_command(
+                ClientCommand::SendMessage {
+                    session_id: self.session_id.clone(),
+                    content: prompt.to_string(),
+                },
+                true,
+            )
+            .await
+            .expect("send");
+        recv_until(
+            &mut rx,
+            |env| matches!(&env.event, ServerEvent::AgentStateChanged { state } if state == "idle"),
+        )
+        .await;
+    }
+
+    /// Text and tool results of every message in the given model request.
+    fn request_texts(&self, idx: usize) -> Vec<String> {
+        self.requests.lock().expect("requests")[idx]
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.clone()),
+                ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn reply(text: &str) -> Vec<LlmStreamEvent> {
+    vec![LlmStreamEvent::TextDelta(text.into()), LlmStreamEvent::Done]
+}
+
+#[tokio::test]
+async fn native_history_is_truncated_exactly_after_rewind() {
+    let session = NativeSession::new(vec![reply("first"), reply("second"), reply("third")]).await;
+    session.turn("p1").await;
+    session.turn("p2").await;
+    let target = session
+        .store
+        .list_checkpoints(&session.session_id)
+        .expect("list")[0]
+        .clone();
+    session
+        .engine
+        .handle_command(
+            ClientCommand::RestoreCheckpoint {
+                session_id: session.session_id.clone(),
+                checkpoint_id: target.id,
+            },
+            true,
+        )
+        .await
+        .expect("rewind");
+    session.turn("p3").await;
+    assert_eq!(session.request_texts(2), ["p1", "first", "p3"]);
+    assert!(session.dir.path().join("ws").is_dir());
+}

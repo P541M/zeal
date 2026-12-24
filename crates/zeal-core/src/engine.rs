@@ -35,6 +35,9 @@ const BROADCAST_CAPACITY: usize = 1024;
 /// Capacity of the per-turn backend event stream channel.
 const TURN_EVENT_CAPACITY: usize = 256;
 
+/// Longest transcript given to an external CLI after a rewind.
+const MAX_SEED_CHARS: usize = 24_000;
+
 /// Registry mapping [`BackendKind`] values to concrete [`AgentBackend`] instances.
 #[derive(Default)]
 pub struct BackendRegistry {
@@ -207,6 +210,105 @@ impl EngineShared {
             .await
             .map_err(|err| err.to_string())?;
         Ok((snapshot, record))
+    }
+
+    /// Restores files and conversation to a checkpoint of the session.
+    ///
+    /// Order matters: safety checkpoint, files, conversation. Each step either
+    /// completes or leaves the previous state in place.
+    async fn rewind(
+        &self,
+        service: &Arc<CheckpointService>,
+        session_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<(), String> {
+        let store = Arc::clone(&self.store);
+        let claims = Arc::clone(service);
+        let (sid, cid) = (session_id.to_string(), checkpoint_id.to_string());
+        let (guard, session, target, trust) = blocking(move || {
+            let session = store.get_session(&sid)?;
+            // Claimed before anything is read, so no turn can change it afterwards.
+            let guard = claims.try_begin_rewind(&session.workspace_root);
+            let target = store
+                .list_checkpoints(&sid)?
+                .into_iter()
+                .find(|c| c.id == cid);
+            let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
+            Ok((guard, session, target, trust))
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+        let _guard = guard
+            .ok_or("a turn is running or queued in this workspace; cancel it before rewinding")?;
+        let target = target.ok_or("unknown checkpoint for this session")?;
+        let protected_globs: Vec<String> = self
+            .broker
+            .protected_globs(&trust.policy.overlay)
+            .cloned()
+            .collect();
+
+        let (safety_snapshot, safety) = self
+            .take_checkpoint(
+                service,
+                CheckpointRequest {
+                    session_id: session_id.to_string(),
+                    workspace_root: session.workspace_root.clone(),
+                    turn_seq: 0,
+                    kind: CheckpointKind::Safety,
+                    summary: format!("Undo rewind to: {}", target.summary),
+                    protected_globs: protected_globs.clone(),
+                },
+            )
+            .await
+            .map_err(|reason| format!("nothing was changed: no safety checkpoint: {reason}"))?;
+        let safety = safety.ok_or("safety checkpoint was not recorded")?;
+
+        let files = Arc::clone(service);
+        let root = session.workspace_root.clone();
+        let commit = target.shadow_commit_oid.clone();
+        let restored = tokio::task::spawn_blocking(move || {
+            files
+                .repo(&root)?
+                .restore(&safety_snapshot, &commit, &protected_globs)
+                .map(|report| (report, protected_globs))
+        })
+        .await
+        .map_err(|err| format!("rewind task failed: {err}"))?;
+        let (report, protected_globs) = restored.map_err(|err| err.to_string())?;
+
+        let count = |files: &[String]| u32::try_from(files.len()).unwrap_or(u32::MAX);
+        let event = ServerEvent::CheckpointRestored {
+            checkpoint_id: target.id.clone(),
+            safety_checkpoint_id: safety.id.clone(),
+            restored_files: count(&report.restored),
+            deleted_files: count(&report.deleted),
+            skipped: report.skipped,
+        };
+        let safety_commit = safety.shadow_commit_oid.clone();
+        let recorded = self
+            .commit(move |store| {
+                store
+                    .rewind_session(&target, &safety, &event)
+                    .map(|envelope| Some(((), envelope)))
+            })
+            .await;
+        if let Err(err) = recorded {
+            // Files and conversation must not diverge.
+            let files = Arc::clone(service);
+            let root = session.workspace_root;
+            let undone = tokio::task::spawn_blocking(move || {
+                let repo = files.repo(&root)?;
+                let current = repo.snapshot("zeal rewind rollback", &protected_globs)?;
+                repo.restore(&current, &safety_commit, &protected_globs)
+            })
+            .await;
+            let outcome = match undone {
+                Ok(Ok(_)) => "files were put back",
+                _ => "files could not be put back; rewind to the safety checkpoint",
+            };
+            return Err(format!("could not record the rewind ({err}); {outcome}"));
+        }
+        Ok(())
     }
 
     /// Takes the checkpoint before a shell command. Returns the reason if there is
@@ -864,10 +966,43 @@ impl CoreEngine {
                 self.with_workspace(workspace, WorkspaceTrust::revoke).await
             }
 
-            ClientCommand::ListCheckpoints { .. } | ClientCommand::RestoreCheckpoint { .. } => {
-                Ok(CommandOutcome::Rejected {
-                    reason: "checkpoints are not enabled".to_string(),
+            ClientCommand::ListCheckpoints { session_id } => {
+                let store = Arc::clone(&self.store);
+                blocking(move || {
+                    let checkpoints = store
+                        .list_checkpoints(&session_id)?
+                        .iter()
+                        .map(CheckpointRecord::to_summary)
+                        .collect();
+                    Ok(CommandOutcome::Direct(ServerEvent::CheckpointList {
+                        session_id,
+                        checkpoints,
+                    }))
                 })
+                .await
+            }
+
+            ClientCommand::RestoreCheckpoint {
+                session_id,
+                checkpoint_id,
+            } => {
+                let Some(service) = &self.checkpoints else {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: "checkpoints are disabled".to_string(),
+                    });
+                };
+                Ok(
+                    match self
+                        .shared()
+                        .rewind(service, &session_id, &checkpoint_id)
+                        .await
+                    {
+                        Ok(()) => CommandOutcome::Accepted {
+                            session_id: Some(session_id),
+                        },
+                        Err(reason) => CommandOutcome::Rejected { reason },
+                    },
+                )
             }
         }
     }
@@ -1062,10 +1197,30 @@ async fn run_single_turn(
         }))
     };
 
+    let mut prompt = queued.content;
+    // The native agent rebuilds its history from the store, so only external CLIs
+    // lose the conversation when their session is replaced by a rewind.
+    if latest.rewind_seed_pending
+        && matches!(
+            latest.active_backend,
+            BackendKind::Claude | BackendKind::Codex
+        )
+    {
+        let store = Arc::clone(&shared.store);
+        let sid = sid_task.to_string();
+        let before = queued.user_seq;
+        match blocking(move || store.events_since(&sid, 0)).await {
+            Ok(events) => prompt = seed_prompt(&events, before, &prompt),
+            Err(err) => {
+                warn!(error = %err, "failed to load the conversation for a rewound session")
+            }
+        }
+    }
+
     let turn_req = BackendTurnRequest {
         session_id: sid_task.to_string(),
         workspace_root,
-        prompt: queued.content,
+        prompt,
         external_session_id: latest.external_session_id,
         model: latest.model,
         effort: None,
@@ -1277,6 +1432,53 @@ async fn persist_and_broadcast(
             .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))??;
     let _ = tx.send(envelope.clone());
     Ok(envelope)
+}
+
+/// Prefixes `prompt` with a transcript of the live conversation before `before_seq`.
+fn seed_prompt(events: &[EventEnvelope], before_seq: u64, prompt: &str) -> String {
+    let mut transcript = String::new();
+    let mut in_reply = false;
+    for env in events.iter().filter(|env| env.seq < before_seq) {
+        match &env.event {
+            ServerEvent::UserMessage { content } => {
+                transcript.push_str(&format!("\n\nUser: {content}"));
+                in_reply = false;
+            }
+            ServerEvent::TokenDelta { text } => {
+                if !in_reply {
+                    transcript.push_str("\n\nAssistant: ");
+                    in_reply = true;
+                }
+                transcript.push_str(text);
+            }
+            ServerEvent::ToolCallStarted {
+                tool_name,
+                input_summary,
+                ..
+            } => {
+                transcript.push_str(&format!("\n[used {tool_name}: {input_summary}]"));
+                in_reply = false;
+            }
+            _ => {}
+        }
+    }
+    let transcript = redact_secrets(transcript.trim());
+    if transcript.is_empty() {
+        return prompt.to_string();
+    }
+    // Keep the end: the most recent exchange matters most.
+    let excess = transcript.chars().count().saturating_sub(MAX_SEED_CHARS);
+    let recent: String = transcript.chars().skip(excess).collect();
+    let omitted = if excess > 0 {
+        "[earlier part omitted]\n"
+    } else {
+        ""
+    };
+    format!(
+        "The user rewound this session. The files are back in the state they had at \
+         the end of the conversation below.\n\n<conversation>\n{omitted}{recent}\n\
+         </conversation>\n\n{prompt}"
+    )
 }
 
 /// Turns an automatic approval into a prompt when the command cannot be undone.

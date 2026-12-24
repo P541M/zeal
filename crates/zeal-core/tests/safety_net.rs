@@ -9,7 +9,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use zeal_agents::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
@@ -17,24 +17,33 @@ use zeal_agents::{
 };
 use zeal_core::{BackendRegistry, CommandOutcome, CoreEngine, EventStore, ZealConfig};
 use zeal_protocol::{
-    AutonomyMode, BackendKind, CheckpointKind, ClientCommand, EventEnvelope, ServerEvent,
-    WorkspaceRef, WorkspaceTrustState,
+    AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, ClientCommand, EventEnvelope,
+    ServerEvent, WorkspaceRef, WorkspaceTrustState,
 };
 
 type Effect = Box<dyn Fn() + Send + Sync>;
 
 /// One scripted action of the fake agent.
 enum Step {
+    Text(&'static str),
+    /// Reports the CLI's own session ID.
+    ExternalId(&'static str),
+    /// Blocks until the test calls `notify_one`.
+    Wait(Arc<Notify>),
     /// Asks for permission, then performs the effect if allowed.
     Tool(&'static str, serde_json::Value, Effect),
     /// A shell command the CLI runs without asking Zeal.
     UnpromptedShell(&'static str),
 }
 
-/// Agent backend that plays back scripted turns.
+/// Prompt and resumed CLI session ID of one backend call.
+type Call = (String, Option<String>);
+
+/// Agent backend that plays back scripted turns and records how it was called.
 struct FakeAgent {
     kind: BackendKind,
     turns: Mutex<VecDeque<Vec<Step>>>,
+    calls: Arc<Mutex<Vec<Call>>>,
 }
 
 impl AgentBackend for FakeAgent {
@@ -44,13 +53,17 @@ impl AgentBackend for FakeAgent {
 
     fn run_turn<'a>(
         &'a self,
-        _req: BackendTurnRequest,
+        req: BackendTurnRequest,
         event_tx: mpsc::Sender<BackendEvent>,
         on_permission: PermissionCallback,
         _on_spawn: Option<ChildPidCallback>,
         _cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
         Box::pin(async move {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push((req.prompt, req.external_session_id));
             let steps = self
                 .turns
                 .lock()
@@ -59,6 +72,17 @@ impl AgentBackend for FakeAgent {
                 .unwrap_or_default();
             for (idx, step) in steps.into_iter().enumerate() {
                 match step {
+                    Step::Text(text) => {
+                        let _ = event_tx
+                            .send(BackendEvent::TokenDelta(text.to_string()))
+                            .await;
+                    }
+                    Step::ExternalId(id) => {
+                        let _ = event_tx
+                            .send(BackendEvent::ExternalSessionId(id.to_string()))
+                            .await;
+                    }
+                    Step::Wait(gate) => gate.notified().await,
                     Step::UnpromptedShell(command) => {
                         let _ = event_tx
                             .send(BackendEvent::ToolCallStarted {
@@ -116,6 +140,7 @@ struct Harness {
     engine: Arc<CoreEngine>,
     rx: broadcast::Receiver<EventEnvelope>,
     session_id: String,
+    calls: Arc<Mutex<Vec<Call>>>,
 }
 
 impl Harness {
@@ -136,10 +161,12 @@ impl Harness {
     ) -> Self {
         let state = dir.path().join("state");
         let store = Arc::new(EventStore::open(&state.join("zeal.db")).expect("store"));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let mut registry = BackendRegistry::new();
         registry.register(Arc::new(FakeAgent {
             kind,
             turns: Mutex::new(turns.into()),
+            calls: Arc::clone(&calls),
         }));
         let engine = Arc::new(
             CoreEngine::with_shared_store(store, config, state, registry, kind).with_safety_net(),
@@ -170,6 +197,7 @@ impl Harness {
             engine,
             rx,
             session_id,
+            calls,
         }
     }
 
@@ -206,6 +234,41 @@ impl Harness {
         .await
         .expect("timed out waiting for event");
         events
+    }
+
+    async fn list(&self) -> Vec<CheckpointSummary> {
+        match self
+            .command(ClientCommand::ListCheckpoints {
+                session_id: self.session_id.clone(),
+            })
+            .await
+        {
+            CommandOutcome::Direct(ServerEvent::CheckpointList { checkpoints, .. }) => checkpoints,
+            other => panic!("expected a checkpoint list, got {other:?}"),
+        }
+    }
+
+    async fn rewind(&self, checkpoint_id: &str) -> CommandOutcome {
+        self.command(ClientCommand::RestoreCheckpoint {
+            session_id: self.session_id.clone(),
+            checkpoint_id: checkpoint_id.to_string(),
+        })
+        .await
+    }
+
+    /// Live user messages and assistant text.
+    async fn conversation(&self) -> Vec<String> {
+        self.engine
+            .events_since(&self.session_id, 0)
+            .await
+            .expect("events")
+            .into_iter()
+            .filter_map(|env| match env.event {
+                ServerEvent::UserMessage { content } => Some(content),
+                ServerEvent::TokenDelta { text } => Some(text),
+                _ => None,
+            })
+            .collect()
     }
 
     async fn trust(&self) {
@@ -463,4 +526,126 @@ async fn disabled_checkpoints_leave_auto_approval_unchanged() {
     let events = h.turn("go").await;
     assert_eq!(h.read("a.txt"), "1");
     assert!(checkpoints(&events).is_empty());
+}
+
+#[tokio::test]
+async fn rewind_restores_files_and_conversation_and_can_be_undone() {
+    let (dir, ws) = workspace();
+    let turns = vec![
+        vec![
+            Step::ExternalId("cli-1"),
+            edit(&ws, "a.txt", "one"),
+            Step::Text("did one"),
+        ],
+        vec![edit(&ws, "a.txt", "two"), Step::Text("did two")],
+        vec![Step::ExternalId("cli-2"), Step::Text("did three")],
+        vec![Step::Text("did four")],
+    ];
+    let mut h = Harness::in_dir(
+        dir,
+        ws,
+        ZealConfig::default(),
+        BackendKind::Claude,
+        AutonomyMode::Yolo,
+        turns,
+    )
+    .await;
+    h.turn("one").await;
+    h.turn("two").await;
+    // An edit by the user after the agent finished must survive an undone rewind.
+    h.write("user.txt", "mine");
+
+    let second_turn = h.list().await[0].clone();
+    assert_eq!(second_turn.summary, "two");
+    let outcome = h.rewind(&second_turn.checkpoint_id).await;
+    assert!(
+        matches!(outcome, CommandOutcome::Accepted { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(h.read("a.txt"), "one");
+    assert!(!h.ws.join("user.txt").exists());
+    assert_eq!(h.conversation().await, ["one", "did one"]);
+
+    let safety = h.list().await[0].clone();
+    assert_eq!(safety.kind, CheckpointKind::Safety);
+
+    // The CLI starts a new session that is told what is left of the conversation.
+    h.turn("three").await;
+    {
+        let calls = h.calls.lock().expect("lock");
+        let (prompt, external_id) = &calls[2];
+        assert_eq!(*external_id, None);
+        assert!(prompt.contains("did one"), "{prompt}");
+        assert!(!prompt.contains("did two"), "{prompt}");
+        assert!(prompt.ends_with("three"), "{prompt}");
+    }
+
+    let outcome = h.rewind(&safety.checkpoint_id).await;
+    assert!(
+        matches!(outcome, CommandOutcome::Accepted { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(h.read("a.txt"), "two");
+    assert_eq!(h.read("user.txt"), "mine");
+    assert_eq!(h.conversation().await, ["one", "did one", "two", "did two"]);
+    h.turn("four").await;
+    let calls = h.calls.lock().expect("lock");
+    assert_eq!(calls[3], ("four".to_string(), Some("cli-1".to_string())));
+}
+
+#[tokio::test]
+async fn rewind_is_refused_while_any_turn_runs_in_the_workspace() {
+    let gate = Arc::new(Notify::new());
+    let turns = vec![Vec::new(), vec![Step::Wait(Arc::clone(&gate))]];
+    let mut h = Harness::new(BackendKind::Claude, AutonomyMode::Yolo, turns).await;
+    h.turn("one").await;
+    let checkpoint = h.list().await[0].clone();
+
+    // Another session in the same workspace, through a different spelling.
+    let other = h
+        .command(ClientCommand::CreateSession {
+            workspace_root: h.ws.join(".").to_string_lossy().into_owned(),
+            title: None,
+            backend: Some(BackendKind::Claude),
+            model: None,
+            autonomy_mode: None,
+        })
+        .await;
+    let CommandOutcome::Accepted {
+        session_id: Some(other_session),
+    } = other
+    else {
+        panic!("expected a session");
+    };
+    h.command(ClientCommand::SendMessage {
+        session_id: other_session,
+        content: "busy".to_string(),
+    })
+    .await;
+    let outcome = h.rewind(&checkpoint.checkpoint_id).await;
+    assert!(
+        matches!(&outcome, CommandOutcome::Rejected { reason } if reason.contains("turn is running")),
+        "{outcome:?}"
+    );
+
+    gate.notify_one();
+    h.until(|e| matches!(e, ServerEvent::AgentStateChanged { state } if state == "idle"))
+        .await;
+    let outcome = h.rewind(&checkpoint.checkpoint_id).await;
+    assert!(
+        matches!(outcome, CommandOutcome::Accepted { .. }),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn checkpoints_of_another_session_are_unknown() {
+    let mut h = Harness::new(BackendKind::Claude, AutonomyMode::Yolo, vec![Vec::new()]).await;
+    h.turn("one").await;
+    let outcome = h.rewind("not-a-checkpoint").await;
+    assert!(
+        matches!(&outcome, CommandOutcome::Rejected { reason } if reason.contains("unknown")),
+        "{outcome:?}"
+    );
+    assert_eq!(h.list().await.len(), 1, "no safety checkpoint was taken");
 }

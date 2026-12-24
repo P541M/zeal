@@ -6,12 +6,15 @@ use crate::trust::workspace_key;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{OwnedRwLockReadGuard, RwLock};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use zeal_tools::sha256_hex;
 use zeal_workspace::{ShadowOptions, ShadowRepo, WorkspaceError, find_git};
 
 /// Held by a queued or running turn; blocks rewinding its workspace.
 pub(crate) type TurnGuard = OwnedRwLockReadGuard<()>;
+
+/// Held while rewinding; blocks new turns in the workspace.
+pub(crate) type RewindGuard = OwnedRwLockWriteGuard<()>;
 
 #[derive(Default)]
 struct WorkspaceSlot {
@@ -39,6 +42,13 @@ impl CheckpointService {
     pub fn try_begin_turn(&self, workspace_root: &str) -> Option<TurnGuard> {
         let lock = Arc::clone(&self.slot(workspace_root).lock);
         lock.try_read_owned().ok()
+    }
+
+    /// Claims the workspace for a rewind, or returns `None` if any session has a
+    /// turn queued or running in it.
+    pub fn try_begin_rewind(&self, workspace_root: &str) -> Option<RewindGuard> {
+        let lock = Arc::clone(&self.slot(workspace_root).lock);
+        lock.try_write_owned().ok()
     }
 
     /// Returns the shadow repository of `workspace_root`, creating it on first use.
