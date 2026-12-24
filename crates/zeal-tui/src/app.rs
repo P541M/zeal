@@ -696,6 +696,9 @@ impl TuiApp {
                     text.push_str(&format!("\nleft untouched: {}", skipped.join(", ")));
                 }
                 self.push_system(text);
+                // No turn runs during a rewind, and the event that ended the last
+                // one may be gone.
+                self.agent_state = "idle".to_string();
                 if !self.replaying
                     && let Some(session_id) = self.session_id.clone()
                 {
@@ -1953,7 +1956,12 @@ mod tests {
             session_id: "s1".to_string(),
             title: "t".to_string(),
         }));
+        // The turn's start precedes its checkpoint; its end was rewound.
+        app.apply_event(live(ServerEvent::AgentStateChanged {
+            state: "streaming".to_string(),
+        }));
         app.apply_event(restored());
+        assert_eq!(app.agent_state(), "idle");
         assert!(app.take_commands().is_empty(), "no endless reload");
         let rendered = render_to_string(&app, 100, 24);
         assert!(!rendered.contains("undone message"), "{rendered}");
