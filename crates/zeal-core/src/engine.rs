@@ -1704,6 +1704,18 @@ impl CoreEngine {
                     },
                 )
             }
+
+            ClientCommand::CompactSession { .. }
+            | ClientCommand::PinContext { .. }
+            | ClientCommand::UnpinContext { .. }
+            | ClientCommand::SaveMemory { .. }
+            | ClientCommand::ApproveMemory { .. }
+            | ClientCommand::DeleteMemory { .. }
+            | ClientCommand::ListPins { .. }
+            | ClientCommand::ListMemories { .. }
+            | ClientCommand::GetUsage { .. } => Ok(CommandOutcome::Rejected {
+                reason: "not available yet".to_string(),
+            }),
         }
     }
 
@@ -2033,6 +2045,7 @@ async fn run_single_turn(
         project_config_trusted: !trust.state.is_restricted(),
         after_tool: Some(after_tool),
         protected_globs: scope.protected_globs.clone(),
+        turn_seq: scope.turn_seq,
     };
 
     let end = run_until_verified(shared, &scope, &queued.backend, request, on_permission).await;
@@ -2344,6 +2357,36 @@ async fn run_backend(
                                 backend: forward_backend,
                                 reset_at_unix,
                                 message: redact_secrets(&message),
+                            },
+                        )
+                        .await;
+                }
+                BackendEvent::ContextCompacted {
+                    summary,
+                    through_seq,
+                    tokens_before,
+                    tokens_after,
+                    automatic,
+                } => {
+                    forward
+                        .emit(
+                            &forward_sid,
+                            ServerEvent::ContextCompacted {
+                                summary: redact_secrets(&summary),
+                                through_seq,
+                                tokens_before,
+                                tokens_after,
+                                automatic,
+                            },
+                        )
+                        .await;
+                }
+                BackendEvent::ContextCompactionFailed { reason } => {
+                    forward
+                        .emit(
+                            &forward_sid,
+                            ServerEvent::ContextCompactionFailed {
+                                reason: redact_secrets(&reason),
                             },
                         )
                         .await;

@@ -410,7 +410,7 @@ async fn unprivileged_caller_rejected_on_apply_worktree_hunks_and_remove_worktre
 }
 
 #[test]
-fn sqlite_migrates_v1_database_to_v2_adding_worktrees_and_acp_agent() {
+fn sqlite_migrates_v1_database_to_v3_adding_worktrees_and_acp_agent() {
     let dir = TempDir::new().expect("dir");
     let db_path = dir.path().join("v1.db");
     {
@@ -441,12 +441,12 @@ fn sqlite_migrates_v1_database_to_v2_adding_worktrees_and_acp_agent() {
         .expect("init v1");
     }
 
-    let _store = EventStore::open(&db_path).expect("migrate v1 -> v2");
+    let _store = EventStore::open(&db_path).expect("migrate v1 -> v3");
     let conn = Connection::open(&db_path).expect("reopen");
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("version");
-    assert_eq!(ver, 2);
+    assert_eq!(ver, 3);
 
     let wt_table: i64 = conn
         .query_row(

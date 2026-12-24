@@ -9,7 +9,7 @@ pub use redact::{StreamRedactor, redact_secrets};
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Kind of client connecting to `zeal-daemon`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,6 +295,73 @@ pub struct FileDiff {
     pub hunks: Vec<DiffHunk>,
 }
 
+/// Source of a context item pinned to a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PinSource {
+    File { path: String },
+    Text { content: String },
+}
+
+/// One context item pinned to a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedItem {
+    pub id: String,
+    pub source: PinSource,
+}
+
+/// Visibility scope of a persisted memory entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryScope {
+    Global,
+    Workspace,
+}
+
+/// Trust provenance recorded when a memory entry is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryProvenance {
+    User,
+    VerifiedTurn,
+    ExternalTainted,
+}
+
+/// Mutation kind reported by [`ServerEvent::MemoryChanged`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryChange {
+    Saved,
+    Approved,
+    Deleted,
+}
+
+/// Persisted memory entry returned to clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryEntry {
+    pub id: String,
+    pub scope: MemoryScope,
+    pub content: String,
+    pub provenance: MemoryProvenance,
+    pub approved: bool,
+    pub source_session_id: Option<String>,
+    pub updated_at: i64,
+}
+
+/// Aggregated usage totals for one backend/provider/model group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageRow {
+    pub backend: BackendKind,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub turns: u64,
+    pub incomplete_turns: u64,
+    pub input_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cost_micros: Option<u64>,
+}
+
 /// Commands sent from a client (TUI, GUI, CLI, or test harness) to `zeal-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -390,6 +457,43 @@ pub enum ClientCommand {
     UpdateSettings {
         raw_toml: String,
     },
+    CompactSession {
+        session_id: String,
+    },
+    PinContext {
+        session_id: String,
+        source: PinSource,
+    },
+    UnpinContext {
+        session_id: String,
+        pin_id: String,
+    },
+    SaveMemory {
+        session_id: String,
+        scope: MemoryScope,
+        content: String,
+    },
+    ApproveMemory {
+        session_id: String,
+        memory_id: String,
+    },
+    DeleteMemory {
+        session_id: String,
+        memory_id: String,
+    },
+    ListPins {
+        session_id: String,
+    },
+    ListMemories {
+        session_id: String,
+        #[serde(default)]
+        query: Option<String>,
+    },
+    GetUsage {
+        #[serde(default)]
+        session_id: Option<String>,
+        days: u32,
+    },
 }
 
 impl ClientCommand {
@@ -408,6 +512,12 @@ impl ClientCommand {
                 | Self::ApplyWorktreeHunks { .. }
                 | Self::RemoveWorktree { .. }
                 | Self::UpdateSettings { .. }
+                | Self::CompactSession { .. }
+                | Self::PinContext { .. }
+                | Self::UnpinContext { .. }
+                | Self::SaveMemory { .. }
+                | Self::ApproveMemory { .. }
+                | Self::DeleteMemory { .. }
         )
     }
 }
@@ -556,6 +666,31 @@ pub enum ServerEvent {
         applied_files: Vec<String>,
         applied_hunks: usize,
     },
+    ContextCompacted {
+        summary: String,
+        through_seq: u64,
+        tokens_before: u64,
+        tokens_after: u64,
+        automatic: bool,
+    },
+    ContextCompactionFailed {
+        reason: String,
+    },
+    PinnedContext {
+        session_id: String,
+        pins: Vec<PinnedItem>,
+    },
+    MemoryList {
+        memories: Vec<MemoryEntry>,
+    },
+    MemoryChanged {
+        change: MemoryChange,
+        memory: MemoryEntry,
+    },
+    UsageReport {
+        days: u32,
+        rows: Vec<UsageRow>,
+    },
 }
 
 #[cfg(test)]
@@ -564,7 +699,7 @@ mod tests {
 
     #[test]
     fn protocol_version_is_nonzero() {
-        assert_eq!(PROTOCOL_VERSION, 5);
+        assert_eq!(PROTOCOL_VERSION, 6);
     }
 
     #[test]

@@ -713,7 +713,7 @@ async fn native_agent_merges_consecutive_user_messages_and_aborts_sequential_bat
             },
         )
         .expect("u1");
-    store
+    let u2 = store
         .append_event(
             &s.id,
             None,
@@ -774,6 +774,7 @@ async fn native_agent_merges_consecutive_user_messages_and_aborts_sequential_bat
             project_config_trusted: true,
             after_tool: None,
             protected_globs: Vec::new(),
+            turn_seq: u2.seq,
         },
         ev_tx,
         on_perm,

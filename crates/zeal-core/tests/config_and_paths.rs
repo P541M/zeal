@@ -308,3 +308,86 @@ unknown_option = true
         "expected ConfigParse, got {err:?}"
     );
 }
+
+#[test]
+fn context_and_memory_defaults_and_overrides() {
+    let tmp = TempDir::new().expect("tempdir");
+    let missing = tmp.path().join("missing.toml");
+    let defaults = ZealConfig::load_or_default(&missing).expect("defaults");
+    assert!(defaults.context.auto_compact);
+    assert_eq!(defaults.context.budget_tokens, None);
+    assert_eq!(defaults.context.compact_at_percent, 80);
+    assert_eq!(defaults.context.keep_recent_turns, 3);
+    assert!(defaults.memory.enabled);
+    assert_eq!(defaults.memory.max_inject_chars, 2000);
+
+    let custom_path = tmp.path().join("ctx_mem.toml");
+    fs::write(
+        &custom_path,
+        r#"
+[context]
+auto_compact = false
+budget_tokens = 64000
+compact_at_percent = 70
+keep_recent_turns = 5
+
+[memory]
+enabled = false
+max_inject_chars = 1200
+"#,
+    )
+    .expect("write");
+    let custom = ZealConfig::load_or_default(&custom_path).expect("custom");
+    assert!(!custom.context.auto_compact);
+    assert_eq!(custom.context.budget_tokens, Some(64_000));
+    assert_eq!(custom.context.compact_at_percent, 70);
+    assert_eq!(custom.context.keep_recent_turns, 5);
+    assert!(!custom.memory.enabled);
+    assert_eq!(custom.memory.max_inject_chars, 1200);
+}
+
+#[test]
+fn project_cannot_set_context_or_memory() {
+    let state = TempDir::new().expect("state");
+    let repo = TempDir::new().expect("repo");
+    fs::create_dir_all(repo.path().join(".zeal")).expect("mkdir");
+    fs::write(
+        repo.path().join(".zeal").join("config.toml"),
+        r#"
+[context]
+auto_compact = false
+
+[memory]
+enabled = false
+"#,
+    )
+    .expect("write project config");
+
+    let store = zeal_core::EventStore::open(&state.path().join("zeal.db")).expect("store");
+    let ws = repo.path().to_string_lossy().into_owned();
+    let initial = zeal_core::WorkspaceTrust::evaluate_in(&store, &ws, None, Some(repo.path()));
+    let sha = initial
+        .bundle_sha256
+        .as_deref()
+        .expect("bundle hash")
+        .to_string();
+    let trusted = zeal_core::WorkspaceTrust::grant_in(&store, &ws, &sha, None, Some(repo.path()))
+        .expect("grant trust");
+
+    assert!(
+        trusted
+            .notices
+            .iter()
+            .any(|n| n.contains("[context]") && n.contains("is ignored")),
+        "expected [context] ignored notice, got: {:?}",
+        trusted.notices
+    );
+    assert!(
+        trusted
+            .notices
+            .iter()
+            .any(|n| n.contains("[memory]") && n.contains("is ignored")),
+        "expected [memory] ignored notice, got: {:?}",
+        trusted.notices
+    );
+}

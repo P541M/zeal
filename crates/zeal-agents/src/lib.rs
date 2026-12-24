@@ -73,6 +73,8 @@ pub struct BackendTurnRequest {
     /// Protected path globs from global and trusted project policy.
     /// External CLIs ignore it.
     pub protected_globs: Vec<String>,
+    /// Sequence number of the `UserMessage` event that started this turn.
+    pub turn_seq: u64,
 }
 
 type ToolResultFuture = Pin<Box<dyn Future<Output = Option<String>> + Send>>;
@@ -140,6 +142,16 @@ pub enum BackendEvent {
         reset_at_unix: Option<i64>,
         message: String,
     },
+    ContextCompacted {
+        summary: String,
+        through_seq: u64,
+        tokens_before: u64,
+        tokens_after: u64,
+        automatic: bool,
+    },
+    ContextCompactionFailed {
+        reason: String,
+    },
     TurnCompleted,
 }
 
@@ -167,4 +179,19 @@ pub trait AgentBackend: Send + Sync {
         on_spawn: Option<ChildPidCallback>,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>>;
+
+    /// Shortens the stored conversation. Default: `Unavailable`, "<kind> manages its own context".
+    fn compact<'a>(
+        &'a self,
+        _req: BackendTurnRequest,
+        _event_tx: mpsc::Sender<BackendEvent>,
+        _cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        let kind = self.kind().as_str();
+        Box::pin(async move {
+            Err(AgentError::Unavailable(format!(
+                "{kind} manages its own context"
+            )))
+        })
+    }
 }

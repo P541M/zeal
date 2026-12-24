@@ -807,6 +807,24 @@ impl TuiApp {
                     applied_files.join(", ")
                 ));
             }
+            ServerEvent::ContextCompacted {
+                tokens_before,
+                tokens_after,
+                ..
+            } => {
+                self.push_system(format!(
+                    "context compacted: about {} -> {} tokens",
+                    format_approx_tokens(tokens_before),
+                    format_approx_tokens(tokens_after)
+                ));
+            }
+            ServerEvent::ContextCompactionFailed { reason } => {
+                self.push_system(format!("context not compacted: {reason}"));
+            }
+            ServerEvent::PinnedContext { .. }
+            | ServerEvent::MemoryList { .. }
+            | ServerEvent::MemoryChanged { .. }
+            | ServerEvent::UsageReport { .. } => {}
         }
     }
 
@@ -1425,6 +1443,14 @@ fn truncate_single_line(s: &str, max_width: u16) -> String {
         trimmed
     } else {
         head
+    }
+}
+
+fn format_approx_tokens(tokens: u64) -> String {
+    if tokens >= 1_000 {
+        format!("{}k", (tokens.saturating_add(500)) / 1_000)
+    } else {
+        tokens.to_string()
     }
 }
 
