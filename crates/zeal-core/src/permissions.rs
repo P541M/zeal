@@ -147,6 +147,17 @@ impl PermissionBroker {
         }
     }
 
+    /// Returns the user's protected globs followed by those of `overlay`.
+    pub fn protected_globs<'a>(
+        &'a self,
+        overlay: &'a PolicyOverlay,
+    ) -> impl Iterator<Item = &'a String> {
+        self.config
+            .extra_protected_globs
+            .iter()
+            .chain(&overlay.extra_protected_globs)
+    }
+
     /// Clears all session-scoped allow grants for `session_id`.
     pub fn clear_session_grants(&self, session_id: &str) {
         if let Ok(mut grants) = self.session_grants.lock() {
@@ -507,10 +518,7 @@ impl PermissionBroker {
             .as_deref()
             .map(path_to_posix_lower)
             .unwrap_or_else(|| path_to_posix_lower(canonical_target));
-        self.config
-            .extra_protected_globs
-            .iter()
-            .chain(&overlay.extra_protected_globs)
+        self.protected_globs(overlay)
             .any(|glob| matches_protected_glob(glob, &rel))
     }
 }

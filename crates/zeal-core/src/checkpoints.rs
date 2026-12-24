@@ -1,0 +1,84 @@
+//! Checkpoint policy: which shadow repository serves a workspace, and who may use
+//! the workspace while it is being rewound.
+
+use crate::config::CheckpointConfig;
+use crate::trust::workspace_key;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{OwnedRwLockReadGuard, RwLock};
+use zeal_tools::sha256_hex;
+use zeal_workspace::{ShadowOptions, ShadowRepo, WorkspaceError, find_git};
+
+/// Held by a queued or running turn; blocks rewinding its workspace.
+pub(crate) type TurnGuard = OwnedRwLockReadGuard<()>;
+
+#[derive(Default)]
+struct WorkspaceSlot {
+    lock: Arc<RwLock<()>>,
+    repo: Mutex<Option<Arc<ShadowRepo>>>,
+}
+
+/// Opens shadow repositories on demand, one per canonical workspace path.
+pub(crate) struct CheckpointService {
+    config: CheckpointConfig,
+    state_dir: PathBuf,
+    slots: Mutex<HashMap<String, Arc<WorkspaceSlot>>>,
+}
+
+impl CheckpointService {
+    pub fn new(config: CheckpointConfig, state_dir: PathBuf) -> Self {
+        Self {
+            config,
+            state_dir,
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Registers a turn, or returns `None` while the workspace is being rewound.
+    pub fn try_begin_turn(&self, workspace_root: &str) -> Option<TurnGuard> {
+        let lock = Arc::clone(&self.slot(workspace_root).lock);
+        lock.try_read_owned().ok()
+    }
+
+    /// Returns the shadow repository of `workspace_root`, creating it on first use.
+    /// Failures are not cached, so installing git takes effect without a restart.
+    pub fn repo(&self, workspace_root: &str) -> Result<Arc<ShadowRepo>, WorkspaceError> {
+        let slot = self.slot(workspace_root);
+        let mut cached = slot.repo.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(repo) = cached.as_ref() {
+            return Ok(Arc::clone(repo));
+        }
+        let key = workspace_key(Path::new(workspace_root))
+            .map_err(|err| WorkspaceError::Unsupported(err.to_string()))?;
+        let root = PathBuf::from(&key);
+        let home = dirs::home_dir().and_then(|home| workspace_key(&home).ok());
+        if home.as_deref() == Some(key.as_str()) {
+            return Err(WorkspaceError::Unsupported(
+                "it is your home directory".to_string(),
+            ));
+        }
+        std::fs::create_dir_all(&self.state_dir).map_err(|source| WorkspaceError::Io {
+            path: self.state_dir.clone(),
+            source,
+        })?;
+        let state_dir = workspace_key(&self.state_dir)
+            .map_err(|err| WorkspaceError::Unsupported(err.to_string()))?;
+        let id: String = sha256_hex(key.as_bytes()).chars().take(32).collect();
+        let repo = Arc::new(ShadowRepo::open(ShadowOptions {
+            git: find_git(self.config.git_binary.as_deref(), &root)?,
+            workspace_root: root,
+            shadow_dir: Path::new(&state_dir).join("shadows").join(id),
+            max_file_bytes: self.config.max_file_mb.saturating_mul(1024 * 1024),
+        })?);
+        *cached = Some(Arc::clone(&repo));
+        Ok(repo)
+    }
+
+    fn slot(&self, workspace_root: &str) -> Arc<WorkspaceSlot> {
+        let key =
+            workspace_key(Path::new(workspace_root)).unwrap_or_else(|_| workspace_root.to_string());
+        let mut slots = self.slots.lock().unwrap_or_else(|err| err.into_inner());
+        Arc::clone(slots.entry(key).or_default())
+    }
+}

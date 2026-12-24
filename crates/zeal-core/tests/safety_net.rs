@@ -17,8 +17,8 @@ use zeal_agents::{
 };
 use zeal_core::{BackendRegistry, CommandOutcome, CoreEngine, EventStore, ZealConfig};
 use zeal_protocol::{
-    AutonomyMode, BackendKind, ClientCommand, EventEnvelope, ServerEvent, WorkspaceRef,
-    WorkspaceTrustState,
+    AutonomyMode, BackendKind, CheckpointKind, ClientCommand, EventEnvelope, ServerEvent,
+    WorkspaceRef, WorkspaceTrustState,
 };
 
 type Effect = Box<dyn Fn() + Send + Sync>;
@@ -27,6 +27,8 @@ type Effect = Box<dyn Fn() + Send + Sync>;
 enum Step {
     /// Asks for permission, then performs the effect if allowed.
     Tool(&'static str, serde_json::Value, Effect),
+    /// A shell command the CLI runs without asking Zeal.
+    UnpromptedShell(&'static str),
 }
 
 /// Agent backend that plays back scripted turns.
@@ -57,13 +59,26 @@ impl AgentBackend for FakeAgent {
                 .unwrap_or_default();
             for (idx, step) in steps.into_iter().enumerate() {
                 match step {
+                    Step::UnpromptedShell(command) => {
+                        let _ = event_tx
+                            .send(BackendEvent::ToolCallStarted {
+                                call_id: format!("call-{idx}"),
+                                tool_name: "Bash".to_string(),
+                                input_summary: command.to_string(),
+                            })
+                            .await;
+                    }
                     Step::Tool(name, input, effect) => {
                         let call_id = format!("call-{idx}");
+                        let input_summary = match input["command"].as_str() {
+                            Some(command) => command.to_string(),
+                            None => input.to_string(),
+                        };
                         let _ = event_tx
                             .send(BackendEvent::ToolCallStarted {
                                 call_id: call_id.clone(),
                                 tool_name: name.to_string(),
-                                input_summary: input.to_string(),
+                                input_summary,
                             })
                             .await;
                         let reply = on_permission(BackendPermissionQuery {
@@ -126,9 +141,9 @@ impl Harness {
             kind,
             turns: Mutex::new(turns.into()),
         }));
-        let engine = Arc::new(CoreEngine::with_shared_store(
-            store, config, state, registry, kind,
-        ));
+        let engine = Arc::new(
+            CoreEngine::with_shared_store(store, config, state, registry, kind).with_safety_net(),
+        );
         let rx = engine.subscribe_broadcast();
         let outcome = engine
             .handle_command(
@@ -248,6 +263,29 @@ fn edit(ws: &std::path::Path, rel: &'static str, content: &'static str) -> Step 
     )
 }
 
+/// An approved shell call that writes `content` to `rel`.
+fn shell(ws: &std::path::Path, command: &str, rel: &'static str, content: &'static str) -> Step {
+    let path = ws.join(rel);
+    Step::Tool(
+        "Bash",
+        json!({ "command": command }),
+        Box::new(move || fs::write(&path, content).expect("agent write")),
+    )
+}
+
+/// Kinds and summaries of the checkpoints announced in `events`.
+fn checkpoints(events: &[ServerEvent]) -> Vec<(CheckpointKind, String)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            ServerEvent::CheckpointCreated { checkpoint } => {
+                Some((checkpoint.kind, checkpoint.summary.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn workspace() -> (TempDir, PathBuf) {
     let dir = TempDir::new().expect("tempdir");
     let ws = dir.path().join("ws");
@@ -320,4 +358,109 @@ async fn trust_commands_require_a_privileged_caller() {
             "{outcome:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn turns_and_changed_files_before_shell_commands_are_checkpointed() {
+    let (dir, ws) = workspace();
+    let turns = vec![vec![
+        shell(&ws, "first", "a.txt", "1"),
+        shell(&ws, "second", "a.txt", "2"),
+        Step::UnpromptedShell("third"),
+        Step::UnpromptedShell("fourth"),
+    ]];
+    let mut h = Harness::in_dir(
+        dir,
+        ws,
+        ZealConfig::default(),
+        BackendKind::Claude,
+        AutonomyMode::Yolo,
+        turns,
+    )
+    .await;
+    let events = h.turn("do things\nsecond line").await;
+    assert_eq!(
+        checkpoints(&events),
+        [
+            (CheckpointKind::Turn, "do things".to_string()),
+            // Nothing changed before "first", so the turn checkpoint already covers it.
+            (CheckpointKind::PreShell, "second".to_string()),
+            // Commands the CLI runs without asking are covered by the tool event.
+            (CheckpointKind::PreShell, "third".to_string()),
+        ]
+    );
+}
+
+fn config_without_git(ws: &std::path::Path) -> ZealConfig {
+    let mut config = ZealConfig::default();
+    config.checkpoints.git_binary = Some(ws.join("missing").join("git.exe"));
+    config
+}
+
+#[tokio::test]
+async fn without_git_turns_continue_but_auto_approved_shell_asks() {
+    let (dir, ws) = workspace();
+    let turns = vec![vec![shell(&ws, "cargo test", "a.txt", "1")]];
+    let config = config_without_git(&ws);
+    let mut h = Harness::in_dir(
+        dir,
+        ws,
+        config,
+        BackendKind::Claude,
+        AutonomyMode::Yolo,
+        turns,
+    )
+    .await;
+    h.command(ClientCommand::SendMessage {
+        session_id: h.session_id.clone(),
+        content: "go".to_string(),
+    })
+    .await;
+    let events = h
+        .until(|e| matches!(e, ServerEvent::PermissionRequested { .. }))
+        .await;
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ServerEvent::CheckpointFailed {
+            kind: CheckpointKind::Turn,
+            ..
+        }
+    )));
+    let Some(ServerEvent::PermissionRequested {
+        request_id,
+        summary,
+        ..
+    }) = events.last()
+    else {
+        panic!("expected a prompt");
+    };
+    assert!(summary.contains("no checkpoint"), "{summary}");
+    h.command(ClientCommand::DenyPermission {
+        request_id: request_id.clone(),
+        reason: None,
+    })
+    .await;
+    h.until(|e| matches!(e, ServerEvent::AgentStateChanged { state } if state == "idle"))
+        .await;
+    assert!(!h.ws.join("a.txt").exists());
+}
+
+#[tokio::test]
+async fn disabled_checkpoints_leave_auto_approval_unchanged() {
+    let (dir, ws) = workspace();
+    let turns = vec![vec![shell(&ws, "cargo test", "a.txt", "1")]];
+    let mut config = config_without_git(&ws);
+    config.checkpoints.enabled = false;
+    let mut h = Harness::in_dir(
+        dir,
+        ws,
+        config,
+        BackendKind::Claude,
+        AutonomyMode::Yolo,
+        turns,
+    )
+    .await;
+    let events = h.turn("go").await;
+    assert_eq!(h.read("a.txt"), "1");
+    assert!(checkpoints(&events).is_empty());
 }

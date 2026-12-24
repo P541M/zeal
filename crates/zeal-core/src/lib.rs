@@ -1,6 +1,7 @@
 //! Core session state, event store, config, and orchestration engine for Zeal.
 
 pub mod acl;
+mod checkpoints;
 pub mod config;
 pub mod engine;
 pub mod hooks;
@@ -17,7 +18,8 @@ use thiserror::Error;
 
 pub use acl::{restrict_path_to_owner, write_owner_only_file};
 pub use config::{
-    CodexSettings, DaemonConfig, LlmConfig, LoggingConfig, PermissionsConfig, ZealConfig,
+    CheckpointConfig, CodexSettings, DaemonConfig, LlmConfig, LoggingConfig, PermissionsConfig,
+    ZealConfig,
 };
 pub use engine::{BackendRegistry, CommandOutcome, CoreEngine};
 pub use hooks::{Hook, HookSet, HookSource};

@@ -1,12 +1,16 @@
 use crate::CoreError;
+use crate::checkpoints::{CheckpointService, TurnGuard};
 use crate::config::ZealConfig;
 use crate::native_agent::NativeAgentBackend;
 use crate::permissions::{
     BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest, redact_secrets,
 };
-use crate::store::{EventStore, PermissionAuditRecord, SessionRecord, now_unix_secs};
+use crate::store::{
+    CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,
+    now_unix_secs,
+};
 use crate::trust::{ProjectPolicy, WorkspaceTrust};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
@@ -20,9 +24,10 @@ use zeal_agents::{
 };
 use zeal_llm::SecretStore;
 use zeal_protocol::{
-    AutonomyMode, BackendKind, ClientCommand, EventEnvelope, PermissionDecision, PermissionScope,
-    ServerEvent, SessionSummary, WorkspaceRef,
+    AutonomyMode, BackendKind, CheckpointKind, ClientCommand, EventEnvelope, PermissionDecision,
+    PermissionScope, ServerEvent, SessionSummary, WorkspaceRef,
 };
+use zeal_workspace::{Snapshot, WorkspaceError};
 
 /// Default capacity of the live event broadcast channel.
 const BROADCAST_CAPACITY: usize = 1024;
@@ -126,9 +131,101 @@ struct EngineShared {
     pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
     child_pid_hook: Arc<std::sync::Mutex<Option<ChildPidCallback>>>,
     child_pid_exit_hook: Arc<std::sync::Mutex<Option<ChildPidCallback>>>,
+    checkpoints: Option<Arc<CheckpointService>>,
 }
 
 impl EngineShared {
+    /// Runs a store operation that appends an event, then broadcasts that event.
+    /// `None` means the operation decided not to record anything.
+    async fn commit<T, F>(&self, op: F) -> Result<Option<T>, CoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&EventStore) -> Result<Option<(T, EventEnvelope)>, CoreError> + Send + 'static,
+    {
+        let _guard = self.write_lock.lock().await;
+        let store = Arc::clone(&self.store);
+        let Some((value, envelope)) = blocking(move || op(&store)).await? else {
+            return Ok(None);
+        };
+        let _ = self.tx.send(envelope);
+        Ok(Some(value))
+    }
+
+    /// Snapshots the workspace and records a checkpoint.
+    ///
+    /// A `PreShell` checkpoint is not recorded if no file changed since the latest
+    /// checkpoint, because rewinding to that one restores the same files.
+    async fn take_checkpoint(
+        &self,
+        service: &Arc<CheckpointService>,
+        request: CheckpointRequest,
+    ) -> Result<(Snapshot, Option<CheckpointRecord>), String> {
+        let service = Arc::clone(service);
+        let CheckpointRequest {
+            session_id,
+            workspace_root,
+            turn_seq,
+            kind,
+            summary,
+            protected_globs,
+        } = request;
+        let message = format!("zeal {kind:?} checkpoint");
+        let snapshot_task = tokio::task::spawn_blocking(move || {
+            let repo = service.repo(&workspace_root)?;
+            let snapshot = repo.snapshot(&message, &protected_globs)?;
+            Ok::<_, WorkspaceError>((snapshot, repo.shadow_dir().to_string_lossy().into_owned()))
+        });
+        let (snapshot, shadow_repo_path) = snapshot_task
+            .await
+            .map_err(|err| format!("checkpoint task failed: {err}"))?
+            .map_err(|err| err.to_string())?;
+
+        let recorded = snapshot.clone();
+        let record = self
+            .commit(move |store| {
+                if kind == CheckpointKind::PreShell
+                    && store
+                        .list_checkpoints(&session_id)?
+                        .first()
+                        .is_some_and(|latest| latest.tree_oid == recorded.tree_oid)
+                {
+                    return Ok(None);
+                }
+                store
+                    .insert_checkpoint(&NewCheckpoint {
+                        session_id: &session_id,
+                        turn_seq,
+                        kind,
+                        shadow_repo_path: &shadow_repo_path,
+                        shadow_commit_oid: &recorded.commit_oid,
+                        tree_oid: &recorded.tree_oid,
+                        skipped_files: u32::try_from(recorded.skipped.len()).unwrap_or(u32::MAX),
+                        summary: &summary,
+                    })
+                    .map(Some)
+            })
+            .await
+            .map_err(|err| err.to_string())?;
+        Ok((snapshot, record))
+    }
+
+    /// Takes the checkpoint before a shell command. Returns the reason if there is
+    /// no checkpoint, after reporting it to clients.
+    async fn checkpoint_before_shell(&self, scope: &TurnScope, command: &str) -> Option<String> {
+        let service = self.checkpoints.as_ref()?;
+        let request = scope.checkpoint(CheckpointKind::PreShell, one_line(command));
+        let reason = self.take_checkpoint(service, request).await.err()?;
+        self.emit(
+            &scope.session_id,
+            ServerEvent::CheckpointFailed {
+                kind: CheckpointKind::PreShell,
+                reason: reason.clone(),
+            },
+        )
+        .await;
+        Some(reason)
+    }
+
     /// Persists and broadcasts `event`. A storage failure is logged, not returned,
     /// because a turn must still finish and release its resources.
     async fn emit(&self, session_id: &str, event: ServerEvent) {
@@ -151,6 +248,25 @@ where
         .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))?
 }
 
+/// First line of `text`, short enough for a list entry.
+fn one_line(text: &str) -> String {
+    let line = text.trim().lines().next().unwrap_or("").trim();
+    if line.chars().count() <= 80 {
+        return line.to_string();
+    }
+    let head: String = line.chars().take(79).collect();
+    format!("{head}…")
+}
+
+struct CheckpointRequest {
+    session_id: String,
+    workspace_root: String,
+    turn_seq: u64,
+    kind: CheckpointKind,
+    summary: String,
+    protected_globs: Vec<String>,
+}
+
 /// Fixed facts about the running turn that permission decisions depend on.
 struct TurnScope {
     session_id: String,
@@ -159,11 +275,35 @@ struct TurnScope {
     autonomy_mode: AutonomyMode,
     /// Parsed once at turn start, so edits to `.zeal/` never affect a running turn.
     policy: ProjectPolicy,
+    /// Sequence number of the user message that started the turn.
+    turn_seq: u64,
+    /// User and project globs that must not enter a checkpoint.
+    protected_globs: Vec<String>,
+    /// Shell commands that already passed through the permission callback. The lock
+    /// is held while snapshotting, so the late fallback for commands an external
+    /// CLI runs without asking can never record a state from after a command.
+    prompted_commands: Mutex<HashSet<String>>,
+}
+
+impl TurnScope {
+    fn checkpoint(&self, kind: CheckpointKind, summary: String) -> CheckpointRequest {
+        CheckpointRequest {
+            session_id: self.session_id.clone(),
+            workspace_root: self.workspace_root.to_string_lossy().into_owned(),
+            turn_seq: self.turn_seq,
+            kind,
+            summary,
+            protected_globs: self.protected_globs.clone(),
+        }
+    }
 }
 
 struct QueuedTurn {
     content: String,
     backend: Arc<dyn AgentBackend>,
+    user_seq: u64,
+    /// Keeps the workspace from being rewound until the turn ends.
+    workspace_guard: Option<TurnGuard>,
 }
 
 struct SessionTurnState {
@@ -263,6 +403,8 @@ pub struct CoreEngine {
     write_lock: Arc<Mutex<()>>,
     tx: broadcast::Sender<EventEnvelope>,
     config: ZealConfig,
+    state_dir: PathBuf,
+    checkpoints: Option<Arc<CheckpointService>>,
     broker: Arc<PermissionBroker>,
     backends: Arc<BackendRegistry>,
     default_backend: BackendKind,
@@ -317,12 +459,17 @@ impl CoreEngine {
         default_backend: BackendKind,
     ) -> Self {
         let (tx, _rx) = broadcast::channel(BROADCAST_CAPACITY);
-        let broker = Arc::new(PermissionBroker::new(config.permissions.clone(), state_dir));
+        let broker = Arc::new(PermissionBroker::new(
+            config.permissions.clone(),
+            state_dir.clone(),
+        ));
         Self {
             store,
             write_lock: Arc::new(Mutex::new(())),
             tx,
             config,
+            state_dir,
+            checkpoints: None,
             broker,
             backends: Arc::new(backends),
             default_backend,
@@ -331,6 +478,21 @@ impl CoreEngine {
             session_turns: Arc::new(Mutex::new(HashMap::new())),
             pending_permissions: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Enables checkpoints and rewind, as configured by `[checkpoints]`.
+    ///
+    /// The `zeal` binary always calls this. Engines built without it take no
+    /// snapshots, which keeps unrelated tests independent of git.
+    #[must_use]
+    pub fn with_safety_net(mut self) -> Self {
+        if self.config.checkpoints.enabled {
+            self.checkpoints = Some(Arc::new(CheckpointService::new(
+                self.config.checkpoints.clone(),
+                self.state_dir.clone(),
+            )));
+        }
+        self
     }
 
     /// Installs a callback invoked immediately whenever a backend spawns a child
@@ -487,8 +649,23 @@ impl CoreEngine {
                     });
                 };
 
+                let workspace_guard = match &self.checkpoints {
+                    Some(service) => {
+                        let service = Arc::clone(service);
+                        let root = session.workspace_root.clone();
+                        let guard = blocking(move || Ok(service.try_begin_turn(&root))).await?;
+                        if guard.is_none() {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: "this workspace is being rewound; try again".to_string(),
+                            });
+                        }
+                        guard
+                    }
+                    None => None,
+                };
+
                 // Persist UserMessage synchronously before enqueuing the turn.
-                persist_and_broadcast(
+                let user_event = persist_and_broadcast(
                     &self.store,
                     &self.write_lock,
                     &self.tx,
@@ -501,7 +678,12 @@ impl CoreEngine {
 
                 let queue_tx = self.ensure_session_worker(&session_id).await;
                 queue_tx
-                    .send(QueuedTurn { content, backend })
+                    .send(QueuedTurn {
+                        content,
+                        backend,
+                        user_seq: user_event.seq,
+                        workspace_guard,
+                    })
                     .map_err(|_| {
                         CoreError::Internal("session turn worker closed unexpectedly".to_string())
                     })?;
@@ -725,6 +907,7 @@ impl CoreEngine {
             pending_permissions: Arc::clone(&self.pending_permissions),
             child_pid_hook: Arc::clone(&self.child_pid_hook),
             child_pid_exit_hook: Arc::clone(&self.child_pid_exit_hook),
+            checkpoints: self.checkpoints.clone(),
         }
     }
 
@@ -812,15 +995,39 @@ async fn run_single_turn(
         shared.emit(sid_task, trust.to_event(false)).await;
     }
 
-    let (ev_tx, mut ev_rx) = mpsc::channel::<BackendEvent>(TURN_EVENT_CAPACITY);
     let workspace_root = PathBuf::from(&latest.workspace_root);
     let scope = Arc::new(TurnScope {
         session_id: sid_task.to_string(),
         workspace_root: workspace_root.clone(),
         backend_name: latest.active_backend.as_str().to_string(),
         autonomy_mode: latest.autonomy_mode,
+        protected_globs: shared
+            .broker
+            .protected_globs(&trust.policy.overlay)
+            .cloned()
+            .collect(),
         policy: trust.policy,
+        turn_seq: queued.user_seq,
+        prompted_commands: Mutex::new(HashSet::new()),
     });
+
+    if let Some(service) = &shared.checkpoints {
+        let request = scope.checkpoint(CheckpointKind::Turn, one_line(&queued.content));
+        if let Err(reason) = shared.take_checkpoint(service, request).await {
+            // Losing the ability to rewind must not stop the user from working.
+            shared
+                .emit(
+                    sid_task,
+                    ServerEvent::CheckpointFailed {
+                        kind: CheckpointKind::Turn,
+                        reason,
+                    },
+                )
+                .await;
+        }
+    }
+
+    let (ev_tx, mut ev_rx) = mpsc::channel::<BackendEvent>(TURN_EVENT_CAPACITY);
 
     let cleanup_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -867,6 +1074,7 @@ async fn run_single_turn(
     let forward = shared.clone();
     let forward_sid = sid_task.to_string();
     let forward_backend = latest.active_backend;
+    let forward_scope = Arc::clone(&scope);
     let forward_task = tokio::spawn(async move {
         let mut saw_completed = false;
         while let Some(ev) = ev_rx.recv().await {
@@ -894,6 +1102,21 @@ async fn run_single_turn(
                     tool_name,
                     input_summary,
                 } => {
+                    let (action, _, _) = PermissionBroker::classify_tool(
+                        &tool_name,
+                        &serde_json::Value::Null,
+                        &forward_scope.workspace_root,
+                    );
+                    // External CLIs run some commands without asking. The native agent
+                    // always asks first.
+                    if action == ToolActionKind::Shell && forward_backend != BackendKind::Native {
+                        let prompted = forward_scope.prompted_commands.lock().await;
+                        if !prompted.contains(&command_key(&input_summary)) {
+                            forward
+                                .checkpoint_before_shell(&forward_scope, &input_summary)
+                                .await;
+                        }
+                    }
                     forward
                         .emit(
                             &forward_sid,
@@ -1026,6 +1249,8 @@ async fn run_single_turn(
         }
     }
 
+    // Release the workspace first, so a client that sees `idle` can rewind at once.
+    drop(queued.workspace_guard);
     shared
         .emit(
             sid_task,
@@ -1054,6 +1279,44 @@ async fn persist_and_broadcast(
     Ok(envelope)
 }
 
+/// Turns an automatic approval into a prompt when the command cannot be undone.
+fn require_approval_without_checkpoint(
+    verdict: BrokerVerdict,
+    command: &str,
+    reason: &str,
+) -> BrokerVerdict {
+    let (summary, detail, rule_matched) = match verdict {
+        BrokerVerdict::Allow { rule_matched } => (
+            format!("Run: {}", redact_secrets(&one_line(command))),
+            redact_secrets(command),
+            rule_matched,
+        ),
+        BrokerVerdict::Ask {
+            summary,
+            detail,
+            rule_matched,
+        } => (summary, detail, rule_matched),
+        deny @ BrokerVerdict::Deny { .. } => return deny,
+    };
+    BrokerVerdict::Ask {
+        summary: format!("[no checkpoint: {reason}] {summary}"),
+        detail,
+        rule_matched: format!("checkpoint_failed:{rule_matched}"),
+    }
+}
+
+/// Identifies a shell command across the permission query, which has the full text,
+/// and the tool event, which has only its truncated first line.
+fn command_key(command: &str) -> String {
+    command
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(100)
+        .collect()
+}
+
 async fn evaluate_and_await_permission(
     shared: EngineShared,
     scope: Arc<TurnScope>,
@@ -1068,7 +1331,7 @@ async fn evaluate_and_await_permission(
         broker,
         pending_permissions,
         ..
-    } = shared;
+    } = shared.clone();
     let session_id = scope.session_id.clone();
     let backend_name = scope.backend_name.clone();
     let (action, target_paths, command) =
@@ -1085,12 +1348,24 @@ async fn evaluate_and_await_permission(
         raw_args_json: raw_args_json.clone(),
     };
 
-    match broker.evaluate_with_overlay(
+    let mut verdict = broker.evaluate_with_overlay(
         scope.autonomy_mode,
         &scope.workspace_root,
         &perm_req,
         &scope.policy.overlay,
-    ) {
+    );
+    let shell_command = (action == ToolActionKind::Shell
+        && !matches!(verdict, BrokerVerdict::Deny { .. }))
+    .then(|| perm_req.command.clone().unwrap_or_default());
+    if let Some(command) = &shell_command {
+        let mut prompted = scope.prompted_commands.lock().await;
+        prompted.insert(command_key(command));
+        if let Some(reason) = shared.checkpoint_before_shell(&scope, command).await {
+            verdict = require_approval_without_checkpoint(verdict, command, &reason);
+        }
+    }
+
+    match verdict {
         BrokerVerdict::Allow { rule_matched } => {
             record_audit(
                 &store,
@@ -1197,6 +1472,13 @@ async fn evaluate_and_await_permission(
             };
 
             guard.completed = true;
+
+            // Files may have changed while the prompt was open.
+            if decision != PermissionDecision::Deny
+                && let Some(command) = &shell_command
+            {
+                shared.checkpoint_before_shell(&scope, command).await;
+            }
 
             record_audit(
                 &store,
