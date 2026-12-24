@@ -127,14 +127,18 @@ Claude Code and Codex read configuration from the repository themselves. Started
 | `.claude/settings.local.json`, not tracked by Git | Hooks run, and `permissions.allow` lets a shell command run with no request to the broker |
 | `.mcp.json`, in the workspace or any parent directory | The server process starts |
 | `.claude/commands/*.md`, in the workspace or a parent directory | Inline shell runs when a prompt starts with the command |
+| `.claude/agents/*.md` | An agent with `permissionMode: acceptEdits` writes files with no request to the broker |
+| `.claude/skills/*/SKILL.md` | Using the skill asks the broker. After approval, the tools in its `allowed-tools` run with no further request |
 | `.codex/config.toml`, user default or `workspace-write` sandbox | Ignored |
 | `.codex/config.toml`, user default `danger-full-access` | `thread/start` stores the project as trusted in the user's Codex configuration, and its MCP server starts |
 | `.codex/config.toml`, project already trusted in Codex | Its MCP server starts, and its `sandbox_mode` applies |
 
-- **Covered files:** `.claude/settings.json` and `.claude/settings.local.json` in the workspace; `.claude/commands/**/*.md`, `.claude/skills/**/SKILL.md`, `.codex/config.toml`, `.codex/hooks.json`, and `.codex/rules/**` in the workspace and its parents up to the enclosing Git root; `.mcp.json` in the workspace and every parent. The user's own `~/.claude` and `~/.codex` are not repository content. All of them belong to the one bundle hash.
-- **While restricted**, Claude Code starts with `--setting-sources user --strict-mcp-config`, and Codex with a `trust_level = "untrusted"` override for the workspace. With these, nothing in the table took effect. Project instructions for Claude Code and MCP servers from the user's configuration are not loaded either.
+- **Covered files:** `.claude/settings.json` and `.claude/settings.local.json` in the workspace; `.claude/commands/**/*.md`, `.claude/agents/**/*.md`, `.claude/skills/**/SKILL.md`, `.codex/config.toml`, `.codex/hooks.json`, and `.codex/rules/**` in the workspace and its parents up to the enclosing Git root; `.mcp.json` in the workspace and every parent. The user's own `~/.claude` and `~/.codex` are not repository content. All of them belong to the one bundle hash. Links that stay inside the repository are followed and their targets hashed; a link that leaves it, or a loop, makes the configuration `Invalid`. A plain file where a directory is expected has no effect in the CLIs and is ignored.
+- **While restricted**, Claude Code starts with `--setting-sources user --strict-mcp-config`, and Codex with a `trust_level = "untrusted"` override for the workspace, the enclosing Git root, and every directory between them. With these, nothing in the table took effect. Project instructions for Claude Code and MCP servers from the user's configuration are not loaded either.
 - **Codex always** gets `sandbox: "read-only"`. It then asks the broker for everything beyond reading (D6), cannot store trust by itself, and neither the user's nor the repository's `sandbox_mode` can skip the broker.
-- **Remaining risk:** the CLI reads the files after Zeal has hashed them, so a change in between is caught only at the next turn. As with hooks (§6.4), programs and scripts that the files name are not covered. Other CLI versions may read further files.
+- **Within a turn**, trust is evaluated again before each restart of the CLI by the `on_stop` gate. If the content is no longer what was trusted, the CLI starts restricted. `.codex/` is a protected control directory like `.claude/`.
+- **Skills in subdirectories** of the workspace, such as `apps/web/.claude/skills`, are not covered, because finding them needs a scan of the whole tree before every turn. They did not load in our test, although Claude Code documents that they can. Using any skill asks the broker in every mode, and the request says that the skill may run its pre-approved tools without asking again.
+- **Remaining risk:** the CLI reads the files after Zeal has hashed them, so a change in the moment between is missed. As with hooks (§6.4), programs and scripts that the files name are not covered. Other CLI versions may read further files.
 
 ---
 
@@ -144,13 +148,16 @@ Claude Code and Codex read configuration from the repository themselves. Started
 
 | Files | Behaviour |
 | :--- | :--- |
-| Tracked and untracked files | Covered. A rewind deletes files created after the checkpoint |
+| Tracked and untracked files | Covered. A rewind deletes files created after the checkpoint, but only if the checkpoint would have covered them |
 | Ignored files (`.gitignore`, `.zealignore`) | Not covered, never touched. The user's global ignore file and `.git/info/exclude` are not consulted |
 | `node_modules`, `target`, `.venv`, and similar | Not covered, unless a `.gitignore` re-includes them |
 | `.env*`, keys, credential files, `extra_protected_globs`, `.git/`, `.zeal/` | Never stored, never touched |
 | Files over `max_file_mb`, unreadable files, links on Windows | Not covered, counted in the checkpoint, never touched |
 | Nested repositories, submodules, and worktrees inside the workspace | Not covered, never touched |
 
+- **Absent from a checkpoint does not mean created later.** A checkpoint also records the paths it skipped and the protected globs in force. A rewind never deletes a path that the target skipped, that matches the target's globs or the current ones, or that the ignore files stored in the target ignore. Such a path is reported as skipped. A new checkpoint is recorded if any of this differs from the latest one, even if no file changed.
+- While a workspace is restricted, the project's `extra_protected_globs` are not in force. Checkpoints then keep using the globs of the previous checkpoint as well, so protected content does not enter the shadow repository because a configuration changed.
+- A file that is in the target, matches a protected glob only now, and does not exist is created again. This cannot overwrite anything, and lets an undo bring back what a rewind deleted. Built-in credential patterns are never restored.
 - A workspace does not have to be a Git repository. Drive roots, the home directory, and a workspace that contains Zeal's state directory are refused.
 - If the workspace itself is a Git worktree or submodule it works like any other. Its `.git` file is excluded.
 - A checkpoint with more than 50,000 changed files or 2 GiB of changes fails, with advice to ignore build output.
@@ -175,15 +182,15 @@ Git may be missing, too old, or time out after 120 s; or the changes may be too 
 ### 5.4 Rewind sequence
 1. **Claim the workspace.** Refused if any session of this daemon has a turn queued or running in the same workspace. New turns are rejected until the rewind ends. A rewind never cancels a turn by itself.
 2. **Safety checkpoint** of the current files, including the user's own edits. It is recorded before any file changes, so it is available even after a crash.
-3. **Restore files.** Both versions are written outside the workspace. Then locked files (Windows) and files changed since the safety checkpoint are looked for; either aborts with nothing changed. Then files are replaced. If a write fails, every file is put back.
+3. **Restore files.** Both versions are written outside the workspace. Then locked files (Windows) and files changed since the safety checkpoint are looked for; either aborts with nothing changed. Then files are replaced. A file that is new to the workspace is created only if nothing exists at its path by then; otherwise the rewind stops. If a write fails, every file this rewind changed is put back, and nothing else is touched.
 4. **Restore the conversation.** One database transaction marks the later events as superseded and records `CheckpointRestored`. If it fails, the files are put back.
 
 A path is changed only if the safety checkpoint holds its current content. Otherwise it is left alone and listed as skipped, for example an ignored file that is in the way of a restored one. No rewind can destroy content that cannot be brought back.
 
 ### 5.5 Conversation
-- Superseded events stay in the database and are hidden from replay, history, and the checkpoint list. Restoring the safety checkpoint reveals them again. Mode and backend changes are not undone.
+- Superseded events stay in the database and are hidden from replay, history, and the checkpoint list. Each rewind records which events it hid and which it revealed. Restoring its safety checkpoint reverses exactly that, so any chain of rewinds and undos leads back to the same conversation. Mode and backend changes are not undone.
 - **Native:** history is rebuilt from the live events, so the rewind is exact.
-- **Claude Code, Codex:** the next turn starts a new CLI session. Its first prompt contains the remaining conversation: the last 24,000 characters, redacted. It is a transcript, not a generated summary, so it needs no extra model call and cannot invent anything. Undoing the rewind resumes the original CLI session.
+- **Claude Code, Codex:** the next turn starts a new CLI session. Its first prompt contains the remaining conversation: the last 24,000 characters, redacted. It is a transcript, not a generated summary, so it needs no extra model call and cannot invent anything. Undoing the rewind resumes the original CLI session, if the session still uses the same backend. Otherwise the next turn starts a new CLI session with a transcript.
 - Rewinding to a turn removes its message. Rewinding to a shell command keeps the turn up to that command.
 
 ### 5.6 Windows and Git details
@@ -193,6 +200,7 @@ A path is changed only if the safety checkpoint holds its current content. Other
 | `core.autocrlf`, `.gitattributes` | No effect; files come back byte for byte |
 | Long paths | `core.longpaths=true` in the shadow repository; canonical paths elsewhere |
 | Junctions and directory symlinks | Not followed. Git itself would follow junctions |
+| Ignore rules | Matched without regard to case on Windows, as Git for Windows does |
 | Case-only renames | Recorded and restored with the right spelling |
 | Read-only files | Replaced; virus-scanner locks are retried briefly |
 | Another process holds a file open | Nothing changes, the error names the files |
@@ -231,11 +239,12 @@ Global hooks run first. A project can add hooks but cannot remove or replace glo
 | :--- | :--- | :--- | :--- |
 | **Runs** | After the broker, for calls it did not deny, before the user is asked | After each successful edit | When the agent has finished, if the turn used a tool that can change something and is not in Plan mode |
 | **Success (exit code 0)** | No objection. The broker's verdict stands, so a prompt is still a prompt | Shown | The turn completes |
-| **Failure** (other exit code, timeout, cannot start) | The call is denied. The agent gets the output, the audit log records `hook:<name>` | Shown; the edit stays. Native sees it in the tool result. For Claude Code and Codex it is added to the feedback of a failing `on_stop` hook | The output goes back to the agent as the next prompt of the same turn |
+| **Failure** (other exit code, timeout, cannot start) | The call is denied. The agent gets the output, the audit log records `hook:<name>` | Shown; the edit stays. Native sees it in the tool result. For Claude Code and Codex it is added once to the feedback of the next failing `on_stop` hook | The output goes back to the agent as the next prompt of the same turn |
 | **Timeout** (default / maximum) | 30 s / 120 s | 60 s / 600 s | 600 s / 3600 s |
 
 - `TurnCompleted` is sent only after all `on_stop` hooks pass.
 - **The gate always ends.** One counter covers all `on_stop` failures of a turn. When it reaches the failing hook's `max_attempts` (default 3, maximum 10), the turn ends with an error and `zeal run` exits with an error code. Cancelling stops the hook and the turn.
+- A tool counts as `shell` if it is a known shell tool of any backend, including Claude Code's `PowerShell` and `Monitor`, or an unknown tool whose input has a `command` string.
 - `pre_tool` cannot block actions that an external CLI performs without asking (§5.2). To enforce a rule on those, check it in `on_stop`.
 
 ### 6.3 Execution
@@ -243,7 +252,7 @@ Global hooks run first. A project can add hooks but cannot remove or replace glo
 - The working directory is the workspace root. Stdin receives one JSON object: `event`, `session_id`, `workspace_root`, and for tool hooks `tool_name` and `tool_input`. For external CLIs, `post_edit` receives only a summary as `tool_input`, because their tool events contain no more.
 - `ZEAL_*` variables are removed, and the process is registered as a daemon child before it receives input (D18).
 - The whole process tree is killed at the timeout, on cancel, and when the hook exits (Job Object on Windows, process group elsewhere).
-- The last 16 KiB of combined output are kept and redacted.
+- The output is redacted, then the last 16 KiB of it are kept. All text that Zeal stores or sends is redacted before it is shortened, including Git errors and trust notices.
 - An invalid global `hooks.toml` stops the turn before the agent starts. Skipping it would silently remove a guard.
 
 ### 6.4 Limits
