@@ -841,3 +841,78 @@ fn only_workspace_tools_do_not_taint() {
     ];
     assert!(!history_is_tainted(&clean_events, Path::new(root)));
 }
+
+#[test]
+fn queued_message_during_earlier_turn_is_not_duplicated_or_misplaced() {
+    // Turn 2 was queued at seq 3 while Turn 1 was still streaming.
+    let events = vec![
+        user_msg(1, "turn 1"),
+        token_delta(2, "reply 1 part a"),
+        user_msg(3, "queued turn 2"),
+        token_delta(4, " reply 1 part b"),
+        turn_done(5),
+    ];
+
+    let conv = build_conversation(&events, 3, "queued turn 2");
+    assert_well_formed(&conv.messages);
+    let texts: Vec<String> = conv.messages.iter().map(msg_text).collect();
+    assert_eq!(
+        texts,
+        ["turn 1", "reply 1 part a reply 1 part b", "queued turn 2"]
+    );
+    assert_eq!(conv.turn_start, 2);
+
+    // Also when queued before Turn 1 produced any tokens.
+    let events_early = vec![
+        user_msg(1, "turn 1"),
+        user_msg(2, "queued turn 2"),
+        token_delta(3, "reply 1"),
+        turn_done(4),
+    ];
+    let conv_early = build_conversation(&events_early, 2, "queued turn 2");
+    assert_well_formed(&conv_early.messages);
+    let texts_early: Vec<String> = conv_early.messages.iter().map(msg_text).collect();
+    assert_eq!(texts_early, ["turn 1", "reply 1", "queued turn 2"]);
+    assert_eq!(conv_early.turn_start, 2);
+}
+
+#[test]
+fn tainted_search_memory_result_persists_across_compaction() {
+    let ws = TempDir::new().expect("ws");
+    let root = ws.path();
+
+    let events = vec![
+        user_msg(1, "check memory"),
+        tool_started(2, "c-mem", "search_memory", "deploy"),
+        env(
+            3,
+            ServerEvent::ToolCallCompleted {
+                call_id: "c-mem".to_string(),
+                is_error: false,
+                summary: format!(
+                    "Found 1 memories {}:",
+                    zeal_core::context::TAINTED_MEMORY_RESULT_MARKER
+                ),
+            },
+        ),
+        turn_done(4),
+        compacted(5, 4, "checked memory"),
+    ];
+    assert!(history_is_tainted(&events, root));
+
+    // A clean search_memory result does not taint.
+    let clean_events = vec![
+        user_msg(1, "check memory"),
+        tool_started(2, "c-mem", "search_memory", "deploy"),
+        env(
+            3,
+            ServerEvent::ToolCallCompleted {
+                call_id: "c-mem".to_string(),
+                is_error: false,
+                summary: "Found 1 memories:".to_string(),
+            },
+        ),
+        turn_done(4),
+    ];
+    assert!(!history_is_tainted(&clean_events, root));
+}

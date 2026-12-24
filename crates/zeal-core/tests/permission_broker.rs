@@ -836,3 +836,173 @@ fn symbol_tools_are_read_only() {
         BrokerVerdict::Ask { ref rule_matched, .. } if rule_matched == "protected_secret_path"
     ));
 }
+
+fn native_save_memory_request(session_id: &str, raw_args_json: &str) -> ToolPermissionRequest {
+    ToolPermissionRequest {
+        session_id: session_id.to_string(),
+        agent_id: None,
+        backend: "native".to_string(),
+        tool_name: "save_memory".to_string(),
+        action: ToolActionKind::External,
+        target_paths: Vec::new(),
+        command: None,
+        raw_args_json: raw_args_json.to_string(),
+    }
+}
+
+#[test]
+fn global_memory_always_asks() {
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+
+    let cases = [
+        json!({ "scope": "global", "content": "Always run cargo fmt" }).to_string(),
+        json!({ "content": "Missing scope" }).to_string(),
+        json!({ "scope": "workspce", "content": "Misspelled scope" }).to_string(),
+        json!({ "scope": 123, "content": "Numeric scope" }).to_string(),
+    ];
+
+    for args in &cases {
+        let req = native_save_memory_request("s-mem", args);
+
+        for mode in [
+            AutonomyMode::Supervised,
+            AutonomyMode::AutoWorkspace,
+            AutonomyMode::Yolo,
+        ] {
+            let before = broker.evaluate(mode, ws.path(), &req);
+            assert!(
+                matches!(
+                    before,
+                    BrokerVerdict::Ask { ref rule_matched, .. }
+                        if rule_matched == "memory:global_requires_approval"
+                ),
+                "expected Ask before session grant in {mode:?} for {args}, got {before:?}"
+            );
+
+            broker.grant_session_allow("s-mem", "save_memory", ToolActionKind::External);
+
+            let after = broker.evaluate(mode, ws.path(), &req);
+            assert!(
+                matches!(
+                    after,
+                    BrokerVerdict::Ask { ref rule_matched, .. }
+                        if rule_matched == "memory:global_requires_approval"
+                ),
+                "expected Ask after session grant in {mode:?} for {args}, got {after:?}"
+            );
+        }
+
+        let plan_verdict = broker.evaluate(AutonomyMode::Plan, ws.path(), &req);
+        assert!(
+            matches!(
+                plan_verdict,
+                BrokerVerdict::Deny { ref rule_matched, .. } if rule_matched == "memory:plan"
+            ),
+            "expected Deny in Plan mode for {args}, got {plan_verdict:?}"
+        );
+
+        let clamped_verdict = broker.evaluate_with_overlay(
+            AutonomyMode::Yolo,
+            ws.path(),
+            &req,
+            &PolicyOverlay::read_only(),
+        );
+        assert!(
+            matches!(
+                clamped_verdict,
+                BrokerVerdict::Deny { ref rule_matched, .. } if rule_matched == "memory:plan"
+            ),
+            "expected Deny when overlay clamps to Plan for {args}, got {clamped_verdict:?}"
+        );
+    }
+
+    // Invalid content (empty / too long) is denied with the normalization error.
+    let empty_req = native_save_memory_request(
+        "s-mem",
+        &json!({ "scope": "global", "content": "   " }).to_string(),
+    );
+    assert!(matches!(
+        broker.evaluate(AutonomyMode::Yolo, ws.path(), &empty_req),
+        BrokerVerdict::Deny { .. }
+    ));
+}
+
+#[test]
+fn workspace_memory_is_allowed_outside_plan() {
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+
+    let (search_action, _, _) =
+        PermissionBroker::classify_tool("search_memory", &json!({ "query": "cargo" }), ws.path());
+    assert_eq!(search_action, ToolActionKind::Search);
+
+    let req = native_save_memory_request(
+        "s-ws",
+        &json!({ "scope": "workspace", "content": "Use cargo test -j 4" }).to_string(),
+    );
+    for mode in [
+        AutonomyMode::Supervised,
+        AutonomyMode::AutoWorkspace,
+        AutonomyMode::Yolo,
+    ] {
+        let verdict = broker.evaluate(mode, ws.path(), &req);
+        assert!(
+            matches!(
+                verdict,
+                BrokerVerdict::Allow { ref rule_matched } if rule_matched == "memory:workspace"
+            ),
+            "expected Allow in {mode:?}, got {verdict:?}"
+        );
+    }
+
+    assert!(matches!(
+        broker.evaluate(AutonomyMode::Plan, ws.path(), &req),
+        BrokerVerdict::Deny { ref rule_matched, .. } if rule_matched == "memory:plan"
+    ));
+}
+
+#[test]
+fn memory_prompt_shows_exactly_the_stored_text() {
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+
+    let raw = "  Line one\nline two\twith\x1b[31m secret sk-ant-api03-abcdefghijklmnopqrstuvwxyz1234567890  ";
+    let expected = zeal_core::memory::normalize_memory(raw).expect("normalize");
+    let req = native_save_memory_request(
+        "s-norm",
+        &json!({ "scope": "global", "content": raw }).to_string(),
+    );
+
+    match broker.evaluate(AutonomyMode::Yolo, ws.path(), &req) {
+        BrokerVerdict::Ask { detail, .. } => {
+            assert_eq!(detail, expected);
+        }
+        other => panic!("expected Ask, got {other:?}"),
+    }
+}
+
+#[test]
+fn memory_rule_does_not_apply_to_external_agents() {
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+
+    let req = ToolPermissionRequest {
+        session_id: "s-ext".to_string(),
+        agent_id: None,
+        backend: "acp".to_string(),
+        tool_name: "save_memory".to_string(),
+        action: ToolActionKind::External,
+        target_paths: Vec::new(),
+        command: None,
+        raw_args_json: json!({ "scope": "workspace", "content": "fact" }).to_string(),
+    };
+    assert!(matches!(
+        broker.evaluate(AutonomyMode::Supervised, ws.path(), &req),
+        BrokerVerdict::Ask { ref rule_matched, .. } if rule_matched == "supervised:ask"
+    ));
+}

@@ -176,7 +176,7 @@ impl PermissionBroker {
     /// Session grants never override hard-protected control or secret paths,
     /// workspace escapes, or the shell denylist.
     pub fn grant_session_allow(&self, session_id: &str, tool_name: &str, action: ToolActionKind) {
-        if tool_name.eq_ignore_ascii_case("skill") {
+        if tool_name.eq_ignore_ascii_case("skill") || tool_name == "save_memory" {
             return;
         }
         if let Ok(mut grants) = self.session_grants.lock() {
@@ -223,6 +223,48 @@ impl PermissionBroker {
         overlay: &PolicyOverlay,
     ) -> BrokerVerdict {
         let mode = overlay.clamp(mode);
+
+        // 0. Native `save_memory` rule (spec §4): global or unreadable scope always asks
+        // in every mode (including YOLO and after "Allow session"); Plan mode denies all.
+        if req.backend == "native" && req.tool_name == "save_memory" {
+            if mode == AutonomyMode::Plan {
+                return BrokerVerdict::Deny {
+                    reason: "save_memory is disabled in Plan mode".to_string(),
+                    rule_matched: "memory:plan".to_string(),
+                };
+            }
+            let parsed = serde_json::from_str::<serde_json::Value>(&req.raw_args_json).ok();
+            let is_workspace = parsed
+                .as_ref()
+                .and_then(|v| v.get("scope"))
+                .and_then(serde_json::Value::as_str)
+                == Some("workspace");
+            if is_workspace {
+                return BrokerVerdict::Allow {
+                    rule_matched: "memory:workspace".to_string(),
+                };
+            }
+            let raw_content = parsed
+                .as_ref()
+                .and_then(|v| v.get("content"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let normalized = match crate::memory::normalize_memory(raw_content) {
+                Ok(text) => text,
+                Err(err) => {
+                    return BrokerVerdict::Deny {
+                        reason: err.to_string(),
+                        rule_matched: "memory:global_requires_approval".to_string(),
+                    };
+                }
+            };
+            return BrokerVerdict::Ask {
+                summary: "Save global memory".to_string(),
+                detail: normalized,
+                rule_matched: "memory:global_requires_approval".to_string(),
+            };
+        }
+
         let canonical_ws = canonicalize_with_ancestors(workspace_root);
         let canonical_state = canonicalize_with_ancestors(&self.state_dir);
 
@@ -456,7 +498,7 @@ impl PermissionBroker {
             "Read" | "LS" | "View" | "read_file" | "load_skill" | "ast_outline" => {
                 ToolActionKind::Read
             }
-            "Glob" | "Grep" | "search_files" | "list_files" | "symbol_search" => {
+            "Glob" | "Grep" | "search_files" | "list_files" | "symbol_search" | "search_memory" => {
                 ToolActionKind::Search
             }
             "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "edit_file" | "write_file" => {

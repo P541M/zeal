@@ -2,17 +2,24 @@
 //! native file/search/shell tools (`zeal-tools`), and `SKILL.md` progressive disclosure.
 
 use crate::code_intel::{SymbolIndexes, is_excluded};
-use crate::config::{LlmConfig, RepoMapConfig};
+use crate::config::{ContextConfig, LlmConfig, MemoryConfig, RepoMapConfig};
+use crate::context::{
+    self, Budget, Conversation, FRAME_RULES, TAINTED_MEMORY_RESULT_MARKER, Trust, frame,
+};
 use crate::instructions::ProjectContext;
+use crate::memory::NewMemory;
 use crate::permissions::redact_secrets;
+use crate::pins;
 use crate::store::EventStore;
 use futures_util::future::join_all;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::future::Future;
 use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeal_agents::{
@@ -24,7 +31,10 @@ use zeal_llm::{
     LlmStreamEvent, MessageRole, OpenAiProvider, SecretStore, ToolDefinition,
     parse_provider_and_model,
 };
-use zeal_protocol::{BackendKind, LlmProviderKind, ServerEvent};
+use zeal_protocol::{
+    BackendKind, EventEnvelope, LlmProviderKind, MemoryEntry, MemoryProvenance, MemoryScope,
+    ServerEvent,
+};
 use zeal_tools::symbols::Symbol;
 use zeal_tools::{
     AstOutlineArgs, EditFileArgs, ListFilesArgs, ReadFileArgs, RunShellArgs, SearchFilesArgs,
@@ -34,6 +44,35 @@ use zeal_tools::{
 
 /// Most symbols in the result of `ast_outline`.
 const MAX_OUTLINE_SYMBOLS: usize = 300;
+const COMPACTION_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_MEMORY_SEARCH_RESULTS: usize = 20;
+const MIN_TRANSCRIPT_CHARS: usize = 4_000;
+const MAX_TRANSCRIPT_CHARS: usize = 240_000;
+
+#[derive(Deserialize)]
+struct SaveMemoryArgs {
+    scope: MemoryScope,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct SearchMemoryArgs {
+    query: String,
+}
+
+#[derive(Debug)]
+enum CompactError {
+    Cancelled,
+    Nothing,
+    Failed(String),
+}
+
+struct CompactedOutput {
+    summary: String,
+    through_seq: u64,
+    tokens_before: u64,
+    tokens_after: u64,
+}
 
 /// Renders symbols as the redacted result of a tool, with `note` on the last line.
 fn render_symbols(symbols: &[Symbol], note: Option<String>) -> (String, bool) {
@@ -50,6 +89,8 @@ fn render_symbols(symbols: &[Symbol], note: Option<String>) -> (String, bool) {
 pub struct NativeAgentBackend {
     store: Arc<EventStore>,
     config: LlmConfig,
+    context: ContextConfig,
+    memory: MemoryConfig,
     repo_map: RepoMapConfig,
     symbol_indexes: Arc<SymbolIndexes>,
     config_dir: PathBuf,
@@ -69,6 +110,8 @@ impl NativeAgentBackend {
         Self {
             store,
             config,
+            context: ContextConfig::default(),
+            memory: MemoryConfig::default(),
             repo_map: RepoMapConfig::default(),
             symbol_indexes: Arc::new(SymbolIndexes::default()),
             config_dir,
@@ -89,6 +132,8 @@ impl NativeAgentBackend {
         Self {
             store,
             config,
+            context: ContextConfig::default(),
+            memory: MemoryConfig::default(),
             repo_map: RepoMapConfig::default(),
             symbol_indexes: Arc::new(SymbolIndexes::default()),
             config_dir,
@@ -104,17 +149,25 @@ impl NativeAgentBackend {
         self
     }
 
+    /// Configures context budgeting/compaction and scoped memory settings for this backend.
+    #[must_use]
+    pub fn with_context(mut self, context: ContextConfig, memory: MemoryConfig) -> Self {
+        self.context = context;
+        self.memory = memory;
+        self
+    }
+
     fn resolve_provider(
         &self,
         model_spec: Option<&str>,
-    ) -> Result<(Arc<dyn LlmProvider>, String), AgentError> {
+    ) -> Result<(Arc<dyn LlmProvider>, LlmProviderKind, String), AgentError> {
         let raw_model = model_spec
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(self.config.default_model.as_str());
         let (kind, model) = parse_provider_and_model(raw_model);
 
         if let Some(ref ov) = self.provider_override {
-            return Ok((Arc::clone(ov), model));
+            return Ok((Arc::clone(ov), kind, model));
         }
 
         let Some(ref secrets) = self.secrets else {
@@ -148,13 +201,80 @@ impl NativeAgentBackend {
                 self.config.gemini_base_url.clone(),
             )),
         };
-        Ok((provider, model))
+        Ok((provider, kind, model))
+    }
+}
+
+struct CancelOnDrop(CancellationToken);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
 impl AgentBackend for NativeAgentBackend {
     fn kind(&self) -> BackendKind {
         BackendKind::Native
+    }
+
+    fn compact<'a>(
+        &'a self,
+        req: BackendTurnRequest,
+        event_tx: mpsc::Sender<BackendEvent>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        Box::pin(async move {
+            let (provider, provider_kind, model) = self.resolve_provider(req.model.as_deref())?;
+            let budget = Budget::new(&self.context, provider_kind, &model, self.config.max_tokens);
+
+            let store = Arc::clone(&self.store);
+            let sid = req.session_id.clone();
+            let events = tokio::task::spawn_blocking(move || store.events_since(&sid, 0))
+                .await
+                .map_err(|err| AgentError::Protocol(format!("failed to load history: {err}")))?
+                .map_err(|err| AgentError::Protocol(format!("failed to load history: {err}")))?;
+
+            let before_conv = context::build_conversation(&events, req.turn_seq, "");
+            let tokens_before = context::estimate_messages(&before_conv.messages);
+
+            match compact_history(
+                &provider,
+                &model,
+                &req.session_id,
+                &events,
+                req.turn_seq,
+                self.context.keep_recent_turns,
+                budget,
+                tokens_before,
+                0,
+                &[],
+                "",
+                false,
+                &event_tx,
+                &cancel,
+            )
+            .await
+            {
+                Ok(_) => Ok(()),
+                Err(CompactError::Cancelled) => Err(AgentError::Cancelled),
+                Err(CompactError::Nothing) => {
+                    let _ = event_tx
+                        .send(BackendEvent::ContextCompactionFailed {
+                            reason: "nothing to compact".to_string(),
+                        })
+                        .await;
+                    Ok(())
+                }
+                Err(CompactError::Failed(reason)) => {
+                    let _ = event_tx
+                        .send(BackendEvent::ContextCompactionFailed {
+                            reason: redact_secrets(&reason),
+                        })
+                        .await;
+                    Ok(())
+                }
+            }
+        })
     }
 
     fn run_turn<'a>(
@@ -166,7 +286,9 @@ impl AgentBackend for NativeAgentBackend {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
         Box::pin(async move {
-            let (provider, model) = self.resolve_provider(req.model.as_deref())?;
+            let (provider, provider_kind, model) = self.resolve_provider(req.model.as_deref())?;
+            let budget = Budget::new(&self.context, provider_kind, &model, self.config.max_tokens);
+
             let project_ctx =
                 ProjectContext::discover(&req.workspace_root, &self.config_dir).unwrap_or_default();
             let mut system_prompt = project_ctx.render_system_prompt(&req.workspace_root);
@@ -186,11 +308,116 @@ impl AgentBackend for NativeAgentBackend {
                     system_prompt.push_str(&map_section);
                 }
             }
-            let tools = native_tool_definitions();
 
-            let mut messages = self
-                .reconstruct_messages(&req.session_id, &req.prompt)
-                .await?;
+            let store = Arc::clone(&self.store);
+            let sid = req.session_id.clone();
+            let ws_str = req.workspace_root.to_string_lossy().into_owned();
+            let prompt_for_mem = req.prompt.clone();
+            let mem_enabled = self.memory.enabled;
+            let mem_max_chars = self.memory.max_inject_chars;
+            let (mut events, session_pins, injected_memories) =
+                tokio::task::spawn_blocking(move || {
+                    let events = store.events_since(&sid, 0)?;
+                    let session_pins = store.pins(&sid)?;
+                    let memories = if mem_enabled && mem_max_chars > 0 {
+                        match store.memories_for_prompt(&ws_str, &prompt_for_mem, mem_max_chars) {
+                            Ok(m) => m,
+                            Err(err) => {
+                                tracing::warn!(
+                                    session_id = %sid,
+                                    error = %err,
+                                    "failed to load prompt memories; continuing without them"
+                                );
+                                Vec::new()
+                            }
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    Ok::<_, crate::CoreError>((events, session_pins, memories))
+                })
+                .await
+                .map_err(|err| {
+                    AgentError::Protocol(format!("failed to load session state: {err}"))
+                })?
+                .map_err(|err| {
+                    AgentError::Protocol(format!("failed to load session state: {err}"))
+                })?;
+
+            let mut turn_context_blocks = Vec::new();
+            if let Some(pins_block) =
+                pins::render_pins(&req.workspace_root, &session_pins, &req.protected_globs)
+            {
+                turn_context_blocks.push(ContentBlock::Text { text: pins_block });
+            }
+            turn_context_blocks.extend(render_memories(&injected_memories));
+
+            let tools = native_tool_definitions_for(self.memory.enabled);
+
+            let mut conversation = context::build_conversation(&events, req.turn_seq, &req.prompt);
+            inject_turn_context(&mut conversation, &turn_context_blocks);
+
+            let base_fixed_tokens = estimate_fixed_tokens(&system_prompt, &tools);
+            let initial_tokens = base_fixed_tokens
+                .saturating_add(context::estimate_messages(&conversation.messages));
+
+            if self.context.auto_compact && initial_tokens > budget.threshold {
+                match compact_history(
+                    &provider,
+                    &model,
+                    &req.session_id,
+                    &events,
+                    req.turn_seq,
+                    self.context.keep_recent_turns,
+                    budget,
+                    initial_tokens,
+                    base_fixed_tokens,
+                    &turn_context_blocks,
+                    &req.prompt,
+                    true,
+                    &event_tx,
+                    &cancel,
+                )
+                .await
+                {
+                    Ok(compacted) => {
+                        let next_seq = events.last().map_or(0, |e| e.seq).saturating_add(1);
+                        events.push(EventEnvelope {
+                            session_id: req.session_id.clone(),
+                            seq: next_seq,
+                            event: ServerEvent::ContextCompacted {
+                                summary: compacted.summary,
+                                through_seq: compacted.through_seq,
+                                tokens_before: compacted.tokens_before,
+                                tokens_after: compacted.tokens_after,
+                                automatic: true,
+                            },
+                        });
+                        conversation =
+                            context::build_conversation(&events, req.turn_seq, &req.prompt);
+                        inject_turn_context(&mut conversation, &turn_context_blocks);
+                    }
+                    Err(CompactError::Cancelled) => return Err(AgentError::Cancelled),
+                    Err(CompactError::Nothing) => {}
+                    Err(CompactError::Failed(reason)) => {
+                        let _ = event_tx
+                            .send(BackendEvent::ContextCompactionFailed {
+                                reason: redact_secrets(&reason),
+                            })
+                            .await;
+                    }
+                }
+            }
+
+            if has_framed_blocks(&conversation.messages) {
+                system_prompt.push_str("\n\n");
+                system_prompt.push_str(FRAME_RULES);
+            }
+            let fixed_tokens = estimate_fixed_tokens(&system_prompt, &tools);
+
+            let mut tainted = context::history_is_tainted(&events, &req.workspace_root);
+            let mut last_measured_input: Option<u64> = None;
+            let mut tokens_added_since_measure: u64 = 0;
 
             let max_steps = self.config.max_steps.max(1);
             for _step in 0..max_steps {
@@ -198,10 +425,15 @@ impl AgentBackend for NativeAgentBackend {
                     return Err(AgentError::Cancelled);
                 }
 
+                let measured =
+                    last_measured_input.map(|m| m.saturating_add(tokens_added_since_measure));
+                context::fit(&mut conversation, fixed_tokens, measured, budget)
+                    .map_err(|err| AgentError::Protocol(err.to_string()))?;
+
                 let llm_req = LlmRequest {
                     model: model.clone(),
                     system: Some(system_prompt.clone()),
-                    messages: messages.clone(),
+                    messages: conversation.messages.clone(),
                     tools: tools.clone(),
                     max_tokens: self.config.max_tokens,
                     reasoning_effort: req.effort.clone(),
@@ -211,12 +443,6 @@ impl AgentBackend for NativeAgentBackend {
                 let (stream_tx, mut stream_rx) = mpsc::channel::<LlmStreamEvent>(128);
                 let prov = Arc::clone(&provider);
                 let cancel_llm = cancel.child_token();
-                struct CancelOnDrop(CancellationToken);
-                impl Drop for CancelOnDrop {
-                    fn drop(&mut self) {
-                        self.0.cancel();
-                    }
-                }
                 let _llm_cancel_guard = CancelOnDrop(cancel_llm.clone());
                 let llm_task =
                     tokio::spawn(async move { prov.stream(llm_req, stream_tx, cancel_llm).await });
@@ -256,6 +482,10 @@ impl AgentBackend for NativeAgentBackend {
                             tool_calls.push((id, name, input));
                         }
                         LlmStreamEvent::Usage(u) => {
+                            if let Some(input) = u.input_tokens {
+                                last_measured_input = Some(input);
+                                tokens_added_since_measure = 0;
+                            }
                             let _ = event_tx
                                 .send(BackendEvent::UsageUpdated {
                                     input_tokens: u.input_tokens,
@@ -312,10 +542,13 @@ impl AgentBackend for NativeAgentBackend {
                     });
                 }
                 if !assistant_blocks.is_empty() {
-                    messages.push(LlmMessage {
+                    let msg = LlmMessage {
                         role: MessageRole::Assistant,
                         content: assistant_blocks,
-                    });
+                    };
+                    tokens_added_since_measure = tokens_added_since_measure
+                        .saturating_add(context::estimate_messages(std::slice::from_ref(&msg)));
+                    conversation.messages.push(msg);
                 }
 
                 if tool_calls.is_empty() {
@@ -324,7 +557,7 @@ impl AgentBackend for NativeAgentBackend {
                 }
 
                 // Parallel execution when every tool call in the batch is read-only;
-                // sequential execution whenever any mutating or shell tool is present.
+                // sequential execution whenever any mutating, memory-write, or shell tool is present.
                 let all_read_only = tool_calls
                     .iter()
                     .all(|(_, name, _)| is_read_only_tool(name));
@@ -334,8 +567,12 @@ impl AgentBackend for NativeAgentBackend {
                             id,
                             name,
                             input,
+                            req.session_id.clone(),
                             req.workspace_root.clone(),
                             project_ctx.clone(),
+                            &self.store,
+                            self.memory.enabled,
+                            tainted,
                             &self.symbol_indexes,
                             &req.protected_globs,
                             &event_tx,
@@ -348,7 +585,9 @@ impl AgentBackend for NativeAgentBackend {
                     let tool_results = join_all(futs).await;
                     let mut out = Vec::with_capacity(tool_results.len());
                     for res in tool_results {
-                        out.push(res?);
+                        let (block, call_tainted) = res?;
+                        tainted |= call_tainted;
+                        out.push(block);
                     }
                     out
                 } else {
@@ -357,12 +596,16 @@ impl AgentBackend for NativeAgentBackend {
                         if cancel.is_cancelled() {
                             return Err(AgentError::Cancelled);
                         }
-                        let block = execute_single_tool(
+                        let (block, call_tainted) = execute_single_tool(
                             id,
                             name,
                             input,
+                            req.session_id.clone(),
                             req.workspace_root.clone(),
                             project_ctx.clone(),
+                            &self.store,
+                            self.memory.enabled,
+                            tainted,
                             &self.symbol_indexes,
                             &req.protected_globs,
                             &event_tx,
@@ -372,14 +615,19 @@ impl AgentBackend for NativeAgentBackend {
                             &cancel,
                         )
                         .await?;
+                        tainted |= call_tainted;
                         out.push(block);
                     }
                     out
                 };
-                messages.push(LlmMessage {
+                let result_msg = LlmMessage {
                     role: MessageRole::User,
                     content: result_blocks,
-                });
+                };
+                tokens_added_since_measure = tokens_added_since_measure.saturating_add(
+                    context::estimate_messages(std::slice::from_ref(&result_msg)),
+                );
+                conversation.messages.push(result_msg);
             }
 
             Err(AgentError::Protocol(format!(
@@ -389,103 +637,219 @@ impl AgentBackend for NativeAgentBackend {
     }
 }
 
-impl NativeAgentBackend {
-    async fn reconstruct_messages(
-        &self,
-        session_id: &str,
-        current_prompt: &str,
-    ) -> Result<Vec<LlmMessage>, AgentError> {
-        let store = Arc::clone(&self.store);
-        let sid = session_id.to_string();
-        let events = tokio::task::spawn_blocking(move || store.events_since(&sid, 0))
-            .await
-            .map_err(|err| AgentError::Protocol(format!("failed to load history: {err}")))?
-            .map_err(|err| AgentError::Protocol(format!("failed to load history: {err}")))?;
+/// Runs one compaction and sends its event. Shared by `compact` and the start of a turn.
+#[allow(clippy::too_many_arguments)]
+async fn compact_history(
+    provider: &Arc<dyn LlmProvider>,
+    model: &str,
+    session_id: &str,
+    events: &[EventEnvelope],
+    turn_seq: u64,
+    keep_turns: usize,
+    budget: Budget,
+    tokens_before: u64,
+    fixed_tokens: u64,
+    turn_context_blocks: &[ContentBlock],
+    prompt: &str,
+    automatic: bool,
+    event_tx: &mpsc::Sender<BackendEvent>,
+    cancel: &CancellationToken,
+) -> Result<CompactedOutput, CompactError> {
+    if cancel.is_cancelled() {
+        return Err(CompactError::Cancelled);
+    }
 
-        let mut messages: Vec<LlmMessage> = Vec::new();
-        let mut assistant_buf = String::new();
+    let max_kept_tokens = budget.threshold / 2;
+    let max_transcript_chars = usize::try_from(budget.usable.saturating_mul(3))
+        .unwrap_or(MAX_TRANSCRIPT_CHARS)
+        .clamp(MIN_TRANSCRIPT_CHARS, MAX_TRANSCRIPT_CHARS);
 
-        for env in events {
-            match env.event {
-                // Feedback of a verification gate reached the model as a prompt.
-                ServerEvent::UserMessage { content }
-                | ServerEvent::VerificationFailed {
-                    feedback: content, ..
+    let Some(plan) = context::plan_compaction(
+        events,
+        turn_seq,
+        keep_turns,
+        max_kept_tokens,
+        max_transcript_chars,
+    ) else {
+        return Err(CompactError::Nothing);
+    };
+
+    let llm_req = context::summary_request(model, &plan);
+    let (stream_tx, mut stream_rx) = mpsc::channel::<LlmStreamEvent>(64);
+    let prov = Arc::clone(provider);
+    let cancel_llm = cancel.child_token();
+    let _llm_cancel_guard = CancelOnDrop(cancel_llm.clone());
+    let llm_task = tokio::spawn(async move { prov.stream(llm_req, stream_tx, cancel_llm).await });
+
+    let mut summary_text = String::new();
+    let mut called_tool = false;
+
+    let stream_loop = async {
+        while let Some(ev) = stream_rx.recv().await {
+            if cancel.is_cancelled() {
+                return Err(CompactError::Cancelled);
+            }
+            match ev {
+                LlmStreamEvent::TextDelta(delta) => {
+                    summary_text.push_str(&delta);
+                }
+                LlmStreamEvent::ToolUseComplete { .. } => {
+                    called_tool = true;
+                }
+                LlmStreamEvent::Usage(u) => {
+                    let _ = event_tx
+                        .send(BackendEvent::UsageUpdated {
+                            input_tokens: u.input_tokens,
+                            cached_tokens: u.cached_tokens,
+                            output_tokens: u.output_tokens,
+                            cost_micros: u.cost_micros,
+                        })
+                        .await;
+                }
+                LlmStreamEvent::RateLimited {
+                    reset_at_unix,
+                    message,
                 } => {
-                    if !assistant_buf.is_empty() {
-                        messages.push(LlmMessage {
-                            role: MessageRole::Assistant,
-                            content: vec![ContentBlock::Text {
-                                text: std::mem::take(&mut assistant_buf),
-                            }],
-                        });
-                    }
-                    if let Some(last) = messages.last_mut()
-                        && last.role == MessageRole::User
-                        && let Some(ContentBlock::Text { text }) = last.content.last_mut()
-                    {
-                        text.push_str("\n\n");
-                        text.push_str(&content);
-                    } else {
-                        messages.push(LlmMessage {
-                            role: MessageRole::User,
-                            content: vec![ContentBlock::Text { text: content }],
-                        });
-                    }
+                    let _ = event_tx
+                        .send(BackendEvent::RateLimitHit {
+                            reset_at_unix,
+                            message,
+                        })
+                        .await;
                 }
-                ServerEvent::TokenDelta { text } => {
-                    assistant_buf.push_str(&text);
-                }
-                ServerEvent::ToolCallStarted { .. } => {
-                    if !assistant_buf.is_empty() && !assistant_buf.ends_with('\n') {
-                        assistant_buf.push('\n');
-                    }
-                }
-                ServerEvent::TurnCompleted if !assistant_buf.is_empty() => {
-                    messages.push(LlmMessage {
-                        role: MessageRole::Assistant,
-                        content: vec![ContentBlock::Text {
-                            text: std::mem::take(&mut assistant_buf),
-                        }],
-                    });
-                }
-                _ => {}
+                LlmStreamEvent::ThinkingDelta(_)
+                | LlmStreamEvent::ThinkingSignature(_)
+                | LlmStreamEvent::Done => {}
             }
         }
-        if !assistant_buf.is_empty() {
-            messages.push(LlmMessage {
-                role: MessageRole::Assistant,
-                content: vec![ContentBlock::Text {
-                    text: assistant_buf,
-                }],
+        let llm_res = llm_task
+            .await
+            .map_err(|err| CompactError::Failed(format!("compaction task panicked: {err}")))?;
+        if let Err(err) = llm_res {
+            return Err(match err {
+                LlmError::Cancelled => CompactError::Cancelled,
+                other => CompactError::Failed(redact_secrets(&other.to_string())),
             });
         }
+        Ok(())
+    };
 
-        // CoreEngine persists UserMessage right before invoking run_turn; avoid
-        // duplicating the trailing user message if it already matches or ends with `current_prompt`.
-        let already_tail = messages.last().is_some_and(|m| {
-            m.role == MessageRole::User
-                && matches!(m.content.as_slice(), [ContentBlock::Text { text }] if text == current_prompt || text.ends_with(&format!("\n\n{current_prompt}")))
-        });
-        if !already_tail {
-            if let Some(last) = messages.last_mut()
-                && last.role == MessageRole::User
-                && let Some(ContentBlock::Text { text }) = last.content.last_mut()
-            {
-                text.push_str("\n\n");
-                text.push_str(current_prompt);
-            } else {
-                messages.push(LlmMessage {
-                    role: MessageRole::User,
-                    content: vec![ContentBlock::Text {
-                        text: current_prompt.to_string(),
-                    }],
-                });
-            }
+    match tokio::time::timeout(COMPACTION_TIMEOUT, stream_loop).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(err),
+        Err(_) => {
+            return Err(CompactError::Failed(
+                "compaction timed out after 120s".to_string(),
+            ));
         }
-
-        Ok(messages)
     }
+
+    let summary = context::accept_summary(&summary_text, called_tool)
+        .map_err(|reason| CompactError::Failed(redact_secrets(&reason)))?;
+
+    if cancel.is_cancelled() {
+        return Err(CompactError::Cancelled);
+    }
+
+    let mut preview_events = events.to_vec();
+    let next_seq = preview_events.last().map_or(0, |e| e.seq).saturating_add(1);
+    preview_events.push(EventEnvelope {
+        session_id: session_id.to_string(),
+        seq: next_seq,
+        event: ServerEvent::ContextCompacted {
+            summary: summary.clone(),
+            through_seq: plan.through_seq,
+            tokens_before,
+            tokens_after: 0,
+            automatic,
+        },
+    });
+    let mut after_conv = context::build_conversation(&preview_events, turn_seq, prompt);
+    inject_turn_context(&mut after_conv, turn_context_blocks);
+    let tokens_after =
+        fixed_tokens.saturating_add(context::estimate_messages(&after_conv.messages));
+
+    event_tx
+        .send(BackendEvent::ContextCompacted {
+            summary: summary.clone(),
+            through_seq: plan.through_seq,
+            tokens_before,
+            tokens_after,
+            automatic,
+        })
+        .await
+        .map_err(|_| CompactError::Cancelled)?;
+
+    Ok(CompactedOutput {
+        summary,
+        through_seq: plan.through_seq,
+        tokens_before,
+        tokens_after,
+    })
+}
+
+fn render_memories(entries: &[MemoryEntry]) -> Vec<ContentBlock> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let mut user_lines = Vec::new();
+    let mut data_lines = Vec::new();
+    for entry in entries {
+        let scope = match entry.scope {
+            MemoryScope::Global => "global",
+            MemoryScope::Workspace => "workspace",
+        };
+        let line = format!("- [{scope}] {}", entry.content);
+        if entry.provenance == MemoryProvenance::User {
+            user_lines.push(line);
+        } else {
+            data_lines.push(line);
+        }
+    }
+    let mut blocks = Vec::new();
+    if !user_lines.is_empty() {
+        blocks.push(ContentBlock::Text {
+            text: frame("memory", Trust::User, &user_lines.join("\n")),
+        });
+    }
+    if !data_lines.is_empty() {
+        blocks.push(ContentBlock::Text {
+            text: frame("memory", Trust::Data, &data_lines.join("\n")),
+        });
+    }
+    blocks
+}
+
+fn inject_turn_context(conversation: &mut Conversation, blocks: &[ContentBlock]) {
+    if blocks.is_empty() {
+        return;
+    }
+    if let Some(msg) = conversation.messages.get_mut(conversation.turn_start) {
+        let insert_pos = msg.content.len().saturating_sub(1);
+        for (offset, block) in blocks.iter().enumerate() {
+            msg.content.insert(insert_pos + offset, block.clone());
+        }
+    }
+}
+
+fn has_framed_blocks(messages: &[LlmMessage]) -> bool {
+    messages.iter().any(|m| {
+        m.content.iter().any(|b| match b {
+            ContentBlock::Text { text } => text.contains("<zeal-context "),
+            _ => false,
+        })
+    })
+}
+
+fn estimate_fixed_tokens(system_prompt: &str, tools: &[ToolDefinition]) -> u64 {
+    let mut total = context::estimate_tokens(system_prompt);
+    for tool in tools {
+        total = total
+            .saturating_add(context::estimate_tokens(&tool.name))
+            .saturating_add(context::estimate_tokens(&tool.description))
+            .saturating_add(context::estimate_tokens(&tool.input_schema.to_string()));
+    }
+    total
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -493,8 +857,12 @@ async fn execute_single_tool(
     call_id: String,
     tool_name: String,
     input: Value,
+    session_id: String,
     workspace_root: PathBuf,
     project_ctx: ProjectContext,
+    store: &Arc<EventStore>,
+    memory_enabled: bool,
+    tainted: bool,
     symbol_indexes: &SymbolIndexes,
     protected_globs: &[String],
     event_tx: &mpsc::Sender<BackendEvent>,
@@ -502,7 +870,7 @@ async fn execute_single_tool(
     on_spawn: &Option<ChildPidCallback>,
     after_tool: &Option<ToolResultCallback>,
     cancel: &CancellationToken,
-) -> Result<ContentBlock, AgentError> {
+) -> Result<(ContentBlock, bool), AgentError> {
     if cancel.is_cancelled() {
         return Err(AgentError::Cancelled);
     }
@@ -516,11 +884,14 @@ async fn execute_single_tool(
         return Err(AgentError::Cancelled);
     }
     if let BackendPermissionReply::Deny { message } = perm_reply {
-        return Ok(ContentBlock::ToolResult {
-            tool_use_id: call_id,
-            content: format!("Permission denied: {message}"),
-            is_error: true,
-        });
+        return Ok((
+            ContentBlock::ToolResult {
+                tool_use_id: call_id,
+                content: format!("Permission denied: {message}"),
+                is_error: true,
+            },
+            false,
+        ));
     }
 
     let effective_input = match perm_reply {
@@ -531,6 +902,7 @@ async fn execute_single_tool(
     };
 
     let input_summary = summarize_input(&effective_input);
+    let mut call_tainted = context::taints(&tool_name, &input_summary, &workspace_root);
     let _ = event_tx
         .send(BackendEvent::ToolCallStarted {
             call_id: call_id.clone(),
@@ -543,8 +915,12 @@ async fn execute_single_tool(
         &call_id,
         &tool_name,
         &effective_input,
+        &session_id,
         &workspace_root,
         project_ctx,
+        store,
+        memory_enabled,
+        tainted || call_tainted,
         symbol_indexes,
         protected_globs,
         event_tx,
@@ -554,6 +930,9 @@ async fn execute_single_tool(
     .await;
 
     let summary = truncate_first_line(&output, 120);
+    if tool_name == "search_memory" && !is_error && summary.contains(TAINTED_MEMORY_RESULT_MARKER) {
+        call_tainted = true;
+    }
     if let Some(after_tool) = after_tool
         && !is_error
         && let Some(note) = (after_tool.0)(tool_name, effective_input).await
@@ -573,11 +952,14 @@ async fn execute_single_tool(
         return Err(AgentError::Cancelled);
     }
 
-    Ok(ContentBlock::ToolResult {
-        tool_use_id: call_id,
-        content: output,
-        is_error,
-    })
+    Ok((
+        ContentBlock::ToolResult {
+            tool_use_id: call_id,
+            content: output,
+            is_error,
+        },
+        call_tainted,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -585,8 +967,12 @@ async fn run_tool_dispatch(
     call_id: &str,
     tool_name: &str,
     input: &Value,
+    session_id: &str,
     workspace_root: &Path,
     project_ctx: ProjectContext,
+    store: &Arc<EventStore>,
+    memory_enabled: bool,
+    tainted: bool,
     symbol_indexes: &SymbolIndexes,
     protected_globs: &[String],
     event_tx: &mpsc::Sender<BackendEvent>,
@@ -739,6 +1125,106 @@ async fn run_tool_dispatch(
             }
             Err(e) => (format!("invalid run_shell arguments: {e}"), true),
         },
+        "search_memory" => {
+            if !memory_enabled {
+                return ("memory tools are disabled".to_string(), true);
+            }
+            let store = Arc::clone(store);
+            spawn_tool_blocking(move || {
+                match serde_json::from_value::<SearchMemoryArgs>(input_owned) {
+                    Ok(args) => {
+                        let ws_str = ws.to_string_lossy();
+                        let query = (!args.query.trim().is_empty()).then_some(args.query.as_str());
+                        match store.find_memories(&ws_str, query, MAX_MEMORY_SEARCH_RESULTS) {
+                            Ok(entries) => {
+                                if entries.is_empty() {
+                                    ("No matching memories found.".to_string(), false)
+                                } else {
+                                    let has_tainted = entries.iter().any(|e| {
+                                        e.provenance == MemoryProvenance::ExternalTainted
+                                            && !e.approved
+                                    });
+                                    let mut out = if has_tainted {
+                                        format!(
+                                            "Found {} memories {}:",
+                                            entries.len(),
+                                            TAINTED_MEMORY_RESULT_MARKER
+                                        )
+                                    } else {
+                                        format!("Found {} memories:", entries.len())
+                                    };
+                                    for entry in &entries {
+                                        let scope = match entry.scope {
+                                            MemoryScope::Global => "global",
+                                            MemoryScope::Workspace => "workspace",
+                                        };
+                                        let prov = match entry.provenance {
+                                            MemoryProvenance::User => "user",
+                                            MemoryProvenance::VerifiedTurn => "verified_turn",
+                                            MemoryProvenance::ExternalTainted => "external_tainted",
+                                        };
+                                        let flag = if entry.provenance
+                                            == MemoryProvenance::ExternalTainted
+                                            && !entry.approved
+                                        {
+                                            " [tainted, unapproved]"
+                                        } else {
+                                            ""
+                                        };
+                                        out.push_str(&format!(
+                                            "\n- [{scope}][{prov}]{flag} {}",
+                                            entry.content
+                                        ));
+                                    }
+                                    (out, false)
+                                }
+                            }
+                            Err(e) => (redact_secrets(&e.to_string()), true),
+                        }
+                    }
+                    Err(e) => (format!("invalid search_memory arguments: {e}"), true),
+                }
+            })
+            .await
+        }
+        "save_memory" => {
+            if !memory_enabled {
+                return ("memory tools are disabled".to_string(), true);
+            }
+            let store = Arc::clone(store);
+            let sid = session_id.to_string();
+            spawn_tool_blocking(move || {
+                match serde_json::from_value::<SaveMemoryArgs>(input_owned) {
+                    Ok(args) => {
+                        let ws_str = ws.to_string_lossy();
+                        let provenance = if tainted {
+                            MemoryProvenance::ExternalTainted
+                        } else {
+                            MemoryProvenance::VerifiedTurn
+                        };
+                        // `save_memory` only runs after `on_permission` allowed it, and the
+                        // permission broker never allows `global` without explicit user approval.
+                        let approved_by_user = args.scope == MemoryScope::Global;
+                        let new = NewMemory {
+                            scope: args.scope,
+                            workspace_root: &ws_str,
+                            content: &args.content,
+                            provenance,
+                            approved_by_user,
+                            source_session_id: Some(&sid),
+                        };
+                        match store.save_memory(&new) {
+                            Ok(entry) => serde_json::to_string_pretty(&entry)
+                                .map(|s| (s, false))
+                                .unwrap_or_else(|e| (e.to_string(), true)),
+                            Err(e) => (redact_secrets(&e.to_string()), true),
+                        }
+                    }
+                    Err(e) => (format!("invalid save_memory arguments: {e}"), true),
+                }
+            })
+            .await
+        }
         other => (format!("unknown native tool: '{other}'"), true),
     }
 }
@@ -761,6 +1247,7 @@ fn is_read_only_tool(name: &str) -> bool {
             | "load_skill"
             | "symbol_search"
             | "ast_outline"
+            | "search_memory"
     )
 }
 
@@ -773,6 +1260,9 @@ fn summarize_input(input: &Value) -> String {
     }
     if let Some(name) = input.get("name").and_then(Value::as_str) {
         return truncate_first_line(name, 120);
+    }
+    if let Some(query) = input.get("query").and_then(Value::as_str) {
+        return truncate_first_line(query, 120);
     }
     truncate_first_line(&input.to_string(), 120)
 }
@@ -792,7 +1282,11 @@ fn truncate_first_line(s: &str, max_chars: usize) -> String {
 /// JSON Schema definitions for Zeal's built-in native agent tools.
 #[must_use]
 pub fn native_tool_definitions() -> Vec<ToolDefinition> {
-    vec![
+    native_tool_definitions_for(true)
+}
+
+fn native_tool_definitions_for(memory_enabled: bool) -> Vec<ToolDefinition> {
+    let mut tools = vec![
         ToolDefinition {
             name: "read_file".to_string(),
             description: "Read a UTF-8 file with optional 1-indexed line range. Returns content and raw sha256 for safe editing.".to_string(),
@@ -913,5 +1407,34 @@ pub fn native_tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["path"]
             }),
         },
-    ]
+    ];
+    if memory_enabled {
+        tools.push(ToolDefinition {
+            name: "search_memory".to_string(),
+            description: "Search global and workspace memories by keyword query (returns up to 20 entries; unapproved tainted entries are marked).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" }
+                },
+                "required": ["query"]
+            }),
+        });
+        tools.push(ToolDefinition {
+            name: "save_memory".to_string(),
+            description: "Save a concise one-line fact (max 300 chars) to workspace or global memory. Global memory always requires explicit user approval.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "scope": {
+                        "type": "string",
+                        "enum": ["workspace", "global"]
+                    },
+                    "content": { "type": "string" }
+                },
+                "required": ["scope", "content"]
+            }),
+        });
+    }
+    tools
 }
