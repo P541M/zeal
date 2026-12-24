@@ -82,7 +82,13 @@ impl AgentBackend for CodexBackend {
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
         Box::pin(async move {
             let args = self.build_args();
-            let mut cmd = Command::new(resolve_cli(&self.config.binary, &req.workspace_root));
+            let program = resolve_cli(&self.config.binary, &req.workspace_root).map_err(|err| {
+                AgentError::SpawnFailed(format!(
+                    "failed to spawn '{}': {err}",
+                    self.config.binary.display()
+                ))
+            })?;
+            let mut cmd = Command::new(program);
             cmd.args(&args)
                 .current_dir(&req.workspace_root)
                 .stdin(Stdio::piped())
