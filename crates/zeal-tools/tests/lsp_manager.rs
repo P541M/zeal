@@ -796,3 +796,24 @@ async fn an_error_survives_a_manifest_edit_during_the_load() {
         assert_eq!(reports[0].new.len(), 1, "{next}");
     }
 }
+
+#[tokio::test]
+async fn an_error_survives_a_blocker_that_disappears_again() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("log");
+    let (root, lib) = rust_ws(&ws);
+    let (mgr, exited) = started("normal", &log_dir.path().join("l"), &root);
+    fs::write(&lib, "BROKEN\n").expect("write");
+    mgr.after_edit(&root, &lib, Duration::ZERO).await;
+
+    let blocker = root.join("rust-analyzer.toml");
+    fs::write(&blocker, "").expect("write");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while exited.lock().expect("exited").is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "still running");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    fs::remove_file(&blocker).expect("remove");
+    let reports = mgr.unreported_errors(&root, Duration::from_secs(5)).await;
+    assert_eq!(reports.len(), 1);
+}

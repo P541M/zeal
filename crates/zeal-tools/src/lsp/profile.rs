@@ -1,6 +1,6 @@
 //! Language server profiles and static-mode safety blockers.
 
-use crate::lsp::diagnostics::strip_verbatim_prefix;
+use crate::lsp::diagnostics::{path_key, strip_verbatim_prefix};
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -159,23 +159,27 @@ fn manifest_redirect(dir: &Path, real_root: &Path) -> Option<&'static str> {
     is_redirected.then_some("which names another workspace")
 }
 
-/// Returns `true` if `path`, relative to `dir`, is `real_root` or one of its parents,
-/// both on disk and as text: cargo resolves `..` without following links.
+/// Returns `true` if `path`, relative to `dir`, is `real_root` or one of its parents.
+/// Compared as text, because cargo looks for its settings in the parents of the path
+/// as it is written, also if a link leads somewhere else.
 fn is_checked_dir(dir: &Path, path: &str, real_root: &Path) -> bool {
-    let mut as_text = dir.to_path_buf();
-    for part in Path::new(path).components() {
+    let path = Path::new(path);
+    let has_prefix = matches!(path.components().next(), Some(Component::Prefix(_)));
+    if has_prefix && !path.is_absolute() {
+        return false; // Relative to the current directory of a drive.
+    }
+    let mut full = strip_verbatim_prefix(dir);
+    for part in path.components() {
         match part {
             Component::CurDir => {}
             Component::ParentDir => {
-                as_text.pop();
+                full.pop();
             }
-            part => as_text.push(part),
+            part => full.push(part),
         }
     }
-    std::fs::canonicalize(dir.join(path)).is_ok_and(|on_disk| {
-        real_root.starts_with(&on_disk)
-            && std::fs::canonicalize(as_text).is_ok_and(|as_text| as_text == on_disk)
-    })
+    let full = path_key(&full);
+    real_root.ancestors().any(|dir| path_key(dir) == full)
 }
 
 /// Returns `true` if writing to `path` can create or change a static-profile
@@ -260,7 +264,10 @@ fn display_blocker(root: &Path, candidate: &Path, rel: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_blocker_name, rust_analyzer_options, static_blocker, static_blocker_with};
+    use super::{
+        is_blocker_name, rust_analyzer_options, static_blocker, static_blocker_with,
+        strip_verbatim_prefix,
+    };
     use serde_json::json;
     use std::fs;
     use std::path::Path;
@@ -371,18 +378,43 @@ mod tests {
         assert_eq!(static_blocker(&root), None);
     }
 
-    #[cfg(unix)]
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("link");
+        #[cfg(windows)]
+        {
+            // A junction needs no privilege.
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(strip_verbatim_prefix(link))
+                .arg(strip_verbatim_prefix(target))
+                .stdout(std::process::Stdio::null())
+                .status();
+            assert!(status.expect("mklink").success());
+        }
+    }
+
     #[test]
-    fn parent_directories_behind_links_are_not_accepted() {
+    fn a_workspace_behind_a_link_is_not_accepted() {
         let base = TempDir::new().expect("tempdir");
-        let root = fs::canonicalize(base.path()).expect("canonical").join("ws");
+        let repo = fs::canonicalize(base.path()).expect("canonical");
+        let root = repo.join("ws");
         fs::create_dir_all(root.join("a")).expect("mkdir");
-        std::os::unix::fs::symlink(root.join("a"), root.join("link")).expect("link");
-        std::os::unix::fs::symlink(&root, root.join("a/link")).expect("link");
-        // On disk this is the parent of the root; for cargo it is `a`.
-        let text = "[package]\nname = \"a\"\nworkspace = \"a/link/..\"\n";
-        fs::write(root.join("Cargo.toml"), text).expect("write");
-        assert!(static_blocker(&root).is_some());
+        link_dir(&repo, &root.join("a").join("link"));
+        let blocked = |workspace: &str| {
+            let text = format!("[package]\nname = \"a\"\nworkspace = '{workspace}'\n");
+            fs::write(root.join("Cargo.toml"), text).expect("write");
+            static_blocker(&root).is_some()
+        };
+        // Cargo reads the settings in `a`, although the link leads to a parent.
+        assert!(blocked("a/link"));
+        assert!(blocked("a/link/.."));
+        #[cfg(windows)]
+        assert!(blocked("C:dir"), "relative to the directory of a drive");
+        assert!(!blocked("a/.."));
+        assert!(!blocked(".."));
+        let absolute = strip_verbatim_prefix(&repo);
+        assert!(!blocked(&absolute.to_string_lossy()));
     }
 
     #[test]

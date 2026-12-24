@@ -307,8 +307,7 @@ impl LspManager {
                 .filter_map(|(_, slot)| {
                     let server = slot.running.take_if(|server| which(&server.client))?;
                     if server.client.has_load_options() {
-                        let edited = slot.open_docs.drain(..).filter(|doc| doc.edited);
-                        slot.unchecked.extend(edited.map(|doc| doc.path));
+                        keep_unchecked(slot);
                     }
                     Some(server)
                 })
@@ -738,6 +737,7 @@ fn spawn_supervisor(mut args: SupervisorArgs) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut exited_by_itself = false;
         let mut exit_status_desc = String::new();
+        let mut finished_loading = true;
         let started = Instant::now();
 
         loop {
@@ -781,6 +781,7 @@ fn spawn_supervisor(mut args: SupervisorArgs) -> JoinHandle<()> {
                     }
                     if started.elapsed() >= MAX_LOAD_TIME {
                         exited_by_itself = true;
+                        finished_loading = false;
                         exit_status_desc = "it did not finish loading the project".to_string();
                         break;
                     }
@@ -813,15 +814,8 @@ fn spawn_supervisor(mut args: SupervisorArgs) -> JoinHandle<()> {
             && let Some(slot) = state.servers.get_mut(&args.key)
         {
             if exited_by_itself {
-                let stable = args
-                    .client
-                    .initialized_at()
-                    .is_some_and(|t| t.elapsed() >= STABLE_RUN_RESET);
-                if stable {
-                    slot.failures = 0;
-                } else {
-                    slot.failures = slot.failures.saturating_add(1);
-                }
+                let ran_for = args.client.initialized_at().map(|t| t.elapsed());
+                slot.failures = failures_after_stop(slot.failures, ran_for, finished_loading);
 
                 let last_stderr = last_stderr_line(&args.stderr_tail);
                 let reason = match last_stderr {
@@ -842,11 +836,30 @@ fn spawn_supervisor(mut args: SupervisorArgs) -> JoinHandle<()> {
                 .is_some_and(|r| r.generation == args.generation)
             {
                 slot.running = None;
+                if args.client.has_load_options() {
+                    keep_unchecked(slot);
+                }
             }
         }
 
         let _ = args.stopped_tx.send(true);
     })
+}
+
+/// Remembers the edited files of a server that was stopped during its load.
+fn keep_unchecked(slot: &mut ServerSlot) {
+    let edited = slot.open_docs.drain(..).filter(|doc| doc.edited);
+    slot.unchecked.extend(edited.map(|doc| doc.path));
+}
+
+/// Number of failed starts after a server ended by itself, `ran_for` after it had
+/// answered `initialize`. A stable run clears them, unless it was spent loading.
+fn failures_after_stop(failures: u32, ran_for: Option<Duration>, finished_loading: bool) -> u32 {
+    if finished_loading && ran_for.is_some_and(|time| time >= STABLE_RUN_RESET) {
+        0
+    } else {
+        failures.saturating_add(1)
+    }
 }
 
 /// Stops all `servers` at the same time and waits, for a limited time, until their
@@ -1041,5 +1054,19 @@ fn sync_dirty_open_docs(
 fn touch_activity(last_activity: &Arc<Mutex<Instant>>) {
     if let Ok(mut guard) = last_activity.lock() {
         *guard = Instant::now();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_LOAD_TIME, STABLE_RUN_RESET, failures_after_stop};
+    use std::time::Duration;
+
+    #[test]
+    fn a_load_that_never_ends_counts_as_a_failure() {
+        assert_eq!(failures_after_stop(2, Some(STABLE_RUN_RESET), true), 0);
+        assert_eq!(failures_after_stop(2, Some(Duration::ZERO), true), 3);
+        assert_eq!(failures_after_stop(2, None, true), 3);
+        assert_eq!(failures_after_stop(2, Some(MAX_LOAD_TIME), false), 3);
     }
 }
