@@ -22,7 +22,7 @@ pub use config::{
     ZealConfig,
 };
 pub use engine::{BackendRegistry, CommandOutcome, CoreEngine};
-pub use hooks::{Hook, HookSet, HookSource};
+pub use hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
 pub use instructions::{InstructionFile, ProjectContext, SkillMeta};
 pub use native_agent::{NativeAgentBackend, native_tool_definitions};
 pub use paths::ZealPaths;

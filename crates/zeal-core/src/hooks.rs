@@ -1,12 +1,32 @@
-//! Lifecycle hooks: configuration from `hooks.toml` (§8.2).
+//! Lifecycle hooks: configuration from `hooks.toml` and execution (§8.2).
 
+use crate::permissions::redact_secrets;
 use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+use zeal_agents::ChildPidCallback;
+use zeal_agents::process::{ManagedChild, apply_scrubbed_env};
 use zeal_protocol::HookStage;
 
 const MAX_HOOKS_PER_STAGE: usize = 16;
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 const MAX_ATTEMPTS_LIMIT: u32 = 10;
+
+/// Combined stdout and stderr kept from one run. The end is kept, because that is
+/// where compilers and test runners print their summary.
+const MAX_OUTPUT_BYTES: usize = 16 * 1024;
+
+/// How long to wait for the pipes to close after the process tree was killed.
+const PIPE_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Which file a hook came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +78,19 @@ struct RawHook {
 }
 
 impl HookSet {
+    /// Loads the user's own `hooks.toml` from `config_dir`. A missing file means no
+    /// hooks; an unreadable or invalid one is an error, because silently dropping a
+    /// guard would loosen policy.
+    pub fn load_global(config_dir: &Path) -> Result<Self, String> {
+        let path = config_dir.join("hooks.toml");
+        match fs::read_to_string(&path) {
+            Ok(text) => Self::parse(&text, HookSource::Global)
+                .map_err(|err| format!("{}: {err}", path.display())),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(format!("{}: {err}", path.display())),
+        }
+    }
+
     /// Parses and validates a `hooks.toml` document.
     pub fn parse(text: &str, source: HookSource) -> Result<Self, String> {
         let raw: RawHooks = toml::from_str(text).map_err(|err| err.to_string())?;
@@ -153,4 +186,201 @@ fn validate(stage: HookStage, source: HookSource, raw: RawHook) -> Result<Hook, 
         timeout: Duration::from_secs(secs),
         max_attempts,
     })
+}
+
+/// What a hook is told about the event that triggered it.
+#[derive(Debug, Clone, Copy)]
+pub struct HookContext<'a> {
+    pub session_id: &'a str,
+    pub workspace_root: &'a Path,
+    /// Tool name and input; `None` for `on_stop`.
+    pub tool: Option<(&'a str, &'a Value)>,
+}
+
+/// Result of one hook run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookOutcome {
+    /// `true` only if the program ran and exited with code 0.
+    pub ok: bool,
+    /// Why the hook failed, if it did, followed by its redacted output.
+    pub detail: String,
+}
+
+/// Runs `hook` in the workspace and waits until its whole process tree is gone.
+///
+/// The event is written to stdin as one JSON object. The program is started
+/// directly, never through a shell, without `ZEAL_*` variables.
+pub async fn run_hook(
+    hook: &Hook,
+    context: HookContext<'_>,
+    on_spawn: Option<&ChildPidCallback>,
+    cancel: &CancellationToken,
+) -> HookOutcome {
+    let failed = |reason: String| HookOutcome {
+        ok: false,
+        detail: reason,
+    };
+    let Some((program, args)) = hook.command.split_first() else {
+        return failed("command is empty".to_string());
+    };
+    let mut cmd = Command::new(resolve_program(program, context.workspace_root));
+    cmd.args(args)
+        .current_dir(context.workspace_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_scrubbed_env(&mut cmd);
+    #[cfg(windows)]
+    {
+        // The daemon has no console, so every console program would open a window.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = match ManagedChild::spawn(&mut cmd) {
+        Ok(child) => child,
+        Err(err) => return failed(format!("could not start '{program}': {err}")),
+    };
+    // Registered before the hook receives any input (D18).
+    if let (Some(on_spawn), Some(pid)) = (on_spawn, child.id()) {
+        on_spawn(pid);
+    }
+
+    let mut event = json!({
+        "event": hook.stage.as_str(),
+        "session_id": context.session_id,
+        "workspace_root": context.workspace_root.to_string_lossy(),
+    });
+    if let Some((name, input)) = context.tool {
+        event["tool_name"] = json!(name);
+        event["tool_input"] = input.clone();
+    }
+    let stdin = child.child_mut().stdin.take();
+    let writer = tokio::spawn(async move {
+        if let Some(mut stdin) = stdin {
+            // A hook that ignores its input closes the pipe early.
+            let _ = stdin.write_all(format!("{event}\n").as_bytes()).await;
+        }
+    });
+
+    let output = Arc::new(Mutex::new(OutputTail::default()));
+    let stdout = child.child_mut().stdout.take();
+    let stderr = child.child_mut().stderr.take();
+    let readers = {
+        let output = Arc::clone(&output);
+        tokio::spawn(async move {
+            tokio::join!(drain(stdout, &output), drain(stderr, &output));
+        })
+    };
+
+    let failure = tokio::select! {
+        status = child.wait() => match status {
+            Ok(status) if status.success() => None,
+            Ok(status) => Some(match status.code() {
+                Some(code) => format!("exit code {code}"),
+                None => status.to_string(),
+            }),
+            Err(err) => Some(format!("could not wait for the hook: {err}")),
+        },
+        () = tokio::time::sleep(hook.timeout) => {
+            Some(format!("timed out after {}s", hook.timeout.as_secs()))
+        }
+        () = cancel.cancelled() => Some("cancelled".to_string()),
+    };
+    // Also ends background processes the hook left behind; they hold the pipes open.
+    child.kill_tree();
+    writer.abort();
+    let abort_readers = readers.abort_handle();
+    if tokio::time::timeout(PIPE_CLOSE_TIMEOUT, readers)
+        .await
+        .is_err()
+    {
+        abort_readers.abort();
+    }
+
+    let text = output.lock().map(|tail| tail.text()).unwrap_or_default();
+    let detail = match &failure {
+        Some(reason) if text.is_empty() => reason.clone(),
+        Some(reason) => format!("{reason}\n{text}"),
+        None => text,
+    };
+    HookOutcome {
+        ok: failure.is_none(),
+        detail: redact_secrets(&detail),
+    }
+}
+
+/// Last [`MAX_OUTPUT_BYTES`] of a hook's output.
+#[derive(Default)]
+struct OutputTail {
+    bytes: VecDeque<u8>,
+    truncated: bool,
+}
+
+impl OutputTail {
+    fn push(&mut self, chunk: &[u8]) {
+        self.bytes.extend(chunk);
+        let excess = self.bytes.len().saturating_sub(MAX_OUTPUT_BYTES);
+        if excess > 0 {
+            self.bytes.drain(..excess);
+            self.truncated = true;
+        }
+    }
+
+    fn text(&self) -> String {
+        let bytes: Vec<u8> = self.bytes.iter().copied().collect();
+        let text = String::from_utf8_lossy(&bytes);
+        let marker = if self.truncated {
+            "[earlier output omitted]\n"
+        } else {
+            ""
+        };
+        format!("{marker}{}", text.trim())
+    }
+}
+
+/// Reads `pipe` to its end, so the hook never blocks on a full pipe.
+async fn drain<R: AsyncRead + Unpin>(pipe: Option<R>, output: &Mutex<OutputTail>) {
+    let Some(mut pipe) = pipe else { return };
+    let mut buf = [0u8; 4096];
+    while let Ok(n) = pipe.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        if let Ok(mut tail) = output.lock() {
+            tail.push(&buf[..n]);
+        }
+    }
+}
+
+/// Resolves the program of a hook: a path is relative to the workspace, a bare name
+/// is searched on `PATH`.
+///
+/// On Windows a name without an extension also finds `.cmd` and `.bat` files, so
+/// `["npm", "test"]` works on every platform. The workspace is never searched for a
+/// bare name.
+fn resolve_program(program: &str, workspace_root: &Path) -> PathBuf {
+    let path = Path::new(program);
+    let is_path = path.components().count() > 1 || program.contains(['/', '\\']);
+    if cfg!(windows) && path.extension().is_none() {
+        let dirs: Vec<PathBuf> = if is_path {
+            vec![workspace_root.to_path_buf()]
+        } else {
+            std::env::var_os("PATH")
+                .map(|paths| std::env::split_paths(&paths).collect())
+                .unwrap_or_default()
+        };
+        let found = dirs
+            .iter()
+            .filter(|dir| dir.is_absolute())
+            .flat_map(|dir| ["exe", "cmd", "bat"].map(|ext| dir.join(path).with_extension(ext)))
+            .find(|candidate| candidate.is_file());
+        if let Some(found) = found {
+            return found;
+        }
+    }
+    if is_path {
+        workspace_root.join(path)
+    } else {
+        path.to_path_buf()
+    }
 }

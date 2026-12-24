@@ -24,6 +24,10 @@ pub fn apply_scrubbed_env(cmd: &mut Command) {
 /// process tree is terminated when dropped.
 pub struct ManagedChild {
     child: Child,
+    /// Process group to kill. Kept because the PID is gone once the root is reaped,
+    /// while its descendants may still run.
+    #[cfg(unix)]
+    pgid: Option<i32>,
     #[cfg(windows)]
     job: Option<JobObjectGuard>,
 }
@@ -50,6 +54,8 @@ impl ManagedChild {
         };
 
         Ok(Self {
+            #[cfg(unix)]
+            pgid: child.id().and_then(|pid| i32::try_from(pid).ok()),
             child,
             #[cfg(windows)]
             job,
@@ -78,10 +84,7 @@ impl ManagedChild {
         }
         #[cfg(unix)]
         {
-            if let Some(pid) = self.child.id()
-                && let Ok(pgid) = i32::try_from(pid)
-                && pgid > 0
-            {
+            if let Some(pgid) = self.pgid.take().filter(|pgid| *pgid > 0) {
                 // SAFETY: sending SIGKILL to the negative process group created via `process_group(0)`.
                 unsafe {
                     libc::kill(-pgid, libc::SIGKILL);
