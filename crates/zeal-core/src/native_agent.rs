@@ -1,8 +1,10 @@
 //! Native Rust agent backend driving direct LLM SSE providers (`zeal-llm`),
 //! native file/search/shell tools (`zeal-tools`), and `SKILL.md` progressive disclosure.
 
-use crate::config::LlmConfig;
+use crate::code_intel::{SymbolIndexes, is_excluded};
+use crate::config::{LlmConfig, RepoMapConfig};
 use crate::instructions::ProjectContext;
+use crate::permissions::redact_secrets;
 use crate::store::EventStore;
 use futures_util::future::join_all;
 use serde_json::{Value, json};
@@ -23,15 +25,33 @@ use zeal_llm::{
     parse_provider_and_model,
 };
 use zeal_protocol::{BackendKind, LlmProviderKind, ServerEvent};
+use zeal_tools::symbols::Symbol;
 use zeal_tools::{
-    EditFileArgs, ListFilesArgs, ReadFileArgs, RunShellArgs, SearchFilesArgs, WriteFileArgs,
-    edit_file, list_files, read_file, run_shell, search_files, write_file,
+    AstOutlineArgs, EditFileArgs, ListFilesArgs, ReadFileArgs, RunShellArgs, SearchFilesArgs,
+    SymbolSearchArgs, WriteFileArgs, ast_outline, edit_file, list_files, read_file, run_shell,
+    search_files, write_file,
 };
+
+/// Most symbols in the result of `ast_outline`.
+const MAX_OUTLINE_SYMBOLS: usize = 300;
+
+/// Renders symbols as the redacted result of a tool, with `note` on the last line.
+fn render_symbols(symbols: &[Symbol], note: Option<String>) -> (String, bool) {
+    match serde_json::to_string_pretty(symbols) {
+        Ok(json) => {
+            let note = note.map(|note| format!("\n[{note}]")).unwrap_or_default();
+            (format!("{}{note}", redact_secrets(&json)), false)
+        }
+        Err(err) => (redact_secrets(&err.to_string()), true),
+    }
+}
 
 /// Native Rust agent backend implementing [`AgentBackend`] over `zeal-llm` and `zeal-tools`.
 pub struct NativeAgentBackend {
     store: Arc<EventStore>,
     config: LlmConfig,
+    repo_map: RepoMapConfig,
+    symbol_indexes: Arc<SymbolIndexes>,
     config_dir: PathBuf,
     secrets: Option<Arc<dyn SecretStore>>,
     provider_override: Option<Arc<dyn LlmProvider>>,
@@ -49,6 +69,8 @@ impl NativeAgentBackend {
         Self {
             store,
             config,
+            repo_map: RepoMapConfig::default(),
+            symbol_indexes: Arc::new(SymbolIndexes::default()),
             config_dir,
             secrets: Some(secrets),
             provider_override: None,
@@ -67,10 +89,19 @@ impl NativeAgentBackend {
         Self {
             store,
             config,
+            repo_map: RepoMapConfig::default(),
+            symbol_indexes: Arc::new(SymbolIndexes::default()),
             config_dir,
             secrets: None,
             provider_override: Some(provider),
         }
+    }
+
+    /// Configures repository map injection for this backend.
+    #[must_use]
+    pub fn with_repo_map(mut self, config: RepoMapConfig) -> Self {
+        self.repo_map = config;
+        self
     }
 
     fn resolve_provider(
@@ -138,7 +169,23 @@ impl AgentBackend for NativeAgentBackend {
             let (provider, model) = self.resolve_provider(req.model.as_deref())?;
             let project_ctx =
                 ProjectContext::discover(&req.workspace_root, &self.config_dir).unwrap_or_default();
-            let system_prompt = project_ctx.render_system_prompt(&req.workspace_root);
+            let mut system_prompt = project_ctx.render_system_prompt(&req.workspace_root);
+            if self.repo_map.enabled {
+                let map = self.symbol_indexes.repo_map(
+                    &req.workspace_root,
+                    &req.protected_globs,
+                    self.repo_map.max_chars,
+                );
+                let map = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(AgentError::Cancelled),
+                    map = map => map,
+                };
+                if let Some(map_section) = map {
+                    system_prompt.push_str("\n\n");
+                    system_prompt.push_str(&map_section);
+                }
+            }
             let tools = native_tool_definitions();
 
             let mut messages = self
@@ -289,6 +336,8 @@ impl AgentBackend for NativeAgentBackend {
                             input,
                             req.workspace_root.clone(),
                             project_ctx.clone(),
+                            &self.symbol_indexes,
+                            &req.protected_globs,
                             &event_tx,
                             &on_permission,
                             &on_spawn,
@@ -314,6 +363,8 @@ impl AgentBackend for NativeAgentBackend {
                             input,
                             req.workspace_root.clone(),
                             project_ctx.clone(),
+                            &self.symbol_indexes,
+                            &req.protected_globs,
                             &event_tx,
                             &on_permission,
                             &on_spawn,
@@ -444,6 +495,8 @@ async fn execute_single_tool(
     input: Value,
     workspace_root: PathBuf,
     project_ctx: ProjectContext,
+    symbol_indexes: &SymbolIndexes,
+    protected_globs: &[String],
     event_tx: &mpsc::Sender<BackendEvent>,
     on_permission: &PermissionCallback,
     on_spawn: &Option<ChildPidCallback>,
@@ -492,6 +545,8 @@ async fn execute_single_tool(
         &effective_input,
         &workspace_root,
         project_ctx,
+        symbol_indexes,
+        protected_globs,
         event_tx,
         on_spawn,
         cancel,
@@ -532,6 +587,8 @@ async fn run_tool_dispatch(
     input: &Value,
     workspace_root: &Path,
     project_ctx: ProjectContext,
+    symbol_indexes: &SymbolIndexes,
+    protected_globs: &[String],
     event_tx: &mpsc::Sender<BackendEvent>,
     on_spawn: &Option<ChildPidCallback>,
     cancel: &CancellationToken,
@@ -609,6 +666,38 @@ async fn run_tool_dispatch(
             })
             .await
         }
+        "symbol_search" => match serde_json::from_value::<SymbolSearchArgs>(input_owned) {
+            Ok(args) => match symbol_indexes.search(&ws, protected_globs, args).await {
+                Ok(found) => {
+                    let note = (!found.complete).then(|| {
+                        "The index is not complete, so symbols may be missing.".to_string()
+                    });
+                    render_symbols(&found.symbols, note)
+                }
+                Err(e) => (redact_secrets(&e.to_string()), true),
+            },
+            Err(e) => (format!("invalid symbol_search arguments: {e}"), true),
+        },
+        "ast_outline" => {
+            let globs = protected_globs.to_vec();
+            spawn_tool_blocking(move || {
+                match serde_json::from_value::<AstOutlineArgs>(input_owned) {
+                    Ok(args) => match ast_outline(&ws, &args, &|rel| is_excluded(rel, &globs)) {
+                        Ok(symbols) => {
+                            let shown = &symbols[..symbols.len().min(MAX_OUTLINE_SYMBOLS)];
+                            let omitted = symbols.len() - shown.len();
+                            let note = (omitted > 0).then(|| {
+                                format!("{omitted} more symbols not shown. Use `symbol_search` with this path.")
+                            });
+                            render_symbols(shown, note)
+                        }
+                        Err(e) => (redact_secrets(&e.to_string()), true),
+                    },
+                    Err(e) => (format!("invalid ast_outline arguments: {e}"), true),
+                }
+            })
+            .await
+        }
         "load_skill" => {
             let Some(name) = input
                 .get("name")
@@ -666,7 +755,12 @@ where
 fn is_read_only_tool(name: &str) -> bool {
     matches!(
         name,
-        "read_file" | "search_files" | "list_files" | "load_skill"
+        "read_file"
+            | "search_files"
+            | "list_files"
+            | "load_skill"
+            | "symbol_search"
+            | "ast_outline"
     )
 }
 
@@ -789,6 +883,34 @@ pub fn native_tool_definitions() -> Vec<ToolDefinition> {
                     "name": { "type": "string" }
                 },
                 "required": ["name"]
+            }),
+        },
+        ToolDefinition {
+            name: "symbol_search".to_string(),
+            description: "Search indexed workspace symbols (Rust, Python, TypeScript) by name, kind, or path prefix.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["module", "class", "struct", "enum", "trait", "interface", "type_alias", "function", "method", "constant", "macro"]
+                    },
+                    "path": { "type": "string" },
+                    "max_results": { "type": "integer" }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolDefinition {
+            name: "ast_outline".to_string(),
+            description: "List the AST symbols (types, functions, methods, constants) in a single workspace file.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" }
+                },
+                "required": ["path"]
             }),
         },
     ]

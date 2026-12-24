@@ -255,6 +255,7 @@ fn build_engine(paths: &ZealPaths, config: ZealConfig) -> Result<Arc<CoreEngine>
         BackendKind::Claude,
     )
     .with_safety_net()
+    .with_code_intel()
     .with_global_hooks(paths.config_dir.clone());
     Ok(Arc::new(engine))
 }

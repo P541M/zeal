@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::path::Path;
-use std::process::Command;
 use tempfile::TempDir;
 use zeal_workspace::{
     WorkspaceDiffHunk, WorkspaceDiffLine, WorkspaceDiffLineKind, WorkspaceError, WorkspaceFileDiff,
@@ -8,26 +7,13 @@ use zeal_workspace::{
     find_git,
 };
 
-fn git_cmd(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "test")
-        .env("GIT_AUTHOR_EMAIL", "test@localhost")
-        .env("GIT_COMMITTER_NAME", "test")
-        .env("GIT_COMMITTER_EMAIL", "test@localhost")
-        .output()
-        .expect("git");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
+#[path = "support/git.rs"]
+mod git_support;
+use git_support::run_git;
 
 fn init_repo(dir: &Path, files: &[(&str, &str)]) {
-    git_cmd(dir, &["init"]);
-    git_cmd(dir, &["config", "core.autocrlf", "false"]);
+    run_git(dir, &["init"]);
+    run_git(dir, &["config", "core.autocrlf", "false"]);
     for (rel, content) in files {
         let p = dir.join(rel);
         if let Some(parent) = p.parent() {
@@ -35,8 +21,8 @@ fn init_repo(dir: &Path, files: &[(&str, &str)]) {
         }
         std::fs::write(&p, content).expect("write");
     }
-    git_cmd(dir, &["add", "-A"]);
-    git_cmd(dir, &["commit", "-m", "initial"]);
+    run_git(dir, &["add", "-A"]);
+    run_git(dir, &["commit", "-m", "initial"]);
 }
 
 #[test]
@@ -188,7 +174,7 @@ fn excludes_control_paths_and_handles_staged_renames_cleanly() {
     std::fs::write(wt.path.join(".mcp.json"), "{}").expect("write");
 
     // Stage a rename so `git status --porcelain=v1 -z` emits `R  new_file.rs\0old_file.rs\0`.
-    git_cmd(&wt.path, &["mv", "old_file.rs", "new_file.rs"]);
+    run_git(&wt.path, &["mv", "old_file.rs", "new_file.rs"]);
 
     let diffs = compute_worktree_diff(&git, &wt.path, &wt.base_oid).expect("diff");
     let paths: Vec<&str> = diffs.iter().map(|d| d.path.as_str()).collect();

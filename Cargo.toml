@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/zeal-protocol",
+    "crates/zeal-process",
     "crates/zeal-llm",
     "crates/zeal-tools",
     "crates/zeal-workspace",
@@ -21,6 +22,7 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 zeal-protocol = { path = "crates/zeal-protocol" }
+zeal-process = { path = "crates/zeal-process" }
 zeal-llm = { path = "crates/zeal-llm" }
 zeal-tools = { path = "crates/zeal-tools" }
 zeal-workspace = { path = "crates/zeal-workspace" }
@@ -49,6 +51,11 @@ tokio-util = "0.7"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tree-sitter = "0.25"
+tree-sitter-python = "0.23"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+url = "2"
 dirs = "6"
 rusqlite = { version = "0.32", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }

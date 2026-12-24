@@ -226,3 +226,85 @@ fn assert_windows_dacl_owner_only(path: &std::path::Path) {
         CloseHandle(token);
     }
 }
+
+#[test]
+fn repo_map_defaults_and_overrides() {
+    let tmp = TempDir::new().expect("tempdir");
+    let missing = tmp.path().join("missing.toml");
+    let defaults = ZealConfig::load_or_default(&missing).expect("defaults");
+    assert!(defaults.repo_map.enabled);
+    assert_eq!(defaults.repo_map.max_chars, 6000);
+
+    let custom_path = tmp.path().join("custom.toml");
+    fs::write(
+        &custom_path,
+        r#"
+[repo_map]
+enabled = false
+max_chars = 2500
+"#,
+    )
+    .expect("write");
+    let custom = ZealConfig::load_or_default(&custom_path).expect("custom");
+    assert!(!custom.repo_map.enabled);
+    assert_eq!(custom.repo_map.max_chars, 2500);
+}
+
+#[test]
+fn lsp_defaults_and_server_tables() {
+    let tmp = TempDir::new().expect("tempdir");
+    let missing = tmp.path().join("missing.toml");
+    let defaults = ZealConfig::load_or_default(&missing).expect("defaults");
+    assert!(defaults.lsp.enabled);
+    assert!(!defaults.lsp.run_project_code);
+    assert_eq!(defaults.lsp.wait_ms, 800);
+    assert_eq!(defaults.lsp.final_wait_ms, 15_000);
+    assert_eq!(defaults.lsp.idle_stop_secs, 600);
+    assert!(defaults.lsp.servers.is_empty());
+
+    let custom_path = tmp.path().join("lsp.toml");
+    fs::write(
+        &custom_path,
+        r#"
+[lsp]
+enabled = true
+run_project_code = true
+wait_ms = 1200
+final_wait_ms = 5000
+idle_stop_secs = 120
+
+[lsp.servers.python]
+command = ["pyright-langserver", "--stdio"]
+extensions = ["py"]
+language_id = "python"
+"#,
+    )
+    .expect("write");
+    let custom = ZealConfig::load_or_default(&custom_path).expect("custom");
+    assert!(custom.lsp.run_project_code);
+    assert_eq!(custom.lsp.wait_ms, 1200);
+    assert_eq!(custom.lsp.final_wait_ms, 5000);
+    assert_eq!(custom.lsp.idle_stop_secs, 120);
+    let py = custom.lsp.servers.get("python").expect("python server");
+    assert_eq!(py.command, vec!["pyright-langserver", "--stdio"]);
+    assert_eq!(py.extensions, vec!["py"]);
+    assert_eq!(py.language_id.as_deref(), Some("python"));
+
+    let unknown_key_path = tmp.path().join("bad_lsp.toml");
+    fs::write(
+        &unknown_key_path,
+        r#"
+[lsp.servers.python]
+command = ["pyright-langserver", "--stdio"]
+extensions = ["py"]
+unknown_option = true
+"#,
+    )
+    .expect("write");
+    let err = ZealConfig::load_or_default(&unknown_key_path)
+        .expect_err("unknown key in [lsp.servers.*] must fail");
+    assert!(
+        matches!(err, CoreError::ConfigParse { .. }),
+        "expected ConfigParse, got {err:?}"
+    );
+}

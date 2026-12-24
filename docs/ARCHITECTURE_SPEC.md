@@ -125,6 +125,7 @@ zeal/
 │   └── ARCHITECTURE_SPEC.md    # This document
 ├── crates/
 │   ├── zeal-protocol/       # Shared IPC types, ClientCommand, ServerEvent, ACP JSON-RPC types
+│   ├── zeal-process/        # Child processes: environment scrubbing, program lookup, process-tree cleanup
 │   ├── zeal-llm/            # Direct LLM providers (Anthropic, OpenAI, Gemini), streaming, token accounting
 │   ├── zeal-tools/          # File read/edit/patch, ripgrep search, PTY shell, LSP client, tree-sitter, sandbox
 │   ├── zeal-browser/        # (Phase 5) CDP browser automation, DOM/console/network capture, live screencast stream

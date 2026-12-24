@@ -77,6 +77,43 @@ fn resolve_cli_unix(
         })
 }
 
+/// Finds the program for `binary`, never inside `workspace_root`, on every platform.
+/// Bare name: absolute `PATH` entries only. Absolute path: used as it is. Relative path: error.
+/// On Windows a bare name without an extension is tried as .exe, .cmd, .bat.
+pub fn resolve_outside_workspace(binary: &Path, workspace_root: &Path) -> io::Result<PathBuf> {
+    resolve_outside_workspace_in(binary, workspace_root, std::env::var_os("PATH").as_deref())
+}
+
+fn resolve_outside_workspace_in(
+    binary: &Path,
+    workspace_root: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> io::Result<PathBuf> {
+    let workspace = std::fs::canonicalize(workspace_root)?;
+    if is_bare_name(binary) {
+        return search_path_outside_workspace(binary, Some(&workspace), path_var);
+    }
+    if binary.is_absolute() {
+        if !binary.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "program path is not a file",
+            ));
+        }
+        if resolves_into(binary, &workspace) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "program resolves inside the workspace",
+            ));
+        }
+        return Ok(binary.to_path_buf());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "relative program path is not allowed",
+    ))
+}
+
 #[cfg(windows)]
 fn resolve_cli_in(
     binary: &Path,
@@ -86,6 +123,31 @@ fn resolve_cli_in(
     if binary.components().count() != 1 {
         return Ok(binary.to_path_buf());
     }
+    let workspace = std::fs::canonicalize(workspace_root).ok();
+    search_path_outside_workspace(binary, workspace.as_deref(), path_var)
+}
+
+/// Whether the real location of `file` is below the canonical `workspace`.
+/// Store app aliases on Windows run but have no canonical path; for them the
+/// directory decides.
+fn resolves_into(file: &Path, workspace: &Path) -> bool {
+    std::fs::canonicalize(file)
+        .or_else(|err| file.parent().map_or(Err(err), std::fs::canonicalize))
+        .map_or(true, |real| real.starts_with(workspace))
+}
+
+fn is_bare_name(path: &Path) -> bool {
+    let mut components = path.components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
+}
+
+fn search_path_outside_workspace(
+    binary: &Path,
+    workspace: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> io::Result<PathBuf> {
+    #[cfg(windows)]
     let names: Vec<PathBuf> = if binary.extension().is_some() {
         vec![binary.to_path_buf()]
     } else {
@@ -93,22 +155,34 @@ fn resolve_cli_in(
             .map(|ext| binary.with_extension(ext))
             .to_vec()
     };
-    let workspace = std::fs::canonicalize(workspace_root).ok();
-    std::env::split_paths(path_var.unwrap_or_default())
-        .filter(|dir| dir.is_absolute())
-        .filter(|dir| match (&workspace, std::fs::canonicalize(dir)) {
-            (Some(workspace), Ok(real)) => !real.starts_with(workspace),
-            (None, Ok(_)) => true,
-            (_, Err(_)) => false,
-        })
-        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
-        .find(|candidate| candidate.is_file())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "program not found on PATH outside the workspace",
-            )
-        })
+    #[cfg(not(windows))]
+    let names: Vec<PathBuf> = vec![binary.to_path_buf()];
+
+    for dir in std::env::split_paths(path_var.unwrap_or_default()) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let Ok(real_dir) = std::fs::canonicalize(&dir) else {
+            continue;
+        };
+        if workspace.is_some_and(|ws| real_dir.starts_with(ws)) {
+            continue;
+        }
+        for name in &names {
+            let candidate = dir.join(name);
+            if !candidate.is_file() {
+                continue;
+            }
+            if workspace.is_some_and(|ws| resolves_into(&candidate, ws)) {
+                continue;
+            }
+            return Ok(candidate);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "program not found on PATH outside the workspace",
+    ))
 }
 
 /// RAII wrapper around a spawned [`Child`] that guarantees the entire child
@@ -280,11 +354,14 @@ fn attach_kill_on_close_job(child: &Child) -> io::Result<JobObjectGuard> {
     Ok(guard)
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod resolve_tests {
+    #[cfg(windows)]
     use super::resolve_cli_in;
+    use super::resolve_outside_workspace_in;
     use std::ffi::OsString;
     use std::fs;
+    use std::io;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -308,6 +385,7 @@ mod resolve_tests {
             path
         }
 
+        #[cfg(windows)]
         fn resolve(&self, binary: &str, path_dirs: &[&str]) -> Option<PathBuf> {
             let path_var: OsString =
                 std::env::join_paths(path_dirs.iter().map(|d| self.base.join(d))).expect("PATH");
@@ -321,6 +399,73 @@ mod resolve_tests {
         }
     }
 
+    #[cfg(windows)]
+    const TOOL_EXT: &str = "tool.exe";
+    #[cfg(not(windows))]
+    const TOOL_EXT: &str = "tool";
+
+    #[test]
+    fn bare_name_is_found_on_absolute_path_entries_only() {
+        let dirs = Dirs::new("outside-bare");
+        let ws = dirs.base.join("ws");
+        let expected = dirs.file(&format!("tools/{TOOL_EXT}"), "");
+        dirs.file(&format!("ws/{TOOL_EXT}"), "");
+
+        let path_var = std::env::join_paths([dirs.base.join("tools")]).expect("PATH");
+        let found = resolve_outside_workspace_in(Path::new("tool"), &ws, Some(&path_var))
+            .expect("found in tools/");
+        assert_eq!(found, expected);
+
+        let only_rel_and_ws = std::env::join_paths([PathBuf::from("."), ws.clone()]).expect("PATH");
+        let err = resolve_outside_workspace_in(Path::new("tool"), &ws, Some(&only_rel_and_ws))
+            .expect_err("must not resolve from relative or workspace PATH entries");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn program_that_resolves_into_the_workspace_is_refused() {
+        let dirs = Dirs::new("outside-link");
+        let ws = dirs.base.join("ws");
+        let in_ws = dirs.file(&format!("ws/bin/{TOOL_EXT}"), "");
+
+        let err = resolve_outside_workspace_in(&in_ws, &ws, None)
+            .expect_err("absolute path inside workspace must be refused");
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
+
+        let link_dir = dirs.base.join("linked_bin");
+        let target_dir = ws.join("bin");
+        #[cfg(windows)]
+        {
+            let status = Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_dir)
+                .arg(&target_dir)
+                .status()
+                .expect("run mklink /J");
+            assert!(status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target_dir, &link_dir).expect("create symlink");
+        }
+
+        let path_var = std::env::join_paths([&link_dir]).expect("PATH");
+        let err = resolve_outside_workspace_in(Path::new("tool"), &ws, Some(&path_var))
+            .expect_err("PATH entry linking into workspace must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn relative_path_is_refused() {
+        let dirs = Dirs::new("outside-rel");
+        let ws = dirs.base.join("ws");
+        dirs.file("bin/tool", "");
+        let err = resolve_outside_workspace_in(Path::new("bin/tool"), &ws, None)
+            .expect_err("relative path must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(windows)]
     #[test]
     fn npm_cmd_shim_is_found_and_receives_its_arguments() {
         let dirs = Dirs::new("shim");
@@ -339,6 +484,7 @@ mod resolve_tests {
         assert!(stdout.contains("a b"), "{stdout}");
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn shim_does_not_run_programs_from_the_workspace() {
         let dirs = Dirs::new("cwd");
@@ -359,6 +505,35 @@ mod resolve_tests {
         assert!(!output.status.success());
     }
 
+    /// Windows cannot resolve the real path of these links, but it can run them.
+    /// Checks the ones installed on this machine, if any.
+    #[cfg(windows)]
+    #[test]
+    fn store_app_aliases_are_found() {
+        let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+            return;
+        };
+        let aliases = PathBuf::from(local).join("Microsoft").join("WindowsApps");
+        let Ok(entries) = fs::read_dir(&aliases) else {
+            return;
+        };
+        let dirs = Dirs::new("alias");
+        let ws = dirs.base.join("ws");
+        for path in entries.flatten().map(|entry| entry.path()) {
+            if !path.is_file() || fs::canonicalize(&path).is_ok() {
+                continue;
+            }
+            let name = Path::new(path.file_name().expect("file name"));
+            let path_var = Some(aliases.as_os_str());
+            assert_eq!(resolve_cli_in(name, &ws, path_var).ok(), Some(path.clone()));
+            assert_eq!(
+                resolve_outside_workspace_in(&path, &ws, None).ok(),
+                Some(path.clone())
+            );
+        }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn path_order_wins_and_exe_precedes_cmd_in_one_directory() {
         let dirs = Dirs::new("order");
@@ -372,6 +547,7 @@ mod resolve_tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn programs_in_the_workspace_or_relative_path_entries_are_never_used() {
         let dirs = Dirs::new("workspace");
@@ -385,6 +561,7 @@ mod resolve_tests {
         assert!(resolve_cli_in(Path::new("fakecli"), &workspace, Some(&relative)).is_err());
     }
 
+    #[cfg(windows)]
     #[test]
     fn explicit_paths_are_left_alone_and_extensions_are_respected() {
         let dirs = Dirs::new("explicit");
