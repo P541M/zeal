@@ -120,7 +120,7 @@ enum Commands {
         /// Message text to send to the session.
         message: String,
     },
-    /// Review and trust the `.zeal` configuration of the current directory.
+    /// Review and trust the project configuration of the current directory.
     Trust {
         #[command(subcommand)]
         action: TrustAction,
