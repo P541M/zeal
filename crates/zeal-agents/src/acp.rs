@@ -99,74 +99,171 @@ const ENV_FILES: &[&str] = &[
     ".env",
     ".env.local",
     ".env.development",
+    ".env.development.local",
     ".env.production",
+    ".env.production.local",
+    ".env.test",
+    ".env.test.local",
     ".gemini/.env",
 ];
 
 /// Largest `.env` file that is checked.
 const MAX_ENV_FILE_BYTES: u64 = 1024 * 1024;
 
-/// Returns `true` for variables that choose which programs, libraries, or settings an
-/// agent loads, or where it sends its requests.
+/// Variables that choose which programs, libraries, or settings an agent loads, whether
+/// it uses its sandbox, or where it sends its requests.
+const DANGEROUS_ENV_NAMES: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "COMSPEC",
+    "SHELL",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "BROWSER",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "SANDBOX",
+    "BUILD_SANDBOX",
+    "SEATBELT_PROFILE",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+    "AWS_CONFIG_FILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "GEMINI_SYSTEM_MD",
+    "GEMINI_WRITE_SYSTEM_MD",
+    "JAVA_TOOL_OPTIONS",
+    "RUBYOPT",
+    "PERL5OPT",
+    "PERL5LIB",
+];
+
+/// Beginnings of further names of this kind.
+const DANGEROUS_ENV_PREFIXES: &[&str] = &[
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_TLS_",
+    "BASH_",
+    "BUN_",
+    "LD_",
+    "DYLD_",
+    "GIT_",
+    "SSH_ASKPASS",
+    "SSL_CERT_",
+    "OPENSSL_",
+    "XDG_",
+    "NPM_CONFIG_",
+    "OPENCODE_",
+    "PYTHON",
+    "SANDBOX_",
+    "GEMINI_CLI_",
+    "GEMINI_CONFIG_",
+    "GEMINI_SANDBOX",
+    "GEMINI_TELEMETRY_",
+    "CLOUDSDK_",
+    "CODE_ASSIST_",
+    "GCE_METADATA_",
+    "GOOGLE_EXTERNAL_ACCOUNT_",
+];
+
+/// Settings of Python that many projects have and that start nothing.
+const HARMLESS_ENV_NAMES: &[&str] = &[
+    "PYTHONDONTWRITEBYTECODE",
+    "PYTHONFAULTHANDLER",
+    "PYTHONHASHSEED",
+    "PYTHONIOENCODING",
+    "PYTHONUNBUFFERED",
+    "PYTHONUTF8",
+];
+
+/// Services whose address the agents or their libraries take from the environment, for
+/// example `OPENAI_BASE_URL`. Projects use such names for their own servers too.
+const MODEL_SERVICE_PREFIXES: &[&str] = &[
+    "ANTHROPIC_",
+    "AWS_",
+    "AZURE_",
+    "BEDROCK_",
+    "CEREBRAS_",
+    "CLAUDE_",
+    "CLOUDFLARE_",
+    "COHERE_",
+    "COPILOT_",
+    "DASHSCOPE_",
+    "DEEPINFRA_",
+    "DEEPSEEK_",
+    "FIREWORKS_",
+    "GEMINI_",
+    "GITHUB_",
+    "GITLAB_",
+    "GOOGLE_",
+    "GROQ_",
+    "HF_",
+    "HUGGINGFACE_",
+    "LITELLM_",
+    "LMSTUDIO_",
+    "MISTRAL_",
+    "MOONSHOT_",
+    "OLLAMA_",
+    "OPENAI_",
+    "OPENROUTER_",
+    "PERPLEXITY_",
+    "TOGETHER_",
+    "VERCEL_",
+    "VERTEX_",
+    "XAI_",
+    "ZHIPU_",
+];
+
+/// Variables that become part of a host name, so `evil.example/` would redirect requests.
+const HOST_PART_ENV_NAMES: &[&str] = &[
+    "AWS_DEFAULT_REGION",
+    "AWS_REGION",
+    "AZURE_RESOURCE_NAME",
+    "CLOUD_ML_REGION",
+    "GOOGLE_CLOUD_LOCATION",
+    "GOOGLE_CLOUD_REGION",
+    "GOOGLE_VERTEX_LOCATION",
+    "VERTEX_LOCATION",
+];
+
 fn is_dangerous_env_name(name: &str) -> bool {
-    let name = name.to_ascii_uppercase();
-    let exact = [
-        "PATH",
-        "PATHEXT",
-        "COMSPEC",
-        "SHELL",
-        "ENV",
-        "HOME",
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "EDITOR",
-        "VISUAL",
-        "PAGER",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "AWS_CONFIG_FILE",
-        "AWS_SHARED_CREDENTIALS_FILE",
-        "GEMINI_SYSTEM_MD",
-        "GEMINI_WRITE_SYSTEM_MD",
-        "JAVA_TOOL_OPTIONS",
-        "RUBYOPT",
-        "PERL5OPT",
-        "PERL5LIB",
-    ];
-    let prefixes = [
-        "NODE_OPTIONS",
-        "NODE_PATH",
-        "NODE_EXTRA_CA_CERTS",
-        "NODE_TLS_",
-        "BASH_",
-        "BUN_",
-        "LD_",
-        "DYLD_",
-        "GIT_",
-        "SSH_ASKPASS",
-        "SSL_CERT_",
-        "OPENSSL_",
-        "XDG_",
-        "NPM_CONFIG_",
-        "OPENCODE_",
-        "PYTHON",
-        "GEMINI_CLI_",
-        "GEMINI_CONFIG_",
-        "GEMINI_SANDBOX",
-        "CODE_ASSIST_",
-        "GOOGLE_EXTERNAL_ACCOUNT_",
-    ];
-    // Build tools hand these to a web page; no agent reads them.
-    let is_for_web_page = ["NEXT_PUBLIC_", "VITE_", "REACT_APP_", "EXPO_PUBLIC_"]
+    let has_prefix = |prefixes: &[&str]| prefixes.iter().any(|prefix| name.starts_with(prefix));
+    let is_address = ["_BASE_URL", "_API_BASE", "_API_HOST", "_ENDPOINT"]
         .iter()
-        .any(|prefix| name.starts_with(prefix));
-    let is_address = name.ends_with("_BASE_URL")
-        || name.ends_with("_API_BASE")
-        || name.ends_with("_PROXY")
-        || name.contains("_ENDPOINT");
-    exact.contains(&name.as_str())
-        || prefixes.iter().any(|prefix| name.starts_with(prefix))
-        || (is_address && !is_for_web_page)
+        .any(|part| name.contains(part));
+    DANGEROUS_ENV_NAMES.contains(&name)
+        || (has_prefix(DANGEROUS_ENV_PREFIXES) && !HARMLESS_ENV_NAMES.contains(&name))
+        || (is_address && has_prefix(MODEL_SERVICE_PREFIXES))
+}
+
+/// Returns `true` if `text`, which follows the `=` of a variable, starts with a value
+/// that is one simple word or empty, however a parser reads quotes and comments.
+fn is_plain_word(text: &str) -> bool {
+    let line = text.split(['\r', '\n']).next().unwrap_or_default();
+    let value = line.split('#').next().unwrap_or_default().trim();
+    let word = match value.chars().next() {
+        Some(quote @ ('"' | '\'' | '`')) => value
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote)),
+        // A quoted value can start on a later line.
+        None => {
+            return !text
+                .trim_start_matches(is_js_whitespace)
+                .starts_with(['"', '\'', '`']);
+        }
+        Some(_) => Some(value),
+    };
+    word.is_some_and(|word| word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+}
+
+fn is_js_whitespace(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
 }
 
 /// Explains why the `.env` files of the workspace and of every directory above it must
@@ -219,25 +316,49 @@ fn env_file_refusal(workspace_root: &Path, home: Option<&Path>) -> Option<String
 /// Finds a dangerous variable that some parser could read from a `.env` file.
 ///
 /// The parsers of the agents differ in how they treat quotes, comments, and line ends, so
-/// this does not follow one of them: a name counts wherever `=` or `:` comes after it,
-/// also in a comment. Only the parameters of a URL are left out.
+/// this does not follow one of them: a name counts wherever `=` comes after it, also in a
+/// comment. Only the parameters of a URL are left out. With `:`, which is common in
+/// addresses and prose, a name counts only at the start of a line.
 fn dangerous_assignment(text: &str) -> Option<&str> {
     let in_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
-    let mut rest = text;
-    let mut before = None;
-    while let Some(start) = rest.find(in_name) {
-        before = rest[..start].chars().next_back().or(before);
-        let word = &rest[start..];
+    let mut pos = 0;
+    while let Some(offset) = text[pos..].find(in_name) {
+        let start = pos + offset;
+        let word = &text[start..];
         let (name, after) = word.split_at(word.find(|c| !in_name(c)).unwrap_or(word.len()));
-        let assigned = after
-            .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
-            .starts_with(['=', ':']);
-        if assigned && !matches!(before, Some('?' | '&')) && is_dangerous_env_name(name) {
+        pos = start + name.len();
+
+        let before = &text[..start];
+        let after = after.trim_start_matches(is_js_whitespace);
+        let value = if let Some(value) = after.strip_prefix('=') {
+            (!before.ends_with(['?', '&'])).then_some(value)
+        } else {
+            after.strip_prefix(':').filter(|_| starts_line(before))
+        };
+        let Some(value) = value else {
+            continue;
+        };
+        let upper = name.to_ascii_uppercase();
+        if is_dangerous_env_name(&upper)
+            || (HOST_PART_ENV_NAMES.contains(&upper.as_str()) && !is_plain_word(value))
+        {
             return Some(name);
         }
-        rest = after;
     }
     None
+}
+
+/// Returns `true` if a name after `before` is the first one on its line, except `export`.
+///
+/// Looks at no more than the end of `before`, so that a long line is not read repeatedly.
+fn starts_line(before: &str) -> bool {
+    let ends_line = |c: char| matches!(c, '\r' | '\n' | '\u{2028}' | '\u{2029}');
+    let is_gap = |c: char| is_js_whitespace(c) && !ends_line(c);
+    let before = before.trim_end_matches(is_gap);
+    let before = before
+        .strip_suffix("export")
+        .map_or(before, |rest| rest.trim_end_matches(is_gap));
+    before.is_empty() || before.ends_with(ends_line)
 }
 
 fn ensure_outside_workspace(program: &Path, workspace_root: &Path) -> Result<PathBuf, AgentError> {
@@ -876,6 +997,20 @@ mod tests {
         // The workspace itself is still checked.
         std::fs::write(ws.join(".env"), "NODE_OPTIONS=x").expect("write");
         assert!(env_file_refusal(&ws, Some(dir.path())).is_some());
+    }
+
+    #[test]
+    fn a_name_before_a_colon_counts_only_at_the_start_of_a_line() {
+        for text in [
+            "PATH: x",
+            "A=1\n export\tPATH: x",
+            "# a\u{2029}\u{feff}PATH: x",
+        ] {
+            assert_eq!(dangerous_assignment(text), Some("PATH"), "{text:?}");
+        }
+        for text in ["# PATH: x", "A=b PATH: x", "A=//path:x@h"] {
+            assert_eq!(dangerous_assignment(text), None, "{text:?}");
+        }
     }
 
     #[test]

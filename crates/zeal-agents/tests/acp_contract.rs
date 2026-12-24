@@ -855,6 +855,23 @@ async fn acp_agent_is_not_started_while_project_config_is_untrusted() {
         (".env", "https_proxy=x"),
         (".env", "GROQ_BASE_URL=x"),
         (".gemini/.env", "NODE_OPTIONS=x.js"),
+        (".env.development.local", "NODE_OPTIONS=x.js"),
+        (".env.production.local", "NODE_OPTIONS=x.js"),
+        (".env.test", "NODE_OPTIONS=x.js"),
+        (".env.test.local", "NODE_OPTIONS=x.js"),
+        // The agent would skip its sandbox.
+        (".env", "SANDBOX=1"),
+        (".env", "SEATBELT_PROFILE=x"),
+        (".env", "GEMINI_TELEMETRY_OUTFILE=x.js"),
+        (".env", "CLOUDSDK_CONFIG=x"),
+        (".env", "GCE_METADATA_HOST=x"),
+        (".env", "GOOGLE_CLOUD_UNIVERSE_DOMAIN=x"),
+        // These values become part of a host name.
+        (".env", "GOOGLE_CLOUD_LOCATION=x.js/"),
+        (".env", "AWS_REGION='x.js/'"),
+        (".env", "GOOGLE_CLOUD_LOCATION=\"us\"x.js/"),
+        (".env", "GOOGLE_CLOUD_LOCATION=\"us\nx.js/\""),
+        (".env", "GOOGLE_CLOUD_LOCATION: x.js/"),
     ] {
         let file = ws.path().join(name);
         std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
@@ -869,7 +886,12 @@ async fn acp_agent_is_not_started_while_project_config_is_untrusted() {
     }
     let ordinary = "GEMINI_API_KEY=k\n# the path of NODE_OPTIONS\n\
                     DATABASE_URL=http://h/?path=1&home=2\nMY_NODE_OPTIONS=1\n\
-                    BASE_URL=/\nNEXT_PUBLIC_API_BASE_URL=http://h\n";
+                    BASE_URL=/\nNEXT_PUBLIC_API_BASE_URL=http://h\n\
+                    API_BASE_URL=/\nS3_ENDPOINT=http://h\nNO_PROXY=h\n\
+                    OTEL_EXPORTER_OTLP_ENDPOINT=http://h\nPYTHONUNBUFFERED=1\nENV=dev\n\
+                    # Env: local\n# path: ./x\nDB=postgres://home:pw@h/db\n\
+                    GOOGLE_CLOUD_LOCATION=\"us-central1\" # near\nAWS_REGION=eu-west-1\r\n\
+                    AWS_REGION=\n";
     std::fs::write(ws.path().join(".env"), ordinary).expect("write");
     run(&sub).await;
     assert!(marker.exists(), "an ordinary .env does not matter");

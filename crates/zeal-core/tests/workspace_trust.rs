@@ -268,6 +268,7 @@ fn each_external_cli_file_requires_trust_and_detects_edits_and_additions() {
         ".agent/skills/demo/SKILL.md",
         ".agent/workflows/deploy.md",
         ".gemini/settings.json",
+        ".gemini/.env",
         ".gemini/policies/allow.toml",
         ".gemini/skills/demo/SKILL.md",
         ".gemini/commands/deploy.toml",
@@ -302,6 +303,11 @@ fn each_external_cli_file_requires_trust_and_detects_edits_and_additions() {
             "{rel} not listed: {:?}",
             trust.files
         );
+        let shows_content = trust
+            .files
+            .iter()
+            .any(|f| f.content.contains("initial content"));
+        assert_eq!(shows_content, !rel.ends_with(".env"), "{rel}");
 
         let sha = trust.bundle_sha256.expect("sha");
         let granted = WorkspaceTrust::grant_in(
