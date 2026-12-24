@@ -2,6 +2,8 @@
 
 use crate::diff_view::DiffReviewState;
 use crate::markdown::render_markdown_lines;
+use crate::side_view::SideChatView;
+use crate::slash::ExtensionSection;
 use crate::trust_view::{TrustReview, escape_untrusted};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -10,9 +12,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use std::cell::Cell;
 use zeal_protocol::{
-    AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, ClientCommand, EventEnvelope,
-    MemoryChange, MemoryEntry, MemoryProvenance, MemoryScope, PinSource, PinnedItem, ServerEvent,
-    SessionSummary, UsageRow, WorkspaceRef, WorkspaceTrustState,
+    AttachedItem, AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, ClientCommand,
+    EventEnvelope, ExtensionScope, McpServerInfo, McpServerState, MemoryChange, MemoryEntry,
+    MemoryProvenance, MemoryScope, PinSource, PinnedItem, PluginInfo, ServerEvent, SessionSummary,
+    SkillInfo, SkillState, UsageRow, WorkspaceRef, WorkspaceTrustState,
 };
 
 /// Transport mode displayed in the TUI status bar.
@@ -116,6 +119,17 @@ impl PendingApproval {
     pub fn is_memory_save(&self) -> bool {
         self.tool_name == "save_memory"
     }
+
+    /// Returns `(server_name, is_project_server)` when this approval is for an MCP tool.
+    #[must_use]
+    pub fn mcp_server(&self) -> Option<(&str, bool)> {
+        let rest = self.tool_name.strip_prefix("mcp__")?;
+        let (server, _tool) = rest.split_once("__")?;
+        if server.is_empty() {
+            return None;
+        }
+        Some((server, server.starts_with("project-")))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +188,8 @@ pub struct TuiApp {
     trust_max_scroll: Cell<usize>,
     /// All text of the active `save_memory` approval card fit on screen. Set while rendering.
     approval_fully_shown: Cell<bool>,
+    side_chat: SideChatView,
+    pending_extension_section: Option<ExtensionSection>,
     input: String,
     /// Distance in wrapped display lines from the bottom of the transcript.
     /// Stored in a [`Cell`] so `render(&self, frame)` clamps it cleanly against
@@ -212,6 +228,8 @@ impl TuiApp {
             trust_fully_shown: Cell::new(false),
             trust_max_scroll: Cell::new(0),
             approval_fully_shown: Cell::new(false),
+            side_chat: SideChatView::default(),
+            pending_extension_section: None,
             input: String::new(),
             scroll_from_bottom: Cell::new(0),
         }
@@ -289,11 +307,46 @@ impl TuiApp {
         &self.sessions
     }
 
+    /// Returns whether the Side Chat panel is currently open.
+    #[must_use]
+    pub const fn is_side_panel_open(&self) -> bool {
+        self.side_chat.is_open()
+    }
+
+    /// Toggles visibility of the Side Chat panel.
+    pub fn toggle_side_panel(&mut self) {
+        self.side_chat.toggle();
+    }
+
+    /// Scrolls the Side Chat panel if it is open, otherwise the transcript.
+    pub fn page_up_by(&mut self, lines: u16) {
+        if self.side_chat.is_open() {
+            self.side_chat.scroll_up_by(lines);
+        } else {
+            self.scroll_up_by(lines);
+        }
+    }
+
+    /// Scrolls the Side Chat panel if it is open, otherwise the transcript.
+    pub fn page_down_by(&mut self, lines: u16) {
+        if self.side_chat.is_open() {
+            self.side_chat.scroll_down_by(lines);
+        } else {
+            self.scroll_down_by(lines);
+        }
+    }
+
+    /// Records which section of the next `ExtensionList` reply should be displayed.
+    pub(crate) fn expect_extension_list(&mut self, section: ExtensionSection) {
+        self.pending_extension_section = Some(section);
+    }
+
     /// Clears transcript entries and pending state before switching sessions.
     pub fn reset_for_session(&mut self, session_id: Option<String>) {
         self.session_id = session_id;
         self.trust = None;
         self.checkpoints = None;
+        self.pending_extension_section = None;
         self.clear_transcript();
     }
 
@@ -303,6 +356,7 @@ impl TuiApp {
         self.agent_state = "idle".to_string();
         self.rate_limit_notice = None;
         self.items.clear();
+        self.side_chat.clear();
         self.streaming_assistant = false;
         self.streaming_thinking = false;
         self.tool_tree_expanded = true;
@@ -881,12 +935,42 @@ impl TuiApp {
             ServerEvent::UsageReport { days, rows } => {
                 self.push_system(format_usage_report(days, &rows));
             }
-            ServerEvent::ContextAttached { .. }
-            | ServerEvent::ExtensionNotice { .. }
-            | ServerEvent::SideChatQuestion { .. }
-            | ServerEvent::SideChatAnswer { .. }
-            | ServerEvent::SideChatPromoted { .. }
-            | ServerEvent::ExtensionList { .. } => {}
+            ServerEvent::ContextAttached { items } => {
+                if let Some(line) = format_context_attached(&items) {
+                    self.push_system(line);
+                }
+            }
+            ServerEvent::ExtensionNotice { source, message } => {
+                let clean_source = escape_untrusted(&source);
+                let clean_msg = escape_untrusted(&message);
+                let text = if clean_source.is_empty() {
+                    clean_msg
+                } else {
+                    format!("{clean_source}: {clean_msg}")
+                };
+                self.push_system(text);
+            }
+            ServerEvent::SideChatQuestion { content, fresh } => {
+                self.side_chat.push_question(envelope.seq, content, fresh);
+            }
+            ServerEvent::SideChatAnswer {
+                question_seq,
+                content,
+                error,
+            } => {
+                self.side_chat.apply_answer(question_seq, content, error);
+            }
+            ServerEvent::SideChatPromoted { question_seq } => {
+                self.side_chat.mark_promoted(question_seq);
+            }
+            ServerEvent::ExtensionList {
+                servers,
+                plugins,
+                skills,
+            } => {
+                let section = self.pending_extension_section.take();
+                self.push_system(format_extension_list(section, &servers, &plugins, &skills));
+            }
         }
     }
 
@@ -976,6 +1060,23 @@ impl TuiApp {
                     .min(max_with_transcript.max(3))
                     .min(max_without_transcript)
             }
+            Some(pending) if pending.mcp_server().is_some() => {
+                let inner_width = usize::from(frame.area().width.saturating_sub(2));
+                let detail_lines = wrap_words(&escape_untrusted(&pending.detail), inner_width);
+                let desired =
+                    u16::try_from(detail_lines.len().clamp(1, 6).saturating_add(4)).unwrap_or(10);
+                let max_with_transcript = frame
+                    .area()
+                    .height
+                    .saturating_sub(composer_height.saturating_add(4));
+                let max_without_transcript = frame
+                    .area()
+                    .height
+                    .saturating_sub(composer_height.saturating_add(1));
+                desired
+                    .min(max_with_transcript.max(5))
+                    .min(max_without_transcript)
+            }
             Some(_) => 5,
         };
         let transcript_min = if self.pending_approval.is_some()
@@ -1033,22 +1134,45 @@ impl TuiApp {
         );
         frame.render_widget(status_bar, chunks[0]);
 
-        // 2. Center scrollable transcript panel (Markdown + collapsible tool tree)
-        let lines = self.build_transcript_lines();
-        let inner_height = chunks[1].height.saturating_sub(2);
-        let inner_width = chunks[1].width.saturating_sub(2);
+        // 2. Center scrollable transcript panel (+ optional Side Chat panel)
+        let (transcript_area, side_area) = if self.side_chat.is_open() {
+            if frame.area().height < 24 || chunks[1].height < 6 {
+                (None, Some(chunks[1]))
+            } else {
+                let side_height = (chunks[1].height * 2 / 5)
+                    .max(3)
+                    .min(chunks[1].height.saturating_sub(3));
+                let split = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Min(3), Constraint::Length(side_height)])
+                    .split(chunks[1]);
+                (Some(split[0]), Some(split[1]))
+            }
+        } else {
+            (Some(chunks[1]), None)
+        };
 
-        let wrapped_total = wrapped_line_count(&lines, inner_width);
-        let transcript = Paragraph::new(lines)
-            .block(Block::default().borders(Borders::ALL).title("Transcript"))
-            .wrap(Wrap { trim: false });
+        if let Some(area) = transcript_area {
+            let lines = self.build_transcript_lines();
+            let inner_height = area.height.saturating_sub(2);
+            let inner_width = area.width.saturating_sub(2);
 
-        let max_scroll = wrapped_total.saturating_sub(inner_height);
-        let clamped_from_bottom = self.scroll_from_bottom.get().min(max_scroll);
-        self.scroll_from_bottom.set(clamped_from_bottom);
-        let effective_scroll = max_scroll.saturating_sub(clamped_from_bottom);
+            let wrapped_total = wrapped_line_count(&lines, inner_width);
+            let transcript = Paragraph::new(lines)
+                .block(Block::default().borders(Borders::ALL).title("Transcript"))
+                .wrap(Wrap { trim: false });
 
-        frame.render_widget(transcript.scroll((effective_scroll, 0)), chunks[1]);
+            let max_scroll = wrapped_total.saturating_sub(inner_height);
+            let clamped_from_bottom = self.scroll_from_bottom.get().min(max_scroll);
+            self.scroll_from_bottom.set(clamped_from_bottom);
+            let effective_scroll = max_scroll.saturating_sub(clamped_from_bottom);
+
+            frame.render_widget(transcript.scroll((effective_scroll, 0)), area);
+        }
+
+        if let Some(area) = side_area {
+            self.side_chat.render(frame, area);
+        }
 
         // 3. Conditional inline permission approval card
         if let Some(pending) = &self.pending_approval {
@@ -1132,19 +1256,92 @@ impl TuiApp {
                     )));
                 }
                 card_lines
+            } else if let Some((server, is_project)) = pending.mcp_server() {
+                let escaped_tool = escape_untrusted(&pending.tool_name);
+                let escaped_server = escape_untrusted(server);
+                let escaped_summary = escape_untrusted(&pending.summary);
+                let escaped_detail = escape_untrusted(&pending.detail);
+                let server_badge = if is_project {
+                    format!("[server: {escaped_server}, project server]")
+                } else {
+                    format!("[server: {escaped_server}]")
+                };
+
+                let mut card_lines = Vec::new();
+                let header_prefix_len =
+                    escaped_tool.chars().count() + 1 + server_badge.chars().count() + 1;
+                // The server chooses the name of the tool, so it must not push the label away.
+                let mut header_spans = vec![
+                    Span::styled(
+                        format!("{server_badge} "),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        escaped_tool,
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                if inner_width > header_prefix_len + 4 && !escaped_summary.is_empty() {
+                    let rem = u16::try_from(inner_width.saturating_sub(header_prefix_len))
+                        .unwrap_or(u16::MAX);
+                    header_spans.push(Span::raw(format!(
+                        " {}",
+                        truncate_single_line(&escaped_summary, rem)
+                    )));
+                }
+                card_lines.push(Line::from(header_spans));
+
+                let detail_lines = wrap_words(&escaped_detail, inner_width);
+                let detail_rows = inner_height.saturating_sub(2);
+                if detail_lines.len() <= detail_rows {
+                    for line in detail_lines {
+                        card_lines.push(Line::from(Span::styled(
+                            line,
+                            Style::default().fg(Color::Gray),
+                        )));
+                    }
+                } else if detail_rows > 0 {
+                    let shown_rows = detail_rows.saturating_sub(1);
+                    for line in detail_lines.iter().take(shown_rows) {
+                        card_lines.push(Line::from(Span::styled(
+                            line.clone(),
+                            Style::default().fg(Color::Gray),
+                        )));
+                    }
+                    let hidden_chars = detail_lines[shown_rows..].join(" ").chars().count().max(1);
+                    card_lines.push(Line::from(Span::styled(
+                        format!("... ({hidden_chars} more chars hidden)"),
+                        Style::default().fg(Color::Yellow),
+                    )));
+                }
+
+                card_lines.push(Line::from(Span::styled(
+                    "[y] Allow once  [a] Allow session  [n] Deny",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                card_lines
             } else {
                 vec![
                     Line::from(vec![
                         Span::styled(
-                            format!("{} ", pending.tool_name),
+                            format!("{} ", escape_untrusted(&pending.tool_name)),
                             Style::default()
                                 .fg(Color::Yellow)
                                 .add_modifier(Modifier::BOLD),
                         ),
-                        Span::raw(pending.summary.as_str()),
+                        Span::raw(escape_untrusted(&pending.summary)),
                     ]),
                     Line::from(Span::styled(
-                        truncate_single_line(&pending.detail, chunks[2].width.saturating_sub(4)),
+                        truncate_single_line(
+                            &escape_untrusted(&pending.detail),
+                            chunks[2].width.saturating_sub(4),
+                        ),
                         Style::default().fg(Color::Gray),
                     )),
                     Line::from(Span::styled(
@@ -1324,14 +1521,14 @@ impl TuiApp {
                                     Style::default().fg(status_color),
                                 ),
                                 Span::styled(
-                                    tool.tool_name.clone(),
+                                    escape_untrusted(&tool.tool_name),
                                     Style::default().add_modifier(Modifier::BOLD),
                                 ),
-                                Span::raw(format!(" {}", tool.input_summary)),
+                                Span::raw(format!(" {}", escape_untrusted(&tool.input_summary))),
                             ]));
                             if let Some(preview) = &tool.output_preview {
                                 lines.push(Line::from(Span::styled(
-                                    format!("      {preview}"),
+                                    format!("      {}", escape_untrusted(preview)),
                                     Style::default().fg(Color::DarkGray),
                                 )));
                             }
@@ -1554,7 +1751,7 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
         .split(vertical[1])[1]
 }
 
-fn wrapped_line_count(lines: &[Line<'_>], max_width: u16) -> u16 {
+pub(crate) fn wrapped_line_count(lines: &[Line<'_>], max_width: u16) -> u16 {
     let width = usize::from(max_width.max(1));
     let mut total: usize = 0;
 
@@ -1623,6 +1820,184 @@ fn format_approx_tokens(tokens: u64) -> String {
         format!("{}k", (tokens.saturating_add(500)) / 1_000)
     } else {
         tokens.to_string()
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1_000 {
+        let tenths = bytes.saturating_add(50) / 100;
+        format!("{}.{}k", tenths / 10, tenths % 10)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+fn format_context_attached(items: &[AttachedItem]) -> Option<String> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut attached = Vec::new();
+    let mut failed = Vec::new();
+    for item in items {
+        let label = escape_untrusted(&item.label);
+        if let Some(err) = &item.error {
+            failed.push(format!("{label} ({})", escape_untrusted(err)));
+        } else {
+            let size = format_bytes(item.bytes);
+            if item.truncated {
+                attached.push(format!("{label} ({size}, cut)"));
+            } else {
+                attached.push(format!("{label} ({size})"));
+            }
+        }
+    }
+    match (attached.is_empty(), failed.is_empty()) {
+        (false, false) => Some(format!(
+            "attached: {} · failed: {}",
+            attached.join(", "),
+            failed.join(", ")
+        )),
+        (false, true) => Some(format!("attached: {}", attached.join(", "))),
+        (true, false) => Some(format!("failed: {}", failed.join(", "))),
+        (true, true) => None,
+    }
+}
+
+fn extension_scope_str(scope: ExtensionScope) -> &'static str {
+    match scope {
+        ExtensionScope::Global => "global",
+        ExtensionScope::Plugin => "plugin",
+        ExtensionScope::Project => "project",
+    }
+}
+
+fn mcp_state_str(state: McpServerState) -> &'static str {
+    match state {
+        McpServerState::Stopped => "stopped",
+        McpServerState::Starting => "starting",
+        McpServerState::Ready => "ready",
+        McpServerState::Failed => "failed",
+        McpServerState::Untrusted => "untrusted",
+        McpServerState::Disabled => "disabled",
+    }
+}
+
+fn skill_state_str(state: SkillState) -> &'static str {
+    match state {
+        SkillState::Active => "active",
+        SkillState::Shadowed => "shadowed",
+        SkillState::Untrusted => "untrusted",
+        SkillState::Invalid => "invalid",
+    }
+}
+
+fn format_mcp_servers(servers: &[McpServerInfo]) -> String {
+    if servers.is_empty() {
+        return "no MCP servers configured".to_string();
+    }
+    let mut lines = vec![format!("mcp servers ({}):", servers.len())];
+    for srv in servers {
+        let mut line = format!(
+            "  {}  [{}, {}]  {}",
+            escape_untrusted(&srv.name),
+            extension_scope_str(srv.scope),
+            mcp_state_str(srv.state),
+            escape_untrusted(&srv.target),
+        );
+        if !srv.tools.is_empty() {
+            let noun = if srv.tools.len() == 1 {
+                "tool"
+            } else {
+                "tools"
+            };
+            line.push_str(&format!("  ({} {noun})", srv.tools.len()));
+        }
+        if !srv.variables.is_empty() {
+            let vars: Vec<String> = srv.variables.iter().map(|v| escape_untrusted(v)).collect();
+            line.push_str(&format!("  vars: {}", vars.join(", ")));
+        }
+        if let Some(detail) = &srv.detail {
+            line.push_str(&format!("  — {}", escape_untrusted(detail)));
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+fn format_plugins(plugins: &[PluginInfo]) -> String {
+    if plugins.is_empty() {
+        return "no plugins installed".to_string();
+    }
+    let mut lines = vec![format!("plugins ({}):", plugins.len())];
+    for plugin in plugins {
+        let state = if plugin.error.is_some() {
+            "invalid"
+        } else if plugin.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        let mut line = format!(
+            "  {}  ({})  [{state}]",
+            escape_untrusted(&plugin.id),
+            escape_untrusted(&plugin.name),
+        );
+        if !plugin.mentions.is_empty() {
+            let mentions: Vec<String> = plugin
+                .mentions
+                .iter()
+                .map(|m| escape_untrusted(m))
+                .collect();
+            line.push_str(&format!("  mentions: {}", mentions.join(", ")));
+        }
+        if let Some(err) = &plugin.error {
+            line.push_str(&format!("  — {}", escape_untrusted(err)));
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+fn format_skills(skills: &[SkillInfo]) -> String {
+    if skills.is_empty() {
+        return "no skills found".to_string();
+    }
+    let mut lines = vec![format!("skills ({}):", skills.len())];
+    for skill in skills {
+        let mut line = format!(
+            "  {}  [{}, {}]  {}",
+            escape_untrusted(&skill.name),
+            extension_scope_str(skill.scope),
+            skill_state_str(skill.state),
+            format_bytes(skill.bytes),
+        );
+        if !skill.description.is_empty() {
+            line.push_str(&format!("  {}", escape_untrusted(&skill.description)));
+        }
+        if let Some(detail) = &skill.detail {
+            line.push_str(&format!("  — {}", escape_untrusted(detail)));
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+fn format_extension_list(
+    section: Option<ExtensionSection>,
+    servers: &[McpServerInfo],
+    plugins: &[PluginInfo],
+    skills: &[SkillInfo],
+) -> String {
+    match section {
+        Some(ExtensionSection::Servers) => format_mcp_servers(servers),
+        Some(ExtensionSection::Plugins) => format_plugins(plugins),
+        Some(ExtensionSection::Skills) => format_skills(skills),
+        None => [
+            format_mcp_servers(servers),
+            format_plugins(plugins),
+            format_skills(skills),
+        ]
+        .join("\n"),
     }
 }
 
@@ -2620,5 +2995,343 @@ mod tests {
         assert!(rendered.contains("deadbeef"), "{rendered}");
         assert!(rendered.contains("approved fact"), "{rendered}");
         assert!(rendered.contains("/: commands"), "{rendered}");
+    }
+
+    #[test]
+    fn side_answers_stay_out_of_the_transcript() {
+        let mut app = attached_app();
+        app.apply_event(live(ServerEvent::UserMessage {
+            content: "main turn question".to_string(),
+        }));
+        app.apply_event(live(ServerEvent::AgentStateChanged {
+            state: "streaming".to_string(),
+        }));
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 10,
+            event: ServerEvent::SideChatQuestion {
+                content: "quick side question".to_string(),
+                fresh: false,
+            },
+        });
+        assert!(app.is_side_panel_open());
+        assert_eq!(app.agent_state(), "streaming");
+
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 11,
+            event: ServerEvent::SideChatAnswer {
+                question_seq: 10,
+                content: "isolated side answer".to_string(),
+                error: None,
+            },
+        });
+        assert_eq!(app.agent_state(), "streaming");
+
+        let open_render = render_to_string(&app, 100, 24);
+        assert!(open_render.contains("main turn question"), "{open_render}");
+        assert!(open_render.contains("quick side question"), "{open_render}");
+        assert!(
+            open_render.contains("isolated side answer"),
+            "{open_render}"
+        );
+
+        app.toggle_side_panel();
+        assert!(!app.is_side_panel_open());
+        let closed_render = render_to_string(&app, 100, 24);
+        assert!(
+            closed_render.contains("main turn question"),
+            "{closed_render}"
+        );
+        assert!(
+            !closed_render.contains("quick side question"),
+            "side question must not appear in transcript:\n{closed_render}"
+        );
+        assert!(
+            !closed_render.contains("isolated side answer"),
+            "side answer must not appear in transcript:\n{closed_render}"
+        );
+    }
+
+    #[test]
+    fn side_panel_keeps_card_and_composer_visible() {
+        let mut app = attached_app();
+        app.apply_event(live(ServerEvent::UserMessage {
+            content: "MAIN_TRANSCRIPT_LINE".to_string(),
+        }));
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 10,
+            event: ServerEvent::SideChatQuestion {
+                content: "SIDE_Q".to_string(),
+                fresh: false,
+            },
+        });
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 11,
+            event: ServerEvent::SideChatAnswer {
+                question_seq: 10,
+                content: "SIDE_A".to_string(),
+                error: None,
+            },
+        });
+        app.apply_event(live(ServerEvent::PermissionRequested {
+            request_id: "req-side-1".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "Bash".to_string(),
+            summary: "Run cargo test".to_string(),
+            detail: "{}".to_string(),
+        }));
+        for c in "draft_msg".chars() {
+            app.handle_input_char(c);
+        }
+
+        let tall = render_to_string(&app, 80, 24);
+        assert!(tall.contains("MAIN_TRANSCRIPT_LINE"), "{tall}");
+        assert!(tall.contains("SIDE_A"), "{tall}");
+        assert!(tall.contains("[y] Allow once"), "{tall}");
+        assert!(tall.contains("> draft_msg"), "{tall}");
+
+        let short = render_to_string(&app, 80, 16);
+        assert!(
+            !short.contains("MAIN_TRANSCRIPT_LINE"),
+            "below 24 rows, open side panel replaces transcript:\n{short}"
+        );
+        assert!(short.contains("SIDE_A"), "{short}");
+        assert!(short.contains("[y] Allow once"), "{short}");
+        assert!(short.contains("> draft_msg"), "{short}");
+    }
+
+    #[test]
+    fn attachments_and_failures_are_one_line() {
+        let mut app = attached_app();
+        app.apply_event(live(ServerEvent::ContextAttached {
+            items: vec![
+                zeal_protocol::AttachedItem {
+                    label: "src/a.rs".to_string(),
+                    bytes: 3_100,
+                    truncated: false,
+                    error: None,
+                },
+                zeal_protocol::AttachedItem {
+                    label: "github:pr/123".to_string(),
+                    bytes: 8_000,
+                    truncated: true,
+                    error: None,
+                },
+                zeal_protocol::AttachedItem {
+                    label: ".env".to_string(),
+                    bytes: 0,
+                    truncated: false,
+                    error: Some("protected".to_string()),
+                },
+            ],
+        }));
+        app.apply_event(live(ServerEvent::ExtensionNotice {
+            source: "mcp:docs".to_string(),
+            message: "server timed out".to_string(),
+        }));
+
+        let rendered = render_to_string(&app, 140, 24);
+        let expected =
+            "attached: src/a.rs (3.1k), github:pr/123 (8.0k, cut) · failed: .env (protected)";
+        assert!(
+            rendered.lines().any(|line| line.contains(expected)),
+            "expected one-line attachment summary {expected:?} in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("mcp:docs: server timed out"),
+            "expected extension notice in:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn extension_lists_show_state_and_reason() {
+        let event = || {
+            direct(ServerEvent::ExtensionList {
+                servers: vec![zeal_protocol::McpServerInfo {
+                    name: "project-docs".to_string(),
+                    scope: zeal_protocol::ExtensionScope::Project,
+                    target: "docs.example.com".to_string(),
+                    state: zeal_protocol::McpServerState::Failed,
+                    tools: Vec::new(),
+                    variables: vec!["DOCS_TOKEN".to_string()],
+                    detail: Some("connection refused".to_string()),
+                }],
+                plugins: vec![zeal_protocol::PluginInfo {
+                    id: "bad-plugin".to_string(),
+                    name: "Bad".to_string(),
+                    enabled: false,
+                    mentions: Vec::new(),
+                    error: Some("unknown key 'foo'".to_string()),
+                }],
+                skills: vec![zeal_protocol::SkillInfo {
+                    name: "review".to_string(),
+                    description: "code review".to_string(),
+                    scope: zeal_protocol::ExtensionScope::Project,
+                    path: ".zeal/skills/review/SKILL.md".to_string(),
+                    bytes: 1_200,
+                    state: zeal_protocol::SkillState::Shadowed,
+                    detail: Some("shadowed by global skill".to_string()),
+                }],
+            })
+        };
+
+        let mut app = attached_app();
+        app.expect_extension_list(crate::slash::ExtensionSection::Servers);
+        app.apply_event(event());
+        let servers_out = render_to_string(&app, 120, 24);
+        assert!(servers_out.contains("project-docs"), "{servers_out}");
+        assert!(servers_out.contains("failed"), "{servers_out}");
+        assert!(servers_out.contains("connection refused"), "{servers_out}");
+        assert!(!servers_out.contains("bad-plugin"), "{servers_out}");
+        assert!(
+            !servers_out.contains("shadowed by global skill"),
+            "{servers_out}"
+        );
+
+        let mut app = attached_app();
+        app.expect_extension_list(crate::slash::ExtensionSection::Plugins);
+        app.apply_event(event());
+        let plugins_out = render_to_string(&app, 120, 24);
+        assert!(plugins_out.contains("bad-plugin"), "{plugins_out}");
+        assert!(plugins_out.contains("unknown key 'foo'"), "{plugins_out}");
+        assert!(!plugins_out.contains("project-docs"), "{plugins_out}");
+        assert!(
+            !plugins_out.contains("shadowed by global skill"),
+            "{plugins_out}"
+        );
+
+        let mut app = attached_app();
+        app.expect_extension_list(crate::slash::ExtensionSection::Skills);
+        app.apply_event(event());
+        let skills_out = render_to_string(&app, 120, 24);
+        assert!(skills_out.contains("review"), "{skills_out}");
+        assert!(skills_out.contains("shadowed"), "{skills_out}");
+        assert!(
+            skills_out.contains("shadowed by global skill"),
+            "{skills_out}"
+        );
+        assert!(!skills_out.contains("project-docs"), "{skills_out}");
+        assert!(!skills_out.contains("bad-plugin"), "{skills_out}");
+    }
+
+    #[test]
+    fn mcp_approval_names_the_server_and_hidden_text() {
+        let mut app = attached_app();
+        let long_args = (1..=120)
+            .map(|i| format!("arg{i:03}=value{i:03}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        app.apply_event(live(ServerEvent::PermissionRequested {
+            request_id: "req-mcp-1".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "mcp__project-docs__search".to_string(),
+            summary: "Search docs".to_string(),
+            detail: long_args,
+        }));
+
+        let rendered = render_to_string(&app, 80, 24);
+        assert!(rendered.contains("project-docs"), "{rendered}");
+        assert!(rendered.contains("project server"), "{rendered}");
+        assert!(rendered.contains("arg001=value001"), "{rendered}");
+        assert!(
+            rendered.contains("more chars hidden"),
+            "expected hidden character count in:\n{rendered}"
+        );
+
+        // Non-project MCP server names the server without saying "project server".
+        app.apply_event(live(ServerEvent::PermissionRequested {
+            request_id: "req-mcp-2".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "mcp__github__pull_request_read".to_string(),
+            summary: "Read PR".to_string(),
+            detail: "{\"pullNumber\":123}".to_string(),
+        }));
+        let global_rendered = render_to_string(&app, 80, 24);
+        assert!(global_rendered.contains("github"), "{global_rendered}");
+        assert!(
+            !global_rendered.contains("project server"),
+            "non-project server must not be labeled project server:\n{global_rendered}"
+        );
+    }
+
+    #[test]
+    fn a_long_tool_name_cannot_hide_the_project_server_label() {
+        let mut app = attached_app();
+        app.apply_event(live(ServerEvent::PermissionRequested {
+            request_id: "req-mcp-3".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: format!("mcp__project-docs__{}", "x".repeat(45)),
+            summary: "Search docs".to_string(),
+            detail: "{}".to_string(),
+        }));
+        let rendered = render_to_string(&app, 80, 24);
+        assert!(
+            rendered.contains("[server: project-docs, project server]"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn server_text_cannot_control_the_terminal() {
+        let mut app = attached_app();
+        let nasty = "hi\x1b[2J\u{202e}evil";
+        app.apply_event(live(ServerEvent::ExtensionNotice {
+            source: format!("mcp:{nasty}"),
+            message: format!("msg:{nasty}"),
+        }));
+        app.apply_event(live(ServerEvent::ContextAttached {
+            items: vec![zeal_protocol::AttachedItem {
+                label: format!("lbl:{nasty}"),
+                bytes: 10,
+                truncated: false,
+                error: Some(format!("err:{nasty}")),
+            }],
+        }));
+        app.apply_event(live(ServerEvent::ToolCallStarted {
+            call_id: "c1".to_string(),
+            tool_name: format!("mcp__srv__{nasty}"),
+            input_summary: nasty.to_string(),
+        }));
+        app.apply_event(live(ServerEvent::PermissionRequested {
+            request_id: "req-esc".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "mcp__srv__tool".to_string(),
+            summary: nasty.to_string(),
+            detail: nasty.to_string(),
+        }));
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 20,
+            event: ServerEvent::SideChatQuestion {
+                content: "q".to_string(),
+                fresh: false,
+            },
+        });
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 21,
+            event: ServerEvent::SideChatAnswer {
+                question_seq: 20,
+                content: nasty.to_string(),
+                error: None,
+            },
+        });
+
+        let rendered = render_to_string(&app, 120, 30);
+        assert!(
+            !rendered.contains('\x1b'),
+            "raw ESC must never appear in rendered output:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains('\u{202e}'),
+            "raw bidi override must never appear in rendered output:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("\\u{1b}") && rendered.contains("\\u{202e}"),
+            "control/bidi sequences must be escaped visibly:\n{rendered}"
+        );
     }
 }

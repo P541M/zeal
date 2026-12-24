@@ -2,12 +2,39 @@
 
 use zeal_protocol::{BackendKind, ClientCommand, MemoryScope, PinSource};
 
+/// Which section of [`zeal_protocol::ServerEvent::ExtensionList`] the user asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExtensionSection {
+    Servers,
+    Plugins,
+    Skills,
+}
+
 /// Result of parsing the composer input as a TUI slash command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SlashInput {
     Command(ClientCommand),
+    ToggleSidePanel,
     Usage(&'static str),
     NotACommand,
+}
+
+/// Returns which extension list section `input` requests, if it is `/mcp`, `/plugins`, or `/skills`.
+pub(crate) fn extension_section(input: &str) -> Option<ExtensionSection> {
+    let trimmed = input.trim();
+    let (cmd, rest) = match trimmed.find(char::is_whitespace) {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+        None => (trimmed, ""),
+    };
+    if !rest.is_empty() {
+        return None;
+    }
+    match cmd {
+        "/mcp" => Some(ExtensionSection::Servers),
+        "/plugins" => Some(ExtensionSection::Plugins),
+        "/skills" => Some(ExtensionSection::Skills),
+        _ => None,
+    }
 }
 
 /// Parses `input` into a protocol command when it starts with a known slash command.
@@ -142,6 +169,98 @@ pub(crate) fn parse(input: &str, session_id: &str, backend: BackendKind) -> Slas
                     }),
                     _ => SlashInput::Usage("usage: /usage [days]"),
                 }
+            }
+        }
+        "/side" => {
+            if rest.is_empty() {
+                return SlashInput::ToggleSidePanel;
+            }
+            let (sub, tail) = match rest.find(char::is_whitespace) {
+                Some(idx) => (&rest[..idx], rest[idx..].trim()),
+                None => (rest, ""),
+            };
+            match sub {
+                "new" => {
+                    if tail.is_empty() {
+                        SlashInput::Usage("usage: /side new <question>")
+                    } else {
+                        SlashInput::Command(ClientCommand::SendSideChatMessage {
+                            session_id: session_id.to_string(),
+                            content: tail.to_string(),
+                            fresh: true,
+                        })
+                    }
+                }
+                "add" => {
+                    if tail.is_empty() {
+                        SlashInput::Command(ClientCommand::PromoteSideChatToMain {
+                            session_id: session_id.to_string(),
+                            question_seq: None,
+                        })
+                    } else {
+                        match tail.parse::<u64>() {
+                            Ok(seq) => SlashInput::Command(ClientCommand::PromoteSideChatToMain {
+                                session_id: session_id.to_string(),
+                                question_seq: Some(seq),
+                            }),
+                            Err(_) => SlashInput::Usage("usage: /side add [seq]"),
+                        }
+                    }
+                }
+                "stop" => {
+                    if tail.is_empty() {
+                        SlashInput::Command(ClientCommand::CancelSideChat {
+                            session_id: session_id.to_string(),
+                        })
+                    } else {
+                        SlashInput::Usage("usage: /side stop")
+                    }
+                }
+                _ => SlashInput::Command(ClientCommand::SendSideChatMessage {
+                    session_id: session_id.to_string(),
+                    content: rest.to_string(),
+                    fresh: false,
+                }),
+            }
+        }
+        "/mcp" => {
+            if rest.is_empty() {
+                SlashInput::Command(ClientCommand::ListExtensions {
+                    session_id: session_id.to_string(),
+                })
+            } else {
+                let (sub, tail) = match rest.find(char::is_whitespace) {
+                    Some(idx) => (&rest[..idx], rest[idx..].trim()),
+                    None => (rest, ""),
+                };
+                if sub == "restart" && !tail.is_empty() && !tail.contains(char::is_whitespace) {
+                    SlashInput::Command(ClientCommand::RestartMcpServer {
+                        session_id: session_id.to_string(),
+                        server: tail.to_string(),
+                    })
+                } else if sub == "restart" {
+                    SlashInput::Usage("usage: /mcp restart <name>")
+                } else {
+                    SlashInput::Usage("usage: /mcp [restart <name>]")
+                }
+            }
+        }
+        "/plugins" => {
+            if rest.is_empty() {
+                SlashInput::Command(ClientCommand::ListExtensions {
+                    session_id: session_id.to_string(),
+                })
+            } else {
+                SlashInput::Usage("usage: /plugins")
+            }
+        }
+        "/skills" => {
+            if rest.is_empty() {
+                SlashInput::Command(ClientCommand::ListExtensions {
+                    session_id: session_id.to_string(),
+                })
+            } else {
+                SlashInput::Usage("usage: /skills")
             }
         }
         _ => SlashInput::NotACommand,

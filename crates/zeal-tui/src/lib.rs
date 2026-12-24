@@ -3,6 +3,7 @@
 pub mod app;
 pub mod diff_view;
 pub mod markdown;
+pub mod side_view;
 pub(crate) mod slash;
 pub mod trust_view;
 
@@ -452,10 +453,19 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                 }
                 KeyCode::Enter => {
                     if let Some(sid) = app.session_id().map(str::to_string) {
+                        let section = slash::extension_section(app.input());
                         match slash::parse(app.input(), &sid, app.active_backend()) {
                             slash::SlashInput::Command(cmd) => {
+                                if let Some(sec) = section {
+                                    app.expect_extension_list(sec);
+                                }
                                 app.take_input();
                                 return UiAction::SendCommand(cmd);
+                            }
+                            slash::SlashInput::ToggleSidePanel => {
+                                app.take_input();
+                                app.toggle_side_panel();
+                                return UiAction::None;
                             }
                             slash::SlashInput::Usage(usage) => {
                                 app.show_notice(usage);
@@ -465,7 +475,7 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                                 let content = app.take_input();
                                 let trimmed = content.trim();
                                 if !trimmed.is_empty() {
-                                    return UiAction::SendCommand(ClientCommand::SendMessage {
+                                    return UiAction::SendCommand(ClientCommand::SendPrompt {
                                         session_id: sid,
                                         content: trimmed.to_string(),
                                     });
@@ -488,11 +498,11 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                     UiAction::None
                 }
                 KeyCode::PageUp => {
-                    app.scroll_up_by(PAGE_SCROLL_LINES);
+                    app.page_up_by(PAGE_SCROLL_LINES);
                     UiAction::None
                 }
                 KeyCode::PageDown => {
-                    app.scroll_down_by(PAGE_SCROLL_LINES);
+                    app.page_down_by(PAGE_SCROLL_LINES);
                     UiAction::None
                 }
                 KeyCode::Char(c)
@@ -775,7 +785,7 @@ mod tests {
 
         assert_eq!(
             handle_terminal_event(&mut app, press(KeyCode::Enter, KeyModifiers::NONE)),
-            UiAction::SendCommand(ClientCommand::SendMessage {
+            UiAction::SendCommand(ClientCommand::SendPrompt {
                 session_id: "s1".to_string(),
                 content: "a\nb\nc".to_string(),
             })
@@ -1109,6 +1119,154 @@ mod tests {
                 days: 7,
             })
         );
+        assert_eq!(
+            parse("/side what does foo do?", "s1", BackendKind::Native),
+            SlashInput::Command(ClientCommand::SendSideChatMessage {
+                session_id: "s1".to_string(),
+                content: "what does foo do?".to_string(),
+                fresh: false,
+            })
+        );
+        assert_eq!(
+            parse("/side new start fresh", "s1", BackendKind::Native),
+            SlashInput::Command(ClientCommand::SendSideChatMessage {
+                session_id: "s1".to_string(),
+                content: "start fresh".to_string(),
+                fresh: true,
+            })
+        );
+        assert!(matches!(
+            parse("/side new", "s1", BackendKind::Native),
+            SlashInput::Usage(_)
+        ));
+        assert_eq!(
+            parse("/side add", "s1", BackendKind::Native),
+            SlashInput::Command(ClientCommand::PromoteSideChatToMain {
+                session_id: "s1".to_string(),
+                question_seq: None,
+            })
+        );
+        assert_eq!(
+            parse("/side add 42", "s1", BackendKind::Native),
+            SlashInput::Command(ClientCommand::PromoteSideChatToMain {
+                session_id: "s1".to_string(),
+                question_seq: Some(42),
+            })
+        );
+        assert_eq!(
+            parse("/side stop", "s1", BackendKind::Native),
+            SlashInput::Command(ClientCommand::CancelSideChat {
+                session_id: "s1".to_string(),
+            })
+        );
+        assert_eq!(
+            parse("/side", "s1", BackendKind::Native),
+            SlashInput::ToggleSidePanel
+        );
+        assert_eq!(
+            parse("/mcp", "s1", BackendKind::Native),
+            SlashInput::Command(ClientCommand::ListExtensions {
+                session_id: "s1".to_string(),
+            })
+        );
+        assert_eq!(
+            parse("/plugins", "s1", BackendKind::Native),
+            SlashInput::Command(ClientCommand::ListExtensions {
+                session_id: "s1".to_string(),
+            })
+        );
+        assert_eq!(
+            parse("/skills", "s1", BackendKind::Native),
+            SlashInput::Command(ClientCommand::ListExtensions {
+                session_id: "s1".to_string(),
+            })
+        );
+        assert_eq!(
+            parse("/mcp restart docs", "s1", BackendKind::Native),
+            SlashInput::Command(ClientCommand::RestartMcpServer {
+                session_id: "s1".to_string(),
+                server: "docs".to_string(),
+            })
+        );
+        assert!(matches!(
+            parse("/mcp restart", "s1", BackendKind::Native),
+            SlashInput::Usage(_)
+        ));
+    }
+
+    #[test]
+    fn a_long_side_answer_can_be_scrolled() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        let answer = (1..=40)
+            .map(|n| format!("line{n:02} {}", "wide words ".repeat(12)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for (seq, event) in [
+            (
+                1,
+                ServerEvent::SideChatQuestion {
+                    content: "why?".to_string(),
+                    fresh: false,
+                },
+            ),
+            (
+                2,
+                ServerEvent::SideChatAnswer {
+                    question_seq: 1,
+                    content: format!("{answer}\nTHE_END"),
+                    error: None,
+                },
+            ),
+        ] {
+            app.apply_event(EventEnvelope {
+                session_id: "s1".to_string(),
+                seq,
+                event,
+            });
+        }
+        let end = draw_app(&app, 80, 24);
+        assert!(end.contains("THE_END"), "{end}");
+        assert!(!end.contains("Q: why?"), "{end}");
+
+        for _ in 0..40 {
+            handle_terminal_event(&mut app, press(KeyCode::PageUp, KeyModifiers::NONE));
+        }
+        let start = draw_app(&app, 80, 24);
+        assert!(start.contains("Q: why?"), "{start}");
+        assert!(!start.contains("THE_END"), "{start}");
+
+        for _ in 0..40 {
+            handle_terminal_event(&mut app, press(KeyCode::PageDown, KeyModifiers::NONE));
+        }
+        let end = draw_app(&app, 80, 24);
+        assert!(end.contains("THE_END"), "{end}");
+    }
+
+    #[test]
+    fn messages_are_sent_as_prompts() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        assert_eq!(
+            type_and_enter(&mut app, "check @src/lib.rs"),
+            UiAction::SendCommand(ClientCommand::SendPrompt {
+                session_id: "s1".to_string(),
+                content: "check @src/lib.rs".to_string(),
+            })
+        );
+        // `/side` alone toggles the side panel without sending any command.
+        assert!(!app.is_side_panel_open());
+        assert_eq!(type_and_enter(&mut app, "/side"), UiAction::None);
+        assert!(app.is_side_panel_open());
+        assert_eq!(type_and_enter(&mut app, "/side"), UiAction::None);
+        assert!(!app.is_side_panel_open());
+
+        // `/mcp restart` without a name keeps input and shows usage.
+        assert_eq!(type_and_enter(&mut app, "/mcp restart"), UiAction::None);
+        assert_eq!(app.input(), "/mcp restart");
+        let rendered = draw_app(&app, 80, 24);
+        assert!(
+            rendered.contains("usage: /mcp restart <name>"),
+            "{rendered}"
+        );
     }
 
     #[test]
@@ -1116,7 +1274,7 @@ mod tests {
         let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
         assert_eq!(
             type_and_enter(&mut app, "/unknown arg"),
-            UiAction::SendCommand(ClientCommand::SendMessage {
+            UiAction::SendCommand(ClientCommand::SendPrompt {
                 session_id: "s1".to_string(),
                 content: "/unknown arg".to_string(),
             })
@@ -1129,7 +1287,7 @@ mod tests {
         // Default backend is Claude (external).
         assert_eq!(
             type_and_enter(&mut app, "/compact"),
-            UiAction::SendCommand(ClientCommand::SendMessage {
+            UiAction::SendCommand(ClientCommand::SendPrompt {
                 session_id: "s1".to_string(),
                 content: "/compact".to_string(),
             })
