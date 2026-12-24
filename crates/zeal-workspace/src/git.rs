@@ -134,7 +134,7 @@ impl GitBinary {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let output = run_with_timeout(&mut cmd, None, GIT_TIMEOUT).map_err(&fail)?;
+        let output = run_with_timeout(&mut cmd, None, GIT_TIMEOUT).map_err(fail)?;
         if !output.status.success() {
             let text = format_git_stderr(&output.stderr);
             return Err(fail(format!("{}: {text}", output.status)));
@@ -425,7 +425,7 @@ impl ShadowGit {
         );
         cmd.args(&args);
 
-        let output = run_with_timeout(&mut cmd, stdin, GIT_TIMEOUT).map_err(&fail)?;
+        let output = run_with_timeout(&mut cmd, stdin, GIT_TIMEOUT).map_err(fail)?;
         if !output.status.success() {
             let text = format_git_stderr(&output.stderr);
             return Err(fail(format!("{}: {text}", output.status)));

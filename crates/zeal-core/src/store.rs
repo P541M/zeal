@@ -13,8 +13,9 @@ use zeal_protocol::{
 };
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
-/// Databases written before Phase 2A report version 0; Phase 2A reports version 1.
-const SCHEMA_VERSION: i64 = 2;
+/// Databases written before Phase 2A report version 0; Phase 2A reports version 1;
+/// Phase 3A reports version 2; Phase 2B-2 reports version 3.
+const SCHEMA_VERSION: i64 = 3;
 
 /// Persisted metadata for a Zeal session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,7 +266,57 @@ impl EventStore {
                 created_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_worktrees_session
-                ON worktrees(session_id);",
+                ON worktrees(session_id);
+
+            CREATE TABLE IF NOT EXISTS memories (
+                rowid INTEGER PRIMARY KEY,
+                id TEXT NOT NULL UNIQUE,
+                scope TEXT NOT NULL CHECK (scope IN ('global', 'workspace')),
+                workspace_key TEXT,
+                content TEXT NOT NULL,
+                provenance TEXT NOT NULL,
+                approved_at INTEGER,
+                source_session_id TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                CHECK ((scope = 'global') = (workspace_key IS NULL))
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                content,
+                content='memories',
+                content_rowid='rowid',
+                tokenize='unicode61'
+            );
+            CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+                INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
+            END;
+            CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+                INSERT INTO memories_fts(memories_fts, rowid, content)
+                VALUES ('delete', old.rowid, old.content);
+            END;
+            CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+                INSERT INTO memories_fts(memories_fts, rowid, content)
+                VALUES ('delete', old.rowid, old.content);
+                INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
+            END;
+
+            CREATE TABLE IF NOT EXISTS usage_ledger (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id),
+                workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+                agent_backend TEXT NOT NULL,
+                provider TEXT,
+                model TEXT,
+                input_tokens INTEGER,
+                cached_tokens INTEGER,
+                output_tokens INTEGER,
+                cost_micros INTEGER,
+                turn_count INTEGER NOT NULL,
+                incomplete INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_usage_ledger_created
+                ON usage_ledger(created_at);",
         )?;
 
         ensure_column(&tx, "sessions", "model", "TEXT")?;
@@ -1058,17 +1109,18 @@ impl EventStore {
 
     /// Returns the configuration hash trusted for the canonical workspace `key`.
     pub fn trusted_bundle(&self, key: &str) -> Result<Option<String>, CoreError> {
-        let conn = self.lock_conn()?;
-        let sha = conn
-            .query_row(
-                "SELECT trusted_config_sha256 FROM workspaces
-                 WHERE canonical_key = ?1 AND trusted = 1
-                 ORDER BY trusted_at DESC LIMIT 1",
-                params![key],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?;
-        Ok(sha.flatten())
+        self.with_conn(|conn| {
+            let sha = conn
+                .query_row(
+                    "SELECT trusted_config_sha256 FROM workspaces
+                     WHERE canonical_key = ?1 AND trusted = 1
+                     ORDER BY trusted_at DESC LIMIT 1",
+                    params![key],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?;
+            Ok(sha.flatten())
+        })
     }
 
     /// Pins (`Some`) or clears (`None`) the trusted configuration hash of every
@@ -1195,6 +1247,14 @@ impl EventStore {
             });
         }
         Ok(records)
+    }
+
+    pub(crate) fn with_conn<T>(
+        &self,
+        op: impl FnOnce(&mut Connection) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        let mut conn = self.lock_conn()?;
+        op(&mut conn)
     }
 
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, CoreError> {
@@ -1501,5 +1561,12 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::WorktreeList { .. } => "worktree_list",
         ServerEvent::DiffUpdated { .. } => "diff_updated",
         ServerEvent::WorktreeMerged { .. } => "worktree_merged",
+        ServerEvent::ContextCompacted { .. } => "context_compacted",
+        ServerEvent::ContextCompactionFailed { .. } => "context_compaction_failed",
+        ServerEvent::ContextTainted { .. } => "context_tainted",
+        ServerEvent::PinnedContext { .. } => "pinned_context",
+        ServerEvent::MemoryList { .. } => "memory_list",
+        ServerEvent::MemoryChanged { .. } => "memory_changed",
+        ServerEvent::UsageReport { .. } => "usage_report",
     }
 }

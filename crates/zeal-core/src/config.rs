@@ -196,6 +196,50 @@ impl Default for RepoMapConfig {
     }
 }
 
+/// Context window and compaction configuration (`[context]`, global config only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextConfig {
+    /// Automatically compact finished turns before a request exceeds the threshold.
+    pub auto_compact: bool,
+    /// Optional explicit token budget; defaults to the model's context window when unset.
+    pub budget_tokens: Option<u32>,
+    /// Percentage of usable budget at which automatic compaction triggers (clamped to 20..=90).
+    pub compact_at_percent: u8,
+    /// Maximum number of recent finished turns kept verbatim during compaction.
+    pub keep_recent_turns: usize,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            auto_compact: true,
+            budget_tokens: None,
+            compact_at_percent: 80,
+            keep_recent_turns: 3,
+        }
+    }
+}
+
+/// Scoped memory configuration (`[memory]`, global config only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryConfig {
+    /// Enable memory tools and prompt injection in native agent sessions.
+    pub enabled: bool,
+    /// Maximum characters of memories injected at the start of a turn.
+    pub max_inject_chars: usize,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_inject_chars: 2000,
+        }
+    }
+}
+
 /// Configuration for one language server under `[lsp.servers.<name>]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -285,6 +329,8 @@ pub struct ZealConfig {
     pub checkpoints: CheckpointConfig,
     pub repo_map: RepoMapConfig,
     pub lsp: LspConfig,
+    pub context: ContextConfig,
+    pub memory: MemoryConfig,
 }
 
 impl ZealConfig {

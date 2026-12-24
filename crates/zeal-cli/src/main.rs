@@ -13,7 +13,7 @@ use zeal_daemon::{DaemonClient, DaemonServer};
 use zeal_llm::{KeyringSecretStore, SecretStore, SecretString};
 use zeal_protocol::{
     AutonomyMode, BackendKind, ClientCommand, ClientKind, DiffLineKind, FileDiff, FileDiffStatus,
-    LlmProviderKind, ServerEvent, WorkspaceRef, WorkspaceTrustState,
+    LlmProviderKind, ServerEvent, UsageRow, WorkspaceRef, WorkspaceTrustState,
 };
 use zeal_tui::{ClientConnection, TrustReview, TuiLaunchOptions, escape_untrusted, run_tui};
 
@@ -145,6 +145,12 @@ enum Commands {
     Worktree {
         #[command(subcommand)]
         action: WorktreeAction,
+    },
+    /// Show token and cost usage totals grouped by backend and model.
+    Usage {
+        /// Number of days to include (clamped to 1..=3650).
+        #[arg(long, default_value_t = 30)]
+        days: u32,
     },
 }
 
@@ -1227,6 +1233,76 @@ async fn run_worktree_cmd(
     }
 }
 
+fn format_opt_tokens(value: Option<u64>, incomplete: bool) -> String {
+    match value {
+        None => "-".to_string(),
+        Some(n) if incomplete => format!("{n}+"),
+        Some(n) => n.to_string(),
+    }
+}
+
+fn format_opt_cost(cost_micros: Option<u64>, incomplete: bool) -> String {
+    match cost_micros {
+        None => "-".to_string(),
+        Some(micros) => {
+            let dollars = micros / 1_000_000;
+            let frac = (micros % 1_000_000) / 100;
+            let suffix = if incomplete { "+" } else { "" };
+            format!("${dollars}.{frac:04}{suffix}")
+        }
+    }
+}
+
+fn render_usage_table(rows: &[UsageRow]) -> String {
+    if rows.is_empty() {
+        return "no usage recorded\n".to_string();
+    }
+    let mut out = String::from("backend  model  turns  input  cached  output  cost\n");
+    for row in rows {
+        let incomplete = row.has_gaps;
+        let model = row
+            .model
+            .as_deref()
+            .map(escape_untrusted)
+            .unwrap_or_else(|| "-".to_string());
+        out.push_str(&format!(
+            "{}  {}  {}  {}  {}  {}  {}\n",
+            escape_untrusted(row.backend.as_str()),
+            model,
+            row.turns,
+            format_opt_tokens(row.input_tokens, incomplete),
+            format_opt_tokens(row.cached_tokens, incomplete),
+            format_opt_tokens(row.output_tokens, incomplete),
+            format_opt_cost(row.cost_micros, incomplete),
+        ));
+    }
+    out
+}
+
+async fn run_usage(
+    mut conn: ClientConnection,
+    session_id: Option<String>,
+    days: u32,
+) -> Result<()> {
+    conn.send_command(ClientCommand::GetUsage { session_id, days })
+        .await?;
+    loop {
+        match conn.recv_event().await? {
+            Some(env) => match env.event {
+                ServerEvent::UsageReport { rows, .. } => {
+                    print!("{}", render_usage_table(&rows));
+                    return Ok(());
+                }
+                ServerEvent::CommandRejected { reason } => {
+                    bail!("command rejected: {}", escape_untrusted(&reason));
+                }
+                _ => {}
+            },
+            None => bail!("connection closed before usage report arrived"),
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -1298,6 +1374,10 @@ async fn main() -> Result<()> {
         Some(Commands::Worktree { action }) => {
             let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Cli).await?;
             run_worktree_cmd(conn, cli.session, action).await
+        }
+        Some(Commands::Usage { days }) => {
+            let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Cli).await?;
+            run_usage(conn, cli.session, days).await
         }
         None => {
             let workspace_root = current_workspace_root()?;

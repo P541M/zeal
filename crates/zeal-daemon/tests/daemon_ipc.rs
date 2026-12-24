@@ -666,6 +666,71 @@ async fn registered_child_pid_cannot_approve_pending_permission() {
 }
 
 #[tokio::test]
+async fn child_descendant_cannot_pin_compact_or_save_memory() {
+    let dir = TempDir::new().expect("tempdir");
+    let paths = test_paths(&dir);
+    let engine = new_test_engine(&paths);
+
+    let server = DaemonServer::bind(paths.clone(), Arc::clone(&engine)).expect("bind server");
+    server.child_registry().register_child(std::process::id());
+    let shutdown = CancellationToken::new();
+    let server_task = tokio::spawn(server.serve(shutdown.clone()));
+
+    let mut client = DaemonClient::connect(&paths, ClientKind::Test)
+        .await
+        .expect("connect");
+
+    let commands = vec![
+        ClientCommand::PinContext {
+            session_id: "sess-1".to_string(),
+            source: zeal_protocol::PinSource::Text {
+                content: "injected".to_string(),
+            },
+        },
+        ClientCommand::UnpinContext {
+            session_id: "sess-1".to_string(),
+            pin_id: "pin-1".to_string(),
+        },
+        ClientCommand::CompactSession {
+            session_id: "sess-1".to_string(),
+        },
+        ClientCommand::SaveMemory {
+            session_id: "sess-1".to_string(),
+            scope: zeal_protocol::MemoryScope::Workspace,
+            content: "injected memory".to_string(),
+        },
+        ClientCommand::ApproveMemory {
+            session_id: "sess-1".to_string(),
+            memory_id: "deadbeef".to_string(),
+        },
+        ClientCommand::DeleteMemory {
+            session_id: "sess-1".to_string(),
+            memory_id: "deadbeef".to_string(),
+        },
+    ];
+
+    for cmd in commands {
+        client.send_command(cmd).await.expect("send privileged cmd");
+        let rejected = recv_with_timeout(&mut client).await;
+        match rejected.event {
+            ServerEvent::CommandRejected { reason } => {
+                assert!(
+                    reason.contains("privileged"),
+                    "expected privileged rejection, got: {reason}"
+                );
+            }
+            other => panic!("expected CommandRejected for child PID, got {other:?}"),
+        }
+    }
+
+    shutdown.cancel();
+    server_task
+        .await
+        .expect("server join")
+        .expect("server exit");
+}
+
+#[tokio::test]
 async fn resync_replays_from_the_start_over_ipc() {
     let dir = TempDir::new().expect("tempdir");
     let paths = test_paths(&dir);
