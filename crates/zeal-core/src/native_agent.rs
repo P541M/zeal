@@ -44,8 +44,6 @@ use zeal_tools::{
 const MAX_OUTLINE_SYMBOLS: usize = 300;
 const COMPACTION_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_MEMORY_SEARCH_RESULTS: usize = 20;
-const MIN_TRANSCRIPT_CHARS: usize = 4_000;
-const MAX_TRANSCRIPT_CHARS: usize = 240_000;
 
 #[derive(Deserialize)]
 struct SaveMemoryArgs {
@@ -315,14 +313,18 @@ impl AgentBackend for NativeAgentBackend {
 
             let store = Arc::clone(&self.store);
             let sid = req.session_id.clone();
-            let ws_str = req.workspace_root.to_string_lossy().into_owned();
+            let ws_root = req.workspace_root.clone();
+            let protected_globs = req.protected_globs.clone();
             let prompt_for_mem = req.prompt.clone();
             let mem_enabled = self.memory.enabled;
             let mem_max_chars = self.memory.max_inject_chars;
-            let (mut events, session_pins, injected_memories) =
+            let (mut events, pins_block, injected_memories, mut tainted) =
                 tokio::task::spawn_blocking(move || {
                     let events = store.events_since(&sid, 0)?;
                     let session_pins = store.pins(&sid)?;
+                    let pins_block = pins::render_pins(&ws_root, &session_pins, &protected_globs);
+                    let tainted = context::history_is_tainted(&events, &ws_root);
+                    let ws_str = ws_root.to_string_lossy();
                     let memories = if mem_enabled && mem_max_chars > 0 {
                         match store.memories_for_prompt(&ws_str, &prompt_for_mem, mem_max_chars) {
                             Ok(m) => m,
@@ -338,7 +340,7 @@ impl AgentBackend for NativeAgentBackend {
                     } else {
                         Vec::new()
                     };
-                    Ok::<_, crate::CoreError>((events, session_pins, memories))
+                    Ok::<_, crate::CoreError>((events, pins_block, memories, tainted))
                 })
                 .await
                 .map_err(|err| {
@@ -349,9 +351,7 @@ impl AgentBackend for NativeAgentBackend {
                 })?;
 
             let mut turn_context_blocks = Vec::new();
-            if let Some(pins_block) =
-                pins::render_pins(&req.workspace_root, &session_pins, &req.protected_globs)
-            {
+            if let Some(pins_block) = pins_block {
                 turn_context_blocks.push(ContentBlock::Text { text: pins_block });
             }
             turn_context_blocks.extend(render_memories(&injected_memories));
@@ -365,7 +365,10 @@ impl AgentBackend for NativeAgentBackend {
             let initial_tokens = base_fixed_tokens
                 .saturating_add(context::estimate_messages(&conversation.messages));
 
-            if self.context.auto_compact && initial_tokens > budget.threshold {
+            if req.allow_auto_compact
+                && self.context.auto_compact
+                && initial_tokens > budget.threshold
+            {
                 match compact_history(
                     &provider,
                     &model,
@@ -419,7 +422,6 @@ impl AgentBackend for NativeAgentBackend {
             }
             let fixed_tokens = estimate_fixed_tokens(&system_prompt, &tools);
 
-            let mut tainted = context::history_is_tainted(&events, &req.workspace_root);
             let taint_emitted = std::sync::atomic::AtomicBool::new(false);
             let mut last_measured_input: Option<u64> = None;
             let mut tokens_added_since_measure: u64 = 0;
@@ -667,16 +669,14 @@ async fn compact_history(
     }
 
     let max_kept_tokens = budget.threshold / 2;
-    let max_transcript_chars = usize::try_from(budget.usable.saturating_mul(3))
-        .unwrap_or(MAX_TRANSCRIPT_CHARS)
-        .clamp(MIN_TRANSCRIPT_CHARS, MAX_TRANSCRIPT_CHARS);
+    let max_transcript_bytes = context::max_transcript_bytes(budget);
 
     let Some(plan) = context::plan_compaction(
         events,
         turn_seq,
         keep_turns,
         max_kept_tokens,
-        max_transcript_chars,
+        max_transcript_bytes,
     ) else {
         return Err(CompactError::Nothing);
     };

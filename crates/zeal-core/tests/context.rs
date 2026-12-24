@@ -5,8 +5,8 @@ use tempfile::TempDir;
 use zeal_core::ContextConfig;
 use zeal_core::context::{
     Budget, ContextFull, Conversation, FRAME_RULES, Trust, accept_summary, build_conversation,
-    estimate_messages, estimate_tokens, fit, frame, history_is_tainted, plan_compaction,
-    summary_request, taints, taints_input,
+    estimate_messages, estimate_tokens, fit, frame, history_is_tainted, max_transcript_bytes,
+    plan_compaction, summary_request, taints, taints_input,
 };
 use zeal_llm::{ContentBlock, LlmMessage, MessageRole};
 use zeal_protocol::{EventEnvelope, LlmProviderKind, ServerEvent};
@@ -1192,4 +1192,61 @@ fn context_tainted_event_persists_across_compaction() {
         turn_done(4),
     ];
     assert!(!history_is_tainted(&clean_events, root));
+}
+
+#[test]
+fn plan_compaction_bounds_transcript_by_utf8_bytes() {
+    // 100 multi-byte turns (~300 bytes each = ~30,000 UTF-8 bytes, only ~10,000 chars).
+    let mut events = Vec::new();
+    let mut seq = 1u64;
+    for i in 0..40 {
+        events.push(user_msg(seq, &format!("u{i}: {}", "あ".repeat(100))));
+        seq += 1;
+        events.push(token_delta(seq, &format!("a{i}: {}", "漢".repeat(100))));
+        seq += 1;
+        events.push(turn_done(seq));
+        seq += 1;
+    }
+    events.push(user_msg(seq, "current"));
+
+    let max_bytes = 6_000;
+    let plan = plan_compaction(&events, seq, 0, 10_000, max_bytes).expect("should plan");
+    assert!(
+        plan.transcript.len() <= max_bytes,
+        "transcript byte length {} exceeded max_bytes {max_bytes}",
+        plan.transcript.len()
+    );
+
+    // A 1M Gemini window derives a transcript limit far above 240,000 bytes,
+    // and the resulting summary request fits within the model's window including its 4,096 output tokens.
+    let gemini_budget = Budget::new(
+        &ContextConfig::default(),
+        LlmProviderKind::Gemini,
+        "gemini-2.5-pro",
+        8_192,
+    );
+    let gemini_limit = max_transcript_bytes(gemini_budget);
+    assert!(
+        gemini_limit > 2_000_000,
+        "expected 1M window transcript limit > 2 MB, got {gemini_limit}"
+    );
+
+    let small_budget = Budget::new(
+        &ContextConfig {
+            budget_tokens: Some(20_000),
+            ..ContextConfig::default()
+        },
+        LlmProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        4_096,
+    );
+    let small_limit = max_transcript_bytes(small_budget);
+    let big_plan = plan_compaction(&events, seq, 0, 10_000, small_limit).expect("plan");
+    let req = summary_request("claude-sonnet-4-20250514", &big_plan);
+    let sys_tokens = req.system.as_deref().map_or(0, estimate_tokens);
+    let total_tokens = sys_tokens + estimate_messages(&req.messages) + u64::from(req.max_tokens);
+    assert!(
+        total_tokens <= 20_000,
+        "summary request tokens {total_tokens} exceeded 20,000 window"
+    );
 }

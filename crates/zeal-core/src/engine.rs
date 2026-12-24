@@ -2326,6 +2326,7 @@ async fn run_compaction(
         after_tool: None,
         protected_globs: Vec::new(),
         turn_seq: bound_seq,
+        allow_auto_compact: false,
     };
 
     let result = backend.compact(request, ev_tx, cancel.clone()).await;
@@ -2685,6 +2686,7 @@ async fn run_single_turn(
         after_tool: Some(after_tool),
         protected_globs: scope.protected_globs.clone(),
         turn_seq: scope.turn_seq,
+        allow_auto_compact: true,
     };
 
     if matches!(
@@ -2793,7 +2795,9 @@ async fn run_until_verified(
     let mut lsp_feedback_sent = false;
     loop {
         let on_permission = Arc::clone(&on_permission);
-        match run_backend(shared, scope, backend, request.clone(), on_permission).await {
+        let run_res = run_backend(shared, scope, backend, request.clone(), on_permission).await;
+        request.allow_auto_compact = false;
+        match run_res {
             Ok(()) => {}
             Err(AgentError::Cancelled) => return TurnEnd::Cancelled,
             Err(err) => return TurnEnd::Failed(err.to_string()),

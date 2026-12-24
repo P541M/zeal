@@ -75,6 +75,9 @@ pub struct BackendTurnRequest {
     pub protected_globs: Vec<String>,
     /// Sequence number of the `UserMessage` event that started this turn.
     pub turn_seq: u64,
+    /// Whether the backend may attempt automatic context compaction before running.
+    /// Set to `false` on verification gate retries so compaction runs at most once per turn.
+    pub allow_auto_compact: bool,
 }
 
 type ToolResultFuture = Pin<Box<dyn Future<Output = Option<String>> + Send>>;

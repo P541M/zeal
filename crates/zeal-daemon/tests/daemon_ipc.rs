@@ -687,6 +687,10 @@ async fn child_descendant_cannot_pin_compact_or_save_memory() {
                 content: "injected".to_string(),
             },
         },
+        ClientCommand::UnpinContext {
+            session_id: "sess-1".to_string(),
+            pin_id: "pin-1".to_string(),
+        },
         ClientCommand::CompactSession {
             session_id: "sess-1".to_string(),
         },
@@ -694,6 +698,14 @@ async fn child_descendant_cannot_pin_compact_or_save_memory() {
             session_id: "sess-1".to_string(),
             scope: zeal_protocol::MemoryScope::Workspace,
             content: "injected memory".to_string(),
+        },
+        ClientCommand::ApproveMemory {
+            session_id: "sess-1".to_string(),
+            memory_id: "deadbeef".to_string(),
+        },
+        ClientCommand::DeleteMemory {
+            session_id: "sess-1".to_string(),
+            memory_id: "deadbeef".to_string(),
         },
     ];
 

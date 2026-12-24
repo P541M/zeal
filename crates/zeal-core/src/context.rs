@@ -12,6 +12,8 @@ const MAX_COVERED_USER_TOTAL_CHARS: usize = 6_000;
 const MAX_TRANSCRIPT_MSG_CHARS: usize = 4_000;
 const MAX_SUMMARY_CHARS: usize = 16_000;
 const SUMMARY_MAX_OUTPUT_TOKENS: u32 = 4_096;
+const SUMMARY_OVERHEAD_TOKENS: u64 = 300;
+const MIN_TRANSCRIPT_BYTES: usize = 1_500;
 const KEEP_RECENT_STEPS_UNTOUCHED: usize = 2;
 const MIN_LAST_STEP_RESULT_CHARS: usize = 2_000;
 const REMOVED_OUTPUT_PLACEHOLDER: &str =
@@ -377,6 +379,22 @@ pub struct CompactionPlan {
     pub transcript: String,
 }
 
+/// Derives the maximum UTF-8 byte length of a compaction transcript from `budget`
+/// so that the summary request (system prompt + framed transcript + 4,096 output tokens)
+/// fits within the model's window.
+#[must_use]
+pub fn max_transcript_bytes(budget: Budget) -> usize {
+    let reserved = u64::from(SUMMARY_MAX_OUTPUT_TOKENS).saturating_add(SUMMARY_OVERHEAD_TOKENS);
+    let input_tokens = if budget.usable > reserved {
+        budget.usable - reserved
+    } else {
+        budget.usable.saturating_sub(SUMMARY_OVERHEAD_TOKENS)
+    };
+    usize::try_from(input_tokens.saturating_mul(3))
+        .unwrap_or(usize::MAX)
+        .max(MIN_TRANSCRIPT_BYTES)
+}
+
 /// Plans compaction of finished turns strictly before `turn_seq`.
 ///
 /// Messages are handled in the order of their sequence numbers, so every user message
@@ -391,7 +409,7 @@ pub fn plan_compaction(
     turn_seq: u64,
     keep_turns: usize,
     max_kept_tokens: u64,
-    max_transcript_chars: usize,
+    max_transcript_bytes: usize,
 ) -> Option<CompactionPlan> {
     let prev_compaction = events.iter().rev().find_map(|env| match &env.event {
         ServerEvent::ContextCompacted {
@@ -437,7 +455,7 @@ pub fn plan_compaction(
         prev_summary,
         prev_through_seq,
         through_seq,
-        max_transcript_chars,
+        max_transcript_bytes,
     );
 
     Some(CompactionPlan {
@@ -482,7 +500,7 @@ fn build_transcript(
     prev_summary: Option<&str>,
     prev_through_seq: u64,
     through_seq: u64,
-    max_transcript_chars: usize,
+    max_transcript_bytes: usize,
 ) -> String {
     let mut lines: Vec<String> = Vec::new();
     if let Some(summary) = prev_summary {
@@ -544,25 +562,39 @@ fn build_transcript(
     flush_agent(&mut lines, &mut agent_buf);
 
     let full = lines.join("\n");
-    bound_middle(&full, max_transcript_chars)
+    bound_middle_bytes(&full, max_transcript_bytes)
 }
 
-fn bound_middle(text: &str, max_chars: usize) -> String {
-    let total_chars = text.chars().count();
-    if total_chars <= max_chars {
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut idx = max_bytes.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, min_bytes: usize) -> usize {
+    let mut idx = min_bytes.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn bound_middle_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
         return text.to_string();
     }
     const MIDDLE_NOTE: &str = "\n[... middle of transcript omitted to fit limit ...]\n";
-    let note_len = MIDDLE_NOTE.chars().count();
-    if max_chars <= note_len {
-        return text.chars().take(max_chars).collect();
+    if max_bytes <= MIDDLE_NOTE.len() {
+        return text[..floor_char_boundary(text, max_bytes)].to_string();
     }
-    let remaining = max_chars - note_len;
-    let head_len = remaining / 2;
-    let tail_len = remaining - head_len;
-    let head: String = text.chars().take(head_len).collect();
-    let tail: String = text.chars().skip(total_chars - tail_len).collect();
-    format!("{head}{MIDDLE_NOTE}{tail}")
+    let remaining = max_bytes - MIDDLE_NOTE.len();
+    let head_budget = remaining / 2;
+    let tail_budget = remaining - head_budget;
+    let head_end = floor_char_boundary(text, head_budget);
+    let tail_start = ceil_char_boundary(text, text.len().saturating_sub(tail_budget));
+    format!("{}{MIDDLE_NOTE}{}", &text[..head_end], &text[tail_start..])
 }
 
 /// Builds a tool-free summarization request for the session's model.

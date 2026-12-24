@@ -1477,6 +1477,99 @@ async fn external_backend_turn_emits_context_tainted_and_echo_does_not() {
 }
 
 #[tokio::test]
+async fn auto_compaction_runs_at_most_once_across_gate_retries() {
+    let context = ContextConfig {
+        auto_compact: true,
+        budget_tokens: Some(4_000),
+        compact_at_percent: 60,
+        keep_recent_turns: 0,
+    };
+    let llm = LlmConfig {
+        max_tokens: 500,
+        ..LlmConfig::default()
+    };
+
+    // Turn 1 builds history > threshold.
+    // Turn 2:
+    //   - Attempt 1: auto-compaction fails (empty summary), then tool_call write_file + reply triggers on_stop hook (fails once).
+    //   - Gate retry: MUST NOT attempt auto-compaction a second time! Just runs the reply.
+    let session = NativeSession::new(
+        vec![
+            reply(&format!("TURN_ONE_LONG {}", "x".repeat(6_000))),
+            // Attempt 1 auto-compaction: fails with empty reply so history stays over threshold.
+            reply("   "),
+            // Attempt 1 turn: edit a file so on_stop hook runs.
+            tool_call(
+                "w1",
+                "write_file",
+                json!({ "path": "note.txt", "content": "hi" }),
+            ),
+            reply("initial reply"),
+            // Gate retry: if auto-compaction ran again, this reply would be consumed by compaction!
+            reply("gate retry reply"),
+        ],
+        context,
+        MemoryConfig::default(),
+        llm,
+        AutonomyMode::Yolo,
+    )
+    .await;
+
+    let config_dir = session._dir.path().join("config");
+    std::fs::create_dir_all(&config_dir).expect("mkdir config");
+    let hook_cmd_array = if cfg!(windows) {
+        json!([
+            "cmd",
+            "/D",
+            "/C",
+            "if exist gate-ran (exit 0) else (echo ok>gate-ran& exit 1)"
+        ])
+    } else {
+        json!([
+            "sh",
+            "-c",
+            "if [ -f gate-ran ]; then exit 0; else touch gate-ran; exit 1; fi"
+        ])
+    };
+    std::fs::write(
+        config_dir.join("hooks.toml"),
+        format!("[[on_stop]]\nname = \"once\"\ncommand = {hook_cmd_array}\nmax_attempts = 3\n"),
+    )
+    .expect("write hooks.toml");
+
+    session.turn("turn 1").await;
+    let events = session.turn("turn 2").await;
+
+    let failed_compactions = events
+        .iter()
+        .filter(|e| matches!(e.event, ServerEvent::ContextCompactionFailed { .. }))
+        .count();
+    let succeeded_compactions = events
+        .iter()
+        .filter(|e| matches!(e.event, ServerEvent::ContextCompacted { .. }))
+        .count();
+    let summary_requests = session
+        .requests
+        .lock()
+        .expect("reqs")
+        .iter()
+        .filter(|r| r.tools.is_empty())
+        .count();
+    assert_eq!(
+        summary_requests, 1,
+        "auto-compaction must send at most one summary request per turn even across gate retries"
+    );
+    assert_eq!(failed_compactions, 1);
+    assert_eq!(succeeded_compactions, 0);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.event, ServerEvent::TurnCompleted)),
+        "turn should complete after gate retry"
+    );
+}
+
+#[tokio::test]
 async fn global_memory_permission_detail_matches_stored_content() {
     let tricky = format!("Build tip: {}sk-ant-api03-1234567890", "a".repeat(64));
     let session = NativeSession::new(
@@ -1806,6 +1899,7 @@ async fn manual_compact_emits_compacted_event_and_usage() {
                 after_tool: None,
                 protected_globs: Vec::new(),
                 turn_seq: last_seq + 1,
+                allow_auto_compact: false,
             },
             tx,
             CancellationToken::new(),
