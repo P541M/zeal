@@ -66,6 +66,9 @@ pub struct BackendTurnRequest {
     /// Called after each successful tool call by backends that run tools themselves.
     /// External CLIs ignore it.
     pub after_tool: Option<ToolResultCallback>,
+    /// Protected path globs from global and trusted project policy.
+    /// External CLIs ignore it.
+    pub protected_globs: Vec<String>,
 }
 
 type ToolResultFuture = Pin<Box<dyn Future<Output = Option<String>> + Send>>;

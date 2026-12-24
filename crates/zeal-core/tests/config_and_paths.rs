@@ -226,3 +226,26 @@ fn assert_windows_dacl_owner_only(path: &std::path::Path) {
         CloseHandle(token);
     }
 }
+
+#[test]
+fn repo_map_defaults_and_overrides() {
+    let tmp = TempDir::new().expect("tempdir");
+    let missing = tmp.path().join("missing.toml");
+    let defaults = ZealConfig::load_or_default(&missing).expect("defaults");
+    assert!(defaults.repo_map.enabled);
+    assert_eq!(defaults.repo_map.max_chars, 6000);
+
+    let custom_path = tmp.path().join("custom.toml");
+    fs::write(
+        &custom_path,
+        r#"
+[repo_map]
+enabled = false
+max_chars = 2500
+"#,
+    )
+    .expect("write");
+    let custom = ZealConfig::load_or_default(&custom_path).expect("custom");
+    assert!(!custom.repo_map.enabled);
+    assert_eq!(custom.repo_map.max_chars, 2500);
+}

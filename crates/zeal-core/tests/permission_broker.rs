@@ -793,3 +793,33 @@ fn default_summary_redacts_secret_crossing_80_char_boundary() {
         other => panic!("expected Ask, got {other:?}"),
     }
 }
+
+#[test]
+fn symbol_tools_are_read_only() {
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+
+    let (search_action, _, _) =
+        PermissionBroker::classify_tool("symbol_search", &json!({ "query": "Engine" }), ws.path());
+    assert_eq!(search_action, ToolActionKind::Search);
+
+    let (outline_action, outline_paths, _) =
+        PermissionBroker::classify_tool("ast_outline", &json!({ "path": ".env" }), ws.path());
+    assert_eq!(outline_action, ToolActionKind::Read);
+
+    let req = ToolPermissionRequest {
+        session_id: "s".to_string(),
+        agent_id: None,
+        backend: "native".to_string(),
+        tool_name: "ast_outline".to_string(),
+        action: outline_action,
+        target_paths: outline_paths,
+        command: None,
+        raw_args_json: r#"{"path":".env"}"#.to_string(),
+    };
+    assert!(matches!(
+        broker.evaluate(AutonomyMode::Yolo, ws.path(), &req),
+        BrokerVerdict::Ask { ref rule_matched, .. } if rule_matched == "protected_secret_path"
+    ));
+}

@@ -67,12 +67,10 @@ impl BackendRegistry {
         secrets: Arc<dyn SecretStore>,
     ) -> Self {
         let mut reg = Self::new();
-        reg.register(Arc::new(NativeAgentBackend::new(
-            store,
-            config.llm.clone(),
-            config_dir,
-            secrets,
-        )));
+        reg.register(Arc::new(
+            NativeAgentBackend::new(store, config.llm.clone(), config_dir, secrets)
+                .with_repo_map(config.repo_map.clone()),
+        ));
         reg.register(Arc::new(ClaudeCodeBackend::new(claude_config)));
         reg.register(Arc::new(CodexBackend::new(codex_config)));
         reg.register(Arc::new(EchoBackend::new()));
@@ -1483,6 +1481,7 @@ async fn run_single_turn(
         effort: None,
         project_config_trusted: !trust.state.is_restricted(),
         after_tool: Some(after_tool),
+        protected_globs: scope.protected_globs.clone(),
     };
 
     let end = run_until_verified(shared, &scope, &queued.backend, request, on_permission).await;

@@ -148,6 +148,25 @@ impl Default for CheckpointConfig {
     }
 }
 
+/// Repository map configuration (`[repo_map]`, global config only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RepoMapConfig {
+    /// Include a ranked repository symbol map in the native agent's system prompt.
+    pub enabled: bool,
+    /// Maximum characters for the repository map body (capped at 20,000 when used).
+    pub max_chars: usize,
+}
+
+impl Default for RepoMapConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_chars: 6000,
+        }
+    }
+}
+
 /// Top-level Zeal configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -158,6 +177,7 @@ pub struct ZealConfig {
     pub llm: LlmConfig,
     pub codex: CodexSettings,
     pub checkpoints: CheckpointConfig,
+    pub repo_map: RepoMapConfig,
 }
 
 impl ZealConfig {
