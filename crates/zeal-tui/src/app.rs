@@ -1733,7 +1733,7 @@ fn format_usage_report(days: u32, rows: &[UsageRow]) -> String {
         "  backend  model  turns  input  cached  output  cost".to_string(),
     ];
     for row in rows {
-        let incomplete = row.incomplete_turns > 0;
+        let incomplete = row.has_gaps;
         let model = row
             .model
             .as_deref()
@@ -2439,6 +2439,7 @@ mod tests {
                     model: None,
                     turns: 1,
                     incomplete_turns: 1,
+                    has_gaps: true,
                     input_tokens: None,
                     cached_tokens: None,
                     output_tokens: None,
@@ -2450,6 +2451,7 @@ mod tests {
                     model: Some("claude-sonnet".to_string()),
                     turns: 3,
                     incomplete_turns: 1,
+                    has_gaps: true,
                     input_tokens: Some(1200),
                     cached_tokens: Some(300),
                     output_tokens: Some(400),

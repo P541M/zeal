@@ -690,6 +690,7 @@ async fn compact_history(
 
     let mut summary_text = String::new();
     let mut called_tool = false;
+    let mut usage_reported = false;
 
     let stream_loop = async {
         loop {
@@ -712,6 +713,7 @@ async fn compact_history(
                     called_tool = true;
                 }
                 LlmStreamEvent::Usage(u) => {
+                    usage_reported = true;
                     let _ = event_tx
                         .send(BackendEvent::UsageUpdated {
                             input_tokens: u.input_tokens,
@@ -757,7 +759,19 @@ async fn compact_history(
         Ok(())
     };
 
-    match tokio::time::timeout(COMPACTION_TIMEOUT, stream_loop).await {
+    let streamed = tokio::time::timeout(COMPACTION_TIMEOUT, stream_loop).await;
+    if !usage_reported {
+        // An empty report marks the usage totals as incomplete.
+        let _ = event_tx
+            .send(BackendEvent::UsageUpdated {
+                input_tokens: None,
+                cached_tokens: None,
+                output_tokens: None,
+                cost_micros: None,
+            })
+            .await;
+    }
+    match streamed {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
             if cancel.is_cancelled() {
@@ -938,7 +952,16 @@ async fn execute_single_tool(
     };
 
     let input_summary = summarize_input(&effective_input);
-    let mut call_tainted = context::taints_input(&tool_name, &effective_input, &workspace_root);
+    let mut call_tainted = {
+        let (name, input, root) = (
+            tool_name.clone(),
+            effective_input.clone(),
+            workspace_root.clone(),
+        );
+        tokio::task::spawn_blocking(move || context::taints_input(&name, &input, &root))
+            .await
+            .unwrap_or(true)
+    };
     if call_tainted && !taint_emitted.swap(true, std::sync::atomic::Ordering::AcqRel) {
         let _ = event_tx
             .send(BackendEvent::ContextTainted {
@@ -1283,7 +1306,7 @@ where
         .unwrap_or_else(|err| (format!("tool task failed: {err}"), true))
 }
 
-fn is_read_only_tool(name: &str) -> bool {
+pub(crate) fn is_read_only_tool(name: &str) -> bool {
     matches!(
         name,
         "read_file"
@@ -1305,9 +1328,6 @@ fn summarize_input(input: &Value) -> String {
     }
     if let Some(name) = input.get("name").and_then(Value::as_str) {
         return truncate_first_line(name, 120);
-    }
-    if let Some(query) = input.get("query").and_then(Value::as_str) {
-        return truncate_first_line(query, 120);
     }
     truncate_first_line(&input.to_string(), 120)
 }

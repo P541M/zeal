@@ -362,6 +362,7 @@ fn compaction_rows_add_tokens_but_no_turn() {
     assert_eq!(row.cached_tokens, Some(50));
     assert_eq!(row.output_tokens, Some(140));
     assert_eq!(row.cost_micros, Some(900));
+    assert!(row.has_gaps, "the totals lack a part of the compaction");
 }
 
 #[test]

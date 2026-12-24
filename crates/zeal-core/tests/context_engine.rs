@@ -1429,3 +1429,70 @@ async fn user_memory_is_saved_approved_and_deleted() {
         other => panic!("expected MemoryChanged::Deleted, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn a_summary_request_without_a_report_leaves_a_gap_in_the_usage() {
+    let manual = ContextConfig {
+        auto_compact: false,
+        keep_recent_turns: 0,
+        ..ContextConfig::default()
+    };
+    let (h, _) = TestHarness::with_native(
+        vec![
+            reply_with_usage("one", 10, 0, 5, 1),
+            StepBehavior::Error("provider 500".to_string()),
+        ],
+        manual,
+        false,
+    );
+    let sid = h.create_session(BackendKind::Native).await;
+    h.send_and_wait(&sid, "prompt one").await;
+    assert!(!h.store.usage_totals(Some(&sid), 0).expect("totals")[0].has_gaps);
+    let mut rx = h.engine.subscribe_broadcast();
+    h.engine
+        .handle_command(
+            ClientCommand::CompactSession {
+                session_id: sid.clone(),
+            },
+            true,
+        )
+        .await
+        .expect("compact");
+    let events = collect_until_idle(&mut rx, &sid).await;
+    assert!(
+        !events
+            .iter()
+            .any(|env| matches!(env.event, ServerEvent::UsageUpdated { .. })),
+        "nothing was reported"
+    );
+    let rows = h.store.usage_totals(Some(&sid), 0).expect("totals");
+    assert_eq!((rows[0].turns, rows[0].incomplete_turns), (1, 0));
+    assert_eq!(rows[0].input_tokens, Some(10));
+    assert!(rows[0].has_gaps);
+
+    let automatic = ContextConfig {
+        budget_tokens: Some(4_000),
+        keep_recent_turns: 0,
+        ..ContextConfig::default()
+    };
+    let (h, _) = TestHarness::with_native(
+        vec![
+            reply_with_usage(&"a".repeat(9_000), 10, 0, 5, 1),
+            StepBehavior::Error("provider 500".to_string()),
+            reply_with_usage("two", 10, 0, 5, 1),
+        ],
+        automatic,
+        false,
+    );
+    let sid = h.create_session(BackendKind::Native).await;
+    h.send_and_wait(&sid, "prompt one").await;
+    let events = h.send_and_wait(&sid, "prompt two").await;
+    assert!(
+        events
+            .iter()
+            .any(|env| matches!(env.event, ServerEvent::ContextCompactionFailed { .. }))
+    );
+    let rows = h.store.usage_totals(Some(&sid), 0).expect("totals");
+    assert_eq!((rows[0].turns, rows[0].incomplete_turns), (2, 1));
+    assert!(rows[0].has_gaps);
+}

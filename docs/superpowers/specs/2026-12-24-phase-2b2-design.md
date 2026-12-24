@@ -39,8 +39,8 @@
 
 ### 3.3 Inside a running turn
 A *step* is one assistant message with tool calls plus the message with all their results. Before each request:
-1. Over the threshold: results of all but the last 2 steps are replaced by `[output removed to save context; run the tool again if needed]`, oldest first. The result blocks stay.
-2. Still over usable: (a) oldest kept finished turns are left out while keeping framed blocks (covered user messages, summary, pins, memories); (b) whole oldest steps are left out, never the last one, updating one note each for omitted history and steps; (c) results of the last step are cut, largest first, keeping at least ~2,000 characters of each with a visible note; (d) as a last resort, the summary and covered-user-messages blocks are dropped with a note.
+1. Over the threshold: results of all but the last 2 steps are replaced by `[output removed to save context; run the tool again if needed]`, oldest first. The result blocks stay. For tools that are not read-only, the text says instead that the call has already run and must not be repeated only to see its output.
+2. Still over usable: (a) oldest kept finished turns are left out while keeping framed blocks (covered user messages, summary, pins, memories); (b) whole oldest steps are left out, never the last one, updating one note each for omitted history and steps; (c) results of the last step are cut, largest first, keeping at least ~2,000 characters of each with a visible note (tools that are not read-only keep the start and the end, and the note says that the call has already run); (d) as a last resort, the summary and covered-user-messages blocks are dropped with a note.
 3. Still over: the turn ends with an error that names the remedies (unpin, raise `budget_tokens`).
 
 ### 3.4 Rewind
@@ -79,7 +79,7 @@ The summary request says the same about its transcript and asks for the origin o
 ## 6. Usage Ledger
 
 - One row per turn: session, workspace, backend, provider, model, input, cached, output, cost, `turn_count`, `incomplete`, time. `/compact` writes a row with `turn_count = 0`. The row is written before `TurnCompleted`.
-- Several reports in one turn are added up. A field nobody reported is NULL. `incomplete` marks turns that failed, were cancelled, or had a report without input or output.
+- Several reports in one turn are added up. A field nobody reported is NULL. `incomplete` marks turns that failed, were cancelled, or had a report without input or output. A summary request without a report counts as such a report. `UsageRow.has_gaps` is true if any row in the group is incomplete, also a `/compact` row, and shows the totals with `+`.
 - Rows stay after a rewind, because the tokens were spent. Old `UsageUpdated` events are not converted: they lack the model, and their input has another meaning. The migration only adds tables.
 - Corrections at the source: Anthropic and Claude Code input includes cached reads and cache writes, Gemini output includes thinking tokens, and cost is NULL if input or output is unknown.
 - View: `zeal usage [--days N]` and `/usage [N]` in the TUI, grouped by backend and model.

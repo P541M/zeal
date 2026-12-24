@@ -778,6 +778,7 @@ async fn phase_2b2_types_round_trip() {
                 model: Some("claude-sonnet-4-20250514".to_string()),
                 turns: 5,
                 incomplete_turns: 1,
+                has_gaps: true,
                 input_tokens: Some(12_000),
                 cached_tokens: Some(4_000),
                 output_tokens: Some(2_000),

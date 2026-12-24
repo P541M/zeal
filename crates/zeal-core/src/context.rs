@@ -1,6 +1,7 @@
 //! Context window budgeting, compaction planning, framing, and taint rules.
 
 use crate::config::ContextConfig;
+use crate::native_agent::is_read_only_tool;
 use crate::permissions::{canonicalize_with_ancestors, redact_secrets};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,8 @@ const MIN_LAST_STEP_RESULT_CHARS: usize = 2_000;
 const REMOVED_OUTPUT_PLACEHOLDER: &str =
     "[output removed to save context; run the tool again if needed]";
 const TRUNCATED_RESULT_NOTE: &str = "\n[output truncated to fit context; re-run with a smaller range, offset, or filter to get the rest]";
+const REMOVED_ACTION_PLACEHOLDER: &str = "[output removed to save context; this call has already run, so do not repeat it only to see its output]";
+const TRUNCATED_ACTION_NOTE: &str = "\n[middle of the output omitted to fit context; this call has already run, so do not repeat it only to see its output]\n";
 const HISTORY_OMITTED_SUFFIX: &str = " older history messages omitted to fit context]";
 const STEPS_OMITTED_SUFFIX: &str = " earlier tool steps omitted to fit context]";
 const SUMMARY_OMITTED_MARKER: &str = "omitted to fit context as a last resort]";
@@ -160,6 +163,10 @@ pub struct Conversation {
     pub omitted_history: usize,
     /// Cumulative number of earlier tool steps omitted by [`fit`].
     pub omitted_steps: usize,
+    /// Whether [`fit`] dropped the compaction summary.
+    pub dropped_summary: bool,
+    /// Whether [`fit`] dropped the covered user messages.
+    pub dropped_covered: bool,
 }
 
 impl Conversation {
@@ -171,6 +178,8 @@ impl Conversation {
             turn_start,
             omitted_history: 0,
             omitted_steps: 0,
+            dropped_summary: false,
+            dropped_covered: false,
         }
     }
 }
@@ -683,13 +692,18 @@ pub fn fit(
         .saturating_sub(KEEP_RECENT_STEPS_UNTOUCHED);
     for &step_assistant_idx in &step_indices[..shorten_count] {
         let result_idx = step_assistant_idx + 1;
+        let read_only = read_only_results(conversation, step_assistant_idx);
         if let Some(msg) = conversation.messages.get_mut(result_idx) {
-            for block in &mut msg.content {
+            for (block, read_only) in msg.content.iter_mut().zip(read_only) {
+                let placeholder = if read_only {
+                    REMOVED_OUTPUT_PLACEHOLDER
+                } else {
+                    REMOVED_ACTION_PLACEHOLDER
+                };
                 if let ContentBlock::ToolResult { content, .. } = block
-                    && content != REMOVED_OUTPUT_PLACEHOLDER
-                    && content.len() > REMOVED_OUTPUT_PLACEHOLDER.len()
+                    && content.len() > placeholder.len()
                 {
-                    *content = REMOVED_OUTPUT_PLACEHOLDER.to_string();
+                    *content = placeholder.to_string();
                 }
             }
         }
@@ -744,6 +758,7 @@ pub fn fit(
     // keeping at least MIN_LAST_STEP_RESULT_CHARS of each.
     if let Some(&last_step_assistant_idx) = collect_step_starts(conversation).last() {
         let result_idx = last_step_assistant_idx + 1;
+        let read_only = read_only_results(conversation, last_step_assistant_idx);
         let mut floored = vec![false; conversation.messages[result_idx].content.len()];
         while current_tokens(conversation) > budget.usable {
             let excess_tokens = current_tokens(conversation).saturating_sub(budget.usable);
@@ -764,7 +779,11 @@ pub fn fit(
             let shrunk = if let Some(ContentBlock::ToolResult { content, .. }) =
                 conversation.messages[result_idx].content.get_mut(block_idx)
             {
-                truncate_last_step_result(content, excess_tokens)
+                if read_only[block_idx] {
+                    truncate_last_step_result(content, excess_tokens)
+                } else {
+                    cut_middle_of_result(content, excess_tokens)
+                }
             } else {
                 false
             };
@@ -780,17 +799,15 @@ pub fn fit(
 
     // 2d. Last resort: drop the compaction summary and covered-user-messages blocks,
     // with their own note.
-    let mut dropped_summary = false;
-    let mut dropped_covered = false;
     if remove_framed_kind(conversation, "compaction-summary") {
-        dropped_summary = true;
-        upsert_summary_omission_note(conversation, dropped_summary, dropped_covered);
+        conversation.dropped_summary = true;
+        upsert_summary_omission_note(conversation);
     }
     if current_tokens(conversation) > budget.usable
         && remove_framed_kind(conversation, "covered-user-messages")
     {
-        dropped_covered = true;
-        upsert_summary_omission_note(conversation, dropped_summary, dropped_covered);
+        conversation.dropped_covered = true;
+        upsert_summary_omission_note(conversation);
     }
 
     // 2e. Still over usable: fail with remedies.
@@ -880,12 +897,8 @@ fn remove_framed_kind(conversation: &mut Conversation, kind: &str) -> bool {
     removed
 }
 
-fn upsert_summary_omission_note(
-    conversation: &mut Conversation,
-    dropped_summary: bool,
-    dropped_covered: bool,
-) {
-    let label = match (dropped_summary, dropped_covered) {
+fn upsert_summary_omission_note(conversation: &mut Conversation) {
+    let label = match (conversation.dropped_summary, conversation.dropped_covered) {
         (true, true) => "compaction summary and covered user messages",
         (true, false) => "compaction summary",
         (false, true) => "covered user messages",
@@ -913,6 +926,65 @@ fn upsert_summary_omission_note(
     first
         .content
         .insert(insert_idx, ContentBlock::Text { text: note });
+}
+
+/// For each block after the assistant message at `assistant_idx`, whether it
+/// answers a call of a read-only tool. Such a call can be repeated safely.
+fn read_only_results(conversation: &Conversation, assistant_idx: usize) -> Vec<bool> {
+    let calls = &conversation.messages[assistant_idx].content;
+    let Some(results) = conversation.messages.get(assistant_idx + 1) else {
+        return Vec::new();
+    };
+    results
+        .content
+        .iter()
+        .map(|block| {
+            let ContentBlock::ToolResult { tool_use_id, .. } = block else {
+                return false;
+            };
+            calls.iter().any(|call| {
+                matches!(call, ContentBlock::ToolUse { id, name, .. }
+                    if id == tool_use_id && is_read_only_tool(name))
+            })
+        })
+        .collect()
+}
+
+/// Cuts the middle of a result, keeping its start and its end, where commands
+/// report errors. Returns `false` once only the minimum is left.
+fn cut_middle_of_result(content: &mut String, excess_tokens: u64) -> bool {
+    const MIN_END_CHARS: usize = MIN_LAST_STEP_RESULT_CHARS / 2;
+    let (head, tail) = content
+        .split_once(TRUNCATED_ACTION_NOTE)
+        .unwrap_or((content.as_str(), content.as_str()));
+    let min_head = head
+        .char_indices()
+        .nth(MIN_END_CHARS)
+        .map_or(head.len(), |(idx, _)| idx);
+    let min_tail = tail
+        .char_indices()
+        .rev()
+        .nth(MIN_END_CHARS - 1)
+        .map_or(tail.len(), |(idx, _)| tail.len() - idx);
+    let reduce_bytes =
+        usize::try_from(excess_tokens.saturating_mul(3).saturating_add(2)).unwrap_or(usize::MAX);
+    let keep_each = content
+        .len()
+        .saturating_sub(reduce_bytes)
+        .saturating_sub(TRUNCATED_ACTION_NOTE.len())
+        / 2;
+    let head_end = floor_char_boundary(head, keep_each.max(min_head));
+    let tail_start = ceil_char_boundary(tail, tail.len().saturating_sub(keep_each.max(min_tail)));
+    let shortened = format!(
+        "{}{TRUNCATED_ACTION_NOTE}{}",
+        &head[..head_end],
+        &tail[tail_start..]
+    );
+    if shortened.len() >= content.len() {
+        return false;
+    }
+    *content = shortened;
+    true
 }
 
 fn truncate_last_step_result(content: &mut String, excess_tokens: u64) -> bool {
@@ -1059,7 +1131,8 @@ fn path_arg_is_inside_workspace(path: &str, workspace_root: &Path, allow_empty_r
     if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with(r"~\") {
         return false;
     }
-    let raw = Path::new(trimmed);
+    // The tools use the path as given, so a leading space is part of the name.
+    let raw = Path::new(path);
     let joined = if raw.is_absolute() {
         raw.to_path_buf()
     } else {
@@ -1075,7 +1148,7 @@ fn path_summary_is_inside_workspace(summary: &str, workspace_root: &Path) -> boo
     if trimmed.is_empty() || trimmed.ends_with("...") {
         return false;
     }
-    path_arg_is_inside_workspace(trimmed, workspace_root, false)
+    path_arg_is_inside_workspace(summary, workspace_root, false)
 }
 
 pub(crate) fn strip_workspace_prefix(path: &Path, base: &Path) -> Option<PathBuf> {

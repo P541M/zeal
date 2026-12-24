@@ -1259,7 +1259,7 @@ fn render_usage_table(rows: &[UsageRow]) -> String {
     }
     let mut out = String::from("backend  model  turns  input  cached  output  cost\n");
     for row in rows {
-        let incomplete = row.incomplete_turns > 0;
+        let incomplete = row.has_gaps;
         let model = row
             .model
             .as_deref()

@@ -2247,17 +2247,22 @@ async fn run_compaction(
                 } => {
                     usage.add(input_tokens, cached_tokens, output_tokens, cost_micros);
                     reported = true;
-                    forward
-                        .emit(
-                            &forward_sid,
-                            ServerEvent::UsageUpdated {
-                                input_tokens,
-                                cached_tokens,
-                                output_tokens,
-                                cost_micros,
-                            },
-                        )
-                        .await;
+                    let has_values = [input_tokens, cached_tokens, output_tokens, cost_micros]
+                        .iter()
+                        .any(Option::is_some);
+                    if has_values {
+                        forward
+                            .emit(
+                                &forward_sid,
+                                ServerEvent::UsageUpdated {
+                                    input_tokens,
+                                    cached_tokens,
+                                    output_tokens,
+                                    cost_micros,
+                                },
+                            )
+                            .await;
+                    }
                 }
                 BackendEvent::ContextCompacted {
                     summary,
@@ -3013,17 +3018,22 @@ async fn run_backend(
                     if let Ok(mut usage) = forward_scope.usage.lock() {
                         usage.add(input_tokens, cached_tokens, output_tokens, cost_micros);
                     }
-                    forward
-                        .emit(
-                            &forward_sid,
-                            ServerEvent::UsageUpdated {
-                                input_tokens,
-                                cached_tokens,
-                                output_tokens,
-                                cost_micros,
-                            },
-                        )
-                        .await;
+                    let has_values = [input_tokens, cached_tokens, output_tokens, cost_micros]
+                        .iter()
+                        .any(Option::is_some);
+                    if has_values {
+                        forward
+                            .emit(
+                                &forward_sid,
+                                ServerEvent::UsageUpdated {
+                                    input_tokens,
+                                    cached_tokens,
+                                    output_tokens,
+                                    cost_micros,
+                                },
+                            )
+                            .await;
+                    }
                 }
                 BackendEvent::RateLimitHit {
                     reset_at_unix,

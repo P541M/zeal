@@ -124,7 +124,8 @@ impl EventStore {
                     SUM(input_tokens),
                     SUM(cached_tokens),
                     SUM(output_tokens),
-                    SUM(cost_micros)
+                    SUM(cost_micros),
+                    MAX(incomplete)
                  FROM usage_ledger
                  WHERE created_at >= ?1 AND session_id = ?2
                  GROUP BY agent_backend, provider, model
@@ -140,7 +141,8 @@ impl EventStore {
                     SUM(input_tokens),
                     SUM(cached_tokens),
                     SUM(output_tokens),
-                    SUM(cost_micros)
+                    SUM(cost_micros),
+                    MAX(incomplete)
                  FROM usage_ledger
                  WHERE created_at >= ?1
                  GROUP BY agent_backend, provider, model
@@ -172,6 +174,7 @@ type RawUsageRow = (
     Option<i64>,
     Option<i64>,
     Option<i64>,
+    bool,
 );
 
 fn read_usage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawUsageRow> {
@@ -185,6 +188,7 @@ fn read_usage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawUsageRow> {
         row.get(6)?,
         row.get(7)?,
         row.get(8)?,
+        row.get(9)?,
     ))
 }
 
@@ -199,6 +203,7 @@ fn usage_row_from_raw(raw: RawUsageRow) -> Result<UsageRow, CoreError> {
         cached_tokens,
         output_tokens,
         cost_micros,
+        has_gaps,
     ) = raw;
 
     Ok(UsageRow {
@@ -207,6 +212,7 @@ fn usage_row_from_raw(raw: RawUsageRow) -> Result<UsageRow, CoreError> {
         model,
         turns: from_sqlite_u64(turns)?,
         incomplete_turns: from_sqlite_u64(incomplete_turns)?,
+        has_gaps,
         input_tokens: input_tokens.map(from_sqlite_u64).transpose()?,
         cached_tokens: cached_tokens.map(from_sqlite_u64).transpose()?,
         output_tokens: output_tokens.map(from_sqlite_u64).transpose()?,

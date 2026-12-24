@@ -1250,3 +1250,156 @@ fn plan_compaction_bounds_transcript_by_utf8_bytes() {
         "summary request tokens {total_tokens} exceeded 20,000 window"
     );
 }
+
+fn link_dir(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("mklink /J");
+        assert!(output.status.success(), "mklink /J failed");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("symlink");
+}
+
+#[test]
+fn a_space_before_the_path_does_not_hide_a_link() {
+    let dir = TempDir::new().expect("dir");
+    let ws = dir.path().join("ws");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&ws).expect("ws");
+    std::fs::create_dir_all(&outside).expect("outside");
+    link_dir(&ws.join(" docs"), &outside);
+    assert!(taints_input(
+        "read_file",
+        &json!({ "path": " docs/x.txt" }),
+        &ws
+    ));
+    assert!(!taints_input(
+        "read_file",
+        &json!({ "path": "docs/x.txt" }),
+        &ws
+    ));
+}
+
+fn shell_step(id: &str, output: String) -> [LlmMessage; 2] {
+    [
+        LlmMessage {
+            role: MessageRole::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: id.to_string(),
+                name: "run_shell".to_string(),
+                input: json!({ "command": "deploy" }),
+            }],
+        },
+        LlmMessage {
+            role: MessageRole::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id.to_string(),
+                content: output,
+                is_error: false,
+            }],
+        },
+    ]
+}
+
+fn prompt_message(blocks: &[String]) -> LlmMessage {
+    LlmMessage {
+        role: MessageRole::User,
+        content: blocks
+            .iter()
+            .map(|text| ContentBlock::Text { text: text.clone() })
+            .collect(),
+    }
+}
+
+fn last_result(conversation: &Conversation) -> &str {
+    match &conversation.messages.last().expect("message").content[0] {
+        ContentBlock::ToolResult { content, .. } => content,
+        other => panic!("not a result: {other:?}"),
+    }
+}
+
+#[test]
+fn cut_shell_output_keeps_both_ends_and_does_not_ask_to_repeat() {
+    let mut messages = vec![prompt_message(&["go".to_string()])];
+    messages.extend(shell_step(
+        "c1",
+        format!("FIRST {} LAST-ERROR", "é".repeat(30_000)),
+    ));
+    let mut conversation = Conversation::new(messages, 0);
+    for usable in [9_000, 6_000, 3_000] {
+        let budget = Budget {
+            usable,
+            threshold: usable / 2,
+        };
+        fit(&mut conversation, 0, None, budget).expect("fits");
+        let result = last_result(&conversation);
+        assert!(result.starts_with("FIRST"), "{usable}");
+        assert!(result.ends_with("LAST-ERROR"), "{usable}");
+        assert_eq!(result.matches("already run").count(), 1, "{usable}");
+        assert!(!result.contains("re-run"), "{usable}");
+    }
+}
+
+#[test]
+fn a_cut_result_keeps_two_thousand_characters() {
+    let mut messages = vec![prompt_message(&["go".to_string()])];
+    messages.extend(shell_step("c1", "x".repeat(30_000)));
+    let mut conversation = Conversation::new(messages, 0);
+    let budget = Budget {
+        usable: 100,
+        threshold: 50,
+    };
+    assert!(fit(&mut conversation, 0, None, budget).is_err());
+    let kept = last_result(&conversation).matches('x').count();
+    assert!((2_000..2_100).contains(&kept), "{kept}");
+}
+
+#[test]
+fn removed_shell_output_does_not_ask_to_repeat() {
+    let mut messages = vec![prompt_message(&["go".to_string()])];
+    for id in ["c1", "c2", "c3"] {
+        messages.extend(shell_step(id, "y".repeat(3_000)));
+    }
+    let mut conversation = Conversation::new(messages, 0);
+    let budget = Budget {
+        usable: 10_000,
+        threshold: 2_500,
+    };
+    fit(&mut conversation, 0, None, budget).expect("fits");
+    let ContentBlock::ToolResult { content, .. } = &conversation.messages[2].content[0] else {
+        panic!("not a result");
+    };
+    assert!(content.contains("output removed"), "{content}");
+    assert!(!content.contains("run the tool again"), "{content}");
+}
+
+#[test]
+fn the_note_names_every_dropped_block_over_several_calls() {
+    let mut conversation = Conversation::new(
+        vec![prompt_message(&[
+            frame("covered-user-messages", Trust::User, &"u".repeat(3_000)),
+            frame("compaction-summary", Trust::Data, &"s".repeat(3_000)),
+            "go".to_string(),
+        ])],
+        0,
+    );
+    for usable in [1_500, 300] {
+        let budget = Budget {
+            usable,
+            threshold: usable / 2,
+        };
+        fit(&mut conversation, 0, None, budget).expect("fits");
+    }
+    let text = msg_text(&conversation.messages[0]);
+    assert!(
+        text.contains("compaction summary and covered user messages omitted"),
+        "{text}"
+    );
+    assert_eq!(text.matches("omitted").count(), 1, "{text}");
+}

@@ -1329,6 +1329,12 @@ async fn context_tainted_emitted_once_per_turn_and_hidden_by_rewind() {
 
 #[tokio::test]
 async fn external_backend_turn_emits_context_tainted_and_echo_does_not() {
+    for external in [BackendKind::Claude, BackendKind::Codex, BackendKind::Acp] {
+        external_turn_taints(external).await;
+    }
+}
+
+async fn external_turn_taints(external: BackendKind) {
     struct FakeExternalBackend {
         kind: BackendKind,
     }
@@ -1362,12 +1368,9 @@ async fn external_backend_turn_emits_context_tainted_and_echo_does_not() {
     std::fs::create_dir_all(&state_dir).expect("state");
     let store = Arc::new(EventStore::open(&state_dir.join("zeal.db")).expect("open store"));
     let mut registry = BackendRegistry::new();
-    registry.register(Arc::new(FakeExternalBackend {
-        kind: BackendKind::Claude,
-    }));
-    registry.register(Arc::new(FakeExternalBackend {
-        kind: BackendKind::Echo,
-    }));
+    for kind in [external, BackendKind::Echo] {
+        registry.register(Arc::new(FakeExternalBackend { kind }));
+    }
     let engine = CoreEngine::with_shared_store(
         Arc::clone(&store),
         ZealConfig::default(),
@@ -1377,12 +1380,12 @@ async fn external_backend_turn_emits_context_tainted_and_echo_does_not() {
     );
 
     let ws_str = ws.to_string_lossy().into_owned();
-    let claude_sid = match engine
+    let external_sid = match engine
         .handle_command(
             ClientCommand::CreateSession {
                 workspace_root: ws_str.clone(),
                 title: None,
-                backend: Some(BackendKind::Claude),
+                backend: Some(external),
                 autonomy_mode: Some(AutonomyMode::Yolo),
                 model: None,
                 acp_agent: None,
@@ -1390,7 +1393,7 @@ async fn external_backend_turn_emits_context_tainted_and_echo_does_not() {
             true,
         )
         .await
-        .expect("create claude session")
+        .expect("create external session")
     {
         zeal_core::CommandOutcome::Accepted {
             session_id: Some(id),
@@ -1422,15 +1425,15 @@ async fn external_backend_turn_emits_context_tainted_and_echo_does_not() {
     engine
         .handle_command(
             ClientCommand::SendMessage {
-                session_id: claude_sid.clone(),
-                content: "hi claude".to_string(),
+                session_id: external_sid.clone(),
+                content: "hi".to_string(),
             },
             true,
         )
         .await
-        .expect("send claude");
+        .expect("send external");
     recv_until(&mut rx, |env| {
-        env.session_id == claude_sid
+        env.session_id == external_sid
             && matches!(&env.event, ServerEvent::AgentStateChanged { state } if state == "idle")
     })
     .await;
@@ -1451,17 +1454,17 @@ async fn external_backend_turn_emits_context_tainted_and_echo_does_not() {
     })
     .await;
 
-    let claude_events = store.events_since(&claude_sid, 0).expect("claude events");
-    let taint_pos = claude_events
+    let external_events = store.events_since(&external_sid, 0).expect("claude events");
+    let taint_pos = external_events
         .iter()
         .position(
-            |e| matches!(&e.event, ServerEvent::ContextTainted { source } if source == "claude"),
+            |e| matches!(&e.event, ServerEvent::ContextTainted { source } if source == external.as_str()),
         )
-        .expect("Claude turn must emit ContextTainted");
-    let delta_pos = claude_events
+        .expect("external turn must emit ContextTainted");
+    let delta_pos = external_events
         .iter()
         .position(|e| matches!(&e.event, ServerEvent::TokenDelta { .. }))
-        .expect("Claude turn must emit TokenDelta");
+        .expect("external turn must emit TokenDelta");
     assert!(
         taint_pos < delta_pos,
         "ContextTainted must be stored before running the external backend"
@@ -2013,4 +2016,118 @@ async fn cancel_during_summary_with_non_cancel_error_records_nothing() {
         )),
         "cancelling automatic compaction must record neither event even on provider error: {stored:?}"
     );
+}
+
+#[tokio::test]
+async fn a_search_for_a_path_does_not_taint() {
+    let session = NativeSession::new(
+        vec![
+            tool_call("s1", "search_files", json!({ "query": "/api/users" })),
+            reply("searched"),
+            tool_call(
+                "m1",
+                "save_memory",
+                json!({ "scope": "workspace", "content": "Routes are in src" }),
+            ),
+            reply("saved"),
+        ],
+        ContextConfig::default(),
+        MemoryConfig::default(),
+        LlmConfig::default(),
+        AutonomyMode::Yolo,
+    )
+    .await;
+    session.turn("where are the routes").await;
+    session.turn("remember it").await;
+    let stored = session
+        .store
+        .find_memories(&session.ws.to_string_lossy(), Some("Routes"), 10)
+        .expect("find");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].provenance, MemoryProvenance::VerifiedTurn);
+}
+
+#[tokio::test]
+async fn a_read_through_a_link_taints_after_the_link_is_gone() {
+    let outside = TempDir::new().expect("outside");
+    std::fs::write(outside.path().join("x.txt"), "external").expect("write");
+    let session = NativeSession::new(
+        vec![
+            tool_call("r1", "read_file", json!({ "path": "docs/x.txt" })),
+            reply("read"),
+            tool_call(
+                "m1",
+                "save_memory",
+                json!({ "scope": "workspace", "content": "Fact behind a link" }),
+            ),
+            reply("saved"),
+        ],
+        ContextConfig::default(),
+        MemoryConfig::default(),
+        LlmConfig::default(),
+        AutonomyMode::Yolo,
+    )
+    .await;
+    let link = session.ws.join("docs");
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(outside.path())
+            .output()
+            .expect("mklink /J");
+        assert!(output.status.success(), "mklink /J failed");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), &link).expect("symlink");
+
+    let mut rx = session.engine.subscribe_broadcast();
+    session
+        .engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: session.session_id.clone(),
+                content: "read it".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send");
+    let asked = recv_until(&mut rx, |env| {
+        matches!(env.event, ServerEvent::PermissionRequested { .. })
+    })
+    .await;
+    let ServerEvent::PermissionRequested { request_id, .. } = asked.event else {
+        unreachable!()
+    };
+    session
+        .engine
+        .handle_command(
+            ClientCommand::ApprovePermission {
+                request_id,
+                scope: PermissionScope::Once,
+            },
+            true,
+        )
+        .await
+        .expect("approve");
+    recv_until(
+        &mut rx,
+        |env| matches!(&env.event, ServerEvent::AgentStateChanged { state } if state == "idle"),
+    )
+    .await;
+
+    #[cfg(windows)]
+    std::fs::remove_dir(&link).expect("remove junction");
+    #[cfg(unix)]
+    std::fs::remove_file(&link).expect("remove symlink");
+    std::fs::create_dir(&link).expect("plain directory");
+    session.turn("remember it").await;
+    let stored = session
+        .store
+        .find_memories(&session.ws.to_string_lossy(), Some("Fact"), 10)
+        .expect("find");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].provenance, MemoryProvenance::ExternalTainted);
 }

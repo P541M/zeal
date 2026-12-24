@@ -356,6 +356,8 @@ pub struct UsageRow {
     pub model: Option<String>,
     pub turns: u64,
     pub incomplete_turns: u64,
+    /// A turn or a compaction lacks a report, so the totals are a lower limit.
+    pub has_gaps: bool,
     pub input_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
