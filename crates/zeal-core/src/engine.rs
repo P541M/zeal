@@ -1,6 +1,6 @@
 use crate::CoreError;
 use crate::checkpoints::{CheckpointService, TurnGuard};
-use crate::code_intel::{is_excluded, workspace_servers};
+use crate::code_intel::{SymbolIndexes, is_excluded, workspace_servers};
 use crate::config::{LspConfig, ZealConfig};
 use crate::hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
 use crate::memory::NewMemory;
@@ -57,6 +57,7 @@ const MAX_SEED_CHARS: usize = 24_000;
 #[derive(Default)]
 pub struct BackendRegistry {
     backends: HashMap<BackendKind, Arc<dyn AgentBackend>>,
+    symbol_indexes: Arc<SymbolIndexes>,
 }
 
 impl BackendRegistry {
@@ -65,6 +66,7 @@ impl BackendRegistry {
     pub fn new() -> Self {
         Self {
             backends: HashMap::new(),
+            symbol_indexes: Arc::new(SymbolIndexes::default()),
         }
     }
 
@@ -83,12 +85,20 @@ impl BackendRegistry {
         reg.register(Arc::new(
             NativeAgentBackend::new(store, config.llm.clone(), config_dir, secrets)
                 .with_repo_map(config.repo_map.clone())
-                .with_context(config.context.clone(), config.memory.clone()),
+                .with_context(config.context.clone(), config.memory.clone())
+                .with_symbol_indexes(Arc::clone(&reg.symbol_indexes)),
         ));
         reg.register(Arc::new(ClaudeCodeBackend::new(claude_config)));
         reg.register(Arc::new(CodexBackend::new(codex_config)));
         reg.register(Arc::new(EchoBackend::new()));
         reg
+    }
+
+    /// Returns the shared workspace symbol index cache.
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn symbol_indexes(&self) -> Arc<SymbolIndexes> {
+        Arc::clone(&self.symbol_indexes)
     }
 
     /// Creates a registry pre-populated with [`ClaudeCodeBackend`] and [`EchoBackend`].
@@ -1157,6 +1167,10 @@ impl CoreEngine {
             ClientCommand::SendMessage {
                 session_id,
                 content,
+            }
+            | ClientCommand::SendPrompt {
+                session_id,
+                content,
             } => {
                 let store = Arc::clone(&self.store);
                 let sid_check = session_id.clone();
@@ -2023,6 +2037,14 @@ impl CoreEngine {
                 )
                 .await
             }
+
+            ClientCommand::SendSideChatMessage { .. }
+            | ClientCommand::PromoteSideChatToMain { .. }
+            | ClientCommand::CancelSideChat { .. }
+            | ClientCommand::ListExtensions { .. }
+            | ClientCommand::RestartMcpServer { .. } => Ok(CommandOutcome::Rejected {
+                reason: "not available yet".to_string(),
+            }),
         }
     }
 
@@ -2332,6 +2354,8 @@ async fn run_compaction(
         protected_globs: Vec::new(),
         turn_seq: bound_seq,
         allow_auto_compact: false,
+        external_tools: None,
+        attachments: Vec::new(),
     };
 
     let result = backend.compact(request, ev_tx, cancel.clone()).await;
@@ -2692,6 +2716,8 @@ async fn run_single_turn(
         protected_globs: scope.protected_globs.clone(),
         turn_seq: scope.turn_seq,
         allow_auto_compact: true,
+        external_tools: None,
+        attachments: Vec::new(),
     };
 
     if matches!(

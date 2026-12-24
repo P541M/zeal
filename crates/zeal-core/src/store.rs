@@ -1568,5 +1568,11 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::MemoryList { .. } => "memory_list",
         ServerEvent::MemoryChanged { .. } => "memory_changed",
         ServerEvent::UsageReport { .. } => "usage_report",
+        ServerEvent::ContextAttached { .. } => "context_attached",
+        ServerEvent::ExtensionNotice { .. } => "extension_notice",
+        ServerEvent::SideChatQuestion { .. } => "side_chat_question",
+        ServerEvent::SideChatAnswer { .. } => "side_chat_answer",
+        ServerEvent::SideChatPromoted { .. } => "side_chat_promoted",
+        ServerEvent::ExtensionList { .. } => "extension_list",
     }
 }

@@ -881,6 +881,12 @@ impl TuiApp {
             ServerEvent::UsageReport { days, rows } => {
                 self.push_system(format_usage_report(days, &rows));
             }
+            ServerEvent::ContextAttached { .. }
+            | ServerEvent::ExtensionNotice { .. }
+            | ServerEvent::SideChatQuestion { .. }
+            | ServerEvent::SideChatAnswer { .. }
+            | ServerEvent::SideChatPromoted { .. }
+            | ServerEvent::ExtensionList { .. } => {}
         }
     }
 

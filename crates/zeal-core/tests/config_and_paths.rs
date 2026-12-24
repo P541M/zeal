@@ -391,3 +391,101 @@ enabled = false
         trusted.notices
     );
 }
+
+#[test]
+fn mcp_plugin_and_side_chat_settings_parse() {
+    let tmp = TempDir::new().expect("tempdir");
+    let config_path = tmp.path().join("extensions.toml");
+    fs::write(
+        &config_path,
+        r#"
+[permissions]
+mcp_allowlist = ["mcp__docs__*"]
+mcp_denylist = ["mcp__docs__delete"]
+
+[mcp.servers.docs]
+url = "https://docs.example.com/mcp"
+timeout_secs = 45
+headers = { "X-Custom" = "plain-header-secret-value" }
+headers_from = { "X-Api-Key" = "env:DOCS_KEY" }
+bearer_from = "secret:docs"
+
+[plugins.github]
+enabled = true
+url = "https://api.githubcopilot.com/mcp/"
+bearer_from = "secret:github"
+
+[side_chat]
+model = "anthropic/claude-haiku-4-5"
+"#,
+    )
+    .expect("write");
+
+    let cfg = ZealConfig::load_or_default(&config_path).expect("parse extensions config");
+    assert_eq!(cfg.permissions.mcp_allowlist, vec!["mcp__docs__*"]);
+    assert_eq!(cfg.permissions.mcp_denylist, vec!["mcp__docs__delete"]);
+
+    let docs = cfg.mcp.servers.get("docs").expect("docs server");
+    assert_eq!(docs.url.as_deref(), Some("https://docs.example.com/mcp"));
+    assert_eq!(docs.timeout_secs, Some(45));
+    assert_eq!(
+        docs.bearer_from,
+        Some(zeal_mcp::ValueRef::Secret("docs".to_string()))
+    );
+    assert_eq!(
+        docs.headers_from.get("X-Api-Key"),
+        Some(&zeal_mcp::ValueRef::Env("DOCS_KEY".to_string()))
+    );
+
+    let dbg = format!("{cfg:?}");
+    assert!(
+        !dbg.contains("plain-header-secret-value"),
+        "Debug output must never include header values: {dbg}"
+    );
+
+    let gh = cfg.plugins.get("github").expect("github plugin settings");
+    assert!(gh.enabled);
+    assert_eq!(
+        gh.url.as_deref(),
+        Some("https://api.githubcopilot.com/mcp/")
+    );
+    assert_eq!(
+        gh.bearer_from,
+        Some(zeal_mcp::ValueRef::Secret("github".to_string()))
+    );
+
+    assert_eq!(
+        cfg.side_chat.model.as_deref(),
+        Some("anthropic/claude-haiku-4-5")
+    );
+}
+
+#[test]
+fn invalid_global_server_is_reported_without_values() {
+    let tmp = TempDir::new().expect("tempdir");
+    let config_path = tmp.path().join("bad_mcp.toml");
+    let secret_val = "Bearer very-secret-header-value-12345";
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+[mcp.servers.my-server]
+url = "https://docs.example.com/mcp"
+headers = {{ "Authorization" = "{secret_val}" }}
+"#
+        ),
+    )
+    .expect("write");
+
+    let err = ZealConfig::load_or_default(&config_path)
+        .expect_err("Authorization in plain headers must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("my-server"),
+        "error should name the server: {msg}"
+    );
+    assert!(
+        !msg.contains(secret_val) && !msg.contains("very-secret-header-value"),
+        "error must not contain the header value: {msg}"
+    );
+}

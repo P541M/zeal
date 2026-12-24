@@ -1,10 +1,11 @@
 use tokio::io::AsyncWriteExt;
 use zeal_protocol::{
-    AutonomyMode, BackendKind, CheckoutMode, CheckpointKind, CheckpointSummary, ClientCommand,
-    ClientKind, DiffHunk, DiffLine, DiffLineKind, EventEnvelope, FileDiff, FileDiffStatus, Hello,
-    HelloResponse, HookStage, LlmProviderKind, MAX_FRAME_BYTES, MemoryChange, MemoryEntry,
-    MemoryProvenance, MemoryScope, PROTOCOL_VERSION, PermissionDecision, PermissionScope,
-    PinSource, PinnedItem, ProjectConfigFile, ProtocolError, ServerEvent, SessionSummary, UsageRow,
+    AttachedItem, AutonomyMode, BackendKind, CheckoutMode, CheckpointKind, CheckpointSummary,
+    ClientCommand, ClientKind, DiffHunk, DiffLine, DiffLineKind, EventEnvelope, ExtensionScope,
+    FileDiff, FileDiffStatus, Hello, HelloResponse, HookStage, LlmProviderKind, MAX_FRAME_BYTES,
+    McpServerInfo, McpServerState, MemoryChange, MemoryEntry, MemoryProvenance, MemoryScope,
+    PROTOCOL_VERSION, PermissionDecision, PermissionScope, PinSource, PinnedItem, PluginInfo,
+    ProjectConfigFile, ProtocolError, ServerEvent, SessionSummary, SkillInfo, SkillState, UsageRow,
     WorkspaceRef, WorkspaceTrustState, WorktreeStatus, WorktreeSummary, read_frame, write_frame,
 };
 
@@ -63,7 +64,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 6);
+    assert_eq!(PROTOCOL_VERSION, 7);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -274,6 +275,23 @@ fn privileged_command_classification() {
             session_id: "sess-1".to_string(),
             memory_id: "mem-1".to_string(),
         },
+        ClientCommand::SendPrompt {
+            session_id: "sess-1".to_string(),
+            content: "check @src/lib.rs".to_string(),
+        },
+        ClientCommand::SendSideChatMessage {
+            session_id: "sess-1".to_string(),
+            content: "what does this do?".to_string(),
+            fresh: false,
+        },
+        ClientCommand::PromoteSideChatToMain {
+            session_id: "sess-1".to_string(),
+            question_seq: Some(5),
+        },
+        ClientCommand::RestartMcpServer {
+            session_id: "sess-1".to_string(),
+            server: "docs".to_string(),
+        },
     ];
 
     for cmd in privileged {
@@ -328,6 +346,12 @@ fn privileged_command_classification() {
         ClientCommand::GetUsage {
             session_id: None,
             days: 30,
+        },
+        ClientCommand::CancelSideChat {
+            session_id: "sess-1".to_string(),
+        },
+        ClientCommand::ListExtensions {
+            session_id: "sess-1".to_string(),
         },
     ];
 
@@ -462,7 +486,7 @@ fn restricted_trust_states() {
 async fn roundtrip_phase_3a_acp_and_worktree_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 6);
+    assert_eq!(PROTOCOL_VERSION, 7);
     assert_eq!(BackendKind::Acp.as_str(), "acp");
 
     for mode in [CheckoutMode::Local, CheckoutMode::Worktree] {
@@ -632,7 +656,7 @@ async fn roundtrip_phase_3a_acp_and_worktree_types() {
 async fn phase_2b2_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 6);
+    assert_eq!(PROTOCOL_VERSION, 7);
 
     let commands = [
         ClientCommand::CompactSession {
@@ -789,6 +813,136 @@ async fn phase_2b2_types_round_trip() {
     for (idx, event) in events.into_iter().enumerate() {
         let env = EventEnvelope {
             session_id: "sess-2b2".to_string(),
+            seq: idx as u64 + 1,
+            event,
+        };
+        write_frame(&mut server, &env).await.unwrap();
+        let decoded: Option<EventEnvelope> = read_frame(&mut client).await.unwrap();
+        assert_eq!(decoded, Some(env));
+    }
+}
+
+#[tokio::test]
+async fn phase_2b3_types_round_trip() {
+    let (mut client, mut server) = tokio::io::duplex(32 * 1024);
+
+    assert_eq!(PROTOCOL_VERSION, 7);
+
+    let commands = [
+        ClientCommand::SendPrompt {
+            session_id: "sess-2b3".to_string(),
+            content: "review @github:pr/123".to_string(),
+        },
+        ClientCommand::SendSideChatMessage {
+            session_id: "sess-2b3".to_string(),
+            content: "quick question".to_string(),
+            fresh: true,
+        },
+        ClientCommand::PromoteSideChatToMain {
+            session_id: "sess-2b3".to_string(),
+            question_seq: Some(12),
+        },
+        ClientCommand::CancelSideChat {
+            session_id: "sess-2b3".to_string(),
+        },
+        ClientCommand::ListExtensions {
+            session_id: "sess-2b3".to_string(),
+        },
+        ClientCommand::RestartMcpServer {
+            session_id: "sess-2b3".to_string(),
+            server: "docs".to_string(),
+        },
+    ];
+    for cmd in commands {
+        write_frame(&mut client, &cmd).await.unwrap();
+        let decoded: Option<ClientCommand> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(cmd));
+    }
+
+    // Optional fields `fresh` and `question_seq` may be omitted on the wire.
+    let side_json = r#"{"type":"send_side_chat_message","session_id":"sess-2b3","content":"hi"}"#;
+    let decoded_side: ClientCommand = serde_json::from_str(side_json).unwrap();
+    assert_eq!(
+        decoded_side,
+        ClientCommand::SendSideChatMessage {
+            session_id: "sess-2b3".to_string(),
+            content: "hi".to_string(),
+            fresh: false,
+        }
+    );
+
+    let promote_json = r#"{"type":"promote_side_chat_to_main","session_id":"sess-2b3"}"#;
+    let decoded_promote: ClientCommand = serde_json::from_str(promote_json).unwrap();
+    assert_eq!(
+        decoded_promote,
+        ClientCommand::PromoteSideChatToMain {
+            session_id: "sess-2b3".to_string(),
+            question_seq: None,
+        }
+    );
+
+    let events = [
+        ServerEvent::ContextAttached {
+            items: vec![
+                AttachedItem {
+                    label: "src/lib.rs".to_string(),
+                    bytes: 1024,
+                    truncated: false,
+                    error: None,
+                },
+                AttachedItem {
+                    label: ".env".to_string(),
+                    bytes: 0,
+                    truncated: false,
+                    error: Some("protected path".to_string()),
+                },
+            ],
+        },
+        ServerEvent::ExtensionNotice {
+            source: "docs".to_string(),
+            message: "server starting in background".to_string(),
+        },
+        ServerEvent::SideChatQuestion {
+            content: "what does this do?".to_string(),
+            fresh: false,
+        },
+        ServerEvent::SideChatAnswer {
+            question_seq: 10,
+            content: "it validates configs".to_string(),
+            error: None,
+        },
+        ServerEvent::SideChatPromoted { question_seq: 10 },
+        ServerEvent::ExtensionList {
+            servers: vec![McpServerInfo {
+                name: "docs".to_string(),
+                scope: ExtensionScope::Global,
+                target: "mcp-docs".to_string(),
+                state: McpServerState::Ready,
+                tools: vec!["search".to_string()],
+                variables: vec!["DOCS_TOKEN".to_string()],
+                detail: None,
+            }],
+            plugins: vec![PluginInfo {
+                id: "github".to_string(),
+                name: "GitHub".to_string(),
+                enabled: true,
+                mentions: vec!["pr/{number}".to_string()],
+                error: None,
+            }],
+            skills: vec![SkillInfo {
+                name: "rust".to_string(),
+                description: "Rust guidance".to_string(),
+                scope: ExtensionScope::Project,
+                path: ".zeal/skills/rust/SKILL.md".to_string(),
+                bytes: 512,
+                state: SkillState::Active,
+                detail: None,
+            }],
+        },
+    ];
+    for (idx, event) in events.into_iter().enumerate() {
+        let env = EventEnvelope {
+            session_id: "sess-2b3".to_string(),
             seq: idx as u64 + 1,
             event,
         };

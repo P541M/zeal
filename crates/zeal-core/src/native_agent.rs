@@ -22,7 +22,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeal_agents::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
-    BackendTurnRequest, ChildPidCallback, PermissionCallback, ToolResultCallback,
+    BackendTurnRequest, ChildPidCallback, PermissionCallback, SideQuestion, SideReply,
+    ToolResultCallback,
 };
 use zeal_llm::{
     AnthropicProvider, ContentBlock, GeminiProvider, LlmError, LlmMessage, LlmProvider, LlmRequest,
@@ -153,6 +154,13 @@ impl NativeAgentBackend {
         self
     }
 
+    /// Shares a workspace symbol index cache with the core engine.
+    #[must_use]
+    pub(crate) fn with_symbol_indexes(mut self, symbol_indexes: Arc<SymbolIndexes>) -> Self {
+        self.symbol_indexes = symbol_indexes;
+        self
+    }
+
     fn resolve_provider(
         &self,
         model_spec: Option<&str>,
@@ -211,6 +219,30 @@ impl Drop for CancelOnDrop {
 impl AgentBackend for NativeAgentBackend {
     fn kind(&self) -> BackendKind {
         BackendKind::Native
+    }
+
+    fn answer<'a>(
+        &'a self,
+        question: SideQuestion,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<SideReply, AgentError>> + Send + 'a>> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+            let (provider, _provider_kind, model) =
+                self.resolve_provider(question.model.as_deref())?;
+            let store = Arc::clone(&self.store);
+            let sid = question.session_id.clone();
+            let events = tokio::task::spawn_blocking(move || store.events_since(&sid, 0))
+                .await
+                .map_err(|err| AgentError::Protocol(format!("failed to load history: {err}")))?
+                .map_err(|err| AgentError::Protocol(format!("failed to load history: {err}")))?;
+            if cancel.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+            crate::side_chat::answer(provider, &model, &events, &question, cancel).await
+        })
     }
 
     fn compact<'a>(
