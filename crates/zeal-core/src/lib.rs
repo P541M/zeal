@@ -1,32 +1,40 @@
 //! Core session state, event store, config, and orchestration engine for Zeal.
 
 pub mod acl;
+mod checkpoints;
 pub mod config;
 pub mod engine;
+pub mod hooks;
 pub mod instructions;
 pub mod native_agent;
 pub mod paths;
 pub mod permissions;
 pub mod store;
 pub mod transport;
+pub mod trust;
 
 use std::path::PathBuf;
 use thiserror::Error;
 
 pub use acl::{restrict_path_to_owner, write_owner_only_file};
 pub use config::{
-    CodexSettings, DaemonConfig, LlmConfig, LoggingConfig, PermissionsConfig, ZealConfig,
+    CheckpointConfig, CodexSettings, DaemonConfig, LlmConfig, LoggingConfig, PermissionsConfig,
+    ZealConfig,
 };
 pub use engine::{BackendRegistry, CommandOutcome, CoreEngine};
+pub use hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
 pub use instructions::{InstructionFile, ProjectContext, SkillMeta};
 pub use native_agent::{NativeAgentBackend, native_tool_definitions};
 pub use paths::ZealPaths;
 pub use permissions::{
-    BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest,
+    BrokerVerdict, PermissionBroker, PolicyOverlay, ToolActionKind, ToolPermissionRequest,
     canonicalize_with_ancestors, redact_secrets,
 };
-pub use store::{EventStore, PermissionAuditRecord, SessionRecord};
+pub use store::{
+    CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,
+};
 pub use transport::InProcessClient;
+pub use trust::{ProjectPolicy, WorkspaceTrust, workspace_key};
 pub use zeal_protocol::PROTOCOL_VERSION;
 
 /// Errors returned by `zeal-core` operations.

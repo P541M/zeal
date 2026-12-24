@@ -2777,9 +2777,11 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
+ "toml",
  "tracing",
  "windows-sys 0.59.0",
  "zeal-protocol",
@@ -2821,12 +2823,14 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+ "tracing",
  "uuid",
  "windows-sys 0.59.0",
  "zeal-agents",
  "zeal-llm",
  "zeal-protocol",
  "zeal-tools",
+ "zeal-workspace",
 ]
 
 [[package]]
@@ -2907,6 +2911,16 @@ dependencies = [
  "zeal-core",
  "zeal-daemon",
  "zeal-protocol",
+]
+
+[[package]]
+name = "zeal-workspace"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "thiserror 2.0.24",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

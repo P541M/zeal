@@ -228,3 +228,60 @@ async fn in_process_client_reports_rejected_command_on_unknown_session() {
     assert!(env.session_id.is_empty());
     assert!(matches!(env.event, ServerEvent::CommandRejected { .. }));
 }
+
+#[tokio::test]
+async fn resync_replays_from_the_start_without_duplicating_live_events() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let store = EventStore::open(&tmp.path().join("zeal.db")).expect("open event store");
+    let engine = Arc::new(CoreEngine::new(store, ZealConfig::default()));
+    let mut client = InProcessClient::connect(Arc::clone(&engine))
+        .await
+        .expect("connect");
+
+    client
+        .send_command(ClientCommand::CreateSession {
+            workspace_root: tmp.path().to_string_lossy().into_owned(),
+            title: None,
+            backend: None,
+            model: None,
+            autonomy_mode: None,
+        })
+        .await
+        .expect("create");
+    let session_id = recv_next(&mut client).await.session_id;
+
+    for prompt in ["one", "two"] {
+        client
+            .send_command(ClientCommand::ResyncSession {
+                session_id: session_id.clone(),
+            })
+            .await
+            .expect("resync");
+        let mut expected_seq = 1;
+        let last_seq = loop {
+            let env = recv_next(&mut client).await;
+            if let ServerEvent::ReplayComplete { last_seq, .. } = env.event {
+                break last_seq;
+            }
+            assert_eq!(env.seq, expected_seq, "replay must restart at seq 1");
+            expected_seq += 1;
+        };
+        assert_eq!(last_seq + 1, expected_seq);
+
+        client
+            .send_command(ClientCommand::SendMessage {
+                session_id: session_id.clone(),
+                content: prompt.to_string(),
+            })
+            .await
+            .expect("send");
+        loop {
+            let env = recv_next(&mut client).await;
+            assert_eq!(env.seq, expected_seq, "live events continue after replay");
+            expected_seq += 1;
+            if matches!(&env.event, ServerEvent::AgentStateChanged { state } if state == "idle") {
+                break;
+            }
+        }
+    }
+}

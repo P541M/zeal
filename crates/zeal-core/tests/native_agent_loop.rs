@@ -766,6 +766,8 @@ async fn native_agent_merges_consecutive_user_messages_and_aborts_sequential_bat
             external_session_id: None,
             model: None,
             effort: None,
+            project_config_trusted: true,
+            after_tool: None,
         },
         ev_tx,
         on_perm,
@@ -789,4 +791,203 @@ async fn native_agent_merges_consecutive_user_messages_and_aborts_sequential_bat
         "consecutive UserMessages should merge into 1 message: {:?}",
         reqs[0].messages
     );
+}
+
+/// Engine with checkpoints and one native session driven by a scripted provider.
+struct NativeSession {
+    dir: TempDir,
+    engine: CoreEngine,
+    store: Arc<EventStore>,
+    session_id: String,
+    requests: Arc<Mutex<Vec<LlmRequest>>>,
+}
+
+impl NativeSession {
+    async fn new(steps: Vec<Vec<LlmStreamEvent>>) -> Self {
+        let dir = TempDir::new().expect("tempdir");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let state = dir.path().join("state");
+        let config_dir = dir.path().join("config");
+        let (provider, requests) = ScriptedProvider::new(steps);
+        let store = Arc::new(EventStore::open(&state.join("zeal.db")).expect("db"));
+        let mut registry = BackendRegistry::new();
+        registry.register(Arc::new(NativeAgentBackend::with_provider_override(
+            Arc::clone(&store),
+            LlmConfig::default(),
+            config_dir.clone(),
+            Arc::new(provider),
+        )));
+        let engine = CoreEngine::with_shared_store(
+            Arc::clone(&store),
+            ZealConfig::default(),
+            state,
+            registry,
+            BackendKind::Native,
+        )
+        .with_safety_net()
+        .with_global_hooks(config_dir);
+        engine
+            .handle_command(
+                ClientCommand::CreateSession {
+                    workspace_root: ws.to_string_lossy().into_owned(),
+                    title: None,
+                    backend: None,
+                    model: None,
+                    autonomy_mode: Some(AutonomyMode::Yolo),
+                },
+                true,
+            )
+            .await
+            .expect("create");
+        let session_id = store.list_sessions().expect("sessions")[0].id.clone();
+        Self {
+            dir,
+            engine,
+            store,
+            session_id,
+            requests,
+        }
+    }
+
+    /// Writes the user's own `hooks.toml`.
+    fn write_hooks(&self, content: &str) {
+        let config_dir = self.dir.path().join("config");
+        std::fs::create_dir_all(&config_dir).expect("mkdir");
+        std::fs::write(config_dir.join("hooks.toml"), content).expect("hooks");
+    }
+
+    /// Sends `prompt` and waits until the turn has ended.
+    async fn turn(&self, prompt: &str) {
+        let mut rx = self.engine.subscribe_broadcast();
+        self.engine
+            .handle_command(
+                ClientCommand::SendMessage {
+                    session_id: self.session_id.clone(),
+                    content: prompt.to_string(),
+                },
+                true,
+            )
+            .await
+            .expect("send");
+        recv_until(
+            &mut rx,
+            |env| matches!(&env.event, ServerEvent::AgentStateChanged { state } if state == "idle"),
+        )
+        .await;
+    }
+
+    /// Text and tool results of every message in the given model request.
+    fn request_texts(&self, idx: usize) -> Vec<String> {
+        self.requests.lock().expect("requests")[idx]
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.clone()),
+                ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn reply(text: &str) -> Vec<LlmStreamEvent> {
+    vec![LlmStreamEvent::TextDelta(text.into()), LlmStreamEvent::Done]
+}
+
+#[tokio::test]
+async fn native_history_is_truncated_exactly_after_rewind() {
+    let session = NativeSession::new(vec![reply("first"), reply("second"), reply("third")]).await;
+    session.turn("p1").await;
+    session.turn("p2").await;
+    let target = session
+        .store
+        .list_checkpoints(&session.session_id)
+        .expect("list")[0]
+        .clone();
+    session
+        .engine
+        .handle_command(
+            ClientCommand::RestoreCheckpoint {
+                session_id: session.session_id.clone(),
+                checkpoint_id: target.id,
+            },
+            true,
+        )
+        .await
+        .expect("rewind");
+    session.turn("p3").await;
+    assert_eq!(session.request_texts(2), ["p1", "first", "p3"]);
+}
+
+#[tokio::test]
+async fn native_model_sees_a_failed_post_edit_hook_in_the_tool_result() {
+    let session = NativeSession::new(vec![
+        vec![
+            LlmStreamEvent::ToolUseComplete {
+                id: "t1".into(),
+                name: "write_file".into(),
+                input: json!({ "path": "a.txt", "content": "x" }),
+            },
+            LlmStreamEvent::Done,
+        ],
+        reply("done"),
+    ])
+    .await;
+    let command = if cfg!(windows) {
+        json!(["cmd", "/D", "/C", "echo line too long& exit 1"])
+    } else {
+        json!(["sh", "-c", "echo line too long; exit 1"])
+    };
+    session.write_hooks(&format!(
+        "[[post_edit]]\nname = \"lint\"\ncommand = {command}\n"
+    ));
+    session.turn("go").await;
+    let texts = session.request_texts(1);
+    let result = texts.last().expect("tool result");
+    assert!(
+        result.contains("Hook 'lint' failed: exit code 1\nline too long"),
+        "{result}"
+    );
+    let written = session.dir.path().join("ws").join("a.txt");
+    assert!(written.exists(), "a failed hook does not undo the edit");
+}
+
+#[tokio::test]
+async fn native_model_sees_gate_feedback_once_in_its_history() {
+    let write = |path: &str| {
+        vec![
+            LlmStreamEvent::ToolUseComplete {
+                id: "t1".into(),
+                name: "write_file".into(),
+                input: json!({ "path": path, "content": "x" }),
+            },
+            LlmStreamEvent::Done,
+        ]
+    };
+    let session = NativeSession::new(vec![
+        write("a.txt"),
+        reply("finished"),
+        write("fixed.txt"),
+        reply("fixed it"),
+        reply("later"),
+    ])
+    .await;
+    let command = if cfg!(windows) {
+        json!(["cmd", "/D", "/C", "if not exist fixed.txt exit 1"])
+    } else {
+        json!(["sh", "-c", "test -e fixed.txt"])
+    };
+    session.write_hooks(&format!(
+        "[[on_stop]]\nname = \"tests\"\ncommand = {command}\n"
+    ));
+    session.turn("go").await;
+    session.turn("next").await;
+
+    let texts = session.request_texts(4);
+    assert_eq!(texts.len(), 5, "{texts:?}");
+    assert_eq!([&texts[0], &texts[1]], ["go", "finished"]);
+    assert!(texts[2].contains("'tests' failed"), "{}", texts[2]);
+    assert_eq!([&texts[3], &texts[4]], ["fixed it", "next"]);
 }

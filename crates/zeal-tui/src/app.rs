@@ -1,13 +1,17 @@
 //! Pure state reducer and ratatui renderer for the Zeal TUI.
 
 use crate::markdown::render_markdown_lines;
+use crate::trust_view::{TrustReview, escape_untrusted};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use std::cell::Cell;
-use zeal_protocol::{AutonomyMode, BackendKind, EventEnvelope, ServerEvent, SessionSummary};
+use zeal_protocol::{
+    AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, ClientCommand, EventEnvelope,
+    ServerEvent, SessionSummary, WorkspaceRef, WorkspaceTrustState,
+};
 
 /// Transport mode displayed in the TUI status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +41,14 @@ pub enum ActiveModal {
     },
     ModelMode {
         selected: usize,
+    },
+    Trust {
+        scroll: usize,
+    },
+    Rewind {
+        selected: usize,
+        /// The user chose a checkpoint and must confirm it.
+        confirm: bool,
     },
 }
 
@@ -123,7 +135,22 @@ pub struct TuiApp {
     tool_tree_expanded: bool,
     pending_approval: Option<PendingApproval>,
     sessions: Vec<SessionSummary>,
+    /// Checkpoints of the session, newest first. `None` until the list has arrived.
+    checkpoints: Option<Vec<CheckpointSummary>>,
     active_modal: ActiveModal,
+    /// Commands that follow from received events, sent by the event loop.
+    outbox: Vec<ClientCommand>,
+    /// History is being replayed; only live events may trigger commands.
+    replaying: bool,
+    trust: Option<TrustReview>,
+    /// Review the user closed without trusting. It does not open by itself again.
+    dismissed_trust: Option<TrustReview>,
+    /// The user asked for the review, so it opens whatever the state is.
+    trust_requested: bool,
+    /// The last line of the review has been on screen. Set while rendering.
+    trust_fully_shown: Cell<bool>,
+    /// Largest useful scroll offset of the review. Set while rendering.
+    trust_max_scroll: Cell<usize>,
     input: String,
     /// Distance in wrapped display lines from the bottom of the transcript.
     /// Stored in a [`Cell`] so `render(&self, frame)` clamps it cleanly against
@@ -151,7 +178,15 @@ impl TuiApp {
             tool_tree_expanded: true,
             pending_approval: None,
             sessions: Vec::new(),
+            checkpoints: None,
             active_modal: ActiveModal::None,
+            outbox: Vec::new(),
+            replaying: true,
+            trust: None,
+            dismissed_trust: None,
+            trust_requested: false,
+            trust_fully_shown: Cell::new(false),
+            trust_max_scroll: Cell::new(0),
             input: String::new(),
             scroll_from_bottom: Cell::new(0),
         }
@@ -202,6 +237,14 @@ impl TuiApp {
     /// Clears transcript entries and pending state before switching sessions.
     pub fn reset_for_session(&mut self, session_id: Option<String>) {
         self.session_id = session_id;
+        self.trust = None;
+        self.checkpoints = None;
+        self.clear_transcript();
+    }
+
+    /// Drops everything that a replay from the start of the session rebuilds.
+    fn clear_transcript(&mut self) {
+        self.replaying = true;
         self.agent_state = "idle".to_string();
         self.rate_limit_notice = None;
         self.items.clear();
@@ -209,7 +252,78 @@ impl TuiApp {
         self.streaming_thinking = false;
         self.tool_tree_expanded = true;
         self.pending_approval = None;
+        self.input_tokens = 0;
+        self.output_tokens = 0;
         self.scroll_from_bottom.set(0);
+    }
+
+    /// Takes the commands that received events made necessary.
+    pub fn take_commands(&mut self) -> Vec<ClientCommand> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    /// Asks for the current trust status and opens the review when it arrives.
+    pub fn request_trust_review(&mut self) {
+        self.trust_requested = true;
+        self.query_trust();
+    }
+
+    fn query_trust(&mut self) {
+        if let Some(session_id) = self.session_id.clone() {
+            self.outbox.push(ClientCommand::GetWorkspaceTrust {
+                workspace: WorkspaceRef::Session { session_id },
+            });
+        }
+    }
+
+    /// Command that trusts exactly the content under review. `None` until all of it
+    /// has been on screen, or if there is nothing to trust.
+    #[must_use]
+    pub fn grant_command(&self) -> Option<ClientCommand> {
+        if !self.trust_fully_shown.get() {
+            return None;
+        }
+        Some(ClientCommand::TrustWorkspace {
+            workspace: WorkspaceRef::Session {
+                session_id: self.session_id.clone()?,
+            },
+            bundle_sha256: self.trust.as_ref()?.grantable_sha256()?.to_string(),
+        })
+    }
+
+    /// Closes the review; the workspace stays as it is.
+    pub fn dismiss_trust_review(&mut self) {
+        self.dismissed_trust = self.trust.clone();
+        self.close_modal();
+    }
+
+    /// Handles the reply to a trust command, which is sent to this client only.
+    fn apply_trust_status(&mut self, review: TrustReview) {
+        let restricted = review.state.is_restricted();
+        let was_restricted = self.trust.as_ref().is_some_and(|t| t.state.is_restricted());
+        let requested = std::mem::take(&mut self.trust_requested);
+        let dismissed = self.dismissed_trust.as_ref() == Some(&review);
+        let state = review.state;
+        if self.trust.as_ref() != Some(&review) {
+            // Reading the old content does not count for the new one.
+            self.trust_fully_shown.set(false);
+        }
+        self.trust = Some(review);
+
+        if requested && state == WorkspaceTrustState::NotRequired {
+            self.push_system("this workspace has no project configuration".to_string());
+        } else if requested || (restricted && !dismissed && self.active_modal == ActiveModal::None)
+        {
+            self.trust_fully_shown.set(false);
+            self.active_modal = ActiveModal::Trust { scroll: 0 };
+        } else if was_restricted && !restricted {
+            if matches!(self.active_modal, ActiveModal::Trust { .. }) {
+                self.close_modal();
+            }
+            self.push_system(
+                "project configuration trusted; it applies from the next turn".to_string(),
+            );
+        }
     }
 
     /// Opens the `Ctrl+B` Sessions overlay modal.
@@ -220,6 +334,54 @@ impl TuiApp {
     /// Opens the `Ctrl+P` Mode / Backend overlay modal.
     pub fn open_model_mode_modal(&mut self) {
         self.active_modal = ActiveModal::ModelMode { selected: 0 };
+    }
+
+    /// Opens the `Ctrl+R` Rewind overlay modal and asks for the checkpoint list.
+    pub fn open_rewind_modal(&mut self) {
+        let Some(session_id) = self.session_id.clone() else {
+            return;
+        };
+        self.checkpoints = None;
+        self.active_modal = ActiveModal::Rewind {
+            selected: 0,
+            confirm: false,
+        };
+        self.outbox
+            .push(ClientCommand::ListCheckpoints { session_id });
+    }
+
+    /// `Enter` in the Rewind modal: the first press selects, the second confirms and
+    /// returns the command.
+    pub fn accept_rewind(&mut self) -> Option<ClientCommand> {
+        let ActiveModal::Rewind { selected, confirm } = self.active_modal else {
+            return None;
+        };
+        let checkpoint_id = self
+            .checkpoints
+            .as_ref()?
+            .get(selected)?
+            .checkpoint_id
+            .clone();
+        if !confirm {
+            self.active_modal = ActiveModal::Rewind {
+                selected,
+                confirm: true,
+            };
+            return None;
+        }
+        self.close_modal();
+        Some(ClientCommand::RestoreCheckpoint {
+            session_id: self.session_id.clone()?,
+            checkpoint_id,
+        })
+    }
+
+    /// `Esc` in the Rewind modal: back to the list, or close it.
+    pub fn back_from_rewind(&mut self) {
+        match &mut self.active_modal {
+            ActiveModal::Rewind { confirm, .. } if *confirm => *confirm = false,
+            _ => self.close_modal(),
+        }
     }
 
     /// Closes any active overlay modal.
@@ -233,6 +395,11 @@ impl TuiApp {
             ActiveModal::None => {}
             ActiveModal::Sessions { selected } | ActiveModal::ModelMode { selected } => {
                 *selected = selected.saturating_sub(1);
+            }
+            ActiveModal::Trust { scroll } => *scroll = scroll.saturating_sub(1),
+            ActiveModal::Rewind { selected, confirm } => {
+                *selected = selected.saturating_sub(1);
+                *confirm = false;
             }
         }
     }
@@ -249,6 +416,14 @@ impl TuiApp {
             ActiveModal::ModelMode { selected } => {
                 let max_idx = MODEL_MODE_OPTIONS.len().saturating_sub(1);
                 *selected = (*selected + 1).min(max_idx);
+            }
+            ActiveModal::Trust { scroll } => {
+                *scroll = (*scroll + 1).min(self.trust_max_scroll.get());
+            }
+            ActiveModal::Rewind { selected, confirm } => {
+                let count = self.checkpoints.as_ref().map_or(0, Vec::len);
+                *selected = (*selected + 1).min(count.saturating_sub(1));
+                *confirm = false;
             }
         }
     }
@@ -281,6 +456,10 @@ impl TuiApp {
 
         match envelope.event {
             ServerEvent::SessionCreated { session_id, .. } => {
+                if self.session_id.as_deref() == Some(session_id.as_str()) {
+                    // First event of every history: what was shown so far is repeated.
+                    self.clear_transcript();
+                }
                 self.session_id = Some(session_id);
             }
             ServerEvent::SessionUpdated {
@@ -307,7 +486,10 @@ impl TuiApp {
                     *selected = (*selected).min(self.sessions.len());
                 }
             }
-            ServerEvent::ReplayComplete { .. } => {}
+            ServerEvent::ReplayComplete { .. } => {
+                self.replaying = false;
+                self.query_trust();
+            }
             ServerEvent::UserMessage { content } => {
                 self.streaming_assistant = false;
                 self.streaming_thinking = false;
@@ -464,7 +646,106 @@ impl TuiApp {
                 )));
                 self.scroll_from_bottom.set(0);
             }
+            ServerEvent::WorkspaceTrustStatus {
+                workspace_root,
+                state,
+                bundle_sha256,
+                files,
+                notices,
+            } => {
+                // Replies carry no session; the event of a restricted turn does.
+                if envelope.session_id.is_empty() {
+                    self.apply_trust_status(TrustReview {
+                        workspace_root,
+                        state,
+                        bundle_sha256,
+                        files,
+                        notices,
+                    });
+                } else if state.is_restricted() {
+                    self.push_system(format!(
+                        "project configuration is not trusted ({state:?}); running read-only"
+                    ));
+                    if !self.replaying {
+                        self.query_trust();
+                    }
+                }
+            }
+            ServerEvent::CheckpointCreated { .. } => {}
+            ServerEvent::CheckpointList {
+                session_id,
+                checkpoints,
+            } => {
+                if self.session_id.as_deref() == Some(session_id.as_str()) {
+                    self.checkpoints = Some(checkpoints);
+                }
+            }
+            ServerEvent::CheckpointFailed { reason, .. } => {
+                self.push_system(format!("no checkpoint taken: {reason}"));
+            }
+            ServerEvent::CheckpointRestored {
+                restored_files,
+                deleted_files,
+                skipped,
+                ..
+            } => {
+                let mut text = format!(
+                    "rewound: {restored_files} file(s) restored, {deleted_files} file(s) removed"
+                );
+                if !skipped.is_empty() {
+                    text.push_str(&format!("\nleft untouched: {}", skipped.join(", ")));
+                }
+                self.push_system(text);
+                // No turn runs during a rewind, and the event that ended the last
+                // one may be gone.
+                self.agent_state = "idle".to_string();
+                if !self.replaying
+                    && let Some(session_id) = self.session_id.clone()
+                {
+                    // Part of the conversation no longer exists; load what is left.
+                    self.replaying = true;
+                    self.outbox
+                        .push(ClientCommand::ResyncSession { session_id });
+                }
+            }
+            ServerEvent::HookCompleted {
+                stage,
+                hook,
+                ok,
+                detail,
+            } => {
+                let verdict = if ok { "passed" } else { "failed" };
+                let mut text = format!("{} hook '{hook}' {verdict}", stage.as_str());
+                if !ok && !detail.is_empty() {
+                    text.push('\n');
+                    text.push_str(&detail);
+                }
+                self.push_system(text);
+            }
+            ServerEvent::VerificationFailed {
+                hook,
+                attempt,
+                max_attempts,
+                ..
+            } => {
+                let next = if attempt < max_attempts {
+                    "; sent back to the agent"
+                } else {
+                    ""
+                };
+                self.push_system(format!(
+                    "verification '{hook}' failed (attempt {attempt}/{max_attempts}){next}"
+                ));
+            }
         }
+    }
+
+    /// Appends a system line and ends any streaming assistant or thinking block.
+    fn push_system(&mut self, text: String) {
+        self.streaming_assistant = false;
+        self.streaming_thinking = false;
+        self.items.push(TranscriptItem::System(text));
+        self.scroll_from_bottom.set(0);
     }
 
     fn find_tool_mut(&mut self, call_id: &str) -> Option<&mut ToolActivity> {
@@ -553,8 +834,13 @@ impl TuiApp {
             .as_deref()
             .map(|n| format!(" | {n}"))
             .unwrap_or_default();
+        let trust_suffix = if self.trust.as_ref().is_some_and(|t| t.state.is_restricted()) {
+            " | READ-ONLY: untrusted config (Ctrl+T)"
+        } else {
+            ""
+        };
         let status_text = format!(
-            "Zeal | {} | {} | {:?} | {} | {} | tok:{}/{}{limit_suffix}",
+            "Zeal | {} | {} | {:?} | {} | {} | tok:{}/{}{limit_suffix}{trust_suffix}",
             self.mode.as_str(),
             backend_label,
             self.autonomy_mode,
@@ -635,7 +921,7 @@ impl TuiApp {
         }
         let input_widget = Paragraph::new(composer_text).block(
             Block::default().borders(Borders::ALL).title(
-                "Prompt (Enter: send | Alt+Enter: newline | Ctrl+O: tools | Ctrl+B: sessions | Ctrl+P: mode | Ctrl+C: detach)",
+                "Prompt (Enter: send | Alt+Enter: newline | Ctrl+O: tools | Ctrl+B: sessions | Ctrl+P: mode | Ctrl+R: rewind | Ctrl+T: trust | Ctrl+C: detach)",
             ),
         );
         frame.render_widget(input_widget, chunks[3]);
@@ -675,6 +961,10 @@ impl TuiApp {
             }
             ActiveModal::ModelMode { selected } => {
                 self.render_model_mode_modal(frame, selected);
+            }
+            ActiveModal::Trust { scroll } => self.render_trust_modal(frame, scroll),
+            ActiveModal::Rewind { selected, confirm } => {
+                self.render_rewind_modal(frame, selected, confirm);
             }
         }
     }
@@ -851,6 +1141,77 @@ impl TuiApp {
         frame.render_widget(modal, area);
     }
 
+    fn render_rewind_modal(&self, frame: &mut Frame, selected: usize, confirm: bool) {
+        let area = centered_rect(80, 60, frame.area());
+        frame.render_widget(Clear, area);
+
+        let width = area.width.saturating_sub(2);
+        let height = usize::from(area.height.saturating_sub(2)).max(1);
+        let lines: Vec<Line<'_>> = match self.checkpoints.as_deref() {
+            None => vec![Line::from("loading checkpoints…")],
+            Some([]) => vec![Line::from("this session has no checkpoints yet")],
+            Some(list) => list
+                .iter()
+                .enumerate()
+                .skip(selected.saturating_sub(height - 1))
+                .take(height)
+                .map(|(idx, checkpoint)| {
+                    let (marker, style) = if idx == selected {
+                        let color = if confirm { Color::Yellow } else { Color::Cyan };
+                        let style = Style::default()
+                            .fg(Color::Black)
+                            .bg(color)
+                            .add_modifier(Modifier::BOLD);
+                        ("▶ ", style)
+                    } else {
+                        ("  ", Style::default())
+                    };
+                    let text = format!("{marker}{}", checkpoint_label(checkpoint));
+                    Line::from(Span::styled(truncate_single_line(&text, width), style))
+                })
+                .collect(),
+        };
+        let title = if confirm {
+            "Rewind files and conversation to here? (Enter: rewind | Esc: back)"
+        } else {
+            "Rewind (Enter: choose | Esc: close)"
+        };
+        let modal =
+            Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title));
+        frame.render_widget(modal, area);
+    }
+
+    fn render_trust_modal(&self, frame: &mut Frame, scroll: usize) {
+        let Some(review) = &self.trust else { return };
+        let area = centered_rect(90, 80, frame.area());
+        frame.render_widget(Clear, area);
+
+        let width = usize::from(area.width.saturating_sub(2));
+        let height = usize::from(area.height.saturating_sub(2));
+        let lines = review.lines(width);
+        let max_scroll = lines.len().saturating_sub(height);
+        self.trust_max_scroll.set(max_scroll);
+        let scroll = scroll.min(max_scroll);
+        if scroll == max_scroll && height > 0 {
+            self.trust_fully_shown.set(true);
+        }
+        let visible: Vec<Line<'_>> = lines.into_iter().skip(scroll).take(height).collect();
+        let action = match review.grantable_sha256() {
+            None => "",
+            Some(_) if self.trust_fully_shown.get() => " | Ctrl+Y: trust",
+            Some(_) => " | read to the end to trust",
+        };
+        let modal = Paragraph::new(visible).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow))
+                .title(format!(
+                    "Workspace Trust (Up/Down: scroll{action} | Esc: close)"
+                )),
+        );
+        frame.render_widget(modal, area);
+    }
+
     fn render_model_mode_modal(&self, frame: &mut Frame, selected: usize) {
         let area = centered_rect(65, 50, frame.area());
         frame.render_widget(Clear, area);
@@ -879,6 +1240,34 @@ impl TuiApp {
         );
         frame.render_widget(modal, area);
     }
+}
+
+fn checkpoint_label(checkpoint: &CheckpointSummary) -> String {
+    let point = match checkpoint.kind {
+        CheckpointKind::Turn => "before message",
+        CheckpointKind::PreShell => "before command",
+        CheckpointKind::Safety => "before rewind",
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        });
+    let minutes = now.saturating_sub(checkpoint.created_at).max(0) / 60;
+    let age = match minutes {
+        0 => "just now".to_string(),
+        1..=59 => format!("{minutes}m ago"),
+        60..=1439 => format!("{}h ago", minutes / 60),
+        _ => format!("{}d ago", minutes / 1440),
+    };
+    let uncovered = match checkpoint.skipped_files {
+        0 => String::new(),
+        n => format!(" [{n} file(s) not covered]"),
+    };
+    format!(
+        "{age:>8}  {point}: {}{uncovered}",
+        escape_untrusted(&checkpoint.summary)
+    )
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
@@ -970,7 +1359,7 @@ mod tests {
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use zeal_protocol::ServerEvent;
+    use zeal_protocol::{ProjectConfigFile, ServerEvent};
 
     fn render_to_string(app: &TuiApp, width: u16, height: u16) -> String {
         let backend = TestBackend::new(width, height);
@@ -1370,5 +1759,213 @@ mod tests {
             first_line.contains("LIMIT"),
             "status bar missing rate limit notice:\n{first_line}"
         );
+    }
+
+    fn live(event: ServerEvent) -> EventEnvelope {
+        EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event,
+        }
+    }
+
+    /// A reply sent to this client only.
+    fn direct(event: ServerEvent) -> EventEnvelope {
+        EventEnvelope {
+            session_id: String::new(),
+            seq: 0,
+            event,
+        }
+    }
+
+    fn trust_status(state: WorkspaceTrustState, content: &str) -> ServerEvent {
+        ServerEvent::WorkspaceTrustStatus {
+            workspace_root: "/repo".to_string(),
+            state,
+            bundle_sha256: Some("ab".repeat(32)),
+            files: vec![ProjectConfigFile {
+                path: ".zeal/hooks.toml".to_string(),
+                content: content.to_string(),
+            }],
+            notices: Vec::new(),
+        }
+    }
+
+    fn attached_app() -> TuiApp {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        app.apply_event(live(ServerEvent::ReplayComplete {
+            session_id: "s1".to_string(),
+            last_seq: 1,
+        }));
+        let query = ClientCommand::GetWorkspaceTrust {
+            workspace: WorkspaceRef::Session {
+                session_id: "s1".to_string(),
+            },
+        };
+        assert_eq!(app.take_commands(), [query]);
+        app
+    }
+
+    #[test]
+    fn untrusted_config_opens_a_review_that_can_be_granted_once_read() {
+        let mut app = attached_app();
+        let long = format!("{}last = 1", "x = 1\n".repeat(100));
+        app.apply_event(direct(trust_status(WorkspaceTrustState::Untrusted, &long)));
+        assert_eq!(app.active_modal(), &ActiveModal::Trust { scroll: 0 });
+        let rendered = render_to_string(&app, 100, 30);
+        assert!(rendered.contains(".zeal/hooks.toml"), "{rendered}");
+        assert!(rendered.contains("READ-ONLY"), "{rendered}");
+        assert_eq!(app.grant_command(), None, "the end was not shown yet");
+
+        for _ in 0..200 {
+            app.modal_move_down();
+        }
+        assert!(render_to_string(&app, 100, 30).contains("last = 1"));
+        assert_eq!(
+            app.grant_command(),
+            Some(ClientCommand::TrustWorkspace {
+                workspace: WorkspaceRef::Session {
+                    session_id: "s1".to_string()
+                },
+                bundle_sha256: "ab".repeat(32),
+            })
+        );
+
+        app.apply_event(direct(trust_status(WorkspaceTrustState::Trusted, &long)));
+        assert_eq!(app.active_modal(), &ActiveModal::None);
+        assert!(!render_to_string(&app, 100, 30).contains("READ-ONLY"));
+    }
+
+    #[test]
+    fn dismissed_review_reopens_only_for_other_content_or_on_request() {
+        let mut app = attached_app();
+        let status = |content: &str| direct(trust_status(WorkspaceTrustState::Untrusted, content));
+        app.apply_event(status("a = 1"));
+        app.dismiss_trust_review();
+        app.apply_event(status("a = 1"));
+        assert_eq!(app.active_modal(), &ActiveModal::None);
+
+        app.request_trust_review();
+        app.apply_event(status("a = 1"));
+        assert_eq!(app.active_modal(), &ActiveModal::Trust { scroll: 0 });
+        app.dismiss_trust_review();
+
+        app.apply_event(status("a = 2"));
+        assert_eq!(app.active_modal(), &ActiveModal::Trust { scroll: 0 });
+        render_to_string(&app, 100, 30);
+        assert!(app.grant_command().is_some());
+        app.apply_event(status("a = 3"));
+        assert_eq!(app.grant_command(), None, "new content was not shown yet");
+    }
+
+    #[test]
+    fn only_live_restricted_turns_query_trust() {
+        let restricted = || {
+            live(ServerEvent::WorkspaceTrustStatus {
+                workspace_root: "/repo".to_string(),
+                state: WorkspaceTrustState::Changed,
+                bundle_sha256: None,
+                files: Vec::new(),
+                notices: Vec::new(),
+            })
+        };
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        app.apply_event(restricted());
+        assert!(app.take_commands().is_empty());
+
+        let mut app = attached_app();
+        app.apply_event(restricted());
+        assert_eq!(app.take_commands().len(), 1);
+    }
+
+    fn checkpoint(id: &str, kind: CheckpointKind, summary: &str) -> CheckpointSummary {
+        CheckpointSummary {
+            checkpoint_id: id.to_string(),
+            kind,
+            summary: summary.to_string(),
+            created_at: 0,
+            skipped_files: 0,
+        }
+    }
+
+    #[test]
+    fn rewind_needs_a_choice_and_a_confirmation() {
+        let mut app = attached_app();
+        app.open_rewind_modal();
+        assert_eq!(
+            app.take_commands(),
+            [ClientCommand::ListCheckpoints {
+                session_id: "s1".to_string()
+            }]
+        );
+        assert_eq!(app.accept_rewind(), None, "the list has not arrived");
+        app.apply_event(direct(ServerEvent::CheckpointList {
+            session_id: "s1".to_string(),
+            checkpoints: vec![
+                checkpoint("c2", CheckpointKind::PreShell, "cargo test"),
+                checkpoint("c1", CheckpointKind::Turn, "fix the bug"),
+            ],
+        }));
+        app.modal_move_down();
+        app.modal_move_down();
+        let rendered = render_to_string(&app, 120, 24);
+        assert!(
+            rendered.contains("before command: cargo test"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("▶"), "{rendered}");
+
+        assert_eq!(app.accept_rewind(), None);
+        app.back_from_rewind();
+        assert_eq!(app.accept_rewind(), None, "Esc withdrew the first Enter");
+        assert_eq!(
+            app.accept_rewind(),
+            Some(ClientCommand::RestoreCheckpoint {
+                session_id: "s1".to_string(),
+                checkpoint_id: "c1".to_string(),
+            })
+        );
+        assert_eq!(app.active_modal(), &ActiveModal::None);
+    }
+
+    #[test]
+    fn a_live_rewind_reloads_the_transcript_once() {
+        let mut app = attached_app();
+        let restored = || {
+            live(ServerEvent::CheckpointRestored {
+                checkpoint_id: "c1".to_string(),
+                safety_checkpoint_id: "c9".to_string(),
+                restored_files: 2,
+                deleted_files: 1,
+                skipped: vec!["big.bin".to_string()],
+            })
+        };
+        app.apply_event(live(ServerEvent::UserMessage {
+            content: "undone message".to_string(),
+        }));
+        app.apply_event(restored());
+        assert_eq!(
+            app.take_commands(),
+            [ClientCommand::ResyncSession {
+                session_id: "s1".to_string()
+            }]
+        );
+
+        // The replay starts with `SessionCreated` and ends with the rewind itself.
+        app.apply_event(live(ServerEvent::SessionCreated {
+            session_id: "s1".to_string(),
+            title: "t".to_string(),
+        }));
+        // The turn's start precedes its checkpoint; its end was rewound.
+        app.apply_event(live(ServerEvent::AgentStateChanged {
+            state: "streaming".to_string(),
+        }));
+        app.apply_event(restored());
+        assert_eq!(app.agent_state(), "idle");
+        assert!(app.take_commands().is_empty(), "no endless reload");
+        let rendered = render_to_string(&app, 100, 24);
+        assert!(!rendered.contains("undone message"), "{rendered}");
+        assert!(rendered.contains("2 file(s) restored"), "{rendered}");
+        assert!(rendered.contains("big.bin"), "{rendered}");
     }
 }

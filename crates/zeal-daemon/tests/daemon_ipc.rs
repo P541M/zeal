@@ -8,7 +8,7 @@ use zeal_core::{CoreEngine, EventStore, ZealConfig, ZealPaths};
 use zeal_daemon::{DaemonClient, DaemonError, DaemonServer, ipc};
 use zeal_protocol::{
     AutonomyMode, ClientCommand, ClientKind, EventEnvelope, Hello, HelloResponse, PROTOCOL_VERSION,
-    ServerEvent, read_frame, write_frame,
+    ServerEvent, WorkspaceRef, WorkspaceTrustState, read_frame, write_frame,
 };
 
 fn test_paths(dir: &TempDir) -> ZealPaths {
@@ -402,6 +402,50 @@ async fn rejects_privileged_command_from_registered_child_descendant() {
         .expect("session exists");
     assert_eq!(record.autonomy_mode, AutonomyMode::Supervised);
 
+    // An agent process may read the trust state but can never grant trust itself.
+    let zeal_dir = dir.path().join(".zeal");
+    std::fs::create_dir_all(&zeal_dir).expect("mkdir");
+    std::fs::write(zeal_dir.join("config.toml"), "[permissions]\n").expect("write");
+    let workspace = WorkspaceRef::Session {
+        session_id: session_id.clone(),
+    };
+    client
+        .send_command(ClientCommand::GetWorkspaceTrust {
+            workspace: workspace.clone(),
+        })
+        .await
+        .expect("get trust");
+    let bundle_sha256 = match recv_with_timeout(&mut client).await.event {
+        ServerEvent::WorkspaceTrustStatus {
+            state: WorkspaceTrustState::Untrusted,
+            bundle_sha256: Some(sha),
+            ..
+        } => sha,
+        other => panic!("expected untrusted status, got {other:?}"),
+    };
+    client
+        .send_command(ClientCommand::TrustWorkspace {
+            workspace: workspace.clone(),
+            bundle_sha256,
+        })
+        .await
+        .expect("send trust");
+    assert!(matches!(
+        recv_with_timeout(&mut client).await.event,
+        ServerEvent::CommandRejected { .. }
+    ));
+    client
+        .send_command(ClientCommand::GetWorkspaceTrust { workspace })
+        .await
+        .expect("get trust");
+    assert!(matches!(
+        recv_with_timeout(&mut client).await.event,
+        ServerEvent::WorkspaceTrustStatus {
+            state: WorkspaceTrustState::Untrusted,
+            ..
+        }
+    ));
+
     shutdown.cancel();
     server_task
         .await
@@ -614,4 +658,51 @@ async fn registered_child_pid_cannot_approve_pending_permission() {
         .await
         .expect("server join")
         .expect("server exit");
+}
+
+#[tokio::test]
+async fn resync_replays_from_the_start_over_ipc() {
+    let dir = TempDir::new().expect("tempdir");
+    let paths = test_paths(&dir);
+    let engine = new_test_engine(&paths);
+    let server = DaemonServer::bind(paths.clone(), Arc::clone(&engine)).expect("bind server");
+    let shutdown = CancellationToken::new();
+    let server_task = tokio::spawn(server.serve(shutdown.clone()));
+    let mut client = DaemonClient::connect(&paths, ClientKind::Tui)
+        .await
+        .expect("connect");
+
+    client
+        .send_command(ClientCommand::CreateSession {
+            workspace_root: dir.path().to_string_lossy().into_owned(),
+            title: None,
+            backend: None,
+            model: None,
+            autonomy_mode: None,
+        })
+        .await
+        .expect("create");
+    let session_id = recv_with_timeout(&mut client).await.session_id;
+
+    for _ in 0..2 {
+        client
+            .send_command(ClientCommand::ResyncSession {
+                session_id: session_id.clone(),
+            })
+            .await
+            .expect("resync");
+        let created = recv_with_timeout(&mut client).await;
+        assert_eq!(created.seq, 1);
+        assert!(matches!(created.event, ServerEvent::SessionCreated { .. }));
+        assert_eq!(
+            recv_with_timeout(&mut client).await.event,
+            ServerEvent::ReplayComplete {
+                session_id: session_id.clone(),
+                last_seq: 1,
+            }
+        );
+    }
+
+    shutdown.cancel();
+    server_task.await.expect("join").expect("serve");
 }

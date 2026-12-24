@@ -2,8 +2,10 @@
 
 pub mod app;
 pub mod markdown;
+pub mod trust_view;
 
 pub use app::{ActiveModal, ConnectionMode, MODEL_MODE_OPTIONS, ModelModeOption, TuiApp};
+pub use trust_view::{TrustReview, escape_untrusted};
 pub use zeal_protocol::PROTOCOL_VERSION;
 
 use crossterm::event::{
@@ -228,6 +230,23 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                 return UiAction::None;
             }
 
+            if matches!(key.code, KeyCode::Char('r'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                if matches!(app.active_modal(), ActiveModal::Rewind { .. }) {
+                    app.close_modal();
+                } else {
+                    app.open_rewind_modal();
+                }
+                return UiAction::None;
+            }
+            if matches!(key.code, KeyCode::Char('t'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                app.request_trust_review();
+                return UiAction::None;
+            }
+
             // Modal-active navigation precedence.
             match *app.active_modal() {
                 ActiveModal::Sessions { selected } => match key.code {
@@ -291,6 +310,41 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                     }
                     _ => return UiAction::None,
                 },
+                ActiveModal::Rewind { .. } => {
+                    match key.code {
+                        KeyCode::Esc => app.back_from_rewind(),
+                        KeyCode::Up => app.modal_move_up(),
+                        KeyCode::Down => app.modal_move_down(),
+                        KeyCode::Enter => {
+                            if let Some(command) = app.accept_rewind() {
+                                return UiAction::SendCommand(command);
+                            }
+                        }
+                        _ => {}
+                    }
+                    return UiAction::None;
+                }
+                ActiveModal::Trust { .. } => {
+                    match key.code {
+                        KeyCode::Esc => app.dismiss_trust_review(),
+                        KeyCode::Up => app.modal_move_up(),
+                        KeyCode::Down => app.modal_move_down(),
+                        KeyCode::PageUp => {
+                            (0..PAGE_SCROLL_LINES).for_each(|_| app.modal_move_up());
+                        }
+                        KeyCode::PageDown => {
+                            (0..PAGE_SCROLL_LINES).for_each(|_| app.modal_move_down());
+                        }
+                        // Needs Ctrl, because the review can open while the user types.
+                        KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            if let Some(command) = app.grant_command() {
+                                return UiAction::SendCommand(command);
+                            }
+                        }
+                        _ => {}
+                    }
+                    return UiAction::None;
+                }
                 ActiveModal::None => {}
             }
 
@@ -422,6 +476,9 @@ pub async fn run_tui(mut conn: ClientConnection, opts: TuiLaunchOptions) -> Resu
     let _input_guard = InputThreadGuard::spawn(input_tx);
 
     loop {
+        for command in app.take_commands() {
+            conn.send_command(command).await?;
+        }
         terminal.draw(|frame| app.render(frame))?;
 
         tokio::select! {
@@ -466,11 +523,10 @@ pub async fn run_tui(mut conn: ClientConnection, opts: TuiLaunchOptions) -> Resu
                     UiAction::SwitchSession(sid) => {
                         app.reset_for_session(Some(sid.clone()));
                         subscribed_session = Some(sid.clone());
-                        conn.send_command(ClientCommand::SubscribeSession {
-                            session_id: sid,
-                            last_seen_seq: 0,
-                        })
-                        .await?;
+                        // Not `SubscribeSession`, which sends nothing again that this
+                        // connection has already received.
+                        conn.send_command(ClientCommand::ResyncSession { session_id: sid })
+                            .await?;
                     }
                     UiAction::CreateNewSession => {
                         app.reset_for_session(None);
@@ -655,5 +711,40 @@ mod tests {
                 content: "a\nb\nc".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn typing_never_grants_trust() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        app.apply_event(EventEnvelope {
+            session_id: String::new(),
+            seq: 0,
+            event: ServerEvent::WorkspaceTrustStatus {
+                workspace_root: "/repo".to_string(),
+                state: zeal_protocol::WorkspaceTrustState::Untrusted,
+                bundle_sha256: Some("ab".repeat(32)),
+                files: Vec::new(),
+                notices: Vec::new(),
+            },
+        });
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|frame| app.render(frame)).expect("draw");
+        assert!(app.grant_command().is_some());
+
+        for key in "yes trust y"
+            .chars()
+            .map(KeyCode::Char)
+            .chain([KeyCode::Enter])
+        {
+            let action = handle_terminal_event(&mut app, press(key, KeyModifiers::NONE));
+            assert_eq!(action, UiAction::None);
+        }
+        let action =
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert!(matches!(
+            action,
+            UiAction::SendCommand(ClientCommand::TrustWorkspace { .. })
+        ));
     }
 }

@@ -11,8 +11,9 @@ use zeal_daemon::{DaemonClient, DaemonServer};
 use zeal_llm::{KeyringSecretStore, SecretStore, SecretString};
 use zeal_protocol::{
     AutonomyMode, BackendKind, ClientCommand, ClientKind, LlmProviderKind, ServerEvent,
+    WorkspaceRef, WorkspaceTrustState,
 };
-use zeal_tui::{ClientConnection, TuiLaunchOptions, run_tui};
+use zeal_tui::{ClientConnection, TrustReview, TuiLaunchOptions, escape_untrusted, run_tui};
 
 /// CLI value enum selecting the agent backend for a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -119,11 +120,29 @@ enum Commands {
         /// Message text to send to the session.
         message: String,
     },
+    /// Review and trust the project configuration of the current directory.
+    Trust {
+        #[command(subcommand)]
+        action: TrustAction,
+    },
     /// Manage LLM provider API keys stored in the OS Keychain.
     Auth {
         #[command(subcommand)]
         action: AuthAction,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum TrustAction {
+    /// Show the trust state, the configuration files, and their hash.
+    Status,
+    /// Trust the configuration with the hash that `zeal trust status` printed.
+    Grant {
+        #[arg(long, value_name = "HASH")]
+        sha256: String,
+    },
+    /// Withdraw trust.
+    Revoke,
 }
 
 #[derive(Debug, Subcommand)]
@@ -179,13 +198,16 @@ fn build_engine(paths: &ZealPaths, config: ZealConfig) -> Result<Arc<CoreEngine>
         codex_config,
         secrets,
     );
-    Ok(Arc::new(CoreEngine::with_shared_store(
+    let engine = CoreEngine::with_shared_store(
         store,
         config,
         paths.state_dir.clone(),
         registry,
         BackendKind::Claude,
-    )))
+    )
+    .with_safety_net()
+    .with_global_hooks(paths.config_dir.clone());
+    Ok(Arc::new(engine))
 }
 
 fn read_hidden_line() -> Result<String> {
@@ -421,6 +443,100 @@ async fn attach_or_create_session(
     }
 }
 
+/// Sends a trust command and returns the status it replies with.
+async fn trust_command(conn: &mut ClientConnection, command: ClientCommand) -> Result<TrustReview> {
+    conn.send_command(command).await?;
+    loop {
+        match conn.recv_event().await? {
+            Some(env) => match env.event {
+                ServerEvent::WorkspaceTrustStatus {
+                    workspace_root,
+                    state,
+                    bundle_sha256,
+                    files,
+                    notices,
+                } => {
+                    return Ok(TrustReview {
+                        workspace_root,
+                        state,
+                        bundle_sha256,
+                        files,
+                        notices,
+                    });
+                }
+                ServerEvent::CommandRejected { reason } => bail!("command rejected: {reason}"),
+                _ => {}
+            },
+            None => bail!("connection closed before the trust status arrived"),
+        }
+    }
+}
+
+/// Fails if untrusted project configuration would silently make a headless turn
+/// read-only. An explicit `--mode plan` accepts that.
+async fn require_trust(conn: &mut ClientConnection, target: &SessionTarget) -> Result<()> {
+    let workspace = match &target.session {
+        Some(session_id) => WorkspaceRef::Session {
+            session_id: session_id.clone(),
+        },
+        None => WorkspaceRef::Path {
+            workspace_root: target.workspace_root.clone(),
+        },
+    };
+    let review = trust_command(conn, ClientCommand::GetWorkspaceTrust { workspace }).await?;
+    if review.state.is_restricted() && target.autonomy_mode != Some(AutonomyMode::Plan) {
+        bail!(
+            "the project configuration of this workspace is not trusted ({:?}). Review it with \
+             `zeal trust status`, or pass `--mode plan` to run read-only",
+            review.state
+        );
+    }
+    Ok(())
+}
+
+async fn run_trust(mut conn: ClientConnection, action: TrustAction) -> Result<()> {
+    let workspace = WorkspaceRef::Path {
+        workspace_root: current_workspace_root()?,
+    };
+    let (command, show_files) = match action {
+        TrustAction::Status => (ClientCommand::GetWorkspaceTrust { workspace }, true),
+        TrustAction::Grant { sha256 } => (
+            ClientCommand::TrustWorkspace {
+                workspace,
+                bundle_sha256: sha256,
+            },
+            false,
+        ),
+        TrustAction::Revoke => (ClientCommand::RevokeWorkspaceTrust { workspace }, false),
+    };
+    let review = trust_command(&mut conn, command).await?;
+
+    let mut out = std::io::stdout().lock();
+    let state = match review.state {
+        WorkspaceTrustState::NotRequired => "no project configuration",
+        WorkspaceTrustState::Trusted => "trusted",
+        WorkspaceTrustState::Untrusted => "untrusted",
+        WorkspaceTrustState::Changed => "changed since it was trusted",
+        WorkspaceTrustState::Invalid => "invalid",
+    };
+    writeln!(out, "{}: {state}", escape_untrusted(&review.workspace_root))?;
+    for notice in &review.notices {
+        writeln!(out, "! {}", escape_untrusted(notice))?;
+    }
+    if show_files {
+        for file in &review.files {
+            writeln!(out, "\n--- {}", escape_untrusted(&file.path))?;
+            for line in file.content.lines() {
+                writeln!(out, "{}", escape_untrusted(line))?;
+            }
+        }
+        if let Some(sha256) = review.grantable_sha256() {
+            writeln!(out, "\nTo trust it: zeal trust grant --sha256 {sha256}")?;
+        }
+    }
+    Ok(())
+}
+
 fn read_prompt(positional: Option<String>) -> Result<String> {
     let stdin_text = if !std::io::stdin().is_terminal() {
         let mut buf = String::new();
@@ -451,6 +567,7 @@ async fn run_headless(
     json_mode: bool,
     prompt: String,
 ) -> Result<()> {
+    require_trust(&mut conn, &target).await?;
     let session_id = attach_or_create_session(&mut conn, target).await?;
 
     conn.send_command(ClientCommand::SendMessage {
@@ -528,6 +645,7 @@ async fn run_send(
     mut target: SessionTarget,
     message: String,
 ) -> Result<()> {
+    require_trust(&mut conn, &target).await?;
     target.backend = Some(target.backend.unwrap_or(BackendKind::Echo));
     let session_id = attach_or_create_session(&mut conn, target).await?;
 
@@ -615,6 +733,14 @@ async fn main() -> Result<()> {
                 message,
             )
             .await
+        }
+        Some(Commands::Trust { action }) => {
+            if cli.no_daemon && matches!(action, TrustAction::Grant { .. }) {
+                // Only the daemon can tell whether an agent started this process (D18).
+                bail!("`zeal trust grant` needs the daemon; run it without --no-daemon");
+            }
+            let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Cli).await?;
+            run_trust(conn, action).await
         }
         Some(Commands::Auth { action }) => run_auth(action),
         None => {

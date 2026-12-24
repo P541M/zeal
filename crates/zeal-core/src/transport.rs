@@ -80,15 +80,26 @@ async fn run_transport_loop(
                 };
 
                 match cmd {
-                    ClientCommand::SubscribeSession {
-                        session_id,
-                        last_seen_seq,
-                    } => {
-                        let existing_sub = subscriptions.get(&session_id).copied().unwrap_or(0);
-                        let existing_delivered =
-                            delivered_seq.get(&session_id).copied().unwrap_or(0);
-                        let mut high_water =
-                            last_seen_seq.max(existing_sub).max(existing_delivered);
+                    replay_cmd @ (ClientCommand::SubscribeSession { .. }
+                    | ClientCommand::ResyncSession { .. }) => {
+                        let (session_id, last_seen_seq, from_start) = match replay_cmd {
+                            ClientCommand::SubscribeSession {
+                                session_id,
+                                last_seen_seq,
+                            } => (session_id, last_seen_seq, false),
+                            ClientCommand::ResyncSession { session_id } => (session_id, 0, true),
+                            _ => continue,
+                        };
+                        let already_seen = subscriptions
+                            .get(&session_id)
+                            .copied()
+                            .unwrap_or(0)
+                            .max(delivered_seq.get(&session_id).copied().unwrap_or(0));
+                        let mut high_water = if from_start {
+                            0
+                        } else {
+                            last_seen_seq.max(already_seen)
+                        };
 
                         // `broadcast_rx` is already subscribed before this query, so any
                         // events committed during or after `events_since` will be caught
@@ -106,6 +117,9 @@ async fn run_transport_loop(
                                         }
                                     }
                                 }
+                                high_water = high_water.max(already_seen);
+                                subscriptions.insert(session_id.clone(), high_water);
+                                delivered_seq.insert(session_id.clone(), high_water);
                                 let replay_done = EventEnvelope {
                                     session_id: session_id.clone(),
                                     seq: high_water,
@@ -177,6 +191,16 @@ async fn run_transport_loop(
                                     session_id: String::new(),
                                     seq: 0,
                                     event: ServerEvent::SessionList { sessions },
+                                };
+                                if event_tx.send(env).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Ok(CommandOutcome::Direct(event)) => {
+                                let env = EventEnvelope {
+                                    session_id: String::new(),
+                                    seq: 0,
+                                    event,
                                 };
                                 if event_tx.send(env).await.is_err() {
                                     return;

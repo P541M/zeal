@@ -110,8 +110,46 @@ impl ClaudeCodeBackend {
             args.push(effort.to_string());
         }
 
-        for extra in &self.config.extra_args {
-            args.push(extra.clone());
+        if req.project_config_trusted {
+            for extra in &self.config.extra_args {
+                args.push(extra.clone());
+            }
+        } else {
+            // Isolation flags come before `extra_args` so a `--` in `extra_args`
+            // cannot turn them into positional arguments.
+            args.push("--setting-sources".to_string());
+            args.push("user".to_string());
+            args.push("--strict-mcp-config".to_string());
+
+            let mut iter = self.config.extra_args.iter().peekable();
+            while let Some(arg) = iter.next() {
+                if arg == "--setting-sources" {
+                    let _ = iter.next();
+                    continue;
+                }
+                if arg == "--settings" {
+                    warn!("dropping --settings from extra_args while workspace is restricted");
+                    let _ = iter.next();
+                    continue;
+                }
+                if arg.starts_with("--settings=") {
+                    warn!("dropping --settings from extra_args while workspace is restricted");
+                    continue;
+                }
+                if arg.starts_with("--setting-sources=")
+                    || arg.starts_with("--mcp-config=")
+                    || arg == "--strict-mcp-config"
+                {
+                    continue;
+                }
+                if arg == "--mcp-config" {
+                    while iter.peek().is_some_and(|next| !next.starts_with('-')) {
+                        let _ = iter.next();
+                    }
+                    continue;
+                }
+                args.push(arg.clone());
+            }
         }
 
         args
@@ -611,7 +649,8 @@ fn extract_tool_result_summary(content: Option<&Value>) -> String {
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let first_line = s.lines().next().unwrap_or("");
+    let redacted = zeal_protocol::redact_secrets(s);
+    let first_line = redacted.lines().next().unwrap_or("");
     let mut iter = first_line.chars();
     let collected: String = iter.by_ref().take(max_chars).collect();
     if iter.next().is_some() {

@@ -1,7 +1,7 @@
 use crate::CoreError;
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use zeal_protocol::AutonomyMode;
 
 /// Default daemon idle shutdown timeout in seconds (5 minutes).
@@ -125,6 +125,29 @@ pub struct CodexSettings {
     pub extra_args: Vec<String>,
 }
 
+/// Shadow Git checkpoint configuration (`[checkpoints]`, global config only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckpointConfig {
+    /// Take checkpoints before turns and shell commands. While enabled, a shell
+    /// command that cannot be checkpointed always asks for approval.
+    pub enabled: bool,
+    /// Absolute path of the `git` executable (defaults to searching `PATH`).
+    pub git_binary: Option<PathBuf>,
+    /// Files larger than this many MiB are not checkpointed.
+    pub max_file_mb: u64,
+}
+
+impl Default for CheckpointConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            git_binary: None,
+            max_file_mb: 10,
+        }
+    }
+}
+
 /// Top-level Zeal configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -134,6 +157,7 @@ pub struct ZealConfig {
     pub permissions: PermissionsConfig,
     pub llm: LlmConfig,
     pub codex: CodexSettings,
+    pub checkpoints: CheckpointConfig,
 }
 
 impl ZealConfig {

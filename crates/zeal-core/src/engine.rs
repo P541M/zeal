@@ -1,32 +1,44 @@
 use crate::CoreError;
+use crate::checkpoints::{CheckpointService, TurnGuard};
 use crate::config::ZealConfig;
+use crate::hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
 use crate::native_agent::NativeAgentBackend;
 use crate::permissions::{
     BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest, redact_secrets,
 };
-use crate::store::{EventStore, PermissionAuditRecord, SessionRecord, now_unix_secs};
-use std::collections::HashMap;
+use crate::store::{
+    CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,
+    now_unix_secs,
+};
+use crate::trust::{ProjectPolicy, WorkspaceTrust};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 use uuid::Uuid;
 use zeal_agents::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
     BackendTurnRequest, ChildPidCallback, ClaudeCodeBackend, ClaudeCodeConfig, CodexBackend,
-    CodexConfig, EchoBackend, PermissionCallback,
+    CodexConfig, EchoBackend, PermissionCallback, ToolResultCallback,
 };
 use zeal_llm::SecretStore;
 use zeal_protocol::{
-    BackendKind, ClientCommand, EventEnvelope, PermissionDecision, PermissionScope, ServerEvent,
-    SessionSummary,
+    AutonomyMode, BackendKind, CheckpointKind, ClientCommand, EventEnvelope, HookStage,
+    PermissionDecision, PermissionScope, ServerEvent, SessionSummary, WorkspaceRef,
 };
+use zeal_workspace::{RestoreTarget, Snapshot, WorkspaceError};
 
 /// Default capacity of the live event broadcast channel.
 const BROADCAST_CAPACITY: usize = 1024;
 
 /// Capacity of the per-turn backend event stream channel.
 const TURN_EVENT_CAPACITY: usize = 256;
+
+/// Longest transcript given to an external CLI after a rewind.
+const MAX_SEED_CHARS: usize = 24_000;
 
 /// Registry mapping [`BackendKind`] values to concrete [`AgentBackend`] instances.
 #[derive(Default)]
@@ -107,14 +119,492 @@ pub enum CommandOutcome {
         events: Vec<EventEnvelope>,
     },
     Sessions(Vec<SessionSummary>),
+    /// Reply sent only to the requesting client, never persisted or broadcast.
+    Direct(ServerEvent),
     Rejected {
         reason: String,
     },
 }
 
+/// Handles shared by a session worker and the callbacks of its turns.
+#[derive(Clone)]
+struct EngineShared {
+    store: Arc<EventStore>,
+    write_lock: Arc<Mutex<()>>,
+    tx: broadcast::Sender<EventEnvelope>,
+    broker: Arc<PermissionBroker>,
+    pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    child_pid_hook: Arc<std::sync::Mutex<Option<ChildPidCallback>>>,
+    child_pid_exit_hook: Arc<std::sync::Mutex<Option<ChildPidCallback>>>,
+    checkpoints: Option<Arc<CheckpointService>>,
+    /// Directory of the user's own `hooks.toml`.
+    hooks_dir: Option<PathBuf>,
+}
+
+impl EngineShared {
+    /// Runs a store operation that appends an event, then broadcasts that event.
+    /// `None` means the operation decided not to record anything.
+    async fn commit<T, F>(&self, op: F) -> Result<Option<T>, CoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&EventStore) -> Result<Option<(T, EventEnvelope)>, CoreError> + Send + 'static,
+    {
+        let _guard = self.write_lock.lock().await;
+        let store = Arc::clone(&self.store);
+        let Some((value, envelope)) = blocking(move || op(&store)).await? else {
+            return Ok(None);
+        };
+        let _ = self.tx.send(envelope);
+        Ok(Some(value))
+    }
+
+    /// Snapshots the workspace and records a checkpoint.
+    ///
+    /// A `PreShell` checkpoint is not recorded if no file changed since the latest
+    /// checkpoint, because rewinding to that one restores the same files.
+    async fn take_checkpoint(
+        &self,
+        service: &Arc<CheckpointService>,
+        request: CheckpointRequest,
+    ) -> Result<(Snapshot, Option<CheckpointRecord>), String> {
+        let service = Arc::clone(service);
+        let CheckpointRequest {
+            session_id,
+            workspace_root,
+            turn_seq,
+            kind,
+            summary,
+            protected_globs,
+        } = request;
+        let mut protected_globs = protected_globs;
+        protected_globs.sort();
+        protected_globs.dedup();
+        let snapshot_globs = protected_globs.clone();
+        let message = format!("zeal {kind:?} checkpoint");
+        let snapshot_task = tokio::task::spawn_blocking(move || {
+            let repo = service.repo(&workspace_root)?;
+            let snapshot = repo.snapshot(&message, &snapshot_globs)?;
+            Ok::<_, WorkspaceError>((snapshot, repo.shadow_dir().to_string_lossy().into_owned()))
+        });
+        let (snapshot, shadow_repo_path) = snapshot_task
+            .await
+            .map_err(|err| format!("checkpoint task failed: {err}"))?
+            .map_err(|err| err.to_string())?;
+
+        let recorded = snapshot.clone();
+        let mut skipped_paths: Vec<String> =
+            recorded.skipped.iter().map(|s| s.path.clone()).collect();
+        skipped_paths.sort();
+        skipped_paths.dedup();
+        let record = self
+            .commit(move |store| {
+                if kind == CheckpointKind::PreShell
+                    && store
+                        .list_checkpoints(&session_id)?
+                        .first()
+                        .is_some_and(|latest| {
+                            latest.tree_oid == recorded.tree_oid
+                                && latest.skipped_paths == skipped_paths
+                                && latest.protected_globs == protected_globs
+                        })
+                {
+                    return Ok(None);
+                }
+                store
+                    .insert_checkpoint(&NewCheckpoint {
+                        session_id: &session_id,
+                        turn_seq,
+                        kind,
+                        shadow_repo_path: &shadow_repo_path,
+                        shadow_commit_oid: &recorded.commit_oid,
+                        tree_oid: &recorded.tree_oid,
+                        skipped_files: u32::try_from(recorded.skipped.len()).unwrap_or(u32::MAX),
+                        skipped_paths: &skipped_paths,
+                        protected_globs: &protected_globs,
+                        summary: &summary,
+                    })
+                    .map(Some)
+            })
+            .await
+            .map_err(|err| err.to_string())?;
+        Ok((snapshot, record))
+    }
+
+    /// Restores files and conversation to a checkpoint of the session.
+    ///
+    /// Order matters: safety checkpoint, files, conversation. Each step either
+    /// completes or leaves the previous state in place.
+    async fn rewind(
+        &self,
+        service: &Arc<CheckpointService>,
+        session_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<(), String> {
+        let store = Arc::clone(&self.store);
+        let claims = Arc::clone(service);
+        let (sid, cid) = (session_id.to_string(), checkpoint_id.to_string());
+        let (guard, session, latest_globs, target, trust) = blocking(move || {
+            let session = store.get_session(&sid)?;
+            // Claimed before anything is read, so no turn can change it afterwards.
+            let guard = claims.try_begin_rewind(&session.workspace_root);
+            let checkpoints = store.list_checkpoints(&sid)?;
+            let latest_globs = store.latest_workspace_protected_globs(&session.workspace_root)?;
+            let target = checkpoints.into_iter().find(|c| c.id == cid);
+            let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
+            Ok((guard, session, latest_globs, target, trust))
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+        let _guard = guard
+            .ok_or("a turn is running or queued in this workspace; cancel it before rewinding")?;
+        let target = target.ok_or("unknown checkpoint for this session")?;
+        let mut protected_globs: Vec<String> = self
+            .broker
+            .protected_globs(&trust.policy.overlay)
+            .cloned()
+            .collect();
+        if trust.state.is_restricted() {
+            protected_globs.extend(latest_globs);
+        }
+        protected_globs.sort();
+        protected_globs.dedup();
+
+        let (safety_snapshot, safety) = self
+            .take_checkpoint(
+                service,
+                CheckpointRequest {
+                    session_id: session_id.to_string(),
+                    workspace_root: session.workspace_root.clone(),
+                    turn_seq: 0,
+                    kind: CheckpointKind::Safety,
+                    summary: format!("Undo rewind to: {}", target.summary),
+                    protected_globs: protected_globs.clone(),
+                },
+            )
+            .await
+            .map_err(|reason| format!("nothing was changed: no safety checkpoint: {reason}"))?;
+        let safety = safety.ok_or("safety checkpoint was not recorded")?;
+
+        let files = Arc::clone(service);
+        let root = session.workspace_root.clone();
+        let commit = target.shadow_commit_oid.clone();
+        let target_skipped = target.skipped_paths.clone();
+        let target_globs = target.protected_globs.clone();
+        let restored = tokio::task::spawn_blocking(move || {
+            files
+                .repo(&root)?
+                .restore(
+                    &safety_snapshot,
+                    &RestoreTarget {
+                        commit_oid: &commit,
+                        skipped_paths: &target_skipped,
+                        protected_globs: &target_globs,
+                    },
+                    &protected_globs,
+                )
+                .map(|report| (report, protected_globs))
+        })
+        .await
+        .map_err(|err| format!("rewind task failed: {err}"))?;
+        let (report, protected_globs) = restored.map_err(|err| match err {
+            WorkspaceError::RestoreFailed {
+                path,
+                detail,
+                rolled_back: false,
+                ..
+            } => format!(
+                "restore failed at '{path}': {detail} (some files could not be put back; \
+                 the content is in safety checkpoint '{}')",
+                safety.id
+            ),
+            other => other.to_string(),
+        })?;
+
+        let count = |files: &[String]| u32::try_from(files.len()).unwrap_or(u32::MAX);
+        let event = ServerEvent::CheckpointRestored {
+            checkpoint_id: target.id.clone(),
+            safety_checkpoint_id: safety.id.clone(),
+            restored_files: count(&report.restored),
+            deleted_files: count(&report.deleted),
+            skipped: report.skipped,
+        };
+        let safety_commit = safety.shadow_commit_oid.clone();
+        let safety_skipped = safety.skipped_paths.clone();
+        let safety_globs = safety.protected_globs.clone();
+        let recorded = self
+            .commit(move |store| {
+                store
+                    .rewind_session(&target, &safety, &event)
+                    .map(|envelope| Some(((), envelope)))
+            })
+            .await;
+        if let Err(err) = recorded {
+            // Files and conversation must not diverge.
+            let files = Arc::clone(service);
+            let root = session.workspace_root;
+            let undone = tokio::task::spawn_blocking(move || {
+                let repo = files.repo(&root)?;
+                let current = repo.snapshot("zeal rewind rollback", &protected_globs)?;
+                repo.restore(
+                    &current,
+                    &RestoreTarget {
+                        commit_oid: &safety_commit,
+                        skipped_paths: &safety_skipped,
+                        protected_globs: &safety_globs,
+                    },
+                    &protected_globs,
+                )
+            })
+            .await;
+            let outcome = match undone {
+                Ok(Ok(_)) => "files were put back",
+                _ => "files could not be put back; rewind to the safety checkpoint",
+            };
+            return Err(format!("could not record the rewind ({err}); {outcome}"));
+        }
+        Ok(())
+    }
+
+    /// Takes the checkpoint before a shell command. Returns the reason if there is
+    /// no checkpoint, after reporting it to clients.
+    async fn checkpoint_before_shell(&self, scope: &TurnScope, command: &str) -> Option<String> {
+        let service = self.checkpoints.as_ref()?;
+        let request = scope.checkpoint(CheckpointKind::PreShell, one_line(command));
+        let reason = redact_secrets(&self.take_checkpoint(service, request).await.err()?);
+        self.emit(
+            &scope.session_id,
+            ServerEvent::CheckpointFailed {
+                kind: CheckpointKind::PreShell,
+                reason: reason.clone(),
+            },
+        )
+        .await;
+        Some(reason)
+    }
+
+    /// Runs one hook. Every failure is reported to clients, and so is every completed
+    /// `post_edit` and `on_stop` hook; a passing `pre_tool` hook would only be noise.
+    async fn run_scoped_hook(
+        &self,
+        scope: &TurnScope,
+        hook: &Hook,
+        tool: Option<(&str, &serde_json::Value)>,
+    ) -> HookOutcome {
+        let context = HookContext {
+            session_id: &scope.session_id,
+            workspace_root: &scope.workspace_root,
+            tool,
+        };
+        let outcome = run_hook(hook, context, Some(&scope.on_spawn), &scope.cancel).await;
+        if !outcome.ok || hook.stage != HookStage::PreTool {
+            self.emit(
+                &scope.session_id,
+                ServerEvent::HookCompleted {
+                    stage: hook.stage,
+                    hook: hook.name.clone(),
+                    ok: outcome.ok,
+                    detail: outcome.detail.clone(),
+                },
+            )
+            .await;
+        }
+        outcome
+    }
+
+    /// Runs the `pre_tool` hooks for a call the broker did not deny. The first hook
+    /// that does not exit with 0 denies the call. A passing hook approves nothing.
+    async fn denied_by_hook(
+        &self,
+        scope: &TurnScope,
+        action: ToolActionKind,
+        tool_name: &str,
+        input: &serde_json::Value,
+    ) -> Option<BrokerVerdict> {
+        for hook in scope.hooks_for(HookStage::PreTool, action, tool_name) {
+            let outcome = self
+                .run_scoped_hook(scope, hook, Some((tool_name, input)))
+                .await;
+            if !outcome.ok {
+                return Some(BrokerVerdict::Deny {
+                    reason: format!("blocked by hook '{}': {}", hook.name, outcome.detail),
+                    rule_matched: format!("hook:{}", hook.name),
+                });
+            }
+        }
+        None
+    }
+
+    /// Runs the `post_edit` hooks after a successful edit and returns what the model
+    /// should know about failures.
+    async fn run_post_edit_hooks(
+        &self,
+        scope: &TurnScope,
+        tool_name: &str,
+        input: &serde_json::Value,
+    ) -> Option<String> {
+        let file_key = post_edit_file_key(input);
+        let mut notes = Vec::new();
+        for hook in scope.hooks_for(HookStage::PostEdit, ToolActionKind::Edit, tool_name) {
+            let outcome = self
+                .run_scoped_hook(scope, hook, Some((tool_name, input)))
+                .await;
+            let key = (hook.source, hook.name.clone(), file_key.clone());
+            let mut failures = scope.post_edit_failures.lock().await;
+            if outcome.ok {
+                failures.remove(&key);
+            } else {
+                let note = format!("Hook '{}' failed: {}", hook.name, outcome.detail);
+                failures.insert(key, note.clone());
+                notes.push(note);
+            }
+        }
+        (!notes.is_empty()).then(|| notes.join("\n\n"))
+    }
+
+    /// Runs the `on_stop` hooks in order until one fails. Returns that hook and the
+    /// prompt that tells the agent about it.
+    async fn first_failed_gate<'a>(&self, scope: &'a TurnScope) -> Option<(&'a Hook, String)> {
+        let mode = scope.policy.overlay.clamp(scope.autonomy_mode);
+        if mode == AutonomyMode::Plan || !scope.used_tools.load(Ordering::Relaxed) {
+            return None;
+        }
+        for hook in scope.hooks.stage(HookStage::OnStop) {
+            if scope.cancel.is_cancelled() {
+                return None;
+            }
+            let outcome = self.run_scoped_hook(scope, hook, None).await;
+            if outcome.ok {
+                continue;
+            }
+            let mut feedback = format!(
+                "The verification hook '{}' failed, so the task is not complete. Fix the \
+                 cause, then finish.\n\n{}",
+                hook.name, outcome.detail
+            );
+            let delivered = std::mem::take(&mut *scope.post_edit_failures.lock().await);
+            for note in delivered.into_values() {
+                feedback.push_str("\n\n");
+                feedback.push_str(&note);
+            }
+            return Some((hook, feedback));
+        }
+        None
+    }
+
+    /// Persists and broadcasts `event`. A storage failure is logged, not returned,
+    /// because a turn must still finish and release its resources.
+    async fn emit(&self, session_id: &str, event: ServerEvent) {
+        if let Err(err) =
+            persist_and_broadcast(&self.store, &self.write_lock, &self.tx, session_id, event).await
+        {
+            warn!(session_id, error = %err, "failed to persist event");
+        }
+    }
+}
+
+/// Runs a blocking store or filesystem operation off the async runtime.
+async fn blocking<T, F>(op: F) -> Result<T, CoreError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, CoreError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(op)
+        .await
+        .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))?
+}
+
+fn post_edit_file_key(input: &serde_json::Value) -> String {
+    for key in ["file_path", "path", "notebook_path", "summary"] {
+        if let Some(val) = input.get(key).and_then(serde_json::Value::as_str)
+            && !val.is_empty()
+        {
+            return val.to_string();
+        }
+    }
+    String::new()
+}
+
+/// First line of `text`, redacted and short enough for a list entry.
+fn one_line(text: &str) -> String {
+    let redacted = redact_secrets(text);
+    let line = redacted.trim().lines().next().unwrap_or("").trim();
+    if line.chars().count() <= 80 {
+        return line.to_string();
+    }
+    let head: String = line.chars().take(79).collect();
+    format!("{head}…")
+}
+
+struct CheckpointRequest {
+    session_id: String,
+    workspace_root: String,
+    turn_seq: u64,
+    kind: CheckpointKind,
+    summary: String,
+    protected_globs: Vec<String>,
+}
+
+/// Fixed facts about the running turn that permission decisions depend on.
+struct TurnScope {
+    session_id: String,
+    workspace_root: PathBuf,
+    backend_name: String,
+    autonomy_mode: AutonomyMode,
+    /// Parsed once at turn start, so edits to `.zeal/` never affect a running turn.
+    policy: ProjectPolicy,
+    /// Bundle hash evaluated at turn start, used to detect mid-turn config changes
+    /// before relaunching a CLI in the `on_stop` gate (§4.7).
+    initial_bundle_sha256: Option<String>,
+    /// Sequence number of the user message that started the turn.
+    turn_seq: u64,
+    /// User and project globs that must not enter a checkpoint.
+    protected_globs: Vec<String>,
+    /// The user's hooks, then those of a trusted project.
+    hooks: HookSet,
+    /// Set once the agent uses a tool that can change something. Turns that only read
+    /// or talk are not verified.
+    used_tools: AtomicBool,
+    /// Latest failure of each `post_edit` hook, keyed by `(source, hook name, file)`.
+    post_edit_failures: Mutex<BTreeMap<(HookSource, String, String), String>>,
+    /// Registers a child process so it cannot use privileged commands (D18).
+    on_spawn: ChildPidCallback,
+    cancel: CancellationToken,
+    /// Shell commands that already passed through the permission callback. The lock
+    /// is held while snapshotting, so the late fallback for commands an external
+    /// CLI runs without asking can never record a state from after a command.
+    prompted_commands: Mutex<HashSet<String>>,
+}
+
+impl TurnScope {
+    fn hooks_for<'a>(
+        &'a self,
+        stage: HookStage,
+        action: ToolActionKind,
+        tool_name: &'a str,
+    ) -> impl Iterator<Item = &'a Hook> {
+        self.hooks
+            .stage(stage)
+            .filter(move |hook| hook.applies_to(tool_name, action.as_str()))
+    }
+
+    fn checkpoint(&self, kind: CheckpointKind, summary: String) -> CheckpointRequest {
+        CheckpointRequest {
+            session_id: self.session_id.clone(),
+            workspace_root: self.workspace_root.to_string_lossy().into_owned(),
+            turn_seq: self.turn_seq,
+            kind,
+            summary,
+            protected_globs: self.protected_globs.clone(),
+        }
+    }
+}
+
 struct QueuedTurn {
     content: String,
     backend: Arc<dyn AgentBackend>,
+    user_seq: u64,
+    /// Keeps the workspace from being rewound until the turn ends.
+    workspace_guard: Option<TurnGuard>,
 }
 
 struct SessionTurnState {
@@ -214,6 +704,9 @@ pub struct CoreEngine {
     write_lock: Arc<Mutex<()>>,
     tx: broadcast::Sender<EventEnvelope>,
     config: ZealConfig,
+    state_dir: PathBuf,
+    checkpoints: Option<Arc<CheckpointService>>,
+    hooks_dir: Option<PathBuf>,
     broker: Arc<PermissionBroker>,
     backends: Arc<BackendRegistry>,
     default_backend: BackendKind,
@@ -268,12 +761,18 @@ impl CoreEngine {
         default_backend: BackendKind,
     ) -> Self {
         let (tx, _rx) = broadcast::channel(BROADCAST_CAPACITY);
-        let broker = Arc::new(PermissionBroker::new(config.permissions.clone(), state_dir));
+        let broker = Arc::new(PermissionBroker::new(
+            config.permissions.clone(),
+            state_dir.clone(),
+        ));
         Self {
             store,
             write_lock: Arc::new(Mutex::new(())),
             tx,
             config,
+            state_dir,
+            checkpoints: None,
+            hooks_dir: None,
             broker,
             backends: Arc::new(backends),
             default_backend,
@@ -282,6 +781,31 @@ impl CoreEngine {
             session_turns: Arc::new(Mutex::new(HashMap::new())),
             pending_permissions: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Runs the hooks in `<config_dir>/hooks.toml` in every workspace.
+    ///
+    /// Hooks of trusted repositories always run; the `zeal` binary calls this to add
+    /// the user's own.
+    #[must_use]
+    pub fn with_global_hooks(mut self, config_dir: PathBuf) -> Self {
+        self.hooks_dir = Some(config_dir);
+        self
+    }
+
+    /// Enables checkpoints and rewind, as configured by `[checkpoints]`.
+    ///
+    /// The `zeal` binary always calls this. Engines built without it take no
+    /// snapshots, which keeps unrelated tests independent of git.
+    #[must_use]
+    pub fn with_safety_net(mut self) -> Self {
+        if self.config.checkpoints.enabled {
+            self.checkpoints = Some(Arc::new(CheckpointService::new(
+                self.config.checkpoints.clone(),
+                self.state_dir.clone(),
+            )));
+        }
+        self
     }
 
     /// Installs a callback invoked immediately whenever a backend spawns a child
@@ -414,6 +938,11 @@ impl CoreEngine {
                 Ok(CommandOutcome::Replay { session_id, events })
             }
 
+            ClientCommand::ResyncSession { session_id } => {
+                let events = self.events_since(&session_id, 0).await?;
+                Ok(CommandOutcome::Replay { session_id, events })
+            }
+
             ClientCommand::SendMessage {
                 session_id,
                 content,
@@ -433,8 +962,23 @@ impl CoreEngine {
                     });
                 };
 
+                let workspace_guard = match &self.checkpoints {
+                    Some(service) => {
+                        let service = Arc::clone(service);
+                        let root = session.workspace_root.clone();
+                        let guard = blocking(move || Ok(service.try_begin_turn(&root))).await?;
+                        if guard.is_none() {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: "this workspace is being rewound; try again".to_string(),
+                            });
+                        }
+                        guard
+                    }
+                    None => None,
+                };
+
                 // Persist UserMessage synchronously before enqueuing the turn.
-                persist_and_broadcast(
+                let user_event = persist_and_broadcast(
                     &self.store,
                     &self.write_lock,
                     &self.tx,
@@ -447,7 +991,12 @@ impl CoreEngine {
 
                 let queue_tx = self.ensure_session_worker(&session_id).await;
                 queue_tx
-                    .send(QueuedTurn { content, backend })
+                    .send(QueuedTurn {
+                        content,
+                        backend,
+                        user_seq: user_event.seq,
+                        workspace_guard,
+                    })
                     .map_err(|_| {
                         CoreError::Internal("session turn worker closed unexpectedly".to_string())
                     })?;
@@ -603,9 +1152,111 @@ impl CoreEngine {
                 })
             }
 
-            ClientCommand::TrustWorkspace { .. } | ClientCommand::UpdateSettings { .. } => {
+            ClientCommand::UpdateSettings { .. } => {
                 Ok(CommandOutcome::Accepted { session_id: None })
             }
+
+            ClientCommand::GetWorkspaceTrust { workspace } => {
+                self.with_workspace(workspace, |store, root| {
+                    Ok(WorkspaceTrust::evaluate(store, root))
+                })
+                .await
+            }
+
+            ClientCommand::TrustWorkspace {
+                workspace,
+                bundle_sha256,
+            } => {
+                self.with_workspace(workspace, move |store, root| {
+                    WorkspaceTrust::grant(store, root, &bundle_sha256)
+                })
+                .await
+            }
+
+            ClientCommand::RevokeWorkspaceTrust { workspace } => {
+                self.with_workspace(workspace, WorkspaceTrust::revoke).await
+            }
+
+            ClientCommand::ListCheckpoints { session_id } => {
+                let store = Arc::clone(&self.store);
+                blocking(move || {
+                    let checkpoints = store
+                        .list_checkpoints(&session_id)?
+                        .iter()
+                        .map(CheckpointRecord::to_summary)
+                        .collect();
+                    Ok(CommandOutcome::Direct(ServerEvent::CheckpointList {
+                        session_id,
+                        checkpoints,
+                    }))
+                })
+                .await
+            }
+
+            ClientCommand::RestoreCheckpoint {
+                session_id,
+                checkpoint_id,
+            } => {
+                let Some(service) = &self.checkpoints else {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: "checkpoints are disabled".to_string(),
+                    });
+                };
+                Ok(
+                    match self
+                        .shared()
+                        .rewind(service, &session_id, &checkpoint_id)
+                        .await
+                    {
+                        Ok(()) => CommandOutcome::Accepted {
+                            session_id: Some(session_id),
+                        },
+                        Err(reason) => CommandOutcome::Rejected {
+                            reason: redact_secrets(&reason),
+                        },
+                    },
+                )
+            }
+        }
+    }
+
+    /// Runs a trust operation on the workspace root named by `workspace` and
+    /// replies with the resulting status.
+    async fn with_workspace<F>(
+        &self,
+        workspace: WorkspaceRef,
+        op: F,
+    ) -> Result<CommandOutcome, CoreError>
+    where
+        F: FnOnce(&EventStore, &str) -> Result<WorkspaceTrust, String> + Send + 'static,
+    {
+        let store = Arc::clone(&self.store);
+        blocking(move || {
+            let root = match workspace {
+                WorkspaceRef::Session { session_id } => {
+                    store.get_session(&session_id)?.workspace_root
+                }
+                WorkspaceRef::Path { workspace_root } => workspace_root,
+            };
+            Ok(match op(&store, &root) {
+                Ok(trust) => CommandOutcome::Direct(trust.to_event(true)),
+                Err(reason) => CommandOutcome::Rejected { reason },
+            })
+        })
+        .await
+    }
+
+    fn shared(&self) -> EngineShared {
+        EngineShared {
+            store: Arc::clone(&self.store),
+            write_lock: Arc::clone(&self.write_lock),
+            tx: self.tx.clone(),
+            broker: Arc::clone(&self.broker),
+            pending_permissions: Arc::clone(&self.pending_permissions),
+            child_pid_hook: Arc::clone(&self.child_pid_hook),
+            child_pid_exit_hook: Arc::clone(&self.child_pid_exit_hook),
+            checkpoints: self.checkpoints.clone(),
+            hooks_dir: self.hooks_dir.clone(),
         }
     }
 
@@ -625,14 +1276,8 @@ impl CoreEngine {
         );
         drop(turns);
 
-        let store = Arc::clone(&self.store);
-        let write_lock = Arc::clone(&self.write_lock);
-        let tx = self.tx.clone();
-        let broker = Arc::clone(&self.broker);
-        let pending_permissions = Arc::clone(&self.pending_permissions);
+        let shared = self.shared();
         let session_turns = Arc::clone(&self.session_turns);
-        let child_pid_hook = Arc::clone(&self.child_pid_hook);
-        let child_pid_exit_hook = Arc::clone(&self.child_pid_exit_hook);
         let sid_worker = session_id.to_string();
 
         tokio::spawn(async move {
@@ -645,19 +1290,7 @@ impl CoreEngine {
                     }
                 }
 
-                run_single_turn(
-                    &store,
-                    &write_lock,
-                    &tx,
-                    &broker,
-                    &pending_permissions,
-                    &child_pid_hook,
-                    &child_pid_exit_hook,
-                    &sid_worker,
-                    queued,
-                    cancel,
-                )
-                .await;
+                run_single_turn(&shared, &sid_worker, queued, cancel).await;
 
                 let mut turns = session_turns.lock().await;
                 if let Some(state) = turns.get_mut(&sid_worker) {
@@ -670,287 +1303,189 @@ impl CoreEngine {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_single_turn(
-    store: &Arc<EventStore>,
-    write_lock: &Arc<Mutex<()>>,
-    tx: &broadcast::Sender<EventEnvelope>,
-    broker: &Arc<PermissionBroker>,
-    pending_permissions: &Arc<Mutex<HashMap<String, PendingPermission>>>,
-    child_pid_hook: &Arc<std::sync::Mutex<Option<ChildPidCallback>>>,
-    child_pid_exit_hook: &Arc<std::sync::Mutex<Option<ChildPidCallback>>>,
+    shared: &EngineShared,
     sid_task: &str,
     queued: QueuedTurn,
     cancel: CancellationToken,
 ) {
-    let store_reload = Arc::clone(store);
-    let sid_reload = sid_task.to_string();
-    let latest =
-        match tokio::task::spawn_blocking(move || store_reload.get_session(&sid_reload)).await {
-            Ok(Ok(rec)) => rec,
-            Ok(Err(err)) => {
-                let _ = persist_and_broadcast(
-                    store,
-                    write_lock,
-                    tx,
-                    sid_task,
-                    ServerEvent::Error {
-                        message: err.to_string(),
-                    },
-                )
-                .await;
-                return;
-            }
-            Err(err) => {
-                let _ = persist_and_broadcast(
-                    store,
-                    write_lock,
-                    tx,
-                    sid_task,
-                    ServerEvent::Error {
-                        message: format!("failed to reload session: {err}"),
-                    },
-                )
-                .await;
-                return;
-            }
+    let store = Arc::clone(&shared.store);
+    let sid = sid_task.to_string();
+    let hooks_dir = shared.hooks_dir.clone();
+    let loaded = blocking(move || {
+        let session = store.get_session(&sid)?;
+        let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
+        let latest_globs = store.latest_workspace_protected_globs(&session.workspace_root)?;
+        let mut hooks = match hooks_dir {
+            Some(dir) => HookSet::load_global(&dir).map_err(CoreError::InvalidData)?,
+            None => HookSet::default(),
         };
-
-    let _ = persist_and_broadcast(
-        store,
-        write_lock,
-        tx,
-        sid_task,
-        ServerEvent::AgentStateChanged {
-            state: "streaming".to_string(),
-        },
-    )
+        hooks.extend(trust.policy.hooks.clone());
+        Ok((session, trust, latest_globs, hooks))
+    })
     .await;
-
-    let (ev_tx, mut ev_rx) = mpsc::channel::<BackendEvent>(TURN_EVENT_CAPACITY);
-    let workspace_root = PathBuf::from(&latest.workspace_root);
-    let backend_name = latest.active_backend.as_str().to_string();
-    let autonomy_mode = latest.autonomy_mode;
-
-    let cleanup_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
-        Arc::new(std::sync::Mutex::new(Vec::new()));
-
-    let on_permission: PermissionCallback = {
-        let store = Arc::clone(store);
-        let write_lock = Arc::clone(write_lock);
-        let tx = tx.clone();
-        let broker = Arc::clone(broker);
-        let pending_permissions = Arc::clone(pending_permissions);
-        let cleanup_tasks = Arc::clone(&cleanup_tasks);
-        let sid = sid_task.to_string();
-        let ws = workspace_root.clone();
-        let backend_name = backend_name.clone();
-        let cancel = cancel.clone();
-
-        Arc::new(move |query: BackendPermissionQuery| {
-            let store = Arc::clone(&store);
-            let write_lock = Arc::clone(&write_lock);
-            let tx = tx.clone();
-            let broker = Arc::clone(&broker);
-            let pending_permissions = Arc::clone(&pending_permissions);
-            let cleanup_tasks = Arc::clone(&cleanup_tasks);
-            let sid = sid.clone();
-            let ws = ws.clone();
-            let backend_name = backend_name.clone();
-            let cancel = cancel.clone();
-
-            Box::pin(async move {
-                evaluate_and_await_permission(
-                    store,
-                    write_lock,
-                    tx,
-                    broker,
-                    pending_permissions,
-                    cleanup_tasks,
-                    sid,
-                    ws,
-                    backend_name,
-                    autonomy_mode,
-                    query,
-                    cancel,
+    let (latest, trust, latest_globs, hooks) = match loaded {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            shared
+                .emit(
+                    sid_task,
+                    ServerEvent::Error {
+                        message: redact_secrets(&err.to_string()),
+                    },
                 )
-                .await
-            })
-        })
+                .await;
+            drop(queued.workspace_guard);
+            shared
+                .emit(
+                    sid_task,
+                    ServerEvent::AgentStateChanged {
+                        state: "idle".to_string(),
+                    },
+                )
+                .await;
+            return;
+        }
     };
 
+    shared
+        .emit(
+            sid_task,
+            ServerEvent::AgentStateChanged {
+                state: "streaming".to_string(),
+            },
+        )
+        .await;
+    if trust.state.is_restricted() {
+        shared.emit(sid_task, trust.to_event(false)).await;
+    }
+
     let spawned_pids: Arc<std::sync::Mutex<Vec<u32>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let spawn_hook: Option<ChildPidCallback> = {
-        let outer = child_pid_hook.lock().ok().and_then(|s| s.clone());
+    let on_spawn: ChildPidCallback = {
+        let outer = shared.child_pid_hook.lock().ok().and_then(|s| s.clone());
         let recorded = Arc::clone(&spawned_pids);
-        Some(Arc::new(move |pid| {
+        Arc::new(move |pid| {
             if let Ok(mut list) = recorded.lock() {
                 list.push(pid);
             }
             if let Some(ref hook) = outer {
                 hook(pid);
             }
+        })
+    };
+
+    let workspace_root = PathBuf::from(&latest.workspace_root);
+    let mut protected_globs: Vec<String> = shared
+        .broker
+        .protected_globs(&trust.policy.overlay)
+        .cloned()
+        .collect();
+    if trust.state.is_restricted() {
+        protected_globs.extend(latest_globs);
+    }
+    protected_globs.sort();
+    protected_globs.dedup();
+    let scope = Arc::new(TurnScope {
+        session_id: sid_task.to_string(),
+        workspace_root: workspace_root.clone(),
+        backend_name: latest.active_backend.as_str().to_string(),
+        autonomy_mode: latest.autonomy_mode,
+        protected_globs,
+        policy: trust.policy,
+        initial_bundle_sha256: trust.bundle_sha256.clone(),
+        hooks,
+        post_edit_failures: Mutex::new(BTreeMap::new()),
+        on_spawn,
+        used_tools: AtomicBool::new(false),
+        cancel: cancel.clone(),
+        turn_seq: queued.user_seq,
+        prompted_commands: Mutex::new(HashSet::new()),
+    });
+
+    if let Some(service) = &shared.checkpoints {
+        let request = scope.checkpoint(CheckpointKind::Turn, one_line(&queued.content));
+        if let Err(reason) = shared.take_checkpoint(service, request).await {
+            // Losing the ability to rewind must not stop the user from working.
+            shared
+                .emit(
+                    sid_task,
+                    ServerEvent::CheckpointFailed {
+                        kind: CheckpointKind::Turn,
+                        reason: redact_secrets(&reason),
+                    },
+                )
+                .await;
+        }
+    }
+
+    let cleanup_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let on_permission: PermissionCallback = {
+        let shared = shared.clone();
+        let scope = Arc::clone(&scope);
+        let cleanup_tasks = Arc::clone(&cleanup_tasks);
+        let cancel = cancel.clone();
+        Arc::new(move |query: BackendPermissionQuery| {
+            let shared = shared.clone();
+            let scope = Arc::clone(&scope);
+            let cleanup_tasks = Arc::clone(&cleanup_tasks);
+            let cancel = cancel.clone();
+            Box::pin(async move {
+                evaluate_and_await_permission(shared, scope, cleanup_tasks, query, cancel).await
+            })
+        })
+    };
+
+    let mut prompt = queued.content;
+    // The native agent rebuilds its history from the store, so only external CLIs
+    // lose the conversation when their session is replaced by a rewind.
+    if latest.rewind_seed_pending
+        && matches!(
+            latest.active_backend,
+            BackendKind::Claude | BackendKind::Codex
+        )
+    {
+        let store = Arc::clone(&shared.store);
+        let sid = sid_task.to_string();
+        let before = queued.user_seq;
+        match blocking(move || store.events_since(&sid, 0)).await {
+            Ok(events) => prompt = seed_prompt(&events, before, &prompt),
+            Err(err) => {
+                warn!(error = %err, "failed to load the conversation for a rewound session")
+            }
+        }
+    }
+
+    let after_tool = {
+        let shared = shared.clone();
+        let scope = Arc::clone(&scope);
+        ToolResultCallback(Arc::new(move |tool_name, input| {
+            let shared = shared.clone();
+            let scope = Arc::clone(&scope);
+            Box::pin(async move {
+                let (action, _, _) =
+                    PermissionBroker::classify_tool(&tool_name, &input, &scope.workspace_root);
+                if action != ToolActionKind::Edit {
+                    return None;
+                }
+                shared.run_post_edit_hooks(&scope, &tool_name, &input).await
+            })
         }))
     };
 
-    let turn_req = BackendTurnRequest {
+    let request = BackendTurnRequest {
         session_id: sid_task.to_string(),
         workspace_root,
-        prompt: queued.content,
+        prompt,
         external_session_id: latest.external_session_id,
         model: latest.model,
         effort: None,
+        project_config_trusted: !trust.state.is_restricted(),
+        after_tool: Some(after_tool),
     };
 
-    let forward_store = Arc::clone(store);
-    let forward_write_lock = Arc::clone(write_lock);
-    let forward_tx = tx.clone();
-    let forward_sid = sid_task.to_string();
-    let forward_backend = latest.active_backend;
-    let forward_task = tokio::spawn(async move {
-        let mut saw_completed = false;
-        while let Some(ev) = ev_rx.recv().await {
-            match ev {
-                BackendEvent::ExternalSessionId(ext_id) => {
-                    let s = Arc::clone(&forward_store);
-                    let sid_c = forward_sid.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        s.update_external_session_id(&sid_c, Some(&ext_id))
-                    })
-                    .await;
-                }
-                BackendEvent::ThinkingDelta(text) => {
-                    let _ = persist_and_broadcast(
-                        &forward_store,
-                        &forward_write_lock,
-                        &forward_tx,
-                        &forward_sid,
-                        ServerEvent::ThinkingDelta { text },
-                    )
-                    .await;
-                }
-                BackendEvent::TokenDelta(text) => {
-                    let _ = persist_and_broadcast(
-                        &forward_store,
-                        &forward_write_lock,
-                        &forward_tx,
-                        &forward_sid,
-                        ServerEvent::TokenDelta { text },
-                    )
-                    .await;
-                }
-                BackendEvent::ToolCallStarted {
-                    call_id,
-                    tool_name,
-                    input_summary,
-                } => {
-                    let _ = persist_and_broadcast(
-                        &forward_store,
-                        &forward_write_lock,
-                        &forward_tx,
-                        &forward_sid,
-                        ServerEvent::ToolCallStarted {
-                            call_id,
-                            tool_name,
-                            input_summary: redact_secrets(&input_summary),
-                        },
-                    )
-                    .await;
-                }
-                BackendEvent::ToolCallOutput {
-                    call_id,
-                    chunk,
-                    is_error,
-                } => {
-                    let _ = persist_and_broadcast(
-                        &forward_store,
-                        &forward_write_lock,
-                        &forward_tx,
-                        &forward_sid,
-                        ServerEvent::ToolCallOutput {
-                            call_id,
-                            chunk: redact_secrets(&chunk),
-                            is_error,
-                        },
-                    )
-                    .await;
-                }
-                BackendEvent::ToolCallCompleted {
-                    call_id,
-                    is_error,
-                    summary,
-                } => {
-                    let _ = persist_and_broadcast(
-                        &forward_store,
-                        &forward_write_lock,
-                        &forward_tx,
-                        &forward_sid,
-                        ServerEvent::ToolCallCompleted {
-                            call_id,
-                            is_error,
-                            summary: redact_secrets(&summary),
-                        },
-                    )
-                    .await;
-                }
-                BackendEvent::UsageUpdated {
-                    input_tokens,
-                    cached_tokens,
-                    output_tokens,
-                    cost_micros,
-                } => {
-                    let _ = persist_and_broadcast(
-                        &forward_store,
-                        &forward_write_lock,
-                        &forward_tx,
-                        &forward_sid,
-                        ServerEvent::UsageUpdated {
-                            input_tokens,
-                            cached_tokens,
-                            output_tokens,
-                            cost_micros,
-                        },
-                    )
-                    .await;
-                }
-                BackendEvent::RateLimitHit {
-                    reset_at_unix,
-                    message,
-                } => {
-                    let _ = persist_and_broadcast(
-                        &forward_store,
-                        &forward_write_lock,
-                        &forward_tx,
-                        &forward_sid,
-                        ServerEvent::RateLimitHit {
-                            backend: forward_backend,
-                            reset_at_unix,
-                            message: redact_secrets(&message),
-                        },
-                    )
-                    .await;
-                }
-                BackendEvent::TurnCompleted => {
-                    saw_completed = true;
-                    let _ = persist_and_broadcast(
-                        &forward_store,
-                        &forward_write_lock,
-                        &forward_tx,
-                        &forward_sid,
-                        ServerEvent::TurnCompleted,
-                    )
-                    .await;
-                }
-            }
-        }
-        saw_completed
-    });
-
-    let run_res = queued
-        .backend
-        .run_turn(turn_req, ev_tx, on_permission, spawn_hook, cancel)
-        .await;
-    let saw_completed = forward_task.await.unwrap_or(false);
+    let end = run_until_verified(shared, &scope, &queued.backend, request, on_permission).await;
 
     // Ensure any dropped permission cleanup tasks complete before reporting `idle`.
     let pending_cleanups = cleanup_tasks
@@ -962,7 +1497,11 @@ async fn run_single_turn(
     }
 
     // Unregister every spawned PID now that the backend turn has exited (avoid PID reuse lockouts).
-    if let Some(exit_hook) = child_pid_exit_hook.lock().ok().and_then(|s| s.clone())
+    if let Some(exit_hook) = shared
+        .child_pid_exit_hook
+        .lock()
+        .ok()
+        .and_then(|s| s.clone())
         && let Ok(pids) = spawned_pids.lock()
     {
         for pid in pids.iter().copied() {
@@ -970,44 +1509,275 @@ async fn run_single_turn(
         }
     }
 
-    match run_res {
-        Ok(()) => {
-            if !saw_completed {
-                let _ = persist_and_broadcast(
-                    store,
-                    write_lock,
-                    tx,
+    match end {
+        TurnEnd::Completed => shared.emit(sid_task, ServerEvent::TurnCompleted).await,
+        TurnEnd::Cancelled => {}
+        TurnEnd::Failed(message) => {
+            shared
+                .emit(
                     sid_task,
-                    ServerEvent::TurnCompleted,
+                    ServerEvent::Error {
+                        message: redact_secrets(&message),
+                    },
                 )
                 .await;
-            }
-        }
-        Err(AgentError::Cancelled) => {}
-        Err(err) => {
-            let _ = persist_and_broadcast(
-                store,
-                write_lock,
-                tx,
-                sid_task,
-                ServerEvent::Error {
-                    message: redact_secrets(&err.to_string()),
-                },
-            )
-            .await;
         }
     }
 
-    let _ = persist_and_broadcast(
-        store,
-        write_lock,
-        tx,
-        sid_task,
-        ServerEvent::AgentStateChanged {
-            state: "idle".to_string(),
-        },
-    )
-    .await;
+    // Release the workspace first, so a client that sees `idle` can rewind at once.
+    drop(queued.workspace_guard);
+    shared
+        .emit(
+            sid_task,
+            ServerEvent::AgentStateChanged {
+                state: "idle".to_string(),
+            },
+        )
+        .await;
+}
+
+enum TurnEnd {
+    Completed,
+    Cancelled,
+    Failed(String),
+}
+
+/// Runs the backend, then the `on_stop` hooks. While a hook fails, its output is sent
+/// back to the backend as the next prompt, up to the hook's `max_attempts`.
+async fn run_until_verified(
+    shared: &EngineShared,
+    scope: &Arc<TurnScope>,
+    backend: &Arc<dyn AgentBackend>,
+    mut request: BackendTurnRequest,
+    on_permission: PermissionCallback,
+) -> TurnEnd {
+    // One counter for all hooks, so alternating failures cannot loop forever.
+    let mut failures = 0;
+    loop {
+        let on_permission = Arc::clone(&on_permission);
+        match run_backend(shared, scope, backend, request.clone(), on_permission).await {
+            Ok(()) => {}
+            Err(AgentError::Cancelled) => return TurnEnd::Cancelled,
+            Err(err) => return TurnEnd::Failed(err.to_string()),
+        }
+        let failed = shared.first_failed_gate(scope).await;
+        if scope.cancel.is_cancelled() {
+            return TurnEnd::Cancelled;
+        }
+        let Some((hook, feedback)) = failed else {
+            return TurnEnd::Completed;
+        };
+        failures += 1;
+        shared
+            .emit(
+                &scope.session_id,
+                ServerEvent::VerificationFailed {
+                    hook: hook.name.clone(),
+                    attempt: failures,
+                    max_attempts: hook.max_attempts,
+                    feedback: feedback.clone(),
+                },
+            )
+            .await;
+        if failures >= hook.max_attempts {
+            return TurnEnd::Failed(format!(
+                "verification hook '{}' still fails after {failures} attempts",
+                hook.name
+            ));
+        }
+
+        // Continue the CLI session the previous run created or resumed, and
+        // re-evaluate trust so a CLI cannot run trusted after writing repo config (§4.7).
+        let store = Arc::clone(&shared.store);
+        let session_id = scope.session_id.clone();
+        let workspace_root = scope.workspace_root.to_string_lossy().into_owned();
+        let (ext_id, current_trust) = match blocking(move || {
+            let session = store.get_session(&session_id)?;
+            let trust = WorkspaceTrust::evaluate(&store, &workspace_root);
+            Ok((session.external_session_id, trust))
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(err) => return TurnEnd::Failed(err.to_string()),
+        };
+        request.external_session_id = ext_id;
+        if current_trust.state.is_restricted()
+            || current_trust.bundle_sha256 != scope.initial_bundle_sha256
+        {
+            request.project_config_trusted = false;
+        }
+        request.prompt = feedback;
+    }
+}
+
+/// Runs the backend once and forwards its events until it has exited.
+async fn run_backend(
+    shared: &EngineShared,
+    scope: &Arc<TurnScope>,
+    backend: &Arc<dyn AgentBackend>,
+    request: BackendTurnRequest,
+    on_permission: PermissionCallback,
+) -> Result<(), AgentError> {
+    let (ev_tx, mut ev_rx) = mpsc::channel::<BackendEvent>(TURN_EVENT_CAPACITY);
+    let forward = shared.clone();
+    let forward_sid = scope.session_id.clone();
+    let forward_backend = backend.kind();
+    let forward_scope = Arc::clone(scope);
+    let forward_task = tokio::spawn(async move {
+        // Edits in progress, by call ID. The native agent runs its hooks itself.
+        let mut edits: HashMap<String, (String, String)> = HashMap::new();
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                BackendEvent::ExternalSessionId(ext_id) => {
+                    let s = Arc::clone(&forward.store);
+                    let sid_c = forward_sid.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        s.update_external_session_id(&sid_c, Some(&ext_id))
+                    })
+                    .await;
+                }
+                BackendEvent::ThinkingDelta(text) => {
+                    forward
+                        .emit(&forward_sid, ServerEvent::ThinkingDelta { text })
+                        .await;
+                }
+                BackendEvent::TokenDelta(text) => {
+                    forward
+                        .emit(&forward_sid, ServerEvent::TokenDelta { text })
+                        .await;
+                }
+                BackendEvent::ToolCallStarted {
+                    call_id,
+                    tool_name,
+                    input_summary,
+                } => {
+                    let (action, _, _) = PermissionBroker::classify_tool(
+                        &tool_name,
+                        &serde_json::Value::Null,
+                        &forward_scope.workspace_root,
+                    );
+                    if !matches!(action, ToolActionKind::Read | ToolActionKind::Search) {
+                        forward_scope.used_tools.store(true, Ordering::Relaxed);
+                    }
+                    if action == ToolActionKind::Edit && forward_backend != BackendKind::Native {
+                        edits.insert(call_id.clone(), (tool_name.clone(), input_summary.clone()));
+                    }
+                    // External CLIs run some commands without asking. The native agent
+                    // always asks first.
+                    if action == ToolActionKind::Shell && forward_backend != BackendKind::Native {
+                        let prompted = forward_scope.prompted_commands.lock().await;
+                        if !prompted.contains(&command_key(&input_summary)) {
+                            forward
+                                .checkpoint_before_shell(&forward_scope, &input_summary)
+                                .await;
+                        }
+                    }
+                    forward
+                        .emit(
+                            &forward_sid,
+                            ServerEvent::ToolCallStarted {
+                                call_id,
+                                tool_name,
+                                input_summary: redact_secrets(&input_summary),
+                            },
+                        )
+                        .await;
+                }
+                BackendEvent::ToolCallOutput {
+                    call_id,
+                    chunk,
+                    is_error,
+                } => {
+                    forward
+                        .emit(
+                            &forward_sid,
+                            ServerEvent::ToolCallOutput {
+                                call_id,
+                                chunk: redact_secrets(&chunk),
+                                is_error,
+                            },
+                        )
+                        .await;
+                }
+                BackendEvent::ToolCallCompleted {
+                    call_id,
+                    is_error,
+                    summary,
+                } => {
+                    let finished_edit = edits.remove(&call_id);
+                    forward
+                        .emit(
+                            &forward_sid,
+                            ServerEvent::ToolCallCompleted {
+                                call_id,
+                                is_error,
+                                summary: redact_secrets(&summary),
+                            },
+                        )
+                        .await;
+                    if let Some((tool_name, input_summary)) = finished_edit
+                        && !is_error
+                    {
+                        // The CLI already has the tool result, so the failure is only
+                        // recorded here.
+                        let input = serde_json::json!({ "summary": input_summary });
+                        forward
+                            .run_post_edit_hooks(&forward_scope, &tool_name, &input)
+                            .await;
+                    }
+                }
+                BackendEvent::UsageUpdated {
+                    input_tokens,
+                    cached_tokens,
+                    output_tokens,
+                    cost_micros,
+                } => {
+                    forward
+                        .emit(
+                            &forward_sid,
+                            ServerEvent::UsageUpdated {
+                                input_tokens,
+                                cached_tokens,
+                                output_tokens,
+                                cost_micros,
+                            },
+                        )
+                        .await;
+                }
+                BackendEvent::RateLimitHit {
+                    reset_at_unix,
+                    message,
+                } => {
+                    forward
+                        .emit(
+                            &forward_sid,
+                            ServerEvent::RateLimitHit {
+                                backend: forward_backend,
+                                reset_at_unix,
+                                message: redact_secrets(&message),
+                            },
+                        )
+                        .await;
+                }
+                // Reported by the engine once the verification gate has passed.
+                BackendEvent::TurnCompleted => {}
+            }
+        }
+    });
+
+    let on_spawn = Some(Arc::clone(&scope.on_spawn));
+    let result = backend
+        .run_turn(
+            request,
+            ev_tx,
+            on_permission,
+            on_spawn,
+            scope.cancel.clone(),
+        )
+        .await;
+    let _ = forward_task.await;
+    result
 }
 
 async fn persist_and_broadcast(
@@ -1028,23 +1798,113 @@ async fn persist_and_broadcast(
     Ok(envelope)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Prefixes `prompt` with a transcript of the live conversation before `before_seq`.
+fn seed_prompt(events: &[EventEnvelope], before_seq: u64, prompt: &str) -> String {
+    let mut transcript = String::new();
+    let mut in_reply = false;
+    for env in events.iter().filter(|env| env.seq < before_seq) {
+        match &env.event {
+            ServerEvent::UserMessage { content }
+            | ServerEvent::VerificationFailed {
+                feedback: content, ..
+            } => {
+                transcript.push_str(&format!("\n\nUser: {content}"));
+                in_reply = false;
+            }
+            ServerEvent::TokenDelta { text } => {
+                if !in_reply {
+                    transcript.push_str("\n\nAssistant: ");
+                    in_reply = true;
+                }
+                transcript.push_str(text);
+            }
+            ServerEvent::ToolCallStarted {
+                tool_name,
+                input_summary,
+                ..
+            } => {
+                transcript.push_str(&format!("\n[used {tool_name}: {input_summary}]"));
+                in_reply = false;
+            }
+            _ => {}
+        }
+    }
+    let transcript = redact_secrets(transcript.trim());
+    if transcript.is_empty() {
+        return prompt.to_string();
+    }
+    // Keep the end: the most recent exchange matters most.
+    let excess = transcript.chars().count().saturating_sub(MAX_SEED_CHARS);
+    let recent: String = transcript.chars().skip(excess).collect();
+    let omitted = if excess > 0 {
+        "[earlier part omitted]\n"
+    } else {
+        ""
+    };
+    format!(
+        "The user rewound this session. The files are back in the state they had at \
+         the end of the conversation below.\n\n<conversation>\n{omitted}{recent}\n\
+         </conversation>\n\n{prompt}"
+    )
+}
+
+/// Turns an automatic approval into a prompt when the command cannot be undone.
+fn require_approval_without_checkpoint(
+    verdict: BrokerVerdict,
+    command: &str,
+    reason: &str,
+) -> BrokerVerdict {
+    let (summary, detail, rule_matched) = match verdict {
+        BrokerVerdict::Allow { rule_matched } => (
+            format!("Run: {}", redact_secrets(&one_line(command))),
+            redact_secrets(command),
+            rule_matched,
+        ),
+        BrokerVerdict::Ask {
+            summary,
+            detail,
+            rule_matched,
+        } => (summary, detail, rule_matched),
+        deny @ BrokerVerdict::Deny { .. } => return deny,
+    };
+    BrokerVerdict::Ask {
+        summary: format!("[no checkpoint: {reason}] {summary}"),
+        detail,
+        rule_matched: format!("checkpoint_failed:{rule_matched}"),
+    }
+}
+
+/// Identifies a shell command across the permission query, which has the full text,
+/// and the tool event, which has only its truncated first line.
+fn command_key(command: &str) -> String {
+    redact_secrets(command)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(100)
+        .collect()
+}
+
 async fn evaluate_and_await_permission(
-    store: Arc<EventStore>,
-    write_lock: Arc<Mutex<()>>,
-    tx: broadcast::Sender<EventEnvelope>,
-    broker: Arc<PermissionBroker>,
-    pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    shared: EngineShared,
+    scope: Arc<TurnScope>,
     cleanup_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
-    session_id: String,
-    workspace_root: PathBuf,
-    backend_name: String,
-    autonomy_mode: zeal_protocol::AutonomyMode,
     query: BackendPermissionQuery,
     cancel: CancellationToken,
 ) -> BackendPermissionReply {
+    let EngineShared {
+        store,
+        write_lock,
+        tx,
+        broker,
+        pending_permissions,
+        ..
+    } = shared.clone();
+    let session_id = scope.session_id.clone();
+    let backend_name = scope.backend_name.clone();
     let (action, target_paths, command) =
-        PermissionBroker::classify_tool(&query.tool_name, &query.input, &workspace_root);
+        PermissionBroker::classify_tool(&query.tool_name, &query.input, &scope.workspace_root);
     let raw_args_json = query.input.to_string();
     let perm_req = ToolPermissionRequest {
         session_id: session_id.clone(),
@@ -1057,7 +1917,31 @@ async fn evaluate_and_await_permission(
         raw_args_json: raw_args_json.clone(),
     };
 
-    match broker.evaluate(autonomy_mode, &workspace_root, &perm_req) {
+    let mut verdict = broker.evaluate_with_overlay(
+        scope.autonomy_mode,
+        &scope.workspace_root,
+        &perm_req,
+        &scope.policy.overlay,
+    );
+    if !matches!(verdict, BrokerVerdict::Deny { .. })
+        && let Some(denial) = shared
+            .denied_by_hook(&scope, action, &query.tool_name, &query.input)
+            .await
+    {
+        verdict = denial;
+    }
+    let shell_command = (action == ToolActionKind::Shell
+        && !matches!(verdict, BrokerVerdict::Deny { .. }))
+    .then(|| perm_req.command.clone().unwrap_or_default());
+    if let Some(command) = &shell_command {
+        let mut prompted = scope.prompted_commands.lock().await;
+        prompted.insert(command_key(command));
+        if let Some(reason) = shared.checkpoint_before_shell(&scope, command).await {
+            verdict = require_approval_without_checkpoint(verdict, command, &reason);
+        }
+    }
+
+    match verdict {
         BrokerVerdict::Allow { rule_matched } => {
             record_audit(
                 &store,
@@ -1165,6 +2049,13 @@ async fn evaluate_and_await_permission(
 
             guard.completed = true;
 
+            // Files may have changed while the prompt was open.
+            if decision != PermissionDecision::Deny
+                && let Some(command) = &shell_command
+            {
+                shared.checkpoint_before_shell(&scope, command).await;
+            }
+
             record_audit(
                 &store,
                 PermissionAuditRecord {
@@ -1212,4 +2103,67 @@ async fn evaluate_and_await_permission(
 async fn record_audit(store: &Arc<EventStore>, entry: PermissionAuditRecord) {
     let s = Arc::clone(store);
     let _ = tokio::task::spawn_blocking(move || s.record_permission_audit(&entry)).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_line_redacts_secrets_crossing_the_truncation_boundary() {
+        let pad = "a".repeat(70);
+        let cases: Vec<(String, String, &str)> = vec![
+            (
+                format!("{pad} sk-ant-{}", "x9".repeat(10)),
+                "sk-ant-".to_string(),
+                "sk-ant-",
+            ),
+            (
+                format!("{pad} sk-{}", "y8".repeat(10)),
+                "sk-y8".to_string(),
+                "sk-",
+            ),
+            (
+                format!("{pad} ghp_{}", "z7".repeat(10)),
+                "ghp_".to_string(),
+                "ghp_",
+            ),
+            (
+                format!("{pad} AIza{}", "w6".repeat(10)),
+                "AIza".to_string(),
+                "AIza",
+            ),
+            (
+                format!("{} Bearer {}", "b".repeat(66), "q5".repeat(10)),
+                "q5q5".to_string(),
+                "bearer",
+            ),
+            (
+                format!("{pad} {}", "ab".repeat(32)),
+                "ababab".to_string(),
+                "hex64",
+            ),
+            (
+                format!(
+                    "{} -----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----",
+                    "c".repeat(65),
+                    "m4".repeat(20)
+                ),
+                "BEGIN".to_string(),
+                "pem",
+            ),
+        ];
+
+        for (input, leaked, label) in cases {
+            let summary = one_line(&input);
+            assert!(
+                !summary.contains(&leaked),
+                "{label}: secret leaked into summary: {summary:?}"
+            );
+            assert!(
+                summary.chars().count() <= 80,
+                "{label}: summary exceeded 80 chars: {summary:?}"
+            );
+        }
+    }
 }

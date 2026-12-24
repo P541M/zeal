@@ -18,7 +18,8 @@ Always consult [docs/ARCHITECTURE_SPEC.md](docs/ARCHITECTURE_SPEC.md) for system
 Respect strict one-way dependencies across the workspace:
 
 - `zeal-protocol` — Wire types (`ClientCommand`, `ServerEvent`, `Hello`, framing). Zero dependency on `zeal-core`, `zeal-daemon`, `rusqlite`, or UI crates.
-- `zeal-core` — Session state machine, SQLite event store, config loader, permission broker, orchestrator, native agent loop. Depends on `zeal-protocol` (and later `zeal-llm`, `zeal-tools`, `zeal-workspace`, `zeal-agents`, `zeal-mcp`, `zeal-plugins`). Never depends on `zeal-daemon`, `zeal-tui`, or `zeal-gui`.
+- `zeal-core` — Session state machine, SQLite event store, config loader, permission broker, orchestrator, native agent loop. Depends on `zeal-protocol`, `zeal-llm`, `zeal-tools`, `zeal-workspace`, and `zeal-agents` (and later `zeal-mcp`, `zeal-plugins`). Never depends on `zeal-daemon`, `zeal-tui`, or `zeal-gui`.
+- `zeal-workspace` — Shadow Git checkpoints: snapshot, restore, and the isolated `git` runner. Depends on no other Zeal crate.
 - `zeal-daemon` — Local IPC server/client, auto-spawn lifecycle, control-token auth, peer-PID ancestry checks, event fan-out. Depends on `zeal-protocol` and `zeal-core`.
 - `zeal-tui` — `ratatui` thin client speaking only `zeal-protocol` (via daemon IPC or `--no-daemon` in-process transport).
 - `zeal-gui` *(Phase 4)* — `gpui` thin client speaking only `zeal-protocol`.
@@ -45,7 +46,7 @@ Windows is the primary development and test target; macOS and Linux are supporte
 ## 5. Security Invariants (Non-Negotiable)
 
 - **D18 — Authenticated Control Plane:** `zeal-daemon` requires a 256-bit random UI control token in `Hello` and checks peer PID ancestry, rejecting privileged `ClientCommand`s (`ApprovePermission`, `SetAutonomyMode`, `TrustWorkspace`, `UpdateSettings`) from any descendant of a daemon-spawned child process.
-- **D19 — Explicit Workspace Trust:** Repo-local executable configs (`.zeal/config.toml` executable overrides, `.zeal/hooks.toml`, project `stdio` MCP servers) remain inert until hash-pinned user trust is granted. Project configs may only *tighten*, never loosen, global policy.
+- **D19 — Explicit Workspace Trust:** Repo-local executable configs (`.zeal/config.toml` executable overrides, `.zeal/hooks.toml`, project `stdio` MCP servers, and external CLI configs under `.claude/**`, `.codex/**`, and `.mcp.json`) remain inert until hash-pinned user trust is granted. Project configs may only *tighten*, never loosen, global policy.
 - **D6 — Authoritative Permission Broker:** External CLIs (Claude Code, Codex, ACP) never run in bypass/YOLO mode by default; every permission prompt routes through Zeal's broker, and adapters fail closed if permission interception cannot be verified.
 - **Protected Paths:** `.git/**`, `.zeal/**`, `.env*`, and `~/.local/state/zeal/**` are protected from silent agent reads/writes.
 

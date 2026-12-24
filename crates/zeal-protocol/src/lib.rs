@@ -1,13 +1,15 @@
 //! Shared IPC wire protocol types and framing for Zeal.
 
 pub mod frame;
+pub mod redact;
 
 pub use frame::{MAX_FRAME_BYTES, ProtocolError, read_frame, write_frame};
+pub use redact::{StreamRedactor, redact_secrets};
 
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Kind of client connecting to `zeal-daemon`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +132,90 @@ pub struct SessionSummary {
     pub created_at: i64,
 }
 
+/// Identifies a workspace in trust commands, either through one of its sessions
+/// or directly by path (used by `zeal trust`, which has no session).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkspaceRef {
+    Session { session_id: String },
+    Path { workspace_root: String },
+}
+
+/// Trust state of a workspace's repo-local executable configuration (D19).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceTrustState {
+    /// The workspace has no `.zeal/config.toml` or `.zeal/hooks.toml`.
+    NotRequired,
+    /// The current file contents match the hash the user trusted.
+    Trusted,
+    /// Project configuration exists and was never trusted.
+    Untrusted,
+    /// Project configuration changed after it was trusted.
+    Changed,
+    /// Project configuration cannot be read or parsed and can never be trusted as is.
+    Invalid,
+}
+
+impl WorkspaceTrustState {
+    /// Returns `true` when sessions in the workspace are limited to Plan mode.
+    #[must_use]
+    pub const fn is_restricted(self) -> bool {
+        matches!(self, Self::Untrusted | Self::Changed | Self::Invalid)
+    }
+}
+
+/// One repo-local configuration file shown to the user before granting trust.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectConfigFile {
+    pub path: String,
+    pub content: String,
+}
+
+/// Reason a checkpoint was taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointKind {
+    /// Taken at the start of a turn.
+    Turn,
+    /// Taken before a shell command.
+    PreShell,
+    /// Taken automatically before a rewind so the rewind can be undone.
+    Safety,
+}
+
+/// Checkpoint metadata shown in the rewind picker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointSummary {
+    pub checkpoint_id: String,
+    pub kind: CheckpointKind,
+    pub summary: String,
+    pub created_at: i64,
+    /// Number of files the snapshot could not or must not cover.
+    pub skipped_files: u32,
+}
+
+/// Lifecycle stage a hook runs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookStage {
+    PreTool,
+    PostEdit,
+    OnStop,
+}
+
+impl HookStage {
+    /// Returns the stable identifier used in `hooks.toml`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreTool => "pre_tool",
+            Self::PostEdit => "post_edit",
+            Self::OnStop => "on_stop",
+        }
+    }
+}
+
 /// Commands sent from a client (TUI, GUI, CLI, or test harness) to `zeal-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -174,8 +260,29 @@ pub enum ClientCommand {
         backend: BackendKind,
         model: Option<String>,
     },
+    /// Reports the trust state and file contents of a workspace.
+    GetWorkspaceTrust {
+        workspace: WorkspaceRef,
+    },
+    /// Trusts exactly the project configuration whose hash the user reviewed.
     TrustWorkspace {
-        workspace_id: String,
+        workspace: WorkspaceRef,
+        bundle_sha256: String,
+    },
+    RevokeWorkspaceTrust {
+        workspace: WorkspaceRef,
+    },
+    /// Replays a session from its first live event, ignoring what this client
+    /// already received. Used after a rewind and when switching sessions.
+    ResyncSession {
+        session_id: String,
+    },
+    ListCheckpoints {
+        session_id: String,
+    },
+    RestoreCheckpoint {
+        session_id: String,
+        checkpoint_id: String,
     },
     UpdateSettings {
         raw_toml: String,
@@ -193,6 +300,8 @@ impl ClientCommand {
                 | Self::DenyPermission { .. }
                 | Self::SetAutonomyMode { .. }
                 | Self::TrustWorkspace { .. }
+                | Self::RevokeWorkspaceTrust { .. }
+                | Self::RestoreCheckpoint { .. }
                 | Self::UpdateSettings { .. }
         )
     }
@@ -284,6 +393,47 @@ pub enum ServerEvent {
     CommandRejected {
         reason: String,
     },
+    /// Trust state of a workspace. `files` is filled only in direct replies to
+    /// trust commands and is empty in persisted session events.
+    WorkspaceTrustStatus {
+        workspace_root: String,
+        state: WorkspaceTrustState,
+        bundle_sha256: Option<String>,
+        files: Vec<ProjectConfigFile>,
+        notices: Vec<String>,
+    },
+    CheckpointCreated {
+        checkpoint: CheckpointSummary,
+    },
+    CheckpointFailed {
+        kind: CheckpointKind,
+        reason: String,
+    },
+    CheckpointList {
+        session_id: String,
+        checkpoints: Vec<CheckpointSummary>,
+    },
+    CheckpointRestored {
+        checkpoint_id: String,
+        safety_checkpoint_id: String,
+        restored_files: u32,
+        deleted_files: u32,
+        /// Paths left untouched because the safety checkpoint does not cover them.
+        skipped: Vec<String>,
+    },
+    HookCompleted {
+        stage: HookStage,
+        hook: String,
+        ok: bool,
+        detail: String,
+    },
+    /// An `on_stop` gate failed. `feedback` is the exact prompt sent back to the agent.
+    VerificationFailed {
+        hook: String,
+        attempt: u32,
+        max_attempts: u32,
+        feedback: String,
+    },
 }
 
 #[cfg(test)]
@@ -292,7 +442,7 @@ mod tests {
 
     #[test]
     fn protocol_version_is_nonzero() {
-        assert_eq!(PROTOCOL_VERSION, 3);
+        assert_eq!(PROTOCOL_VERSION, 4);
     }
 
     #[test]

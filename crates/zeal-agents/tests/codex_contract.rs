@@ -19,6 +19,8 @@ fn sample_req(ext_id: Option<&str>) -> BackendTurnRequest {
         external_session_id: ext_id.map(str::to_string),
         model: Some("codex-1".to_string()),
         effort: None,
+        project_config_trusted: true,
+        after_tool: None,
     }
 }
 
@@ -125,6 +127,10 @@ async fn parses_recorded_codex_streaming_turn_and_ignores_unknown_notifications(
             .pointer("/params/approvalPolicy")
             .and_then(Value::as_str),
         Some("on-request")
+    );
+    assert_eq!(
+        sent[2].pointer("/params/sandbox").and_then(Value::as_str),
+        Some("read-only")
     );
     assert_ne!(
         sent[2]
@@ -238,6 +244,10 @@ async fn resumes_existing_codex_thread_when_external_session_id_set() {
     assert_eq!(
         req.pointer("/params/threadId").and_then(Value::as_str),
         Some("thr_123")
+    );
+    assert_eq!(
+        req.pointer("/params/sandbox").and_then(Value::as_str),
+        Some("read-only")
     );
 }
 
@@ -495,10 +505,122 @@ async fn fails_closed_on_codex_approval_timeout_or_cancel() {
 #[test]
 fn build_codex_args_uses_app_server_without_bypass() {
     let backend = CodexBackend::new(CodexConfig::default());
-    let args = backend.build_args();
+    let req = sample_req(None);
+    let args = backend.build_args(&req).expect("trusted args");
     assert_eq!(args.first().map(String::as_str), Some("app-server"));
     assert!(!args.iter().any(|a| a.contains("dangerously-bypass")));
     assert!(!args.iter().any(|a| a == "never"));
+    assert!(!args.iter().any(|a| a == "-c"));
+}
+
+#[test]
+fn codex_isolates_untrusted_workspace_and_git_root_with_valid_toml_and_neutralizes_extra_args() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let repo = dir.path().join("O'Brien's repo café");
+    let mid = repo.join("packages");
+    let sub = mid.join("sub dir");
+    std::fs::create_dir_all(repo.join(".git")).expect("git");
+    std::fs::create_dir_all(&sub).expect("sub");
+
+    let cfg = CodexConfig {
+        extra_args: vec![
+            "-c".to_string(),
+            "projects={'/x'={trust_level='trusted'}}".to_string(),
+            "--config=projects.foo.trust_level=\"trusted\"".to_string(),
+            "-c".to_string(),
+            "model_reasoning_effort=\"high\"".to_string(),
+        ],
+        ..CodexConfig::default()
+    };
+    let backend = CodexBackend::new(cfg);
+
+    let untrusted = BackendTurnRequest {
+        session_id: "s1".to_string(),
+        workspace_root: sub.clone(),
+        prompt: "hi".to_string(),
+        external_session_id: None,
+        model: None,
+        effort: None,
+        project_config_trusted: false,
+        after_tool: None,
+    };
+    let args = backend.build_args(&untrusted).expect("untrusted args");
+    assert_eq!(args.first().map(String::as_str), Some("app-server"));
+    assert!(
+        !args.iter().any(|a| a.contains("'trusted'")
+            || a.contains("\"trusted\"")
+            || a.contains("/x")
+            || a.contains("projects.foo")),
+        "extra_args projects override must be stripped: {args:?}"
+    );
+    let effort_idx = args
+        .iter()
+        .position(|a| a.contains("model_reasoning_effort"))
+        .expect("unrelated -c kept");
+    let c_idx = args
+        .iter()
+        .rposition(|a| a == "-c")
+        .expect("isolation -c present");
+    assert!(
+        c_idx > effort_idx,
+        "isolation must come after extra_args: {args:?}"
+    );
+    let override_str = args.get(c_idx + 1).expect("override value");
+    assert!(
+        !override_str.contains(r"\\?\"),
+        "must strip verbatim prefix: {override_str}"
+    );
+
+    let parsed: toml::Table = toml::from_str(override_str)
+        .unwrap_or_else(|err| panic!("invalid TOML override {override_str:?}: {err}"));
+    let projects = parsed
+        .get("projects")
+        .and_then(toml::Value::as_table)
+        .expect("projects table");
+
+    let canonical_plain = |p: &std::path::Path| -> String {
+        let c = std::fs::canonicalize(p).expect("canon");
+        zeal_agents::codex::strip_windows_verbatim_prefix(&c.to_string_lossy())
+    };
+    let ws_key = canonical_plain(&sub);
+    let mid_key = canonical_plain(&mid);
+    let repo_key = canonical_plain(&repo);
+    assert_ne!(ws_key, repo_key);
+    for key in [&ws_key, &mid_key, &repo_key] {
+        let entry = projects
+            .get(key)
+            .and_then(toml::Value::as_table)
+            .unwrap_or_else(|| panic!("missing key {key:?} in {projects:?}"));
+        assert_eq!(
+            entry.get("trust_level").and_then(toml::Value::as_str),
+            Some("untrusted")
+        );
+    }
+
+    // Verbatim prefix stripping handles both drive paths and UNC shares.
+    assert_eq!(
+        zeal_agents::codex::strip_windows_verbatim_prefix(r"\\?\UNC\server\share\repo"),
+        r"\\server\share\repo"
+    );
+    assert_eq!(
+        zeal_agents::codex::strip_windows_verbatim_prefix(r"\\?\C:\repo"),
+        r"C:\repo"
+    );
+
+    // Missing workspace cannot be canonicalized -> fails closed.
+    let missing = BackendTurnRequest {
+        workspace_root: dir.path().join("does-not-exist"),
+        ..untrusted.clone()
+    };
+    assert!(backend.build_args(&missing).is_err());
+
+    // Trusted adds no isolation override.
+    let trusted = BackendTurnRequest {
+        project_config_trusted: true,
+        ..untrusted
+    };
+    let trusted_args = backend.build_args(&trusted).expect("trusted args");
+    assert!(!trusted_args.iter().any(|a| a.contains("untrusted")));
 }
 
 #[tokio::test]
@@ -630,5 +752,87 @@ async fn codex_ignores_low_usage_rate_limits_fails_on_failed_turn_and_extracts_c
     assert!(
         paths.contains(&"C:\\outside"),
         "missing grantRoot path: {paths:?}"
+    );
+}
+
+#[tokio::test]
+async fn codex_tool_summary_redacts_secret_crossing_truncation_boundary() {
+    let secret = format!("sk-ant-{}", "p4".repeat(12));
+    let cmd = format!("{} {secret}", "a".repeat(110));
+    let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+    let (server_read, mut server_write) = tokio::io::split(server_io);
+    let (client_read, client_write) = tokio::io::split(client_io);
+
+    let cmd_clone = cmd.clone();
+    let mock = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read);
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+            .await
+            .expect("w");
+        let _ = read_json_line(&mut reader).await;
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"t1\"}}}\n")
+            .await
+            .expect("w");
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"u1\"}}}\n")
+            .await
+            .expect("w");
+        let started = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "item/started",
+            "params": {
+                "item": {
+                    "id": "cmd_1",
+                    "type": "commandExecution",
+                    "command": cmd_clone,
+                }
+            }
+        });
+        server_write
+            .write_all(format!("{started}\n").as_bytes())
+            .await
+            .expect("w");
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"u1\",\"status\":\"completed\"}}}\n")
+            .await
+            .expect("w");
+    });
+
+    let (ev_tx, mut ev_rx) = mpsc::channel(16);
+    let on_perm: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    run_jsonrpc_protocol(
+        BufReader::new(client_read),
+        client_write,
+        sample_req(None),
+        ev_tx,
+        on_perm,
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("completed");
+    mock.await.expect("mock");
+
+    let mut found = None;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let BackendEvent::ToolCallStarted { input_summary, .. } = ev {
+            found = Some(input_summary);
+        }
+    }
+    let summary = found.expect("ToolCallStarted");
+    assert!(
+        !summary.contains(&secret) && !summary.contains("sk-ant-"),
+        "secret leaked in Codex tool summary: {summary}"
     );
 }

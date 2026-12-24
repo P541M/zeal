@@ -1,15 +1,20 @@
 use crate::CoreError;
 use crate::acl::restrict_path_to_owner;
 use crate::permissions::redact_secrets;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use zeal_protocol::{
-    AutonomyMode, BackendKind, EventEnvelope, PermissionDecision, ServerEvent, SessionSummary,
+    AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, EventEnvelope,
+    PermissionDecision, ServerEvent, SessionSummary,
 };
+
+/// Current SQLite schema version stored in `PRAGMA user_version`.
+/// Databases written before Phase 2A report version 0.
+const SCHEMA_VERSION: i64 = 1;
 
 /// Persisted metadata for a Zeal session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +27,9 @@ pub struct SessionRecord {
     pub active_backend: BackendKind,
     pub model: Option<String>,
     pub external_session_id: Option<String>,
+    /// Set by a rewind: the next external CLI turn starts a fresh CLI session and
+    /// must be given a summary of the surviving conversation.
+    pub rewind_seed_pending: bool,
     pub created_at: i64,
 }
 
@@ -56,6 +64,57 @@ pub struct PermissionAuditRecord {
     pub created_at: i64,
 }
 
+/// Values needed to record a checkpoint (§11.2).
+#[derive(Debug, Clone, Copy)]
+pub struct NewCheckpoint<'a> {
+    pub session_id: &'a str,
+    /// Sequence number of the user message that started the turn (0 for safety checkpoints).
+    pub turn_seq: u64,
+    pub kind: CheckpointKind,
+    pub shadow_repo_path: &'a str,
+    pub shadow_commit_oid: &'a str,
+    pub tree_oid: &'a str,
+    pub skipped_files: u32,
+    pub skipped_paths: &'a [String],
+    pub protected_globs: &'a [String],
+    pub summary: &'a str,
+}
+
+/// Persisted checkpoint tied to a conversation position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointRecord {
+    pub id: String,
+    pub session_id: String,
+    pub turn_seq: u64,
+    /// Sequence number of this checkpoint's own `CheckpointCreated` event.
+    pub event_seq: u64,
+    pub kind: CheckpointKind,
+    pub shadow_commit_oid: String,
+    pub tree_oid: String,
+    pub skipped_files: u32,
+    pub skipped_paths: Vec<String>,
+    pub protected_globs: Vec<String>,
+    pub active_backend: Option<BackendKind>,
+    pub external_session_id: Option<String>,
+    pub rewind_seed_pending: bool,
+    pub summary: String,
+    pub created_at: i64,
+}
+
+impl CheckpointRecord {
+    /// Converts this record into a wire [`CheckpointSummary`].
+    #[must_use]
+    pub fn to_summary(&self) -> CheckpointSummary {
+        CheckpointSummary {
+            checkpoint_id: self.id.clone(),
+            kind: self.kind,
+            summary: self.summary.clone(),
+            created_at: self.created_at,
+            skipped_files: self.skipped_files,
+        }
+    }
+}
+
 /// SQLite-backed append-only event store and session metadata repository.
 pub struct EventStore {
     conn: Mutex<Connection>,
@@ -77,7 +136,7 @@ impl EventStore {
             })?;
         }
 
-        let conn = Connection::open(db_path)?;
+        let mut conn = Connection::open(db_path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
@@ -86,7 +145,17 @@ impl EventStore {
 
         restrict_path_to_owner(db_path)?;
 
-        conn.execute_batch(
+        // One IMMEDIATE transaction, so a daemon and a `--no-daemon` process opening
+        // the same database at once cannot both migrate it.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let found_version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if found_version > SCHEMA_VERSION {
+            return Err(CoreError::InvalidData(format!(
+                "database schema version {found_version} is newer than this build supports \
+                 ({SCHEMA_VERSION}); update zeal"
+            )));
+        }
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS workspaces (
                 id TEXT PRIMARY KEY,
                 root_path TEXT NOT NULL UNIQUE,
@@ -131,11 +200,71 @@ impl EventStore {
                 rule_matched TEXT NOT NULL,
                 decided_by TEXT NOT NULL,
                 created_at INTEGER NOT NULL
-            );",
+            );
+
+            CREATE TABLE IF NOT EXISTS checkpoints (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id),
+                turn_seq INTEGER NOT NULL,
+                event_seq INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                shadow_commit_oid TEXT NOT NULL,
+                tree_oid TEXT NOT NULL,
+                skipped_files INTEGER NOT NULL DEFAULT 0,
+                skipped_paths_json TEXT NOT NULL DEFAULT '[]',
+                protected_globs_json TEXT NOT NULL DEFAULT '[]',
+                active_backend TEXT,
+                rewind_hid_seqs_json TEXT NOT NULL DEFAULT '[]',
+                rewind_revealed_seqs_json TEXT NOT NULL DEFAULT '[]',
+                external_session_id TEXT,
+                rewind_seed_pending INTEGER NOT NULL DEFAULT 0,
+                summary TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_checkpoints_session
+                ON checkpoints(session_id, event_seq);",
         )?;
 
-        ensure_session_column(&conn, "model", "TEXT")?;
-        ensure_session_column(&conn, "external_session_id", "TEXT")?;
+        ensure_column(&tx, "sessions", "model", "TEXT")?;
+        ensure_column(&tx, "sessions", "external_session_id", "TEXT")?;
+        ensure_column(
+            &tx,
+            "sessions",
+            "rewind_seed_pending",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(&tx, "workspaces", "canonical_key", "TEXT")?;
+        ensure_column(
+            &tx,
+            "checkpoints",
+            "skipped_paths_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        ensure_column(
+            &tx,
+            "checkpoints",
+            "protected_globs_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        ensure_column(&tx, "checkpoints", "active_backend", "TEXT")?;
+        ensure_column(
+            &tx,
+            "checkpoints",
+            "rewind_hid_seqs_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        ensure_column(
+            &tx,
+            "checkpoints",
+            "rewind_revealed_seqs_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_workspaces_canonical_key
+                ON workspaces(canonical_key);",
+        )?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -179,14 +308,24 @@ impl EventStore {
             )
             .optional()?;
 
+        let canonical_key = crate::trust::workspace_key(Path::new(workspace_root)).ok();
         let workspace_id = match existing_ws {
-            Some(id) => id,
+            Some(id) => {
+                if let Some(ref key) = canonical_key {
+                    tx.execute(
+                        "UPDATE workspaces SET canonical_key = ?1
+                         WHERE id = ?2 AND canonical_key IS NULL",
+                        params![key, id],
+                    )?;
+                }
+                id
+            }
             None => {
                 let id = Uuid::new_v4().to_string();
                 tx.execute(
-                    "INSERT INTO workspaces (id, root_path, trusted, created_at)
-                     VALUES (?1, ?2, 0, ?3)",
-                    params![id, workspace_root, now],
+                    "INSERT INTO workspaces (id, root_path, canonical_key, trusted, created_at)
+                     VALUES (?1, ?2, ?3, 0, ?4)",
+                    params![id, workspace_root, canonical_key, now],
                 )?;
                 id
             }
@@ -221,6 +360,7 @@ impl EventStore {
             active_backend,
             model: model.map(str::to_string),
             external_session_id: None,
+            rewind_seed_pending: false,
             created_at: now,
         })
     }
@@ -231,7 +371,8 @@ impl EventStore {
         let row = conn
             .query_row(
                 "SELECT s.id, s.workspace_id, w.root_path, s.title, s.autonomy_mode,
-                        s.active_backend, s.model, s.external_session_id, s.created_at
+                        s.active_backend, s.model, s.external_session_id, s.created_at,
+                        s.rewind_seed_pending
                  FROM sessions s
                  JOIN workspaces w ON w.id = s.workspace_id
                  WHERE s.id = ?1",
@@ -254,63 +395,36 @@ impl EventStore {
         agent_id: Option<&str>,
         event: &ServerEvent,
     ) -> Result<EventEnvelope, CoreError> {
-        let payload_json = serde_json::to_string(event)?;
-        let event_type = server_event_type(event);
-        let now = now_unix_secs();
-
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-        let session_exists: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM sessions WHERE id = ?1",
-                params![session_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-
-        if session_exists.is_none() {
-            return Err(CoreError::SessionNotFound(session_id.to_string()));
-        }
-
-        let next_seq_i64: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE session_id = ?1",
-            params![session_id],
-            |row| row.get(0),
-        )?;
-
-        let seq = u64::try_from(next_seq_i64).map_err(|_| {
-            CoreError::InvalidData(format!("invalid negative event sequence: {next_seq_i64}"))
-        })?;
-
-        tx.execute(
-            "INSERT INTO events (session_id, seq, agent_id, event_type, payload_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                session_id,
-                next_seq_i64,
-                agent_id,
-                event_type,
-                payload_json,
-                now
-            ],
-        )?;
-
+        let envelope = insert_event(&tx, session_id, agent_id, event)?;
         tx.commit()?;
-
-        Ok(EventEnvelope {
-            session_id: session_id.to_string(),
-            seq,
-            event: event.clone(),
-        })
+        Ok(envelope)
     }
 
-    /// Returns all persisted events for `session_id` with `seq > last_seen_seq`
-    /// in ascending `seq` order.
+    /// Returns the live (not rewound) events for `session_id` with
+    /// `seq > last_seen_seq` in ascending `seq` order.
     pub fn events_since(
         &self,
         session_id: &str,
         last_seen_seq: u64,
+    ) -> Result<Vec<EventEnvelope>, CoreError> {
+        self.query_events(session_id, last_seen_seq, false)
+    }
+
+    /// Returns every event of `session_id`, including events superseded by a rewind.
+    pub fn events_including_superseded(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<EventEnvelope>, CoreError> {
+        self.query_events(session_id, 0, true)
+    }
+
+    fn query_events(
+        &self,
+        session_id: &str,
+        last_seen_seq: u64,
+        include_superseded: bool,
     ) -> Result<Vec<EventEnvelope>, CoreError> {
         let since_i64 = i64::try_from(last_seen_seq).unwrap_or(i64::MAX);
         let conn = self.lock_conn()?;
@@ -318,10 +432,11 @@ impl EventStore {
             "SELECT session_id, seq, payload_json
              FROM events
              WHERE session_id = ?1 AND seq > ?2
+               AND (?3 OR superseded_by_checkpoint_id IS NULL)
              ORDER BY seq ASC",
         )?;
 
-        let rows = stmt.query_map(params![session_id, since_i64], |row| {
+        let rows = stmt.query_map(params![session_id, since_i64, include_superseded], |row| {
             let sid: String = row.get(0)?;
             let seq_i64: i64 = row.get(1)?;
             let payload_json: String = row.get(2)?;
@@ -350,7 +465,8 @@ impl EventStore {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT s.id, s.workspace_id, w.root_path, s.title, s.autonomy_mode,
-                    s.active_backend, s.model, s.external_session_id, s.created_at
+                    s.active_backend, s.model, s.external_session_id, s.created_at,
+                        s.rewind_seed_pending
              FROM sessions s
              JOIN workspaces w ON w.id = s.workspace_id
              ORDER BY s.created_at ASC, s.id ASC",
@@ -429,12 +545,401 @@ impl EventStore {
     ) -> Result<(), CoreError> {
         let conn = self.lock_conn()?;
         let updated = conn.execute(
-            "UPDATE sessions SET external_session_id = ?1 WHERE id = ?2",
+            "UPDATE sessions
+             SET external_session_id = ?1,
+                 rewind_seed_pending = CASE WHEN ?1 IS NULL THEN rewind_seed_pending ELSE 0 END
+             WHERE id = ?2",
             params![external_session_id, session_id],
         )?;
         if updated == 0 {
             return Err(CoreError::SessionNotFound(session_id.to_string()));
         }
+        Ok(())
+    }
+
+    /// Records a checkpoint and its `CheckpointCreated` event in one transaction.
+    pub fn insert_checkpoint(
+        &self,
+        new: &NewCheckpoint<'_>,
+    ) -> Result<(CheckpointRecord, EventEnvelope), CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let session: Option<(String, Option<String>, Option<String>, bool)> = tx
+            .query_row(
+                "SELECT workspace_id, active_backend, external_session_id, rewind_seed_pending
+                 FROM sessions WHERE id = ?1",
+                params![new.session_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((workspace_id, active_backend_str, external_session_id, rewind_seed_pending)) =
+            session
+        else {
+            return Err(CoreError::SessionNotFound(new.session_id.to_string()));
+        };
+        let active_backend = match active_backend_str.as_deref() {
+            Some(s) => Some(backend_kind_from_str(s)?),
+            None => Some(BackendKind::Echo),
+        };
+
+        let mut record = CheckpointRecord {
+            id: Uuid::new_v4().to_string(),
+            session_id: new.session_id.to_string(),
+            turn_seq: new.turn_seq,
+            event_seq: 0,
+            kind: new.kind,
+            shadow_commit_oid: new.shadow_commit_oid.to_string(),
+            tree_oid: new.tree_oid.to_string(),
+            skipped_files: new.skipped_files,
+            skipped_paths: new.skipped_paths.to_vec(),
+            protected_globs: new.protected_globs.to_vec(),
+            active_backend,
+            external_session_id,
+            rewind_seed_pending,
+            summary: redact_secrets(new.summary),
+            created_at: now_unix_secs(),
+        };
+        let envelope = insert_event(
+            &tx,
+            new.session_id,
+            None,
+            &ServerEvent::CheckpointCreated {
+                checkpoint: record.to_summary(),
+            },
+        )?;
+        record.event_seq = envelope.seq;
+
+        let skipped_paths_json = serde_json::to_string(&record.skipped_paths)?;
+        let protected_globs_json = serde_json::to_string(&record.protected_globs)?;
+        tx.execute(
+            "INSERT INTO checkpoints (
+                id, session_id, turn_seq, event_seq, kind, shadow_commit_oid, tree_oid,
+                skipped_files, skipped_paths_json, protected_globs_json, active_backend,
+                external_session_id, rewind_seed_pending, summary, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                record.id,
+                record.session_id,
+                seq_to_i64(record.turn_seq)?,
+                seq_to_i64(record.event_seq)?,
+                checkpoint_kind_to_str(record.kind),
+                record.shadow_commit_oid,
+                record.tree_oid,
+                record.skipped_files,
+                skipped_paths_json,
+                protected_globs_json,
+                record.active_backend.map(BackendKind::as_str),
+                record.external_session_id,
+                record.rewind_seed_pending,
+                record.summary,
+                record.created_at,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE workspaces SET shadow_repo_path = ?1 WHERE id = ?2",
+            params![new.shadow_repo_path, workspace_id],
+        )?;
+        tx.commit()?;
+        Ok((record, envelope))
+    }
+
+    /// Lists the checkpoints a user can still rewind to, newest first.
+    ///
+    /// A checkpoint disappears from the list while the event that recorded it is
+    /// superseded, and comes back if that rewind is undone.
+    pub fn list_checkpoints(&self, session_id: &str) -> Result<Vec<CheckpointRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT c.id, c.session_id, c.turn_seq, c.event_seq, c.kind, c.shadow_commit_oid,
+                    c.tree_oid, c.skipped_files, c.skipped_paths_json, c.protected_globs_json,
+                    c.active_backend, c.external_session_id, c.rewind_seed_pending, c.summary,
+                    c.created_at
+             FROM checkpoints c
+             JOIN events e ON e.session_id = c.session_id AND e.seq = c.event_seq
+             WHERE c.session_id = ?1 AND e.superseded_by_checkpoint_id IS NULL
+             ORDER BY c.event_seq DESC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok((
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                CheckpointRecord {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    turn_seq: 0,
+                    event_seq: 0,
+                    kind: CheckpointKind::Turn,
+                    shadow_commit_oid: row.get(5)?,
+                    tree_oid: row.get(6)?,
+                    skipped_files: row.get(7)?,
+                    skipped_paths: Vec::new(),
+                    protected_globs: Vec::new(),
+                    active_backend: None,
+                    external_session_id: row.get(11)?,
+                    rewind_seed_pending: row.get(12)?,
+                    summary: row.get(13)?,
+                    created_at: row.get(14)?,
+                },
+            ))
+        })?;
+
+        let mut records = Vec::new();
+        for row in rows {
+            let (turn_seq, event_seq, kind, skipped_json, globs_json, backend_str, mut record) =
+                row?;
+            record.turn_seq = seq_from_i64(turn_seq)?;
+            record.event_seq = seq_from_i64(event_seq)?;
+            record.kind = checkpoint_kind_from_str(&kind)?;
+            record.skipped_paths = serde_json::from_str(&skipped_json)?;
+            record.protected_globs = serde_json::from_str(&globs_json)?;
+            record.active_backend = match backend_str.as_deref() {
+                Some(s) => Some(backend_kind_from_str(s)?),
+                None => None,
+            };
+            records.push(record);
+        }
+        Ok(records)
+    }
+
+    /// Returns the `protected_globs` from the latest checkpoint of `workspace_root`
+    /// across all sessions (including superseded checkpoints), matched by canonical
+    /// workspace key.
+    pub fn latest_workspace_protected_globs(
+        &self,
+        workspace_root: &str,
+    ) -> Result<Vec<String>, CoreError> {
+        let conn = self.lock_conn()?;
+        let canonical = crate::trust::workspace_key(Path::new(workspace_root)).ok();
+        let row: Option<String> = match canonical.as_deref() {
+            Some(key) => conn
+                .query_row(
+                    "SELECT c.protected_globs_json
+                     FROM checkpoints c
+                     JOIN sessions s ON s.id = c.session_id
+                     JOIN workspaces w ON w.id = s.workspace_id
+                     WHERE w.canonical_key = ?1 OR w.root_path = ?2
+                     ORDER BY c.created_at DESC, c.rowid DESC
+                     LIMIT 1",
+                    params![key, workspace_root],
+                    |row| row.get(0),
+                )
+                .optional()?,
+            None => conn
+                .query_row(
+                    "SELECT c.protected_globs_json
+                     FROM checkpoints c
+                     JOIN sessions s ON s.id = c.session_id
+                     JOIN workspaces w ON w.id = s.workspace_id
+                     WHERE w.root_path = ?1
+                     ORDER BY c.created_at DESC, c.rowid DESC
+                     LIMIT 1",
+                    params![workspace_root],
+                    |row| row.get(0),
+                )
+                .optional()?,
+        };
+        match row {
+            Some(json) => Ok(serde_json::from_str(&json)?),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Moves the conversation of `target.session_id` back to `target` after the
+    /// files were restored, and appends `restored_event`.
+    ///
+    /// Superseded events are kept and tagged with `safety.id`. Rewinding to a
+    /// safety checkpoint therefore also revives everything that rewind superseded.
+    /// Mode and backend changes stay live, because rewinding does not revert them.
+    pub fn rewind_session(
+        &self,
+        target: &CheckpointRecord,
+        safety: &CheckpointRecord,
+        restored_event: &ServerEvent,
+    ) -> Result<EventEnvelope, CoreError> {
+        // Messages queued during an earlier turn have a lower seq than their own
+        // turn's checkpoint, so user messages are cut by turn, not by checkpoint seq.
+        let first_user_seq = match target.kind {
+            CheckpointKind::Turn => target.turn_seq,
+            CheckpointKind::PreShell => target.turn_seq.saturating_add(1),
+            CheckpointKind::Safety => target.event_seq,
+        };
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // Collect all currently-live events that this rewind hides.
+        let mut hid_seqs: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT seq FROM events
+                 WHERE session_id = ?1
+                   AND superseded_by_checkpoint_id IS NULL
+                   AND seq < ?2
+                   AND event_type <> 'session_updated'
+                   AND (seq >= ?3 OR (event_type = 'user_message' AND seq >= ?4))
+                 ORDER BY seq ASC",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    target.session_id,
+                    seq_to_i64(safety.event_seq)?,
+                    seq_to_i64(target.event_seq)?,
+                    seq_to_i64(first_user_seq)?,
+                ],
+                |row| row.get::<_, i64>(0),
+            )?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut revealed_seqs: Vec<i64> = Vec::new();
+        if target.kind == CheckpointKind::Safety {
+            // Reversing a previous rewind hides what it revealed and reveals what it hid.
+            let (prev_hid_json, prev_rev_json): (String, String) = tx.query_row(
+                "SELECT rewind_hid_seqs_json, rewind_revealed_seqs_json
+                 FROM checkpoints WHERE id = ?1",
+                params![target.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let prev_hid: Vec<i64> = serde_json::from_str(&prev_hid_json)?;
+            let prev_rev: Vec<i64> = serde_json::from_str(&prev_rev_json)?;
+
+            for seq in prev_rev {
+                if !hid_seqs.contains(&seq) {
+                    let is_live: Option<i64> = tx
+                        .query_row(
+                            "SELECT 1 FROM events
+                             WHERE session_id = ?1 AND seq = ?2
+                               AND superseded_by_checkpoint_id IS NULL",
+                            params![target.session_id, seq],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if is_live.is_some() {
+                        hid_seqs.push(seq);
+                    }
+                }
+            }
+            for seq in prev_hid {
+                let is_superseded: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM events
+                         WHERE session_id = ?1 AND seq = ?2
+                           AND superseded_by_checkpoint_id IS NOT NULL",
+                        params![target.session_id, seq],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if is_superseded.is_some() {
+                    revealed_seqs.push(seq);
+                }
+            }
+        }
+
+        hid_seqs.sort_unstable();
+        hid_seqs.dedup();
+        revealed_seqs.sort_unstable();
+        revealed_seqs.dedup();
+
+        for &seq in &hid_seqs {
+            tx.execute(
+                "UPDATE events SET superseded_by_checkpoint_id = ?1
+                 WHERE session_id = ?2 AND seq = ?3",
+                params![safety.id, target.session_id, seq],
+            )?;
+        }
+        for &seq in &revealed_seqs {
+            tx.execute(
+                "UPDATE events SET superseded_by_checkpoint_id = NULL
+                 WHERE session_id = ?1 AND seq = ?2",
+                params![target.session_id, seq],
+            )?;
+        }
+
+        let hid_json = serde_json::to_string(&hid_seqs)?;
+        let rev_json = serde_json::to_string(&revealed_seqs)?;
+        tx.execute(
+            "UPDATE checkpoints
+             SET rewind_hid_seqs_json = ?1, rewind_revealed_seqs_json = ?2
+             WHERE id = ?3",
+            params![hid_json, rev_json, safety.id],
+        )?;
+
+        let current_backend_str: Option<String> = tx.query_row(
+            "SELECT active_backend FROM sessions WHERE id = ?1",
+            params![target.session_id],
+            |row| row.get(0),
+        )?;
+        let current_backend = match current_backend_str.as_deref() {
+            Some(s) => backend_kind_from_str(s)?,
+            None => BackendKind::Echo,
+        };
+
+        let (external_session_id, seed_pending) = if target.kind == CheckpointKind::Safety
+            && target.active_backend == Some(current_backend)
+        {
+            (
+                target.external_session_id.as_deref(),
+                target.rewind_seed_pending,
+            )
+        } else {
+            (None, true)
+        };
+        tx.execute(
+            "UPDATE sessions SET external_session_id = ?1, rewind_seed_pending = ?2 WHERE id = ?3",
+            params![external_session_id, seed_pending, target.session_id],
+        )?;
+        let envelope = insert_event(&tx, &target.session_id, None, restored_event)?;
+        tx.commit()?;
+        Ok(envelope)
+    }
+
+    /// Returns the configuration hash trusted for the canonical workspace `key`.
+    pub fn trusted_bundle(&self, key: &str) -> Result<Option<String>, CoreError> {
+        let conn = self.lock_conn()?;
+        let sha = conn
+            .query_row(
+                "SELECT trusted_config_sha256 FROM workspaces
+                 WHERE canonical_key = ?1 AND trusted = 1
+                 ORDER BY trusted_at DESC LIMIT 1",
+                params![key],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        Ok(sha.flatten())
+    }
+
+    /// Pins (`Some`) or clears (`None`) the trusted configuration hash of every
+    /// row that resolves to `key`, creating a row for `root_path` if none exists.
+    pub fn set_workspace_trust(
+        &self,
+        key: &str,
+        root_path: &str,
+        bundle_sha256: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let now = now_unix_secs();
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO workspaces (id, root_path, canonical_key, trusted, created_at)
+             VALUES (?1, ?2, ?3, 0, ?4)
+             ON CONFLICT(root_path) DO UPDATE SET canonical_key = excluded.canonical_key",
+            params![Uuid::new_v4().to_string(), root_path, key, now],
+        )?;
+        tx.execute(
+            "UPDATE workspaces
+             SET trusted = ?1, trusted_config_sha256 = ?2, trusted_at = ?3
+             WHERE canonical_key = ?4",
+            params![
+                bundle_sha256.is_some(),
+                bundle_sha256,
+                bundle_sha256.map(|_| now),
+                key
+            ],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -539,6 +1044,59 @@ impl EventStore {
     }
 }
 
+/// Appends one event inside an open transaction and returns its envelope.
+fn insert_event(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    agent_id: Option<&str>,
+    event: &ServerEvent,
+) -> Result<EventEnvelope, CoreError> {
+    let session_exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM sessions WHERE id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if session_exists.is_none() {
+        return Err(CoreError::SessionNotFound(session_id.to_string()));
+    }
+
+    let next_seq: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE session_id = ?1",
+        params![session_id],
+        |row| row.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO events (session_id, seq, agent_id, event_type, payload_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            session_id,
+            next_seq,
+            agent_id,
+            server_event_type(event),
+            serde_json::to_string(event)?,
+            now_unix_secs()
+        ],
+    )?;
+
+    Ok(EventEnvelope {
+        session_id: session_id.to_string(),
+        seq: seq_from_i64(next_seq)?,
+        event: event.clone(),
+    })
+}
+
+fn seq_from_i64(value: i64) -> Result<u64, CoreError> {
+    u64::try_from(value)
+        .map_err(|_| CoreError::InvalidData(format!("invalid negative event sequence: {value}")))
+}
+
+fn seq_to_i64(value: u64) -> Result<i64, CoreError> {
+    i64::try_from(value)
+        .map_err(|_| CoreError::InvalidData(format!("event sequence out of range: {value}")))
+}
+
 type RawSessionRow = (
     String,
     String,
@@ -549,6 +1107,7 @@ type RawSessionRow = (
     Option<String>,
     Option<String>,
     i64,
+    bool,
 );
 
 fn read_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSessionRow> {
@@ -562,6 +1121,7 @@ fn read_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSessionRow> 
         row.get(6)?,
         row.get(7)?,
         row.get(8)?,
+        row.get(9)?,
     ))
 }
 
@@ -576,6 +1136,7 @@ fn session_record_from_row(row: RawSessionRow) -> Result<SessionRecord, CoreErro
         model,
         external_session_id,
         created_at,
+        rewind_seed_pending,
     ) = row;
     let autonomy_mode = autonomy_mode_from_str(&mode_str)?;
     let active_backend = match backend_str.as_deref() {
@@ -591,16 +1152,18 @@ fn session_record_from_row(row: RawSessionRow) -> Result<SessionRecord, CoreErro
         active_backend,
         model,
         external_session_id,
+        rewind_seed_pending,
         created_at,
     })
 }
 
-fn ensure_session_column(
+fn ensure_column(
     conn: &Connection,
+    table: &str,
     column_name: &str,
     sql_type: &str,
 ) -> Result<(), CoreError> {
-    let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let mut has_col = false;
     let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
     for row in rows {
@@ -611,7 +1174,7 @@ fn ensure_session_column(
     }
     if !has_col {
         conn.execute_batch(&format!(
-            "ALTER TABLE sessions ADD COLUMN {column_name} {sql_type};"
+            "ALTER TABLE {table} ADD COLUMN {column_name} {sql_type};"
         ))?;
     }
     Ok(())
@@ -657,6 +1220,25 @@ fn backend_kind_from_str(s: &str) -> Result<BackendKind, CoreError> {
     }
 }
 
+fn checkpoint_kind_to_str(kind: CheckpointKind) -> &'static str {
+    match kind {
+        CheckpointKind::Turn => "turn",
+        CheckpointKind::PreShell => "pre_shell",
+        CheckpointKind::Safety => "safety",
+    }
+}
+
+fn checkpoint_kind_from_str(s: &str) -> Result<CheckpointKind, CoreError> {
+    match s {
+        "turn" => Ok(CheckpointKind::Turn),
+        "pre_shell" => Ok(CheckpointKind::PreShell),
+        "safety" => Ok(CheckpointKind::Safety),
+        other => Err(CoreError::InvalidData(format!(
+            "unknown checkpoint kind in SQLite: '{other}'"
+        ))),
+    }
+}
+
 fn permission_decision_to_str(decision: PermissionDecision) -> &'static str {
     match decision {
         PermissionDecision::AllowOnce => "allow_once",
@@ -696,5 +1278,12 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::TurnCompleted => "turn_completed",
         ServerEvent::Error { .. } => "error",
         ServerEvent::CommandRejected { .. } => "command_rejected",
+        ServerEvent::WorkspaceTrustStatus { .. } => "workspace_trust_status",
+        ServerEvent::CheckpointCreated { .. } => "checkpoint_created",
+        ServerEvent::CheckpointFailed { .. } => "checkpoint_failed",
+        ServerEvent::CheckpointList { .. } => "checkpoint_list",
+        ServerEvent::CheckpointRestored { .. } => "checkpoint_restored",
+        ServerEvent::HookCompleted { .. } => "hook_completed",
+        ServerEvent::VerificationFailed { .. } => "verification_failed",
     }
 }

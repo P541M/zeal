@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeal_agents::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
-    BackendTurnRequest, ChildPidCallback, PermissionCallback,
+    BackendTurnRequest, ChildPidCallback, PermissionCallback, ToolResultCallback,
 };
 use zeal_llm::{
     AnthropicProvider, ContentBlock, GeminiProvider, LlmError, LlmMessage, LlmProvider, LlmRequest,
@@ -292,6 +292,7 @@ impl AgentBackend for NativeAgentBackend {
                             &event_tx,
                             &on_permission,
                             &on_spawn,
+                            &req.after_tool,
                             &cancel,
                         )
                     });
@@ -316,6 +317,7 @@ impl AgentBackend for NativeAgentBackend {
                             &event_tx,
                             &on_permission,
                             &on_spawn,
+                            &req.after_tool,
                             &cancel,
                         )
                         .await?;
@@ -354,7 +356,11 @@ impl NativeAgentBackend {
 
         for env in events {
             match env.event {
-                ServerEvent::UserMessage { content } => {
+                // Feedback of a verification gate reached the model as a prompt.
+                ServerEvent::UserMessage { content }
+                | ServerEvent::VerificationFailed {
+                    feedback: content, ..
+                } => {
                     if !assistant_buf.is_empty() {
                         messages.push(LlmMessage {
                             role: MessageRole::Assistant,
@@ -441,6 +447,7 @@ async fn execute_single_tool(
     event_tx: &mpsc::Sender<BackendEvent>,
     on_permission: &PermissionCallback,
     on_spawn: &Option<ChildPidCallback>,
+    after_tool: &Option<ToolResultCallback>,
     cancel: &CancellationToken,
 ) -> Result<ContentBlock, AgentError> {
     if cancel.is_cancelled() {
@@ -479,7 +486,7 @@ async fn execute_single_tool(
         })
         .await;
 
-    let (output, is_error) = run_tool_dispatch(
+    let (mut output, is_error) = run_tool_dispatch(
         &call_id,
         &tool_name,
         &effective_input,
@@ -492,6 +499,13 @@ async fn execute_single_tool(
     .await;
 
     let summary = truncate_first_line(&output, 120);
+    if let Some(after_tool) = after_tool
+        && !is_error
+        && let Some(note) = (after_tool.0)(tool_name, effective_input).await
+    {
+        output.push_str("\n\n");
+        output.push_str(&note);
+    }
     let _ = event_tx
         .send(BackendEvent::ToolCallCompleted {
             call_id: call_id.clone(),
@@ -670,7 +684,8 @@ fn summarize_input(input: &Value) -> String {
 }
 
 fn truncate_first_line(s: &str, max_chars: usize) -> String {
-    let first = s.lines().next().unwrap_or("");
+    let redacted = crate::permissions::redact_secrets(s);
+    let first = redacted.lines().next().unwrap_or("");
     let mut iter = first.chars();
     let head: String = iter.by_ref().take(max_chars).collect();
     if iter.next().is_some() {

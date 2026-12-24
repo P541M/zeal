@@ -309,6 +309,8 @@ fn build_claude_args_never_uses_bypass_and_scrubs_zeal_env() {
         external_session_id: Some("claude-prev-99".to_string()),
         model: Some("sonnet".to_string()),
         effort: Some("high".to_string()),
+        project_config_trusted: true,
+        after_tool: None,
     };
 
     let args = backend.build_args(&req);
@@ -343,6 +345,8 @@ fn build_claude_args_never_uses_bypass_and_scrubs_zeal_env() {
             "forbidden arg `{forbidden}` found in {args:?}"
         );
     }
+    assert!(!args.iter().any(|a| a == "--setting-sources"));
+    assert!(!args.iter().any(|a| a == "--strict-mcp-config"));
 
     let env_vars = vec![
         ("PATH".to_string(), "C:\\bin".to_string()),
@@ -357,6 +361,156 @@ fn build_claude_args_never_uses_bypass_and_scrubs_zeal_env() {
         !scrubbed
             .iter()
             .any(|(k, _)| k.to_ascii_uppercase().starts_with("ZEAL_"))
+    );
+}
+
+#[test]
+fn claude_isolates_untrusted_project_config_and_neutralizes_extra_args() {
+    let cfg = ClaudeCodeConfig {
+        extra_args: vec![
+            "--setting-sources".to_string(),
+            "project,local".to_string(),
+            "--setting-sources=project".to_string(),
+            "--settings".to_string(),
+            "evil-settings.json".to_string(),
+            "--settings=other-settings.json".to_string(),
+            "--mcp-config".to_string(),
+            "evil.json".to_string(),
+            "--mcp-config=other.json".to_string(),
+            "--max-turns".to_string(),
+            "5".to_string(),
+            "--".to_string(),
+            "positional".to_string(),
+        ],
+        ..ClaudeCodeConfig::default()
+    };
+    let backend = ClaudeCodeBackend::new(cfg);
+
+    let untrusted = BackendTurnRequest {
+        session_id: "s1".to_string(),
+        workspace_root: PathBuf::from("."),
+        prompt: "hi".to_string(),
+        external_session_id: None,
+        model: None,
+        effort: None,
+        project_config_trusted: false,
+        after_tool: None,
+    };
+    let args = backend.build_args(&untrusted);
+    let max_turns_idx = args
+        .iter()
+        .position(|a| a == "--max-turns")
+        .expect("unrelated extra_arg kept");
+    let dash_dash_idx = args
+        .iter()
+        .position(|a| a == "--")
+        .expect("double dash kept");
+    let sources_idx = args
+        .iter()
+        .position(|a| a == "--setting-sources")
+        .expect("isolation --setting-sources added");
+    let strict_idx = args
+        .iter()
+        .position(|a| a == "--strict-mcp-config")
+        .expect("isolation --strict-mcp-config added");
+    assert!(
+        sources_idx < max_turns_idx && strict_idx < max_turns_idx && strict_idx < dash_dash_idx,
+        "isolation flags must come before extra_args and `--`: {args:?}"
+    );
+    assert_eq!(args.get(sources_idx + 1).map(String::as_str), Some("user"));
+    assert!(strict_idx > sources_idx, "{args:?}");
+    assert_eq!(
+        args.iter()
+            .filter(|a| a.starts_with("--setting-sources"))
+            .count(),
+        1,
+        "extra_args --setting-sources must be stripped: {args:?}"
+    );
+    assert!(
+        !args
+            .iter()
+            .any(|a| a.starts_with("--mcp-config") || a == "evil.json"),
+        "extra_args --mcp-config must be stripped: {args:?}"
+    );
+    assert!(
+        !args.iter().any(|a| {
+            a == "--settings"
+                || a.starts_with("--settings=")
+                || a == "evil-settings.json"
+                || a == "other-settings.json"
+        }),
+        "extra_args --settings must be stripped while restricted: {args:?}"
+    );
+
+    let trusted = BackendTurnRequest {
+        project_config_trusted: true,
+        ..untrusted
+    };
+    let trusted_args = backend.build_args(&trusted);
+    assert!(!trusted_args.iter().any(|a| a == "--strict-mcp-config"));
+    assert!(trusted_args.iter().any(|a| a == "project,local"));
+    assert!(trusted_args.iter().any(|a| a == "--settings"));
+    assert!(trusted_args.iter().any(|a| a == "evil-settings.json"));
+}
+
+#[tokio::test]
+async fn claude_tool_summary_redacts_secret_crossing_truncation_boundary() {
+    let secret = format!("sk-ant-{}", "m3".repeat(12));
+    let cmd = format!("{} {secret}", "a".repeat(110));
+    let line = serde_json::json!({
+        "type": "assistant",
+        "message": {
+            "content": [{
+                "type": "tool_use",
+                "id": "tu_1",
+                "name": "Bash",
+                "input": { "command": cmd }
+            }]
+        }
+    })
+    .to_string();
+    let result_line = r#"{"type":"result","subtype":"success","is_error":false}"#;
+
+    let (_child_stdin_read, app_stdin_write) = tokio::io::duplex(8192);
+    let (mut child_stdout_write, app_stdout_read) = tokio::io::duplex(8192);
+    tokio::spawn(async move {
+        child_stdout_write
+            .write_all(format!("{line}\n{result_line}\n").as_bytes())
+            .await
+            .expect("write");
+        let _ = child_stdout_write.shutdown().await;
+    });
+
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel(16);
+    let on_perm: zeal_agents::PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    run_stdio_protocol(
+        BufReader::new(app_stdout_read),
+        app_stdin_write,
+        "hi".to_string(),
+        ev_tx,
+        on_perm,
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("protocol ok");
+
+    let mut summary = None;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let BackendEvent::ToolCallStarted { input_summary, .. } = ev {
+            summary = Some(input_summary);
+        }
+    }
+    let summary = summary.expect("ToolCallStarted");
+    assert!(
+        !summary.contains(&secret) && !summary.contains("sk-ant-"),
+        "secret leaked in Claude tool summary: {summary}"
     );
 }
 
