@@ -1371,9 +1371,24 @@ async fn external_turn_taints(external: BackendKind) {
     for kind in [external, BackendKind::Echo] {
         registry.register(Arc::new(FakeExternalBackend { kind }));
     }
+    // ACP sessions start the configured agent instead of a registered backend. A
+    // missing program keeps the test from starting an agent installed on this machine.
+    let mut config = ZealConfig::default();
+    config.acp.default_agent = "missing".to_string();
+    config.acp.agents.insert(
+        "missing".to_string(),
+        zeal_core::config::AcpAgentEntry {
+            command: tmp
+                .path()
+                .join("no-such-agent")
+                .to_string_lossy()
+                .into_owned(),
+            ..Default::default()
+        },
+    );
     let engine = CoreEngine::with_shared_store(
         Arc::clone(&store),
-        ZealConfig::default(),
+        config,
         state_dir,
         registry,
         BackendKind::Echo,
@@ -1461,12 +1476,18 @@ async fn external_turn_taints(external: BackendKind) {
             |e| matches!(&e.event, ServerEvent::ContextTainted { source } if source == external.as_str()),
         )
         .expect("external turn must emit ContextTainted");
-    let delta_pos = external_events
+    let result_pos = external_events
         .iter()
-        .position(|e| matches!(&e.event, ServerEvent::TokenDelta { .. }))
-        .expect("external turn must emit TokenDelta");
+        .position(|e| match &e.event {
+            ServerEvent::TokenDelta { text } => {
+                external != BackendKind::Acp && text == "external reply"
+            }
+            ServerEvent::Error { .. } => external == BackendKind::Acp,
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("no result of the {external:?} turn: {external_events:?}"));
     assert!(
-        taint_pos < delta_pos,
+        taint_pos < result_pos,
         "ContextTainted must be stored before running the external backend"
     );
 
