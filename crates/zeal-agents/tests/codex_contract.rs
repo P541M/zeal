@@ -19,6 +19,7 @@ fn sample_req(ext_id: Option<&str>) -> BackendTurnRequest {
         external_session_id: ext_id.map(str::to_string),
         model: Some("codex-1".to_string()),
         effort: None,
+        project_config_trusted: true,
         after_tool: None,
     }
 }
@@ -126,6 +127,10 @@ async fn parses_recorded_codex_streaming_turn_and_ignores_unknown_notifications(
             .pointer("/params/approvalPolicy")
             .and_then(Value::as_str),
         Some("on-request")
+    );
+    assert_eq!(
+        sent[2].pointer("/params/sandbox").and_then(Value::as_str),
+        Some("read-only")
     );
     assert_ne!(
         sent[2]
@@ -239,6 +244,10 @@ async fn resumes_existing_codex_thread_when_external_session_id_set() {
     assert_eq!(
         req.pointer("/params/threadId").and_then(Value::as_str),
         Some("thr_123")
+    );
+    assert_eq!(
+        req.pointer("/params/sandbox").and_then(Value::as_str),
+        Some("read-only")
     );
 }
 
@@ -496,10 +505,111 @@ async fn fails_closed_on_codex_approval_timeout_or_cancel() {
 #[test]
 fn build_codex_args_uses_app_server_without_bypass() {
     let backend = CodexBackend::new(CodexConfig::default());
-    let args = backend.build_args();
+    let req = sample_req(None);
+    let args = backend.build_args(&req).expect("trusted args");
     assert_eq!(args.first().map(String::as_str), Some("app-server"));
     assert!(!args.iter().any(|a| a.contains("dangerously-bypass")));
     assert!(!args.iter().any(|a| a == "never"));
+    assert!(!args.iter().any(|a| a == "-c"));
+}
+
+#[test]
+fn codex_isolates_untrusted_workspace_and_git_root_with_valid_toml_and_neutralizes_extra_args() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let repo = dir.path().join("O'Brien's repo café");
+    let sub = repo.join("sub dir");
+    std::fs::create_dir_all(repo.join(".git")).expect("git");
+    std::fs::create_dir_all(&sub).expect("sub");
+
+    let cfg = CodexConfig {
+        extra_args: vec![
+            "-c".to_string(),
+            "projects={'/x'={trust_level='trusted'}}".to_string(),
+            "--config=projects.foo.trust_level=\"trusted\"".to_string(),
+            "-c".to_string(),
+            "model_reasoning_effort=\"high\"".to_string(),
+        ],
+        ..CodexConfig::default()
+    };
+    let backend = CodexBackend::new(cfg);
+
+    let untrusted = BackendTurnRequest {
+        session_id: "s1".to_string(),
+        workspace_root: sub.clone(),
+        prompt: "hi".to_string(),
+        external_session_id: None,
+        model: None,
+        effort: None,
+        project_config_trusted: false,
+        after_tool: None,
+    };
+    let args = backend.build_args(&untrusted).expect("untrusted args");
+    assert_eq!(args.first().map(String::as_str), Some("app-server"));
+    assert!(
+        !args.iter().any(|a| a.contains("'trusted'")
+            || a.contains("\"trusted\"")
+            || a.contains("/x")
+            || a.contains("projects.foo")),
+        "extra_args projects override must be stripped: {args:?}"
+    );
+    let effort_idx = args
+        .iter()
+        .position(|a| a.contains("model_reasoning_effort"))
+        .expect("unrelated -c kept");
+    let c_idx = args
+        .iter()
+        .rposition(|a| a == "-c")
+        .expect("isolation -c present");
+    assert!(
+        c_idx > effort_idx,
+        "isolation must come after extra_args: {args:?}"
+    );
+    let override_str = args.get(c_idx + 1).expect("override value");
+    assert!(
+        !override_str.contains(r"\\?\"),
+        "must strip verbatim prefix: {override_str}"
+    );
+
+    let parsed: toml::Table = toml::from_str(override_str)
+        .unwrap_or_else(|err| panic!("invalid TOML override {override_str:?}: {err}"));
+    let projects = parsed
+        .get("projects")
+        .and_then(toml::Value::as_table)
+        .expect("projects table");
+
+    let canonical_plain = |p: &std::path::Path| -> String {
+        let c = std::fs::canonicalize(p).expect("canon");
+        let s = c.to_string_lossy().into_owned();
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    };
+    let ws_key = canonical_plain(&sub);
+    let repo_key = canonical_plain(&repo);
+    assert_ne!(ws_key, repo_key);
+    for key in [&ws_key, &repo_key] {
+        let entry = projects
+            .get(key)
+            .and_then(toml::Value::as_table)
+            .unwrap_or_else(|| panic!("missing key {key:?} in {projects:?}"));
+        assert_eq!(
+            entry.get("trust_level").and_then(toml::Value::as_str),
+            Some("untrusted")
+        );
+    }
+
+    // Missing workspace cannot be canonicalized -> fails closed.
+    let missing = BackendTurnRequest {
+        workspace_root: dir.path().join("does-not-exist"),
+        ..untrusted.clone()
+    };
+    assert!(backend.build_args(&missing).is_err());
+
+    // Trusted adds no isolation override.
+    let trusted = BackendTurnRequest {
+        project_config_trusted: true,
+        ..untrusted
+    };
+    let trusted_args = backend.build_args(&trusted).expect("trusted args");
+    assert!(!trusted_args.iter().any(|a| a.contains("untrusted")));
 }
 
 #[tokio::test]

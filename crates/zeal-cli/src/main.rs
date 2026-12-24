@@ -486,7 +486,7 @@ async fn require_trust(conn: &mut ClientConnection, target: &SessionTarget) -> R
     let review = trust_command(conn, ClientCommand::GetWorkspaceTrust { workspace }).await?;
     if review.state.is_restricted() && target.autonomy_mode != Some(AutonomyMode::Plan) {
         bail!(
-            "the .zeal configuration of this workspace is not trusted ({:?}). Review it with \
+            "the project configuration of this workspace is not trusted ({:?}). Review it with \
              `zeal trust status`, or pass `--mode plan` to run read-only",
             review.state
         );

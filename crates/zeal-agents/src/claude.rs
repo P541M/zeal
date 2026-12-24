@@ -110,8 +110,34 @@ impl ClaudeCodeBackend {
             args.push(effort.to_string());
         }
 
-        for extra in &self.config.extra_args {
-            args.push(extra.clone());
+        if req.project_config_trusted {
+            for extra in &self.config.extra_args {
+                args.push(extra.clone());
+            }
+        } else {
+            let mut iter = self.config.extra_args.iter().peekable();
+            while let Some(arg) = iter.next() {
+                if arg == "--setting-sources" {
+                    let _ = iter.next();
+                    continue;
+                }
+                if arg.starts_with("--setting-sources=")
+                    || arg.starts_with("--mcp-config=")
+                    || arg == "--strict-mcp-config"
+                {
+                    continue;
+                }
+                if arg == "--mcp-config" {
+                    while iter.peek().is_some_and(|next| !next.starts_with('-')) {
+                        let _ = iter.next();
+                    }
+                    continue;
+                }
+                args.push(arg.clone());
+            }
+            args.push("--setting-sources".to_string());
+            args.push("user".to_string());
+            args.push("--strict-mcp-config".to_string());
         }
 
         args

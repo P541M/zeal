@@ -1404,6 +1404,7 @@ async fn run_single_turn(
         external_session_id: latest.external_session_id,
         model: latest.model,
         effort: None,
+        project_config_trusted: !trust.state.is_restricted(),
         after_tool: Some(after_tool),
     };
 

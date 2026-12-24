@@ -28,19 +28,21 @@ impl TrustReview {
     pub(crate) fn lines(&self, width: usize) -> Vec<Line<'static>> {
         let headline = match self.state {
             WorkspaceTrustState::Untrusted => {
-                "This repository has its own Zeal configuration. It stays inactive, and \
-                 agents stay read-only, until you trust it."
+                "This repository has project configuration (.zeal, .claude, .codex, or .mcp.json). \
+                 These files can run programs and approve tool calls without asking. They stay \
+                 inactive, and agents stay read-only, until you trust them."
             }
             WorkspaceTrustState::Changed => {
-                "The Zeal configuration of this repository changed since you trusted it. \
-                 Agents are read-only until you review it again."
+                "The project configuration (.zeal, .claude, .codex, or .mcp.json) changed since \
+                 you trusted it. These files can run programs and approve tool calls without \
+                 asking. Agents are read-only until you review it again."
             }
             WorkspaceTrustState::Invalid => {
-                "The Zeal configuration of this repository cannot be used. Agents are \
+                "The project configuration of this repository cannot be used. Agents are \
                  read-only until it is fixed."
             }
-            WorkspaceTrustState::Trusted => "You trust this configuration.",
-            WorkspaceTrustState::NotRequired => "This repository has no Zeal configuration.",
+            WorkspaceTrustState::Trusted => "You trust this project configuration.",
+            WorkspaceTrustState::NotRequired => "This repository has no project configuration.",
         };
         let bold = Style::default().add_modifier(Modifier::BOLD);
         let mut lines = Vec::new();
@@ -132,5 +134,47 @@ mod tests {
             escape_untrusted("x\u{1b}[2K\u{202e}y\u{200b}"),
             "x\\u{1b}[2K\\u{202e}y\\u{200b}"
         );
+    }
+
+    #[test]
+    fn review_text_names_external_files_and_warns_about_execution_and_approvals() {
+        let render = |state| {
+            let review = TrustReview {
+                workspace_root: "/repo".to_string(),
+                state,
+                bundle_sha256: Some("ab".repeat(32)),
+                files: vec![ProjectConfigFile {
+                    path: ".claude/settings.json".to_string(),
+                    content: "{}".to_string(),
+                }],
+                notices: Vec::new(),
+            };
+            review
+                .lines(200)
+                .into_iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        for state in [WorkspaceTrustState::Untrusted, WorkspaceTrustState::Changed] {
+            let text = render(state);
+            for expected in [
+                ".claude",
+                ".codex",
+                ".mcp.json",
+                "run programs",
+                "approve tool calls without asking",
+            ] {
+                assert!(
+                    text.contains(expected),
+                    "{state:?} missing {expected:?}:\n{text}"
+                );
+            }
+        }
+
+        let none = render(WorkspaceTrustState::NotRequired);
+        assert!(none.contains("no project configuration"), "{none}");
+        assert!(!none.contains("no Zeal configuration"), "{none}");
     }
 }

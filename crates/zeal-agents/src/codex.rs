@@ -57,13 +57,48 @@ impl CodexBackend {
     /// Builds the CLI argument vector for spawning `codex app-server`.
     ///
     /// Never passes bypass flags or `approvalPolicy: "never"`.
-    #[must_use]
-    pub fn build_args(&self) -> Vec<String> {
+    pub fn build_args(&self, req: &BackendTurnRequest) -> Result<Vec<String>, AgentError> {
         let mut args = vec!["app-server".to_string()];
-        for extra in &self.config.extra_args {
-            args.push(extra.clone());
+        if req.project_config_trusted {
+            for extra in &self.config.extra_args {
+                args.push(extra.clone());
+            }
+            return Ok(args);
         }
-        args
+
+        let mut iter = self.config.extra_args.iter().peekable();
+        while let Some(arg) = iter.next() {
+            if arg == "-c" || arg == "--config" {
+                if let Some(val) = iter.peek()
+                    && is_projects_override(val)
+                {
+                    let _ = iter.next();
+                    continue;
+                }
+                args.push(arg.clone());
+                if let Some(val) = iter.next() {
+                    args.push(val.clone());
+                }
+                continue;
+            }
+            if let Some(val) = arg
+                .strip_prefix("--config=")
+                .or_else(|| arg.strip_prefix("-c="))
+                .or_else(|| {
+                    arg.strip_prefix("-c")
+                        .filter(|rest| !rest.is_empty() && !rest.starts_with('-'))
+                })
+                && is_projects_override(val)
+            {
+                continue;
+            }
+            args.push(arg.clone());
+        }
+
+        let override_expr = build_untrusted_projects_override(&req.workspace_root)?;
+        args.push("-c".to_string());
+        args.push(override_expr);
+        Ok(args)
     }
 }
 
@@ -81,7 +116,7 @@ impl AgentBackend for CodexBackend {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
         Box::pin(async move {
-            let args = self.build_args();
+            let args = self.build_args(&req)?;
             let mut cmd = Command::new(&self.config.binary);
             cmd.args(&args)
                 .current_dir(&req.workspace_root)
@@ -245,12 +280,14 @@ where
                             "params": {
                                 "threadId": ext_id,
                                 "approvalPolicy": "on-request",
+                                "sandbox": "read-only",
                             }
                         })
                     } else {
                         let mut params = json!({
                             "cwd": req.workspace_root.to_string_lossy(),
                             "approvalPolicy": "on-request",
+                            "sandbox": "read-only",
                         });
                         if let Some(model) = req.model.as_deref().filter(|s| !s.is_empty()) {
                             params["model"] = json!(model);
@@ -689,4 +726,89 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     } else {
         collected
     }
+}
+
+fn is_projects_override(value: &str) -> bool {
+    let trimmed = value.trim_start();
+    let unquoted = trimmed.trim_start_matches(['"', '\'']);
+    unquoted.strip_prefix("projects").is_some_and(|rest| {
+        rest.starts_with(['=', '.', '"', '\'']) || rest.starts_with(char::is_whitespace)
+    })
+}
+
+fn build_untrusted_projects_override(
+    workspace_root: &std::path::Path,
+) -> Result<String, AgentError> {
+    let canonical_ws = std::fs::canonicalize(workspace_root).map_err(|err| {
+        AgentError::SpawnFailed(format!(
+            "cannot resolve workspace '{}' for Codex trust override: {err}",
+            workspace_root.display()
+        ))
+    })?;
+    let ws_str = canonical_plain_utf8(&canonical_ws)?;
+
+    let mut paths = vec![ws_str.clone()];
+    for dir in canonical_ws.ancestors() {
+        match std::fs::symlink_metadata(dir.join(".git")) {
+            Ok(_) => {
+                let root_str = canonical_plain_utf8(dir)?;
+                if root_str != ws_str {
+                    paths.push(root_str);
+                }
+                break;
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(err) => {
+                return Err(AgentError::SpawnFailed(format!(
+                    "cannot inspect enclosing git root for Codex trust override: {err}"
+                )));
+            }
+        }
+    }
+
+    let entries: Vec<String> = paths
+        .iter()
+        .map(|path| format!("{}={{trust_level='untrusted'}}", format_toml_key(path)))
+        .collect();
+    Ok(format!("projects={{{}}}", entries.join(",")))
+}
+
+fn canonical_plain_utf8(canonical: &std::path::Path) -> Result<String, AgentError> {
+    let s = canonical.to_str().ok_or_else(|| {
+        AgentError::SpawnFailed(
+            "workspace path is not valid UTF-8 and cannot be isolated in Codex".to_string(),
+        )
+    })?;
+    #[cfg(windows)]
+    let plain = s.strip_prefix(r"\\?\").unwrap_or(s);
+    #[cfg(not(windows))]
+    let plain = s;
+    Ok(plain.to_string())
+}
+
+fn format_toml_key(s: &str) -> String {
+    if !s.contains('\'') && !s.chars().any(char::is_control) {
+        return format!("'{s}'");
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '\u{08}' => out.push_str(r"\b"),
+            '\u{0c}' => out.push_str(r"\f"),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }

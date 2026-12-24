@@ -5,20 +5,26 @@ use crate::hooks::{HookSet, HookSource};
 use crate::permissions::{PolicyOverlay, strip_windows_verbatim_prefix};
 use crate::store::EventStore;
 use serde::Deserialize;
-use std::fs::{self, File};
+use std::fs::{self, File, Metadata};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use zeal_protocol::{AutonomyMode, ProjectConfigFile, ServerEvent, WorkspaceTrustState};
 use zeal_tools::sha256_hex;
 
-/// Largest accepted `.zeal/config.toml` or `.zeal/hooks.toml`.
+/// Largest accepted project configuration file.
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 
-/// Prefix of the bundle hash input, so the format can change without collisions.
-const BUNDLE_DOMAIN: &str = "zeal-trust-v1";
+/// Largest accepted combined size of all covered files in one bundle.
+const MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Repo-local files covered by trust, in hash order.
-const PROJECT_FILES: [&str; 2] = ["config.toml", "hooks.toml"];
+/// Maximum number of covered files in one bundle.
+const MAX_FILES: usize = 256;
+
+/// Maximum subdirectory depth when walking `.claude/commands`, `.claude/skills`, or `.codex/rules`.
+const MAX_WALK_DEPTH: usize = 16;
+
+/// Prefix of the bundle hash input, so the format can change without collisions.
+const BUNDLE_DOMAIN: &str = "zeal-trust-v2";
 
 /// Configuration a trusted repository contributes to a turn.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -51,6 +57,18 @@ impl WorkspaceTrust {
     /// Every problem results in a restricted state; this never fails open.
     #[must_use]
     pub fn evaluate(store: &EventStore, workspace_root: &str) -> Self {
+        Self::evaluate_in(store, workspace_root, dirs::home_dir().as_deref(), None)
+    }
+
+    /// Evaluates trust with explicit `home` (excluded from repository `.claude`/`.codex`)
+    /// and optional `ancestor_stop` boundary (for isolated tests).
+    #[must_use]
+    pub fn evaluate_in(
+        store: &EventStore,
+        workspace_root: &str,
+        home: Option<&Path>,
+        ancestor_stop: Option<&Path>,
+    ) -> Self {
         let root = Path::new(workspace_root);
         let mut trust = Self {
             workspace_root: workspace_root.to_string(),
@@ -61,7 +79,7 @@ impl WorkspaceTrust {
             notices: Vec::new(),
             key: None,
         };
-        let bundle = match read_bundle(root) {
+        let bundle = match read_bundle(root, home, ancestor_stop) {
             Ok(None) => return trust,
             Ok(Some(bundle)) => bundle,
             Err(reason) => {
@@ -110,7 +128,24 @@ impl WorkspaceTrust {
         workspace_root: &str,
         reviewed_sha256: &str,
     ) -> Result<Self, String> {
-        let current = Self::evaluate(store, workspace_root);
+        Self::grant_in(
+            store,
+            workspace_root,
+            reviewed_sha256,
+            dirs::home_dir().as_deref(),
+            None,
+        )
+    }
+
+    /// Grants trust using explicit `home` and `ancestor_stop` bounds.
+    pub fn grant_in(
+        store: &EventStore,
+        workspace_root: &str,
+        reviewed_sha256: &str,
+        home: Option<&Path>,
+        ancestor_stop: Option<&Path>,
+    ) -> Result<Self, String> {
+        let current = Self::evaluate_in(store, workspace_root, home, ancestor_stop);
         let (Some(key), Some(sha)) = (&current.key, &current.bundle_sha256) else {
             return Err(match current.state {
                 WorkspaceTrustState::Invalid => format!(
@@ -128,7 +163,12 @@ impl WorkspaceTrust {
         store
             .set_workspace_trust(key, workspace_root, Some(sha))
             .map_err(|err| err.to_string())?;
-        Ok(Self::evaluate(store, workspace_root))
+        Ok(Self::evaluate_in(
+            store,
+            workspace_root,
+            home,
+            ancestor_stop,
+        ))
     }
 
     /// Withdraws trust from the workspace.
@@ -181,26 +221,208 @@ pub fn workspace_key(root: &Path) -> Result<String, CoreError> {
         .map_err(|_| CoreError::InvalidData("workspace path is not valid Unicode".to_string()))
 }
 
-/// Raw project files, read exactly once.
+/// Raw project files, read once and sorted by workspace-relative `/` label.
 struct Bundle {
-    /// Contents in `PROJECT_FILES` order; `None` if the file does not exist.
-    files: [Option<String>; 2],
+    files: Vec<(String, String)>,
 }
 
-fn read_bundle(root: &Path) -> Result<Option<Bundle>, String> {
-    let mut files = [None, None];
-    for (slot, name) in files.iter_mut().zip(PROJECT_FILES) {
-        *slot = read_project_file(root, name)?;
+#[derive(Default)]
+struct BundleCollector {
+    files: Vec<(String, String)>,
+    total_bytes: u64,
+}
+
+impl BundleCollector {
+    fn push(&mut self, label: String, content: String) -> Result<(), String> {
+        if self.files.len() >= MAX_FILES {
+            return Err(format!(
+                "{label}: more than {MAX_FILES} project configuration files"
+            ));
+        }
+        let next_total = self.total_bytes.saturating_add(content.len() as u64);
+        if next_total > MAX_TOTAL_BYTES {
+            return Err(format!(
+                "{label}: project configuration exceeds {} MiB total",
+                MAX_TOTAL_BYTES / (1024 * 1024)
+            ));
+        }
+        self.total_bytes = next_total;
+        self.files.push((label, content));
+        Ok(())
     }
-    if files.iter().all(Option::is_none) {
+}
+
+#[derive(Clone, Copy)]
+enum FileMatch {
+    MarkdownExt,
+    SkillMd,
+    Any,
+}
+
+impl FileMatch {
+    fn matches(self, name: &str) -> bool {
+        let case_insensitive = cfg!(any(windows, target_os = "macos"));
+        match self {
+            Self::MarkdownExt => {
+                if case_insensitive {
+                    name.to_ascii_lowercase().ends_with(".md")
+                } else {
+                    name.ends_with(".md")
+                }
+            }
+            Self::SkillMd => {
+                if case_insensitive {
+                    name.eq_ignore_ascii_case("SKILL.md")
+                } else {
+                    name == "SKILL.md"
+                }
+            }
+            Self::Any => true,
+        }
+    }
+}
+
+fn read_bundle(
+    root: &Path,
+    home: Option<&Path>,
+    ancestor_stop: Option<&Path>,
+) -> Result<Option<Bundle>, String> {
+    match fs::symlink_metadata(root) {
+        Ok(_) => {}
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        Err(err) => return Err(format!("workspace: {err}")),
+    }
+
+    let real_root = fs::canonicalize(root).map_err(|err| format!("workspace: {err}"))?;
+    let real_home = home.and_then(|h| fs::canonicalize(h).ok());
+    let real_stop = ancestor_stop.and_then(|s| fs::canonicalize(s).ok());
+
+    let mut ancestors: Vec<(usize, PathBuf)> = Vec::new();
+    for (depth, dir) in real_root.ancestors().enumerate() {
+        if let Some(stop) = &real_stop
+            && !dir.starts_with(stop)
+        {
+            break;
+        }
+        ancestors.push((depth, dir.to_path_buf()));
+    }
+
+    let mut git_root_depth: Option<usize> = None;
+    for (depth, dir) in &ancestors {
+        match fs::symlink_metadata(dir.join(".git")) {
+            Ok(_) => {
+                git_root_depth = Some(*depth);
+                break;
+            }
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(err) => return Err(format!(".git: {err}")),
+        }
+    }
+    let max_repo_depth = git_root_depth.unwrap_or(0);
+
+    let mut collector = BundleCollector::default();
+
+    // Workspace-only Zeal configuration.
+    check_container_dir(&real_root, ".zeal", ".zeal")?;
+    for name in ["config.toml", "hooks.toml"] {
+        let rel = Path::new(".zeal").join(name);
+        let label = format!(".zeal/{name}");
+        if let Some(content) = read_contained_file(&real_root, &rel, &label)? {
+            collector.push(label, content)?;
+        }
+    }
+
+    // Workspace and enclosing Git repository ancestors for Claude Code and Codex.
+    for (depth, dir) in ancestors.iter().take(max_repo_depth + 1) {
+        if real_home.as_deref() == Some(dir.as_path()) {
+            continue;
+        }
+        let prefix = "../".repeat(*depth);
+        check_container_dir(dir, ".claude", &format!("{prefix}.claude"))?;
+        check_container_dir(dir, ".codex", &format!("{prefix}.codex"))?;
+
+        if *depth == 0 {
+            for name in ["settings.json", "settings.local.json"] {
+                let rel = Path::new(".claude").join(name);
+                let label = format!(".claude/{name}");
+                if let Some(content) = read_contained_file(dir, &rel, &label)? {
+                    collector.push(label, content)?;
+                }
+            }
+        }
+
+        walk_contained_dir(
+            &mut collector,
+            dir,
+            &Path::new(".claude").join("commands"),
+            &format!("{prefix}.claude/commands"),
+            FileMatch::MarkdownExt,
+        )?;
+        walk_contained_dir(
+            &mut collector,
+            dir,
+            &Path::new(".claude").join("skills"),
+            &format!("{prefix}.claude/skills"),
+            FileMatch::SkillMd,
+        )?;
+
+        for name in ["config.toml", "hooks.json"] {
+            let rel = Path::new(".codex").join(name);
+            let label = format!("{prefix}.codex/{name}");
+            if let Some(content) = read_contained_file(dir, &rel, &label)? {
+                collector.push(label, content)?;
+            }
+        }
+        walk_contained_dir(
+            &mut collector,
+            dir,
+            &Path::new(".codex").join("rules"),
+            &format!("{prefix}.codex/rules"),
+            FileMatch::Any,
+        )?;
+    }
+
+    // `.mcp.json` in the workspace and every parent up to the filesystem root.
+    for (depth, dir) in &ancestors {
+        let prefix = "../".repeat(*depth);
+        let label = format!("{prefix}.mcp.json");
+        if let Some(content) = read_contained_file(dir, Path::new(".mcp.json"), &label)? {
+            collector.push(label, content)?;
+        }
+    }
+
+    if collector.files.is_empty() {
         return Ok(None);
     }
-    Ok(Some(Bundle { files }))
+    collector.files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(Some(Bundle {
+        files: collector.files,
+    }))
 }
 
-fn read_project_file(root: &Path, name: &str) -> Result<Option<String>, String> {
-    let path = root.join(".zeal").join(name);
-    let label = format!(".zeal/{name}");
+fn check_container_dir(base_dir: &Path, dir_name: &str, label: &str) -> Result<(), String> {
+    let path = base_dir.join(dir_name);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let real = fs::canonicalize(&path).map_err(|err| format!("{label}: {err}"))?;
+            if !real.starts_with(base_dir) {
+                return Err(format!("{label}: resolves outside the workspace"));
+            }
+            Ok(())
+        }
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(()),
+        Err(err) => Err(format!("{label}: {err}")),
+    }
+}
+
+fn read_contained_file(
+    base_dir: &Path,
+    rel_path: &Path,
+    label: &str,
+) -> Result<Option<String>, String> {
+    let path = base_dir.join(rel_path);
     match fs::symlink_metadata(&path) {
         Ok(_) => {}
         Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
@@ -208,14 +430,85 @@ fn read_project_file(root: &Path, name: &str) -> Result<Option<String>, String> 
         }
         Err(err) => return Err(format!("{label}: {err}")),
     }
-    let (real_root, real): (PathBuf, PathBuf) = fs::canonicalize(root)
-        .and_then(|r| Ok((r, fs::canonicalize(&path)?)))
-        .map_err(|err| format!("{label}: {err}"))?;
-    if !real.starts_with(&real_root) {
+    let real = fs::canonicalize(&path).map_err(|err| format!("{label}: {err}"))?;
+    if !real.starts_with(base_dir) {
         return Err(format!("{label}: resolves outside the workspace"));
     }
+    read_bounded_utf8(&real, label).map(Some)
+}
+
+fn walk_contained_dir(
+    collector: &mut BundleCollector,
+    base_dir: &Path,
+    rel_dir: &Path,
+    label_prefix: &str,
+    matcher: FileMatch,
+) -> Result<(), String> {
+    let dir_path = base_dir.join(rel_dir);
+    match fs::symlink_metadata(&dir_path) {
+        Ok(meta) => {
+            if is_link(&meta) {
+                return Err(format!("{label_prefix}: links are not allowed"));
+            }
+            if !meta.is_dir() {
+                return Err(format!("{label_prefix}: expected a directory"));
+            }
+        }
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(());
+        }
+        Err(err) => return Err(format!("{label_prefix}: {err}")),
+    }
+    let real_dir = fs::canonicalize(&dir_path).map_err(|err| format!("{label_prefix}: {err}"))?;
+    if !real_dir.starts_with(base_dir) {
+        return Err(format!("{label_prefix}: resolves outside the workspace"));
+    }
+    walk_recursive(collector, &real_dir, label_prefix, matcher, 0)
+}
+
+fn walk_recursive(
+    collector: &mut BundleCollector,
+    cur_dir: &Path,
+    label_prefix: &str,
+    matcher: FileMatch,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_WALK_DEPTH {
+        return Err(format!(
+            "{label_prefix}: directory nesting exceeds {MAX_WALK_DEPTH} levels"
+        ));
+    }
+    let read_dir = fs::read_dir(cur_dir).map_err(|err| format!("{label_prefix}: {err}"))?;
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in read_dir {
+        let entry = entry.map_err(|err| format!("{label_prefix}: {err}"))?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| format!("{label_prefix}: entry name is not valid Unicode"))?;
+        entries.push((name, entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, path) in entries {
+        let entry_label = format!("{label_prefix}/{name}");
+        let meta = fs::symlink_metadata(&path).map_err(|err| format!("{entry_label}: {err}"))?;
+        if is_link(&meta) {
+            return Err(format!("{entry_label}: links are not allowed"));
+        }
+        if meta.is_dir() {
+            walk_recursive(collector, &path, &entry_label, matcher, depth + 1)?;
+        } else if meta.is_file() && matcher.matches(&name) {
+            let content = read_bounded_utf8(&path, &entry_label)?;
+            collector.push(entry_label, content)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_bounded_utf8(path: &Path, label: &str) -> Result<String, String> {
     let mut bytes = Vec::new();
-    File::open(&real)
+    File::open(path)
         .and_then(|file| file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes))
         .map_err(|err| format!("{label}: {err}"))?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
@@ -224,42 +517,51 @@ fn read_project_file(root: &Path, name: &str) -> Result<Option<String>, String> 
             MAX_FILE_BYTES / 1024
         ));
     }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| format!("{label}: not valid UTF-8"))
+    String::from_utf8(bytes).map_err(|_| format!("{label}: not valid UTF-8"))
+}
+
+#[cfg(windows)]
+fn is_link(meta: &Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_link(meta: &Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 
 impl Bundle {
     fn sha256(&self) -> String {
         let mut input = BUNDLE_DOMAIN.to_string();
-        for (name, file) in PROJECT_FILES.iter().zip(&self.files) {
-            // An absent file and an empty file must not hash alike.
-            let digest = match file {
-                Some(content) => sha256_hex(content.as_bytes()),
-                None => "absent".to_string(),
-            };
-            input.push_str(&format!("\n{name}={digest}"));
+        for (label, content) in &self.files {
+            let digest = sha256_hex(content.as_bytes());
+            input.push_str(&format!("\n{}:{label}={digest}", label.len()));
         }
         sha256_hex(input.as_bytes())
     }
 
     fn files_for_review(&self) -> Vec<ProjectConfigFile> {
-        PROJECT_FILES
+        self.files
             .iter()
-            .zip(&self.files)
-            .filter_map(|(name, file)| {
-                file.as_ref().map(|content| ProjectConfigFile {
-                    path: format!(".zeal/{name}"),
-                    content: content.clone(),
-                })
+            .map(|(path, content)| ProjectConfigFile {
+                path: path.clone(),
+                content: content.clone(),
             })
             .collect()
     }
 
+    fn get(&self, label: &str) -> Option<&str> {
+        self.files
+            .iter()
+            .find(|(path, _)| path == label)
+            .map(|(_, content)| content.as_str())
+    }
+
     fn parse(&self) -> Result<(ProjectPolicy, Vec<String>), String> {
-        let [config, hooks] = &self.files;
         let mut notices = Vec::new();
-        let overlay = match config {
+        let overlay = match self.get(".zeal/config.toml") {
             Some(text) => {
                 let raw: RawProjectConfig =
                     toml::from_str(text).map_err(|err| format!(".zeal/config.toml: {err}"))?;
@@ -272,7 +574,7 @@ impl Bundle {
             }
             None => PolicyOverlay::default(),
         };
-        let hooks = match hooks {
+        let hooks = match self.get(".zeal/hooks.toml") {
             Some(text) => HookSet::parse(text, HookSource::Project)
                 .map_err(|err| format!(".zeal/hooks.toml: {err}"))?,
             None => HookSet::default(),

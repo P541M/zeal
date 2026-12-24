@@ -59,6 +59,9 @@ pub struct BackendTurnRequest {
     pub external_session_id: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// `true` when the workspace has no covered project configuration or the user
+    /// has trusted its current content (D19).
+    pub project_config_trusted: bool,
     /// Called after each successful tool call by backends that run tools themselves.
     /// External CLIs ignore it.
     pub after_tool: Option<ToolResultCallback>,

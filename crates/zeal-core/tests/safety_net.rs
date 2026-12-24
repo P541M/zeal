@@ -44,6 +44,7 @@ struct FakeAgent {
     kind: BackendKind,
     turns: Mutex<VecDeque<Vec<Step>>>,
     calls: Arc<Mutex<Vec<Call>>>,
+    trusted_flags: Arc<Mutex<Vec<bool>>>,
 }
 
 impl AgentBackend for FakeAgent {
@@ -64,6 +65,10 @@ impl AgentBackend for FakeAgent {
                 .lock()
                 .expect("lock")
                 .push((req.prompt, req.external_session_id));
+            self.trusted_flags
+                .lock()
+                .expect("lock")
+                .push(req.project_config_trusted);
             let steps = self
                 .turns
                 .lock()
@@ -141,6 +146,7 @@ struct Harness {
     rx: broadcast::Receiver<EventEnvelope>,
     session_id: String,
     calls: Arc<Mutex<Vec<Call>>>,
+    trusted_flags: Arc<Mutex<Vec<bool>>>,
 }
 
 impl Harness {
@@ -162,11 +168,13 @@ impl Harness {
         let state = dir.path().join("state");
         let store = Arc::new(EventStore::open(&state.join("zeal.db")).expect("store"));
         let calls = Arc::new(Mutex::new(Vec::new()));
+        let trusted_flags = Arc::new(Mutex::new(Vec::new()));
         let mut registry = BackendRegistry::new();
         registry.register(Arc::new(FakeAgent {
             kind,
             turns: Mutex::new(turns.into()),
             calls: Arc::clone(&calls),
+            trusted_flags: Arc::clone(&trusted_flags),
         }));
         let engine = Arc::new(
             CoreEngine::with_shared_store(store, config, state, registry, kind)
@@ -200,6 +208,7 @@ impl Harness {
             rx,
             session_id,
             calls,
+            trusted_flags,
         }
     }
 
@@ -984,4 +993,32 @@ async fn cancelling_during_the_gate_ends_the_turn_and_unregisters_the_hook() {
     assert_eq!(h.calls.lock().expect("lock").len(), 1);
     let exited = tokio::time::timeout(limit, exited_rx.recv()).await;
     assert_eq!(exited.expect("the hook was not unregistered"), Some(pid));
+}
+
+#[tokio::test]
+async fn backend_receives_project_config_trusted_flag_for_each_trust_state() {
+    let mut h = Harness::new(
+        BackendKind::Claude,
+        AutonomyMode::Yolo,
+        vec![Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+    )
+    .await;
+
+    // 1. No covered files -> trusted = true.
+    h.turn("clean").await;
+
+    // 2. Untrusted external CLI file -> trusted = false.
+    h.write(".claude/settings.json", "{}");
+    h.turn("untrusted").await;
+
+    // 3. Granted -> trusted = true.
+    h.trust().await;
+    h.turn("trusted").await;
+
+    // 4. Changed -> trusted = false.
+    h.write(".claude/settings.json", "{\"hooks\":{}}");
+    h.turn("changed").await;
+
+    let flags = h.trusted_flags.lock().expect("lock").clone();
+    assert_eq!(flags, [true, false, true, false]);
 }

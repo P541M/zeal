@@ -235,3 +235,390 @@ fn config_reached_through_a_junction_out_of_the_workspace_is_invalid() {
     assert!(status.success());
     assert_eq!(fx.evaluate().state, WorkspaceTrustState::Invalid);
 }
+
+fn write_rel(base: &Path, rel: &str, content: impl AsRef<[u8]>) {
+    let path = base.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("mkdir");
+    }
+    fs::write(path, content).expect("write");
+}
+
+#[test]
+fn each_external_cli_file_requires_trust_and_detects_edits_and_additions() {
+    let covered = [
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".claude/commands/deploy.md",
+        ".claude/skills/review/SKILL.md",
+        ".codex/config.toml",
+        ".codex/hooks.json",
+        ".codex/rules/allow.rules",
+        ".mcp.json",
+    ];
+    for rel in covered {
+        let dir = TempDir::new().expect("tempdir");
+        let home = dir.path().join("home");
+        let ws = dir.path().join("repo");
+        fs::create_dir_all(&home).expect("home");
+        fs::create_dir_all(&ws).expect("ws");
+        let store = EventStore::open(&dir.path().join("zeal.db")).expect("store");
+
+        write_rel(&ws, rel, "initial content");
+        let trust = WorkspaceTrust::evaluate_in(
+            &store,
+            &ws.to_string_lossy(),
+            Some(&home),
+            Some(dir.path()),
+        );
+        assert_eq!(trust.state, WorkspaceTrustState::Untrusted, "{rel}");
+        assert!(
+            trust.files.iter().any(|f| f.path == rel),
+            "{rel} not listed: {:?}",
+            trust.files
+        );
+
+        let sha = trust.bundle_sha256.expect("sha");
+        let granted = WorkspaceTrust::grant_in(
+            &store,
+            &ws.to_string_lossy(),
+            &sha,
+            Some(&home),
+            Some(dir.path()),
+        )
+        .expect("grant");
+        assert_eq!(granted.state, WorkspaceTrustState::Trusted, "{rel}");
+
+        // Any changed byte makes it Changed.
+        write_rel(&ws, rel, "initial content!");
+        let changed = WorkspaceTrust::evaluate_in(
+            &store,
+            &ws.to_string_lossy(),
+            Some(&home),
+            Some(dir.path()),
+        );
+        assert_eq!(changed.state, WorkspaceTrustState::Changed, "{rel}");
+
+        // Restoring returns to Trusted.
+        write_rel(&ws, rel, "initial content");
+        assert_eq!(
+            WorkspaceTrust::evaluate_in(
+                &store,
+                &ws.to_string_lossy(),
+                Some(&home),
+                Some(dir.path()),
+            )
+            .state,
+            WorkspaceTrustState::Trusted,
+            "{rel}"
+        );
+
+        // Adding another covered file makes it Changed.
+        let extra = if rel == ".mcp.json" {
+            ".codex/config.toml"
+        } else {
+            ".mcp.json"
+        };
+        write_rel(&ws, extra, "extra");
+        assert_eq!(
+            WorkspaceTrust::evaluate_in(
+                &store,
+                &ws.to_string_lossy(),
+                Some(&home),
+                Some(dir.path()),
+            )
+            .state,
+            WorkspaceTrustState::Changed,
+            "adding {extra} alongside {rel}"
+        );
+
+        // Grant with both, then delete the extra -> Changed.
+        let sha2 = WorkspaceTrust::evaluate_in(
+            &store,
+            &ws.to_string_lossy(),
+            Some(&home),
+            Some(dir.path()),
+        )
+        .bundle_sha256
+        .expect("sha2");
+        WorkspaceTrust::grant_in(
+            &store,
+            &ws.to_string_lossy(),
+            &sha2,
+            Some(&home),
+            Some(dir.path()),
+        )
+        .expect("grant2");
+        fs::remove_file(ws.join(extra)).expect("remove extra");
+        assert_eq!(
+            WorkspaceTrust::evaluate_in(
+                &store,
+                &ws.to_string_lossy(),
+                Some(&home),
+                Some(dir.path()),
+            )
+            .state,
+            WorkspaceTrustState::Changed,
+            "deleting {extra} alongside {rel}"
+        );
+    }
+}
+
+#[test]
+fn parent_lookup_respects_git_root_and_ignores_home_directories() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = EventStore::open(&dir.path().join("zeal.db")).expect("store");
+
+    // Layout: <dir>/above / repo (.git) / sub / ws
+    let above = dir.path().join("above");
+    let repo = above.join("repo");
+    let ws = repo.join("sub").join("ws");
+    fs::create_dir_all(repo.join(".git")).expect("git");
+    fs::create_dir_all(&ws).expect("ws");
+
+    // Files above the Git root: .claude/commands and .codex are NOT covered, .mcp.json IS.
+    write_rel(&above, ".claude/commands/outside.md", "outside");
+    write_rel(&above, ".codex/config.toml", "outside");
+    assert_eq!(
+        WorkspaceTrust::evaluate_in(&store, &ws.to_string_lossy(), None, Some(dir.path())).state,
+        WorkspaceTrustState::NotRequired
+    );
+
+    write_rel(&above, ".mcp.json", "{}");
+    let with_mcp =
+        WorkspaceTrust::evaluate_in(&store, &ws.to_string_lossy(), None, Some(dir.path()));
+    assert_eq!(with_mcp.state, WorkspaceTrustState::Untrusted);
+    assert_eq!(
+        with_mcp
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect::<Vec<_>>(),
+        ["../../../.mcp.json"]
+    );
+    fs::remove_file(above.join(".mcp.json")).expect("rm mcp");
+
+    // Files between ws and Git root ARE covered.
+    write_rel(&repo, ".claude/commands/in-repo.md", "cmd");
+    write_rel(&repo, ".codex/config.toml", "cfg");
+    let in_repo =
+        WorkspaceTrust::evaluate_in(&store, &ws.to_string_lossy(), None, Some(dir.path()));
+    assert_eq!(in_repo.state, WorkspaceTrustState::Untrusted);
+    let paths: Vec<&str> = in_repo.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(
+        paths.contains(&"../../.claude/commands/in-repo.md"),
+        "{paths:?}"
+    );
+    assert!(paths.contains(&"../../.codex/config.toml"), "{paths:?}");
+
+    // Without an enclosing Git root, parent .claude/.codex are NOT covered.
+    let no_git_parent = dir.path().join("nogit");
+    let no_git_ws = no_git_parent.join("child");
+    fs::create_dir_all(&no_git_ws).expect("nogit ws");
+    write_rel(&no_git_parent, ".claude/commands/p.md", "p");
+    write_rel(&no_git_parent, ".codex/config.toml", "p");
+    assert_eq!(
+        WorkspaceTrust::evaluate_in(&store, &no_git_ws.to_string_lossy(), None, Some(dir.path()))
+            .state,
+        WorkspaceTrustState::NotRequired
+    );
+
+    // Home directory's .claude and .codex are never repository content, even if ws == home or below home.
+    let home = dir.path().join("fake_home");
+    let under_home = home.join("proj");
+    fs::create_dir_all(home.join(".git")).expect("home git");
+    fs::create_dir_all(&under_home).expect("under_home");
+    write_rel(&home, ".claude/settings.json", "{}");
+    write_rel(&home, ".claude/commands/h.md", "h");
+    write_rel(&home, ".codex/config.toml", "h");
+    assert_eq!(
+        WorkspaceTrust::evaluate_in(
+            &store,
+            &home.to_string_lossy(),
+            Some(&home),
+            Some(dir.path()),
+        )
+        .state,
+        WorkspaceTrustState::NotRequired
+    );
+    assert_eq!(
+        WorkspaceTrust::evaluate_in(
+            &store,
+            &under_home.to_string_lossy(),
+            Some(&home),
+            Some(dir.path()),
+        )
+        .state,
+        WorkspaceTrustState::NotRequired
+    );
+}
+
+#[test]
+fn external_file_limits_and_malformed_content_rules() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = EventStore::open(&dir.path().join("zeal.db")).expect("store");
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).expect("home");
+
+    // Malformed external content is still Untrusted and grantable.
+    let malformed_ws = dir.path().join("malformed");
+    fs::create_dir_all(&malformed_ws).expect("ws");
+    write_rel(&malformed_ws, ".claude/settings.json", "{{{ not json");
+    write_rel(&malformed_ws, ".codex/config.toml", "=== not toml");
+    let eval = WorkspaceTrust::evaluate_in(
+        &store,
+        &malformed_ws.to_string_lossy(),
+        Some(&home),
+        Some(dir.path()),
+    );
+    assert_eq!(eval.state, WorkspaceTrustState::Untrusted);
+    let sha = eval.bundle_sha256.expect("sha");
+    let granted = WorkspaceTrust::grant_in(
+        &store,
+        &malformed_ws.to_string_lossy(),
+        &sha,
+        Some(&home),
+        Some(dir.path()),
+    )
+    .expect("malformed external files must be grantable");
+    assert_eq!(granted.state, WorkspaceTrustState::Trusted);
+
+    // Oversized external file -> Invalid.
+    let big_ws = dir.path().join("big");
+    write_rel(&big_ws, ".mcp.json", vec![b' '; 256 * 1024 + 1]);
+    assert_eq!(
+        WorkspaceTrust::evaluate_in(
+            &store,
+            &big_ws.to_string_lossy(),
+            Some(&home),
+            Some(dir.path()),
+        )
+        .state,
+        WorkspaceTrustState::Invalid
+    );
+
+    // Non-UTF-8 external file -> Invalid.
+    let bin_ws = dir.path().join("bin");
+    write_rel(&bin_ws, ".codex/rules/bad.rules", vec![0xff, 0xfe]);
+    assert_eq!(
+        WorkspaceTrust::evaluate_in(
+            &store,
+            &bin_ws.to_string_lossy(),
+            Some(&home),
+            Some(dir.path()),
+        )
+        .state,
+        WorkspaceTrustState::Invalid
+    );
+
+    // Too many files (> 256) -> Invalid.
+    let many_ws = dir.path().join("many");
+    for i in 0..257 {
+        write_rel(&many_ws, &format!(".claude/commands/c{i:03}.md"), "x");
+    }
+    assert_eq!(
+        WorkspaceTrust::evaluate_in(
+            &store,
+            &many_ws.to_string_lossy(),
+            Some(&home),
+            Some(dir.path()),
+        )
+        .state,
+        WorkspaceTrustState::Invalid
+    );
+
+    // Too many total bytes (> 4 MiB) -> Invalid (20 files * 220 KiB > 4 MiB, each < 256 KiB).
+    let total_ws = dir.path().join("total");
+    let chunk = vec![b'a'; 220 * 1024];
+    for i in 0..20 {
+        write_rel(&total_ws, &format!(".claude/commands/b{i:02}.md"), &chunk);
+    }
+    assert_eq!(
+        WorkspaceTrust::evaluate_in(
+            &store,
+            &total_ws.to_string_lossy(),
+            Some(&home),
+            Some(dir.path()),
+        )
+        .state,
+        WorkspaceTrustState::Invalid
+    );
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn case_insensitive_external_paths_are_matched_without_lowercasing_labels() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = EventStore::open(&dir.path().join("zeal.db")).expect("store");
+    let home = dir.path().join("home");
+    let ws = dir.path().join("case_ws");
+    fs::create_dir_all(&home).expect("home");
+    fs::create_dir_all(&ws).expect("ws");
+
+    write_rel(&ws, ".CLAUDE/Commands/Deploy.MD", "cmd");
+    write_rel(&ws, ".CLAUDE/Skills/Lint/skill.md", "skill");
+    let eval =
+        WorkspaceTrust::evaluate_in(&store, &ws.to_string_lossy(), Some(&home), Some(dir.path()));
+    assert_eq!(eval.state, WorkspaceTrustState::Untrusted);
+    let paths: Vec<&str> = eval.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(paths.contains(&".claude/commands/Deploy.MD"), "{paths:?}");
+    assert!(paths.contains(&".claude/skills/Lint/skill.md"), "{paths:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn external_links_and_junction_loops_are_invalid_and_never_followed() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = EventStore::open(&dir.path().join("zeal.db")).expect("store");
+    let home = dir.path().join("home");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&home).expect("home");
+    fs::create_dir_all(&outside).expect("outside");
+    write_rel(&outside, "settings.json", "{}");
+    write_rel(&outside, "evil.md", "evil");
+
+    // Junction on .claude pointing outside -> Invalid.
+    let ws1 = dir.path().join("ws1");
+    fs::create_dir_all(&ws1).expect("ws1");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(ws1.join(".claude"))
+        .arg(&outside)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .expect("mklink");
+    assert!(status.success());
+    assert_eq!(
+        WorkspaceTrust::evaluate_in(
+            &store,
+            &ws1.to_string_lossy(),
+            Some(&home),
+            Some(dir.path())
+        )
+        .state,
+        WorkspaceTrustState::Invalid
+    );
+
+    // Self-looping junction inside .claude/commands -> Invalid, never loops.
+    let ws2 = dir.path().join("ws2");
+    let cmds = ws2.join(".claude").join("commands");
+    fs::create_dir_all(&cmds).expect("cmds");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(cmds.join("loop"))
+        .arg(&cmds)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .expect("mklink");
+    assert!(status.success());
+    assert_eq!(
+        WorkspaceTrust::evaluate_in(
+            &store,
+            &ws2.to_string_lossy(),
+            Some(&home),
+            Some(dir.path())
+        )
+        .state,
+        WorkspaceTrustState::Invalid
+    );
+}

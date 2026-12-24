@@ -766,6 +766,7 @@ async fn native_agent_merges_consecutive_user_messages_and_aborts_sequential_bat
             external_session_id: None,
             model: None,
             effort: None,
+            project_config_trusted: true,
             after_tool: None,
         },
         ev_tx,

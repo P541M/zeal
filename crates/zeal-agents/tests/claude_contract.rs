@@ -309,6 +309,7 @@ fn build_claude_args_never_uses_bypass_and_scrubs_zeal_env() {
         external_session_id: Some("claude-prev-99".to_string()),
         model: Some("sonnet".to_string()),
         effort: Some("high".to_string()),
+        project_config_trusted: true,
         after_tool: None,
     };
 
@@ -344,6 +345,8 @@ fn build_claude_args_never_uses_bypass_and_scrubs_zeal_env() {
             "forbidden arg `{forbidden}` found in {args:?}"
         );
     }
+    assert!(!args.iter().any(|a| a == "--setting-sources"));
+    assert!(!args.iter().any(|a| a == "--strict-mcp-config"));
 
     let env_vars = vec![
         ("PATH".to_string(), "C:\\bin".to_string()),
@@ -359,6 +362,72 @@ fn build_claude_args_never_uses_bypass_and_scrubs_zeal_env() {
             .iter()
             .any(|(k, _)| k.to_ascii_uppercase().starts_with("ZEAL_"))
     );
+}
+
+#[test]
+fn claude_isolates_untrusted_project_config_and_neutralizes_extra_args() {
+    let cfg = ClaudeCodeConfig {
+        extra_args: vec![
+            "--setting-sources".to_string(),
+            "project,local".to_string(),
+            "--setting-sources=project".to_string(),
+            "--mcp-config".to_string(),
+            "evil.json".to_string(),
+            "--mcp-config=other.json".to_string(),
+            "--max-turns".to_string(),
+            "5".to_string(),
+        ],
+        ..ClaudeCodeConfig::default()
+    };
+    let backend = ClaudeCodeBackend::new(cfg);
+
+    let untrusted = BackendTurnRequest {
+        session_id: "s1".to_string(),
+        workspace_root: PathBuf::from("."),
+        prompt: "hi".to_string(),
+        external_session_id: None,
+        model: None,
+        effort: None,
+        project_config_trusted: false,
+        after_tool: None,
+    };
+    let args = backend.build_args(&untrusted);
+    let max_turns_idx = args
+        .iter()
+        .position(|a| a == "--max-turns")
+        .expect("unrelated extra_arg kept");
+    let sources_idx = args
+        .iter()
+        .position(|a| a == "--setting-sources")
+        .expect("isolation --setting-sources added");
+    let strict_idx = args
+        .iter()
+        .position(|a| a == "--strict-mcp-config")
+        .expect("isolation --strict-mcp-config added");
+    assert!(sources_idx > max_turns_idx, "{args:?}");
+    assert_eq!(args.get(sources_idx + 1).map(String::as_str), Some("user"));
+    assert!(strict_idx > sources_idx, "{args:?}");
+    assert_eq!(
+        args.iter()
+            .filter(|a| a.starts_with("--setting-sources"))
+            .count(),
+        1,
+        "extra_args --setting-sources must be stripped: {args:?}"
+    );
+    assert!(
+        !args
+            .iter()
+            .any(|a| a.starts_with("--mcp-config") || a == "evil.json"),
+        "extra_args --mcp-config must be stripped: {args:?}"
+    );
+
+    let trusted = BackendTurnRequest {
+        project_config_trusted: true,
+        ..untrusted
+    };
+    let trusted_args = backend.build_args(&trusted);
+    assert!(!trusted_args.iter().any(|a| a == "--strict-mcp-config"));
+    assert!(trusted_args.iter().any(|a| a == "project,local"));
 }
 
 #[tokio::test]
