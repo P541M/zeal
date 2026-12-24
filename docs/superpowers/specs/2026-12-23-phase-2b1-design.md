@@ -45,7 +45,7 @@ Later slices: compaction, FTS5 memory, usage ledger (2B-2); MCP client, plugins,
 
 ### 4.2 Diagnostics after an edit
 - Zeal sends the new text (`didOpen` or `didChange`, then `didSave`) and waits at most `wait_ms` (default 800, maximum 5,000) for diagnostics of that version, plus 150 ms of quiet, because servers publish in stages.
-- **Confirmation:** `rust-analyzer` publishes nothing after an edit that changes no results. Zeal therefore also sends `textDocument/diagnostic` if the server supports it, and counts the answer as confirmation. Answers count only once the server reports that it has loaded. A running `cargo check` is awaited within the same limits.
+- **Confirmation:** `rust-analyzer` publishes nothing after an edit that changes no results. Zeal therefore also sends `textDocument/diagnostic` if the server supports it, and counts the answer as confirmation. Answers count only once the server reports that it has loaded, errors in an answer count like published ones, and a request the server cancels is repeated. A running `cargo check` is awaited within the same limits.
 - Reported are errors and warnings that were not there before, in any workspace file, compared by severity, code, and message without line numbers. At most 20 entries and 4,000 characters, errors first, redacted.
 - **The result of the edit never becomes an error.** One line states what happened:
 
@@ -56,8 +56,9 @@ Later slices: compaction, FTS5 memory, usage ledger (2B-2); MCP client, plugins,
 | No answer in time | `[diagnostics] rust: no result yet` |
 | Not installed, blocked, or failed | The reason, once per turn |
 
-- **Before the turn ends**, if it edited files, Zeal waits up to `final_wait_ms` (default 3,000, maximum 30,000). Errors the agent has not seen are sent back as the next prompt, at most once per turn, before the `on_stop` hooks run. It is recorded as `VerificationFailed` with the hook name `language-server`, so the protocol does not change.
-- A project whose server is still loading at that point ends the turn without diagnostics. To enforce a check, use an `on_stop` hook.
+- **Before the turn ends**, if it edited files, Zeal waits up to `final_wait_ms` (default 15,000, maximum 30,000). Errors the agent has not seen are sent back as the next prompt, at most once per turn, before the `on_stop` hooks run. It is recorded as `VerificationFailed` with the hook name `language-server`, so the protocol does not change.
+- The wait ends as soon as every edited file is confirmed. The default covers the first load: measured in this order, an error made while the server loads came back after 5 to 6 s in a small crate and after 10 s in this repository.
+- A project whose server is still loading after that ends the turn without diagnostics. To enforce a check, use an `on_stop` hook.
 
 ### 4.3 Which program is started
 - Built in: `rust-analyzer`. The user can change it or add servers for other languages in the global `config.toml`, a trusted project in `.zeal/config.toml`: `[lsp.servers.<name>]` with `command`, `extensions`, `language_id`.
@@ -69,12 +70,13 @@ Language servers can run code from the repository. `rust-analyzer` runs build sc
 | Workspace | Behaviour |
 | :--- | :--- |
 | Untrusted, changed, or invalid configuration | No server starts, and running ones stop. Agents are read-only there anyway. The symbol index works |
-| Everything else, by default (**static profile**) | Only the server named `rust` starts, with build scripts, procedural macros, `cargo check`, and automatic reload off, and only for the `Cargo.toml` in the workspace root. The analyzer still reports syntax errors and type mismatches, but not unresolved names, methods, or imports |
+| Everything else, by default (**static profile**) | Only the server named `rust` starts, with build scripts, procedural macros, `cargo check` off, automatic reload off once the project has loaded, and only for the `Cargo.toml` in the workspace root. The analyzer still reports syntax errors and type mismatches, but not unresolved names, methods, or imports |
 | `run_project_code = true` (**full profile**) | Everything the server offers, including `cargo check` in its own target directory. Other servers start only with this setting |
 
 - `run_project_code` is off by default. The user can set it globally, a project in its trusted configuration. A project can also switch it off. The trust review states what the setting and custom commands do.
 - **The static profile refuses to start** if, between the workspace and its Git root, there is a `.cargo/config` or `.cargo/config.toml`, a `rust-analyzer.toml` or `.rust-analyzer.toml`, or a `rust-toolchain` file with a `path`. Each can make the tools run a program chosen by the repository. The check is repeated before every message with file content, and the server is stopped **before** an edit of such a file is executed. Otherwise permission to edit would become permission to run programs.
 - **Checked with rust-analyzer 1.100.1:** in the static profile no build script, macro, or `rustc-wrapper` ran. With `rust-analyzer.toml` or `.cargo/config.toml` in the root they did, so both must block. The same files in a member crate had no effect. `diagnostics.experimental.enable` would add unresolved names, but it also reports valid code that uses generated items, so it stays off.
+- **Automatic reload** (`cargo.autoreload`) is on while the project loads and is switched off through `workspace/didChangeConfiguration` as soon as the server reports that it has loaded. If it is off from the start, errors in files opened during the load are never reported (0 of 4 runs, against 4 of 4). If it stays on, a `.cargo/config.toml` with a `rustc-wrapper` that appears later, for example through `git pull`, is run after the next change to `Cargo.toml` (3 of 3 runs, against 0 of 3 with the switch). As a result, a dependency added later is unknown until the server restarts. Such a file that appears from outside during the load itself is not caught before the next message.
 - In the static profile the server's working directory is that of its program, so the toolchain file cannot select a different `rust-analyzer`.
 - `cargo metadata` may still download dependencies. It does not run them.
 - **Trust given in 2A does not carry over.** `[lsp]` was ignored when the user reviewed it, so the bundle hash label becomes `zeal-trust-v3` and every trusted workspace asks once more.

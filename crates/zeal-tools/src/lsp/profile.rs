@@ -8,15 +8,19 @@ use std::path::{Path, PathBuf};
 /// Links and missing directories followed to find the target of a write.
 const MAX_LINK_DEPTH: usize = 64;
 
-/// Returns `initializationOptions` for `rust-analyzer`.
+/// Returns `initializationOptions` for `rust-analyzer`, and the options that replace
+/// them once it has loaded the project.
 ///
 /// In the static profile (`run_project_code == false`), build scripts, proc macros,
-/// `checkOnSave`, and `cargo.autoreload` are disabled, `cargo.targetDir` is omitted,
+/// and `checkOnSave` are disabled, `cargo.targetDir` is omitted,
 /// and `linkedProjects` pins only the workspace root's `Cargo.toml`.
+/// `cargo.autoreload` is on only while the project loads: without it, errors in files
+/// opened before that are never reported; later it would run `cargo` again after
+/// changes on disk, with whatever the repository then configures.
 /// `diagnostics.experimental.enable` is intentionally left unset in both profiles.
-pub(crate) fn rust_analyzer_options(run_project_code: bool, root: &Path) -> Value {
+pub(crate) fn rust_analyzer_options(run_project_code: bool, root: &Path) -> (Value, Option<Value>) {
     if run_project_code {
-        json!({
+        let options = json!({
             "cargo": {
                 "buildScripts": { "enable": true },
                 "autoreload": true,
@@ -24,21 +28,25 @@ pub(crate) fn rust_analyzer_options(run_project_code: bool, root: &Path) -> Valu
             },
             "procMacro": { "enable": true },
             "checkOnSave": true
-        })
+        });
+        (options, None)
     } else {
         let manifest = strip_verbatim_prefix(root)
             .join("Cargo.toml")
             .to_string_lossy()
             .into_owned();
-        json!({
-            "cargo": {
-                "buildScripts": { "enable": false },
-                "autoreload": false
-            },
-            "procMacro": { "enable": false },
-            "checkOnSave": false,
-            "linkedProjects": [manifest]
-        })
+        let options = |autoreload: bool| {
+            json!({
+                "cargo": {
+                    "buildScripts": { "enable": false },
+                    "autoreload": autoreload
+                },
+                "procMacro": { "enable": false },
+                "checkOnSave": false,
+                "linkedProjects": [manifest]
+            })
+        };
+        (options(true), Some(options(false)))
     }
 }
 
@@ -170,23 +178,25 @@ mod tests {
         let root = dir.path();
         let expected_manifest = root.join("Cargo.toml").to_string_lossy().into_owned();
 
-        let static_opts = rust_analyzer_options(false, root);
-        assert_eq!(
-            static_opts,
+        let (static_opts, after_load) = rust_analyzer_options(false, root);
+        let expected = |autoreload: bool| {
             json!({
                 "cargo": {
                     "buildScripts": { "enable": false },
-                    "autoreload": false
+                    "autoreload": autoreload
                 },
                 "procMacro": { "enable": false },
                 "checkOnSave": false,
                 "linkedProjects": [expected_manifest]
             })
-        );
+        };
+        assert_eq!(static_opts, expected(true));
+        assert_eq!(after_load, Some(expected(false)));
         assert!(static_opts.get("diagnostics").is_none());
         assert!(static_opts["cargo"].get("targetDir").is_none());
 
-        let full_opts = rust_analyzer_options(true, root);
+        let (full_opts, after_load) = rust_analyzer_options(true, root);
+        assert_eq!(after_load, None);
         assert_eq!(
             full_opts,
             json!({

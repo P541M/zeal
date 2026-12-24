@@ -44,6 +44,26 @@ impl ProblemTracker {
         }
     }
 
+    /// Adds the `problems` of `path` that no publication has contained yet.
+    pub(crate) fn add(&mut self, path: PathBuf, problems: Vec<Problem>, before_first_edit: bool) {
+        let mut all = self
+            .files
+            .get(&path_key(&path))
+            .map(|entry| entry.current.clone())
+            .unwrap_or_default();
+        let mut present = count_keys(&all);
+        let before = all.len();
+        for problem in problems {
+            match present.get_mut(&problem_key(&problem)) {
+                Some(count) if *count > 0 => *count -= 1,
+                _ => all.push(problem),
+            }
+        }
+        if all.len() > before {
+            self.publish(path, all, before_first_edit);
+        }
+    }
+
     /// Returns `true` if `path` has problems that no report has contained yet.
     pub(crate) fn has_unreported(&self, path: &Path) -> bool {
         self.files.get(&path_key(path)).is_some_and(|entry| {

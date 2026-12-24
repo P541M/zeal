@@ -258,7 +258,7 @@ fn lsp_defaults_and_server_tables() {
     assert!(defaults.lsp.enabled);
     assert!(!defaults.lsp.run_project_code);
     assert_eq!(defaults.lsp.wait_ms, 800);
-    assert_eq!(defaults.lsp.final_wait_ms, 3_000);
+    assert_eq!(defaults.lsp.final_wait_ms, 15_000);
     assert_eq!(defaults.lsp.idle_stop_secs, 600);
     assert!(defaults.lsp.servers.is_empty());
 

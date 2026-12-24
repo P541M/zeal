@@ -205,7 +205,7 @@ impl Default for LspConfig {
             enabled: true,
             run_project_code: false,
             wait_ms: 800,
-            final_wait_ms: 3_000,
+            final_wait_ms: 15_000,
             idle_stop_secs: 600,
             servers: BTreeMap::new(),
         }

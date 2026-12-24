@@ -526,10 +526,10 @@ impl LspManager {
             return Err(msg);
         };
 
-        let options = if spec.name == "rust" {
+        let (options, options_after_load) = if spec.name == "rust" {
             profile::rust_analyzer_options(ws_cfg.run_project_code, canonical_root)
         } else {
-            json!({})
+            (json!({}), None)
         };
 
         let accept_root = canonical_root.to_path_buf();
@@ -547,6 +547,7 @@ impl LspManager {
                 language_id: spec.language_id.clone(),
                 root: canonical_root.to_path_buf(),
                 options,
+                options_after_load,
                 accept,
             },
         ));
