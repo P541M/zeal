@@ -1,11 +1,12 @@
-//! Language Server Protocol client and diagnostics tracking.
+//! Language Server Protocol client, diagnostics tracking, and process management.
 
-#[allow(dead_code)]
 pub(crate) mod client;
-#[allow(dead_code)]
 pub(crate) mod diagnostics;
-#[allow(dead_code)]
+pub mod manager;
+pub(crate) mod profile;
 pub(crate) mod wire;
+
+pub use manager::{ExcludeFn, LspManager, ProcessHooks, ServerSpec, WorkspaceServers};
 
 use std::io;
 use std::path::{Path, PathBuf};

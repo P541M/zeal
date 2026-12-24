@@ -1,0 +1,610 @@
+#[path = "support/fake_lsp.rs"]
+mod fake_lsp;
+
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tempfile::TempDir;
+use zeal_tools::lsp::{
+    ExcludeFn, LspManager, LspStatus, ProcessHooks, ServerSpec, Severity, WorkspaceServers,
+};
+
+fn default_exclude() -> ExcludeFn {
+    Arc::new(|rel: &str, globs: &[String]| {
+        globs.iter().any(|g| {
+            let prefix = g.trim_end_matches("/**");
+            rel == prefix || rel.starts_with(&format!("{prefix}/"))
+        })
+    })
+}
+
+type PidLog = Arc<Mutex<Vec<u32>>>;
+
+fn recording_hooks() -> (ProcessHooks, PidLog, PidLog) {
+    let spawned = Arc::new(Mutex::new(Vec::new()));
+    let exited = Arc::new(Mutex::new(Vec::new()));
+    let s = Arc::clone(&spawned);
+    let e = Arc::clone(&exited);
+    let hooks = ProcessHooks {
+        on_spawn: Arc::new(move |pid| {
+            s.lock().expect("spawn lock").push(pid);
+        }),
+        on_exit: Arc::new(move |pid| {
+            e.lock().expect("exit lock").push(pid);
+        }),
+    };
+    (hooks, spawned, exited)
+}
+
+fn rust_ws(dir: &TempDir) -> (PathBuf, PathBuf) {
+    let root = dir.path().to_path_buf();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("Cargo.toml");
+    let src = root.join("src");
+    fs::create_dir_all(&src).expect("src dir");
+    let lib = src.join("lib.rs");
+    fs::write(&lib, "pub fn ok() {}\n").expect("lib.rs");
+    (root, lib)
+}
+
+fn fake_spec(name: &str, ext: &str, scenario: &str, log: &Path) -> ServerSpec {
+    ServerSpec {
+        name: name.to_string(),
+        command: fake_lsp::command(scenario, log),
+        extensions: vec![ext.to_string()],
+        language_id: name.to_string(),
+        from_project: false,
+    }
+}
+
+fn read_log(path: &Path) -> Vec<Value> {
+    let Ok(content) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect()
+}
+
+#[cfg(windows)]
+fn process_is_alive(pid: u32) -> bool {
+    let output = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output();
+    output
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn process_is_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[tokio::test]
+async fn reports_an_error_introduced_by_an_edit() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("log");
+    let log = log_dir.path().join("lsp.jsonl");
+    let (root, lib) = rust_ws(&ws);
+
+    let (hooks, _, _) = recording_hooks();
+    let mgr = LspManager::new(hooks, Duration::from_secs(600), default_exclude());
+    mgr.configure(
+        &root,
+        Some(WorkspaceServers {
+            servers: vec![fake_spec("rust", "rs", "normal", &log)],
+            run_project_code: false,
+            protected_globs: vec![],
+        }),
+    );
+
+    mgr.open(&root, &lib);
+
+    // Edit to introduce BROKEN.
+    fs::write(&lib, "pub fn ok() { BROKEN }\n").expect("write broken");
+    let report = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.after_edit(&root, &lib, Duration::from_secs(5)),
+    )
+    .await
+    .expect("after_edit timeout")
+    .expect("rust server report");
+    assert_eq!(report.status, LspStatus::Confirmed);
+    assert_eq!(report.new.len(), 1);
+    assert_eq!(report.new[0].severity, Severity::Error);
+    assert_eq!(report.new[0].code.as_deref(), Some("E0308"));
+
+    // Fix the file.
+    fs::write(&lib, "pub fn ok() {}\n").expect("write fixed");
+    let report2 = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.after_edit(&root, &lib, Duration::from_secs(5)),
+    )
+    .await
+    .expect("after_edit 2 timeout")
+    .expect("rust server report 2");
+    assert_eq!(report2.status, LspStatus::Confirmed);
+    assert!(
+        report2.new.is_empty(),
+        "expected no new problems: {report2:?}"
+    );
+}
+
+#[tokio::test]
+async fn silent_server_does_not_delay_an_edit_beyond_the_wait() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("log");
+    let log = log_dir.path().join("lsp.jsonl");
+    let (root, lib) = rust_ws(&ws);
+
+    let (hooks, _, _) = recording_hooks();
+    let mgr = LspManager::new(hooks, Duration::from_secs(600), default_exclude());
+    mgr.configure(
+        &root,
+        Some(WorkspaceServers {
+            servers: vec![fake_spec("rust", "rs", "silent", &log)],
+            run_project_code: false,
+            protected_globs: vec![],
+        }),
+    );
+
+    let report = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.after_edit(&root, &lib, Duration::from_millis(200)),
+    )
+    .await
+    .expect("after_edit timeout")
+    .expect("report");
+    assert_eq!(report.status, LspStatus::NoResultYet);
+}
+
+#[tokio::test]
+async fn missing_program_and_early_exit_are_reported() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("log");
+    let log = log_dir.path().join("lsp.jsonl");
+    let (root, lib) = rust_ws(&ws);
+
+    let (hooks, _, _) = recording_hooks();
+    let mgr = LspManager::new(hooks, Duration::from_secs(600), default_exclude());
+
+    // 1. Unknown program name.
+    mgr.configure(
+        &root,
+        Some(WorkspaceServers {
+            servers: vec![ServerSpec {
+                name: "rust".to_string(),
+                command: vec!["zeal_nonexistent_lsp_binary_999".to_string()],
+                extensions: vec!["rs".to_string()],
+                language_id: "rust".to_string(),
+                from_project: false,
+            }],
+            run_project_code: false,
+            protected_globs: vec![],
+        }),
+    );
+    let r1 = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.after_edit(&root, &lib, Duration::from_secs(2)),
+    )
+    .await
+    .expect("timeout")
+    .expect("report 1");
+    assert!(matches!(r1.status, LspStatus::Unavailable(_)), "got {r1:?}");
+
+    // 2. Program that exits immediately with stderr message.
+    mgr.configure(
+        &root,
+        Some(WorkspaceServers {
+            servers: vec![fake_spec("rust", "rs", "exit", &log)],
+            run_project_code: false,
+            protected_globs: vec![],
+        }),
+    );
+    let r2 = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.after_edit(&root, &lib, Duration::from_secs(2)),
+    )
+    .await
+    .expect("timeout")
+    .expect("report 2");
+    match &r2.status {
+        LspStatus::Unavailable(msg) => {
+            assert!(
+                msg.contains("component is missing"),
+                "expected stderr message, got: {msg}"
+            );
+        }
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn crashed_server_is_restarted_at_most_twice() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("log");
+    let log = log_dir.path().join("lsp.jsonl");
+    let (root, lib) = rust_ws(&ws);
+
+    let (hooks, _, _) = recording_hooks();
+    let mgr = LspManager::new(hooks, Duration::from_secs(600), default_exclude());
+    mgr.configure(
+        &root,
+        Some(WorkspaceServers {
+            servers: vec![fake_spec("rust", "rs", "crash_on_change", &log)],
+            run_project_code: false,
+            protected_globs: vec![],
+        }),
+    );
+
+    for i in 0..5 {
+        fs::write(&lib, format!("pub fn v{i}() {{}}\n")).expect("write");
+        let report = tokio::time::timeout(
+            Duration::from_secs(10),
+            mgr.after_edit(&root, &lib, Duration::from_secs(2)),
+        )
+        .await
+        .expect("timeout")
+        .expect("report");
+        assert!(
+            matches!(report.status, LspStatus::Unavailable(_)),
+            "edit {i} expected Unavailable, got {report:?}"
+        );
+    }
+
+    let entries = read_log(&log);
+    let init_count = entries
+        .iter()
+        .filter(|v| v.get("method").and_then(Value::as_str) == Some("initialize"))
+        .count();
+    assert_eq!(
+        init_count, 3,
+        "expected 3 initialize calls, got {init_count}"
+    );
+}
+
+#[tokio::test]
+async fn static_profile_refuses_other_servers_and_blockers() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("log");
+    let log = log_dir.path().join("lsp.jsonl");
+    let (root, lib) = rust_ws(&ws);
+    let py = root.join("app.py");
+    fs::write(&py, "x = 1\n").expect("write py");
+
+    let (hooks, spawned, _) = recording_hooks();
+    let mgr = LspManager::new(hooks, Duration::from_secs(600), default_exclude());
+    mgr.configure(
+        &root,
+        Some(WorkspaceServers {
+            servers: vec![
+                fake_spec("python", "py", "normal", &log),
+                fake_spec("rust", "rs", "normal", &log),
+            ],
+            run_project_code: false,
+            protected_globs: vec![],
+        }),
+    );
+
+    // Non-rust server refused in static profile.
+    let py_rep = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.after_edit(&root, &py, Duration::from_secs(2)),
+    )
+    .await
+    .expect("timeout")
+    .expect("py report");
+    assert!(
+        matches!(&py_rep.status, LspStatus::Unavailable(m) if m.contains("run_project_code = true")),
+        "got {py_rep:?}"
+    );
+
+    // Blocker prevents rust server from starting.
+    fs::create_dir_all(root.join(".cargo")).expect("mkdir .cargo");
+    fs::write(root.join(".cargo/config.toml"), "[build]\n").expect("write cargo config");
+    let rs_rep = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.after_edit(&root, &lib, Duration::from_secs(2)),
+    )
+    .await
+    .expect("timeout")
+    .expect("rs report");
+    assert!(
+        matches!(rs_rep.status, LspStatus::Unavailable(_)),
+        "got {rs_rep:?}"
+    );
+
+    assert!(
+        spawned.lock().expect("lock").is_empty(),
+        "on_spawn must never be called"
+    );
+}
+
+#[tokio::test]
+async fn editing_a_blocker_stops_the_server_first() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("log");
+    let log = log_dir.path().join("lsp.jsonl");
+    let (root, lib) = rust_ws(&ws);
+
+    let (hooks, spawned, exited) = recording_hooks();
+    let mgr = LspManager::new(hooks, Duration::from_secs(600), default_exclude());
+    mgr.configure(
+        &root,
+        Some(WorkspaceServers {
+            servers: vec![fake_spec("rust", "rs", "normal", &log)],
+            run_project_code: false,
+            protected_globs: vec![],
+        }),
+    );
+
+    // Start the server via after_edit so it is definitely running.
+    let r = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.after_edit(&root, &lib, Duration::from_secs(5)),
+    )
+    .await
+    .expect("timeout")
+    .expect("report");
+    assert_eq!(r.status, LspStatus::Confirmed);
+    let pid = *spawned.lock().expect("lock").first().expect("spawned pid");
+
+    // before_edit on `.cargo/config.toml` must stop the server before returning.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.before_edit(&root, &root.join(".cargo/config.toml")),
+    )
+    .await
+    .expect("before_edit timeout");
+
+    let exited_pids = exited.lock().expect("lock").clone();
+    assert!(
+        exited_pids.contains(&pid),
+        "expected on_exit({pid}) before before_edit returned, got {exited_pids:?}"
+    );
+}
+
+#[tokio::test]
+async fn project_program_may_be_in_the_workspace_user_program_may_not() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("log");
+    let log = log_dir.path().join("lsp.jsonl");
+    let (root, lib) = rust_ws(&ws);
+
+    let tools_dir = root.join("tools");
+    fs::create_dir_all(&tools_dir).expect("tools dir");
+    let exe_name = if cfg!(windows) {
+        "fake-lsp.exe"
+    } else {
+        "fake-lsp"
+    };
+    let copied = tools_dir.join(exe_name);
+    fs::copy(std::env::current_exe().expect("current_exe"), &copied).expect("copy test exe");
+
+    let mut base_cmd = fake_lsp::command("normal", &log);
+    base_cmd[0] = format!("tools/{exe_name}");
+
+    let (hooks, _, _) = recording_hooks();
+    let mgr = LspManager::new(hooks, Duration::from_secs(600), default_exclude());
+
+    // 1. User program (from_project = false) inside workspace -> Unavailable.
+    let mut abs_cmd = base_cmd.clone();
+    abs_cmd[0] = copied.to_string_lossy().into_owned();
+    mgr.configure(
+        &root,
+        Some(WorkspaceServers {
+            servers: vec![ServerSpec {
+                name: "rust".to_string(),
+                command: abs_cmd,
+                extensions: vec!["rs".to_string()],
+                language_id: "rust".to_string(),
+                from_project: false,
+            }],
+            run_project_code: true,
+            protected_globs: vec![],
+        }),
+    );
+    let r1 = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.after_edit(&root, &lib, Duration::from_secs(2)),
+    )
+    .await
+    .expect("timeout")
+    .expect("r1");
+    assert!(matches!(r1.status, LspStatus::Unavailable(_)), "got {r1:?}");
+
+    // 2. Trusted project program (from_project = true) with relative path -> Confirmed.
+    mgr.configure(
+        &root,
+        Some(WorkspaceServers {
+            servers: vec![ServerSpec {
+                name: "rust".to_string(),
+                command: base_cmd,
+                extensions: vec!["rs".to_string()],
+                language_id: "rust".to_string(),
+                from_project: true,
+            }],
+            run_project_code: true,
+            protected_globs: vec![],
+        }),
+    );
+    let r2 = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.after_edit(&root, &lib, Duration::from_secs(5)),
+    )
+    .await
+    .expect("timeout")
+    .expect("r2");
+    assert_eq!(r2.status, LspStatus::Confirmed, "got {r2:?}");
+}
+
+#[tokio::test]
+async fn environment_is_scrubbed_and_pid_is_registered_until_exit() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("log");
+    let log = log_dir.path().join("lsp.jsonl");
+    let (root, lib) = rust_ws(&ws);
+
+    let (hooks, spawned, exited) = recording_hooks();
+    let mgr = LspManager::new(hooks, Duration::from_secs(600), default_exclude());
+    mgr.configure(
+        &root,
+        Some(WorkspaceServers {
+            servers: vec![fake_spec("rust", "rs", "normal", &log)],
+            run_project_code: false,
+            protected_globs: vec![],
+        }),
+    );
+
+    let r = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.after_edit(&root, &lib, Duration::from_secs(5)),
+    )
+    .await
+    .expect("timeout")
+    .expect("report");
+    assert_eq!(r.status, LspStatus::Confirmed);
+
+    let pid = *spawned.lock().expect("lock").first().expect("spawned pid");
+    assert!(
+        exited.lock().expect("lock").is_empty(),
+        "on_exit must not be called while running"
+    );
+
+    let entries = read_log(&log);
+    let start_entry = entries
+        .iter()
+        .find(|v| v.get("event").and_then(Value::as_str) == Some("start"))
+        .expect("start log entry");
+    assert_eq!(
+        start_entry["zeal_env"].as_array().expect("zeal_env").len(),
+        0,
+        "ZEAL_* must be scrubbed: {start_entry}"
+    );
+
+    // Stop the server and wait for on_exit(pid).
+    mgr.configure(&root, None);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if exited.lock().expect("lock").contains(&pid) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "on_exit({pid}) was not called after configure(None)"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn stopping_kills_the_process_tree() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("log");
+    let log = log_dir.path().join("lsp.jsonl");
+    let (root, lib) = rust_ws(&ws);
+
+    let (hooks, spawned, _) = recording_hooks();
+    let mgr = LspManager::new(hooks, Duration::from_secs(600), default_exclude());
+    mgr.configure(
+        &root,
+        Some(WorkspaceServers {
+            servers: vec![fake_spec("rust", "rs", "child", &log)],
+            run_project_code: false,
+            protected_globs: vec![],
+        }),
+    );
+
+    let r = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.after_edit(&root, &lib, Duration::from_secs(5)),
+    )
+    .await
+    .expect("timeout")
+    .expect("report");
+    assert_eq!(r.status, LspStatus::Confirmed);
+
+    let server_pid = *spawned.lock().expect("lock").first().expect("server pid");
+    let entries = read_log(&log);
+    let child_pid = entries
+        .iter()
+        .find(|v| v.get("event").and_then(Value::as_str) == Some("child"))
+        .and_then(|v| v.get("pid").and_then(Value::as_u64))
+        .expect("child pid in log") as u32;
+
+    drop(mgr);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if !process_is_alive(server_pid) && !process_is_alive(child_pid) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "process tree still alive: server={server_pid} ({}), child={child_pid} ({})",
+            process_is_alive(server_pid),
+            process_is_alive(child_pid)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn protected_files_are_never_sent() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("log");
+    let log = log_dir.path().join("lsp.jsonl");
+    let (root, lib) = rust_ws(&ws);
+    let priv_dir = root.join("private");
+    fs::create_dir_all(&priv_dir).expect("private dir");
+    let secret_file = priv_dir.join("secret.rs");
+    fs::write(&secret_file, "const TOP_SECRET: &str = \"DO_NOT_SEND\";\n").expect("secret.rs");
+
+    let (hooks, _, _) = recording_hooks();
+    let mgr = LspManager::new(hooks, Duration::from_secs(600), default_exclude());
+    mgr.configure(
+        &root,
+        Some(WorkspaceServers {
+            servers: vec![fake_spec("rust", "rs", "normal", &log)],
+            run_project_code: false,
+            protected_globs: vec!["private/**".to_string()],
+        }),
+    );
+
+    // Start server on normal file first.
+    let r = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.after_edit(&root, &lib, Duration::from_secs(5)),
+    )
+    .await
+    .expect("timeout")
+    .expect("report");
+    assert_eq!(r.status, LspStatus::Confirmed);
+
+    // Attempt open and after_edit on protected file.
+    mgr.open(&root, &secret_file);
+    let secret_rep = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.after_edit(&root, &secret_file, Duration::from_secs(2)),
+    )
+    .await
+    .expect("timeout");
+    assert!(
+        secret_rep.is_none(),
+        "protected file should return None: {secret_rep:?}"
+    );
+
+    let raw_log = fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        !raw_log.contains("DO_NOT_SEND"),
+        "protected file content leaked to server log"
+    );
+}

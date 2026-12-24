@@ -1,0 +1,877 @@
+//! Per-workspace language server process lifecycle manager.
+
+use crate::lsp::client::{ClientSetup, LspClient};
+use crate::lsp::profile;
+use crate::lsp::{LspReport, LspStatus};
+use crate::search::{format_relative_posix, is_hard_excluded_relative};
+use serde_json::json;
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use tracing::{debug, warn};
+use zeal_process::{ManagedChild, apply_scrubbed_env, resolve_outside_workspace};
+
+const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+const STABLE_RUN_RESET: Duration = Duration::from_secs(60);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const MAX_OPEN_DOCS: usize = 32;
+const MAX_DOC_BYTES: u64 = 1024 * 1024;
+const STDERR_TAIL_BYTES: usize = 2048;
+
+/// Configuration for one language server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerSpec {
+    pub name: String,
+    pub command: Vec<String>,
+    pub extensions: Vec<String>,
+    pub language_id: String,
+    pub from_project: bool,
+}
+
+/// Active language server policy for one workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceServers {
+    pub servers: Vec<ServerSpec>,
+    pub run_project_code: bool,
+    pub protected_globs: Vec<String>,
+}
+
+/// Callbacks notified when a language server process starts and exits.
+#[derive(Clone)]
+pub struct ProcessHooks {
+    pub on_spawn: Arc<dyn Fn(u32) + Send + Sync>,
+    pub on_exit: Arc<dyn Fn(u32) + Send + Sync>,
+}
+
+/// Decides from a workspace-relative `/` path and the protected globs whether a
+/// file must not be sent to a language server.
+pub type ExcludeFn = Arc<dyn Fn(&str, &[String]) -> bool + Send + Sync>;
+
+struct OpenDoc {
+    path: PathBuf,
+    last_text: String,
+}
+
+struct RunningServer {
+    generation: u64,
+    client: Arc<LspClient>,
+    last_activity: Arc<Mutex<Instant>>,
+    stop_tx: mpsc::Sender<()>,
+    stopped_rx: watch::Receiver<bool>,
+    supervisor_task: JoinHandle<()>,
+}
+
+struct ServerSlot {
+    spec: ServerSpec,
+    run_project_code: bool,
+    running: Option<RunningServer>,
+    failures: u32,
+    last_error: Option<String>,
+    open_docs: VecDeque<OpenDoc>,
+}
+
+struct ManagerState {
+    next_gen: u64,
+    workspaces: HashMap<PathBuf, WorkspaceServers>,
+    servers: HashMap<(PathBuf, String), ServerSlot>,
+}
+
+struct ManagerInner {
+    hooks: ProcessHooks,
+    idle_stop: Duration,
+    exclude: ExcludeFn,
+    state: Mutex<ManagerState>,
+}
+
+/// Manages one language server process per `(canonical_workspace, server_name)`.
+pub struct LspManager {
+    inner: Arc<ManagerInner>,
+}
+
+impl LspManager {
+    /// Creates a new manager with the given process hooks, idle timeout, and
+    /// protected-path predicate.
+    #[must_use]
+    pub fn new(hooks: ProcessHooks, idle_stop: Duration, exclude: ExcludeFn) -> Self {
+        Self {
+            inner: Arc::new(ManagerInner {
+                hooks,
+                idle_stop,
+                exclude,
+                state: Mutex::new(ManagerState {
+                    next_gen: 1,
+                    workspaces: HashMap::new(),
+                    servers: HashMap::new(),
+                }),
+            }),
+        }
+    }
+
+    /// Applies the settings of a turn for `root`. Servers whose settings changed
+    /// are stopped; `None` stops all servers for the workspace.
+    pub fn configure(&self, root: &Path, servers: Option<WorkspaceServers>) {
+        let canonical_root = canonicalize_root(root);
+        let mut to_stop: Vec<mpsc::Sender<()>> = Vec::new();
+
+        {
+            let Ok(mut state) = self.inner.state.lock() else {
+                return;
+            };
+            match servers {
+                None => {
+                    state.workspaces.remove(&canonical_root);
+                    let keys: Vec<(PathBuf, String)> = state
+                        .servers
+                        .keys()
+                        .filter(|(r, _)| r == &canonical_root)
+                        .cloned()
+                        .collect();
+                    for key in keys {
+                        if let Some(slot) = state.servers.remove(&key)
+                            && let Some(running) = slot.running
+                        {
+                            to_stop.push(running.stop_tx);
+                        }
+                    }
+                }
+                Some(ws_cfg) => {
+                    let existing_keys: Vec<(PathBuf, String)> = state
+                        .servers
+                        .keys()
+                        .filter(|(r, _)| r == &canonical_root)
+                        .cloned()
+                        .collect();
+
+                    for key in existing_keys {
+                        let new_spec = ws_cfg.servers.iter().find(|s| s.name == key.1);
+                        let changed = match (state.servers.get(&key), new_spec) {
+                            (Some(slot), Some(spec)) => {
+                                slot.spec != *spec
+                                    || slot.run_project_code != ws_cfg.run_project_code
+                            }
+                            _ => true,
+                        };
+                        if changed
+                            && let Some(slot) = state.servers.remove(&key)
+                            && let Some(running) = slot.running
+                        {
+                            to_stop.push(running.stop_tx);
+                        }
+                    }
+                    state.workspaces.insert(canonical_root, ws_cfg);
+                }
+            }
+        }
+
+        for tx in to_stop {
+            let _ = tx.try_send(());
+        }
+    }
+
+    /// Starts the server for `path` in the background if needed and sends the
+    /// current file content. Never blocks waiting for diagnostics.
+    pub fn open(&self, root: &Path, path: &Path) {
+        let canonical_root = canonicalize_root(root);
+        let Ok(mut state) = self.inner.state.lock() else {
+            return;
+        };
+        let Some(ws_cfg) = state.workspaces.get(&canonical_root).cloned() else {
+            return;
+        };
+        let Some(spec) = match_server(&ws_cfg.servers, path).cloned() else {
+            return;
+        };
+        let Some(real_path) = is_allowed_file(
+            &canonical_root,
+            path,
+            &ws_cfg.protected_globs,
+            &self.inner.exclude,
+        ) else {
+            return;
+        };
+        if !ws_cfg.run_project_code
+            && let Some(reason) = static_profile_refusal(&canonical_root, &spec)
+        {
+            debug!("static profile refused open for {}: {reason}", spec.name);
+            let key = (canonical_root, spec.name);
+            if let Some(tx) = state
+                .servers
+                .get_mut(&key)
+                .and_then(|slot| slot.running.take())
+                .map(|r| r.stop_tx)
+            {
+                let _ = tx.try_send(());
+            }
+            return;
+        }
+        let Some(text) = read_capped_file(&real_path) else {
+            return;
+        };
+
+        let key = (canonical_root.clone(), spec.name.clone());
+        let Ok(client) =
+            self.ensure_started_locked(&mut state, &key, &canonical_root, &spec, &ws_cfg)
+        else {
+            return;
+        };
+
+        if let Some(slot) = state.servers.get_mut(&key) {
+            record_and_sync_doc(slot, &client, real_path, text, false);
+            if let Some(running) = &slot.running {
+                touch_activity(&running.last_activity);
+            }
+        }
+    }
+
+    /// Call before an edit is executed: calls `open`, or stops running static-profile
+    /// servers and waits until they have exited if `path` is a static-profile blocker.
+    pub async fn before_edit(&self, root: &Path, path: &Path) {
+        let canonical_root = canonicalize_root(root);
+        let stop_waiters: Vec<(mpsc::Sender<()>, watch::Receiver<bool>)> = {
+            let Ok(mut state) = self.inner.state.lock() else {
+                return;
+            };
+            let is_static = state
+                .workspaces
+                .get(&canonical_root)
+                .is_some_and(|cfg| !cfg.run_project_code);
+            if is_static && profile::is_blocker_name(path) {
+                let mut waiters = Vec::new();
+                for ((ws_root, _), slot) in &mut state.servers {
+                    if ws_root == &canonical_root
+                        && let Some(running) = slot.running.take()
+                    {
+                        waiters.push((running.stop_tx, running.stopped_rx));
+                    }
+                }
+                waiters
+            } else {
+                Vec::new()
+            }
+        };
+
+        if !stop_waiters.is_empty() {
+            for (tx, mut rx) in stop_waiters {
+                let _ = tx.try_send(());
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|&stopped| stopped))
+                        .await;
+            }
+            return;
+        }
+
+        self.open(root, path);
+    }
+
+    /// Sends the updated file to its matching language server and waits up to `wait`
+    /// for newly introduced diagnostics. Returns `None` if no server handles `path`
+    /// or `path` is excluded/protected.
+    pub async fn after_edit(&self, root: &Path, path: &Path, wait: Duration) -> Option<LspReport> {
+        let canonical_root = canonicalize_root(root);
+
+        let (server_name, real_path, client, mut stopped_rx, stop_tx_on_block) = {
+            let Ok(mut state) = self.inner.state.lock() else {
+                return None;
+            };
+            let ws_cfg = state.workspaces.get(&canonical_root)?.clone();
+            let spec = match_server(&ws_cfg.servers, path)?.clone();
+            let real_path = is_allowed_file(
+                &canonical_root,
+                path,
+                &ws_cfg.protected_globs,
+                &self.inner.exclude,
+            )?;
+
+            let key = (canonical_root.clone(), spec.name.clone());
+
+            if !ws_cfg.run_project_code
+                && let Some(reason) = static_profile_refusal(&canonical_root, &spec)
+            {
+                let stop_tx = state
+                    .servers
+                    .get_mut(&key)
+                    .and_then(|slot| slot.running.take())
+                    .map(|r| r.stop_tx);
+                if let Some(tx) = stop_tx {
+                    let _ = tx.try_send(());
+                }
+                return Some(LspReport {
+                    server: spec.name,
+                    status: LspStatus::Unavailable(reason),
+                    new: Vec::new(),
+                    compared: false,
+                });
+            }
+
+            let client =
+                match self.ensure_started_locked(&mut state, &key, &canonical_root, &spec, &ws_cfg)
+                {
+                    Ok(c) => c,
+                    Err(reason) => {
+                        return Some(LspReport {
+                            server: spec.name,
+                            status: LspStatus::Unavailable(reason),
+                            new: Vec::new(),
+                            compared: false,
+                        });
+                    }
+                };
+
+            let slot = state.servers.get_mut(&key)?;
+
+            // Sync any other open documents that changed on disk.
+            sync_dirty_open_docs(
+                slot,
+                &client,
+                &canonical_root,
+                &real_path,
+                &ws_cfg.protected_globs,
+                &self.inner.exclude,
+            );
+
+            // Sync the edited file itself.
+            if let Some(text) = read_capped_file(&real_path) {
+                record_and_sync_doc(slot, &client, real_path.clone(), text, true);
+            }
+
+            let stopped_rx = slot.running.as_ref().map(|r| r.stopped_rx.clone());
+            if let Some(running) = &slot.running {
+                touch_activity(&running.last_activity);
+            }
+
+            (spec.name, real_path, client, stopped_rx, key)
+        };
+
+        let mut report = client.check(&real_path, wait).await;
+
+        if matches!(report.status, LspStatus::Unavailable(_)) || client.is_closed() {
+            if let Some(ref mut rx) = stopped_rx {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), rx.wait_for(|&stopped| stopped))
+                        .await;
+            }
+            if let Ok(state) = self.inner.state.lock()
+                && let Some(slot) = state.servers.get(&stop_tx_on_block)
+                && let Some(ref reason) = slot.last_error
+            {
+                report.status = LspStatus::Unavailable(reason.clone());
+            }
+        }
+
+        let _ = server_name;
+        Some(report)
+    }
+
+    /// Checks all currently running servers for `root` for unreported errors.
+    pub async fn unreported_errors(&self, root: &Path, wait: Duration) -> Vec<LspReport> {
+        let canonical_root = canonicalize_root(root);
+        let clients: Vec<Arc<LspClient>> = {
+            let Ok(state) = self.inner.state.lock() else {
+                return Vec::new();
+            };
+            state
+                .servers
+                .iter()
+                .filter(|((r, _), _)| r == &canonical_root)
+                .filter_map(|(_, slot)| slot.running.as_ref().map(|r| Arc::clone(&r.client)))
+                .collect()
+        };
+
+        let deadline = Instant::now() + wait;
+        let mut reports = Vec::new();
+        for client in clients {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if let Some(rep) = client.unreported_errors(remaining).await {
+                reports.push(rep);
+            }
+        }
+        reports
+    }
+
+    fn ensure_started_locked(
+        &self,
+        state: &mut ManagerState,
+        key: &(PathBuf, String),
+        canonical_root: &Path,
+        spec: &ServerSpec,
+        ws_cfg: &WorkspaceServers,
+    ) -> Result<Arc<LspClient>, String> {
+        let slot = state
+            .servers
+            .entry(key.clone())
+            .or_insert_with(|| ServerSlot {
+                spec: spec.clone(),
+                run_project_code: ws_cfg.run_project_code,
+                running: None,
+                failures: 0,
+                last_error: None,
+                open_docs: VecDeque::new(),
+            });
+
+        if let Some(running) = &slot.running {
+            if !running.client.is_closed() {
+                return Ok(Arc::clone(&running.client));
+            }
+            slot.running = None;
+        }
+
+        if slot.failures >= MAX_CONSECUTIVE_FAILURES {
+            let msg = slot
+                .last_error
+                .clone()
+                .unwrap_or_else(|| format!("'{}' stopped after repeated failures", spec.name));
+            return Err(msg);
+        }
+
+        let resolved = match resolve_server_program(spec, canonical_root) {
+            Ok(p) => p,
+            Err(err) => {
+                let msg = format!("cannot start '{}': {err}", spec.name);
+                slot.failures += 1;
+                slot.last_error = Some(msg.clone());
+                return Err(msg);
+            }
+        };
+
+        let cwd = if ws_cfg.run_project_code {
+            canonical_root.to_path_buf()
+        } else {
+            resolved
+                .parent()
+                .map_or_else(|| canonical_root.to_path_buf(), Path::to_path_buf)
+        };
+
+        let mut cmd = Command::new(&resolved);
+        cmd.args(&spec.command[1..]);
+        cmd.current_dir(&cwd);
+        apply_scrubbed_env(&mut cmd);
+        cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = match ManagedChild::spawn(&mut cmd) {
+            Ok(c) => c,
+            Err(err) => {
+                let msg = format!("failed to spawn '{}': {err}", spec.name);
+                slot.failures += 1;
+                slot.last_error = Some(msg.clone());
+                return Err(msg);
+            }
+        };
+
+        let pid = child.id().unwrap_or(0);
+        // Register PID BEFORE the first message is sent.
+        (self.inner.hooks.on_spawn)(pid);
+
+        let stdin = child.child_mut().stdin.take();
+        let stdout = child.child_mut().stdout.take();
+        let stderr = child.child_mut().stderr.take();
+        let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
+            child.kill_tree();
+            (self.inner.hooks.on_exit)(pid);
+            let msg = format!("'{}' stdio pipes unavailable", spec.name);
+            slot.failures += 1;
+            slot.last_error = Some(msg.clone());
+            return Err(msg);
+        };
+
+        let options = if spec.name == "rust" {
+            profile::rust_analyzer_options(ws_cfg.run_project_code, canonical_root)
+        } else {
+            json!({})
+        };
+
+        let accept_root = canonical_root.to_path_buf();
+        let accept_globs = ws_cfg.protected_globs.clone();
+        let accept_exclude = Arc::clone(&self.inner.exclude);
+        let accept = Arc::new(move |p: &Path| {
+            is_allowed_file(&accept_root, p, &accept_globs, &accept_exclude).is_some()
+        });
+
+        let client = Arc::new(LspClient::start(
+            stdout,
+            stdin,
+            ClientSetup {
+                server: spec.name.clone(),
+                language_id: spec.language_id.clone(),
+                root: canonical_root.to_path_buf(),
+                options,
+                accept,
+            },
+        ));
+
+        let stderr_tail = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let stderr_handle = stderr.map(|mut err_pipe| {
+            let tail = Arc::clone(&stderr_tail);
+            AbortOnDrop(tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                loop {
+                    match err_pipe.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut guard) = tail.lock() {
+                                guard.extend_from_slice(&buf[..n]);
+                                if guard.len() > STDERR_TAIL_BYTES {
+                                    let excess = guard.len() - STDERR_TAIL_BYTES;
+                                    guard.drain(..excess);
+                                }
+                            }
+                        }
+                    }
+                }
+            }))
+        });
+
+        let generation = state.next_gen;
+        state.next_gen = state.next_gen.wrapping_add(1);
+
+        let last_activity = Arc::new(Mutex::new(Instant::now()));
+        let (stop_tx, stop_rx) = mpsc::channel::<()>(1);
+        let (stopped_tx, stopped_rx) = watch::channel(false);
+
+        let program_display = spec
+            .command
+            .first()
+            .cloned()
+            .unwrap_or_else(|| spec.name.clone());
+
+        let supervisor_task = spawn_supervisor(SupervisorArgs {
+            weak_inner: Arc::downgrade(&self.inner),
+            key: key.clone(),
+            generation,
+            pid,
+            program_display,
+            child,
+            client: Arc::clone(&client),
+            stderr_tail,
+            stderr_handle,
+            stop_rx,
+            stopped_tx,
+            idle_stop: self.inner.idle_stop,
+            last_activity: Arc::clone(&last_activity),
+            hooks: self.inner.hooks.clone(),
+        });
+
+        // Re-open any previously tracked docs only if this is a fresh start.
+        slot.open_docs.clear();
+        slot.running = Some(RunningServer {
+            generation,
+            client: Arc::clone(&client),
+            last_activity,
+            stop_tx,
+            stopped_rx,
+            supervisor_task,
+        });
+
+        Ok(client)
+    }
+}
+
+impl Drop for LspManager {
+    fn drop(&mut self) {
+        let Ok(mut state) = self.inner.state.lock() else {
+            return;
+        };
+        for slot in state.servers.values_mut() {
+            if let Some(running) = slot.running.take() {
+                let _ = running.stop_tx.try_send(());
+                running.supervisor_task.abort();
+            }
+        }
+    }
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct SupervisorArgs {
+    weak_inner: Weak<ManagerInner>,
+    key: (PathBuf, String),
+    generation: u64,
+    pid: u32,
+    program_display: String,
+    child: ManagedChild,
+    client: Arc<LspClient>,
+    stderr_tail: Arc<Mutex<Vec<u8>>>,
+    stderr_handle: Option<AbortOnDrop>,
+    stop_rx: mpsc::Receiver<()>,
+    stopped_tx: watch::Sender<bool>,
+    idle_stop: Duration,
+    last_activity: Arc<Mutex<Instant>>,
+    hooks: ProcessHooks,
+}
+
+fn spawn_supervisor(mut args: SupervisorArgs) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut exited_by_itself = false;
+        let mut exit_status_desc = String::new();
+
+        loop {
+            let next_idle = args
+                .last_activity
+                .lock()
+                .map_or_else(|_| Instant::now() + args.idle_stop, |t| *t + args.idle_stop);
+
+            tokio::select! {
+                res = args.child.wait() => {
+                    exited_by_itself = true;
+                    exit_status_desc = match res {
+                        Ok(status) => status.to_string(),
+                        Err(err) => err.to_string(),
+                    };
+                    break;
+                }
+                _ = args.stop_rx.recv() => {
+                    graceful_stop(&mut args.child, &args.client).await;
+                    break;
+                }
+                _ = tokio::time::sleep_until(next_idle) => {
+                    let elapsed = args
+                        .last_activity
+                        .lock()
+                        .map_or(args.idle_stop, |t| t.elapsed());
+                    if elapsed >= args.idle_stop {
+                        graceful_stop(&mut args.child, &args.client).await;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(mut handle) = args.stderr_handle.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(200), &mut handle.0).await;
+        }
+
+        // Notify on_exit ONLY AFTER the process has ended.
+        (args.hooks.on_exit)(args.pid);
+
+        if let Some(inner) = args.weak_inner.upgrade()
+            && let Ok(mut state) = inner.state.lock()
+            && let Some(slot) = state.servers.get_mut(&args.key)
+        {
+            if exited_by_itself {
+                let stable = args
+                    .client
+                    .initialized_at()
+                    .is_some_and(|t| t.elapsed() >= STABLE_RUN_RESET);
+                if stable {
+                    slot.failures = 0;
+                } else {
+                    slot.failures = slot.failures.saturating_add(1);
+                }
+
+                let last_stderr = last_stderr_line(&args.stderr_tail);
+                let reason = match last_stderr {
+                    Some(line) => format!("'{}' stopped: {line}", args.program_display),
+                    None => format!("'{}' stopped ({exit_status_desc})", args.program_display),
+                };
+                warn!("language server {}: {reason}", args.key.1);
+                slot.last_error = Some(reason);
+            }
+
+            if slot
+                .running
+                .as_ref()
+                .is_some_and(|r| r.generation == args.generation)
+            {
+                slot.running = None;
+            }
+        }
+
+        let _ = args.stopped_tx.send(true);
+    })
+}
+
+async fn graceful_stop(child: &mut ManagedChild, client: &LspClient) {
+    client.send_shutdown();
+    if tokio::time::timeout(SHUTDOWN_GRACE, child.wait())
+        .await
+        .is_err()
+    {
+        child.kill_tree();
+        let _ = tokio::time::timeout(SHUTDOWN_GRACE, child.wait()).await;
+    }
+}
+
+fn last_stderr_line(tail: &Arc<Mutex<Vec<u8>>>) -> Option<String> {
+    let bytes = tail.lock().ok()?.clone();
+    let text = String::from_utf8_lossy(&bytes);
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
+}
+
+fn static_profile_refusal(canonical_root: &Path, spec: &ServerSpec) -> Option<String> {
+    if spec.name != "rust" {
+        return Some(format!(
+            "'{}' needs run_project_code = true in [lsp]",
+            spec.name
+        ));
+    }
+    if !canonical_root.join("Cargo.toml").is_file() {
+        return Some("no Cargo.toml in workspace root".to_string());
+    }
+    if let Some(blocker) = profile::static_blocker(canonical_root) {
+        return Some(format!(
+            "static profile blocked by {blocker}; set run_project_code = true in [lsp] to enable"
+        ));
+    }
+    None
+}
+
+fn resolve_server_program(spec: &ServerSpec, canonical_root: &Path) -> io::Result<PathBuf> {
+    let Some(raw) = spec.command.first().filter(|s| !s.is_empty()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty language server command",
+        ));
+    };
+    let prog = Path::new(raw);
+
+    if spec.from_project && !prog.is_absolute() && has_path_separator(raw) {
+        let joined = canonical_root.join(prog);
+        let real = std::fs::canonicalize(&joined)?;
+        if !real.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "project language server is not a file",
+            ));
+        }
+        if !real.starts_with(canonical_root) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "project language server resolves outside the workspace",
+            ));
+        }
+        return Ok(real);
+    }
+
+    resolve_outside_workspace(prog, canonical_root)
+}
+
+fn has_path_separator(raw: &str) -> bool {
+    raw.contains('/') || raw.contains('\\')
+}
+
+fn canonicalize_root(root: &Path) -> PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+fn match_server<'a>(servers: &'a [ServerSpec], path: &Path) -> Option<&'a ServerSpec> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    servers.iter().find(|spec| {
+        spec.extensions
+            .iter()
+            .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(&ext))
+    })
+}
+
+fn is_allowed_file(
+    canonical_root: &Path,
+    path: &Path,
+    protected_globs: &[String],
+    exclude: &ExcludeFn,
+) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(path).ok()?;
+    if !real.is_file() || !real.starts_with(canonical_root) {
+        return None;
+    }
+    if is_hard_excluded_relative(canonical_root, &real) {
+        return None;
+    }
+    let rel = format_relative_posix(canonical_root, &real);
+    if exclude(&rel, protected_globs) {
+        return None;
+    }
+    Some(real)
+}
+
+fn read_capped_file(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > MAX_DOC_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn record_and_sync_doc(
+    slot: &mut ServerSlot,
+    client: &LspClient,
+    path: PathBuf,
+    text: String,
+    saved: bool,
+) {
+    if let Some(pos) = slot.open_docs.iter().position(|d| d.path == path) {
+        slot.open_docs.remove(pos);
+    } else if slot.open_docs.len() >= MAX_OPEN_DOCS
+        && let Some(oldest) = slot.open_docs.pop_front()
+    {
+        client.close(&oldest.path);
+    }
+    slot.open_docs.push_back(OpenDoc {
+        path: path.clone(),
+        last_text: text.clone(),
+    });
+    client.sync(&path, text, saved);
+}
+
+fn sync_dirty_open_docs(
+    slot: &mut ServerSlot,
+    client: &LspClient,
+    canonical_root: &Path,
+    edited_path: &Path,
+    protected_globs: &[String],
+    exclude: &ExcludeFn,
+) {
+    let mut kept = VecDeque::with_capacity(slot.open_docs.len());
+    while let Some(mut doc) = slot.open_docs.pop_front() {
+        if doc.path == edited_path {
+            kept.push_back(doc);
+            continue;
+        }
+        if is_allowed_file(canonical_root, &doc.path, protected_globs, exclude).is_none() {
+            client.close(&doc.path);
+            continue;
+        }
+        match read_capped_file(&doc.path) {
+            Some(new_text) => {
+                if new_text != doc.last_text {
+                    client.sync(&doc.path, new_text.clone(), true);
+                    doc.last_text = new_text;
+                }
+                kept.push_back(doc);
+            }
+            None => {
+                client.close(&doc.path);
+            }
+        }
+    }
+    slot.open_docs = kept;
+}
+
+fn touch_activity(last_activity: &Arc<Mutex<Instant>>) {
+    if let Ok(mut guard) = last_activity.lock() {
+        *guard = Instant::now();
+    }
+}

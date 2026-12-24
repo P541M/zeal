@@ -270,7 +270,6 @@ impl LspClient {
 
     /// Sends `textDocument/didClose` for `path` if currently open and removes it
     /// from tracked open documents.
-    #[allow(dead_code)]
     pub(crate) fn close(&self, path: &Path) {
         let key = path_key(path);
         let close_uri = {
@@ -391,7 +390,6 @@ impl LspClient {
 
     /// Waits up to `wait` for all edited documents to confirm and settle, then
     /// returns any newly introduced errors that have not yet been reported.
-    #[allow(dead_code)]
     pub(crate) async fn unreported_errors(&self, wait: Duration) -> Option<LspReport> {
         let deadline = Instant::now() + wait;
         let mut rx = self.watch_rx.clone();
@@ -463,19 +461,16 @@ impl LspClient {
     }
 
     /// Returns `true` if the underlying connection has closed.
-    #[allow(dead_code)]
     pub(crate) fn is_closed(&self) -> bool {
         self.state.lock().map_or(true, |g| g.closed)
     }
 
     /// Returns when `initialize` completed, if it has.
-    #[allow(dead_code)]
     pub(crate) fn initialized_at(&self) -> Option<Instant> {
         self.state.lock().ok().and_then(|g| g.initialized_at)
     }
 
     /// Sends `shutdown` and `exit` to request a clean server stop.
-    #[allow(dead_code)]
     pub(crate) fn send_shutdown(&self) {
         let _ = self.tx.send(json!({
             "jsonrpc": "2.0",
