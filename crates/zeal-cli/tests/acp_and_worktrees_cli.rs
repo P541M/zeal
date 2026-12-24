@@ -138,6 +138,48 @@ fn cli_acp_serve_stdout_contains_only_valid_jsonrpc_and_handles_prompt() {
         "expected echoed agent_message_chunk stream"
     );
 
+    // Turn 2 on the same session MUST stream its own echo (not exit immediately on stale idle).
+    send(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{{"sessionId":"{sid}","prompt":[{{"type":"text","text":"second turn"}}]}}}}"#
+        ),
+    );
+    let mut echoed2 = String::new();
+    loop {
+        let msg = read_msg(&mut reader);
+        if msg.get("method").and_then(Value::as_str) == Some("session/update")
+            && let Some(t) = msg
+                .pointer("/params/update/content/text")
+                .and_then(Value::as_str)
+        {
+            echoed2.push_str(t);
+        }
+        if msg.get("id").and_then(Value::as_i64) == Some(4) {
+            assert_eq!(
+                msg.pointer("/result/stopReason").and_then(Value::as_str),
+                Some("end_turn")
+            );
+            break;
+        }
+    }
+    assert_eq!(
+        echoed2, "echo: second turn",
+        "turn 2 must stream echo: second turn"
+    );
+
+    // Open a second session while the connection stays healthy.
+    send(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":5,"method":"session/new","params":{"cwd":"."}}"#,
+    );
+    let created2 = read_msg(&mut reader);
+    let sid2 = created2
+        .pointer("/result/sessionId")
+        .and_then(Value::as_str)
+        .expect("second sessionId");
+    assert_ne!(sid, sid2, "second session must have distinct id");
+
     drop(stdin);
     let output = child.wait_with_output().expect("wait acp-serve");
     assert!(

@@ -59,6 +59,66 @@ pub struct ApplyReport {
     pub applied_hunks: usize,
 }
 
+const EXCLUDED_CONTROL_DIRS: &[&str] = &[".claude", ".codex", ".agents"];
+const EXCLUDED_CONTROL_FILES: &[&str] = &[".mcp.json"];
+
+fn is_excluded_diff_path(rel: &str) -> bool {
+    if is_builtin_secret(rel) {
+        return true;
+    }
+    let lower = rel.to_ascii_lowercase();
+    let mut parts = lower.split('/').peekable();
+    while let Some(part) = parts.next() {
+        let name = part.trim_end_matches(['.', ' ']);
+        if EXCLUDED_CONTROL_DIRS.contains(&name) {
+            return true;
+        }
+        if parts.peek().is_none() && EXCLUDED_CONTROL_FILES.contains(&name) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+fn check_no_symlink_inside(root: &Path, rel: &str) -> Result<(), WorkspaceError> {
+    let real_root = std::fs::canonicalize(root).map_err(|err| WorkspaceError::io(root, err))?;
+    let mut cur = root.to_path_buf();
+    for comp in Path::new(rel).components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_link(&meta) {
+                    return Err(WorkspaceError::Unsupported(format!(
+                        "refusing symlink or junction in diff path '{rel}'"
+                    )));
+                }
+                let real =
+                    std::fs::canonicalize(&cur).map_err(|err| WorkspaceError::io(&cur, err))?;
+                if !real.starts_with(&real_root) {
+                    return Err(WorkspaceError::Unsupported(format!(
+                        "path '{rel}' resolves outside root directory"
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(WorkspaceError::io(&cur, err)),
+        }
+    }
+    Ok(())
+}
+
 /// Computes structured hunk diffs for all modified, added, and deleted non-secret
 /// UTF-8 files in `worktree_root` relative to `base_oid`.
 pub fn compute_worktree_diff(
@@ -70,7 +130,10 @@ pub fn compute_worktree_diff(
     let mut file_diffs = Vec::new();
 
     for rel in paths {
-        if !is_safe_rel_path(&rel) || is_builtin_secret(&rel) {
+        if !is_safe_rel_path(&rel) || is_excluded_diff_path(&rel) {
+            continue;
+        }
+        if check_no_symlink_inside(worktree_root, &rel).is_err() {
             continue;
         }
         let base_bytes = read_base_blob(git, worktree_root, base_oid, &rel)?;
@@ -158,17 +221,21 @@ pub fn apply_selected_hunks(
             continue;
         }
 
-        if !is_safe_rel_path(&diff.path) || is_builtin_secret(&diff.path) {
+        if !is_safe_rel_path(&diff.path) || is_excluded_diff_path(&diff.path) {
             return Err(WorkspaceError::Unsupported(format!(
                 "refusing to apply diff for protected or unsafe path '{}'",
                 diff.path
             )));
         }
+        check_no_symlink_inside(target_root, &diff.path)?;
+        if matches!(diff.status, WorkspaceFileDiffStatus::Added) {
+            check_no_symlink_inside(worktree_root, &diff.path)?;
+        }
 
         let target_path = target_root.join(Path::new(&diff.path));
         match diff.status {
             WorkspaceFileDiffStatus::Added => {
-                if target_path.exists() {
+                if std::fs::symlink_metadata(&target_path).is_ok() {
                     return Err(WorkspaceError::Conflict(format!(
                         "cannot add '{}': file already exists in target checkout",
                         diff.path
@@ -325,10 +392,10 @@ pub fn apply_selected_hunks(
                         Err(err)
                     } else {
                         created_dirs.push(parent.to_path_buf());
-                        std::fs::write(path, new_bytes)
+                        write_atomic(path, new_bytes)
                     }
                 } else {
-                    std::fs::write(path, new_bytes)
+                    write_atomic(path, new_bytes)
                 }
             }
             PlannedOp::Delete { path, .. } => std::fs::remove_file(path),
@@ -418,14 +485,20 @@ fn collect_changed_paths(
     }
 
     // Working tree status (captures untracked files too).
+    // Staged renames (`R`) and copies (`C`) emit a second NUL-terminated original path token.
     let status_out = git.run_in_repo(worktree_root, ["status", "--porcelain=v1", "-z", "-uall"])?;
-    for entry in status_out.split(|b| *b == 0) {
+    let mut entries = status_out.split(|b| *b == 0);
+    while let Some(entry) = entries.next() {
         if entry.len() < 4 {
             continue;
         }
+        let is_rename_or_copy = matches!(entry[0], b'R' | b'C') || matches!(entry[1], b'R' | b'C');
         let rel = String::from_utf8_lossy(&entry[3..]).replace('\\', "/");
         if !rel.is_empty() {
             set.insert(rel);
+        }
+        if is_rename_or_copy {
+            let _ = entries.next();
         }
     }
 
@@ -559,6 +632,20 @@ fn split_lines_preserving_trailing(norm: &str) -> (Vec<String>, bool) {
     let stripped = norm.strip_suffix('\n').unwrap_or(norm);
     let lines = stripped.split('\n').map(str::to_string).collect();
     (lines, trailing_nl)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_name = format!(".zeal-tmp-{}", uuid::Uuid::new_v4().simple());
+    let tmp_path = parent.join(tmp_name);
+    let write_res = (|| {
+        std::fs::write(&tmp_path, bytes)?;
+        std::fs::rename(&tmp_path, path)
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 fn is_safe_rel_path(rel: &str) -> bool {

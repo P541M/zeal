@@ -230,13 +230,19 @@ async fn core_engine_worktree_create_diff_selective_apply_and_remove() {
     .expect("edit wt");
 
     let list = match engine
-        .handle_command(ClientCommand::ListWorktrees { session_id: sid }, true)
+        .handle_command(
+            ClientCommand::ListWorktrees {
+                session_id: sid.clone(),
+            },
+            true,
+        )
         .await
         .expect("list worktrees")
     {
         CommandOutcome::Direct(ServerEvent::WorktreeList { worktrees }) => worktrees,
         other => panic!("expected WorktreeList, got {other:?}"),
     };
+    let sid_for_list = sid;
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].changed_files, 1);
 
@@ -283,6 +289,97 @@ async fn core_engine_worktree_create_diff_selective_apply_and_remove() {
     assert!(primary.contains("line 2 WT\n"));
     assert!(primary.contains("line 25\n"));
     assert!(!primary.contains("line 25 WT"));
+
+    // After partial merge (hunk 1 of 2), worktree MUST remain Active with 1 changed file.
+    let list_mid = match engine
+        .handle_command(
+            ClientCommand::ListWorktrees {
+                session_id: sid_for_list.clone(),
+            },
+            true,
+        )
+        .await
+        .expect("list mid")
+    {
+        CommandOutcome::Direct(ServerEvent::WorktreeList { worktrees }) => worktrees,
+        other => panic!("expected WorktreeList, got {other:?}"),
+    };
+    assert_eq!(list_mid[0].status, WorktreeStatus::Active);
+    assert_eq!(list_mid[0].changed_files, 1);
+
+    // Apply empty selection -> must stay Active.
+    let _empty = engine
+        .handle_command(
+            ClientCommand::ApplyWorktreeHunks {
+                worktree_id: wt.id.clone(),
+                selected_hunk_ids: Vec::new(),
+            },
+            true,
+        )
+        .await
+        .expect("apply empty");
+    let list_empty = match engine
+        .handle_command(
+            ClientCommand::ListWorktrees {
+                session_id: sid_for_list.clone(),
+            },
+            true,
+        )
+        .await
+        .expect("list after empty")
+    {
+        CommandOutcome::Direct(ServerEvent::WorktreeList { worktrees }) => worktrees,
+        other => panic!("expected WorktreeList, got {other:?}"),
+    };
+    assert_eq!(list_empty[0].status, WorktreeStatus::Active);
+
+    // Apply remaining hunk (#2) -> primary checkout now contains both edits.
+    let files2 = match engine
+        .handle_command(
+            ClientCommand::GetWorktreeDiff {
+                worktree_id: wt.id.clone(),
+            },
+            true,
+        )
+        .await
+        .expect("get diff 2")
+    {
+        CommandOutcome::Direct(ServerEvent::DiffUpdated { files, .. }) => files,
+        other => panic!("expected DiffUpdated, got {other:?}"),
+    };
+    assert_eq!(files2[0].hunks.len(), 2);
+    let _merged2 = engine
+        .handle_command(
+            ClientCommand::ApplyWorktreeHunks {
+                worktree_id: wt.id.clone(),
+                selected_hunk_ids: vec![files2[0].hunks[1].id.clone()],
+            },
+            true,
+        )
+        .await
+        .expect("apply remaining hunk");
+    let primary_after =
+        std::fs::read_to_string(repo.path().join("main.rs")).expect("read primary after");
+    assert!(primary_after.contains("line 2 WT\n"));
+    assert!(primary_after.contains("line 25 WT\n"));
+    let list_done = match engine
+        .handle_command(
+            ClientCommand::ListWorktrees {
+                session_id: sid_for_list,
+            },
+            true,
+        )
+        .await
+        .expect("list done")
+    {
+        CommandOutcome::Direct(ServerEvent::WorktreeList { worktrees }) => worktrees,
+        other => panic!("expected WorktreeList, got {other:?}"),
+    };
+    assert_eq!(
+        list_done[0].status,
+        WorktreeStatus::Active,
+        "partial sequential merge keeps worktree active (never strands unmerged hunks)"
+    );
 
     // Remove worktree cleanly.
     let removed = engine

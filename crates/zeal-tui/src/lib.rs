@@ -903,4 +903,63 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn diff_review_scrolls_to_keep_focused_hunk_visible() {
+        use zeal_protocol::{DiffHunk, DiffLine, DiffLineKind, FileDiff, FileDiffStatus};
+
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        handle_terminal_event(&mut app, press(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        let hunks: Vec<DiffHunk> = (1..=4)
+            .map(|i| DiffHunk {
+                id: format!("h{i}"),
+                old_start: i * 10,
+                old_lines: 4,
+                new_start: i * 10,
+                new_lines: 4,
+                lines: (0..4)
+                    .map(|j| DiffLine {
+                        kind: if j == 3 {
+                            DiffLineKind::Add
+                        } else {
+                            DiffLineKind::Context
+                        },
+                        content: format!("hunk_{i}_line_{j}"),
+                    })
+                    .collect(),
+            })
+            .collect();
+        app.apply_event(EventEnvelope {
+            session_id: String::new(),
+            seq: 0,
+            event: ServerEvent::DiffUpdated {
+                worktree_id: "wt-scroll".to_string(),
+                files: vec![FileDiff {
+                    path: "src/tall.rs".to_string(),
+                    status: FileDiffStatus::Modified,
+                    hunks,
+                }],
+            },
+        });
+
+        for _ in 0..3 {
+            handle_terminal_event(&mut app, press(KeyCode::Down, KeyModifiers::NONE));
+        }
+
+        let backend = ratatui::backend::TestBackend::new(100, 14);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|frame| app.render(frame)).expect("draw");
+        let buf = terminal.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..14 {
+            for x in 0..100 {
+                rendered.push_str(buf[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
+        assert!(
+            rendered.contains("hunk_4_line_3"),
+            "diff review must scroll so focused hunk 4 is visible:\n{rendered}"
+        );
+    }
 }

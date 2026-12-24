@@ -1353,6 +1353,9 @@ impl CoreEngine {
             } => {
                 let store = Arc::clone(&self.store);
                 let git_bin = self.config.checkpoints.git_binary.clone();
+                let checkpoints = self.checkpoints.clone();
+                let write_lock = Arc::clone(&self.write_lock);
+                let _wl_guard = write_lock.lock().await;
                 blocking(move || {
                     let rec = match store.get_worktree(&worktree_id) {
                         Ok(r) => r,
@@ -1363,6 +1366,19 @@ impl CoreEngine {
                         }
                     };
                     let session = store.get_session(&rec.session_id)?;
+                    // Coordinate with active turns and rewinds in the target workspace.
+                    let _turn_guard = match checkpoints.as_ref() {
+                        Some(service) => match service.try_begin_turn(&session.workspace_root) {
+                            Some(g) => Some(g),
+                            None => {
+                                return Ok(CommandOutcome::Rejected {
+                                    reason: "workspace is busy with a turn or rewind; try again"
+                                        .to_string(),
+                                });
+                            }
+                        },
+                        None => None,
+                    };
                     let target_root = Path::new(&session.workspace_root);
                     let wt_path = Path::new(&rec.path);
                     let git = match find_git(git_bin.as_deref(), wt_path) {
@@ -1391,7 +1407,14 @@ impl CoreEngine {
                             });
                         }
                     };
-                    let _ = store.update_worktree_status(&worktree_id, WorktreeStatus::Merged);
+                    let all_hunk_ids: HashSet<String> = diffs
+                        .iter()
+                        .flat_map(|d| d.hunks.iter().map(|h| h.id.clone()))
+                        .collect();
+                    let remaining_hunks = all_hunk_ids.difference(&selected).count();
+                    if report.applied_hunks > 0 && remaining_hunks == 0 {
+                        store.update_worktree_status(&worktree_id, WorktreeStatus::Merged)?;
+                    }
                     Ok(CommandOutcome::Direct(ServerEvent::WorktreeMerged {
                         worktree_id,
                         applied_files: report.applied_files,

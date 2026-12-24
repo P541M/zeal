@@ -151,3 +151,39 @@ fn create_does_not_execute_repo_post_checkout_hook() {
     let _info = mgr.create("sess3", "wt-hook").expect("create");
     assert!(!marker.exists(), "post-checkout hook must never execute");
 }
+
+#[test]
+fn remove_force_cleans_up_prunable_manually_deleted_worktree_and_branch() {
+    let dir = TempDir::new().expect("tempdir");
+    init_repo_with_commit(dir.path());
+    let git = find_git(None, dir.path()).expect("find git");
+    let mgr = WorktreeManager::new(git, dir.path().to_path_buf()).expect("WorktreeManager");
+
+    let info = mgr.create("sess4", "wt-stale").expect("create");
+    std::fs::remove_dir_all(&info.path).expect("manually delete dir");
+
+    mgr.remove("wt-stale", true)
+        .expect("force remove prunable worktree must succeed");
+
+    let branch_check = Command::new("git")
+        .current_dir(dir.path())
+        .args(["branch", "--list", "zeal/sess4/wt-stale"])
+        .output()
+        .expect("git branch");
+    assert!(
+        String::from_utf8_lossy(&branch_check.stdout)
+            .trim()
+            .is_empty(),
+        "branch should be deleted after force remove of prunable worktree"
+    );
+
+    let wt_list = Command::new("git")
+        .current_dir(dir.path())
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .expect("git worktree list");
+    assert!(
+        !String::from_utf8_lossy(&wt_list.stdout).contains("wt-stale"),
+        "stale worktree metadata should be pruned"
+    );
+}

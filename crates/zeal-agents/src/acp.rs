@@ -81,19 +81,45 @@ impl AcpBackend {
     }
 }
 
-fn ensure_outside_workspace(program: &Path, workspace_root: &Path) -> Result<(), AgentError> {
-    if let (Ok(real_ws), Ok(real_prog)) = (
-        std::fs::canonicalize(workspace_root),
-        std::fs::canonicalize(program),
-    ) && real_prog.starts_with(&real_ws)
-    {
+/// Filters custom ACP environment overrides, dropping `ZEAL_*` variables and
+/// Windows `NoDefaultCurrentDirectoryInExePath` so callers cannot undo
+/// daemon-token or `.cmd`/`.bat` cwd-hijack protections.
+#[must_use]
+pub fn filter_acp_env(vars: Vec<(String, String)>) -> Vec<(String, String)> {
+    vars.into_iter()
+        .filter(|(k, _)| {
+            let upper = k.to_ascii_uppercase();
+            !upper.starts_with("ZEAL_") && upper != "NODEFAULTCURRENTDIRECTORYINEXEPATH"
+        })
+        .collect()
+}
+
+fn ensure_outside_workspace(program: &Path, workspace_root: &Path) -> Result<PathBuf, AgentError> {
+    let real_ws = std::fs::canonicalize(workspace_root).map_err(|err| {
+        AgentError::SpawnFailed(format!(
+            "cannot canonicalize workspace '{}': {err}",
+            workspace_root.display()
+        ))
+    })?;
+    let candidate = if program.is_absolute() {
+        program.to_path_buf()
+    } else {
+        workspace_root.join(program)
+    };
+    let real_prog = std::fs::canonicalize(&candidate).map_err(|err| {
+        AgentError::SpawnFailed(format!(
+            "cannot canonicalize ACP binary '{}': {err}",
+            program.display()
+        ))
+    })?;
+    if real_prog.starts_with(&real_ws) {
         return Err(AgentError::SpawnFailed(format!(
             "refusing to execute ACP binary '{}' located inside workspace '{}'",
             program.display(),
             workspace_root.display()
         )));
     }
-    Ok(())
+    Ok(real_prog)
 }
 
 impl AgentBackend for AcpBackend {
@@ -110,14 +136,14 @@ impl AgentBackend for AcpBackend {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
         Box::pin(async move {
-            let program =
+            let resolved =
                 resolve_cli(&self.config.command, &req.workspace_root).map_err(|err| {
                     AgentError::SpawnFailed(format!(
                         "failed to resolve ACP binary '{}': {err}",
                         self.config.command.display()
                     ))
                 })?;
-            ensure_outside_workspace(&program, &req.workspace_root)?;
+            let program = ensure_outside_workspace(&resolved, &req.workspace_root)?;
 
             let mut cmd = Command::new(&program);
             cmd.args(&self.config.args)
@@ -126,10 +152,15 @@ impl AgentBackend for AcpBackend {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             apply_scrubbed_env(&mut cmd);
-            for (k, v) in &self.config.env {
-                if !k.to_ascii_uppercase().starts_with("ZEAL_") {
-                    cmd.env(k, v);
-                }
+            for (k, v) in filter_acp_env(self.config.env.clone()) {
+                cmd.env(k, v);
+            }
+            #[cfg(windows)]
+            if program
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+            {
+                cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
             }
 
             let mut managed = ManagedChild::spawn(&mut cmd).map_err(|err| {
@@ -479,20 +510,37 @@ fn parse_permission_query(req_id: &Value, params: &Value) -> BackendPermissionQu
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    let paths: Vec<Value> = tool_call
+    let loc_paths: Vec<String> = tool_call
         .get("locations")
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
                 .filter_map(|loc| loc.get("path").and_then(Value::as_str))
-                .map(|p| json!(p))
+                .map(str::to_string)
                 .collect()
         })
         .unwrap_or_default();
-    if !paths.is_empty()
+    if !loc_paths.is_empty()
         && let Some(obj) = input.as_object_mut()
     {
-        obj.insert("paths".to_string(), Value::Array(paths));
+        let mut merged: Vec<String> = match obj.get("paths") {
+            Some(Value::Array(existing)) => existing
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            Some(Value::String(single)) => vec![single.clone()],
+            _ => Vec::new(),
+        };
+        for p in loc_paths {
+            if !merged.contains(&p) {
+                merged.push(p);
+            }
+        }
+        obj.insert(
+            "paths".to_string(),
+            Value::Array(merged.into_iter().map(Value::String).collect()),
+        );
     }
 
     BackendPermissionQuery {

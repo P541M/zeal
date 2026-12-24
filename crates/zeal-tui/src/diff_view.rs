@@ -6,6 +6,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use std::cell::Cell;
 use std::collections::HashSet;
 use zeal_protocol::{ClientCommand, DiffLineKind, FileDiff, FileDiffStatus};
 
@@ -17,6 +18,7 @@ pub struct DiffReviewState {
     pub selected_hunks: HashSet<String>,
     pub cursor: usize,
     pub loaded: bool,
+    scroll: Cell<usize>,
 }
 
 impl DiffReviewState {
@@ -27,6 +29,7 @@ impl DiffReviewState {
         self.selected_hunks.clear();
         self.cursor = 0;
         self.loaded = false;
+        self.scroll.set(0);
     }
 
     /// Populates the state with a fresh diff, selecting all hunks by default.
@@ -39,6 +42,7 @@ impl DiffReviewState {
         self.files = files;
         self.cursor = 0;
         self.loaded = true;
+        self.scroll.set(0);
     }
 
     /// Total number of selectable hunks across all files.
@@ -115,6 +119,7 @@ impl DiffReviewState {
         frame.render_widget(Clear, area);
 
         let mut lines: Vec<Line<'static>> = Vec::new();
+        let mut focus_range: Option<(usize, usize)> = None;
         if !self.loaded {
             lines.push(Line::from("loading worktree diff…"));
         } else if self.worktree_id.is_none() {
@@ -141,6 +146,7 @@ impl DiffReviewState {
 
                 for hunk in &file.hunks {
                     let is_cursor = hunk_idx == self.cursor;
+                    let start_line = lines.len();
                     let checked = self.selected_hunks.contains(&hunk.id);
                     let marker = if is_cursor { "▶" } else { " " };
                     let box_str = if checked { "[x]" } else { "[ ]" };
@@ -171,13 +177,27 @@ impl DiffReviewState {
                             Style::default().fg(color),
                         )));
                     }
+                    if is_cursor {
+                        focus_range = Some((start_line, lines.len()));
+                    }
                     hunk_idx += 1;
                 }
             }
         }
 
         let max_lines = usize::from(area.height.saturating_sub(2)).max(1);
-        let visible: Vec<Line<'static>> = lines.into_iter().take(max_lines).collect();
+        let max_scroll = lines.len().saturating_sub(max_lines);
+        let mut scroll = self.scroll.get().min(max_scroll);
+        if let Some((start, end)) = focus_range {
+            if start < scroll {
+                scroll = start;
+            } else if end > scroll + max_lines {
+                scroll = end.saturating_sub(max_lines).min(start);
+            }
+        }
+        scroll = scroll.min(max_scroll);
+        self.scroll.set(scroll);
+        let visible: Vec<Line<'static>> = lines.into_iter().skip(scroll).take(max_lines).collect();
         let title =
             "Diff Review (Up/Down: hunk | Space: toggle | m: merge | x: discard | Esc: close)";
         let widget =

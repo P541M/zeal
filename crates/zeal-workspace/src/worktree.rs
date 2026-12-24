@@ -145,56 +145,93 @@ impl WorktreeManager {
     /// Removes the managed worktree `id` and deletes its `zeal/...` branch.
     pub fn remove(&self, id: &str, force: bool) -> Result<(), WorkspaceError> {
         validate_ident(id, "worktree id")?;
-        let existing = self.list()?.into_iter().find(|w| w.id == id);
-        let target_path = existing
-            .as_ref()
-            .map_or_else(|| self.worktrees_dir().join(id), |w| w.path.clone());
-        let branch = existing.as_ref().map(|w| w.branch.clone());
-
-        let mut last_err = None;
-        for (attempt, backoff) in std::iter::once(Duration::ZERO)
-            .chain(LOCK_RETRY_BACKOFFS)
-            .enumerate()
-        {
-            if attempt > 0 {
-                std::thread::sleep(backoff);
-            }
-            let target_str = target_path.to_string_lossy().into_owned();
-            let args: Vec<&str> = if force {
-                vec!["worktree", "remove", "--force", &target_str]
-            } else {
-                vec!["worktree", "remove", &target_str]
-            };
-            match self.git.run_in_repo(&self.repo_root, args) {
-                Ok(_) => {
-                    last_err = None;
-                    break;
+        let out = self
+            .git
+            .run_in_repo(&self.repo_root, ["worktree", "list", "--porcelain"])?;
+        let text = String::from_utf8_lossy(&out);
+        let managed_prefix = normalize_compare_key(&self.worktrees_dir());
+        let prefix_with_sep = format!("{managed_prefix}/");
+        let existing = parse_porcelain(&text).into_iter().find(|entry| {
+            let norm = normalize_path(&entry.path);
+            let key = normalize_compare_key(&norm);
+            key.strip_prefix(&prefix_with_sep).is_some_and(|rest| {
+                !rest.is_empty() && !rest.contains('/') && {
+                    let entry_id = norm
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| rest.to_string());
+                    entry_id == id
                 }
-                Err(err) => {
-                    let msg = err.to_string().to_ascii_lowercase();
-                    let transient = cfg!(windows)
-                        && (msg.contains("permission denied")
-                            || msg.contains("being used by another process")
-                            || msg.contains("unable to delete")
-                            || msg.contains("device or resource busy"));
-                    last_err = Some(err);
-                    if !transient {
+            })
+        });
+
+        let target_path = existing.as_ref().map_or_else(
+            || self.worktrees_dir().join(id),
+            |w| normalize_path(&w.path),
+        );
+        let branch = existing.as_ref().map(|w| {
+            w.branch
+                .strip_prefix("refs/heads/")
+                .unwrap_or(&w.branch)
+                .to_string()
+        });
+        let is_prunable = existing.as_ref().is_some_and(|w| w.prunable) || !target_path.exists();
+
+        if force && is_prunable {
+            self.git
+                .run_in_repo(&self.repo_root, ["worktree", "prune"])?;
+        } else {
+            let mut last_err = None;
+            for (attempt, backoff) in std::iter::once(Duration::ZERO)
+                .chain(LOCK_RETRY_BACKOFFS)
+                .enumerate()
+            {
+                if attempt > 0 {
+                    std::thread::sleep(backoff);
+                }
+                let target_str = target_path.to_string_lossy().into_owned();
+                let args: Vec<&str> = if force {
+                    vec!["worktree", "remove", "--force", &target_str]
+                } else {
+                    vec!["worktree", "remove", &target_str]
+                };
+                match self.git.run_in_repo(&self.repo_root, args) {
+                    Ok(_) => {
+                        last_err = None;
                         break;
+                    }
+                    Err(err) => {
+                        let msg = err.to_string().to_ascii_lowercase();
+                        let transient = cfg!(windows)
+                            && (msg.contains("permission denied")
+                                || msg.contains("being used by another process")
+                                || msg.contains("unable to delete")
+                                || msg.contains("device or resource busy"));
+                        last_err = Some(err);
+                        if !transient {
+                            break;
+                        }
                     }
                 }
             }
-        }
-        if let Some(err) = last_err {
-            return Err(err);
+            if let Some(err) = last_err {
+                return Err(err);
+            }
         }
 
         if let Some(branch_name) = branch
             && branch_name.starts_with("zeal/")
         {
             let flag = if force { "-D" } else { "-d" };
-            let _ = self
+            if let Err(err) = self
                 .git
-                .run_in_repo(&self.repo_root, ["branch", flag, &branch_name]);
+                .run_in_repo(&self.repo_root, ["branch", flag, &branch_name])
+            {
+                if !force {
+                    return Err(err);
+                }
+                tracing::warn!(branch = %branch_name, error = %err, "could not delete worktree branch");
+            }
         }
 
         let _ = self.git.run_in_repo(&self.repo_root, ["worktree", "prune"]);

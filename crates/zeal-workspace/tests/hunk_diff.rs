@@ -172,3 +172,64 @@ fn rolls_back_all_files_atomically_when_second_file_conflicts() {
         "fn b() { DIVERGED }\n"
     );
 }
+
+#[test]
+fn excludes_control_paths_and_handles_staged_renames_cleanly() {
+    let dir = TempDir::new().expect("tempdir");
+    init_repo(dir.path(), &[("old_file.rs", "fn moved() {}\n")]);
+
+    let git = find_git(None, dir.path()).expect("find git");
+    let mgr = WorktreeManager::new(git.clone(), dir.path().to_path_buf()).expect("mgr");
+    let wt = mgr.create("s4", "wt-control").expect("create");
+
+    // Create repo-local executable control files in worktree.
+    std::fs::create_dir_all(wt.path.join(".claude")).expect("mkdir .claude");
+    std::fs::write(wt.path.join(".claude").join("settings.json"), "{}").expect("write");
+    std::fs::write(wt.path.join(".mcp.json"), "{}").expect("write");
+
+    // Stage a rename so `git status --porcelain=v1 -z` emits `R  new_file.rs\0old_file.rs\0`.
+    git_cmd(&wt.path, &["mv", "old_file.rs", "new_file.rs"]);
+
+    let diffs = compute_worktree_diff(&git, &wt.path, &wt.base_oid).expect("diff");
+    let paths: Vec<&str> = diffs.iter().map(|d| d.path.as_str()).collect();
+    assert!(
+        !paths
+            .iter()
+            .any(|p| p.contains(".claude") || p.contains(".mcp.json")),
+        "control paths must be excluded: {paths:?}"
+    );
+    assert!(
+        !paths.contains(&"_file.rs"),
+        "staged rename must not slice 3 bytes off old_file.rs: {paths:?}"
+    );
+    assert!(
+        paths.contains(&"new_file.rs"),
+        "missing new_file.rs: {paths:?}"
+    );
+    assert!(
+        paths.contains(&"old_file.rs"),
+        "missing old_file.rs: {paths:?}"
+    );
+
+    // Forged control path diff must be rejected on apply.
+    let forged = vec![WorkspaceFileDiff {
+        path: ".mcp.json".to_string(),
+        status: WorkspaceFileDiffStatus::Added,
+        hunks: vec![WorkspaceDiffHunk {
+            id: "forged-mcp".to_string(),
+            old_start: 0,
+            old_lines: 0,
+            new_start: 1,
+            new_lines: 1,
+            lines: vec![WorkspaceDiffLine {
+                kind: WorkspaceDiffLineKind::Add,
+                content: "{}".to_string(),
+            }],
+        }],
+    }];
+    let mut sel = HashSet::new();
+    sel.insert("forged-mcp".to_string());
+    let err = apply_selected_hunks(dir.path(), &wt.path, &forged, &sel)
+        .expect_err("control path apply must be rejected");
+    assert!(matches!(err, WorkspaceError::Unsupported(_)), "got {err:?}");
+}

@@ -139,6 +139,7 @@ enum Commands {
         action: AuthAction,
     },
     /// Serve Zeal over ACP v1 JSON-RPC 2.0 stdio (pure JSON-RPC on stdout, logs on stderr).
+    /// Note: tool permission requests currently fail closed (denied) until client elicitation is wired.
     AcpServe,
     /// Manage isolated Smart Git worktrees and hunk-by-hunk diffs.
     Worktree {
@@ -738,12 +739,103 @@ async fn run_send(
     Ok(())
 }
 
+type SessionEventRx =
+    Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<zeal_protocol::EventEnvelope>>>;
+type SessionRxMap = Arc<tokio::sync::Mutex<std::collections::HashMap<String, SessionEventRx>>>;
+type SessionTxMap = Arc<
+    tokio::sync::Mutex<
+        std::collections::HashMap<String, tokio::sync::mpsc::Sender<zeal_protocol::EventEnvelope>>,
+    >,
+>;
+type CreateWaiterSlot =
+    Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<(String, u64), String>>>>>;
+
 struct ZealAcpHandler {
-    conn: tokio::sync::Mutex<ClientConnection>,
+    cmd_tx: tokio::sync::mpsc::Sender<ClientCommand>,
+    sessions: SessionRxMap,
+    create_waiter: CreateWaiterSlot,
+    create_lock: tokio::sync::Mutex<()>,
     backend: Option<BackendKind>,
     model: Option<String>,
     acp_agent: Option<String>,
     autonomy_mode: Option<AutonomyMode>,
+}
+
+impl ZealAcpHandler {
+    fn spawn(
+        mut conn: ClientConnection,
+        backend: Option<BackendKind>,
+        model: Option<String>,
+        acp_agent: Option<String>,
+        autonomy_mode: Option<AutonomyMode>,
+    ) -> Arc<Self> {
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<ClientCommand>(256);
+        let session_txs: SessionTxMap =
+            Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+        let sessions: SessionRxMap =
+            Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+        let create_waiter: CreateWaiterSlot = Arc::new(tokio::sync::Mutex::new(None));
+
+        let tx_map = Arc::clone(&session_txs);
+        let waiter_slot = Arc::clone(&create_waiter);
+        let sessions_ref = Arc::clone(&sessions);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    maybe_cmd = cmd_rx.recv() => {
+                        let Some(cmd) = maybe_cmd else {
+                            break;
+                        };
+                        if conn.send_command(cmd).await.is_err() {
+                            break;
+                        }
+                    }
+                    recv = conn.recv_event() => {
+                        let Ok(Some(env)) = recv else {
+                            if let Some(tx) = waiter_slot.lock().await.take() {
+                                let _ = tx.send(Err("connection closed".to_string()));
+                            }
+                            break;
+                        };
+                        match &env.event {
+                            ServerEvent::SessionCreated { session_id, .. } => {
+                                let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(256);
+                                tx_map.lock().await.insert(session_id.clone(), ev_tx);
+                                sessions_ref
+                                    .lock()
+                                    .await
+                                    .insert(session_id.clone(), Arc::new(tokio::sync::Mutex::new(ev_rx)));
+                                if let Some(tx) = waiter_slot.lock().await.take() {
+                                    let _ = tx.send(Ok((session_id.clone(), env.seq)));
+                                }
+                            }
+                            ServerEvent::CommandRejected { reason } if env.session_id.is_empty() => {
+                                if let Some(tx) = waiter_slot.lock().await.take() {
+                                    let _ = tx.send(Err(reason.clone()));
+                                }
+                            }
+                            _ => {
+                                if let Some(ev_tx) = tx_map.lock().await.get(&env.session_id).cloned() {
+                                    let _ = ev_tx.send(env).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Arc::new(Self {
+            cmd_tx,
+            sessions,
+            create_waiter,
+            create_lock: tokio::sync::Mutex::new(()),
+            backend,
+            model,
+            acp_agent,
+            autonomy_mode,
+        })
+    }
 }
 
 impl AcpServerHandler for ZealAcpHandler {
@@ -754,26 +846,62 @@ impl AcpServerHandler for ZealAcpHandler {
         Box<dyn std::future::Future<Output = Result<String, zeal_agents::AgentError>> + Send + 'a>,
     > {
         Box::pin(async move {
-            let mut conn = self.conn.lock().await;
+            let _serial = self.create_lock.lock().await;
             let resolved_cwd = if cwd.trim().is_empty() || cwd == "." {
                 current_workspace_root()
                     .map_err(|e| zeal_agents::AgentError::Protocol(e.to_string()))?
             } else {
                 cwd
             };
-            attach_or_create_session(
-                &mut conn,
-                SessionTarget {
-                    session: None,
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            *self.create_waiter.lock().await = Some(tx);
+            self.cmd_tx
+                .send(ClientCommand::CreateSession {
                     workspace_root: resolved_cwd,
+                    title: None,
                     backend: self.backend,
                     model: self.model.clone(),
                     acp_agent: self.acp_agent.clone(),
                     autonomy_mode: self.autonomy_mode,
-                },
-            )
-            .await
-            .map_err(|e| zeal_agents::AgentError::Protocol(e.to_string()))
+                })
+                .await
+                .map_err(|_| zeal_agents::AgentError::Protocol("connection closed".to_string()))?;
+
+            let (session_id, created_seq) = rx
+                .await
+                .map_err(|_| zeal_agents::AgentError::Protocol("connection closed".to_string()))?
+                .map_err(zeal_agents::AgentError::Protocol)?;
+
+            self.cmd_tx
+                .send(ClientCommand::SubscribeSession {
+                    session_id: session_id.clone(),
+                    last_seen_seq: created_seq,
+                })
+                .await
+                .map_err(|_| zeal_agents::AgentError::Protocol("connection closed".to_string()))?;
+
+            let rx_arc = self
+                .sessions
+                .lock()
+                .await
+                .get(&session_id)
+                .cloned()
+                .ok_or_else(|| {
+                    zeal_agents::AgentError::Protocol("session channel missing".to_string())
+                })?;
+            let mut ev_rx = rx_arc.lock().await;
+            while let Some(env) = ev_rx.recv().await {
+                match env.event {
+                    ServerEvent::ReplayComplete { .. } => return Ok(session_id),
+                    ServerEvent::CommandRejected { reason } => {
+                        return Err(zeal_agents::AgentError::Protocol(reason));
+                    }
+                    _ => {}
+                }
+            }
+            Err(zeal_agents::AgentError::Protocol(
+                "connection closed while subscribing".to_string(),
+            ))
         })
     }
 
@@ -787,32 +915,52 @@ impl AcpServerHandler for ZealAcpHandler {
         Box<dyn std::future::Future<Output = Result<String, zeal_agents::AgentError>> + Send + 'a>,
     > {
         Box::pin(async move {
-            let mut conn = self.conn.lock().await;
-            conn.send_command(ClientCommand::SendMessage {
-                session_id: session_id.clone(),
-                content: prompt,
-            })
-            .await
-            .map_err(|e| zeal_agents::AgentError::Protocol(e.to_string()))?;
+            let rx_arc = self
+                .sessions
+                .lock()
+                .await
+                .get(&session_id)
+                .cloned()
+                .ok_or_else(|| {
+                    zeal_agents::AgentError::Protocol(format!("unknown session '{session_id}'"))
+                })?;
+            let mut ev_rx = rx_arc.lock().await;
+
+            self.cmd_tx
+                .send(ClientCommand::SendMessage {
+                    session_id: session_id.clone(),
+                    content: prompt,
+                })
+                .await
+                .map_err(|_| zeal_agents::AgentError::Protocol("connection closed".to_string()))?;
+
+            let mut saw_activity = false;
+            let mut saw_error: Option<String> = None;
 
             loop {
                 tokio::select! {
                     () = cancel.cancelled() => {
-                        let _ = conn.send_command(ClientCommand::CancelTurn { session_id }).await;
+                        let _ = self.cmd_tx.send(ClientCommand::CancelTurn { session_id }).await;
                         return Ok("cancelled".to_string());
                     }
-                    recv = conn.recv_event() => {
-                        let Some(env) = recv.map_err(|e| zeal_agents::AgentError::Protocol(e.to_string()))? else {
+                    maybe_env = ev_rx.recv() => {
+                        let Some(env) = maybe_env else {
                             return Err(zeal_agents::AgentError::Protocol("connection closed".to_string()));
                         };
                         match env.event {
+                            ServerEvent::AgentStateChanged { state } if state == "streaming" => {
+                                saw_activity = true;
+                            }
                             ServerEvent::TokenDelta { text } => {
+                                saw_activity = true;
                                 let _ = update_tx.send(AcpServerUpdate::AgentMessageChunk(text)).await;
                             }
                             ServerEvent::ThinkingDelta { text } => {
+                                saw_activity = true;
                                 let _ = update_tx.send(AcpServerUpdate::AgentThoughtChunk(text)).await;
                             }
                             ServerEvent::ToolCallStarted { call_id, tool_name, input_summary } => {
+                                saw_activity = true;
                                 let _ = update_tx.send(AcpServerUpdate::ToolCall {
                                     call_id,
                                     title: format!("{tool_name} {input_summary}"),
@@ -820,6 +968,7 @@ impl AcpServerHandler for ZealAcpHandler {
                                 }).await;
                             }
                             ServerEvent::ToolCallCompleted { call_id, is_error, summary } => {
+                                saw_activity = true;
                                 let _ = update_tx.send(AcpServerUpdate::ToolCallUpdate {
                                     call_id,
                                     status: if is_error { "failed" } else { "completed" }.to_string(),
@@ -827,17 +976,23 @@ impl AcpServerHandler for ZealAcpHandler {
                                 }).await;
                             }
                             ServerEvent::PermissionRequested { request_id, .. } => {
-                                let _ = conn.send_command(ClientCommand::DenyPermission {
+                                let _ = self.cmd_tx.send(ClientCommand::DenyPermission {
                                     request_id,
                                     reason: Some("acp-serve fails closed on permission requests".to_string()),
                                 }).await;
                             }
-                            ServerEvent::TurnCompleted => return Ok("end_turn".to_string()),
-                            ServerEvent::AgentStateChanged { state } if state == "idle" => {
-                                return Ok("end_turn".to_string());
+                            ServerEvent::TurnCompleted => {
+                                saw_activity = true;
+                            }
+                            ServerEvent::AgentStateChanged { state } if state == "idle" && saw_activity => {
+                                return match saw_error {
+                                    Some(err) => Err(zeal_agents::AgentError::Protocol(err)),
+                                    None => Ok("end_turn".to_string()),
+                                };
                             }
                             ServerEvent::Error { message } => {
-                                return Err(zeal_agents::AgentError::Protocol(message));
+                                saw_activity = true;
+                                saw_error = Some(message);
                             }
                             ServerEvent::CommandRejected { reason } => {
                                 return Err(zeal_agents::AgentError::Protocol(reason));
@@ -857,9 +1012,9 @@ impl AcpServerHandler for ZealAcpHandler {
         Box<dyn std::future::Future<Output = Result<(), zeal_agents::AgentError>> + Send + 'a>,
     > {
         Box::pin(async move {
-            let conn = self.conn.lock().await;
-            let _ = conn
-                .send_command(ClientCommand::CancelTurn { session_id })
+            let _ = self
+                .cmd_tx
+                .send(ClientCommand::CancelTurn { session_id })
                 .await;
             Ok(())
         })
@@ -1098,13 +1253,8 @@ async fn main() -> Result<()> {
         Some(Commands::Auth { action }) => run_auth(action),
         Some(Commands::AcpServe) => {
             let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Cli).await?;
-            let handler = Arc::new(ZealAcpHandler {
-                conn: tokio::sync::Mutex::new(conn),
-                backend,
-                model: cli.model,
-                acp_agent: cli.acp_agent,
-                autonomy_mode,
-            });
+            let handler =
+                ZealAcpHandler::spawn(conn, backend, cli.model, cli.acp_agent, autonomy_mode);
             let stdin = tokio::io::BufReader::new(tokio::io::stdin());
             let stdout = tokio::io::stdout();
             run_acp_server(stdin, stdout, handler)

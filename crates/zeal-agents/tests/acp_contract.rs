@@ -597,3 +597,161 @@ async fn acp_server_roundtrip_initialize_new_prompt_and_cancel() {
             .contains(&"srv-sess-1".to_string())
     );
 }
+
+#[tokio::test]
+async fn acp_permission_merges_raw_input_paths_with_locations_without_dropping_secrets() {
+    let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+    let (server_read, mut server_write) = tokio::io::split(server_io);
+    let (client_read, client_write) = tokio::io::split(client_io);
+
+    let mock = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read);
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\n")
+            .await
+            .expect("init");
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s-merge\"}}\n")
+            .await
+            .expect("new");
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":700,"method":"session/request_permission","params":{"sessionId":"s-merge","toolCall":{"toolCallId":"tc-m","kind":"edit","rawInput":{"paths":[".env"]},"locations":[{"path":"src/lib.rs"}]},"options":[{"optionId":"deny","kind":"reject_once"}]}}"#,
+            )
+            .await
+            .expect("perm");
+        server_write.write_all(b"\n").await.expect("nl");
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}\n")
+            .await
+            .expect("done");
+    });
+
+    let captured = Arc::new(Mutex::new(Vec::<BackendPermissionQuery>::new()));
+    let cap_clone = Arc::clone(&captured);
+    let on_perm: PermissionCallback = Arc::new(move |q| {
+        cap_clone.lock().expect("lock").push(q);
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "nope".into(),
+            }
+        })
+    });
+
+    let (ev_tx, _ev_rx) = mpsc::channel(16);
+    run_acp_protocol(
+        BufReader::new(client_read),
+        client_write,
+        sample_req(PathBuf::from("C:\\repo"), None),
+        ev_tx,
+        on_perm,
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("protocol ok");
+    mock.await.expect("mock");
+
+    let qs = captured.lock().expect("lock").clone();
+    assert_eq!(qs.len(), 1);
+    let paths: Vec<&str> = qs[0]
+        .input
+        .get("paths")
+        .and_then(Value::as_array)
+        .expect("paths array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        paths.contains(&".env"),
+        "rawInput.paths must not be overwritten by locations: {paths:?}"
+    );
+    assert!(
+        paths.contains(&"src/lib.rs"),
+        "locations path must be merged: {paths:?}"
+    );
+}
+
+#[tokio::test]
+async fn acp_rejects_relative_workspace_binary_and_uncanonicalizable_path() {
+    let ws = tempfile::TempDir::new().expect("ws");
+    let rel_name = if cfg!(windows) {
+        r".\evil.cmd"
+    } else {
+        "./evil.sh"
+    };
+    let planted = ws
+        .path()
+        .join(if cfg!(windows) { "evil.cmd" } else { "evil.sh" });
+    std::fs::write(&planted, b"@echo off\r\nexit /b 0\r\n").expect("write planted");
+
+    let backend_rel = AcpBackend::new(AcpAgentConfig {
+        name: "rel-evil".to_string(),
+        command: PathBuf::from(rel_name),
+        args: Vec::new(),
+        env: Vec::new(),
+        permission_timeout: Duration::from_secs(1),
+    });
+    let (ev_tx, _ev_rx) = mpsc::channel(4);
+    let on_perm: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    let err = backend_rel
+        .run_turn(
+            sample_req(ws.path().to_path_buf(), None),
+            ev_tx,
+            Arc::clone(&on_perm),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("relative workspace binary must be rejected");
+    assert!(matches!(err, AgentError::SpawnFailed(_)), "got {err:?}");
+
+    let backend_missing = AcpBackend::new(AcpAgentConfig {
+        name: "missing".to_string(),
+        command: ws.path().join("does-not-exist-bin"),
+        args: Vec::new(),
+        env: Vec::new(),
+        permission_timeout: Duration::from_secs(1),
+    });
+    let (ev_tx2, _ev_rx2) = mpsc::channel(4);
+    let err2 = backend_missing
+        .run_turn(
+            sample_req(ws.path().to_path_buf(), None),
+            ev_tx2,
+            on_perm,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("missing binary must fail closed");
+    assert!(matches!(err2, AgentError::SpawnFailed(_)), "got {err2:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn acp_env_guard_blocks_overriding_no_default_current_directory_in_exe_path() {
+    let vars = vec![
+        (
+            "NoDefaultCurrentDirectoryInExePath".to_string(),
+            "0".to_string(),
+        ),
+        (
+            "nodefaultcurrentdirectoryinexepath".to_string(),
+            "0".to_string(),
+        ),
+        ("FOO".to_string(), "bar".to_string()),
+        ("ZEAL_TOKEN".to_string(), "secret".to_string()),
+    ];
+    let filtered = zeal_agents::acp::filter_acp_env(vars);
+    assert_eq!(filtered, vec![("FOO".to_string(), "bar".to_string())]);
+}
