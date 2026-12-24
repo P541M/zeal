@@ -614,15 +614,18 @@ Lives as the top **Profile** section inside Settings (100% locally computed from
 - `zeal-agents`: **Codex adapter** (`app-server`, approvals, usage, rate-limit snapshots) with recorded-transcript contract tests.
 - **Exit Criteria:** All three core backends (Native Rust Agent, Claude Code, Codex) run seamlessly as equal peers in the same TUI and headless CLI under one Permission Broker.
 
-### Phase 2 — Safety Net & Code Intelligence
+### Phase 2A — Safety Net
 - **Workspace Trust gate (D19)** with SHA-256 pinning for repo-local `.zeal/config.toml` and `.zeal/hooks.toml` + monotonic policy merging.
-- Shadow Git checkpoints (per turn + pre-shell in non-sandboxed modes, excluding `.env*`/secret globs) and rewind for all backends (exact for native; filesystem restore + forked/fresh session with summary for external CLIs).
-- `tree-sitter` repo map & symbol search; background `LspManager` injecting diagnostics into edit results (gated on Workspace Trust for custom project LSP paths).
+- Shadow Git checkpoints (per turn + pre-shell in non-sandboxed modes, excluding `.env*`/secret globs) and rewind for all backends (exact for native; filesystem restore + fresh session seeded with the remaining conversation for external CLIs).
 - Lifecycle hooks (`pre_tool`, `post_edit`, `on_stop` verification gate).
+- **Exit Criteria:** Untrusted repos prompt before activating project hooks; rewind works for every backend; `on_stop` gates block completion until green.
+
+### Phase 2B — Code Intelligence & Context
+- `tree-sitter` repo map & symbol search; background `LspManager` injecting diagnostics into edit results (gated on Workspace Trust for custom project LSP paths).
 - Context compaction with pinned context; SQLite FTS5 memory (with `global`-write user confirmation & provenance tagging); usage ledger.
 - Side Chat (fast model routing, promote-to-main).
 - MCP client + plugin manifests (MCP + `@`-mention providers) + local `@file` / `@folder` / `@symbol` / `@git-*` mentions; Skills Hub backend discovery.
-- **Exit Criteria:** Native agent self-corrects compiler errors via LSP on edit; untrusted repos prompt before activating project hooks/MCPs; rewind works for every backend; `on_stop` gates block completion until green; `@github:pr/123` attaches context via an MCP-backed plugin.
+- **Exit Criteria:** Native agent self-corrects compiler errors via LSP on edit; untrusted repos prompt before activating project MCP servers; `@github:pr/123` attaches context via an MCP-backed plugin.
 
 ### Phase 3 — Multi-Subscription Orchestration & Baseline Process-Tree Sandboxing
 - **Baseline `SandboxRunner` (D20):** filesystem write-scoping to active workspace/worktree + Job Object/process-tree containment wrapping native PTY shells, external CLI backends, and `stdio` MCP servers before unattended tasks run.

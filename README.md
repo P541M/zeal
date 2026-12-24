@@ -5,7 +5,7 @@
 
 A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, headless CLI, and `gpui` desktop app later) that treats its own native Rust agent engine and subscribed CLI agents (**Claude Code**, **Codex CLI**, **Gemini CLI**, **OpenCode**, and custom ACP agents) as equal, first-class peers.
 
-> **Status:** Early development — **Phase 0, Phase 1A & Phase 1B complete**, next up **Phase 2 (Safety Net & Code Intelligence)**.
+> **Status:** Early development — **Phase 0, Phase 1A, Phase 1B & Phase 2A complete**, next up **Phase 2B (Code Intelligence & Context)**.
 
 ## Why Zeal?
 
@@ -22,6 +22,7 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, hea
 - [Phase 0 Implementation Plan](docs/superpowers/plans/2026-12-23-phase-0-workspace-and-daemon-ipc.md) — Completed task-by-task plan for Phase 0.
 - [Phase 1A Design](docs/superpowers/specs/2026-12-23-phase-1a-design.md) & [Phase 1A Implementation Plan](docs/superpowers/plans/2026-12-23-phase-1a-tui-broker-claude.md) — Completed design and task-by-task plan for Phase 1A.
 - [Phase 1B Design](docs/superpowers/specs/2026-12-23-phase-1b-design.md) & [Phase 1B Implementation Plan](docs/superpowers/plans/2026-12-23-phase-1b-native-agent-and-codex.md) — Completed design and task-by-task plan for Phase 1B.
+- [Phase 2A Design](docs/superpowers/specs/2026-12-23-phase-2a-design.md) & [Phase 2A Implementation Plan](docs/superpowers/plans/2026-12-23-phase-2a.md) — Completed design and task-by-task plan for Phase 2A.
 
 ## Roadmap
 
@@ -30,17 +31,48 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, hea
 | **Phase 0** | Cargo workspace skeleton, local daemon IPC (authenticated named pipe / Unix socket), `--no-daemon`, SQLite event store | Complete |
 | **Phase 1A** | Daily-driver `ratatui` TUI, authoritative Permission Broker, Claude Code adapter (`stream-json`), `zeal run` | Complete |
 | **Phase 1B** | Native Rust agent (`zeal-llm` + `zeal-tools`), Codex CLI adapter (`app-server`) | Complete |
-| **Phase 2** | Workspace Trust, shadow Git checkpoints & rewind, `tree-sitter` repo map, LSP-on-edit, hooks, Side Chat, MCP/Plugins & `@` mentions | Planned |
+| **Phase 2A** | Workspace Trust, shadow Git checkpoints & rewind, lifecycle hooks with `on_stop` verification gates | Complete |
+| **Phase 2B** | `tree-sitter` repo map, LSP-on-edit, compaction & memory, Side Chat, MCP/Plugins & `@` mentions | Planned |
 | **Phase 3** | Baseline OS `SandboxRunner`, smart Git worktrees & hunk review, delegation, background task queue, handoff, cross-agent review, ACP | Planned |
 | **Phase 4** | Pure Rust `gpui` desktop app (3-pane Mission Control, Settings, Profile heatmap) with full TUI parity | Planned |
 | **Phase 5** | CDP browser automation (`zeal-browser`), advanced sandbox network policies, packaging & release | Planned |
+
+## Safety Net
+
+**Rewind.** Zeal snapshots the workspace before every turn and before shell commands, in a shadow repository that never touches your own `.git`. Press `Ctrl+R` in the TUI, pick a point, and both files and conversation go back to it. The state before the rewind is saved first, so a rewind can be undone the same way. Credential files, ignored files, files over 10 MiB, and nested repositories are not covered. Requires Git 2.32 or newer; settings are in `config.toml` under `[checkpoints]` (`enabled`, `git_binary`, `max_file_mb`).
+
+**Workspace Trust.** A repository can carry its own `.zeal/config.toml` and `.zeal/hooks.toml`. They do nothing, and agents stay read-only, until you have reviewed and trusted them: `Ctrl+T` in the TUI, or `zeal trust status` and `zeal trust grant --sha256 <hash>`. Any change to the files needs a new review. Project configuration can only tighten your own settings.
+
+**Hooks.** Defined in `hooks.toml` in your Zeal config directory (all workspaces) or in a trusted repository's `.zeal/hooks.toml`:
+
+```toml
+# Exit code 0 means no objection. Anything else blocks the tool call.
+[[pre_tool]]
+name = "no-force-push"
+command = ["python", "scripts/check_command.py"]
+tools = ["shell"]            # tool names, or read, search, edit, shell, external
+
+# Runs after each successful edit. Failures are reported, not undone.
+[[post_edit]]
+name = "format"
+command = ["cargo", "fmt", "--all"]
+
+# The turn completes only when this passes. Failures go back to the agent.
+[[on_stop]]
+name = "tests"
+command = ["cargo", "test"]
+timeout_secs = 900
+max_attempts = 3
+```
+
+Hooks run in the workspace root without a shell and receive the event as one JSON object on stdin.
 
 ## Development
 
 ### Prerequisites
 
 - **Rust** (stable toolchain via `rustup`, edition 2024)
-- **Git**
+- **Git** 2.32 or newer
 
 ### Common Commands
 

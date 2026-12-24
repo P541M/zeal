@@ -18,7 +18,8 @@ Always consult [docs/ARCHITECTURE_SPEC.md](docs/ARCHITECTURE_SPEC.md) for system
 Respect strict one-way dependencies across the workspace:
 
 - `zeal-protocol` — Wire types (`ClientCommand`, `ServerEvent`, `Hello`, framing). Zero dependency on `zeal-core`, `zeal-daemon`, `rusqlite`, or UI crates.
-- `zeal-core` — Session state machine, SQLite event store, config loader, permission broker, orchestrator, native agent loop. Depends on `zeal-protocol` (and later `zeal-llm`, `zeal-tools`, `zeal-workspace`, `zeal-agents`, `zeal-mcp`, `zeal-plugins`). Never depends on `zeal-daemon`, `zeal-tui`, or `zeal-gui`.
+- `zeal-core` — Session state machine, SQLite event store, config loader, permission broker, orchestrator, native agent loop. Depends on `zeal-protocol`, `zeal-llm`, `zeal-tools`, `zeal-workspace`, and `zeal-agents` (and later `zeal-mcp`, `zeal-plugins`). Never depends on `zeal-daemon`, `zeal-tui`, or `zeal-gui`.
+- `zeal-workspace` — Shadow Git checkpoints: snapshot, restore, and the isolated `git` runner. Depends on no other Zeal crate.
 - `zeal-daemon` — Local IPC server/client, auto-spawn lifecycle, control-token auth, peer-PID ancestry checks, event fan-out. Depends on `zeal-protocol` and `zeal-core`.
 - `zeal-tui` — `ratatui` thin client speaking only `zeal-protocol` (via daemon IPC or `--no-daemon` in-process transport).
 - `zeal-gui` *(Phase 4)* — `gpui` thin client speaking only `zeal-protocol`.
