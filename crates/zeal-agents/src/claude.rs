@@ -1,7 +1,7 @@
 //! Claude Code CLI adapter driving bidirectional `stream-json` stdio with
 //! `--permission-prompt-tool stdio` and `--permission-mode manual`.
 
-use crate::process::{ManagedChild, apply_scrubbed_env};
+use crate::process::{ManagedChild, apply_scrubbed_env, resolve_cli};
 use crate::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
     BackendTurnRequest, ChildPidCallback, PermissionCallback,
@@ -133,7 +133,13 @@ impl AgentBackend for ClaudeCodeBackend {
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
         Box::pin(async move {
             let args = self.build_args(&req);
-            let mut cmd = Command::new(&self.config.binary);
+            let program = resolve_cli(&self.config.binary, &req.workspace_root).map_err(|err| {
+                AgentError::SpawnFailed(format!(
+                    "failed to spawn '{}': {err}",
+                    self.config.binary.display()
+                ))
+            })?;
+            let mut cmd = Command::new(program);
             cmd.args(&args)
                 .current_dir(&req.workspace_root)
                 .stdin(Stdio::piped())

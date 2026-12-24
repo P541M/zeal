@@ -1,6 +1,6 @@
 //! Codex CLI adapter driving `codex app-server` over newline-delimited JSON-RPC 2.0 stdio.
 
-use crate::process::{ManagedChild, apply_scrubbed_env};
+use crate::process::{ManagedChild, apply_scrubbed_env, resolve_cli};
 use crate::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
     BackendTurnRequest, ChildPidCallback, PermissionCallback,
@@ -82,7 +82,13 @@ impl AgentBackend for CodexBackend {
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
         Box::pin(async move {
             let args = self.build_args();
-            let mut cmd = Command::new(&self.config.binary);
+            let program = resolve_cli(&self.config.binary, &req.workspace_root).map_err(|err| {
+                AgentError::SpawnFailed(format!(
+                    "failed to spawn '{}': {err}",
+                    self.config.binary.display()
+                ))
+            })?;
+            let mut cmd = Command::new(program);
             cmd.args(&args)
                 .current_dir(&req.workspace_root)
                 .stdin(Stdio::piped())
