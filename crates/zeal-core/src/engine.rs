@@ -460,9 +460,10 @@ where
         .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))?
 }
 
-/// First line of `text`, short enough for a list entry.
+/// First line of `text`, redacted and short enough for a list entry.
 fn one_line(text: &str) -> String {
-    let line = text.trim().lines().next().unwrap_or("").trim();
+    let redacted = redact_secrets(text);
+    let line = redacted.trim().lines().next().unwrap_or("").trim();
     if line.chars().count() <= 80 {
         return line.to_string();
     }
@@ -2010,4 +2011,67 @@ async fn evaluate_and_await_permission(
 async fn record_audit(store: &Arc<EventStore>, entry: PermissionAuditRecord) {
     let s = Arc::clone(store);
     let _ = tokio::task::spawn_blocking(move || s.record_permission_audit(&entry)).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_line_redacts_secrets_crossing_the_truncation_boundary() {
+        let pad = "a".repeat(70);
+        let cases: Vec<(String, String, &str)> = vec![
+            (
+                format!("{pad} sk-ant-{}", "x9".repeat(10)),
+                "sk-ant-".to_string(),
+                "sk-ant-",
+            ),
+            (
+                format!("{pad} sk-{}", "y8".repeat(10)),
+                "sk-y8".to_string(),
+                "sk-",
+            ),
+            (
+                format!("{pad} ghp_{}", "z7".repeat(10)),
+                "ghp_".to_string(),
+                "ghp_",
+            ),
+            (
+                format!("{pad} AIza{}", "w6".repeat(10)),
+                "AIza".to_string(),
+                "AIza",
+            ),
+            (
+                format!("{} Bearer {}", "b".repeat(66), "q5".repeat(10)),
+                "q5q5".to_string(),
+                "bearer",
+            ),
+            (
+                format!("{pad} {}", "ab".repeat(32)),
+                "ababab".to_string(),
+                "hex64",
+            ),
+            (
+                format!(
+                    "{} -----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----",
+                    "c".repeat(65),
+                    "m4".repeat(20)
+                ),
+                "BEGIN".to_string(),
+                "pem",
+            ),
+        ];
+
+        for (input, leaked, label) in cases {
+            let summary = one_line(&input);
+            assert!(
+                !summary.contains(&leaked),
+                "{label}: secret leaked into summary: {summary:?}"
+            );
+            assert!(
+                summary.chars().count() <= 80,
+                "{label}: summary exceeded 80 chars: {summary:?}"
+            );
+        }
+    }
 }
