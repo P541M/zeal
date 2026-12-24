@@ -59,8 +59,8 @@ pub struct ApplyReport {
     pub applied_hunks: usize,
 }
 
-const EXCLUDED_CONTROL_DIRS: &[&str] = &[".claude", ".codex", ".agents"];
-const EXCLUDED_CONTROL_FILES: &[&str] = &[".mcp.json"];
+const EXCLUDED_CONTROL_DIRS: &[&str] = &[".claude", ".codex", ".agents", ".gemini", ".opencode"];
+const EXCLUDED_CONTROL_FILES: &[&str] = &[".mcp.json", "opencode.json", "opencode.jsonc"];
 
 fn is_excluded_diff_path(rel: &str) -> bool {
     if is_builtin_secret(rel) {
@@ -469,7 +469,15 @@ fn collect_changed_paths(
     // Tracked changes relative to base_oid.
     let diff_out = git.run_in_repo(
         worktree_root,
-        ["diff", "--name-status", "-z", "--no-renames", base_oid],
+        [
+            "diff",
+            "--name-status",
+            "-z",
+            "--no-renames",
+            // Git would run in each submodule with the settings of that repository.
+            "--ignore-submodules=all",
+            base_oid,
+        ],
     )?;
     let mut parts = diff_out.split(|b| *b == 0);
     while let Some(status) = parts.next() {
@@ -486,7 +494,16 @@ fn collect_changed_paths(
 
     // Working tree status (captures untracked files too).
     // Staged renames (`R`) and copies (`C`) emit a second NUL-terminated original path token.
-    let status_out = git.run_in_repo(worktree_root, ["status", "--porcelain=v1", "-z", "-uall"])?;
+    let status_out = git.run_in_repo(
+        worktree_root,
+        [
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "-uall",
+            "--ignore-submodules=all",
+        ],
+    )?;
     let mut entries = status_out.split(|b| *b == 0);
     while let Some(entry) = entries.next() {
         if entry.len() < 4 {

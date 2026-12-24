@@ -1,6 +1,7 @@
 //! Isolated invocations of the system `git` executable.
 
 use crate::WorkspaceError;
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -26,14 +27,72 @@ impl GitBinary {
         &self.path
     }
 
-    /// Runs a git command against a normal repository directory with `GIT_*` / `ZEAL_*`
-    /// variables scrubbed, repository hooks disabled, and interactive prompts off.
+    /// Runs git in a repository of the user, whose settings are not trusted: programs
+    /// that they name, such as hooks and filters, never run.
     pub(crate) fn run_in_repo<I, S>(&self, cwd: &Path, args: I) -> Result<Vec<u8>, WorkspaceError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        self.run_in_repo_and(cwd, None, args)
+    }
+
+    /// Like [`Self::run_in_repo`], for a command that also works in `other`, a worktree
+    /// that can have settings of its own.
+    pub(crate) fn run_in_repo_and<I, S>(
+        &self,
+        cwd: &Path,
+        other: Option<&Path>,
+        args: I,
+    ) -> Result<Vec<u8>, WorkspaceError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().into()).collect();
+        let runs_filters = args
+            .first()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| matches!(name, "diff" | "reset" | "status" | "worktree"));
+        let mut filters = BTreeSet::new();
+        if runs_filters {
+            for dir in std::iter::once(cwd).chain(other) {
+                filters.extend(self.repo_filters(dir)?);
+            }
+        }
+        self.run_isolated(cwd, &args, &filters)
+    }
+
+    /// Names of the filter drivers in the settings of the repository. Filters in the
+    /// settings of the user are the user's own choice, unless the repository changes them.
+    fn repo_filters(&self, dir: &Path) -> Result<BTreeSet<String>, WorkspaceError> {
+        let args = ["config", "--list", "--show-scope", "--name-only", "-z"].map(OsString::from);
+        let out = self.run_isolated(dir, &args, &BTreeSet::new())?;
+        // A name that cannot be switched off exactly must not be overlooked.
+        let text = String::from_utf8(out).map_err(|_| WorkspaceError::Git {
+            command: "config".to_string(),
+            detail: "the repository has a setting that is not valid UTF-8".to_string(),
+        })?;
+        let mut fields = text.split('\0');
+        let mut filters = BTreeSet::new();
+        while let (Some(scope), Some(key)) = (fields.next(), fields.next()) {
+            if !matches!(scope, "system" | "global" | "command")
+                && let Some((name, _)) = key
+                    .strip_prefix("filter.")
+                    .and_then(|rest| rest.rsplit_once('.'))
+            {
+                filters.insert(name.to_string());
+            }
+        }
+        Ok(filters)
+    }
+
+    fn run_isolated(
+        &self,
+        cwd: &Path,
+        args: &[OsString],
+        disabled_filters: &BTreeSet<String>,
+    ) -> Result<Vec<u8>, WorkspaceError> {
         let name = args
             .first()
             .map(|a| a.to_string_lossy().into_owned())
@@ -48,7 +107,28 @@ impl GitBinary {
         cmd.env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
+            // In a partial clone, git fetches missing objects from an address in the
+            // settings, which can name a program. No protocol has the name "none".
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "none")
             .env("LC_ALL", "C");
+        // Passed as variables because a name with `=` is ambiguous after `-c`.
+        let settings = disabled_filters.iter().flat_map(|filter| {
+            [
+                ("clean", ""),
+                ("smudge", ""),
+                ("process", ""),
+                ("required", "false"),
+            ]
+            .map(|(key, value)| (format!("filter.{filter}.{key}"), value))
+        });
+        let mut count = 0_usize;
+        for (key, value) in settings {
+            cmd.env(format!("GIT_CONFIG_KEY_{count}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{count}"), value);
+            count += 1;
+        }
+        cmd.env("GIT_CONFIG_COUNT", count.to_string());
         let hooks_null = if cfg!(windows) { "NUL" } else { "/dev/null" };
         for setting in [
             "core.longpaths=true",
@@ -58,7 +138,7 @@ impl GitBinary {
         ] {
             cmd.arg("-c").arg(setting);
         }
-        cmd.args(&args)
+        cmd.args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

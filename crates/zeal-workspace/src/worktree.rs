@@ -87,12 +87,23 @@ impl WorktreeManager {
             [
                 "worktree",
                 "add",
+                "--no-checkout",
                 "-b",
                 branch.as_str(),
                 &target_path.to_string_lossy(),
                 base_oid.as_str(),
             ],
         )?;
+        // A separate step, because settings can apply to the new worktree only.
+        if let Err(err) = self.git.run_in_repo(
+            &target_path,
+            ["reset", "--hard", "--quiet", "--no-recurse-submodules"],
+        ) {
+            if let Err(cleanup) = self.remove(id, true) {
+                tracing::warn!(id, error = %cleanup, "could not remove an incomplete worktree");
+            }
+            return Err(err);
+        }
 
         Ok(WorktreeInfo {
             id: id.to_string(),
@@ -195,7 +206,9 @@ impl WorktreeManager {
                 } else {
                     vec!["worktree", "remove", &target_str]
                 };
-                match self.git.run_in_repo(&self.repo_root, args) {
+                // Without `--force`, git checks the files with the settings of the worktree.
+                let checked = target_path.exists().then_some(target_path.as_path());
+                match self.git.run_in_repo_and(&self.repo_root, checked, args) {
                     Ok(_) => {
                         last_err = None;
                         break;
