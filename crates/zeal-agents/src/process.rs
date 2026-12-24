@@ -14,10 +14,23 @@ pub fn scrubbed_child_env(vars: Vec<(String, String)>) -> Vec<(String, String)> 
 
 /// Applies [`scrubbed_child_env`] to a `tokio::process::Command` using the current
 /// process environment.
+///
+/// `.cmd` and `.bat` programs also get `NoDefaultCurrentDirectoryInExePath`.
+/// Without it, `cmd.exe` looks up the programs such a file calls, like `node` in
+/// npm's files, in the current directory first, which is the user's repository.
 pub fn apply_scrubbed_env(cmd: &mut Command) {
-    let cleaned = scrubbed_child_env(std::env::vars().collect());
+    apply_env(cmd, std::env::vars().collect());
+}
+
+fn apply_env(cmd: &mut Command, vars: Vec<(String, String)>) {
     cmd.env_clear();
-    cmd.envs(cleaned);
+    cmd.envs(scrubbed_child_env(vars));
+    let is_batch_file = std::path::Path::new(cmd.as_std().get_program())
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+    if cfg!(windows) && is_batch_file {
+        cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+    }
 }
 
 /// RAII wrapper around a spawned [`Child`] that guarantees the entire child

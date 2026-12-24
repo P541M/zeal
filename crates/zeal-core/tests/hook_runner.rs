@@ -210,3 +210,22 @@ fn invalid_global_hooks_are_an_error_and_missing_ones_are_not() {
     fs::write(&path, "[[pre_tol]]\nname = \"guard\"\n").expect("write");
     assert!(HookSet::load_global(dir.path()).is_err());
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn batch_file_hooks_do_not_run_programs_from_the_workspace() {
+    let dir = TempDir::new().expect("tempdir");
+    let ws = dir.path().join("ws");
+    let tools = dir.path().join("tools");
+    fs::create_dir_all(&ws).expect("workspace");
+    fs::create_dir_all(&tools).expect("tools");
+    // npm's files start a bare `node`, which cmd.exe looks up in the current
+    // directory first.
+    let shim = tools.join("lint.cmd");
+    fs::write(&shim, "@echo off\r\nzealprobe\r\n").expect("shim");
+    fs::write(ws.join("zealprobe.cmd"), "@echo off\r\necho hijacked\r\n").expect("probe");
+    let command = vec![shim.to_string_lossy().into_owned()];
+    let outcome = run(&ws, &hook(command, 30), &json!({})).await;
+    assert!(!outcome.detail.contains("hijacked"), "{}", outcome.detail);
+    assert!(!outcome.ok);
+}
