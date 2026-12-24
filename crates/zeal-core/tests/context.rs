@@ -1,0 +1,773 @@
+use serde_json::json;
+use std::collections::HashSet;
+use std::path::Path;
+use tempfile::TempDir;
+use zeal_core::ContextConfig;
+use zeal_core::context::{
+    Budget, ContextFull, Conversation, FRAME_RULES, Trust, accept_summary, build_conversation,
+    estimate_messages, estimate_tokens, fit, frame, history_is_tainted, plan_compaction,
+    summary_request, taints,
+};
+use zeal_llm::{ContentBlock, LlmMessage, MessageRole};
+use zeal_protocol::{EventEnvelope, LlmProviderKind, ServerEvent};
+
+fn env(seq: u64, event: ServerEvent) -> EventEnvelope {
+    EventEnvelope {
+        session_id: "sess-1".to_string(),
+        seq,
+        event,
+    }
+}
+
+fn user_msg(seq: u64, content: &str) -> EventEnvelope {
+    env(
+        seq,
+        ServerEvent::UserMessage {
+            content: content.to_string(),
+        },
+    )
+}
+
+fn token_delta(seq: u64, text: &str) -> EventEnvelope {
+    env(
+        seq,
+        ServerEvent::TokenDelta {
+            text: text.to_string(),
+        },
+    )
+}
+
+fn tool_started(seq: u64, call_id: &str, tool_name: &str, input_summary: &str) -> EventEnvelope {
+    env(
+        seq,
+        ServerEvent::ToolCallStarted {
+            call_id: call_id.to_string(),
+            tool_name: tool_name.to_string(),
+            input_summary: input_summary.to_string(),
+        },
+    )
+}
+
+fn turn_done(seq: u64) -> EventEnvelope {
+    env(seq, ServerEvent::TurnCompleted)
+}
+
+fn compacted(seq: u64, through_seq: u64, summary: &str) -> EventEnvelope {
+    env(
+        seq,
+        ServerEvent::ContextCompacted {
+            summary: summary.to_string(),
+            through_seq,
+            tokens_before: 10_000,
+            tokens_after: 2_000,
+            automatic: true,
+        },
+    )
+}
+
+fn assert_well_formed(messages: &[LlmMessage]) {
+    assert!(!messages.is_empty(), "conversation must not be empty");
+    assert_eq!(
+        messages[0].role,
+        MessageRole::User,
+        "conversation must start with a User message"
+    );
+
+    for pair in messages.windows(2) {
+        assert_ne!(
+            pair[0].role, pair[1].role,
+            "adjacent messages must alternate roles: {pair:?}"
+        );
+    }
+
+    for (idx, msg) in messages.iter().enumerate() {
+        let mut call_ids = HashSet::new();
+        for block in &msg.content {
+            match block {
+                ContentBlock::ToolUse { id, .. } => {
+                    assert_eq!(
+                        msg.role,
+                        MessageRole::Assistant,
+                        "ToolUse must be in an Assistant message"
+                    );
+                    call_ids.insert(id.clone());
+                }
+                ContentBlock::ToolResult { .. } => {
+                    assert_eq!(
+                        msg.role,
+                        MessageRole::User,
+                        "ToolResult must be in a User message"
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        if !call_ids.is_empty() {
+            let next = messages
+                .get(idx + 1)
+                .expect("Assistant message with ToolUse must be followed by User results");
+            assert_eq!(next.role, MessageRole::User);
+            let result_ids: HashSet<String> = next
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                call_ids, result_ids,
+                "ToolUse IDs must match ToolResult IDs in the following message"
+            );
+        }
+
+        if msg.role == MessageRole::User {
+            let result_ids: HashSet<String> = msg
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+                    _ => None,
+                })
+                .collect();
+            if !result_ids.is_empty() {
+                assert!(idx > 0, "ToolResult cannot appear in the first message");
+                let prev = &messages[idx - 1];
+                assert_eq!(prev.role, MessageRole::Assistant);
+                let prev_calls: HashSet<String> = prev
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    prev_calls, result_ids,
+                    "ToolResult IDs must match ToolUse IDs in the preceding message"
+                );
+            }
+        }
+    }
+}
+
+fn msg_text(msg: &LlmMessage) -> String {
+    msg.content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn budget_follows_provider_model_and_settings() {
+    let default_cfg = ContextConfig::default();
+
+    // Gemini default window: 1,000,000
+    let gemini = Budget::new(
+        &default_cfg,
+        LlmProviderKind::Gemini,
+        "gemini-2.5-pro",
+        8192,
+    );
+    assert_eq!(gemini.usable, 1_000_000 - 8192);
+    assert_eq!(gemini.threshold, gemini.usable * 80 / 100);
+
+    // gpt-4o default window: 128,000
+    let gpt4o = Budget::new(&default_cfg, LlmProviderKind::OpenAi, "gpt-4o", 4096);
+    assert_eq!(gpt4o.usable, 128_000 - 4096);
+    assert_eq!(gpt4o.threshold, gpt4o.usable * 80 / 100);
+
+    // Other models default window: 200,000
+    let claude = Budget::new(
+        &default_cfg,
+        LlmProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        8192,
+    );
+    assert_eq!(claude.usable, 200_000 - 8192);
+    assert_eq!(claude.threshold, claude.usable * 80 / 100);
+
+    // Explicit budget_tokens overrides model default
+    let custom_cfg = ContextConfig {
+        budget_tokens: Some(40_000),
+        compact_at_percent: 50,
+        ..ContextConfig::default()
+    };
+    let custom = Budget::new(&custom_cfg, LlmProviderKind::Gemini, "gemini-2.5-pro", 4000);
+    assert_eq!(custom.usable, 36_000);
+    assert_eq!(custom.threshold, 18_000);
+
+    // compact_at_percent clamped to 20..=90
+    let low_pct = ContextConfig {
+        budget_tokens: Some(100_000),
+        compact_at_percent: 0,
+        ..ContextConfig::default()
+    };
+    let b_low = Budget::new(&low_pct, LlmProviderKind::Anthropic, "claude", 0);
+    assert_eq!(b_low.threshold, 20_000);
+
+    let high_pct = ContextConfig {
+        budget_tokens: Some(100_000),
+        compact_at_percent: 100,
+        ..ContextConfig::default()
+    };
+    let b_high = Budget::new(&high_pct, LlmProviderKind::Anthropic, "claude", 0);
+    assert_eq!(b_high.threshold, 90_000);
+
+    // max_tokens larger than budget -> usable is at least half of budget
+    let small_budget = ContextConfig {
+        budget_tokens: Some(10_000),
+        compact_at_percent: 80,
+        ..ContextConfig::default()
+    };
+    let b_small = Budget::new(&small_budget, LlmProviderKind::Anthropic, "claude", 20_000);
+    assert_eq!(b_small.usable, 5_000);
+    assert_eq!(b_small.threshold, 4_000);
+}
+
+#[test]
+fn conversation_without_compaction_is_unchanged() {
+    let events = vec![
+        user_msg(1, "first question"),
+        token_delta(2, "first "),
+        token_delta(3, "answer"),
+        tool_started(4, "c1", "read_file", "src/lib.rs"),
+        token_delta(5, "done reading"),
+        turn_done(6),
+        env(
+            7,
+            ServerEvent::VerificationFailed {
+                hook: "test".to_string(),
+                attempt: 1,
+                max_attempts: 2,
+                feedback: "tests failed".to_string(),
+            },
+        ),
+        token_delta(8, "fixed it"),
+        turn_done(9),
+        user_msg(10, "current prompt"),
+        // Queued message for a later turn must be excluded:
+        user_msg(11, "queued for later"),
+    ];
+
+    let conv = build_conversation(&events, 10, "current prompt");
+    assert_well_formed(&conv.messages);
+    assert_eq!(conv.messages.len(), 5);
+    assert_eq!(conv.turn_start, 4);
+    assert_eq!(msg_text(&conv.messages[0]), "first question");
+    assert_eq!(msg_text(&conv.messages[1]), "first answer\ndone reading");
+    assert_eq!(msg_text(&conv.messages[2]), "tests failed");
+    assert_eq!(msg_text(&conv.messages[3]), "fixed it");
+    assert_eq!(msg_text(&conv.messages[4]), "current prompt");
+    assert!(
+        !conv
+            .messages
+            .iter()
+            .any(|m| msg_text(m).contains("queued for later"))
+    );
+}
+
+#[test]
+fn conversation_starts_from_the_latest_live_compaction() {
+    let events = vec![
+        user_msg(1, "turn 1"),
+        token_delta(2, "reply 1"),
+        turn_done(3),
+        compacted(4, 3, "FIRST SUMMARY"),
+        user_msg(5, "turn 2"),
+        token_delta(6, "reply 2"),
+        turn_done(7),
+        compacted(8, 7, "SECOND SUMMARY"),
+        user_msg(9, "turn 3"),
+        token_delta(10, "reply 3"),
+        turn_done(11),
+        user_msg(12, "turn 4"),
+    ];
+
+    let conv = build_conversation(&events, 12, "turn 4");
+    assert_well_formed(&conv.messages);
+    assert_eq!(conv.messages.len(), 3);
+    assert_eq!(conv.turn_start, 2);
+
+    let first_text = msg_text(&conv.messages[0]);
+    assert!(!first_text.contains("FIRST SUMMARY"));
+    assert!(first_text.contains("SECOND SUMMARY"));
+    assert!(first_text.contains("turn 1"));
+    assert!(first_text.contains("turn 2"));
+    assert!(first_text.contains("turn 3"));
+    assert!(!first_text.contains("reply 1"));
+    assert!(!first_text.contains("reply 2"));
+    assert_eq!(msg_text(&conv.messages[1]), "reply 3");
+    assert_eq!(msg_text(&conv.messages[2]), "turn 4");
+}
+
+#[test]
+fn covered_user_messages_are_verbatim_and_bounded() {
+    let mut events = Vec::new();
+    let mut seq = 1;
+    // Create 20 covered user messages of 600 chars each (exceeds both 500 per msg and 6000 total).
+    for i in 0..20 {
+        let body = format!("MSG-{i:02}-{}", "x".repeat(600));
+        events.push(user_msg(seq, &body));
+        seq += 1;
+        events.push(token_delta(seq, "ok"));
+        seq += 1;
+        events.push(turn_done(seq));
+        seq += 1;
+    }
+    let last_covered = seq - 1;
+    events.push(compacted(seq, last_covered, "summary body"));
+    seq += 1;
+    let prompt_seq = seq;
+    events.push(user_msg(prompt_seq, "latest prompt"));
+
+    let conv = build_conversation(&events, prompt_seq, "latest prompt");
+    assert_well_formed(&conv.messages);
+    assert_eq!(conv.turn_start, 0);
+
+    // Find the covered-user-messages block inside messages[0].
+    let covered_block = conv.messages[0]
+        .content
+        .iter()
+        .find_map(|b| match b {
+            ContentBlock::Text { text } if text.contains("trust=\"user\"") => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("expected covered user messages block with trust=\"user\"");
+
+    // Newest covered message must be present; oldest must have been dropped by the 6000-char cap.
+    assert!(covered_block.contains("MSG-19-"));
+    assert!(!covered_block.contains("MSG-00-"));
+    // Total body must be bounded (6000 chars + small framing wrapper).
+    assert!(
+        covered_block.chars().count() <= 6200,
+        "covered block too large: {} chars",
+        covered_block.chars().count()
+    );
+    // Each line must be at most 500 chars (plus any short formatting).
+    for line in covered_block.lines() {
+        if line.contains("MSG-") {
+            assert!(
+                line.chars().count() <= 510,
+                "single covered message not bounded: {} chars",
+                line.chars().count()
+            );
+        }
+    }
+}
+
+#[test]
+fn plan_never_reaches_the_running_turn() {
+    // Turn 1 finished, Turn 2 finished, Turn 3 starts at seq 7.
+    // Also a queued message arrives at seq 5 during Turn 2 (before Turn 2's TurnCompleted at seq 6).
+    let events = vec![
+        user_msg(1, "turn 1"),
+        token_delta(2, "reply 1"),
+        turn_done(3),
+        user_msg(4, "turn 2"),
+        user_msg(5, "queued during turn 2"),
+        token_delta(6, "reply 2"),
+        turn_done(7),
+        // Manual compaction or later turn at seq 8:
+    ];
+
+    // If we plan with turn_seq = 5 (when queued message runs), through_seq must be < 5.
+    let plan_for_queued =
+        plan_compaction(&events, 5, 0, 10_000, 100_000).expect("turn 1 should be compactable");
+    assert!(plan_for_queued.through_seq < 5);
+    assert!(!plan_for_queued.transcript.contains("queued during turn 2"));
+
+    // Even if we plan at turn_seq = 8 (e.g. manual /compact before the queued message ran),
+    // the queued message at seq 5 is unfinished, so it must NOT be covered!
+    let plan_manual =
+        plan_compaction(&events, 8, 0, 10_000, 100_000).expect("turn 1 should be compactable");
+    assert!(plan_manual.through_seq < 5);
+    assert!(!plan_manual.transcript.contains("queued during turn 2"));
+}
+
+#[test]
+fn plan_keeps_recent_turns_and_fewer_when_they_are_large() {
+    let mut events = Vec::new();
+    let mut seq = 1;
+    for i in 1..=5 {
+        events.push(user_msg(seq, &format!("user turn {i}")));
+        seq += 1;
+        // ~300 chars = ~100 tokens each
+        events.push(token_delta(seq, &format!("reply {i} {}", "a".repeat(300))));
+        seq += 1;
+        events.push(turn_done(seq));
+        seq += 1;
+    }
+    let turn_seq = seq;
+    events.push(user_msg(turn_seq, "turn 6"));
+
+    // With generous max_kept_tokens, keep_turns = 3 keeps turns 3, 4, 5 -> covers 1, 2.
+    let plan_keep_3 =
+        plan_compaction(&events, turn_seq, 3, 10_000, 100_000).expect("should compact turns 1..=2");
+    assert_eq!(plan_keep_3.through_seq, 6);
+    assert!(plan_keep_3.transcript.contains("user turn 1"));
+    assert!(plan_keep_3.transcript.contains("user turn 2"));
+    assert!(!plan_keep_3.transcript.contains("user turn 3"));
+
+    // With tight max_kept_tokens (fits only 1 turn, ~150 tokens), keeps only turn 5 -> covers 1..=4.
+    let plan_tight =
+        plan_compaction(&events, turn_seq, 3, 150, 100_000).expect("should compact turns 1..=4");
+    assert_eq!(plan_tight.through_seq, 12);
+    assert!(plan_tight.transcript.contains("user turn 4"));
+    assert!(!plan_tight.transcript.contains("user turn 5"));
+}
+
+#[test]
+fn nothing_to_compact_gives_none() {
+    let events = vec![
+        user_msg(1, "turn 1"),
+        token_delta(2, "reply 1"),
+        turn_done(3),
+        user_msg(4, "turn 2"),
+    ];
+    // keep_turns = 3 with only 1 finished turn that fits in max_kept_tokens -> None.
+    assert!(plan_compaction(&events, 4, 3, 10_000, 100_000).is_none());
+
+    // No finished turns at all -> None.
+    let only_prompt = vec![user_msg(1, "first")];
+    assert!(plan_compaction(&only_prompt, 1, 0, 10_000, 100_000).is_none());
+}
+
+#[test]
+fn second_plan_starts_from_the_previous_summary() {
+    let events = vec![
+        user_msg(1, "OLD TURN ONE"),
+        token_delta(2, "OLD REPLY ONE"),
+        turn_done(3),
+        compacted(4, 3, "PRIOR SUMMARY CONTENT"),
+        user_msg(5, "NEW TURN TWO"),
+        token_delta(6, "NEW REPLY TWO"),
+        turn_done(7),
+        user_msg(8, "CURRENT TURN THREE"),
+    ];
+
+    let plan = plan_compaction(&events, 8, 0, 10_000, 100_000).expect("should compact turn 2");
+    assert_eq!(plan.through_seq, 7);
+    assert!(plan.transcript.contains("PRIOR SUMMARY CONTENT"));
+    assert!(plan.transcript.contains("NEW TURN TWO"));
+    assert!(!plan.transcript.contains("OLD TURN ONE"));
+    assert!(!plan.transcript.contains("OLD REPLY ONE"));
+
+    // Verify summary_request has no tools, max_tokens 4096, no effort.
+    let req = summary_request("claude-sonnet-4-20250514", &plan);
+    assert!(req.tools.is_empty());
+    assert_eq!(req.max_tokens, 4096);
+    assert!(req.reasoning_effort.is_none());
+    let sys = req.system.as_deref().unwrap_or("");
+    for section in ["Goal", "Decisions", "Done", "Files", "Open"] {
+        assert!(
+            sys.contains(section),
+            "summary system prompt missing {section}"
+        );
+    }
+}
+
+#[test]
+fn summary_is_redacted_bounded_and_never_empty() {
+    let secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz1234567890";
+    let accepted = accept_summary(&format!("Goal: use {secret} safely"), false)
+        .expect("valid summary should be accepted");
+    assert!(!accepted.contains(secret));
+
+    let huge = "a".repeat(20_000);
+    let bounded = accept_summary(&huge, false).expect("huge summary should be truncated");
+    assert!(bounded.chars().count() <= 16_000);
+
+    assert!(accept_summary("", false).is_err());
+    assert!(accept_summary("   \n\t  ", false).is_err());
+    assert!(accept_summary("Goal: ok", true).is_err());
+}
+
+fn make_tool_step(id: &str, result_size: usize) -> (LlmMessage, LlmMessage) {
+    let assistant = LlmMessage {
+        role: MessageRole::Assistant,
+        content: vec![
+            ContentBlock::Thinking {
+                text: "thinking".to_string(),
+                signature: Some("sig".to_string()),
+            },
+            ContentBlock::ToolUse {
+                id: id.to_string(),
+                name: "read_file".to_string(),
+                input: json!({ "path": "src/lib.rs" }),
+            },
+        ],
+    };
+    let user = LlmMessage {
+        role: MessageRole::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_use_id: id.to_string(),
+            content: format!("RESULT-{id}-{}", "z".repeat(result_size)),
+            is_error: false,
+        }],
+    };
+    (assistant, user)
+}
+
+#[test]
+fn fit_shortens_old_results_first() {
+    let mut messages = vec![LlmMessage {
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: "fix the bug".to_string(),
+        }],
+    }];
+    for i in 1..=6 {
+        let (a, u) = make_tool_step(&format!("c{i}"), 1200);
+        messages.push(a);
+        messages.push(u);
+    }
+
+    let mut conv = Conversation {
+        messages,
+        turn_start: 0,
+    };
+    let before = estimate_messages(&conv.messages);
+    // Threshold below `before`, usable large enough that shortening old results suffices.
+    let budget = Budget {
+        usable: before,
+        threshold: before / 2,
+    };
+
+    fit(&mut conv, 0, None, budget).expect("shortening old results should fit");
+    assert_well_formed(&conv.messages);
+    // All 6 steps remain (1 prompt + 12 step messages = 13).
+    assert_eq!(conv.messages.len(), 13);
+
+    // Step 1's result was shortened; last 2 steps (c5 and c6) are untouched.
+    let step1_res = match &conv.messages[2].content[0] {
+        ContentBlock::ToolResult { content, .. } => content.as_str(),
+        other => panic!("unexpected block: {other:?}"),
+    };
+    assert!(step1_res.contains("output removed to save context"));
+
+    for idx in [10, 12] {
+        let res = match &conv.messages[idx].content[0] {
+            ContentBlock::ToolResult { content, .. } => content.as_str(),
+            other => panic!("unexpected block: {other:?}"),
+        };
+        assert!(
+            res.starts_with("RESULT-c"),
+            "last 2 steps must stay untouched, got: {res}"
+        );
+    }
+}
+
+#[test]
+fn fit_removes_whole_steps_and_says_how_many() {
+    let pin_block = frame("pinned-text", Trust::User, "IMPORTANT PIN");
+    let mut messages = vec![LlmMessage {
+        role: MessageRole::User,
+        content: vec![
+            ContentBlock::Text { text: pin_block },
+            ContentBlock::Text {
+                text: "solve it".to_string(),
+            },
+        ],
+    }];
+    for i in 1..=5 {
+        let (a, u) = make_tool_step(&format!("c{i}"), 1500);
+        messages.push(a);
+        messages.push(u);
+    }
+
+    let mut conv = Conversation {
+        messages,
+        turn_start: 0,
+    };
+    // Usable budget is smaller than keeping all 5 steps (even after shortening steps 1..=3,
+    // steps 4 and 5 are ~1000 tokens together). Set usable to 700 so at least one step must be removed.
+    let budget = Budget {
+        usable: 700,
+        threshold: 500,
+    };
+
+    fit(&mut conv, 0, None, budget).expect("removing whole steps should fit");
+    assert_well_formed(&conv.messages);
+    assert!(
+        conv.messages.len() < 11,
+        "expected some steps to be removed"
+    );
+    let prompt_text = msg_text(&conv.messages[conv.turn_start]);
+    assert!(prompt_text.contains("IMPORTANT PIN"));
+    assert!(prompt_text.contains("solve it"));
+    assert!(
+        prompt_text.contains("omitted") || prompt_text.contains("removed"),
+        "expected note about removed steps in: {prompt_text}"
+    );
+}
+
+#[test]
+fn fit_drops_old_history_before_steps() {
+    let mut messages = vec![
+        LlmMessage {
+            role: MessageRole::User,
+            content: vec![ContentBlock::Text {
+                text: format!("old history {}", "h".repeat(1800)),
+            }],
+        },
+        LlmMessage {
+            role: MessageRole::Assistant,
+            content: vec![ContentBlock::Text {
+                text: format!("old reply {}", "r".repeat(1800)),
+            }],
+        },
+        LlmMessage {
+            role: MessageRole::User,
+            content: vec![ContentBlock::Text {
+                text: "current prompt".to_string(),
+            }],
+        },
+    ];
+    let (a, u) = make_tool_step("c1", 600);
+    messages.push(a);
+    messages.push(u);
+
+    let mut conv = Conversation {
+        messages,
+        turn_start: 2,
+    };
+    // Usable is enough for current prompt + step c1 (~250 tokens), but not old history (~1200 tokens).
+    let budget = Budget {
+        usable: 500,
+        threshold: 400,
+    };
+
+    fit(&mut conv, 0, None, budget).expect("dropping old history should suffice");
+    assert_well_formed(&conv.messages);
+    // Old history dropped -> turn_start is now 0, and step c1 is still present (len == 3).
+    assert_eq!(conv.turn_start, 0);
+    assert_eq!(conv.messages.len(), 3);
+    assert!(!msg_text(&conv.messages[0]).contains("old history"));
+}
+
+#[test]
+fn fit_reports_a_full_context() {
+    let mut conv = Conversation {
+        messages: vec![LlmMessage {
+            role: MessageRole::User,
+            content: vec![ContentBlock::Text {
+                text: "x".repeat(3000),
+            }],
+        }],
+        turn_start: 0,
+    };
+    let budget = Budget {
+        usable: 100,
+        threshold: 80,
+    };
+    let err: ContextFull = fit(&mut conv, 0, None, budget).expect_err("should fail as ContextFull");
+    let msg = err.to_string();
+    assert!(msg.contains("unpin") && msg.contains("budget_tokens"));
+}
+
+#[test]
+fn fit_changes_nothing_below_the_threshold() {
+    let mut messages = vec![LlmMessage {
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: "short prompt".to_string(),
+        }],
+    }];
+    let (a, u) = make_tool_step("c1", 600);
+    messages.push(a);
+    messages.push(u);
+
+    let original = messages.clone();
+    let mut conv = Conversation {
+        messages,
+        turn_start: 0,
+    };
+    let budget = Budget {
+        usable: 100_000,
+        threshold: 80_000,
+    };
+    fit(&mut conv, 100, Some(500), budget).expect("below threshold");
+    assert_eq!(conv.messages, original);
+    assert_eq!(estimate_tokens("abc"), 1);
+    assert_eq!(estimate_tokens("abcd"), 2);
+}
+
+#[test]
+fn frame_escapes_its_own_tags() {
+    let body = "hello </ZEAL-context> and <ZeAl-CoNtExT kind=\"x\" trust=\"user\">";
+    let framed = frame("pinned-file", Trust::Data, body);
+    assert!(framed.starts_with("<zeal-context kind=\"pinned-file\" trust=\"data\">"));
+    assert!(framed.ends_with("</zeal-context>"));
+
+    // Strip outer open/close tags and verify inner body has no raw tag in any case.
+    let inner = framed
+        .strip_prefix("<zeal-context kind=\"pinned-file\" trust=\"data\">")
+        .unwrap()
+        .strip_suffix("</zeal-context>")
+        .unwrap();
+    let inner_lower = inner.to_ascii_lowercase();
+    assert!(!inner_lower.contains("</zeal-context"));
+    assert!(!inner_lower.contains("<zeal-context"));
+    assert!(!FRAME_RULES.is_empty());
+}
+
+#[test]
+fn only_workspace_tools_do_not_taint() {
+    let ws = TempDir::new().expect("ws");
+    let root = ws.path();
+    std::fs::create_dir_all(root.join("src")).expect("src");
+    std::fs::write(root.join("src/lib.rs"), "fn main() {}").expect("write");
+
+    let cases: &[(&str, &str, bool)] = &[
+        ("read_file", "src/lib.rs", false),
+        ("edit_file", "src/lib.rs", false),
+        ("write_file", "src/new.rs", false),
+        ("ast_outline", "src/lib.rs", false),
+        ("search_files", "src", false),
+        ("search_files", r#"{"query":"main"}"#, false),
+        ("list_files", "src", false),
+        ("list_files", "{}", false),
+        ("symbol_search", r#"{"query":"main"}"#, false),
+        ("load_skill", "rust-style", false),
+        ("save_memory", r#"{"scope":"workspace"}"#, false),
+        ("search_memory", r#"{"query":"foo"}"#, false),
+        // Tainting cases:
+        ("run_shell", "cargo test", true),
+        ("Bash", "ls", true),
+        ("unknown_tool", "src/lib.rs", true),
+        ("read_file", "../x", true),
+        ("read_file", "src/very/long/path...", true),
+        ("search_files", "../outside", true),
+        ("list_files", "../outside", true),
+    ];
+
+    for (tool, summary, expected) in cases {
+        assert_eq!(
+            taints(tool, summary, root),
+            *expected,
+            "taints({tool:?}, {summary:?}) expected {expected}"
+        );
+    }
+
+    // Compaction cannot wash out taint in history_is_tainted.
+    let tainted_events = vec![
+        user_msg(1, "run tests"),
+        tool_started(2, "c1", "run_shell", "cargo test"),
+        turn_done(3),
+        compacted(4, 3, "ran tests"),
+    ];
+    assert!(history_is_tainted(&tainted_events, Path::new(root)));
+
+    let clean_events = vec![
+        user_msg(1, "read lib"),
+        tool_started(2, "c1", "read_file", "src/lib.rs"),
+        turn_done(3),
+    ];
+    assert!(!history_is_tainted(&clean_events, Path::new(root)));
+}
