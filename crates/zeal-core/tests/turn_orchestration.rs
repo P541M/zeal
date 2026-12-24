@@ -465,7 +465,9 @@ async fn session_persists_external_session_id_and_resumes_on_second_turn() {
 
 #[tokio::test]
 async fn dropped_permission_future_cleans_up_pending_and_emits_resolved() {
-    struct DroppingPermBackend;
+    struct DroppingPermBackend {
+        drop_now: Arc<tokio::sync::Notify>,
+    }
     impl AgentBackend for DroppingPermBackend {
         fn kind(&self) -> BackendKind {
             BackendKind::Claude
@@ -478,13 +480,17 @@ async fn dropped_permission_future_cleans_up_pending_and_emits_resolved() {
             _on_spawn: Option<ChildPidCallback>,
             _cancel: CancellationToken,
         ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+            let drop_now = Arc::clone(&self.drop_now);
             Box::pin(async move {
                 let fut = on_permission(BackendPermissionQuery {
                     request_id: "req-drop".to_string(),
                     tool_name: "Edit".to_string(),
                     input: json!({ "file_path": "src/lib.rs" }),
                 });
-                let _ = tokio::time::timeout(Duration::from_millis(30), fut).await;
+                tokio::select! {
+                    _ = fut => panic!("permission future should not resolve before being dropped"),
+                    () = drop_now.notified() => {}
+                }
                 Err(AgentError::PermissionTimeout)
             })
         }
@@ -493,8 +499,11 @@ async fn dropped_permission_future_cleans_up_pending_and_emits_resolved() {
     let ws = TempDir::new().expect("ws tempdir");
     let state = TempDir::new().expect("state tempdir");
     let store = EventStore::open(&state.path().join("zeal.db")).expect("open store");
+    let drop_now = Arc::new(tokio::sync::Notify::new());
     let mut registry = BackendRegistry::new();
-    registry.register(Arc::new(DroppingPermBackend));
+    registry.register(Arc::new(DroppingPermBackend {
+        drop_now: Arc::clone(&drop_now),
+    }));
 
     let engine = CoreEngine::with_backends(
         store,
@@ -545,6 +554,7 @@ async fn dropped_permission_future_cleans_up_pending_and_emits_resolved() {
                     request_id: rid, ..
                 } => {
                     request_id = rid;
+                    drop_now.notify_one();
                 }
                 ServerEvent::PermissionResolved {
                     request_id: rid,
