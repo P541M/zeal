@@ -691,3 +691,25 @@ async fn file_too_large_for_the_server_is_reported_at_once() {
     let status = edit(&mgr, &root, &lib).await;
     assert!(matches!(status, LspStatus::Unavailable(_)), "{status:?}");
 }
+
+#[tokio::test]
+async fn a_blocker_that_appears_stops_the_server_after_any_edit() {
+    let (ws, logs) = (TempDir::new().expect("ws"), TempDir::new().expect("log"));
+    let log = logs.path().join("lsp.jsonl");
+    let (root, lib) = rust_ws(&ws);
+    let (hooks, spawned, exited) = recording_hooks();
+    let mgr = LspManager::new(hooks, Duration::from_secs(600), default_exclude());
+    mgr.configure(&root, servers("normal", &log, &[]));
+    assert_eq!(edit(&mgr, &root, &lib).await, LspStatus::Confirmed);
+
+    fs::write(root.join("rust-analyzer.toml"), "").expect("write");
+    let notes = root.join("notes.txt");
+    fs::write(&notes, "text").expect("write");
+    let after = mgr.after_edit(&root, &notes, Duration::from_secs(5));
+    let report = tokio::time::timeout(Duration::from_secs(10), after).await;
+    assert_eq!(report.expect("timeout"), None);
+    assert_eq!(
+        *exited.lock().expect("exited"),
+        *spawned.lock().expect("spawned")
+    );
+}

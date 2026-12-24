@@ -935,7 +935,8 @@ impl CoreEngine {
                 }
             }),
         };
-        let idle_stop = Duration::from_secs(self.config.lsp.idle_stop_secs);
+        // At most a day; a huge value would overflow the timer.
+        let idle_stop = Duration::from_secs(self.config.lsp.idle_stop_secs.min(86_400));
         self.lsp = Some(Arc::new(LspManager::new(
             hooks,
             idle_stop,

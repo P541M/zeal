@@ -5,6 +5,9 @@ use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+/// Links and missing directories followed to find the target of a write.
+const MAX_LINK_DEPTH: usize = 64;
+
 /// Returns `initializationOptions` for `rust-analyzer`.
 ///
 /// In the static profile (`run_project_code == false`), build scripts, proc macros,
@@ -68,22 +71,37 @@ pub(crate) fn static_blocker(root: &Path) -> Option<String> {
     None
 }
 
-/// Returns `true` if `path` names a file that can act as a static-profile blocker.
+/// Returns `true` if writing to `path` can create or change a static-profile
+/// blocker, by its own name or through links.
 pub(crate) fn is_blocker_name(path: &Path) -> bool {
-    let file = path.file_name().map(plain_name).unwrap_or_default();
-    match file.as_str() {
+    has_blocker_name(path)
+        || write_target(path, MAX_LINK_DEPTH).is_none_or(|target| has_blocker_name(&target))
+}
+
+fn has_blocker_name(path: &Path) -> bool {
+    let name_of = |path: &Path| path.file_name().map(plain_name).unwrap_or_default();
+    match name_of(path).as_str() {
         "rust-analyzer.toml" | ".rust-analyzer.toml" | "rust-toolchain" | "rust-toolchain.toml" => {
             true
         }
-        "config" | "config.toml" => path.parent().is_some_and(|dir| {
-            let real = std::fs::canonicalize(dir);
-            [Some(dir), real.as_deref().ok()]
-                .into_iter()
-                .flatten()
-                .filter_map(Path::file_name)
-                .any(|name| plain_name(name) == ".cargo")
-        }),
+        "config" | "config.toml" => path.parent().is_some_and(|dir| name_of(dir) == ".cargo"),
         _ => false,
+    }
+}
+
+/// The file a write to `path` reaches. It may not exist yet, also at the end of a
+/// link. `None` if the links do not end.
+fn write_target(path: &Path, depth: usize) -> Option<PathBuf> {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return Some(real);
+    }
+    let depth = depth.checked_sub(1)?;
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Some(path.to_path_buf());
+    };
+    match std::fs::read_link(path) {
+        Ok(target) => write_target(&dir.join(target), depth),
+        Err(_) => Some(write_target(dir, depth)?.join(name)),
     }
 }
 
@@ -259,5 +277,29 @@ mod tests {
         ] {
             assert!(is_blocker_name(&dir.path().join(name)), "{name}");
         }
+    }
+
+    fn link_file(target: &str, link: &Path) -> std::io::Result<()> {
+        #[cfg(windows)]
+        return std::os::windows::fs::symlink_file(target, link);
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(target, link);
+    }
+
+    #[test]
+    fn a_link_to_a_missing_blocker_is_recognized() {
+        let dir = TempDir::new().expect("tempdir");
+        let at = |name: &str| dir.path().join(name);
+        if link_file("rust-analyzer.toml", &at("notes.txt")).is_err() && cfg!(windows) {
+            return; // Creating links needs a privilege on Windows.
+        }
+        link_file("notes.txt", &at("second.txt")).expect("link");
+        link_file("loop.txt", &at("loop.txt")).expect("link");
+        link_file("other.txt", &at("harmless.txt")).expect("link");
+        assert!(is_blocker_name(&at("notes.txt")));
+        assert!(is_blocker_name(&at("second.txt")));
+        assert!(is_blocker_name(&at("loop.txt")), "unresolvable");
+        assert!(!is_blocker_name(&at("harmless.txt")));
+        assert!(!is_blocker_name(&at("new.txt")));
     }
 }

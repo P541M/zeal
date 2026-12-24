@@ -24,6 +24,7 @@ const MAX_CONSECUTIVE_FAILURES: u32 = 3;
 const STABLE_RUN_RESET: Duration = Duration::from_secs(60);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const CLOSED_GRACE: Duration = Duration::from_millis(500);
+const STOP_WAIT: Duration = Duration::from_secs(5);
 const MAX_OPEN_DOCS: usize = 32;
 const MAX_DOC_BYTES: u64 = 1024 * 1024;
 const STDERR_TAIL_BYTES: usize = 2048;
@@ -189,33 +190,22 @@ impl LspManager {
     /// until their processes have exited and `on_exit` has been called.
     pub async fn stop_workspace(&self, root: &Path) {
         let canonical_root = canonicalize_root(root);
-        let waiters: Vec<(mpsc::Sender<()>, watch::Receiver<bool>)> = {
+        let running: Vec<RunningServer> = {
             let Ok(mut state) = self.inner.state.lock() else {
                 return;
             };
             state.workspaces.remove(&canonical_root);
-            let keys: Vec<(PathBuf, String)> = state
-                .servers
-                .keys()
-                .filter(|(r, _)| r == &canonical_root)
-                .cloned()
-                .collect();
-            let mut waiters = Vec::new();
-            for key in keys {
-                if let Some(slot) = state.servers.remove(&key)
-                    && let Some(running) = slot.running
-                {
-                    waiters.push((running.stop_tx, running.stopped_rx));
-                }
-            }
-            waiters
+            let (stopped, kept) = std::mem::take(&mut state.servers)
+                .into_iter()
+                .partition(|((root, _), _)| *root == canonical_root);
+            state.servers = kept;
+            let stopped: HashMap<_, ServerSlot> = stopped;
+            stopped
+                .into_values()
+                .filter_map(|slot| slot.running)
+                .collect()
         };
-
-        for (tx, mut rx) in waiters {
-            let _ = tx.try_send(());
-            let _ =
-                tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|&stopped| stopped)).await;
-        }
+        stop_and_wait(running).await;
     }
 
     /// Starts the server for `path` in the background if needed and sends the
@@ -276,41 +266,35 @@ impl LspManager {
     /// Call before an edit is executed: calls `open`, or stops running static-profile
     /// servers and waits until they have exited if `path` is a static-profile blocker.
     pub async fn before_edit(&self, root: &Path, path: &Path) {
-        let canonical_root = canonicalize_root(root);
-        let stop_waiters: Vec<(mpsc::Sender<()>, watch::Receiver<bool>)> = {
+        if profile::is_blocker_name(path) {
+            self.stop_static_servers(&canonicalize_root(root)).await;
+        } else {
+            self.open(root, path);
+        }
+    }
+
+    /// Stops the servers of a workspace in the static profile and waits until they
+    /// have exited. Does nothing in the full profile.
+    async fn stop_static_servers(&self, canonical_root: &Path) {
+        let running: Vec<RunningServer> = {
             let Ok(mut state) = self.inner.state.lock() else {
                 return;
             };
             let is_static = state
                 .workspaces
-                .get(&canonical_root)
+                .get(canonical_root)
                 .is_some_and(|cfg| !cfg.run_project_code);
-            if is_static && profile::is_blocker_name(path) {
-                let mut waiters = Vec::new();
-                for ((ws_root, _), slot) in &mut state.servers {
-                    if ws_root == &canonical_root
-                        && let Some(running) = slot.running.take()
-                    {
-                        waiters.push((running.stop_tx, running.stopped_rx));
-                    }
-                }
-                waiters
-            } else {
-                Vec::new()
+            if !is_static {
+                return;
             }
+            state
+                .servers
+                .iter_mut()
+                .filter(|((root, _), _)| root == canonical_root)
+                .filter_map(|(_, slot)| slot.running.take())
+                .collect()
         };
-
-        if !stop_waiters.is_empty() {
-            for (tx, mut rx) in stop_waiters {
-                let _ = tx.try_send(());
-                let _ =
-                    tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|&stopped| stopped))
-                        .await;
-            }
-            return;
-        }
-
-        self.open(root, path);
+        stop_and_wait(running).await;
     }
 
     /// Sends the updated file to its matching language server and waits up to `wait`
@@ -318,6 +302,10 @@ impl LspManager {
     /// or `path` is excluded/protected.
     pub async fn after_edit(&self, root: &Path, path: &Path, wait: Duration) -> Option<LspReport> {
         let canonical_root = canonicalize_root(root);
+        // The edit, or a hook after it, may have created a blocker in any file type.
+        if profile::static_blocker(&canonical_root).is_some() {
+            self.stop_static_servers(&canonical_root).await;
+        }
 
         let (key, real_path, client, mut stopped_rx) = {
             let Ok(mut state) = self.inner.state.lock() else {
@@ -770,6 +758,19 @@ fn spawn_supervisor(mut args: SupervisorArgs) -> JoinHandle<()> {
 
         let _ = args.stopped_tx.send(true);
     })
+}
+
+/// Stops all `servers` at the same time and waits, for a limited time, until their
+/// processes have exited and `on_exit` has been called.
+async fn stop_and_wait(servers: Vec<RunningServer>) {
+    for server in &servers {
+        let _ = server.stop_tx.try_send(());
+    }
+    let deadline = Instant::now() + STOP_WAIT;
+    for mut server in servers {
+        let stopped = server.stopped_rx.wait_for(|&stopped| stopped);
+        let _ = tokio::time::timeout_at(deadline, stopped).await;
+    }
 }
 
 async fn graceful_stop(child: &mut ManagedChild, client: &LspClient) {
