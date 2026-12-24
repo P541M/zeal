@@ -3,6 +3,7 @@
 mod filter;
 mod git;
 mod shadow;
+mod worktree;
 
 pub use filter::{is_builtin_secret, matches_protected_glob};
 #[doc(hidden)]
@@ -11,6 +12,7 @@ pub use git::{GitBinary, MIN_GIT_VERSION, find_git};
 pub use shadow::{
     RestoreReport, RestoreTarget, ShadowOptions, ShadowRepo, SkipReason, SkippedFile, Snapshot,
 };
+pub use worktree::{WorktreeInfo, WorktreeManager};
 
 use std::path::PathBuf;
 use thiserror::Error;
