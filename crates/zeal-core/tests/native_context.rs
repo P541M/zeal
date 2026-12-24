@@ -26,6 +26,7 @@ enum StepBehavior {
     Events(Vec<LlmStreamEvent>),
     Error(String),
     WaitForCancel(Arc<Notify>),
+    WaitForCancelWithError(Arc<Notify>),
 }
 
 struct FlexibleProvider {
@@ -83,6 +84,14 @@ impl LlmProvider for FlexibleProvider {
                     started.notify_one();
                     cancel.cancelled().await;
                     Err(LlmError::Cancelled)
+                }
+                StepBehavior::WaitForCancelWithError(started) => {
+                    started.notify_one();
+                    cancel.cancelled().await;
+                    Err(LlmError::ApiStatus {
+                        status: 502,
+                        body: "connection reset on cancel".to_string(),
+                    })
                 }
             }
         })
@@ -1336,4 +1345,83 @@ async fn manual_compact_emits_compacted_event_and_usage() {
 
     // Unused import check guard
     let _ = AgentError::Cancelled;
+}
+
+#[tokio::test]
+async fn cancel_during_summary_with_non_cancel_error_records_nothing() {
+    let context = ContextConfig {
+        auto_compact: true,
+        budget_tokens: Some(3_000),
+        compact_at_percent: 80,
+        keep_recent_turns: 1,
+    };
+    let llm = LlmConfig {
+        max_tokens: 500,
+        ..LlmConfig::default()
+    };
+    let summary_started = Arc::new(Notify::new());
+    let big1 = format!("FULL_HIST_1 {}", "a".repeat(2_000));
+    let big2 = format!("FULL_HIST_2 {}", "b".repeat(2_000));
+
+    let session = NativeSession::new(
+        vec![
+            reply(&big1),
+            reply(&big2),
+            StepBehavior::WaitForCancelWithError(Arc::clone(&summary_started)),
+        ],
+        context,
+        MemoryConfig::default(),
+        llm,
+        AutonomyMode::Yolo,
+    )
+    .await;
+
+    session.turn("p1").await;
+    session.turn("p2").await;
+
+    let mut rx = session.engine.subscribe_broadcast();
+    session
+        .engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: session.session_id.clone(),
+                content: format!("p3 {}", "c".repeat(2_000)),
+            },
+            true,
+        )
+        .await
+        .expect("send p3");
+
+    tokio::time::timeout(Duration::from_secs(5), summary_started.notified())
+        .await
+        .expect("summary started");
+
+    session
+        .engine
+        .handle_command(
+            ClientCommand::CancelTurn {
+                session_id: session.session_id.clone(),
+            },
+            true,
+        )
+        .await
+        .expect("cancel");
+
+    recv_until(&mut rx, |e| {
+        e.session_id == session.session_id
+            && matches!(&e.event, ServerEvent::AgentStateChanged { state } if state == "idle")
+    })
+    .await;
+
+    let stored = session
+        .store
+        .events_since(&session.session_id, 0)
+        .expect("events");
+    assert!(
+        !stored.iter().any(|e| matches!(
+            e.event,
+            ServerEvent::ContextCompacted { .. } | ServerEvent::ContextCompactionFailed { .. }
+        )),
+        "cancelling automatic compaction must record neither event even on provider error: {stored:?}"
+    );
 }

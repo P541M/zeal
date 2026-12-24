@@ -3,15 +3,18 @@ use crate::checkpoints::{CheckpointService, TurnGuard};
 use crate::code_intel::{is_excluded, workspace_servers};
 use crate::config::{LspConfig, ZealConfig};
 use crate::hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
+use crate::memory::NewMemory;
 use crate::native_agent::NativeAgentBackend;
 use crate::permissions::{
     BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest, redact_secrets,
 };
+use crate::pins;
 use crate::store::{
     CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,
     WorktreeRecord, now_unix_secs,
 };
 use crate::trust::{ProjectPolicy, WorkspaceTrust};
+use crate::usage::{LedgerEntry, TurnUsage};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,11 +30,12 @@ use zeal_agents::{
     ClaudeCodeConfig, CodexBackend, CodexConfig, EchoBackend, PermissionCallback,
     ToolResultCallback, builtin_acp_presets,
 };
-use zeal_llm::SecretStore;
+use zeal_llm::{SecretStore, parse_provider_and_model};
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckpointKind, ClientCommand, DiffHunk, DiffLine, DiffLineKind,
-    EventEnvelope, FileDiff, FileDiffStatus, HookStage, PermissionDecision, PermissionScope,
-    ServerEvent, SessionSummary, WorkspaceRef, WorkspaceTrustState, WorktreeStatus,
+    EventEnvelope, FileDiff, FileDiffStatus, HookStage, MemoryChange, MemoryProvenance,
+    PermissionDecision, PermissionScope, ServerEvent, SessionSummary, WorkspaceRef,
+    WorkspaceTrustState, WorktreeStatus,
 };
 use zeal_tools::lsp::{LspManager, LspStatus, ProcessHooks};
 use zeal_workspace::{
@@ -78,7 +82,8 @@ impl BackendRegistry {
         let mut reg = Self::new();
         reg.register(Arc::new(
             NativeAgentBackend::new(store, config.llm.clone(), config_dir, secrets)
-                .with_repo_map(config.repo_map.clone()),
+                .with_repo_map(config.repo_map.clone())
+                .with_context(config.context.clone(), config.memory.clone()),
         ));
         reg.register(Arc::new(ClaudeCodeBackend::new(claude_config)));
         reg.register(Arc::new(CodexBackend::new(codex_config)));
@@ -148,6 +153,7 @@ struct EngineShared {
     hooks_dir: Option<PathBuf>,
     lsp: Option<Arc<LspManager>>,
     lsp_config: Arc<LspConfig>,
+    default_llm_model: String,
 }
 
 impl EngineShared {
@@ -692,6 +698,8 @@ struct TurnScope {
     /// is held while snapshotting, so the late fallback for commands an external
     /// CLI runs without asking can never record a state from after a command.
     prompted_commands: Mutex<HashSet<String>>,
+    /// Aggregated token/cost usage across all backend steps and gate retries in this turn.
+    usage: std::sync::Mutex<TurnUsage>,
 }
 
 impl TurnScope {
@@ -726,8 +734,17 @@ struct QueuedTurn {
     workspace_guard: Option<TurnGuard>,
 }
 
+enum QueuedWork {
+    Turn(QueuedTurn),
+    Compact {
+        backend: Arc<dyn AgentBackend>,
+        bound_seq: u64,
+        workspace_guard: Option<TurnGuard>,
+    },
+}
+
 struct SessionTurnState {
-    queue_tx: mpsc::UnboundedSender<QueuedTurn>,
+    queue_tx: mpsc::UnboundedSender<QueuedWork>,
     active_cancel: Option<CancellationToken>,
 }
 
@@ -821,6 +838,8 @@ pub struct CoreEngine {
     /// Serializes SQLite writes + broadcast emission so broadcast consumers
     /// observe events in strictly monotonic `seq` order.
     write_lock: Arc<Mutex<()>>,
+    /// Orders message persistence and compaction sequence bounds with queue insertion.
+    enqueue_lock: Arc<Mutex<()>>,
     tx: broadcast::Sender<EventEnvelope>,
     config: ZealConfig,
     state_dir: PathBuf,
@@ -890,6 +909,7 @@ impl CoreEngine {
         Self {
             store,
             write_lock: Arc::new(Mutex::new(())),
+            enqueue_lock: Arc::new(Mutex::new(())),
             tx,
             config,
             state_dir,
@@ -1187,7 +1207,8 @@ impl CoreEngine {
                     None => None,
                 };
 
-                // Persist UserMessage synchronously before enqueuing the turn.
+                // Hold enqueue_lock only while persisting the message and pushing onto the queue.
+                let _enqueue_guard = self.enqueue_lock.lock().await;
                 let user_event = persist_and_broadcast(
                     &self.store,
                     &self.write_lock,
@@ -1201,15 +1222,16 @@ impl CoreEngine {
 
                 let queue_tx = self.ensure_session_worker(&session_id).await;
                 queue_tx
-                    .send(QueuedTurn {
+                    .send(QueuedWork::Turn(QueuedTurn {
                         content,
                         backend,
                         user_seq: user_event.seq,
                         workspace_guard,
-                    })
+                    }))
                     .map_err(|_| {
                         CoreError::Internal("session turn worker closed unexpectedly".to_string())
                     })?;
+                drop(_enqueue_guard);
 
                 Ok(CommandOutcome::Accepted {
                     session_id: Some(session_id),
@@ -1705,17 +1727,302 @@ impl CoreEngine {
                 )
             }
 
-            ClientCommand::CompactSession { .. }
-            | ClientCommand::PinContext { .. }
-            | ClientCommand::UnpinContext { .. }
-            | ClientCommand::SaveMemory { .. }
-            | ClientCommand::ApproveMemory { .. }
-            | ClientCommand::DeleteMemory { .. }
-            | ClientCommand::ListPins { .. }
-            | ClientCommand::ListMemories { .. }
-            | ClientCommand::GetUsage { .. } => Ok(CommandOutcome::Rejected {
-                reason: "not available yet".to_string(),
-            }),
+            ClientCommand::CompactSession { session_id } => {
+                let store = Arc::clone(&self.store);
+                let sid_check = session_id.clone();
+                let session = match blocking(move || store.get_session(&sid_check)).await {
+                    Ok(session) => session,
+                    Err(err) => {
+                        return Ok(CommandOutcome::Rejected {
+                            reason: redact_secrets(&err.to_string()),
+                        });
+                    }
+                };
+                if session.active_backend != BackendKind::Native {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: format!(
+                            "{} manages its own context",
+                            session.active_backend.as_str()
+                        ),
+                    });
+                }
+                let Some(backend) = self.backends.get(BackendKind::Native) else {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: "backend 'native' is not registered".to_string(),
+                    });
+                };
+
+                let workspace_guard = match &self.checkpoints {
+                    Some(service) => {
+                        let service = Arc::clone(service);
+                        let root = session.workspace_root.clone();
+                        let guard = blocking(move || Ok(service.try_begin_turn(&root))).await?;
+                        if guard.is_none() {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: "this workspace is being rewound; try again".to_string(),
+                            });
+                        }
+                        guard
+                    }
+                    None => None,
+                };
+
+                let _enqueue_guard = self.enqueue_lock.lock().await;
+                let store = Arc::clone(&self.store);
+                let sid_seq = session_id.clone();
+                let bound_seq = match blocking(move || {
+                    store.with_conn(|conn| {
+                        let last_seq: i64 = conn.query_row(
+                            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ?1",
+                            [&sid_seq],
+                            |row| row.get(0),
+                        )?;
+                        Ok(u64::try_from(last_seq).unwrap_or(0).saturating_add(1))
+                    })
+                })
+                .await
+                {
+                    Ok(seq) => seq,
+                    Err(err) => {
+                        return Ok(CommandOutcome::Rejected {
+                            reason: redact_secrets(&err.to_string()),
+                        });
+                    }
+                };
+
+                let queue_tx = self.ensure_session_worker(&session_id).await;
+                queue_tx
+                    .send(QueuedWork::Compact {
+                        backend,
+                        bound_seq,
+                        workspace_guard,
+                    })
+                    .map_err(|_| {
+                        CoreError::Internal("session turn worker closed unexpectedly".to_string())
+                    })?;
+                drop(_enqueue_guard);
+
+                Ok(CommandOutcome::Accepted {
+                    session_id: Some(session_id),
+                })
+            }
+
+            ClientCommand::PinContext { session_id, source } => {
+                let store = Arc::clone(&self.store);
+                let broker = Arc::clone(&self.broker);
+                blocking(move || {
+                    let session = match store.get_session(&session_id) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: redact_secrets(&err.to_string()),
+                            });
+                        }
+                    };
+                    let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
+                    let latest_globs =
+                        match store.latest_workspace_protected_globs(&session.workspace_root) {
+                            Ok(globs) => globs,
+                            Err(err) => {
+                                return Ok(CommandOutcome::Rejected {
+                                    reason: redact_secrets(&err.to_string()),
+                                });
+                            }
+                        };
+                    let mut protected_globs: Vec<String> = broker
+                        .protected_globs(&trust.policy.overlay)
+                        .cloned()
+                        .collect();
+                    if trust.state.is_restricted() {
+                        protected_globs.extend(latest_globs);
+                    }
+                    protected_globs.sort();
+                    protected_globs.dedup();
+
+                    let checked = match pins::check_pin(
+                        Path::new(&session.workspace_root),
+                        source,
+                        &protected_globs,
+                    ) {
+                        Ok(s) => s,
+                        Err(reason) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: redact_secrets(&reason),
+                            });
+                        }
+                    };
+                    match store.add_pin(&session_id, checked) {
+                        Ok(pins) => Ok(CommandOutcome::Direct(ServerEvent::PinnedContext {
+                            session_id,
+                            pins,
+                        })),
+                        Err(err) => Ok(CommandOutcome::Rejected {
+                            reason: redact_secrets(&err.to_string()),
+                        }),
+                    }
+                })
+                .await
+            }
+
+            ClientCommand::UnpinContext { session_id, pin_id } => {
+                let store = Arc::clone(&self.store);
+                blocking(move || match store.remove_pin(&session_id, &pin_id) {
+                    Ok(pins) => Ok(CommandOutcome::Direct(ServerEvent::PinnedContext {
+                        session_id,
+                        pins,
+                    })),
+                    Err(err) => Ok(CommandOutcome::Rejected {
+                        reason: redact_secrets(&err.to_string()),
+                    }),
+                })
+                .await
+            }
+
+            ClientCommand::ListPins { session_id } => {
+                let store = Arc::clone(&self.store);
+                blocking(move || match store.pins(&session_id) {
+                    Ok(pins) => Ok(CommandOutcome::Direct(ServerEvent::PinnedContext {
+                        session_id,
+                        pins,
+                    })),
+                    Err(err) => Ok(CommandOutcome::Rejected {
+                        reason: redact_secrets(&err.to_string()),
+                    }),
+                })
+                .await
+            }
+
+            ClientCommand::SaveMemory {
+                session_id,
+                scope,
+                content,
+            } => {
+                let store = Arc::clone(&self.store);
+                blocking(move || {
+                    let session = match store.get_session(&session_id) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: redact_secrets(&err.to_string()),
+                            });
+                        }
+                    };
+                    let new = NewMemory {
+                        scope,
+                        workspace_root: &session.workspace_root,
+                        content: &content,
+                        provenance: MemoryProvenance::User,
+                        approved_by_user: true,
+                        source_session_id: Some(&session_id),
+                    };
+                    match store.save_memory(&new) {
+                        Ok(memory) => Ok(CommandOutcome::Direct(ServerEvent::MemoryChanged {
+                            change: MemoryChange::Saved,
+                            memory,
+                        })),
+                        Err(err) => Ok(CommandOutcome::Rejected {
+                            reason: redact_secrets(&err.to_string()),
+                        }),
+                    }
+                })
+                .await
+            }
+
+            ClientCommand::ApproveMemory {
+                session_id,
+                memory_id,
+            } => {
+                let store = Arc::clone(&self.store);
+                blocking(move || {
+                    let session = match store.get_session(&session_id) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: redact_secrets(&err.to_string()),
+                            });
+                        }
+                    };
+                    match store.approve_memory(&session.workspace_root, &memory_id) {
+                        Ok(memory) => Ok(CommandOutcome::Direct(ServerEvent::MemoryChanged {
+                            change: MemoryChange::Approved,
+                            memory,
+                        })),
+                        Err(err) => Ok(CommandOutcome::Rejected {
+                            reason: redact_secrets(&err.to_string()),
+                        }),
+                    }
+                })
+                .await
+            }
+
+            ClientCommand::DeleteMemory {
+                session_id,
+                memory_id,
+            } => {
+                let store = Arc::clone(&self.store);
+                blocking(move || {
+                    let session = match store.get_session(&session_id) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: redact_secrets(&err.to_string()),
+                            });
+                        }
+                    };
+                    match store.delete_memory(&session.workspace_root, &memory_id) {
+                        Ok(memory) => Ok(CommandOutcome::Direct(ServerEvent::MemoryChanged {
+                            change: MemoryChange::Deleted,
+                            memory,
+                        })),
+                        Err(err) => Ok(CommandOutcome::Rejected {
+                            reason: redact_secrets(&err.to_string()),
+                        }),
+                    }
+                })
+                .await
+            }
+
+            ClientCommand::ListMemories { session_id, query } => {
+                let store = Arc::clone(&self.store);
+                blocking(move || {
+                    let session = match store.get_session(&session_id) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: redact_secrets(&err.to_string()),
+                            });
+                        }
+                    };
+                    match store.find_memories(&session.workspace_root, query.as_deref(), 100) {
+                        Ok(memories) => {
+                            Ok(CommandOutcome::Direct(ServerEvent::MemoryList { memories }))
+                        }
+                        Err(err) => Ok(CommandOutcome::Rejected {
+                            reason: redact_secrets(&err.to_string()),
+                        }),
+                    }
+                })
+                .await
+            }
+
+            ClientCommand::GetUsage { session_id, days } => {
+                let days = days.clamp(1, 3650);
+                let since_unix =
+                    now_unix_secs().saturating_sub(i64::from(days).saturating_mul(86_400));
+                let store = Arc::clone(&self.store);
+                blocking(
+                    move || match store.usage_totals(session_id.as_deref(), since_unix) {
+                        Ok(rows) => Ok(CommandOutcome::Direct(ServerEvent::UsageReport {
+                            days,
+                            rows,
+                        })),
+                        Err(err) => Ok(CommandOutcome::Rejected {
+                            reason: redact_secrets(&err.to_string()),
+                        }),
+                    },
+                )
+                .await
+            }
         }
     }
 
@@ -1758,16 +2065,17 @@ impl CoreEngine {
             hooks_dir: self.hooks_dir.clone(),
             lsp: self.lsp.clone(),
             lsp_config: Arc::clone(&self.lsp_config),
+            default_llm_model: self.config.llm.default_model.clone(),
         }
     }
 
-    async fn ensure_session_worker(&self, session_id: &str) -> mpsc::UnboundedSender<QueuedTurn> {
+    async fn ensure_session_worker(&self, session_id: &str) -> mpsc::UnboundedSender<QueuedWork> {
         let mut turns = self.session_turns.lock().await;
         if let Some(existing) = turns.get(session_id) {
             return existing.queue_tx.clone();
         }
 
-        let (queue_tx, mut queue_rx) = mpsc::unbounded_channel::<QueuedTurn>();
+        let (queue_tx, mut queue_rx) = mpsc::unbounded_channel::<QueuedWork>();
         turns.insert(
             session_id.to_string(),
             SessionTurnState {
@@ -1791,7 +2099,26 @@ impl CoreEngine {
                     }
                 }
 
-                run_single_turn(&shared, &sid_worker, queued, cancel).await;
+                match queued {
+                    QueuedWork::Turn(turn) => {
+                        run_single_turn(&shared, &sid_worker, turn, cancel).await;
+                    }
+                    QueuedWork::Compact {
+                        backend,
+                        bound_seq,
+                        workspace_guard,
+                    } => {
+                        run_compaction(
+                            &shared,
+                            &sid_worker,
+                            backend,
+                            bound_seq,
+                            workspace_guard,
+                            cancel,
+                        )
+                        .await;
+                    }
+                }
 
                 if let Some(turns_arc) = session_turns.upgrade() {
                     let mut turns = turns_arc.lock().await;
@@ -1806,6 +2133,259 @@ impl CoreEngine {
     }
 }
 
+fn resolve_ledger_model(
+    backend: BackendKind,
+    session_model: Option<&str>,
+    default_llm_model: &str,
+) -> (Option<String>, Option<String>) {
+    if backend == BackendKind::Native {
+        let raw = session_model
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(default_llm_model);
+        let (kind, model) = parse_provider_and_model(raw);
+        (Some(kind.as_str().to_string()), Some(model))
+    } else {
+        let model = session_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        (None, model)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_turn_usage(
+    store: &Arc<EventStore>,
+    session_id: &str,
+    backend: BackendKind,
+    provider: Option<String>,
+    model: Option<String>,
+    usage: TurnUsage,
+    turn_count: u32,
+    incomplete: bool,
+) {
+    let store = Arc::clone(store);
+    let sid = session_id.to_string();
+    let res = blocking(move || {
+        store.record_usage(&LedgerEntry {
+            session_id: &sid,
+            backend,
+            provider: provider.as_deref(),
+            model: model.as_deref(),
+            usage: &usage,
+            turn_count,
+            incomplete,
+        })
+    })
+    .await;
+    if let Err(err) = res {
+        warn!(session_id, error = %err, "failed to record usage ledger entry");
+    }
+}
+
+async fn run_compaction(
+    shared: &EngineShared,
+    sid: &str,
+    backend: Arc<dyn AgentBackend>,
+    bound_seq: u64,
+    workspace_guard: Option<TurnGuard>,
+    cancel: CancellationToken,
+) {
+    let store = Arc::clone(&shared.store);
+    let sid_owned = sid.to_string();
+    let session = match blocking(move || store.get_session(&sid_owned)).await {
+        Ok(session) => session,
+        Err(err) => {
+            if !cancel.is_cancelled() {
+                shared
+                    .emit(
+                        sid,
+                        ServerEvent::ContextCompactionFailed {
+                            reason: redact_secrets(&err.to_string()),
+                        },
+                    )
+                    .await;
+            }
+            drop(workspace_guard);
+            shared
+                .emit(
+                    sid,
+                    ServerEvent::AgentStateChanged {
+                        state: "idle".to_string(),
+                    },
+                )
+                .await;
+            return;
+        }
+    };
+
+    shared
+        .emit(
+            sid,
+            ServerEvent::AgentStateChanged {
+                state: "compacting".to_string(),
+            },
+        )
+        .await;
+
+    let (ev_tx, mut ev_rx) = mpsc::channel::<BackendEvent>(TURN_EVENT_CAPACITY);
+    let forward = shared.clone();
+    let forward_sid = sid.to_string();
+    let forward_backend = backend.kind();
+    let forward_cancel = cancel.clone();
+    let forward_task = tokio::spawn(async move {
+        let mut usage = TurnUsage::default();
+        let mut reported = false;
+        let mut failed_emitted = false;
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                BackendEvent::UsageUpdated {
+                    input_tokens,
+                    cached_tokens,
+                    output_tokens,
+                    cost_micros,
+                } => {
+                    usage.add(input_tokens, cached_tokens, output_tokens, cost_micros);
+                    reported = true;
+                    forward
+                        .emit(
+                            &forward_sid,
+                            ServerEvent::UsageUpdated {
+                                input_tokens,
+                                cached_tokens,
+                                output_tokens,
+                                cost_micros,
+                            },
+                        )
+                        .await;
+                }
+                BackendEvent::ContextCompacted {
+                    summary,
+                    through_seq,
+                    tokens_before,
+                    tokens_after,
+                    automatic,
+                } => {
+                    if !forward_cancel.is_cancelled() {
+                        forward
+                            .emit(
+                                &forward_sid,
+                                ServerEvent::ContextCompacted {
+                                    summary: redact_secrets(&summary),
+                                    through_seq,
+                                    tokens_before,
+                                    tokens_after,
+                                    automatic,
+                                },
+                            )
+                            .await;
+                    }
+                }
+                BackendEvent::ContextCompactionFailed { reason } => {
+                    if !forward_cancel.is_cancelled() {
+                        failed_emitted = true;
+                        forward
+                            .emit(
+                                &forward_sid,
+                                ServerEvent::ContextCompactionFailed {
+                                    reason: redact_secrets(&reason),
+                                },
+                            )
+                            .await;
+                    }
+                }
+                BackendEvent::RateLimitHit {
+                    reset_at_unix,
+                    message,
+                } => {
+                    forward
+                        .emit(
+                            &forward_sid,
+                            ServerEvent::RateLimitHit {
+                                backend: forward_backend,
+                                reset_at_unix,
+                                message: redact_secrets(&message),
+                            },
+                        )
+                        .await;
+                }
+                _ => {}
+            }
+        }
+        (usage, reported, failed_emitted)
+    });
+
+    let request = BackendTurnRequest {
+        session_id: sid.to_string(),
+        workspace_root: PathBuf::from(&session.workspace_root),
+        prompt: String::new(),
+        external_session_id: session.external_session_id,
+        model: session.model.clone(),
+        effort: None,
+        project_config_trusted: false,
+        after_tool: None,
+        protected_globs: Vec::new(),
+        turn_seq: bound_seq,
+    };
+
+    let result = backend.compact(request, ev_tx, cancel.clone()).await;
+    let (usage, reported, failed_emitted) = forward_task
+        .await
+        .unwrap_or_else(|_| (TurnUsage::default(), false, false));
+
+    let cancelled = matches!(result, Err(AgentError::Cancelled)) || cancel.is_cancelled();
+    let failed = if cancelled {
+        false
+    } else {
+        match result {
+            Ok(()) => failed_emitted,
+            Err(err) => {
+                if !failed_emitted {
+                    shared
+                        .emit(
+                            sid,
+                            ServerEvent::ContextCompactionFailed {
+                                reason: redact_secrets(&err.to_string()),
+                            },
+                        )
+                        .await;
+                }
+                true
+            }
+        }
+    };
+
+    if reported {
+        let (provider, model) = resolve_ledger_model(
+            backend.kind(),
+            session.model.as_deref(),
+            &shared.default_llm_model,
+        );
+        let incomplete = cancelled || failed || usage.has_gaps();
+        record_turn_usage(
+            &shared.store,
+            sid,
+            backend.kind(),
+            provider,
+            model,
+            usage,
+            0,
+            incomplete,
+        )
+        .await;
+    }
+
+    drop(workspace_guard);
+    shared
+        .emit(
+            sid,
+            ServerEvent::AgentStateChanged {
+                state: "idle".to_string(),
+            },
+        )
+        .await;
+}
+
 async fn run_single_turn(
     shared: &EngineShared,
     sid_task: &str,
@@ -1815,21 +2395,80 @@ async fn run_single_turn(
     let store = Arc::clone(&shared.store);
     let sid = sid_task.to_string();
     let hooks_dir = shared.hooks_dir.clone();
+    let backend_kind = queued.backend.kind();
     let loaded = blocking(move || {
-        let session = store.get_session(&sid)?;
+        let session = match store.get_session(&sid) {
+            Ok(session) => session,
+            Err(err) => return Ok(Err((None, err))),
+        };
         let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
-        let latest_globs = store.latest_workspace_protected_globs(&session.workspace_root)?;
+        let latest_globs = match store.latest_workspace_protected_globs(&session.workspace_root) {
+            Ok(globs) => globs,
+            Err(err) => return Ok(Err((Some(session), err))),
+        };
         let mut hooks = match hooks_dir {
-            Some(dir) => HookSet::load_global(&dir).map_err(CoreError::InvalidData)?,
+            Some(dir) => match HookSet::load_global(&dir) {
+                Ok(h) => h,
+                Err(err) => return Ok(Err((Some(session), CoreError::InvalidData(err)))),
+            },
             None => HookSet::default(),
         };
         hooks.extend(trust.policy.hooks.clone());
-        Ok((session, trust, latest_globs, hooks))
+        Ok(Ok((session, trust, latest_globs, hooks)))
     })
     .await;
     let (latest, trust, latest_globs, hooks) = match loaded {
-        Ok(loaded) => loaded,
+        Ok(Ok(loaded)) => loaded,
+        Ok(Err((maybe_session, err))) => {
+            let (provider, model) = resolve_ledger_model(
+                backend_kind,
+                maybe_session.as_ref().and_then(|s| s.model.as_deref()),
+                &shared.default_llm_model,
+            );
+            record_turn_usage(
+                &shared.store,
+                sid_task,
+                backend_kind,
+                provider,
+                model,
+                TurnUsage::default(),
+                1,
+                true,
+            )
+            .await;
+            shared
+                .emit(
+                    sid_task,
+                    ServerEvent::Error {
+                        message: redact_secrets(&err.to_string()),
+                    },
+                )
+                .await;
+            drop(queued.workspace_guard);
+            shared
+                .emit(
+                    sid_task,
+                    ServerEvent::AgentStateChanged {
+                        state: "idle".to_string(),
+                    },
+                )
+                .await;
+            return;
+        }
         Err(err) => {
+            let (provider, model) =
+                resolve_ledger_model(backend_kind, None, &shared.default_llm_model);
+            record_turn_usage(
+                &shared.store,
+                sid_task,
+                backend_kind,
+                provider,
+                model,
+                TurnUsage::default(),
+                1,
+                true,
+            )
+            .await;
             shared
                 .emit(
                     sid_task,
@@ -1878,8 +2517,7 @@ async fn run_single_turn(
     };
 
     let workspace_root = PathBuf::from(&latest.workspace_root);
-    // The session may have been switched to another agent since the message was sent.
-    let backend_kind = queued.backend.kind();
+    let session_model = latest.model.clone();
     let mut protected_globs: Vec<String> = shared
         .broker
         .protected_globs(&trust.policy.overlay)
@@ -1925,6 +2563,7 @@ async fn run_single_turn(
         cancel: cancel.clone(),
         turn_seq: queued.user_seq,
         prompted_commands: Mutex::new(HashSet::new()),
+        usage: std::sync::Mutex::new(TurnUsage::default()),
     });
 
     if let Some(service) = &shared.checkpoints {
@@ -2071,6 +2710,25 @@ async fn run_single_turn(
             exit_hook(pid);
         }
     }
+
+    let (ledger_provider, ledger_model) = resolve_ledger_model(
+        backend_kind,
+        session_model.as_deref(),
+        &shared.default_llm_model,
+    );
+    let turn_usage = scope.usage.lock().map(|u| u.clone()).unwrap_or_default();
+    let incomplete = !matches!(end, TurnEnd::Completed) || turn_usage.has_gaps();
+    record_turn_usage(
+        &shared.store,
+        sid_task,
+        backend_kind,
+        ledger_provider,
+        ledger_model,
+        turn_usage,
+        1,
+        incomplete,
+    )
+    .await;
 
     match end {
         TurnEnd::Completed => shared.emit(sid_task, ServerEvent::TurnCompleted).await,
@@ -2334,6 +2992,9 @@ async fn run_backend(
                     output_tokens,
                     cost_micros,
                 } => {
+                    if let Ok(mut usage) = forward_scope.usage.lock() {
+                        usage.add(input_tokens, cached_tokens, output_tokens, cost_micros);
+                    }
                     forward
                         .emit(
                             &forward_sid,

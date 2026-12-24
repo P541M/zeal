@@ -224,6 +224,9 @@ impl AgentBackend for NativeAgentBackend {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
         Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
             let (provider, provider_kind, model) = self.resolve_provider(req.model.as_deref())?;
             let budget = Budget::new(&self.context, provider_kind, &model, self.config.max_tokens);
 
@@ -233,6 +236,9 @@ impl AgentBackend for NativeAgentBackend {
                 .await
                 .map_err(|err| AgentError::Protocol(format!("failed to load history: {err}")))?
                 .map_err(|err| AgentError::Protocol(format!("failed to load history: {err}")))?;
+            if cancel.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
 
             let before_conv = context::build_conversation(&events, req.turn_seq, "");
             let tokens_before = context::estimate_messages(&before_conv.messages);
@@ -685,7 +691,15 @@ async fn compact_history(
     let mut called_tool = false;
 
     let stream_loop = async {
-        while let Some(ev) = stream_rx.recv().await {
+        loop {
+            let maybe_ev = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(CompactError::Cancelled),
+                ev = stream_rx.recv() => ev,
+            };
+            let Some(ev) = maybe_ev else {
+                break;
+            };
             if cancel.is_cancelled() {
                 return Err(CompactError::Cancelled);
             }
@@ -722,9 +736,17 @@ async fn compact_history(
                 | LlmStreamEvent::Done => {}
             }
         }
-        let llm_res = llm_task
-            .await
-            .map_err(|err| CompactError::Failed(format!("compaction task panicked: {err}")))?;
+        if cancel.is_cancelled() {
+            return Err(CompactError::Cancelled);
+        }
+        let llm_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(CompactError::Cancelled),
+            res = llm_task => res.map_err(|err| CompactError::Failed(format!("compaction task panicked: {err}")))?,
+        };
+        if cancel.is_cancelled() {
+            return Err(CompactError::Cancelled);
+        }
         if let Err(err) = llm_res {
             return Err(match err {
                 LlmError::Cancelled => CompactError::Cancelled,
@@ -736,12 +758,24 @@ async fn compact_history(
 
     match tokio::time::timeout(COMPACTION_TIMEOUT, stream_loop).await {
         Ok(Ok(())) => {}
-        Ok(Err(err)) => return Err(err),
+        Ok(Err(err)) => {
+            if cancel.is_cancelled() {
+                return Err(CompactError::Cancelled);
+            }
+            return Err(err);
+        }
         Err(_) => {
+            if cancel.is_cancelled() {
+                return Err(CompactError::Cancelled);
+            }
             return Err(CompactError::Failed(
                 "compaction timed out after 120s".to_string(),
             ));
         }
+    }
+
+    if cancel.is_cancelled() {
+        return Err(CompactError::Cancelled);
     }
 
     let summary = context::accept_summary(&summary_text, called_tool)
