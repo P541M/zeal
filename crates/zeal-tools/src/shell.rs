@@ -11,6 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use zeal_protocol::SandboxMode;
+use zeal_sandbox::{SandboxPolicy, SandboxRunner};
 
 /// Default shell timeout when the caller omits `timeout_secs`.
 pub const DEFAULT_SHELL_TIMEOUT_SECS: u64 = 120;
@@ -49,10 +51,39 @@ pub async fn run_shell(
     on_spawn: Option<SpawnPidHook>,
     cancel: CancellationToken,
 ) -> Result<ShellOutput, ToolError> {
+    run_shell_sandboxed(workspace_root, args, None, on_output, on_spawn, cancel).await
+}
+
+/// Executes a shell command inside a ConPTY (Windows) or PTY (Unix), applying
+/// `sandbox_policy` when provided (isolated temp dir, `ZEAL_*` env scrubbing,
+/// and Windows Job Object quotas with fail-closed setup when `mode != Off`).
+pub async fn run_shell_sandboxed(
+    workspace_root: &Path,
+    args: &RunShellArgs,
+    sandbox_policy: Option<&SandboxPolicy>,
+    on_output: Option<OutputChunkCallback>,
+    on_spawn: Option<SpawnPidHook>,
+    cancel: CancellationToken,
+) -> Result<ShellOutput, ToolError> {
     if args.command.trim().is_empty() {
         return Err(ToolError::InvalidArgs(
             "shell command must not be empty".to_string(),
         ));
+    }
+
+    let off_policy = SandboxPolicy::off();
+    let effective_policy = sandbox_policy.unwrap_or(&off_policy);
+    SandboxRunner::validate_policy(effective_policy)
+        .map_err(|err| ToolError::Shell(err.to_string()))?;
+
+    let sandbox_enabled = effective_policy.mode != SandboxMode::Off;
+    if sandbox_enabled {
+        std::fs::create_dir_all(&effective_policy.temp_dir).map_err(|err| {
+            ToolError::Shell(format!(
+                "failed to create sandbox temp_dir '{}': {err}",
+                effective_policy.temp_dir.display()
+            ))
+        })?;
     }
 
     let cwd = args
@@ -73,7 +104,7 @@ pub async fn run_shell(
         })
         .map_err(|err| ToolError::Shell(format!("failed to open PTY: {err}")))?;
 
-    let (cmd, _script_guard) = build_shell_command(&args.command, &cwd)?;
+    let (cmd, _script_guard) = build_shell_command(&args.command, &cwd, effective_policy)?;
     let mut child = pair
         .slave
         .spawn_command(cmd)
@@ -81,12 +112,36 @@ pub async fn run_shell(
     drop(pair.slave);
 
     let pid = child.process_id();
+
+    #[cfg(windows)]
+    let job_guard = match pid {
+        Some(p) => match zeal_sandbox::attach_pid_to_sandbox_job(p, effective_policy) {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                if sandbox_enabled {
+                    let mut killer = child.clone_killer();
+                    let _ = killer.kill();
+                    drop(pair.master);
+                    return Err(ToolError::Shell(err.to_string()));
+                }
+                tracing::warn!(pid = p, error = %err, "failed to attach unsandboxed shell to kill job");
+                None
+            }
+        },
+        None if sandbox_enabled => {
+            let mut killer = child.clone_killer();
+            let _ = killer.kill();
+            drop(pair.master);
+            return Err(ToolError::Shell(
+                "spawned sandboxed shell has no process ID".to_string(),
+            ));
+        }
+        None => None,
+    };
+
     if let (Some(hook), Some(p)) = (&on_spawn, pid) {
         hook(p);
     }
-
-    #[cfg(windows)]
-    let job_guard = pid.and_then(attach_pid_to_kill_job);
 
     let mut reader = pair
         .master
@@ -260,6 +315,7 @@ struct TempScriptGuard;
 fn build_shell_command(
     command: &str,
     cwd: &Path,
+    policy: &SandboxPolicy,
 ) -> Result<(CommandBuilder, TempScriptGuard), ToolError> {
     #[cfg(windows)]
     let (mut cmd, guard) = {
@@ -271,7 +327,12 @@ fn build_shell_command(
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let script_path = std::env::temp_dir().join(format!(
+        let script_dir = if !policy.temp_dir.as_os_str().is_empty() {
+            policy.temp_dir.clone()
+        } else {
+            std::env::temp_dir()
+        };
+        let script_path = script_dir.join(format!(
             "zeal-shell-{}-{nanos}-{id}.cmd",
             std::process::id()
         ));
@@ -306,10 +367,8 @@ fn build_shell_command(
 
     cmd.cwd(cwd);
     cmd.env_clear();
-    for (k, v) in std::env::vars() {
-        if !k.to_ascii_uppercase().starts_with("ZEAL_") {
-            cmd.env(k, v);
-        }
+    for (k, v) in SandboxRunner::build_env(policy, std::env::vars().collect()) {
+        cmd.env(k, v);
     }
     Ok((cmd, guard))
 }
@@ -327,80 +386,5 @@ fn append_bounded(buf: &mut String, chunk: &str, max_bytes: usize) {
             end -= 1;
         }
         buf.push_str(&chunk[..end]);
-    }
-}
-
-#[cfg(windows)]
-struct JobObjectGuard(windows_sys::Win32::Foundation::HANDLE);
-
-#[cfg(windows)]
-// SAFETY: Windows Job Object handles are kernel handles safe to close from any thread.
-unsafe impl Send for JobObjectGuard {}
-
-#[cfg(windows)]
-impl Drop for JobObjectGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: owned handle returned by CreateJobObjectW.
-            unsafe {
-                windows_sys::Win32::Foundation::CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-fn attach_pid_to_kill_job(pid: u32) -> Option<JobObjectGuard> {
-    use std::mem::size_of;
-    use std::ptr::null;
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
-    };
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
-    };
-
-    // SAFETY: creating an anonymous job object and opening the spawned child PID.
-    unsafe {
-        let job = CreateJobObjectW(null(), null());
-        if job.is_null() {
-            return None;
-        }
-        let guard = JobObjectGuard(job);
-
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
-            BasicLimitInformation: std::mem::zeroed(),
-            IoInfo: std::mem::zeroed(),
-            ProcessMemoryLimit: 0,
-            JobMemoryLimit: 0,
-            PeakProcessMemoryUsed: 0,
-            PeakJobMemoryUsed: 0,
-        };
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-
-        let info_len = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).ok()?;
-        let set_ok = SetInformationJobObject(
-            guard.0,
-            JobObjectExtendedLimitInformation,
-            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-            info_len,
-        );
-        if set_ok == 0 {
-            return None;
-        }
-
-        let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
-        if proc_handle.is_null() {
-            return None;
-        }
-        let assign_ok = AssignProcessToJobObject(guard.0, proc_handle);
-        CloseHandle(proc_handle);
-        if assign_ok == 0 {
-            return None;
-        }
-        Some(guard)
     }
 }

@@ -2774,7 +2774,6 @@ dependencies = [
 name = "zeal-agents"
 version = "0.1.0"
 dependencies = [
- "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -2783,8 +2782,8 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
- "windows-sys 0.59.0",
  "zeal-protocol",
+ "zeal-sandbox",
 ]
 
 [[package]]
@@ -2829,6 +2828,7 @@ dependencies = [
  "zeal-agents",
  "zeal-llm",
  "zeal-protocol",
+ "zeal-sandbox",
  "zeal-tools",
  "zeal-workspace",
 ]
@@ -2909,8 +2909,8 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "windows-sys 0.59.0",
  "zeal-protocol",
+ "zeal-sandbox",
 ]
 
 [[package]]

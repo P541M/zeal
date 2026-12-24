@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use zeal_protocol::AutonomyMode;
+use zeal_protocol::{AutonomyMode, SandboxMode};
 
 /// Default daemon idle shutdown timeout in seconds (5 minutes).
 pub const DEFAULT_IDLE_SHUTDOWN_SECS: u64 = 300;
@@ -177,6 +177,31 @@ impl Default for CheckpointConfig {
     }
 }
 
+/// OS-level process-tree sandboxing settings (`[sandbox]`, D20).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SandboxSettings {
+    /// Enforcement mode for PTY shells and external CLI subprocesses.
+    pub mode: SandboxMode,
+    /// Whether sandboxed subprocesses may access the network (Unix Seatbelt/bwrap).
+    pub allow_network: bool,
+    /// Optional per-job memory limit in MiB.
+    pub max_memory_mb: Option<u64>,
+    /// Optional per-job active process count limit (Windows Job Objects).
+    pub max_processes: Option<u32>,
+}
+
+impl Default for SandboxSettings {
+    fn default() -> Self {
+        Self {
+            mode: SandboxMode::WorkspaceWrite,
+            allow_network: true,
+            max_memory_mb: None,
+            max_processes: Some(64),
+        }
+    }
+}
+
 /// Top-level Zeal configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -188,6 +213,7 @@ pub struct ZealConfig {
     pub codex: CodexSettings,
     pub acp: AcpSettings,
     pub checkpoints: CheckpointConfig,
+    pub sandbox: SandboxSettings,
 }
 
 impl ZealConfig {

@@ -11,7 +11,7 @@ pub use fs_tools::{
 pub use search::{ListFilesArgs, SearchFilesArgs, SearchMatch, list_files, search_files};
 pub use shell::{
     DEFAULT_SHELL_TIMEOUT_SECS, MAX_SHELL_OUTPUT_BYTES, OutputChunkCallback, RunShellArgs,
-    ShellOutput, SpawnPidHook, run_shell,
+    ShellOutput, SpawnPidHook, run_shell, run_shell_sandboxed,
 };
 
 use std::path::PathBuf;

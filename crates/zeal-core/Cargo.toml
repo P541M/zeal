@@ -21,6 +21,7 @@ uuid.workspace = true
 zeal-agents.workspace = true
 zeal-llm.workspace = true
 zeal-protocol.workspace = true
+zeal-sandbox.workspace = true
 zeal-tools.workspace = true
 zeal-workspace.workspace = true
 

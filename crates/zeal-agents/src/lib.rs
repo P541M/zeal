@@ -69,6 +69,10 @@ pub struct BackendTurnRequest {
     /// Called after each successful tool call by backends that run tools themselves.
     /// External CLIs ignore it.
     pub after_tool: Option<ToolResultCallback>,
+    /// Optional OS process-tree sandbox policy (D20). When `Some`, backends spawn
+    /// subprocesses and shell tools via `zeal-sandbox::SandboxRunner` and fail closed
+    /// if setup fails.
+    pub sandbox_policy: Option<zeal_sandbox::SandboxPolicy>,
 }
 
 type ToolResultFuture = Pin<Box<dyn Future<Output = Option<String>> + Send>>;

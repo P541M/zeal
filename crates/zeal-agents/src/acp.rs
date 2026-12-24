@@ -163,12 +163,20 @@ impl AgentBackend for AcpBackend {
                 cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
             }
 
-            let mut managed = ManagedChild::spawn(&mut cmd).map_err(|err| {
-                AgentError::SpawnFailed(format!(
-                    "failed to spawn ACP binary '{}': {err}",
-                    program.display()
-                ))
-            })?;
+            let mut managed = match req.sandbox_policy.as_ref() {
+                Some(policy) => ManagedChild::spawn_sandboxed(&mut cmd, policy).map_err(|err| {
+                    AgentError::SpawnFailed(format!(
+                        "failed to spawn ACP binary '{}' in sandbox: {err}",
+                        program.display()
+                    ))
+                })?,
+                None => ManagedChild::spawn(&mut cmd).map_err(|err| {
+                    AgentError::SpawnFailed(format!(
+                        "failed to spawn ACP binary '{}': {err}",
+                        program.display()
+                    ))
+                })?,
+            };
 
             // Register child PID immediately so it cannot invoke privileged commands (D18).
             if let (Some(hook), Some(pid)) = (&on_spawn, managed.id()) {

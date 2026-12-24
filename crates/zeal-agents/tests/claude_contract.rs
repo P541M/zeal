@@ -311,6 +311,7 @@ fn build_claude_args_never_uses_bypass_and_scrubs_zeal_env() {
         effort: Some("high".to_string()),
         project_config_trusted: true,
         after_tool: None,
+        sandbox_policy: None,
     };
 
     let args = backend.build_args(&req);
@@ -395,6 +396,7 @@ fn claude_isolates_untrusted_project_config_and_neutralizes_extra_args() {
         effort: None,
         project_config_trusted: false,
         after_tool: None,
+        sandbox_policy: None,
     };
     let args = backend.build_args(&untrusted);
     let max_turns_idx = args
@@ -649,4 +651,72 @@ async fn premature_eof_and_error_result_fail_closed() {
             "expected Protocol error on is_error result, got {res:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn managed_child_spawn_sandboxed_applies_policy_and_fails_closed_on_invalid_root() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let ws = dir.path().join("ws");
+    let sbx_tmp = dir.path().join("sbx-tmp");
+    std::fs::create_dir_all(&ws).expect("create ws");
+
+    let bad_policy = zeal_sandbox::SandboxPolicy::for_workspace(
+        zeal_protocol::SandboxMode::WorkspaceWrite,
+        dir.path().join("missing-ws"),
+        sbx_tmp.clone(),
+    );
+    let mut bad_cmd = tokio::process::Command::new(if cfg!(windows) { "cmd.exe" } else { "sh" });
+    assert!(
+        ManagedChild::spawn_sandboxed(&mut bad_cmd, &bad_policy).is_err(),
+        "invalid policy must fail closed"
+    );
+
+    let mut policy = zeal_sandbox::SandboxPolicy::for_workspace(
+        zeal_protocol::SandboxMode::WorkspaceWrite,
+        ws.clone(),
+        sbx_tmp.clone(),
+    );
+    policy.max_memory_bytes = Some(512 * 1024 * 1024);
+    policy.max_processes = Some(16);
+
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("cmd.exe");
+        c.args([
+            "/D",
+            "/C",
+            "if defined ZEAL_AGENT_LEAK (echo LEAKED) else (echo CLEAN) & echo TEMP=%TEMP%",
+        ]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("sh");
+        c.args([
+            "-c",
+            "[ -z \"$ZEAL_AGENT_LEAK\" ] && echo CLEAN || echo LEAKED; echo TEMP=$TEMP",
+        ]);
+        c
+    };
+    cmd.current_dir(&ws)
+        .env("ZEAL_AGENT_LEAK", "token-secret")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = ManagedChild::spawn_sandboxed(&mut cmd, &policy).expect("spawn sandboxed");
+    let mut stdout = child.child_mut().stdout.take().expect("stdout");
+    let status = child.wait().await.expect("wait");
+    assert!(status.success());
+    let mut out = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut stdout, &mut out)
+        .await
+        .expect("read");
+    assert!(out.contains("CLEAN"), "output: {out:?}");
+    assert!(!out.contains("LEAKED"), "output: {out:?}");
+    let clean_tmp = sbx_tmp.to_string_lossy();
+    let expected_tmp = clean_tmp.strip_prefix(r"\\?\").unwrap_or(&clean_tmp);
+    assert!(
+        out.contains(expected_tmp),
+        "expected TEMP={expected_tmp} in output: {out:?}"
+    );
 }

@@ -1,6 +1,6 @@
 use crate::CoreError;
 use crate::checkpoints::{CheckpointService, TurnGuard};
-use crate::config::ZealConfig;
+use crate::config::{SandboxSettings, ZealConfig};
 use crate::hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
 use crate::native_agent::NativeAgentBackend;
 use crate::permissions::{
@@ -31,6 +31,7 @@ use zeal_protocol::{
     EventEnvelope, FileDiff, FileDiffStatus, HookStage, PermissionDecision, PermissionScope,
     ServerEvent, SessionSummary, WorkspaceRef, WorkspaceTrustState, WorktreeStatus,
 };
+use zeal_sandbox::SandboxPolicy;
 use zeal_workspace::{
     RestoreTarget, Snapshot, WorkspaceDiffLineKind, WorkspaceError, WorkspaceFileDiff,
     WorkspaceFileDiffStatus, WorktreeManager, apply_selected_hunks, compute_worktree_diff,
@@ -145,6 +146,8 @@ struct EngineShared {
     checkpoints: Option<Arc<CheckpointService>>,
     /// Directory of the user's own `hooks.toml`.
     hooks_dir: Option<PathBuf>,
+    state_dir: PathBuf,
+    sandbox: SandboxSettings,
 }
 
 impl EngineShared {
@@ -1581,6 +1584,8 @@ impl CoreEngine {
             child_pid_exit_hook: Arc::clone(&self.child_pid_exit_hook),
             checkpoints: self.checkpoints.clone(),
             hooks_dir: self.hooks_dir.clone(),
+            state_dir: self.state_dir.clone(),
+            sandbox: self.config.sandbox.clone(),
         }
     }
 
@@ -1798,6 +1803,12 @@ async fn run_single_turn(
         }))
     };
 
+    let sandbox_policy = build_turn_sandbox_policy(
+        &shared.sandbox,
+        &workspace_root,
+        &shared.state_dir,
+        sid_task,
+    );
     let request = BackendTurnRequest {
         session_id: sid_task.to_string(),
         workspace_root,
@@ -1807,6 +1818,7 @@ async fn run_single_turn(
         effort: None,
         project_config_trusted: !trust.state.is_restricted(),
         after_tool: Some(after_tool),
+        sandbox_policy: Some(sandbox_policy),
     };
 
     let end = run_until_verified(shared, &scope, &queued.backend, request, on_permission).await;
@@ -2440,6 +2452,34 @@ fn acp_entry_to_config(name: &str, entry: &crate::config::AcpAgentEntry) -> AcpA
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
         permission_timeout: zeal_agents::acp::DEFAULT_ACP_PERMISSION_TIMEOUT,
+    }
+}
+
+fn build_turn_sandbox_policy(
+    settings: &SandboxSettings,
+    workspace_root: &Path,
+    state_dir: &Path,
+    session_id: &str,
+) -> SandboxPolicy {
+    let mut denied_read_paths = vec![state_dir.to_path_buf()];
+    if let Some(home) = dirs::home_dir() {
+        for rel in [".ssh", ".aws", ".gnupg"] {
+            denied_read_paths.push(home.join(rel));
+        }
+    }
+    let safe_sid = short_ident(session_id);
+    let temp_dir = std::env::temp_dir().join("zeal-sandbox").join(safe_sid);
+    SandboxPolicy {
+        mode: settings.mode,
+        workspace_root: workspace_root.to_path_buf(),
+        temp_dir,
+        extra_writable_roots: Vec::new(),
+        denied_read_paths,
+        allow_network: settings.allow_network,
+        max_memory_bytes: settings
+            .max_memory_mb
+            .map(|mb| mb.saturating_mul(1024 * 1024)),
+        max_processes: settings.max_processes,
     }
 }
 

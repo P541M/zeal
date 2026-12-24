@@ -185,12 +185,20 @@ impl AgentBackend for ClaudeCodeBackend {
                 .stderr(Stdio::piped());
             apply_scrubbed_env(&mut cmd);
 
-            let mut managed = ManagedChild::spawn(&mut cmd).map_err(|err| {
-                AgentError::SpawnFailed(format!(
-                    "failed to spawn '{}': {err}",
-                    self.config.binary.display()
-                ))
-            })?;
+            let mut managed = match req.sandbox_policy.as_ref() {
+                Some(policy) => ManagedChild::spawn_sandboxed(&mut cmd, policy).map_err(|err| {
+                    AgentError::SpawnFailed(format!(
+                        "failed to spawn '{}' in sandbox: {err}",
+                        self.config.binary.display()
+                    ))
+                })?,
+                None => ManagedChild::spawn(&mut cmd).map_err(|err| {
+                    AgentError::SpawnFailed(format!(
+                        "failed to spawn '{}': {err}",
+                        self.config.binary.display()
+                    ))
+                })?,
+            };
 
             // Immediately register child PID before sending the prompt (D18).
             if let (Some(hook), Some(pid)) = (&on_spawn, managed.id()) {
