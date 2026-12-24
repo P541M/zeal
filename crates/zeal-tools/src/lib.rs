@@ -3,6 +3,7 @@
 pub mod fs_tools;
 pub mod search;
 pub mod shell;
+pub mod symbols;
 
 pub use fs_tools::{
     EditFileArgs, EditFileOutput, MAX_READ_BYTES, MAX_READ_LINES, ReadFileArgs, ReadFileOutput,
@@ -12,6 +13,10 @@ pub use search::{ListFilesArgs, SearchFilesArgs, SearchMatch, list_files, search
 pub use shell::{
     DEFAULT_SHELL_TIMEOUT_SECS, MAX_SHELL_OUTPUT_BYTES, OutputChunkCallback, RunShellArgs,
     ShellOutput, SpawnPidHook, run_shell,
+};
+pub use symbols::{
+    AstOutlineArgs, MAX_INDEX_FILE_BYTES, MAX_INDEX_FILES, PathFilter, RefreshStats, Symbol,
+    SymbolIndex, SymbolKind, SymbolSearchArgs, ast_outline,
 };
 
 use std::path::PathBuf;
