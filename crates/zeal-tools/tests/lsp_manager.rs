@@ -863,3 +863,84 @@ async fn an_error_survives_a_read_while_a_blocker_exists() {
     let reports = mgr.unreported_errors(&root, Duration::from_secs(5)).await;
     assert_eq!(reports.len(), 1);
 }
+
+#[tokio::test]
+async fn a_second_stop_waits_for_the_server_that_is_still_stopping() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("log");
+    let (root, lib) = rust_ws(&ws);
+    let log = log_dir.path().join("l");
+    let (mgr, exited) = started("normal", &log, &root);
+    let exits = || exited.lock().expect("exited").len();
+
+    assert_eq!(edit(&mgr, &root, &lib).await, LspStatus::Confirmed);
+    let pause = async || {
+        let pause = mgr.pause(&root).await;
+        (pause, exits())
+    };
+    let (first, second) = tokio::join!(pause(), pause());
+    assert_eq!((first.1, second.1), (1, 1));
+    drop((first, second));
+
+    // The same after a stop that does not wait.
+    assert_eq!(edit(&mgr, &root, &lib).await, LspStatus::Confirmed);
+    mgr.configure(&root, None);
+    let _pause = mgr.pause(&root).await;
+    assert_eq!(exits(), 2);
+}
+
+#[tokio::test]
+async fn a_cancelled_pause_ends() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("log");
+    let (root, lib) = rust_ws(&ws);
+    let (mgr, _) = started("normal", &log_dir.path().join("l"), &root);
+    assert_eq!(edit(&mgr, &root, &lib).await, LspStatus::Confirmed);
+
+    let cancelled = tokio::time::timeout(Duration::ZERO, mgr.pause(&root)).await;
+    assert!(cancelled.is_err());
+    assert_eq!(edit(&mgr, &root, &lib).await, LspStatus::Confirmed);
+}
+
+#[tokio::test]
+async fn a_blocker_in_a_lower_workspace_keeps_the_upper_server() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("log");
+    let (root, lib) = rust_ws(&ws);
+    let (mgr, exited) = started("normal", &log_dir.path().join("upper"), &root);
+    let member = root.join("member");
+    let member_lib = member.join("src").join("lib.rs");
+    for dir in ["src", ".cargo"] {
+        fs::create_dir_all(member.join(dir)).expect("mkdir");
+    }
+    fs::write(member.join("Cargo.toml"), "[package]\nname = \"m\"\n").expect("write");
+    fs::write(member.join(".cargo").join("config.toml"), "").expect("write");
+    fs::write(&member_lib, "").expect("write");
+    mgr.configure(
+        &member,
+        servers("normal", &log_dir.path().join("lower"), &[]),
+    );
+
+    assert_eq!(edit(&mgr, &root, &lib).await, LspStatus::Confirmed);
+    assert!(matches!(
+        edit(&mgr, &member, &member_lib).await,
+        LspStatus::Unavailable(_)
+    ));
+    mgr.unreported_errors(&member, Duration::ZERO).await;
+    assert!(exited.lock().expect("exited").is_empty());
+}
+
+#[tokio::test]
+async fn an_error_survives_new_settings_during_the_load() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("log");
+    let (root, lib) = rust_ws(&ws);
+    let log = log_dir.path().join("l");
+    let (mgr, _) = started("normal", &log, &root);
+    fs::write(&lib, "BROKEN\n").expect("write");
+    mgr.after_edit(&root, &lib, Duration::ZERO).await;
+
+    mgr.configure(&root, servers("normal", &log, &["private/**"]));
+    let reports = mgr.unreported_errors(&root, Duration::from_secs(5)).await;
+    assert_eq!(reports.len(), 1);
+}

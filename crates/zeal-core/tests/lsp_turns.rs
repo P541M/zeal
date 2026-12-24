@@ -180,6 +180,8 @@ struct LspHarness {
     requests: Arc<Mutex<Vec<LlmRequest>>>,
     spawned: Arc<Mutex<Vec<u32>>>,
     exited: Arc<Mutex<Vec<u32>>>,
+    /// Content of `src/lib.rs` whenever a server exited.
+    source_at_exit: Arc<Mutex<Vec<String>>>,
 }
 
 impl LspHarness {
@@ -238,7 +240,11 @@ impl LspHarness {
             sp.lock().expect("spawned").push(pid);
         }));
         let ex = Arc::clone(&exited);
+        let source_at_exit = Arc::new(Mutex::new(Vec::new()));
+        let (sources, lib) = (Arc::clone(&source_at_exit), ws.join("src").join("lib.rs"));
         engine.set_child_pid_exit_hook(Arc::new(move |pid| {
+            let source = std::fs::read_to_string(&lib).unwrap_or_default();
+            sources.lock().expect("sources").push(source);
             ex.lock().expect("exited").push(pid);
         }));
 
@@ -266,6 +272,7 @@ impl LspHarness {
             requests,
             spawned,
             exited,
+            source_at_exit,
         }
     }
 
@@ -1058,4 +1065,27 @@ async fn worktree_merge_and_rewind_stop_the_server_first() {
         "{outcome:?}"
     );
     assert_eq!(stopped(), 2, "rewind");
+    // Both stopped the server before they wrote the file.
+    assert_eq!(
+        *h.source_at_exit.lock().expect("sources"),
+        ["pub fn ok() {}\n", "pub fn changed() {}\n"]
+    );
+
+    // An external agent may edit files without asking, so its turn stops it too.
+    h.turn("read a third time").await;
+    assert_eq!(h.spawned.lock().expect("spawned").len(), 3);
+    h.engine
+        .handle_command(
+            ClientCommand::SetSessionBackend {
+                session_id: h.session_id.clone(),
+                backend: BackendKind::Echo,
+                model: None,
+                acp_agent: None,
+            },
+            true,
+        )
+        .await
+        .expect("set backend");
+    h.turn("external").await;
+    assert_eq!(stopped(), 3, "external turn");
 }

@@ -304,11 +304,9 @@ impl EngineShared {
         let commit = target.shadow_commit_oid.clone();
         let target_skipped = target.skipped_paths.clone();
         let target_globs = target.protected_globs.clone();
-        let restored = tokio::task::spawn_blocking(move || {
-            let _pause = pause;
-            files
-                .repo(&root)?
-                .restore(
+        let (restored, pause) = tokio::task::spawn_blocking(move || {
+            let restored = files.repo(&root).and_then(|repo| {
+                repo.restore(
                     &safety_snapshot,
                     &RestoreTarget {
                         commit_oid: &commit,
@@ -317,7 +315,8 @@ impl EngineShared {
                     },
                     &protected_globs,
                 )
-                .map(|report| (report, protected_globs))
+            });
+            (restored.map(|report| (report, protected_globs)), pause)
         })
         .await
         .map_err(|err| format!("rewind task failed: {err}"))?;
@@ -358,6 +357,7 @@ impl EngineShared {
             let files = Arc::clone(service);
             let root = session.workspace_root;
             let undone = tokio::task::spawn_blocking(move || {
+                let _pause = pause;
                 let repo = files.repo(&root)?;
                 let current = repo.snapshot("zeal rewind rollback", &protected_globs)?;
                 repo.restore(
@@ -1502,48 +1502,43 @@ impl CoreEngine {
                 let git_bin = self.config.checkpoints.git_binary.clone();
                 let checkpoints = self.checkpoints.clone();
                 let write_lock = Arc::clone(&self.write_lock);
-                // The merged files may contain settings that a running server would
-                // act on.
-                let pause = match &self.lsp {
-                    Some(lsp) => {
-                        let (store, id) = (Arc::clone(&store), worktree_id.clone());
-                        let root = blocking(move || {
-                            store.get_session(&store.get_worktree(&id)?.session_id)
-                        })
-                        .await
-                        .map(|session| session.workspace_root);
-                        match root {
-                            Ok(root) => Some(lsp.pause(Path::new(&root)).await),
-                            Err(_) => None, // Reported below.
-                        }
-                    }
-                    None => None,
-                };
-                let _wl_guard = write_lock.lock().await;
-                blocking(move || {
-                    let _pause = pause;
-                    let rec = match store.get_worktree(&worktree_id) {
+                let claims = Arc::clone(&store);
+                let id = worktree_id.clone();
+                let claimed = blocking(move || {
+                    let rec = match claims.get_worktree(&id) {
                         Ok(r) => r,
-                        Err(err) => {
-                            return Ok(CommandOutcome::Rejected {
-                                reason: err.to_string(),
-                            });
-                        }
+                        Err(err) => return Ok(Err(err.to_string())),
                     };
-                    let session = store.get_session(&rec.session_id)?;
+                    let session = claims.get_session(&rec.session_id)?;
                     // Coordinate with active turns and rewinds in the target workspace.
-                    let _turn_guard = match checkpoints.as_ref() {
+                    let turn_guard = match checkpoints.as_ref() {
                         Some(service) => match service.try_begin_turn(&session.workspace_root) {
-                            Some(g) => Some(g),
+                            Some(guard) => Some(guard),
                             None => {
-                                return Ok(CommandOutcome::Rejected {
-                                    reason: "workspace is busy with a turn or rewind; try again"
+                                return Ok(Err(
+                                    "workspace is busy with a turn or rewind; try again"
                                         .to_string(),
-                                });
+                                ));
                             }
                         },
                         None => None,
                     };
+                    Ok(Ok((rec, session, turn_guard)))
+                })
+                .await?;
+                let (rec, session, turn_guard) = match claimed {
+                    Ok(claimed) => claimed,
+                    Err(reason) => return Ok(CommandOutcome::Rejected { reason }),
+                };
+                // The merged files may contain settings that a running server would
+                // act on.
+                let pause = match &self.lsp {
+                    Some(lsp) => Some(lsp.pause(Path::new(&session.workspace_root)).await),
+                    None => None,
+                };
+                let _wl_guard = write_lock.lock().await;
+                blocking(move || {
+                    let _guards = (pause, turn_guard);
                     let target_root = Path::new(&session.workspace_root);
                     let wt_path = Path::new(&rec.path);
                     let git = match find_git(git_bin.as_deref(), wt_path) {
@@ -1892,6 +1887,14 @@ async fn run_single_turn(
             );
         }
     }
+    // External agents can change project settings without asking, so no server may
+    // load the project during their turn.
+    let _lsp_pause = match &shared.lsp {
+        Some(lsp) if latest.active_backend != BackendKind::Native => {
+            Some(lsp.pause(&workspace_root).await)
+        }
+        _ => None,
+    };
 
     let scope = Arc::new(TurnScope {
         session_id: sid_task.to_string(),

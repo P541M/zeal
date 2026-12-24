@@ -89,12 +89,49 @@ struct ServerSlot {
     unchecked: Vec<PathBuf>,
 }
 
+/// A server that has been told to stop and may not have exited yet.
+struct StoppingServer {
+    root: PathBuf,
+    run_project_code: bool,
+    client: Arc<LspClient>,
+    stopped_rx: watch::Receiver<bool>,
+}
+
 struct ManagerState {
     /// Directories whose files are being replaced, see [`LspManager::pause`].
     paused: Vec<PathBuf>,
     next_gen: u64,
     workspaces: HashMap<PathBuf, WorkspaceServers>,
     servers: HashMap<(PathBuf, String), ServerSlot>,
+    /// Kept until the process has exited, so that every stop can wait for it.
+    stopping: Vec<StoppingServer>,
+}
+
+impl ManagerState {
+    /// Tells the server of `key` to stop, if it is running.
+    fn stop_server(&mut self, key: &(PathBuf, String)) {
+        let Some(slot) = self.servers.get_mut(key) else {
+            return;
+        };
+        let Some(server) = take_running(slot) else {
+            return;
+        };
+        let _ = server.stop_tx.try_send(());
+        // The channel closes when the supervisor has ended.
+        self.stopping
+            .retain(|s| !*s.stopped_rx.borrow() && s.stopped_rx.has_changed().is_ok());
+        self.stopping.push(StoppingServer {
+            root: key.0.clone(),
+            run_project_code: slot.run_project_code,
+            client: server.client,
+            stopped_rx: server.stopped_rx,
+        });
+    }
+
+    fn keys_of(&self, root: &Path) -> Vec<(PathBuf, String)> {
+        let keys = self.servers.keys();
+        keys.filter(|(r, _)| r == root).cloned().collect()
+    }
 }
 
 struct ManagerInner {
@@ -141,6 +178,7 @@ impl LspManager {
                     next_gen: 1,
                     workspaces: HashMap::new(),
                     servers: HashMap::new(),
+                    stopping: Vec::new(),
                 }),
             }),
         }
@@ -150,90 +188,53 @@ impl LspManager {
     /// are stopped; `None` stops all servers for the workspace.
     pub fn configure(&self, root: &Path, servers: Option<WorkspaceServers>) {
         let canonical_root = canonicalize_root(root);
-        let mut to_stop: Vec<mpsc::Sender<()>> = Vec::new();
-
-        {
-            let Ok(mut state) = self.inner.state.lock() else {
-                return;
+        let Ok(mut state) = self.inner.state.lock() else {
+            return;
+        };
+        // The client filters with the globs it was started with.
+        let globs_changed = match (state.workspaces.get(&canonical_root), &servers) {
+            (Some(old), Some(new)) => old.protected_globs != new.protected_globs,
+            _ => false,
+        };
+        for key in state.keys_of(&canonical_root) {
+            let new = servers.as_ref().and_then(|cfg| {
+                let spec = cfg.servers.iter().find(|spec| spec.name == key.1)?;
+                Some((spec, cfg.run_project_code))
+            });
+            let Some((spec, run_project_code)) = new else {
+                state.stop_server(&key);
+                state.servers.remove(&key);
+                continue;
             };
-            match servers {
-                None => {
-                    state.workspaces.remove(&canonical_root);
-                    let keys: Vec<(PathBuf, String)> = state
-                        .servers
-                        .keys()
-                        .filter(|(r, _)| r == &canonical_root)
-                        .cloned()
-                        .collect();
-                    for key in keys {
-                        if let Some(slot) = state.servers.remove(&key)
-                            && let Some(running) = slot.running
-                        {
-                            to_stop.push(running.stop_tx);
-                        }
-                    }
-                }
-                Some(ws_cfg) => {
-                    let existing_keys: Vec<(PathBuf, String)> = state
-                        .servers
-                        .keys()
-                        .filter(|(r, _)| r == &canonical_root)
-                        .cloned()
-                        .collect();
-
-                    // The client filters with the globs it was started with.
-                    let globs_changed = state
-                        .workspaces
-                        .get(&canonical_root)
-                        .is_some_and(|old| old.protected_globs != ws_cfg.protected_globs);
-
-                    for key in existing_keys {
-                        let new_spec = ws_cfg.servers.iter().find(|s| s.name == key.1);
-                        let changed = match (state.servers.get(&key), new_spec) {
-                            (Some(slot), Some(spec)) => {
-                                globs_changed
-                                    || slot.spec != *spec
-                                    || slot.run_project_code != ws_cfg.run_project_code
-                            }
-                            _ => true,
-                        };
-                        if changed
-                            && let Some(slot) = state.servers.remove(&key)
-                            && let Some(running) = slot.running
-                        {
-                            to_stop.push(running.stop_tx);
-                        }
-                    }
-                    state.workspaces.insert(canonical_root, ws_cfg);
-                }
+            let is_same = state.servers.get(&key).is_some_and(|slot| {
+                !globs_changed && slot.spec == *spec && slot.run_project_code == run_project_code
+            });
+            if is_same {
+                continue;
+            }
+            state.stop_server(&key);
+            // Files that still have to be checked are kept for the next server.
+            if let Some(slot) = state.servers.get_mut(&key) {
+                slot.spec = spec.clone();
+                slot.run_project_code = run_project_code;
+                slot.failures = 0;
+                slot.last_error = None;
+                slot.open_docs.clear();
             }
         }
-
-        for tx in to_stop {
-            let _ = tx.try_send(());
-        }
+        match servers {
+            Some(cfg) => state.workspaces.insert(canonical_root, cfg),
+            None => state.workspaces.remove(&canonical_root),
+        };
     }
 
     /// Stops all running servers for `root`, removes its configuration, and waits
     /// until their processes have exited and `on_exit` has been called.
     pub async fn stop_workspace(&self, root: &Path) {
         let canonical_root = canonicalize_root(root);
-        let running: Vec<RunningServer> = {
-            let Ok(mut state) = self.inner.state.lock() else {
-                return;
-            };
-            state.workspaces.remove(&canonical_root);
-            let (stopped, kept) = std::mem::take(&mut state.servers)
-                .into_iter()
-                .partition(|((root, _), _)| *root == canonical_root);
-            state.servers = kept;
-            let stopped: HashMap<_, ServerSlot> = stopped;
-            stopped
-                .into_values()
-                .filter_map(|slot| slot.running)
-                .collect()
-        };
-        stop_and_wait(running).await;
+        self.configure(root, None);
+        self.wait_until_stopped(|server| server.root == canonical_root)
+            .await;
     }
 
     /// Starts the server for `path` in the background if needed and sends the
@@ -262,9 +263,7 @@ impl LspManager {
         {
             debug!("static profile refused open for {}: {reason}", spec.name);
             let key = (canonical_root, spec.name);
-            if let Some(server) = state.servers.get_mut(&key).and_then(take_running) {
-                let _ = server.stop_tx.try_send(());
-            }
+            state.stop_server(&key);
             return;
         }
         let Some(text) = read_capped_file(&real_path) else {
@@ -291,50 +290,100 @@ impl LspManager {
     /// A manifest is one too while a server loads, because it then runs `cargo` again.
     pub async fn before_edit(&self, root: &Path, path: &Path) {
         if profile::is_blocker_name(path) {
-            self.stop_static_servers(&canonicalize_root(root), |_| true)
+            self.stop_static_servers(&canonicalize_root(root), |_, _| true)
                 .await;
         } else if profile::is_manifest_name(path) {
-            self.stop_static_servers(&canonicalize_root(root), LspClient::has_load_options)
-                .await;
+            self.stop_static_servers(&canonicalize_root(root), |_, client| {
+                client.has_load_options()
+            })
+            .await;
         } else {
             self.open(root, path);
         }
     }
 
-    /// Call before many files below `root` are replaced, for example by a merge: stops
-    /// the static-profile servers and keeps them stopped until the result is dropped.
+    /// Call before many files below `root` are replaced, for example by a merge,
+    /// or by a program that does not announce its edits: stops the static-profile servers and keeps them stopped until the result is dropped.
     /// The new files may contain a blocker that no `before_edit` announced.
     pub async fn pause(&self, root: &Path) -> LspPause {
         let dir = canonicalize_root(root);
         if let Ok(mut state) = self.inner.state.lock() {
             state.paused.push(dir.clone());
         }
-        self.stop_static_servers(&dir, |_| true).await;
-        LspPause {
+        // Created before the wait, so that a cancelled call ends the pause again.
+        let pause = LspPause {
             inner: Arc::clone(&self.inner),
             dir,
-        }
+        };
+        self.stop_static_servers(&pause.dir, |_, _| true).await;
+        pause
     }
 
     /// Stops the servers in the static profile that match `which` and waits until they
     /// have exited: those of the workspace, and of workspaces above and below it,
     /// because Cargo settings apply to all directories below them.
-    async fn stop_static_servers(&self, canonical_root: &Path, which: fn(&LspClient) -> bool) {
-        let running: Vec<RunningServer> = {
+    ///
+    /// A server that is already stopping is waited for as well.
+    async fn stop_static_servers(
+        &self,
+        canonical_root: &Path,
+        which: impl Fn(&Path, &LspClient) -> bool,
+    ) {
+        {
             let Ok(mut state) = self.inner.state.lock() else {
                 return;
             };
-            state
+            let matching: Vec<(PathBuf, String)> = state
                 .servers
-                .iter_mut()
+                .iter()
                 .filter(|((root, _), slot)| {
-                    !slot.run_project_code && are_nested(root, canonical_root)
+                    !slot.run_project_code
+                        && are_nested(root, canonical_root)
+                        && slot
+                            .running
+                            .as_ref()
+                            .is_some_and(|server| which(root, &server.client))
                 })
-                .filter(|(_, slot)| slot.running.as_ref().is_some_and(|r| which(&r.client)))
-                .filter_map(|(_, slot)| take_running(slot))
-                .collect()
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in matching {
+                state.stop_server(&key);
+            }
+        }
+        self.wait_until_stopped(|server| {
+            !server.run_project_code
+                && are_nested(&server.root, canonical_root)
+                && which(&server.root, &server.client)
+        })
+        .await;
+    }
+
+    /// Stops the servers whose own workspace has a blocker now. A blocker in a
+    /// workspace below another one does not affect the server of the upper one.
+    async fn stop_blocked_servers(&self, canonical_root: &Path) {
+        if profile::static_blocker(canonical_root).is_some() {
+            self.stop_static_servers(canonical_root, |root, _| {
+                profile::static_blocker(root).is_some()
+            })
+            .await;
+        }
+    }
+
+    /// Waits, for a limited time, until the stopping servers that match `which` have
+    /// exited and `on_exit` has been called.
+    async fn wait_until_stopped(&self, which: impl Fn(&StoppingServer) -> bool) {
+        let waiting: Vec<watch::Receiver<bool>> = {
+            let Ok(state) = self.inner.state.lock() else {
+                return;
+            };
+            let stopping = state.stopping.iter().filter(|server| which(server));
+            stopping.map(|server| server.stopped_rx.clone()).collect()
         };
-        stop_and_wait(running).await;
+        let deadline = Instant::now() + STOP_WAIT;
+        for mut stopped_rx in waiting {
+            let stopped = stopped_rx.wait_for(|&stopped| stopped);
+            let _ = tokio::time::timeout_at(deadline, stopped).await;
+        }
     }
 
     /// Sends the updated file to its matching language server and waits up to `wait`
@@ -343,9 +392,7 @@ impl LspManager {
     pub async fn after_edit(&self, root: &Path, path: &Path, wait: Duration) -> Option<LspReport> {
         let canonical_root = canonicalize_root(root);
         // The edit, or a hook after it, may have created a blocker in any file type.
-        if profile::static_blocker(&canonical_root).is_some() {
-            self.stop_static_servers(&canonical_root, |_| true).await;
-        }
+        self.stop_blocked_servers(&canonical_root).await;
         self.restart_unchecked(&canonical_root);
 
         let (key, real_path, client, mut stopped_rx) = {
@@ -366,9 +413,7 @@ impl LspManager {
             if !ws_cfg.run_project_code
                 && let Some(reason) = static_profile_refusal(&canonical_root, &spec)
             {
-                if let Some(server) = state.servers.get_mut(&key).and_then(take_running) {
-                    let _ = server.stop_tx.try_send(());
-                }
+                state.stop_server(&key);
                 return Some(LspReport {
                     server: spec.name,
                     status: LspStatus::Unavailable(reason),
@@ -447,9 +492,7 @@ impl LspManager {
     /// sending them the open files that have changed on disk since.
     pub async fn unreported_errors(&self, root: &Path, wait: Duration) -> Vec<LspReport> {
         let canonical_root = canonicalize_root(root);
-        if profile::static_blocker(&canonical_root).is_some() {
-            self.stop_static_servers(&canonical_root, |_| true).await;
-        }
+        self.stop_blocked_servers(&canonical_root).await;
         self.restart_unchecked(&canonical_root);
         let clients: Vec<Arc<LspClient>> = {
             let Ok(mut state) = self.inner.state.lock() else {
@@ -498,6 +541,13 @@ impl LspManager {
         spec: &ServerSpec,
         ws_cfg: &WorkspaceServers,
     ) -> Result<Arc<LspClient>, String> {
+        if let Some(running) = state.servers.get(key).and_then(|s| s.running.as_ref()) {
+            if !running.client.is_closed() {
+                return Ok(Arc::clone(&running.client));
+            }
+            state.stop_server(key);
+        }
+
         let slot = state
             .servers
             .entry(key.clone())
@@ -511,16 +561,11 @@ impl LspManager {
                 unchecked: Vec::new(),
             });
 
-        if let Some(running) = &slot.running {
-            if !running.client.is_closed() {
-                return Ok(Arc::clone(&running.client));
-            }
-            take_running(slot);
-        }
-
         let is_paused = |dir: &PathBuf| are_nested(dir, canonical_root);
         if !ws_cfg.run_project_code && state.paused.iter().any(is_paused) {
-            return Err("paused while files are replaced".to_string());
+            return Err(
+                "paused while another agent or a merge may change project settings".to_string(),
+            );
         }
 
         if slot.failures >= MAX_CONSECUTIVE_FAILURES {
@@ -886,19 +931,6 @@ fn failures_after_stop(failures: u32, ran_for: Option<Duration>, finished_loadin
         0
     } else {
         failures.saturating_add(1)
-    }
-}
-
-/// Stops all `servers` at the same time and waits, for a limited time, until their
-/// processes have exited and `on_exit` has been called.
-async fn stop_and_wait(servers: Vec<RunningServer>) {
-    for server in &servers {
-        let _ = server.stop_tx.try_send(());
-    }
-    let deadline = Instant::now() + STOP_WAIT;
-    for mut server in servers {
-        let stopped = server.stopped_rx.wait_for(|&stopped| stopped);
-        let _ = tokio::time::timeout_at(deadline, stopped).await;
     }
 }
 
