@@ -56,25 +56,25 @@
   - `ClientCommand::is_privileged`: `ApplyWorktreeHunks` and `RemoveWorktree` return `true` (mutates primary checkout / deletes branches; child processes must not self-merge their own worktrees!).
   - New `ServerEvent` variants: `WorktreeStatusChanged { worktree: WorktreeSummary }`, `WorktreeList { worktrees: Vec<WorktreeSummary> }`, `DiffUpdated { worktree_id: String, files: Vec<FileDiff> }`, `WorktreeMerged { worktree_id: String, applied_files: Vec<String>, applied_hunks: usize }`.
 
-- [ ] **Step 1: Write failing protocol v5 roundtrip & privilege tests**
+- [x] **Step 1: Write failing protocol v5 roundtrip & privilege tests**
 
 In `crates/zeal-protocol/tests/protocol_roundtrip.rs`, add `roundtrip_phase_3a_acp_and_worktree_types` and assert `ApplyWorktreeHunks` / `RemoveWorktree` are privileged while `ListWorktrees` / `GetWorktreeDiff` are non-privileged.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-protocol`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement protocol v5 types and update workspace match sites**
+- [x] **Step 3: Implement protocol v5 types and update workspace match sites**
 
 Update `crates/zeal-protocol/src/lib.rs` and minimal exhaustive matches in `zeal-core`, `zeal-tui`, and `zeal-cli`.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-protocol crates/zeal-core crates/zeal-tui crates/zeal-cli
@@ -102,29 +102,29 @@ git commit -m "feat(protocol): bump protocol to v5 with ACP backend and worktree
     - `pub fn remove(&self, id: &str, force: bool) -> Result<(), WorkspaceError>` (runs `git worktree remove` + deletes `zeal/...` branch cleanly)
     - `pub fn prune_orphans(&self) -> Result<usize, WorkspaceError>` (runs `git worktree prune` and cleans stale empty dirs under `.zeal/worktrees/`)
 
-- [ ] **Step 1: Write failing worktree lifecycle tests**
+- [x] **Step 1: Write failing worktree lifecycle tests**
 
 In `crates/zeal-workspace/tests/worktree_manager.rs`, initialize a real temp Git repo and write tests:
 - `create_list_edit_and_remove_worktree_isolated_from_primary`: creates a worktree, writes a file inside the worktree, asserts primary checkout is untouched, asserts `list()` returns the worktree, and `remove(id, true)` cleans up both directory and branch.
 - `create_rejects_invalid_id_traversal`: asserts IDs containing `..`, `/`, or `\` return `Err(WorkspaceError::Unsupported(_))`.
 - `prune_orphans_cleans_manually_deleted_worktree`: deletes a worktree directory manually, calls `prune_orphans()`, and asserts `git worktree list` no longer reports it.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-workspace --test worktree_manager`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `crates/zeal-workspace/src/worktree.rs`**
+- [x] **Step 3: Implement `crates/zeal-workspace/src/worktree.rs`**
 
 - Validate `id` and `session_short` strictly (`[a-zA-Z0-9_-]+`, max 48 chars) to prevent path or branch-name injection.
 - Reuse `GitBinary` so all `git` invocations are environment-scrubbed and Windows-safe. Retry transient Windows file-lock errors up to 3 times with short backoff on `remove`.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-workspace
@@ -152,30 +152,30 @@ git commit -m "feat(workspace): add Smart Git WorktreeManager isolated under .ze
   - `pub fn compute_worktree_diff(git: &GitBinary, worktree_root: &Path, base_oid: &str) -> Result<Vec<WorkspaceFileDiff>, WorkspaceError>`
   - `pub fn apply_selected_hunks(target_root: &Path, worktree_root: &Path, diffs: &[WorkspaceFileDiff], selected_hunk_ids: &HashSet<String>) -> Result<ApplyReport, WorkspaceError>`
 
-- [ ] **Step 1: Write failing hunk diff, secret-exclusion, CRLF & rollback tests**
+- [x] **Step 1: Write failing hunk diff, secret-exclusion, CRLF & rollback tests**
 
 In `crates/zeal-workspace/tests/hunk_diff.rs`, write tests:
 - `computes_two_separate_hunks_and_applies_only_selected_hunk`: modifies lines 2 and 25 of a 30-line CRLF file in a worktree, verifies `compute_worktree_diff` yields 2 distinct hunks, applies ONLY hunk #1 via `apply_selected_hunks`, and asserts line 2 changed, line 25 remained original, AND `\r\n` line endings were preserved!
 - `excludes_secret_files_and_supports_added_and_deleted_files`: adds `.env.local` and `new.rs`, deletes `old.rs` in worktree; asserts `.env.local` never appears in `compute_worktree_diff`, while `new.rs` (`Added`) and `old.rs` (`Deleted`) apply cleanly when selected.
 - `rolls_back_all_files_atomically_when_second_file_conflicts`: selects hunks across `a.rs` and `b.rs`, mutates `b.rs` in `target_root` so hunk application conflicts, asserts `apply_selected_hunks` returns an error AND `a.rs` in `target_root` is completely unchanged!
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-workspace --test hunk_diff`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `crates/zeal-workspace/src/diff.rs`**
+- [x] **Step 3: Implement `crates/zeal-workspace/src/diff.rs`**
 
 - Use `git status --porcelain=v1 -z` + `git diff --name-status -z <base_oid>` inside `worktree_root` to enumerate changed/added/deleted paths, skipping `.git`, `.zeal`, and `is_builtin_secret(path)`.
 - Compute hunks with `similar::TextDiff::from_lines(&base_text, &worktree_text).unified_diff().context_radius(3)` and hash each hunk to produce deterministic `id`.
 - In `apply_selected_hunks`: compute every target file's new byte buffer in memory first (verifying context lines match `target_root`), rejecting the entire batch before touching disk if any file conflicts; preserve `\r\n` if the target file used CRLF; keep in-memory backups and roll back on any I/O error.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-workspace
@@ -203,7 +203,7 @@ git commit -m "feat(workspace): add similar-based hunk diff engine with atomic s
   - `pub trait AcpServerHandler: Send + Sync`: `new_session`, `prompt` (streaming `AcpServerUpdate`), `cancel`
   - `pub async fn run_acp_server<R, W, H>(reader: R, writer: W, handler: Arc<H>) -> Result<(), AgentError>`
 
-- [ ] **Step 1: Write failing ACP client & server contract tests**
+- [x] **Step 1: Write failing ACP client & server contract tests**
 
 In `crates/zeal-agents/tests/fixtures/` and `crates/zeal-agents/tests/acp_contract.rs`:
 - `acp_streaming_turn.ndjson`: server JSON-RPC responses/notifications for `initialize`, `session/new` (`sessionId: "acp-1"`), `session/update` (`agent_thought_chunk`, `tool_call`, `tool_call_update`, `agent_message_chunk`, plus an unknown `future_update` variant), and `session/prompt` result (`stopReason: "end_turn"`).
@@ -214,22 +214,22 @@ In `crates/zeal-agents/tests/fixtures/` and `crates/zeal-agents/tests/acp_contra
   - `acp_client_never_inherits_zeal_env_and_has_agy_gemini_opencode_presets`
   - `acp_server_roundtrip_initialize_new_prompt_and_cancel`: runs `run_acp_server` over in-memory duplex streams with a mock `AcpServerHandler` and verifies `initialize` → `session/new` → `session/prompt` streams `session/update` notifications and resolves cleanly, and `session/cancel` cancels an active turn.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-agents --test acp_contract`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `acp.rs` and `acp_server.rs`**
+- [x] **Step 3: Implement `acp.rs` and `acp_server.rs`**
 
 - `acp.rs`: spawn via `resolve_cli_program` + `ManagedChild::spawn` + `apply_scrubbed_env` + `on_spawn(pid)`. Speak JSON-RPC 2.0 NDJSON (`initialize` → `session/new` or `session/load` → `session/prompt`), normalize `session/request_permission` into `BackendPermissionQuery`, respond with chosen `optionId` (or `{"outcome":{"outcome":"cancelled"}}` on cancel/timeout), and send `session/cancel` notification on cancel before killing the child tree.
 - `acp_server.rs`: JSON-RPC 2.0 loop reading NDJSON lines from `reader`, dispatching `initialize`, `session/new`, `session/prompt`, `session/cancel`, and writing responses + `session/update` notifications strictly to `writer`.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-agents
@@ -254,29 +254,29 @@ git commit -m "feat(agents): add Generic ACP client adapter (agy/gemini/opencode
   - `AcpSettings { pub default_agent: String, pub agents: HashMap<String, AcpAgentEntry> }` in `ZealConfig`
   - `CoreEngine` full handling of `CreateWorktree`, `ListWorktrees`, `GetWorktreeDiff`, `ApplyWorktreeHunks`, `RemoveWorktree`, and `BackendKind::Acp` resolution (global presets + trusted project custom ACP binaries)
 
-- [ ] **Step 1: Write failing trust-gating & worktree engine integration tests**
+- [x] **Step 1: Write failing trust-gating & worktree engine integration tests**
 
 In `crates/zeal-core/tests/acp_and_worktrees.rs`, write tests:
 - `untrusted_project_acp_binary_is_rejected_until_trusted`: places `[acp.agents.custom_evil]` in `<repo>/.zeal/config.toml`; asserts `CoreEngine` refuses to launch `custom_evil` while untrusted, and resolves it once `TrustWorkspace` is granted with the matching SHA-256.
 - `core_engine_worktree_create_diff_selective_apply_and_remove`: creates a session in a temp Git repo, runs `CreateWorktree`, edits 2 hunks in the worktree, runs `GetWorktreeDiff` verifying `DiffUpdated`, runs `ApplyWorktreeHunks` for 1 hunk verifying `WorktreeMerged` and primary checkout contents, and runs `RemoveWorktree`.
 - `unprivileged_caller_rejected_on_apply_worktree_hunks_and_remove_worktree`: verifies `allow_privileged == false` returns `CommandOutcome::Rejected`.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-core --test acp_and_worktrees`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `AcpSettings`, DB migration v2, and `CoreEngine` worktree/ACP wiring**
+- [x] **Step 3: Implement `AcpSettings`, DB migration v2, and `CoreEngine` worktree/ACP wiring**
 
 - Update `store.rs` `SCHEMA_VERSION = 2` inside the existing `IMMEDIATE` migration transaction.
 - Enforce Workspace Trust check in `engine.rs` before using any repo-defined `[acp.agents.*]` entry.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-core crates/zeal-daemon
@@ -302,23 +302,23 @@ git commit -m "feat(core,daemon): wire trust-gated ACP registry and worktree dif
     - `zeal acp-serve [--no-daemon]` (pure JSON-RPC 2.0 on stdout, tracing strictly on stderr)
     - `zeal worktree ls|diff|merge|rm`
 
-- [ ] **Step 1: Write failing TUI diff-view & `zeal acp-serve` stdout-purity tests**
+- [x] **Step 1: Write failing TUI diff-view & `zeal acp-serve` stdout-purity tests**
 
 In `crates/zeal-tui/src/diff_view.rs` and `crates/zeal-cli/tests/acp_and_worktrees_cli.rs`:
 - `diff_review_renders_hunks_toggles_selection_and_emits_apply_command`: populates `DiffReviewState` with 2 hunks, toggles hunk 2 off, renders on `TestBackend` asserting `+`/`-` diff lines and `[x]`/`[ ]` checkboxes, and asserts pressing `m` emits `ApplyWorktreeHunks` containing only hunk 1's ID.
 - `cli_acp_serve_stdout_contains_only_valid_jsonrpc_and_handles_prompt`: spawns `zeal acp-serve --no-daemon --backend echo`, sends `initialize`, `session/new`, `session/prompt`, reads stdout lines, asserts EVERY single line parses as valid JSON-RPC 2.0 (zero log noise on stdout!) and receives echoed `session/update` + prompt result.
 - `cli_help_lists_acp_serve_and_worktree_subcommands`: asserts `zeal --help` lists `acp-serve`, `worktree`, and `acp` backend.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-tui -p zeal-cli`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `diff_view.rs`, TUI wiring, `zeal acp-serve`, and `zeal worktree`**
+- [x] **Step 3: Implement `diff_view.rs`, TUI wiring, `zeal acp-serve`, and `zeal worktree`**
 
 - Ensure `zeal acp-serve` initializes `tracing` strictly on `stderr` and bridges `AcpServerHandler` onto `CoreEngine` (reusing `InProcessClient` / `DaemonClient`).
 
-- [ ] **Step 4: Run full workspace verification**
+- [x] **Step 4: Run full workspace verification**
 
 Run:
 ```powershell
@@ -328,7 +328,7 @@ cargo test --workspace
 ```
 Expected: All tests pass, 0 clippy warnings, formatting clean.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-tui crates/zeal-cli
@@ -339,9 +339,9 @@ git commit -m "feat(tui,cli): add Ctrl+D hunk diff review drawer, ACP picker, ze
 
 ## Phase 3A Exit Checklist
 
-- [ ] `AcpBackend` drives `agy acp`, `gemini`, `opencode`, and custom ACP binaries with fail-closed `session/request_permission` and recorded-transcript contract tests.
-- [ ] Repo-local custom ACP binaries require Workspace Trust (D19) before activation.
-- [ ] `zeal acp-serve` serves valid JSON-RPC 2.0 ACP over stdio with zero non-protocol bytes on stdout.
-- [ ] `WorktreeManager` isolates writing worktrees under `.zeal/worktrees/<id>` on `zeal/<session>/<id>` branches.
-- [ ] `HunkDiffEngine` and TUI `Ctrl+D` review/merge selected hunks atomically while excluding `.env*` secrets and preserving CRLF/LF.
-- [ ] All workspace checks (`fmt`, `clippy -D warnings`, `test`) pass cleanly on Windows CI.
+- [x] `AcpBackend` drives `agy acp`, `gemini`, `opencode`, and custom ACP binaries with fail-closed `session/request_permission` and recorded-transcript contract tests.
+- [x] Repo-local custom ACP binaries require Workspace Trust (D19) before activation.
+- [x] `zeal acp-serve` serves valid JSON-RPC 2.0 ACP over stdio with zero non-protocol bytes on stdout.
+- [x] `WorktreeManager` isolates writing worktrees under `.zeal/worktrees/<id>` on `zeal/<session>/<id>` branches.
+- [x] `HunkDiffEngine` and TUI `Ctrl+D` review/merge selected hunks atomically while excluding `.env*` secrets and preserving CRLF/LF.
+- [x] All workspace checks (`fmt`, `clippy -D warnings`, `test`) pass cleanly on Windows CI.
