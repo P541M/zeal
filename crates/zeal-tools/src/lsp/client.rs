@@ -4,7 +4,7 @@ use crate::lsp::diagnostics::{ProblemTracker, path_key, strip_verbatim_prefix};
 use crate::lsp::wire::{read_message, write_message};
 use crate::lsp::{LspReport, LspStatus, Problem, Severity};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,6 +18,7 @@ use url::Url;
 const QUIET_WINDOW: Duration = Duration::from_millis(150);
 const INITIALIZE_ID: i64 = 1;
 const SHUTDOWN_ID: i64 = 2;
+const FIRST_REQUEST_ID: i64 = 3;
 
 /// Configuration for a single [`LspClient`] connection.
 pub(crate) struct ClientSetup {
@@ -35,6 +36,9 @@ struct DocState {
     sent_open: bool,
     pending_save: bool,
     first_edit_version: Option<i64>,
+    /// Number of edits made when the document was opened. Until the next edit, its
+    /// problems are its earlier state. `None` if it had unreported problems then.
+    opened_at_edit: Option<u64>,
     confirmed: bool,
 }
 
@@ -43,7 +47,17 @@ struct SharedState {
     initialized_at: Option<Instant>,
     closed: bool,
     close_reason: Option<String>,
-    any_edit_happened: bool,
+    /// Number of edits sent, in all documents.
+    edits: u64,
+    /// The server answers `textDocument/diagnostic`.
+    answers_requests: bool,
+    /// Whether the server has finished loading, if it reports that.
+    loaded: Option<bool>,
+    next_request_id: i64,
+    /// Document key and version of each unanswered `textDocument/diagnostic`.
+    requests: HashMap<i64, (String, i64)>,
+    /// Progress tokens of project checks (`cargo check`) that are running.
+    running_checks: HashSet<String>,
     last_publish_at: Option<Instant>,
     docs: HashMap<String, DocState>,
     tracker: ProblemTracker,
@@ -56,10 +70,84 @@ impl SharedState {
             initialized_at: None,
             closed: false,
             close_reason: None,
-            any_edit_happened: false,
+            edits: 0,
+            answers_requests: false,
+            loaded: None,
+            next_request_id: FIRST_REQUEST_ID,
+            requests: HashMap::new(),
+            running_checks: HashSet::new(),
             last_publish_at: None,
             docs: HashMap::new(),
             tracker: ProblemTracker::default(),
+        }
+    }
+
+    /// Asks for the results of a document's latest version. Servers may publish
+    /// nothing after an edit that changes no results, so the answer is what
+    /// confirms it. While a server loads, its answers mean nothing.
+    fn request_results(&mut self, key: &str, tx: &mpsc::UnboundedSender<Value>) {
+        if !self.answers_requests || self.loaded != Some(true) {
+            return;
+        }
+        let Some(doc) = self.docs.get(key).filter(|doc| doc.sent_open) else {
+            return;
+        };
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        self.requests.insert(id, (key.to_string(), doc.version));
+        let _ = tx.send(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "textDocument/diagnostic",
+            "params": { "textDocument": { "uri": doc.uri } }
+        }));
+    }
+
+    fn handle_answer(&mut self, id: i64, succeeded: bool) {
+        let Some((key, version)) = self.requests.remove(&id) else {
+            return;
+        };
+        if succeeded
+            && self.loaded == Some(true)
+            && let Some(doc) = self.docs.get_mut(&key)
+            && doc.version == version
+        {
+            doc.confirmed = true;
+            self.last_publish_at = Some(Instant::now());
+        }
+    }
+
+    fn handle_server_status(&mut self, loaded: bool, tx: &mpsc::UnboundedSender<Value>) {
+        let was_loaded = self.loaded.replace(loaded);
+        if loaded && was_loaded != Some(true) {
+            let waiting: Vec<String> = self
+                .docs
+                .iter()
+                .filter(|(_, doc)| !doc.confirmed)
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in waiting {
+                self.request_results(&key, tx);
+            }
+        }
+    }
+
+    fn handle_progress(&mut self, params: &Value) {
+        let Some(token) = params.get("token").and_then(Value::as_str) else {
+            return;
+        };
+        if !token.contains("flycheck") {
+            return;
+        }
+        match params.pointer("/value/kind").and_then(Value::as_str) {
+            Some("begin") => {
+                self.running_checks.insert(token.to_string());
+            }
+            Some("end") => {
+                self.running_checks.remove(token);
+                self.last_publish_at = Some(Instant::now());
+            }
+            _ => {}
         }
     }
 }
@@ -123,7 +211,9 @@ impl LspClient {
                         "didChangeWatchedFiles": {
                             "dynamicRegistration": false
                         }
-                    }
+                    },
+                    "window": { "workDoneProgress": true },
+                    "experimental": { "serverStatusNotification": true }
                 }
             }
         });
@@ -198,74 +288,55 @@ impl LspClient {
             return;
         };
         let key = path_key(path);
-        let mut to_send: Vec<Value> = Vec::new();
-
-        {
-            let Ok(mut guard) = self.state.lock() else {
-                return;
-            };
-            if guard.closed {
-                return;
-            }
-            if saved {
-                guard.any_edit_happened = true;
-            }
-
-            let initialized = guard.initialized;
-            let entry = guard.docs.entry(key).or_insert_with(|| DocState {
-                uri: uri.clone(),
-                text: String::new(),
-                version: 0,
-                sent_open: false,
-                pending_save: false,
-                first_edit_version: None,
-                confirmed: false,
-            });
-
-            entry.text = text.clone();
-
-            if !initialized {
-                if saved {
-                    entry.pending_save = true;
-                    if entry.first_edit_version.is_none() {
-                        entry.first_edit_version = Some(1);
-                    }
-                }
-                entry.confirmed = false;
-                return;
-            }
-
-            if !entry.sent_open {
-                entry.version = 1;
-                entry.sent_open = true;
-                entry.pending_save = false;
-                entry.confirmed = false;
-                if saved && entry.first_edit_version.is_none() {
-                    entry.first_edit_version = Some(entry.version);
-                }
-                to_send.push(did_open_msg(
-                    &entry.uri,
-                    &self.language_id,
-                    entry.version,
-                    &text,
-                ));
-            } else {
-                entry.version += 1;
-                entry.confirmed = false;
-                if saved && entry.first_edit_version.is_none() {
-                    entry.first_edit_version = Some(entry.version);
-                }
-                to_send.push(did_change_msg(&entry.uri, entry.version, &text));
-            }
-
-            if saved {
-                to_send.push(did_save_msg(&entry.uri, &text));
-            }
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        let state = &mut *guard;
+        if state.closed {
+            return;
+        }
+        // Problems nobody has seen yet must not become the file's earlier state.
+        let opened_at_edit = (!state.tracker.has_unreported(path)).then_some(state.edits);
+        if saved {
+            state.edits += 1;
         }
 
-        for msg in to_send {
-            let _ = self.tx.send(msg);
+        let doc = state.docs.entry(key.clone()).or_insert_with(|| DocState {
+            uri,
+            text: String::new(),
+            version: 0,
+            sent_open: false,
+            pending_save: false,
+            first_edit_version: None,
+            opened_at_edit,
+            confirmed: false,
+        });
+        doc.text = text;
+        doc.confirmed = false;
+
+        if !state.initialized {
+            if saved {
+                doc.pending_save = true;
+                doc.first_edit_version.get_or_insert(1);
+            }
+            return;
         }
+
+        doc.version += 1;
+        if saved {
+            doc.first_edit_version.get_or_insert(doc.version);
+        }
+        // Sent under the lock, so that no other message can overtake it.
+        let _ = self.tx.send(if doc.sent_open {
+            did_change_msg(&doc.uri, doc.version, &doc.text)
+        } else {
+            did_open_msg(&doc.uri, &self.language_id, doc.version, &doc.text)
+        });
+        doc.sent_open = true;
+        if saved {
+            let _ = self.tx.send(did_save_msg(&doc.uri, &doc.text));
+        }
+        state.request_results(&key, &self.tx);
     }
 
     /// Sends `textDocument/didClose` for `path` if currently open and removes it
@@ -302,7 +373,8 @@ impl LspClient {
             let (is_closed, close_reason, is_confirmed, last_publish) = {
                 match self.state.lock() {
                     Ok(guard) => {
-                        let conf = guard.docs.get(&key).is_some_and(|d| d.confirmed);
+                        let conf = guard.running_checks.is_empty()
+                            && guard.docs.get(&key).is_some_and(|d| d.confirmed);
                         (
                             guard.closed,
                             guard.close_reason.clone(),
@@ -397,11 +469,12 @@ impl LspClient {
         let all_confirmed = loop {
             let (is_closed, all_conf, last_publish) = match self.state.lock() {
                 Ok(guard) => {
-                    let all_conf = guard
-                        .docs
-                        .values()
-                        .filter(|d| d.first_edit_version.is_some())
-                        .all(|d| d.confirmed);
+                    let all_conf = guard.running_checks.is_empty()
+                        && guard
+                            .docs
+                            .values()
+                            .filter(|d| d.first_edit_version.is_some())
+                            .all(|d| d.confirmed);
                     (guard.closed, all_conf, guard.last_publish_at)
                 }
                 Err(_) => return None,
@@ -463,6 +536,23 @@ impl LspClient {
     /// Returns `true` if the underlying connection has closed.
     pub(crate) fn is_closed(&self) -> bool {
         self.state.lock().map_or(true, |g| g.closed)
+    }
+
+    /// Waits until the connection has closed and returns the reason.
+    pub(crate) async fn closed(&self) -> String {
+        let mut rx = self.watch_rx.clone();
+        loop {
+            match self.state.lock() {
+                Ok(guard) if guard.closed => {
+                    return guard.close_reason.clone().unwrap_or_default();
+                }
+                Ok(_) => {}
+                Err(_) => return "LSP client state lock poisoned".to_string(),
+            }
+            if rx.changed().await.is_err() {
+                return "language server stopped".to_string();
+            }
+        }
     }
 
     /// Returns when `initialize` completed, if it has.
@@ -567,43 +657,62 @@ fn handle_incoming(
         && has_method.is_none()
     {
         if id.as_i64() == Some(INITIALIZE_ID) {
-            let mut flush_msgs = Vec::new();
-            flush_msgs.push(json!({
-                "jsonrpc": "2.0",
-                "method": "initialized",
-                "params": {}
-            }));
             if let Ok(mut guard) = state.lock() {
+                let _ = tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "method": "initialized",
+                    "params": {}
+                }));
+                guard.answers_requests = msg
+                    .pointer("/result/capabilities/diagnosticProvider")
+                    .is_some_and(|provider| !provider.is_null());
                 guard.initialized = true;
                 guard.initialized_at = Some(Instant::now());
                 for doc in guard.docs.values_mut() {
                     if !doc.sent_open {
                         doc.version = 1;
                         doc.sent_open = true;
-                        flush_msgs.push(did_open_msg(
-                            &doc.uri,
-                            language_id,
-                            doc.version,
-                            &doc.text,
-                        ));
+                        let _ =
+                            tx.send(did_open_msg(&doc.uri, language_id, doc.version, &doc.text));
                         if doc.pending_save {
                             doc.pending_save = false;
-                            flush_msgs.push(did_save_msg(&doc.uri, &doc.text));
+                            let _ = tx.send(did_save_msg(&doc.uri, &doc.text));
                         }
                     }
                 }
             }
-            for m in flush_msgs {
-                let _ = tx.send(m);
-            }
+            notify_watch(watch_tx);
+        } else if let Some(id) = id.as_i64()
+            && let Ok(mut guard) = state.lock()
+        {
+            guard.handle_answer(id, msg.get("result").is_some());
+            drop(guard);
             notify_watch(watch_tx);
         }
         return;
     }
 
     // 3. Server-to-client notification.
-    if let Some("textDocument/publishDiagnostics") = has_method {
-        handle_publish_diagnostics(&msg, state, watch_tx, accept);
+    let params = msg.get("params").unwrap_or(&Value::Null);
+    match has_method {
+        Some("textDocument/publishDiagnostics") => {
+            handle_publish_diagnostics(&msg, state, watch_tx, accept);
+        }
+        Some("experimental/serverStatus") => {
+            if let Some(loaded) = params.get("quiescent").and_then(Value::as_bool)
+                && let Ok(mut guard) = state.lock()
+            {
+                guard.handle_server_status(loaded, tx);
+            }
+            notify_watch(watch_tx);
+        }
+        Some("$/progress") => {
+            if let Ok(mut guard) = state.lock() {
+                guard.handle_progress(params);
+            }
+            notify_watch(watch_tx);
+        }
+        _ => {}
     }
 }
 
@@ -623,7 +732,12 @@ fn handle_publish_diagnostics(
         debug!("ignoring publishDiagnostics with non-file URI: {uri}");
         return;
     };
-    if !accept(&path) {
+    // An empty list also clears the problems of a file that no longer exists.
+    let cleared = params
+        .get("diagnostics")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    if !cleared && !accept(&path) {
         return;
     }
 
@@ -669,45 +783,30 @@ fn handle_publish_diagnostics(
         }
     }
 
-    let key = path_key(&path);
-    let now = Instant::now();
     if let Ok(mut guard) = state.lock() {
-        let any_edit = guard.any_edit_happened;
-        if let Some(doc) = guard.docs.get_mut(&key) {
-            match version {
-                Some(v) if v < doc.version => {
-                    // If this publish is for a pre-edit version, record it as baseline,
-                    // but never confirm the newer version.
-                    if doc.first_edit_version.is_some_and(|fev| v < fev) {
-                        guard.tracker.publish(path, problems, true);
-                    }
-                    return;
+        let state = &mut *guard;
+        let mut is_earlier_state = state.edits == 0;
+        if let Some(doc) = state.docs.get_mut(&path_key(&path)) {
+            is_earlier_state = doc.opened_at_edit == Some(state.edits);
+            if version.is_some_and(|v| v < doc.version) {
+                // Too old to confirm anything, but it may show the state before
+                // the first edit.
+                if doc.opened_at_edit.is_some()
+                    && doc
+                        .first_edit_version
+                        .is_some_and(|edit| version < Some(edit))
+                {
+                    state.tracker.publish(path, problems, true);
                 }
-                Some(v) if v == doc.version => {
-                    let before_first_edit = doc.first_edit_version.is_none();
-                    doc.confirmed = true;
-                    guard.last_publish_at = Some(now);
-                    guard.tracker.publish(path, problems, before_first_edit);
-                }
-                Some(_) => {
-                    // Future version (unusual); treat as current without confirming stale state.
-                    let before_first_edit = doc.first_edit_version.is_none();
-                    guard.last_publish_at = Some(now);
-                    guard.tracker.publish(path, problems, before_first_edit);
-                }
-                None => {
-                    let before_first_edit = doc.first_edit_version.is_none();
-                    if doc.sent_open {
-                        doc.confirmed = true;
-                    }
-                    guard.last_publish_at = Some(now);
-                    guard.tracker.publish(path, problems, before_first_edit);
-                }
+                return;
             }
-        } else {
-            guard.last_publish_at = Some(now);
-            guard.tracker.publish(path, problems, !any_edit);
+            // Results that arrive while the server loads may be incomplete.
+            if doc.sent_open && version.is_none_or(|v| v == doc.version) {
+                doc.confirmed = state.loaded != Some(false);
+            }
         }
+        state.last_publish_at = Some(Instant::now());
+        state.tracker.publish(path, problems, is_earlier_state);
     }
     notify_watch(watch_tx);
 }
@@ -1138,5 +1237,190 @@ mod tests {
         assert_eq!(report.new.len(), 1);
         assert_eq!(report.new[0].message, "case match");
         let _ = peer.await.expect("peer join");
+    }
+
+    struct Peer {
+        reader: BufReader<tokio::io::DuplexStream>,
+        writer: tokio::io::DuplexStream,
+    }
+
+    impl Peer {
+        /// Connects a client to a server that answers diagnostic requests and
+        /// reports whether it has finished loading.
+        async fn connect(name: &str) -> (LspClient, Self, PathBuf) {
+            let (client_read, writer) = tokio::io::duplex(65_536);
+            let (server_read, client_write) = tokio::io::duplex(65_536);
+            let root = std::env::temp_dir().join(name);
+            let client = LspClient::start(client_read, client_write, test_setup(root.clone()));
+            let mut peer = Self {
+                reader: BufReader::new(server_read),
+                writer,
+            };
+            let init = read_next(&mut peer.reader).await;
+            peer.send(json!({"jsonrpc": "2.0", "id": init["id"], "result": {
+                "capabilities": {"diagnosticProvider": {"interFileDependencies": true}}
+            }}))
+            .await;
+            peer.expect("initialized").await;
+            (client, peer, root.join("src"))
+        }
+
+        async fn send(&mut self, msg: Value) {
+            send_msg(&mut self.writer, &msg).await;
+        }
+
+        async fn expect(&mut self, method: &str) -> Value {
+            let msg = read_next(&mut self.reader).await;
+            assert_eq!(msg["method"], method, "{msg}");
+            msg
+        }
+
+        async fn loaded(&mut self, quiescent: bool) {
+            self.send(
+                json!({"jsonrpc": "2.0", "method": "experimental/serverStatus",
+                "params": {"health": "ok", "quiescent": quiescent}}),
+            )
+            .await;
+            settle().await;
+        }
+
+        async fn progress(&mut self, kind: &str) {
+            self.send(json!({"jsonrpc": "2.0", "method": "$/progress",
+                "params": {"token": "rust-analyzer/flycheck/0", "value": {"kind": kind}}}))
+                .await;
+        }
+
+        async fn answer_request(&mut self) {
+            let msg = self.expect("textDocument/diagnostic").await;
+            self.send(json!({"jsonrpc": "2.0", "id": msg["id"],
+                "result": {"kind": "full", "items": []}}))
+                .await;
+        }
+
+        async fn publish(&mut self, path: &Path, version: i64, diags: Value) {
+            self.send(diag_notification(&file_uri(path), Some(version), diags))
+                .await;
+        }
+    }
+
+    /// Lets the client handle everything sent so far; time is paused.
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    const WAIT: Duration = Duration::from_millis(800);
+
+    #[tokio::test(start_paused = true)]
+    async fn an_edit_that_changes_no_results_is_confirmed_without_a_publish() {
+        let (client, mut peer, src) = Peer::connect("zeal-lsp-test-pull").await;
+        peer.loaded(true).await;
+        let file = src.join("lib.rs");
+        client.sync(&file, "// 1".into(), false);
+        peer.expect("textDocument/didOpen").await;
+        peer.answer_request().await;
+
+        client.sync(&file, "// 2".into(), true);
+        let start = tokio::time::Instant::now();
+        let (report, ()) = tokio::join!(client.check(&file, WAIT), async {
+            peer.expect("textDocument/didChange").await;
+            peer.expect("textDocument/didSave").await;
+            peer.answer_request().await;
+        });
+        assert_eq!(report.status, LspStatus::Confirmed);
+        assert!(start.elapsed() < WAIT, "{:?}", start.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_confirmed_while_the_server_is_loading() {
+        let (client, mut peer, src) = Peer::connect("zeal-lsp-test-loading").await;
+        peer.loaded(false).await;
+        let file = src.join("lib.rs");
+        client.sync(&file, "// 1".into(), true);
+        peer.expect("textDocument/didOpen").await;
+        peer.expect("textDocument/didSave").await;
+        peer.publish(&file, 1, json!([])).await;
+        let report = client.check(&file, WAIT).await;
+        assert_eq!(report.status, LspStatus::NoResultYet);
+
+        peer.loaded(true).await;
+        let (report, ()) = tokio::join!(client.check(&file, WAIT), peer.answer_request());
+        assert_eq!(report.status, LspStatus::Confirmed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_running_project_check_is_awaited() {
+        let (client, mut peer, src) = Peer::connect("zeal-lsp-test-progress").await;
+        peer.loaded(true).await;
+        let file = src.join("lib.rs");
+        client.sync(&file, "// 1".into(), true);
+        let (report, ()) = tokio::join!(client.check(&file, WAIT), async {
+            peer.expect("textDocument/didOpen").await;
+            peer.expect("textDocument/didSave").await;
+            peer.progress("begin").await;
+            peer.answer_request().await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            peer.publish(&file, 1, json!([err_diag(0, "E0308", "from the check")]))
+                .await;
+            peer.progress("end").await;
+        });
+        assert_eq!(report.status, LspStatus::Confirmed);
+        assert_eq!(report.new.len(), 1, "{report:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_error_caused_in_another_open_file_is_new() {
+        let (client, mut peer, src) = Peer::connect("zeal-lsp-test-other").await;
+        let (a, b) = (src.join("a.rs"), src.join("b.rs"));
+        for file in [&a, &b] {
+            client.sync(file, "// 1".into(), false);
+            peer.expect("textDocument/didOpen").await;
+            peer.publish(file, 1, json!([])).await;
+        }
+        settle().await;
+
+        client.sync(&a, "// 2".into(), true);
+        peer.publish(&b, 1, json!([err_diag(0, "E0308", "caused by a")]))
+            .await;
+        peer.publish(&a, 2, json!([])).await;
+        let report = client.check(&a, WAIT).await;
+        assert_eq!(report.status, LspStatus::Confirmed);
+        assert_eq!(report.new.len(), 1, "{report:?}");
+        assert_eq!(report.new[0].message, "caused by a");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn old_errors_of_a_file_opened_after_an_edit_are_not_new() {
+        let (client, mut peer, src) = Peer::connect("zeal-lsp-test-later").await;
+        let (a, b) = (src.join("a.rs"), src.join("b.rs"));
+        client.sync(&a, "// 1".into(), false);
+        client.sync(&a, "// 2".into(), true);
+        client.sync(&b, "// 1".into(), false);
+        // Published in two stages, as servers do.
+        peer.publish(&b, 1, json!([])).await;
+        peer.publish(&b, 1, json!([err_diag(0, "E0308", "old")]))
+            .await;
+        settle().await;
+
+        client.sync(&a, "// 3".into(), true);
+        peer.publish(&a, 3, json!([])).await;
+        let report = client.check(&a, WAIT).await;
+        assert_eq!(report.status, LspStatus::Confirmed);
+        assert_eq!(report.new, Vec::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreported_error_is_not_lost_when_its_file_is_opened() {
+        let (client, mut peer, src) = Peer::connect("zeal-lsp-test-unreported").await;
+        let (a, b) = (src.join("a.rs"), src.join("b.rs"));
+        client.sync(&a, "// 1".into(), true);
+        peer.publish(&b, 0, json!([err_diag(0, "E0308", "caused by a")]))
+            .await;
+        settle().await;
+        client.sync(&b, "// 1".into(), false);
+        peer.publish(&b, 1, json!([err_diag(0, "E0308", "caused by a")]))
+            .await;
+        peer.publish(&a, 1, json!([])).await;
+        let report = client.unreported_errors(WAIT).await.expect("report");
+        assert_eq!(report.new.len(), 1);
     }
 }

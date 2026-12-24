@@ -18,10 +18,12 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 use zeal_process::{ManagedChild, apply_scrubbed_env, resolve_outside_workspace};
+use zeal_protocol::redact::redact_secrets;
 
 const MAX_CONSECUTIVE_FAILURES: u32 = 3;
 const STABLE_RUN_RESET: Duration = Duration::from_secs(60);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const CLOSED_GRACE: Duration = Duration::from_millis(500);
 const MAX_OPEN_DOCS: usize = 32;
 const MAX_DOC_BYTES: u64 = 1024 * 1024;
 const STDERR_TAIL_BYTES: usize = 2048;
@@ -150,11 +152,18 @@ impl LspManager {
                         .cloned()
                         .collect();
 
+                    // The client filters with the globs it was started with.
+                    let globs_changed = state
+                        .workspaces
+                        .get(&canonical_root)
+                        .is_some_and(|old| old.protected_globs != ws_cfg.protected_globs);
+
                     for key in existing_keys {
                         let new_spec = ws_cfg.servers.iter().find(|s| s.name == key.1);
                         let changed = match (state.servers.get(&key), new_spec) {
                             (Some(slot), Some(spec)) => {
-                                slot.spec != *spec
+                                globs_changed
+                                    || slot.spec != *spec
                                     || slot.run_project_code != ws_cfg.run_project_code
                             }
                             _ => true,
@@ -277,7 +286,7 @@ impl LspManager {
     pub async fn after_edit(&self, root: &Path, path: &Path, wait: Duration) -> Option<LspReport> {
         let canonical_root = canonicalize_root(root);
 
-        let (server_name, real_path, client, mut stopped_rx, stop_tx_on_block) = {
+        let (key, real_path, client, mut stopped_rx) = {
             let Ok(mut state) = self.inner.state.lock() else {
                 return None;
             };
@@ -338,16 +347,24 @@ impl LspManager {
             );
 
             // Sync the edited file itself.
-            if let Some(text) = read_capped_file(&real_path) {
-                record_and_sync_doc(slot, &client, real_path.clone(), text, true);
-            }
+            let Some(text) = read_capped_file(&real_path) else {
+                return Some(LspReport {
+                    server: spec.name,
+                    status: LspStatus::Unavailable(
+                        "file is too large or not valid UTF-8".to_string(),
+                    ),
+                    new: Vec::new(),
+                    compared: false,
+                });
+            };
+            record_and_sync_doc(slot, &client, real_path.clone(), text, true);
 
             let stopped_rx = slot.running.as_ref().map(|r| r.stopped_rx.clone());
             if let Some(running) = &slot.running {
                 touch_activity(&running.last_activity);
             }
 
-            (spec.name, real_path, client, stopped_rx, key)
+            (key, real_path, client, stopped_rx)
         };
 
         let mut report = client.check(&real_path, wait).await;
@@ -359,14 +376,13 @@ impl LspManager {
                         .await;
             }
             if let Ok(state) = self.inner.state.lock()
-                && let Some(slot) = state.servers.get(&stop_tx_on_block)
+                && let Some(slot) = state.servers.get(&key)
                 && let Some(ref reason) = slot.last_error
             {
                 report.status = LspStatus::Unavailable(reason.clone());
             }
         }
 
-        let _ = server_name;
         Some(report)
     }
 
@@ -640,6 +656,21 @@ fn spawn_supervisor(mut args: SupervisorArgs) -> JoinHandle<()> {
                     };
                     break;
                 }
+                reason = args.client.closed() => {
+                    // Usually the process is ending. One that only broke the
+                    // protocol is ended here and counts as failed too.
+                    exited_by_itself = true;
+                    exit_status_desc = match tokio::time::timeout(
+                        CLOSED_GRACE,
+                        args.child.wait(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(status)) => status.to_string(),
+                        _ => reason,
+                    };
+                    break;
+                }
                 _ = args.stop_rx.recv() => {
                     graceful_stop(&mut args.child, &args.client).await;
                     break;
@@ -661,7 +692,10 @@ fn spawn_supervisor(mut args: SupervisorArgs) -> JoinHandle<()> {
             let _ = tokio::time::timeout(Duration::from_millis(200), &mut handle.0).await;
         }
 
-        // Notify on_exit ONLY AFTER the process has ended.
+        // Notify on_exit ONLY AFTER the process has ended, and its children with it:
+        // they are recognized by its PID.
+        args.child.kill_tree();
+        let _ = args.child.wait().await;
         (args.hooks.on_exit)(args.pid);
 
         if let Some(inner) = args.weak_inner.upgrade()
@@ -684,7 +718,11 @@ fn spawn_supervisor(mut args: SupervisorArgs) -> JoinHandle<()> {
                     Some(line) => format!("'{}' stopped: {line}", args.program_display),
                     None => format!("'{}' stopped ({exit_status_desc})", args.program_display),
                 };
-                warn!("language server {}: {reason}", args.key.1);
+                warn!(
+                    "language server {}: {}",
+                    args.key.1,
+                    redact_secrets(&reason)
+                );
                 slot.last_error = Some(reason);
             }
 
@@ -708,7 +746,6 @@ async fn graceful_stop(child: &mut ManagedChild, client: &LspClient) {
         .is_err()
     {
         child.kill_tree();
-        let _ = tokio::time::timeout(SHUTDOWN_GRACE, child.wait()).await;
     }
 }
 
@@ -823,7 +860,11 @@ fn record_and_sync_doc(
     saved: bool,
 ) {
     if let Some(pos) = slot.open_docs.iter().position(|d| d.path == path) {
-        slot.open_docs.remove(pos);
+        let known = slot.open_docs.remove(pos);
+        if let Some(doc) = known.filter(|doc| !saved && doc.last_text == text) {
+            slot.open_docs.push_back(doc);
+            return;
+        }
     } else if slot.open_docs.len() >= MAX_OPEN_DOCS
         && let Some(oldest) = slot.open_docs.pop_front()
     {

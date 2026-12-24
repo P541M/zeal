@@ -608,3 +608,86 @@ async fn protected_files_are_never_sent() {
         "protected file content leaked to server log"
     );
 }
+
+fn servers(scenario: &str, log: &Path, protected_globs: &[&str]) -> Option<WorkspaceServers> {
+    Some(WorkspaceServers {
+        servers: vec![fake_spec("rust", "rs", scenario, log)],
+        run_project_code: false,
+        protected_globs: protected_globs.iter().map(ToString::to_string).collect(),
+    })
+}
+
+async fn edit(mgr: &LspManager, root: &Path, file: &Path) -> LspStatus {
+    let wait = Duration::from_secs(5);
+    tokio::time::timeout(Duration::from_secs(10), mgr.after_edit(root, file, wait))
+        .await
+        .expect("after_edit timeout")
+        .expect("report")
+        .status
+}
+
+fn count_starts(log: &Path) -> usize {
+    let entries = read_log(log);
+    entries.iter().filter(|e| e["event"] == "start").count()
+}
+
+#[tokio::test]
+async fn server_that_breaks_the_protocol_is_given_up() {
+    let (ws, logs) = (TempDir::new().expect("ws"), TempDir::new().expect("log"));
+    let log = logs.path().join("lsp.jsonl");
+    let (root, lib) = rust_ws(&ws);
+    let (hooks, _, _) = recording_hooks();
+    let mgr = LspManager::new(hooks, Duration::from_secs(600), default_exclude());
+    mgr.configure(&root, servers("garbage", &log, &[]));
+    for _ in 0..5 {
+        let status = edit(&mgr, &root, &lib).await;
+        assert!(matches!(status, LspStatus::Unavailable(_)), "{status:?}");
+    }
+    assert_eq!(count_starts(&log), 3);
+}
+
+#[tokio::test]
+async fn new_protected_globs_restart_the_server() {
+    let (ws, logs) = (TempDir::new().expect("ws"), TempDir::new().expect("log"));
+    let log = logs.path().join("lsp.jsonl");
+    let (root, lib) = rust_ws(&ws);
+    let (hooks, _, _) = recording_hooks();
+    let mgr = LspManager::new(hooks, Duration::from_secs(600), default_exclude());
+    for globs in [&[][..], &[], &["private/**"]] {
+        mgr.configure(&root, servers("normal", &log, globs));
+        assert_eq!(edit(&mgr, &root, &lib).await, LspStatus::Confirmed);
+    }
+    assert_eq!(count_starts(&log), 2);
+}
+
+#[tokio::test]
+async fn reading_an_unchanged_file_again_sends_nothing() {
+    let (ws, logs) = (TempDir::new().expect("ws"), TempDir::new().expect("log"));
+    let log = logs.path().join("lsp.jsonl");
+    let (root, lib) = rust_ws(&ws);
+    let (hooks, _, _) = recording_hooks();
+    let mgr = LspManager::new(hooks, Duration::from_secs(600), default_exclude());
+    mgr.configure(&root, servers("normal", &log, &[]));
+    assert_eq!(edit(&mgr, &root, &lib).await, LspStatus::Confirmed);
+    mgr.open(&root, &lib);
+    fs::write(&lib, "pub fn other() {}\n").expect("write");
+    assert_eq!(edit(&mgr, &root, &lib).await, LspStatus::Confirmed);
+    let changes = read_log(&log)
+        .iter()
+        .filter(|e| e["method"] == "textDocument/didChange")
+        .count();
+    assert_eq!(changes, 1);
+}
+
+#[tokio::test]
+async fn file_too_large_for_the_server_is_reported_at_once() {
+    let (ws, logs) = (TempDir::new().expect("ws"), TempDir::new().expect("log"));
+    let log = logs.path().join("lsp.jsonl");
+    let (root, lib) = rust_ws(&ws);
+    fs::write(&lib, "// 45678\n".repeat(120_000)).expect("write");
+    let (hooks, _, _) = recording_hooks();
+    let mgr = LspManager::new(hooks, Duration::from_secs(600), default_exclude());
+    mgr.configure(&root, servers("normal", &log, &[]));
+    let status = edit(&mgr, &root, &lib).await;
+    assert!(matches!(status, LspStatus::Unavailable(_)), "{status:?}");
+}

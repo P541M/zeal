@@ -129,6 +129,11 @@ fn serve() {
                 );
             }
             "textDocument/didOpen" => {
+                if scenario == "garbage" {
+                    // Breaks the protocol but keeps running.
+                    let _ = stdout.write_all(b"Content-Length: 1\r\n\r\n{");
+                    let _ = stdout.flush();
+                }
                 if scenario == "normal" || scenario == "child" {
                     let uri = msg["params"]["textDocument"]["uri"].as_str().unwrap_or("");
                     let version = msg["params"]["textDocument"]["version"].as_i64();

@@ -2,6 +2,7 @@
 
 use crate::lsp::diagnostics::strip_verbatim_prefix;
 use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// Returns `initializationOptions` for `rust-analyzer`.
@@ -69,27 +70,33 @@ pub(crate) fn static_blocker(root: &Path) -> Option<String> {
 
 /// Returns `true` if `path` names a file that can act as a static-profile blocker.
 pub(crate) fn is_blocker_name(path: &Path) -> bool {
-    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let lower = file_name.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "rust-analyzer.toml" | ".rust-analyzer.toml" | "rust-toolchain" | "rust-toolchain.toml"
-    ) {
-        return true;
-    }
-    if matches!(lower.as_str(), "config" | "config.toml") {
-        let parent_is_cargo = path
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case(".cargo"));
-        if parent_is_cargo {
-            return true;
+    let file = path.file_name().map(plain_name).unwrap_or_default();
+    match file.as_str() {
+        "rust-analyzer.toml" | ".rust-analyzer.toml" | "rust-toolchain" | "rust-toolchain.toml" => {
+            true
         }
+        "config" | "config.toml" => path.parent().is_some_and(|dir| {
+            let real = std::fs::canonicalize(dir);
+            [Some(dir), real.as_deref().ok()]
+                .into_iter()
+                .flatten()
+                .filter_map(Path::file_name)
+                .any(|name| plain_name(name) == ".cargo")
+        }),
+        _ => false,
     }
-    false
+}
+
+/// Name of the file that is really opened: Windows ignores case, dots and spaces
+/// at the end, and the name of a stream.
+fn plain_name(name: &OsStr) -> String {
+    let lower = name.to_string_lossy().to_ascii_lowercase();
+    if cfg!(windows) {
+        let file = lower.split(':').next().unwrap_or_default();
+        file.trim_end_matches(['.', ' ']).to_string()
+    } else {
+        lower
+    }
 }
 
 fn dirs_up_to_git_root(root: &Path) -> Vec<PathBuf> {
@@ -235,5 +242,22 @@ mod tests {
         fs::remove_file(&old_tc).expect("remove old tc");
 
         assert!(!is_blocker_name(Path::new("src/lib.rs")));
+    }
+
+    #[test]
+    fn other_spellings_of_a_blocker_are_recognized() {
+        let dir = TempDir::new().expect("tempdir");
+        fs::create_dir(dir.path().join(".cargo")).expect("mkdir");
+        assert!(is_blocker_name(&dir.path().join(".cargo/../.cargo/config")));
+        #[cfg(windows)]
+        for name in [
+            "rust-analyzer.toml.",
+            "Rust-Analyzer.toml ",
+            "rust-toolchain::$DATA",
+            ".cargo./config.toml",
+            ".cargo/config.toml. .",
+        ] {
+            assert!(is_blocker_name(&dir.path().join(name)), "{name}");
+        }
     }
 }

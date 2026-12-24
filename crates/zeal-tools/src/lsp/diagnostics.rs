@@ -44,8 +44,17 @@ impl ProblemTracker {
         }
     }
 
-    /// Returns `true` if `path` received at least one diagnostic publication
-    /// before its first edit.
+    /// Returns `true` if `path` has problems that no report has contained yet.
+    pub(crate) fn has_unreported(&self, path: &Path) -> bool {
+        self.files.get(&path_key(path)).is_some_and(|entry| {
+            count_keys(&entry.current)
+                .iter()
+                .any(|(key, count)| entry.known.get(key).is_none_or(|known| known < count))
+        })
+    }
+
+    /// Returns `true` if `path` has an earlier state to compare with: results
+    /// from before its first edit, or a confirmed check.
     pub(crate) fn has_baseline(&self, path: &Path) -> bool {
         self.files
             .get(&path_key(path))
@@ -65,6 +74,9 @@ impl ProblemTracker {
         confirmed: bool,
     ) -> Vec<Problem> {
         let edited_key = edited.map(path_key);
+        if let Some(key) = edited_key.as_ref().filter(|_| confirmed) {
+            self.files.entry(key.clone()).or_default().has_baseline = true;
+        }
         let mut results: Vec<(bool, Problem)> = Vec::new();
 
         for (file_key, entry) in &mut self.files {
@@ -347,6 +359,16 @@ mod tests {
         );
         let new = tracker.take_new(Some(&file), Severity::Warning, true);
         assert!(new.is_empty(), "line shift must not be new: {new:?}");
+    }
+
+    #[test]
+    fn a_confirmed_check_is_an_earlier_state() {
+        let mut tracker = ProblemTracker::default();
+        let file = Path::new("/ws/src/lib.rs");
+        tracker.take_new(Some(file), Severity::Warning, false);
+        assert!(!tracker.has_baseline(file));
+        tracker.take_new(Some(file), Severity::Warning, true);
+        assert!(tracker.has_baseline(file));
     }
 
     #[test]

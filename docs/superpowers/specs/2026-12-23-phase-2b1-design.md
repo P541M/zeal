@@ -45,6 +45,7 @@ Later slices: compaction, FTS5 memory, usage ledger (2B-2); MCP client, plugins,
 
 ### 4.2 Diagnostics after an edit
 - Zeal sends the new text (`didOpen` or `didChange`, then `didSave`) and waits at most `wait_ms` (default 800, maximum 5,000) for diagnostics of that version, plus 150 ms of quiet, because servers publish in stages.
+- **Confirmation:** `rust-analyzer` publishes nothing after an edit that changes no results. Zeal therefore also sends `textDocument/diagnostic` if the server supports it, and counts the answer as confirmation. Answers count only once the server reports that it has loaded. A running `cargo check` is awaited within the same limits.
 - Reported are errors and warnings that were not there before, in any workspace file, compared by severity, code, and message without line numbers. At most 20 entries and 4,000 characters, errors first, redacted.
 - **The result of the edit never becomes an error.** One line states what happened:
 
