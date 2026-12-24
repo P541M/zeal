@@ -18,6 +18,8 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitBinary {
     path: PathBuf,
+    /// Overrides `core.worktree` of the repository.
+    work_tree: Option<PathBuf>,
 }
 
 impl GitBinary {
@@ -35,6 +37,14 @@ impl GitBinary {
         S: AsRef<OsStr>,
     {
         self.run_in_repo_and(cwd, None, args)
+    }
+
+    /// The same git, which uses `work_tree` whatever `core.worktree` in the repository says.
+    pub(crate) fn with_work_tree(&self, work_tree: PathBuf) -> Self {
+        Self {
+            work_tree: Some(work_tree),
+            ..self.clone()
+        }
     }
 
     /// Runs git in a repository of the user, returning `Ok(None)` if git exits
@@ -155,6 +165,9 @@ impl GitBinary {
             // A path that starts with a colon would be a pattern otherwise.
             .env("GIT_LITERAL_PATHSPECS", "1")
             .env("LC_ALL", "C");
+        if let Some(work_tree) = &self.work_tree {
+            cmd.env("GIT_WORK_TREE", work_tree);
+        }
         // Passed as variables because a name with `=` is ambiguous after `-c`.
         cmd.env("GIT_CONFIG_COUNT", overrides.len().to_string());
         for (index, (key, value)) in overrides.iter().enumerate() {
@@ -298,7 +311,10 @@ fn find_git_with_timeout(
         run_with_timeout(&mut cmd, None, timeout, None).map_err(WorkspaceError::GitUnavailable)?;
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     match parse_version(&text) {
-        Some(version) if version >= MIN_GIT_VERSION => Ok(GitBinary { path }),
+        Some(version) if version >= MIN_GIT_VERSION => Ok(GitBinary {
+            path,
+            work_tree: None,
+        }),
         Some((major, minor)) => Err(WorkspaceError::GitUnavailable(format!(
             "git {major}.{minor} is too old; {}.{} or newer is required",
             MIN_GIT_VERSION.0, MIN_GIT_VERSION.1

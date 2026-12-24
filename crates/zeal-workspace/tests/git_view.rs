@@ -378,7 +378,7 @@ fn a_file_replaced_by_a_folder_does_not_show_excluded_files() {
 }
 
 #[test]
-fn a_work_tree_outside_the_workspace_is_refused() {
+fn a_work_tree_outside_the_workspace_is_ignored() {
     let repo = TestRepo::new();
     std::fs::write(repo.root.join("a.txt"), "one\n").expect("write");
     run_git(&repo.root, &["add", "-A"]);
@@ -391,7 +391,41 @@ fn a_work_tree_outside_the_workspace_is_refused() {
     run_git(&repo.root, &["config", "core.worktree", &target]);
 
     let git = find_git(None, &repo.root).expect("git");
-    let out = git_view(&git, &repo.root, &GitView::WorkingTree, &|_| false, 24_000);
+    std::fs::write(repo.root.join("a.txt"), "two\n").expect("write");
+    let out = git_view(&git, &repo.root, &GitView::WorkingTree, &|_| false, 24_000).expect("view");
+    assert!(out.contains("+two"), "{out}");
+    assert!(!out.contains("OUTSIDE"), "{out}");
+
+    // Git would fail if it still looked this folder up.
+    run_git(
+        &repo.root,
+        &["config", "core.worktree", &format!("{target}/gone")],
+    );
+    let out = git_view(&git, &repo.root, &GitView::WorkingTree, &|_| false, 24_000).expect("view");
+    assert!(out.contains("+two"), "{out}");
+}
+
+#[test]
+fn a_linked_work_tree_shows_its_own_changes() {
+    let repo = TestRepo::new();
+    std::fs::write(repo.root.join("a.txt"), "one\n").expect("write");
+    run_git(&repo.root, &["add", "-A"]);
+    run_git(&repo.root, &["commit", "-qm", "initial"]);
+    let linked = repo.root.with_file_name("linked");
+    let linked_arg = linked.to_string_lossy().into_owned();
+    run_git(&repo.root, &["worktree", "add", "-q", &linked_arg]);
+    std::fs::write(linked.join("a.txt"), "linked change\n").expect("write");
+
+    let git = find_git(None, &linked).expect("git");
+    let out = git_view(&git, &linked, &GitView::WorkingTree, &|_| false, 24_000).expect("view");
+    assert!(out.contains("+linked change"), "{out}");
+}
+
+#[test]
+fn a_folder_without_a_repository_is_an_error() {
+    let dir = TempDir::new().expect("dir");
+    let git = find_git(None, dir.path()).expect("git");
+    let out = git_view(&git, dir.path(), &GitView::WorkingTree, &|_| false, 24_000);
     assert!(out.is_err(), "{out:?}");
 }
 

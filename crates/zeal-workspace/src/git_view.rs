@@ -5,7 +5,7 @@ use crate::filter::is_builtin_secret;
 use crate::git::{GitBinary, redact_git_text};
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const REDACTION_MARGIN_BYTES: usize = 64 * 1024;
 const MAX_PATHS_PER_BATCH: usize = 100;
@@ -36,7 +36,7 @@ pub fn git_view(
     exclude: &dyn Fn(&str) -> bool,
     max_bytes: usize,
 ) -> Result<String, WorkspaceError> {
-    check_work_tree(git, root)?;
+    let git = &git.with_work_tree(work_tree_of(root)?);
     let collect_limit = max_bytes.saturating_add(REDACTION_MARGIN_BYTES);
     let mut raw = String::new();
     let mut truncated_early = false;
@@ -285,48 +285,49 @@ pub fn github_origin(
     Ok(parse_github_origin(url.trim()))
 }
 
-/// Fails unless git works on files at or around `root`. The repository can name any other
-/// folder with `core.worktree`.
-fn check_work_tree(git: &GitBinary, root: &Path) -> Result<(), WorkspaceError> {
-    let fail = |detail: &str| WorkspaceError::Git {
-        command: "rev-parse".to_string(),
-        detail: detail.to_string(),
-    };
-    let out = git
-        .run_in_repo_optional(root, ["rev-parse", "--show-toplevel"])?
-        .ok_or_else(|| fail("the workspace is not a git work tree"))?;
-    let text = String::from_utf8_lossy(&out);
-    let top = Path::new(text.trim_end_matches(['\r', '\n']));
-    let top = std::fs::canonicalize(top).map_err(|err| WorkspaceError::io(top, err))?;
-    let root = std::fs::canonicalize(root).map_err(|err| WorkspaceError::io(root, err))?;
-    if root.starts_with(&top) {
-        Ok(())
-    } else {
-        Err(fail("the repository's work tree is outside the workspace"))
-    }
+/// The nearest folder at or above `root` that holds a repository, found without git.
+///
+/// The repository can name any other folder with `core.worktree`, also one on a server that
+/// Windows would sign in to. Git must not look that up.
+fn work_tree_of(root: &Path) -> Result<PathBuf, WorkspaceError> {
+    root.ancestors()
+        .find(|dir| {
+            let marker = dir.join(".git");
+            marker.is_file() || marker.join("HEAD").is_file()
+        })
+        .map(Path::to_path_buf)
+        .ok_or_else(|| {
+            WorkspaceError::Unsupported("the workspace is not in a git repository".to_string())
+        })
 }
 
 /// Redacts private keys of which a diff shows only a part.
 ///
-/// A hunk can start or end inside a key, so either marker or both can be missing.
+/// A hunk can start or end inside a key, so either marker or both can be missing. The key may
+/// also be text in a program, with quotes and escapes around each line.
 fn redact_key_parts(diff: &str) -> String {
     const MARK: &str = "[REDACTED]\n";
     let mut out = String::with_capacity(diff.len());
     // Where text that may belong to a key without a first line starts.
     let mut section = 0usize;
     let mut in_key = false;
+    // Whether a key started in an earlier hunk of this file and its end was not shown. It may
+    // have ended between the hunks, so only text that looks encoded is redacted.
+    let mut unfinished = false;
     for line in diff.split_inclusive('\n') {
         if line.starts_with("diff --git ") {
             in_key = false;
+            unfinished = false;
             out.push_str(line);
             section = out.len();
             continue;
         }
         if let Some(rest) = line.strip_prefix("@@ ") {
+            unfinished |= in_key;
             in_key = false;
             // Git repeats an earlier line of the file after the second `@@`.
             match rest.split_once(" @@ ") {
-                Some((range, heading)) if is_base64(heading.trim(), 16) => {
+                Some((range, heading)) if is_base64(bare_text(heading), 16) => {
                     out.push_str(&format!("@@ {range} @@\n"));
                 }
                 _ => out.push_str(line),
@@ -342,19 +343,41 @@ fn redact_key_parts(diff: &str) -> String {
                 out.push_str(MARK);
             }
             in_key = false;
+            unfinished = false;
             section = out.len();
         } else if in_key {
             // Already marked.
         } else if begins && !ends {
             in_key = true;
             out.push_str(MARK);
-        } else if is_base64(line.get(1..).unwrap_or_default().trim(), 60) {
+        } else if is_base64(
+            bare_text(line.get(1..).unwrap_or_default()),
+            if unfinished { 16 } else { 60 },
+        ) {
             out.push_str(MARK);
         } else {
             out.push_str(line);
         }
     }
     out
+}
+
+/// `line` without the quotes, escapes, and comment signs that can surround a line of a key.
+fn bare_text(line: &str) -> &str {
+    let mut text = line
+        .trim()
+        .trim_start_matches([' ', '\t', '"', '\'', '`', '#', '*', '/', '+', '(']);
+    loop {
+        let shorter = text.trim_end_matches([' ', '"', '\'', '`', '+', ',', ';', ')', '\\']);
+        let shorter = shorter
+            .strip_suffix("\\n")
+            .or_else(|| shorter.strip_suffix("\\r"))
+            .unwrap_or(shorter);
+        if shorter.len() == text.len() {
+            return text;
+        }
+        text = shorter;
+    }
 }
 
 /// Whether `text` is one word of at least `min_len` characters that looks like encoded data.
@@ -478,13 +501,23 @@ fn collect_diff_batches(
 
         let room = collect_limit.saturating_sub(out.len());
         let (chunk, cut) = git.run_in_repo_limited(root, &args, room)?;
-        out.push_str(&String::from_utf8_lossy(&chunk));
+        let text = String::from_utf8_lossy(&chunk);
         if cut {
+            out.push_str(without_last_lines(&text));
             return Ok(true);
         }
+        out.push_str(&text);
     }
 
     Ok(out.len() >= collect_limit)
+}
+
+/// `text` without its last two lines. After a cut, the last one may be part of a secret, and
+/// the one before may be the end of a key whose last line is missing.
+fn without_last_lines(text: &str) -> &str {
+    let mut ends = text.rmatch_indices('\n').map(|(at, _)| at + 1);
+    let last = ends.next();
+    ends.next().or(last).map_or("", |end| &text[..end])
 }
 
 fn parse_github_origin(url: &str) -> Option<(String, String)> {
@@ -554,4 +587,44 @@ fn is_valid_github_ident(s: &str) -> bool {
         && s != ".."
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_over_several_hunks_is_redacted() {
+        let diff = "diff --git a/k b/k\n@@ -1,2 +1,3 @@\n+-----BEGIN PRIVATE KEY-----\n+KeyBodyOne1\n\
+                    @@ -20,2 +21,2 @@\n KeyBodyShortLine123\n-old text\n+new text\n\
+                    @@ -40 +41 @@\n KeyBodyLast1\n -----END PRIVATE KEY-----\n shown\n\
+                    diff --git a/n b/n\n@@ -1 +1 @@\n+Abcdefghijk1234567\n";
+        let out = redact_key_parts(diff);
+        assert!(!out.contains("KeyBody"), "{out}");
+        for text in ["+new text", " shown", "+Abcdefghijk1234567"] {
+            assert!(out.contains(text), "{text}: {out}");
+        }
+    }
+
+    #[test]
+    fn a_key_in_program_text_is_redacted() {
+        let body = format!("KeyBody1{}", "Ab3/".repeat(14));
+        for line in [
+            format!("+    \"{body}\\n\" +"),
+            format!("-  '{body}',"),
+            format!(" # {body}"),
+            format!("+\"{body}\\r\\n\\"),
+        ] {
+            let out = redact_key_parts(&format!("@@ -9 +9 @@\n{line}\n+let x = 1;\n"));
+            assert!(!out.contains("KeyBody"), "{out}");
+            assert!(out.contains("let x = 1;"), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_cut_drops_the_lines_that_may_be_incomplete() {
+        assert_eq!(without_last_lines("a\nb\nKeyEnd\n---"), "a\nb\n");
+        assert_eq!(without_last_lines("a\nsk-ant"), "a\n");
+        assert_eq!(without_last_lines("sk-ant"), "");
+    }
 }
