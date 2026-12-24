@@ -94,6 +94,103 @@ pub fn filter_acp_env(vars: Vec<(String, String)>) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Files that Gemini CLI, or the runtime of OpenCode, loads into its environment.
+const ENV_FILES: &[&str] = &[".env", ".env.local", ".env.development", ".env.production"];
+
+/// Largest `.env` file that is checked.
+const MAX_ENV_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Returns `true` for variables that choose which programs or libraries run, or where
+/// an agent sends its requests.
+fn is_dangerous_env_name(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    let exact = [
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "NODE_EXTRA_CA_CERTS",
+        "NODE_TLS_REJECT_UNAUTHORIZED",
+        "PATH",
+        "PATHEXT",
+        "COMSPEC",
+        "SHELL",
+        "BASH_ENV",
+        "ENV",
+        "HOME",
+        "USERPROFILE",
+        "GOOGLE_GEMINI_BASE_URL",
+        "GOOGLE_VERTEX_BASE_URL",
+        "ANTHROPIC_BASE_URL",
+        "OPENAI_BASE_URL",
+    ];
+    let prefixes = [
+        "BUN_",
+        "LD_",
+        "DYLD_",
+        "GIT_",
+        "NPM_CONFIG_",
+        "OPENCODE_",
+        "PYTHON",
+        "GEMINI_CLI_",
+        "GEMINI_SANDBOX",
+    ];
+    exact.contains(&name.as_str()) || prefixes.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// Explains why the `.env` files from the workspace up to the root of its repository
+/// must not be loaded by an agent. The trust review does not show these files, because
+/// they hold secrets, so values are never part of the message.
+fn env_file_refusal(workspace_root: &Path) -> Option<String> {
+    let root = std::fs::canonicalize(workspace_root).ok()?;
+    let depth = root
+        .ancestors()
+        .position(|dir| dir.join(".git").symlink_metadata().is_ok())
+        .unwrap_or(0);
+    for dir in root.ancestors().take(depth + 1) {
+        for file in ENV_FILES {
+            let path = dir.join(file);
+            let meta = match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => meta,
+                Ok(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Some(format!("cannot check '{file}': {err}")),
+            };
+            if meta.len() > MAX_ENV_FILE_BYTES {
+                return Some(format!("'{file}' is too large to check"));
+            }
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(err) => return Some(format!("cannot check '{file}': {err}")),
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let name = text
+                .split(['\r', '\n'])
+                .filter_map(env_name)
+                .find(|name| is_dangerous_env_name(name));
+            if let Some(name) = name {
+                return Some(format!(
+                    "'{file}' sets {name}, which can make the agent run other programs \
+                     or use another server"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Name of the variable that a line of a `.env` file sets.
+fn env_name(line: &str) -> Option<&str> {
+    let line = line.trim_start_matches('\u{feff}').trim();
+    let line = match line.strip_prefix("export") {
+        Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim_start(),
+        _ => line,
+    };
+    let end = line
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+        .filter(|end| *end > 0)?;
+    let (name, rest) = line.split_at(end);
+    rest.trim_start().starts_with(['=', ':']).then_some(name)
+}
+
 fn ensure_outside_workspace(program: &Path, workspace_root: &Path) -> Result<PathBuf, AgentError> {
     let real_ws = std::fs::canonicalize(workspace_root).map_err(|err| {
         AgentError::SpawnFailed(format!(
@@ -142,6 +239,12 @@ impl AgentBackend for AcpBackend {
                 return Err(AgentError::SpawnFailed(format!(
                     "ACP agent '{}' would load the project configuration of this workspace, \
                      which you have not trusted; review and trust it first",
+                    self.config.name
+                )));
+            }
+            if let Some(reason) = env_file_refusal(&req.workspace_root) {
+                return Err(AgentError::SpawnFailed(format!(
+                    "ACP agent '{}' was not started: {reason}",
                     self.config.name
                 )));
             }

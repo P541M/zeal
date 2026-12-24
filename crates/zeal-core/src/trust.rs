@@ -39,18 +39,27 @@ const ACP_AGENT_FILES: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Directories of these agents whose files are all covered. OpenCode accepts the
-/// singular and the plural form.
-const ACP_AGENT_DIRS: &[(&str, &[&str])] = &[
-    (".agents", &["plugins"]),
-    (".gemini", &["agents", "commands", "extensions", "hooks"]),
+/// Directories of these agents and which of their files are covered. OpenCode accepts
+/// the singular and the plural form.
+const ACP_AGENT_DIRS: &[(&str, FileMatch, &[&str])] = &[
+    (".agents", FileMatch::Any, &["plugins"]),
+    (".agents", FileMatch::MarkdownExt, &["rules", "workflows"]),
+    (".agents", FileMatch::SkillMd, &["skills"]),
+    (
+        ".gemini",
+        FileMatch::Any,
+        &["agents", "commands", "extensions", "hooks", "policies"],
+    ),
+    (".gemini", FileMatch::SkillMd, &["skills"]),
     (
         ".opencode",
+        FileMatch::Any,
         &[
             "agent", "agents", "command", "commands", "mode", "modes", "plugin", "plugins", "tool",
             "tools",
         ],
     ),
+    (".opencode", FileMatch::SkillMd, &["skill", "skills"]),
 ];
 
 /// Files that agents look for in the workspace and in every directory above it.
@@ -474,7 +483,7 @@ fn read_bundle_with_limit(
                 }
             }
         }
-        for (container, names) in ACP_AGENT_DIRS {
+        for (container, matcher, names) in ACP_AGENT_DIRS {
             for name in *names {
                 walk_contained_dir(
                     &mut collector,
@@ -482,7 +491,7 @@ fn read_bundle_with_limit(
                     &Path::new(container).join(name),
                     &format!("{prefix}{container}/{name}"),
                     repo_root,
-                    FileMatch::Any,
+                    *matcher,
                 )?;
             }
         }

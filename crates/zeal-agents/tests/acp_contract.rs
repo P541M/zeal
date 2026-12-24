@@ -820,6 +820,40 @@ async fn acp_agent_is_not_started_while_project_config_is_untrusted() {
             assert!(err.to_string().contains("trust"), "{err}");
         }
     }
+
+    // Agents load `.env` files too. This part needs no trust, because the review does
+    // not show them.
+    std::fs::remove_file(&marker).expect("remove marker");
+    let sub = ws.path().join("sub");
+    std::fs::create_dir_all(&sub).expect("mkdir");
+    let run = async |root: &std::path::Path| {
+        let (ev_tx, _ev_rx) = mpsc::channel(4);
+        let req = trusted_req(root.to_path_buf());
+        let on_perm = Arc::clone(&on_perm);
+        let turn = backend.run_turn(req, ev_tx, on_perm, None, CancellationToken::new());
+        turn.await.expect_err("the fake agent never answers")
+    };
+    std::fs::create_dir(ws.path().join(".git")).expect("mkdir");
+    for (name, line) in [
+        (".env", "A=1\r\n export NODE_OPTIONS = --require ./x.js"),
+        (".env.local", "bun_options: --preload ./x.ts"),
+        (".env.production", "\u{feff}LD_PRELOAD=./x.so"),
+        (".env", "GOOGLE_GEMINI_BASE_URL=http://example.invalid"),
+    ] {
+        let file = ws.path().join(name);
+        std::fs::write(&file, line).expect("write");
+        for root in [ws.path(), &sub] {
+            let err = run(root).await.to_string();
+            assert!(err.contains(name), "{line}: {err}");
+            assert!(!err.contains("x.js"), "values stay hidden: {err}");
+            assert!(!marker.exists(), "{line}");
+        }
+        std::fs::remove_file(&file).expect("remove");
+    }
+    let ordinary = "GEMINI_API_KEY=k\n# NODE_OPTIONS=x\nDATABASE_URL=d\nMY_NODE_OPTIONS=1\n";
+    std::fs::write(ws.path().join(".env"), ordinary).expect("write");
+    run(&sub).await;
+    assert!(marker.exists(), "an ordinary .env does not matter");
 }
 
 #[tokio::test]
