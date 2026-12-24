@@ -151,6 +151,7 @@ async fn native_agent_reads_edits_file_and_completes_through_permission_broker()
                 backend: Some(BackendKind::Native),
                 model: Some("claude-sonnet-4-20250514".into()),
                 autonomy_mode: Some(AutonomyMode::Supervised),
+                acp_agent: None,
             },
             true,
         )
@@ -294,6 +295,7 @@ async fn native_agent_feeds_permission_denial_back_to_llm_without_executing_tool
                 backend: Some(BackendKind::Native),
                 model: None,
                 autonomy_mode: Some(AutonomyMode::Supervised),
+                acp_agent: None,
             },
             true,
         )
@@ -413,6 +415,7 @@ async fn native_agent_loads_skill_on_demand_and_enforces_max_steps() {
                 backend: Some(BackendKind::Native),
                 model: None,
                 autonomy_mode: Some(AutonomyMode::Supervised),
+                acp_agent: None,
             },
             true,
         )
@@ -504,6 +507,7 @@ async fn native_agent_loads_skill_on_demand_and_enforces_max_steps() {
                 backend: Some(BackendKind::Native),
                 model: None,
                 autonomy_mode: Some(AutonomyMode::Supervised),
+                acp_agent: None,
             },
             true,
         )
@@ -577,6 +581,7 @@ async fn native_agent_reconstructs_conversation_history_on_second_turn() {
                 backend: Some(BackendKind::Native),
                 model: None,
                 autonomy_mode: Some(AutonomyMode::Supervised),
+                acp_agent: None,
             },
             true,
         )
@@ -836,6 +841,7 @@ impl NativeSession {
                     backend: None,
                     model: None,
                     autonomy_mode: Some(AutonomyMode::Yolo),
+                    acp_agent: None,
                 },
                 true,
             )

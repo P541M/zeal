@@ -1,0 +1,698 @@
+//! Generic ACP v1 JSON-RPC 2.0 stdio client adapter (`agy acp`, `gemini`, `opencode`, custom).
+
+use crate::process::{ManagedChild, apply_scrubbed_env, resolve_cli};
+use crate::{
+    AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
+    BackendTurnRequest, ChildPidCallback, PermissionCallback,
+};
+use serde_json::{Value, json};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, warn};
+use zeal_protocol::BackendKind;
+
+/// Default timeout waiting for a user/broker permission reply before cancelling.
+pub const DEFAULT_ACP_PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Configuration for a single ACP agent executable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpAgentConfig {
+    pub name: String,
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub permission_timeout: Duration,
+}
+
+/// Built-in ACP presets for Antigravity (`agy`), Gemini CLI, and OpenCode.
+#[must_use]
+pub fn builtin_acp_presets() -> Vec<AcpAgentConfig> {
+    vec![
+        AcpAgentConfig {
+            name: "agy".to_string(),
+            command: PathBuf::from("agy"),
+            args: vec!["acp".to_string()],
+            env: Vec::new(),
+            permission_timeout: DEFAULT_ACP_PERMISSION_TIMEOUT,
+        },
+        AcpAgentConfig {
+            name: "gemini".to_string(),
+            command: PathBuf::from("gemini"),
+            args: vec!["--experimental-acp".to_string()],
+            env: Vec::new(),
+            permission_timeout: DEFAULT_ACP_PERMISSION_TIMEOUT,
+        },
+        AcpAgentConfig {
+            name: "opencode".to_string(),
+            command: PathBuf::from("opencode"),
+            args: vec!["acp".to_string()],
+            env: Vec::new(),
+            permission_timeout: DEFAULT_ACP_PERMISSION_TIMEOUT,
+        },
+    ]
+}
+
+/// Generic [`AgentBackend`] driving any ACP v1 JSON-RPC 2.0 stdio agent.
+#[derive(Debug, Clone)]
+pub struct AcpBackend {
+    config: AcpAgentConfig,
+}
+
+impl AcpBackend {
+    /// Creates a new [`AcpBackend`] using `config`.
+    #[must_use]
+    pub fn new(config: AcpAgentConfig) -> Self {
+        Self { config }
+    }
+
+    /// Returns the agent configuration.
+    #[must_use]
+    pub fn config(&self) -> &AcpAgentConfig {
+        &self.config
+    }
+}
+
+/// Filters custom ACP environment overrides, dropping `ZEAL_*` variables and
+/// Windows `NoDefaultCurrentDirectoryInExePath` so callers cannot undo
+/// daemon-token or `.cmd`/`.bat` cwd-hijack protections.
+#[must_use]
+pub fn filter_acp_env(vars: Vec<(String, String)>) -> Vec<(String, String)> {
+    vars.into_iter()
+        .filter(|(k, _)| {
+            let upper = k.to_ascii_uppercase();
+            !upper.starts_with("ZEAL_") && upper != "NODEFAULTCURRENTDIRECTORYINEXEPATH"
+        })
+        .collect()
+}
+
+fn ensure_outside_workspace(program: &Path, workspace_root: &Path) -> Result<PathBuf, AgentError> {
+    let real_ws = std::fs::canonicalize(workspace_root).map_err(|err| {
+        AgentError::SpawnFailed(format!(
+            "cannot canonicalize workspace '{}': {err}",
+            workspace_root.display()
+        ))
+    })?;
+    let candidate = if program.is_absolute() {
+        program.to_path_buf()
+    } else {
+        workspace_root.join(program)
+    };
+    let real_prog = std::fs::canonicalize(&candidate).map_err(|err| {
+        AgentError::SpawnFailed(format!(
+            "cannot canonicalize ACP binary '{}': {err}",
+            program.display()
+        ))
+    })?;
+    if real_prog.starts_with(&real_ws) {
+        return Err(AgentError::SpawnFailed(format!(
+            "refusing to execute ACP binary '{}' located inside workspace '{}'",
+            program.display(),
+            workspace_root.display()
+        )));
+    }
+    Ok(real_prog)
+}
+
+impl AgentBackend for AcpBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Acp
+    }
+
+    fn run_turn<'a>(
+        &'a self,
+        req: BackendTurnRequest,
+        event_tx: mpsc::Sender<BackendEvent>,
+        on_permission: PermissionCallback,
+        on_spawn: Option<ChildPidCallback>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        Box::pin(async move {
+            let resolved =
+                resolve_cli(&self.config.command, &req.workspace_root).map_err(|err| {
+                    AgentError::SpawnFailed(format!(
+                        "failed to resolve ACP binary '{}': {err}",
+                        self.config.command.display()
+                    ))
+                })?;
+            let program = ensure_outside_workspace(&resolved, &req.workspace_root)?;
+
+            let mut cmd = Command::new(&program);
+            cmd.args(&self.config.args)
+                .current_dir(&req.workspace_root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            apply_scrubbed_env(&mut cmd);
+            for (k, v) in filter_acp_env(self.config.env.clone()) {
+                cmd.env(k, v);
+            }
+            #[cfg(windows)]
+            if program
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+            {
+                cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+            }
+
+            let mut managed = ManagedChild::spawn(&mut cmd).map_err(|err| {
+                AgentError::SpawnFailed(format!(
+                    "failed to spawn ACP binary '{}': {err}",
+                    program.display()
+                ))
+            })?;
+
+            // Register child PID immediately so it cannot invoke privileged commands (D18).
+            if let (Some(hook), Some(pid)) = (&on_spawn, managed.id()) {
+                hook(pid);
+            }
+
+            let stdin = managed
+                .child_mut()
+                .stdin
+                .take()
+                .ok_or_else(|| AgentError::SpawnFailed("ACP stdin pipe missing".to_string()))?;
+            let stdout =
+                managed.child_mut().stdout.take().ok_or_else(|| {
+                    AgentError::SpawnFailed("ACP stdout pipe missing".to_string())
+                })?;
+            let mut stderr_pipe = managed.child_mut().stderr.take();
+
+            let stderr_task = tokio::spawn(async move {
+                let mut buf = String::new();
+                if let Some(ref mut stderr) = stderr_pipe {
+                    let _ = stderr.read_to_string(&mut buf).await;
+                }
+                buf
+            });
+
+            let proto_res = run_acp_protocol(
+                BufReader::new(stdout),
+                stdin,
+                req,
+                event_tx,
+                on_permission,
+                self.config.permission_timeout,
+                cancel,
+            )
+            .await;
+
+            managed.kill_tree();
+            let _ = managed.wait().await;
+            let stderr_text = stderr_task.await.unwrap_or_default();
+
+            if let Err(err) = proto_res {
+                if matches!(err, AgentError::Protocol(_)) && !stderr_text.trim().is_empty() {
+                    return Err(AgentError::Protocol(format!(
+                        "{err} (stderr: {})",
+                        zeal_protocol::redact_secrets(stderr_text.trim())
+                    )));
+                }
+                return Err(err);
+            }
+            Ok(())
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcpStage {
+    Init,
+    Session,
+    Prompt,
+}
+
+/// Runs the bidirectional ACP v1 JSON-RPC 2.0 protocol over generic async streams.
+pub async fn run_acp_protocol<R, W>(
+    mut reader: R,
+    mut writer: W,
+    req: BackendTurnRequest,
+    event_tx: mpsc::Sender<BackendEvent>,
+    on_permission: PermissionCallback,
+    permission_timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<(), AgentError>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": {
+                "name": "zeal",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        }
+    });
+    write_jsonrpc(&mut writer, &init_req).await?;
+
+    let mut stage = AcpStage::Init;
+    let mut active_session_id: Option<String> = None;
+    let mut saw_completed = false;
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let read_res = tokio::select! {
+            () = cancel.cancelled() => {
+                if let Some(sid) = active_session_id.as_deref() {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        send_session_cancel(&mut writer, sid),
+                    ).await;
+                }
+                return Err(AgentError::Cancelled);
+            }
+            res = reader.read_line(&mut line) => res,
+        };
+
+        let bytes = read_res?;
+        if bytes == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let msg: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                warn!(error = %err, "ignoring malformed ACP JSON-RPC line");
+                continue;
+            }
+        };
+
+        let id = msg.get("id");
+        let method = msg.get("method").and_then(Value::as_str);
+
+        // Response to one of our requests (no `method`, has `id`).
+        if method.is_none()
+            && let Some(resp_id) = id
+        {
+            if let Some(err_obj) = msg.get("error") {
+                return Err(AgentError::Protocol(format!(
+                    "ACP RPC error on id {resp_id}: {err_obj}"
+                )));
+            }
+            let result = msg.get("result").unwrap_or(&Value::Null);
+            match (stage, resp_id.as_i64()) {
+                (AcpStage::Init, Some(1)) => {
+                    let supports_load = result
+                        .pointer("/agentCapabilities/loadSession")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let session_req = if supports_load
+                        && let Some(ext_id) =
+                            req.external_session_id.as_deref().filter(|s| !s.is_empty())
+                    {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "session/load",
+                            "params": {
+                                "sessionId": ext_id,
+                                "cwd": req.workspace_root.to_string_lossy(),
+                                "mcpServers": [],
+                            }
+                        })
+                    } else {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "session/new",
+                            "params": {
+                                "cwd": req.workspace_root.to_string_lossy(),
+                                "mcpServers": [],
+                            }
+                        })
+                    };
+                    write_jsonrpc(&mut writer, &session_req).await?;
+                    stage = AcpStage::Session;
+                }
+                (AcpStage::Session, Some(2)) => {
+                    let sid = result
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .or(req.external_session_id.as_deref())
+                        .ok_or_else(|| {
+                            AgentError::Protocol("ACP session response missing sessionId".into())
+                        })?
+                        .to_string();
+                    active_session_id = Some(sid.clone());
+                    if event_tx
+                        .send(BackendEvent::ExternalSessionId(sid.clone()))
+                        .await
+                        .is_err()
+                    {
+                        return Err(AgentError::Cancelled);
+                    }
+                    let prompt_req = json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "session/prompt",
+                        "params": {
+                            "sessionId": sid,
+                            "prompt": [{ "type": "text", "text": req.prompt }],
+                        }
+                    });
+                    write_jsonrpc(&mut writer, &prompt_req).await?;
+                    stage = AcpStage::Prompt;
+                }
+                (AcpStage::Prompt, Some(3)) => {
+                    if event_tx.send(BackendEvent::TurnCompleted).await.is_err() {
+                        return Err(AgentError::Cancelled);
+                    }
+                    saw_completed = true;
+                    break;
+                }
+                _ => {
+                    debug!(id = %resp_id, "ignoring unexpected ACP JSON-RPC response");
+                }
+            }
+            continue;
+        }
+
+        // Server-initiated request (has both `id` and `method`).
+        if let (Some(req_id), Some(m)) = (id, method) {
+            let params = msg.get("params").unwrap_or(&Value::Null);
+            if m != "session/request_permission" {
+                debug!(method = m, "rejecting unknown ACP server request");
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32601,
+                        "message": format!("unsupported client method '{m}'"),
+                    }
+                });
+                write_jsonrpc(&mut writer, &err_resp).await?;
+                continue;
+            }
+
+            let query = parse_permission_query(req_id, params);
+            let options = params
+                .get("options")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+
+            let reply_fut = on_permission(query);
+            let reply = tokio::select! {
+                () = cancel.cancelled() => {
+                    let cancelled = json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": { "outcome": { "outcome": "cancelled" } },
+                    });
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        write_jsonrpc(&mut writer, &cancelled),
+                    ).await;
+                    if let Some(sid) = active_session_id.as_deref() {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(250),
+                            send_session_cancel(&mut writer, sid),
+                        ).await;
+                    }
+                    return Err(AgentError::Cancelled);
+                }
+                timed = tokio::time::timeout(permission_timeout, reply_fut) => {
+                    match timed {
+                        Ok(reply) => reply,
+                        Err(_) => {
+                            let cancelled = json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": { "outcome": { "outcome": "cancelled" } },
+                            });
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(250),
+                                write_jsonrpc(&mut writer, &cancelled),
+                            ).await;
+                            if let Some(sid) = active_session_id.as_deref() {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(250),
+                                    send_session_cancel(&mut writer, sid),
+                                ).await;
+                            }
+                            return Err(AgentError::PermissionTimeout);
+                        }
+                    }
+                }
+            };
+
+            let outcome = select_permission_outcome(&reply, &options);
+            let response = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": { "outcome": outcome },
+            });
+            write_jsonrpc(&mut writer, &response).await?;
+            continue;
+        }
+
+        // Notification (has `method`, no `id`).
+        if let Some(m) = method {
+            if m == "session/update" {
+                let params = msg.get("params").unwrap_or(&Value::Null);
+                for ev in map_session_update(params) {
+                    if event_tx.send(ev).await.is_err() {
+                        return Err(AgentError::Cancelled);
+                    }
+                }
+            } else {
+                debug!(method = m, "ignoring unknown ACP notification");
+            }
+        }
+    }
+
+    let _ = writer.shutdown().await;
+    if !saw_completed {
+        return Err(AgentError::Protocol(
+            "ACP stream ended before session/prompt completed".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_tool_name(kind: &str) -> &'static str {
+    match kind {
+        "execute" => "Bash",
+        "edit" | "delete" | "move" => "Edit",
+        "read" => "Read",
+        "search" => "Grep",
+        _ => "External",
+    }
+}
+
+fn parse_permission_query(req_id: &Value, params: &Value) -> BackendPermissionQuery {
+    let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+    let kind = tool_call.get("kind").and_then(Value::as_str).unwrap_or("");
+    let tool_name = normalize_tool_name(kind).to_string();
+
+    let mut input = tool_call
+        .get("rawInput")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let loc_paths: Vec<String> = tool_call
+        .get("locations")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|loc| loc.get("path").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if !loc_paths.is_empty()
+        && let Some(obj) = input.as_object_mut()
+    {
+        let mut merged: Vec<String> = match obj.get("paths") {
+            Some(Value::Array(existing)) => existing
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            Some(Value::String(single)) => vec![single.clone()],
+            _ => Vec::new(),
+        };
+        for p in loc_paths {
+            if !merged.contains(&p) {
+                merged.push(p);
+            }
+        }
+        obj.insert(
+            "paths".to_string(),
+            Value::Array(merged.into_iter().map(Value::String).collect()),
+        );
+    }
+
+    BackendPermissionQuery {
+        request_id: req_id.to_string(),
+        tool_name,
+        input,
+    }
+}
+
+fn select_permission_outcome(reply: &BackendPermissionReply, options: &[Value]) -> Value {
+    let find_option = |preferred: &[&str]| -> Option<String> {
+        for kind in preferred {
+            if let Some(id) = options.iter().find_map(|opt| {
+                (opt.get("kind").and_then(Value::as_str) == Some(*kind))
+                    .then(|| opt.get("optionId").and_then(Value::as_str))
+                    .flatten()
+            }) {
+                return Some(id.to_string());
+            }
+        }
+        None
+    };
+
+    let chosen = match reply {
+        BackendPermissionReply::Allow { .. } => find_option(&["allow_once", "allow_always"]),
+        BackendPermissionReply::Deny { .. } => find_option(&["reject_once", "reject_always"]),
+    };
+
+    match chosen {
+        Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
+        None => json!({ "outcome": "cancelled" }),
+    }
+}
+
+fn map_session_update(params: &Value) -> Vec<BackendEvent> {
+    let Some(update) = params.get("update") else {
+        return Vec::new();
+    };
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match kind {
+        "agent_message_chunk" => update
+            .pointer("/content/text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![BackendEvent::TokenDelta(s.to_string())])
+            .unwrap_or_default(),
+        "agent_thought_chunk" => update
+            .pointer("/content/text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![BackendEvent::ThinkingDelta(s.to_string())])
+            .unwrap_or_default(),
+        "tool_call" => {
+            let call_id = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let raw_kind = update.get("kind").and_then(Value::as_str).unwrap_or("");
+            let tool_name = normalize_tool_name(raw_kind).to_string();
+            let summary = update
+                .pointer("/rawInput/command")
+                .or_else(|| update.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            vec![BackendEvent::ToolCallStarted {
+                call_id,
+                tool_name,
+                input_summary: truncate_chars(summary, 120),
+            }]
+        }
+        "tool_call_update" => {
+            let call_id = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let status = update.get("status").and_then(Value::as_str).unwrap_or("");
+            let text = update
+                .get("content")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter().find_map(|item| {
+                        item.pointer("/content/text")
+                            .or_else(|| item.get("text"))
+                            .and_then(Value::as_str)
+                    })
+                })
+                .unwrap_or_default();
+
+            let mut events = Vec::new();
+            if !text.is_empty() && !matches!(status, "completed" | "failed") {
+                events.push(BackendEvent::ToolCallOutput {
+                    call_id: call_id.clone(),
+                    chunk: truncate_chars(text, 240),
+                    is_error: false,
+                });
+            }
+            if matches!(status, "completed" | "failed") {
+                events.push(BackendEvent::ToolCallCompleted {
+                    call_id,
+                    is_error: status == "failed",
+                    summary: truncate_chars(text, 120),
+                });
+            }
+            events
+        }
+        other => {
+            debug!(update = other, "ignoring unknown ACP session/update");
+            Vec::new()
+        }
+    }
+}
+
+async fn send_session_cancel<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    session_id: &str,
+) -> Result<(), AgentError> {
+    write_jsonrpc(
+        writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": { "sessionId": session_id },
+        }),
+    )
+    .await
+}
+
+async fn write_jsonrpc<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    value: &Value,
+) -> Result<(), AgentError> {
+    let mut encoded = serde_json::to_string(value)
+        .map_err(|err| AgentError::Protocol(format!("failed to encode ACP JSON-RPC: {err}")))?;
+    encoded.push('\n');
+    writer.write_all(encoded.as_bytes()).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let redacted = zeal_protocol::redact_secrets(s);
+    let first_line = redacted.lines().next().unwrap_or("");
+    let mut iter = first_line.chars();
+    let collected: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{collected}...")
+    } else {
+        collected
+    }
+}

@@ -9,7 +9,7 @@ pub use redact::{StreamRedactor, redact_secrets};
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Kind of client connecting to `zeal-daemon`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +65,7 @@ pub enum BackendKind {
     #[default]
     Claude,
     Codex,
+    Acp,
     Echo,
 }
 
@@ -76,6 +77,7 @@ impl BackendKind {
             Self::Native => "native",
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Acp => "acp",
             Self::Echo => "echo",
         }
     }
@@ -129,6 +131,8 @@ pub struct SessionSummary {
     pub autonomy_mode: AutonomyMode,
     pub active_backend: BackendKind,
     pub model: Option<String>,
+    #[serde(default)]
+    pub acp_agent: Option<String>,
     pub created_at: i64,
 }
 
@@ -216,6 +220,81 @@ impl HookStage {
     }
 }
 
+/// Checkout isolation mode for a session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckoutMode {
+    #[default]
+    Local,
+    Worktree,
+}
+
+/// Lifecycle status of a managed Git worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeStatus {
+    Active,
+    Merged,
+    Discarded,
+}
+
+/// Metadata summary for a managed Git worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeSummary {
+    pub id: String,
+    pub session_id: String,
+    pub path: String,
+    pub branch: String,
+    pub base_oid: String,
+    pub changed_files: u32,
+    pub status: WorktreeStatus,
+    pub created_at: i64,
+}
+
+/// Kind of line inside a unified diff hunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffLineKind {
+    Context,
+    Add,
+    Remove,
+}
+
+/// One line inside a [`DiffHunk`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    pub content: String,
+}
+
+/// One selectable diff hunk inside a [`FileDiff`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffHunk {
+    pub id: String,
+    pub old_start: usize,
+    pub old_lines: usize,
+    pub new_start: usize,
+    pub new_lines: usize,
+    pub lines: Vec<DiffLine>,
+}
+
+/// Change kind for a file in a worktree diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileDiffStatus {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// Structured diff for a single file inside a worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDiff {
+    pub path: String,
+    pub status: FileDiffStatus,
+    pub hunks: Vec<DiffHunk>,
+}
+
 /// Commands sent from a client (TUI, GUI, CLI, or test harness) to `zeal-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -229,6 +308,8 @@ pub enum ClientCommand {
         model: Option<String>,
         #[serde(default)]
         autonomy_mode: Option<AutonomyMode>,
+        #[serde(default)]
+        acp_agent: Option<String>,
     },
     ListSessions,
     SubscribeSession {
@@ -259,6 +340,28 @@ pub enum ClientCommand {
         session_id: String,
         backend: BackendKind,
         model: Option<String>,
+        #[serde(default)]
+        acp_agent: Option<String>,
+    },
+    CreateWorktree {
+        session_id: String,
+        #[serde(default)]
+        label: Option<String>,
+    },
+    ListWorktrees {
+        session_id: String,
+    },
+    GetWorktreeDiff {
+        worktree_id: String,
+    },
+    ApplyWorktreeHunks {
+        worktree_id: String,
+        selected_hunk_ids: Vec<String>,
+    },
+    RemoveWorktree {
+        worktree_id: String,
+        #[serde(default)]
+        force: bool,
     },
     /// Reports the trust state and file contents of a workspace.
     GetWorkspaceTrust {
@@ -302,6 +405,8 @@ impl ClientCommand {
                 | Self::TrustWorkspace { .. }
                 | Self::RevokeWorkspaceTrust { .. }
                 | Self::RestoreCheckpoint { .. }
+                | Self::ApplyWorktreeHunks { .. }
+                | Self::RemoveWorktree { .. }
                 | Self::UpdateSettings { .. }
         )
     }
@@ -328,6 +433,8 @@ pub enum ServerEvent {
         autonomy_mode: AutonomyMode,
         active_backend: BackendKind,
         model: Option<String>,
+        #[serde(default)]
+        acp_agent: Option<String>,
     },
     SessionList {
         sessions: Vec<SessionSummary>,
@@ -434,6 +541,21 @@ pub enum ServerEvent {
         max_attempts: u32,
         feedback: String,
     },
+    WorktreeStatusChanged {
+        worktree: WorktreeSummary,
+    },
+    WorktreeList {
+        worktrees: Vec<WorktreeSummary>,
+    },
+    DiffUpdated {
+        worktree_id: String,
+        files: Vec<FileDiff>,
+    },
+    WorktreeMerged {
+        worktree_id: String,
+        applied_files: Vec<String>,
+        applied_hunks: usize,
+    },
 }
 
 #[cfg(test)]
@@ -442,7 +564,7 @@ mod tests {
 
     #[test]
     fn protocol_version_is_nonzero() {
-        assert_eq!(PROTOCOL_VERSION, 4);
+        assert_eq!(PROTOCOL_VERSION, 5);
     }
 
     #[test]

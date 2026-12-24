@@ -47,10 +47,34 @@ pub fn resolve_cli(binary: &Path, workspace_root: &Path) -> io::Result<PathBuf> 
     #[cfg(windows)]
     return resolve_cli_in(binary, workspace_root, std::env::var_os("PATH").as_deref());
     #[cfg(not(windows))]
-    {
-        let _ = workspace_root;
-        Ok(binary.to_path_buf())
+    return resolve_cli_unix(binary, workspace_root, std::env::var_os("PATH").as_deref());
+}
+
+#[cfg(not(windows))]
+fn resolve_cli_unix(
+    binary: &Path,
+    workspace_root: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> io::Result<PathBuf> {
+    if binary.components().count() != 1 {
+        return Ok(binary.to_path_buf());
     }
+    let workspace = std::fs::canonicalize(workspace_root).ok();
+    std::env::split_paths(path_var.unwrap_or_default())
+        .filter(|dir| dir.is_absolute())
+        .filter(|dir| match (&workspace, std::fs::canonicalize(dir)) {
+            (Some(workspace), Ok(real)) => !real.starts_with(workspace),
+            (None, Ok(_)) => true,
+            (_, Err(_)) => false,
+        })
+        .map(|dir| dir.join(binary))
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "program not found on PATH outside the workspace",
+            )
+        })
 }
 
 /// Finds the program for `binary`, never inside `workspace_root`, on every platform.

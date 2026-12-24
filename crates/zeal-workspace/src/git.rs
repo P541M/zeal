@@ -25,6 +25,58 @@ impl GitBinary {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Runs a git command against a normal repository directory with `GIT_*` / `ZEAL_*`
+    /// variables scrubbed, repository hooks disabled, and interactive prompts off.
+    pub(crate) fn run_in_repo<I, S>(&self, cwd: &Path, args: I) -> Result<Vec<u8>, WorkspaceError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().into()).collect();
+        let name = args
+            .first()
+            .map(|a| a.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let fail = |detail: String| WorkspaceError::Git {
+            command: name.clone(),
+            detail,
+        };
+
+        let mut cmd = Command::new(&self.path);
+        cmd.env_clear().envs(isolated_base_env());
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("LC_ALL", "C");
+        let hooks_null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        for setting in [
+            "core.longpaths=true",
+            "core.fsmonitor=false",
+            "gc.auto=0",
+            &format!("core.hooksPath={hooks_null}"),
+        ] {
+            cmd.arg("-c").arg(setting);
+        }
+        cmd.args(&args)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let output = run_with_timeout(&mut cmd, None, GIT_TIMEOUT).map_err(&fail)?;
+        if !output.status.success() {
+            let text = format_git_stderr(&output.stderr);
+            return Err(fail(format!("{}: {text}", output.status)));
+        }
+        Ok(output.stdout)
+    }
 }
 
 /// Locates `git`, either at the absolute path `configured` or on `PATH`.

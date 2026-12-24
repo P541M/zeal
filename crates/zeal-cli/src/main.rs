@@ -5,13 +5,15 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
-use zeal_agents::{ClaudeCodeConfig, CodexConfig};
+use zeal_agents::{
+    AcpServerHandler, AcpServerUpdate, ClaudeCodeConfig, CodexConfig, run_acp_server,
+};
 use zeal_core::{BackendRegistry, CoreEngine, EventStore, InProcessClient, ZealConfig, ZealPaths};
 use zeal_daemon::{DaemonClient, DaemonServer};
 use zeal_llm::{KeyringSecretStore, SecretStore, SecretString};
 use zeal_protocol::{
-    AutonomyMode, BackendKind, ClientCommand, ClientKind, LlmProviderKind, ServerEvent,
-    WorkspaceRef, WorkspaceTrustState,
+    AutonomyMode, BackendKind, ClientCommand, ClientKind, DiffLineKind, FileDiffStatus,
+    LlmProviderKind, ServerEvent, WorkspaceRef, WorkspaceTrustState,
 };
 use zeal_tui::{ClientConnection, TrustReview, TuiLaunchOptions, escape_untrusted, run_tui};
 
@@ -21,6 +23,7 @@ enum BackendArg {
     Native,
     Claude,
     Codex,
+    Acp,
     Echo,
 }
 
@@ -30,6 +33,7 @@ impl From<BackendArg> for BackendKind {
             BackendArg::Native => Self::Native,
             BackendArg::Claude => Self::Claude,
             BackendArg::Codex => Self::Codex,
+            BackendArg::Acp => Self::Acp,
             BackendArg::Echo => Self::Echo,
         }
     }
@@ -91,6 +95,10 @@ struct Cli {
     #[arg(long, global = true, value_name = "NAME")]
     model: Option<String>,
 
+    /// ACP agent preset or configured custom agent name (e.g. agy, gemini, opencode).
+    #[arg(long, global = true, value_name = "AGENT")]
+    acp_agent: Option<String>,
+
     /// Autonomy mode for newly created sessions.
     #[arg(long, global = true, value_enum)]
     mode: Option<ModeArg>,
@@ -129,6 +137,47 @@ enum Commands {
     Auth {
         #[command(subcommand)]
         action: AuthAction,
+    },
+    /// Serve Zeal over ACP v1 JSON-RPC 2.0 stdio (pure JSON-RPC on stdout, logs on stderr).
+    /// Note: tool permission requests currently fail closed (denied) until client elicitation is wired.
+    AcpServe,
+    /// Manage isolated Smart Git worktrees and hunk-by-hunk diffs.
+    Worktree {
+        #[command(subcommand)]
+        action: WorktreeAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WorktreeAction {
+    /// Create a new isolated worktree for a session.
+    Create {
+        /// Optional human-readable label prefix for the worktree ID.
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// List worktrees associated with a session.
+    Ls,
+    /// Show the hunk diff of a worktree against its base commit.
+    Diff {
+        /// Worktree ID to inspect.
+        worktree_id: String,
+    },
+    /// Merge selected hunks (or all hunks if none specified) into the primary checkout.
+    Merge {
+        /// Worktree ID to merge from.
+        worktree_id: String,
+        /// Specific hunk IDs to apply; defaults to all hunks when omitted.
+        #[arg(long = "hunk")]
+        hunks: Vec<String>,
+    },
+    /// Remove a managed worktree and delete its branch.
+    Rm {
+        /// Worktree ID to remove.
+        worktree_id: String,
+        /// Force removal even if the worktree has uncommitted edits.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -357,6 +406,7 @@ struct SessionTarget {
     workspace_root: String,
     backend: Option<BackendKind>,
     model: Option<String>,
+    acp_agent: Option<String>,
     autonomy_mode: Option<AutonomyMode>,
 }
 
@@ -398,6 +448,7 @@ async fn attach_or_create_session(
                 backend: target.backend,
                 model: target.model,
                 autonomy_mode: target.autonomy_mode,
+                acp_agent: target.acp_agent,
             })
             .await?;
 
@@ -689,6 +740,461 @@ async fn run_send(
     Ok(())
 }
 
+type SessionEventRx =
+    Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<zeal_protocol::EventEnvelope>>>;
+type SessionRxMap = Arc<tokio::sync::Mutex<std::collections::HashMap<String, SessionEventRx>>>;
+type SessionTxMap = Arc<
+    tokio::sync::Mutex<
+        std::collections::HashMap<String, tokio::sync::mpsc::Sender<zeal_protocol::EventEnvelope>>,
+    >,
+>;
+type CreateWaiterSlot =
+    Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<(String, u64), String>>>>>;
+
+struct ZealAcpHandler {
+    cmd_tx: tokio::sync::mpsc::Sender<ClientCommand>,
+    sessions: SessionRxMap,
+    create_waiter: CreateWaiterSlot,
+    create_lock: tokio::sync::Mutex<()>,
+    backend: Option<BackendKind>,
+    model: Option<String>,
+    acp_agent: Option<String>,
+    autonomy_mode: Option<AutonomyMode>,
+}
+
+impl ZealAcpHandler {
+    fn spawn(
+        mut conn: ClientConnection,
+        backend: Option<BackendKind>,
+        model: Option<String>,
+        acp_agent: Option<String>,
+        autonomy_mode: Option<AutonomyMode>,
+    ) -> Arc<Self> {
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<ClientCommand>(256);
+        let session_txs: SessionTxMap =
+            Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+        let sessions: SessionRxMap =
+            Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+        let create_waiter: CreateWaiterSlot = Arc::new(tokio::sync::Mutex::new(None));
+
+        let tx_map = Arc::clone(&session_txs);
+        let waiter_slot = Arc::clone(&create_waiter);
+        let sessions_ref = Arc::clone(&sessions);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    maybe_cmd = cmd_rx.recv() => {
+                        let Some(cmd) = maybe_cmd else {
+                            break;
+                        };
+                        if conn.send_command(cmd).await.is_err() {
+                            break;
+                        }
+                    }
+                    recv = conn.recv_event() => {
+                        let Ok(Some(env)) = recv else {
+                            if let Some(tx) = waiter_slot.lock().await.take() {
+                                let _ = tx.send(Err("connection closed".to_string()));
+                            }
+                            break;
+                        };
+                        match &env.event {
+                            ServerEvent::SessionCreated { session_id, .. } => {
+                                let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(256);
+                                tx_map.lock().await.insert(session_id.clone(), ev_tx);
+                                sessions_ref
+                                    .lock()
+                                    .await
+                                    .insert(session_id.clone(), Arc::new(tokio::sync::Mutex::new(ev_rx)));
+                                if let Some(tx) = waiter_slot.lock().await.take() {
+                                    let _ = tx.send(Ok((session_id.clone(), env.seq)));
+                                }
+                            }
+                            ServerEvent::CommandRejected { reason } if env.session_id.is_empty() => {
+                                if let Some(tx) = waiter_slot.lock().await.take() {
+                                    let _ = tx.send(Err(reason.clone()));
+                                }
+                            }
+                            _ => {
+                                if let Some(ev_tx) = tx_map.lock().await.get(&env.session_id).cloned() {
+                                    let _ = ev_tx.send(env).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Arc::new(Self {
+            cmd_tx,
+            sessions,
+            create_waiter,
+            create_lock: tokio::sync::Mutex::new(()),
+            backend,
+            model,
+            acp_agent,
+            autonomy_mode,
+        })
+    }
+}
+
+impl AcpServerHandler for ZealAcpHandler {
+    fn new_session<'a>(
+        &'a self,
+        cwd: String,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String, zeal_agents::AgentError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let _serial = self.create_lock.lock().await;
+            let resolved_cwd = if cwd.trim().is_empty() || cwd == "." {
+                current_workspace_root()
+                    .map_err(|e| zeal_agents::AgentError::Protocol(e.to_string()))?
+            } else {
+                cwd
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            *self.create_waiter.lock().await = Some(tx);
+            self.cmd_tx
+                .send(ClientCommand::CreateSession {
+                    workspace_root: resolved_cwd,
+                    title: None,
+                    backend: self.backend,
+                    model: self.model.clone(),
+                    acp_agent: self.acp_agent.clone(),
+                    autonomy_mode: self.autonomy_mode,
+                })
+                .await
+                .map_err(|_| zeal_agents::AgentError::Protocol("connection closed".to_string()))?;
+
+            let (session_id, created_seq) = rx
+                .await
+                .map_err(|_| zeal_agents::AgentError::Protocol("connection closed".to_string()))?
+                .map_err(zeal_agents::AgentError::Protocol)?;
+
+            self.cmd_tx
+                .send(ClientCommand::SubscribeSession {
+                    session_id: session_id.clone(),
+                    last_seen_seq: created_seq,
+                })
+                .await
+                .map_err(|_| zeal_agents::AgentError::Protocol("connection closed".to_string()))?;
+
+            let rx_arc = self
+                .sessions
+                .lock()
+                .await
+                .get(&session_id)
+                .cloned()
+                .ok_or_else(|| {
+                    zeal_agents::AgentError::Protocol("session channel missing".to_string())
+                })?;
+            let mut ev_rx = rx_arc.lock().await;
+            while let Some(env) = ev_rx.recv().await {
+                match env.event {
+                    ServerEvent::ReplayComplete { .. } => return Ok(session_id),
+                    ServerEvent::CommandRejected { reason } => {
+                        return Err(zeal_agents::AgentError::Protocol(reason));
+                    }
+                    _ => {}
+                }
+            }
+            Err(zeal_agents::AgentError::Protocol(
+                "connection closed while subscribing".to_string(),
+            ))
+        })
+    }
+
+    fn prompt<'a>(
+        &'a self,
+        session_id: String,
+        prompt: String,
+        update_tx: tokio::sync::mpsc::Sender<AcpServerUpdate>,
+        cancel: CancellationToken,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String, zeal_agents::AgentError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let rx_arc = self
+                .sessions
+                .lock()
+                .await
+                .get(&session_id)
+                .cloned()
+                .ok_or_else(|| {
+                    zeal_agents::AgentError::Protocol(format!("unknown session '{session_id}'"))
+                })?;
+            let mut ev_rx = rx_arc.lock().await;
+
+            self.cmd_tx
+                .send(ClientCommand::SendMessage {
+                    session_id: session_id.clone(),
+                    content: prompt,
+                })
+                .await
+                .map_err(|_| zeal_agents::AgentError::Protocol("connection closed".to_string()))?;
+
+            let mut saw_activity = false;
+            let mut saw_error: Option<String> = None;
+
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => {
+                        let _ = self.cmd_tx.send(ClientCommand::CancelTurn { session_id }).await;
+                        return Ok("cancelled".to_string());
+                    }
+                    maybe_env = ev_rx.recv() => {
+                        let Some(env) = maybe_env else {
+                            return Err(zeal_agents::AgentError::Protocol("connection closed".to_string()));
+                        };
+                        match env.event {
+                            ServerEvent::AgentStateChanged { state } if state == "streaming" => {
+                                saw_activity = true;
+                            }
+                            ServerEvent::TokenDelta { text } => {
+                                saw_activity = true;
+                                let _ = update_tx.send(AcpServerUpdate::AgentMessageChunk(text)).await;
+                            }
+                            ServerEvent::ThinkingDelta { text } => {
+                                saw_activity = true;
+                                let _ = update_tx.send(AcpServerUpdate::AgentThoughtChunk(text)).await;
+                            }
+                            ServerEvent::ToolCallStarted { call_id, tool_name, input_summary } => {
+                                saw_activity = true;
+                                let _ = update_tx.send(AcpServerUpdate::ToolCall {
+                                    call_id,
+                                    title: format!("{tool_name} {input_summary}"),
+                                    kind: tool_name.to_ascii_lowercase(),
+                                }).await;
+                            }
+                            ServerEvent::ToolCallCompleted { call_id, is_error, summary } => {
+                                saw_activity = true;
+                                let _ = update_tx.send(AcpServerUpdate::ToolCallUpdate {
+                                    call_id,
+                                    status: if is_error { "failed" } else { "completed" }.to_string(),
+                                    text: Some(summary),
+                                }).await;
+                            }
+                            ServerEvent::PermissionRequested { request_id, .. } => {
+                                let _ = self.cmd_tx.send(ClientCommand::DenyPermission {
+                                    request_id,
+                                    reason: Some("acp-serve fails closed on permission requests".to_string()),
+                                }).await;
+                            }
+                            ServerEvent::TurnCompleted => {
+                                saw_activity = true;
+                            }
+                            ServerEvent::AgentStateChanged { state } if state == "idle" && saw_activity => {
+                                return match saw_error {
+                                    Some(err) => Err(zeal_agents::AgentError::Protocol(err)),
+                                    None => Ok("end_turn".to_string()),
+                                };
+                            }
+                            ServerEvent::Error { message } => {
+                                saw_activity = true;
+                                saw_error = Some(message);
+                            }
+                            ServerEvent::CommandRejected { reason } => {
+                                return Err(zeal_agents::AgentError::Protocol(reason));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn cancel<'a>(
+        &'a self,
+        session_id: String,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), zeal_agents::AgentError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let _ = self
+                .cmd_tx
+                .send(ClientCommand::CancelTurn { session_id })
+                .await;
+            Ok(())
+        })
+    }
+}
+
+async fn run_worktree_cmd(
+    mut conn: ClientConnection,
+    session: Option<String>,
+    action: WorktreeAction,
+) -> Result<()> {
+    match action {
+        WorktreeAction::Create { label } => {
+            let session_id = session.context("`zeal worktree create` requires --session <ID>")?;
+            conn.send_command(ClientCommand::CreateWorktree { session_id, label })
+                .await?;
+            loop {
+                match conn.recv_event().await? {
+                    Some(env) => match env.event {
+                        ServerEvent::WorktreeStatusChanged { worktree } => {
+                            println!("id: {}", worktree.id);
+                            println!("branch: {}", worktree.branch);
+                            println!("path: {}", worktree.path);
+                            return Ok(());
+                        }
+                        ServerEvent::CommandRejected { reason } => {
+                            bail!("command rejected: {reason}");
+                        }
+                        _ => {}
+                    },
+                    None => bail!("connection closed before worktree was created"),
+                }
+            }
+        }
+        WorktreeAction::Ls => {
+            let session_id = session.context("`zeal worktree ls` requires --session <ID>")?;
+            conn.send_command(ClientCommand::ListWorktrees { session_id })
+                .await?;
+            loop {
+                match conn.recv_event().await? {
+                    Some(env) => match env.event {
+                        ServerEvent::WorktreeList { worktrees } => {
+                            for wt in worktrees {
+                                println!(
+                                    "{}\t{:?}\t{}\tchanged={}\t{}",
+                                    wt.id, wt.status, wt.branch, wt.changed_files, wt.path
+                                );
+                            }
+                            return Ok(());
+                        }
+                        ServerEvent::CommandRejected { reason } => {
+                            bail!("command rejected: {reason}");
+                        }
+                        _ => {}
+                    },
+                    None => bail!("connection closed before worktree list arrived"),
+                }
+            }
+        }
+        WorktreeAction::Diff { worktree_id } => {
+            conn.send_command(ClientCommand::GetWorktreeDiff { worktree_id })
+                .await?;
+            loop {
+                match conn.recv_event().await? {
+                    Some(env) => match env.event {
+                        ServerEvent::DiffUpdated { files, .. } => {
+                            for file in files {
+                                let tag = match file.status {
+                                    FileDiffStatus::Added => "A",
+                                    FileDiffStatus::Modified => "M",
+                                    FileDiffStatus::Deleted => "D",
+                                };
+                                println!("[{tag}] {}", file.path);
+                                for hunk in file.hunks {
+                                    println!(
+                                        "@@ -{},{} +{},{} @@ ({})",
+                                        hunk.old_start,
+                                        hunk.old_lines,
+                                        hunk.new_start,
+                                        hunk.new_lines,
+                                        hunk.id
+                                    );
+                                    for line in hunk.lines {
+                                        let prefix = match line.kind {
+                                            DiffLineKind::Context => " ",
+                                            DiffLineKind::Add => "+",
+                                            DiffLineKind::Remove => "-",
+                                        };
+                                        println!("{prefix}{}", line.content);
+                                    }
+                                }
+                            }
+                            return Ok(());
+                        }
+                        ServerEvent::CommandRejected { reason } => {
+                            bail!("command rejected: {reason}");
+                        }
+                        _ => {}
+                    },
+                    None => bail!("connection closed before diff arrived"),
+                }
+            }
+        }
+        WorktreeAction::Merge { worktree_id, hunks } => {
+            let selected_hunk_ids = if hunks.is_empty() {
+                conn.send_command(ClientCommand::GetWorktreeDiff {
+                    worktree_id: worktree_id.clone(),
+                })
+                .await?;
+                loop {
+                    match conn.recv_event().await? {
+                        Some(env) => match env.event {
+                            ServerEvent::DiffUpdated { files, .. } => {
+                                break files
+                                    .into_iter()
+                                    .flat_map(|f| f.hunks.into_iter().map(|h| h.id))
+                                    .collect();
+                            }
+                            ServerEvent::CommandRejected { reason } => {
+                                bail!("command rejected: {reason}");
+                            }
+                            _ => {}
+                        },
+                        None => bail!("connection closed before diff arrived"),
+                    }
+                }
+            } else {
+                hunks
+            };
+            conn.send_command(ClientCommand::ApplyWorktreeHunks {
+                worktree_id,
+                selected_hunk_ids,
+            })
+            .await?;
+            loop {
+                match conn.recv_event().await? {
+                    Some(env) => match env.event {
+                        ServerEvent::WorktreeMerged {
+                            applied_files,
+                            applied_hunks,
+                            ..
+                        } => {
+                            println!(
+                                "merged {applied_hunks} hunk(s) across {}",
+                                applied_files.join(", ")
+                            );
+                            return Ok(());
+                        }
+                        ServerEvent::CommandRejected { reason } => {
+                            bail!("command rejected: {reason}");
+                        }
+                        _ => {}
+                    },
+                    None => bail!("connection closed before merge completed"),
+                }
+            }
+        }
+        WorktreeAction::Rm { worktree_id, force } => {
+            conn.send_command(ClientCommand::RemoveWorktree { worktree_id, force })
+                .await?;
+            loop {
+                match conn.recv_event().await? {
+                    Some(env) => match env.event {
+                        ServerEvent::WorktreeStatusChanged { worktree } => {
+                            println!("removed {} ({:?})", worktree.id, worktree.status);
+                            return Ok(());
+                        }
+                        ServerEvent::CommandRejected { reason } => {
+                            bail!("command rejected: {reason}");
+                        }
+                        _ => {}
+                    },
+                    None => bail!("connection closed before remove completed"),
+                }
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -712,6 +1218,7 @@ async fn main() -> Result<()> {
                     workspace_root,
                     backend,
                     model: cli.model,
+                    acp_agent: cli.acp_agent,
                     autonomy_mode,
                 },
                 json,
@@ -729,6 +1236,7 @@ async fn main() -> Result<()> {
                     workspace_root,
                     backend,
                     model: cli.model,
+                    acp_agent: cli.acp_agent,
                     autonomy_mode,
                 },
                 message,
@@ -744,6 +1252,21 @@ async fn main() -> Result<()> {
             run_trust(conn, action).await
         }
         Some(Commands::Auth { action }) => run_auth(action),
+        Some(Commands::AcpServe) => {
+            let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Cli).await?;
+            let handler =
+                ZealAcpHandler::spawn(conn, backend, cli.model, cli.acp_agent, autonomy_mode);
+            let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+            let stdout = tokio::io::stdout();
+            run_acp_server(stdin, stdout, handler)
+                .await
+                .context("ACP server failed")?;
+            Ok(())
+        }
+        Some(Commands::Worktree { action }) => {
+            let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Cli).await?;
+            run_worktree_cmd(conn, cli.session, action).await
+        }
         None => {
             let workspace_root = current_workspace_root()?;
             let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Tui).await?;
@@ -754,6 +1277,7 @@ async fn main() -> Result<()> {
                     workspace_root,
                     backend,
                     model: cli.model,
+                    acp_agent: cli.acp_agent,
                     autonomy_mode,
                 },
             )

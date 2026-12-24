@@ -1,12 +1,12 @@
 //! Workspace Trust: hash-pinned activation of repo-local configuration (D19).
 
 use crate::CoreError;
-use crate::config::{LspServerConfig, validate_lsp_server};
+use crate::config::{AcpAgentEntry, LspServerConfig, validate_lsp_server};
 use crate::hooks::{HookSet, HookSource};
 use crate::permissions::{PolicyOverlay, redact_secrets, strip_windows_verbatim_prefix};
 use crate::store::EventStore;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, Metadata};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -46,6 +46,8 @@ pub struct ProjectPolicy {
     pub overlay: PolicyOverlay,
     pub hooks: HookSet,
     pub lsp: ProjectLsp,
+    /// Custom ACP binaries declared in `.zeal/config.toml` (only populated when trusted).
+    pub acp_agents: HashMap<String, AcpAgentEntry>,
 }
 
 /// Result of evaluating a workspace's project configuration once.
@@ -219,6 +221,7 @@ impl WorkspaceTrust {
             overlay: PolicyOverlay::read_only(),
             hooks: HookSet::default(),
             lsp: ProjectLsp::default(),
+            acp_agents: HashMap::new(),
         };
     }
 }
@@ -690,13 +693,13 @@ impl Bundle {
 
     fn parse(&self) -> Result<(ProjectPolicy, Vec<String>), String> {
         let mut notices = Vec::new();
-        let (overlay, lsp) = match self.get(".zeal/config.toml") {
+        let (overlay, lsp, acp_agents) = match self.get(".zeal/config.toml") {
             Some(text) => {
                 let raw: RawProjectConfig =
                     toml::from_str(text).map_err(|err| format!(".zeal/config.toml: {err}"))?;
                 for key in raw.other.keys() {
                     notices.push(format!(
-                        ".zeal/config.toml: [{key}] is ignored; projects can only configure [permissions] and [lsp]"
+                        ".zeal/config.toml: [{key}] is ignored; projects can only configure [permissions], [lsp], and [acp]"
                     ));
                 }
                 for (name, server) in &raw.lsp.servers {
@@ -717,9 +720,13 @@ impl Bundle {
                             .to_string(),
                     );
                 }
-                (raw.permissions.into_overlay(), raw.lsp)
+                (raw.permissions.into_overlay(), raw.lsp, raw.acp.agents)
             }
-            None => (PolicyOverlay::default(), ProjectLsp::default()),
+            None => (
+                PolicyOverlay::default(),
+                ProjectLsp::default(),
+                HashMap::new(),
+            ),
         };
         let hooks = match self.get(".zeal/hooks.toml") {
             Some(text) => HookSet::parse(text, HookSource::Project)
@@ -731,6 +738,7 @@ impl Bundle {
                 overlay,
                 hooks,
                 lsp,
+                acp_agents,
             },
             notices,
         ))
@@ -739,9 +747,16 @@ impl Bundle {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+struct RawProjectAcp {
+    agents: HashMap<String, AcpAgentEntry>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct RawProjectConfig {
     permissions: RawProjectPermissions,
     lsp: ProjectLsp,
+    acp: RawProjectAcp,
     #[serde(flatten)]
     other: toml::Table,
 }

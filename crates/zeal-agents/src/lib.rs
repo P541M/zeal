@@ -1,11 +1,15 @@
 //! Unified agent backend trait and external CLI adapters for Zeal.
 
+pub mod acp;
+pub mod acp_server;
 pub mod claude;
 pub mod codex;
 pub mod echo;
 
 pub use zeal_process as process;
 
+pub use acp::{AcpAgentConfig, AcpBackend, builtin_acp_presets};
+pub use acp_server::{AcpServerHandler, AcpServerUpdate, run_acp_server};
 pub use claude::{ClaudeCodeBackend, ClaudeCodeConfig};
 pub use codex::{CodexBackend, CodexConfig};
 pub use echo::EchoBackend;

@@ -1,6 +1,6 @@
 use crate::CoreError;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use zeal_protocol::AutonomyMode;
@@ -124,6 +124,34 @@ pub struct CodexSettings {
     pub binary: Option<String>,
     /// Extra CLI arguments appended after `app-server`.
     pub extra_args: Vec<String>,
+}
+
+/// Configuration for one custom ACP agent executable (`[acp.agents.<name>]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AcpAgentEntry {
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: HashMap<String, String>,
+}
+
+/// Generic ACP adapter settings (`[acp]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AcpSettings {
+    /// Default ACP agent name when `--acp-agent` is omitted.
+    pub default_agent: String,
+    /// Named custom ACP agent definitions.
+    pub agents: HashMap<String, AcpAgentEntry>,
+}
+
+impl Default for AcpSettings {
+    fn default() -> Self {
+        Self {
+            default_agent: "agy".to_string(),
+            agents: HashMap::new(),
+        }
+    }
 }
 
 /// Shadow Git checkpoint configuration (`[checkpoints]`, global config only).
@@ -253,6 +281,7 @@ pub struct ZealConfig {
     pub permissions: PermissionsConfig,
     pub llm: LlmConfig,
     pub codex: CodexSettings,
+    pub acp: AcpSettings,
     pub checkpoints: CheckpointConfig,
     pub repo_map: RepoMapConfig,
     pub lsp: LspConfig,

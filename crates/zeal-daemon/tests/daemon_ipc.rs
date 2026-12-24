@@ -86,6 +86,7 @@ async fn two_clients_mirror_live_echo_session_in_lockstep() {
             backend: None,
             model: None,
             autonomy_mode: None,
+            acp_agent: None,
         })
         .await
         .expect("create session");
@@ -182,6 +183,7 @@ async fn late_client_replays_missed_events_and_joins_live() {
             backend: None,
             model: None,
             autonomy_mode: None,
+            acp_agent: None,
         })
         .await
         .expect("create session");
@@ -352,6 +354,7 @@ async fn rejects_privileged_command_from_registered_child_descendant() {
             backend: None,
             model: None,
             autonomy_mode: None,
+            acp_agent: None,
         })
         .await
         .expect("create session");
@@ -506,6 +509,7 @@ async fn recv_event_is_cancel_safe_across_timeout_and_select() {
             backend: None,
             model: None,
             autonomy_mode: None,
+            acp_agent: None,
         })
         .await
         .expect("create session");
@@ -582,6 +586,7 @@ async fn subscribe_emits_replay_complete_after_backlog() {
             backend: None,
             model: None,
             autonomy_mode: None,
+            acp_agent: None,
         })
         .await
         .expect("create");
@@ -679,6 +684,7 @@ async fn resync_replays_from_the_start_over_ipc() {
             backend: None,
             model: None,
             autonomy_mode: None,
+            acp_agent: None,
         })
         .await
         .expect("create");

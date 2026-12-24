@@ -242,6 +242,7 @@ impl LspHarness {
                     title: None,
                     backend: Some(backend),
                     model: None,
+                    acp_agent: None,
                     autonomy_mode: Some(mode),
                 },
                 true,
@@ -736,6 +737,7 @@ async fn plan_mode_and_external_backends_start_no_server() {
                 session_id: h.session_id.clone(),
                 backend: BackendKind::Echo,
                 model: None,
+                acp_agent: None,
             },
             true,
         )

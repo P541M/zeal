@@ -1,10 +1,12 @@
 //! Interactive ratatui terminal frontend for Zeal.
 
 pub mod app;
+pub mod diff_view;
 pub mod markdown;
 pub mod trust_view;
 
 pub use app::{ActiveModal, ConnectionMode, MODEL_MODE_OPTIONS, ModelModeOption, TuiApp};
+pub use diff_view::DiffReviewState;
 pub use trust_view::{TrustReview, escape_untrusted};
 pub use zeal_protocol::PROTOCOL_VERSION;
 
@@ -47,6 +49,7 @@ pub struct TuiLaunchOptions {
     pub workspace_root: String,
     pub backend: Option<BackendKind>,
     pub model: Option<String>,
+    pub acp_agent: Option<String>,
     pub autonomy_mode: Option<AutonomyMode>,
 }
 
@@ -246,6 +249,19 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                 app.request_trust_review();
                 return UiAction::None;
             }
+            if matches!(key.code, KeyCode::Char('d'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                if matches!(app.active_modal(), ActiveModal::DiffReview) {
+                    app.close_modal();
+                    return UiAction::None;
+                }
+                app.open_diff_review_modal();
+                if let Some(sid) = app.session_id().map(str::to_string) {
+                    return UiAction::SendCommand(ClientCommand::ListWorktrees { session_id: sid });
+                }
+                return UiAction::None;
+            }
 
             // Modal-active navigation precedence.
             match *app.active_modal() {
@@ -302,6 +318,15 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                                         session_id: sid,
                                         backend: *backend,
                                         model: None,
+                                        acp_agent: None,
+                                    })
+                                }
+                                ModelModeOption::SetAcpAgent(agent) => {
+                                    UiAction::SendCommand(ClientCommand::SetSessionBackend {
+                                        session_id: sid,
+                                        backend: BackendKind::Acp,
+                                        model: None,
+                                        acp_agent: Some((*agent).to_string()),
                                     })
                                 }
                             };
@@ -339,6 +364,28 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                         KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                             if let Some(command) = app.grant_command() {
                                 return UiAction::SendCommand(command);
+                            }
+                        }
+                        _ => {}
+                    }
+                    return UiAction::None;
+                }
+                ActiveModal::DiffReview => {
+                    match key.code {
+                        KeyCode::Esc => app.close_modal(),
+                        KeyCode::Up => app.modal_move_up(),
+                        KeyCode::Down => app.modal_move_down(),
+                        KeyCode::Char(' ') => app.diff_toggle_current(),
+                        KeyCode::Char('m') => {
+                            if let Some(cmd) = app.diff_apply_command() {
+                                app.close_modal();
+                                return UiAction::SendCommand(cmd);
+                            }
+                        }
+                        KeyCode::Char('x') => {
+                            if let Some(cmd) = app.diff_remove_command() {
+                                app.close_modal();
+                                return UiAction::SendCommand(cmd);
                             }
                         }
                         _ => {}
@@ -468,6 +515,7 @@ pub async fn run_tui(mut conn: ClientConnection, opts: TuiLaunchOptions) -> Resu
             backend: opts.backend,
             model: opts.model.clone(),
             autonomy_mode: opts.autonomy_mode,
+            acp_agent: opts.acp_agent.clone(),
         })
         .await?;
     }
@@ -537,6 +585,7 @@ pub async fn run_tui(mut conn: ClientConnection, opts: TuiLaunchOptions) -> Resu
                             backend: opts.backend,
                             model: opts.model.clone(),
                             autonomy_mode: opts.autonomy_mode,
+                            acp_agent: opts.acp_agent.clone(),
                         })
                         .await?;
                     }
@@ -746,5 +795,171 @@ mod tests {
             action,
             UiAction::SendCommand(ClientCommand::TrustWorkspace { .. })
         ));
+    }
+
+    #[test]
+    fn diff_review_ctrl_d_toggles_selection_and_emits_apply_command() {
+        use zeal_protocol::{DiffHunk, DiffLine, DiffLineKind, FileDiff, FileDiffStatus};
+
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        let action =
+            handle_terminal_event(&mut app, press(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(
+            action,
+            UiAction::SendCommand(ClientCommand::ListWorktrees {
+                session_id: "s1".to_string(),
+            })
+        );
+        assert!(matches!(app.active_modal(), ActiveModal::DiffReview));
+
+        app.apply_event(EventEnvelope {
+            session_id: String::new(),
+            seq: 0,
+            event: ServerEvent::DiffUpdated {
+                worktree_id: "wt-1".to_string(),
+                files: vec![FileDiff {
+                    path: "src/lib.rs".to_string(),
+                    status: FileDiffStatus::Modified,
+                    hunks: vec![
+                        DiffHunk {
+                            id: "h1".to_string(),
+                            old_start: 1,
+                            old_lines: 1,
+                            new_start: 1,
+                            new_lines: 1,
+                            lines: vec![
+                                DiffLine {
+                                    kind: DiffLineKind::Remove,
+                                    content: "old_one".to_string(),
+                                },
+                                DiffLine {
+                                    kind: DiffLineKind::Add,
+                                    content: "new_one".to_string(),
+                                },
+                            ],
+                        },
+                        DiffHunk {
+                            id: "h2".to_string(),
+                            old_start: 20,
+                            old_lines: 1,
+                            new_start: 20,
+                            new_lines: 1,
+                            lines: vec![DiffLine {
+                                kind: DiffLineKind::Add,
+                                content: "new_two".to_string(),
+                            }],
+                        },
+                    ],
+                }],
+            },
+        });
+
+        // Move down to hunk 2 and toggle it off with Space.
+        handle_terminal_event(&mut app, press(KeyCode::Down, KeyModifiers::NONE));
+        handle_terminal_event(&mut app, press(KeyCode::Char(' '), KeyModifiers::NONE));
+
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|frame| app.render(frame)).expect("draw");
+        let buf = terminal.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..30 {
+            for x in 0..100 {
+                rendered.push_str(buf[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
+        assert!(rendered.contains("[x]"), "{rendered}");
+        assert!(rendered.contains("[ ]"), "{rendered}");
+        assert!(rendered.contains("-old_one"), "{rendered}");
+        assert!(rendered.contains("+new_one"), "{rendered}");
+
+        // Press 'm' -> emits ApplyWorktreeHunks with ONLY h1.
+        let apply = handle_terminal_event(&mut app, press(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert_eq!(
+            apply,
+            UiAction::SendCommand(ClientCommand::ApplyWorktreeHunks {
+                worktree_id: "wt-1".to_string(),
+                selected_hunk_ids: vec!["h1".to_string()],
+            })
+        );
+
+        // Re-open, receive diff again, and press 'x' -> emits RemoveWorktree.
+        handle_terminal_event(&mut app, press(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        app.apply_event(EventEnvelope {
+            session_id: String::new(),
+            seq: 0,
+            event: ServerEvent::DiffUpdated {
+                worktree_id: "wt-1".to_string(),
+                files: Vec::new(),
+            },
+        });
+        let rm = handle_terminal_event(&mut app, press(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(
+            rm,
+            UiAction::SendCommand(ClientCommand::RemoveWorktree {
+                worktree_id: "wt-1".to_string(),
+                force: true,
+            })
+        );
+    }
+
+    #[test]
+    fn diff_review_scrolls_to_keep_focused_hunk_visible() {
+        use zeal_protocol::{DiffHunk, DiffLine, DiffLineKind, FileDiff, FileDiffStatus};
+
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        handle_terminal_event(&mut app, press(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        let hunks: Vec<DiffHunk> = (1..=4)
+            .map(|i| DiffHunk {
+                id: format!("h{i}"),
+                old_start: i * 10,
+                old_lines: 4,
+                new_start: i * 10,
+                new_lines: 4,
+                lines: (0..4)
+                    .map(|j| DiffLine {
+                        kind: if j == 3 {
+                            DiffLineKind::Add
+                        } else {
+                            DiffLineKind::Context
+                        },
+                        content: format!("hunk_{i}_line_{j}"),
+                    })
+                    .collect(),
+            })
+            .collect();
+        app.apply_event(EventEnvelope {
+            session_id: String::new(),
+            seq: 0,
+            event: ServerEvent::DiffUpdated {
+                worktree_id: "wt-scroll".to_string(),
+                files: vec![FileDiff {
+                    path: "src/tall.rs".to_string(),
+                    status: FileDiffStatus::Modified,
+                    hunks,
+                }],
+            },
+        });
+
+        for _ in 0..3 {
+            handle_terminal_event(&mut app, press(KeyCode::Down, KeyModifiers::NONE));
+        }
+
+        let backend = ratatui::backend::TestBackend::new(100, 14);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|frame| app.render(frame)).expect("draw");
+        let buf = terminal.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..14 {
+            for x in 0..100 {
+                rendered.push_str(buf[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
+        assert!(
+            rendered.contains("hunk_4_line_3"),
+            "diff review must scroll so focused hunk 4 is visible:\n{rendered}"
+        );
     }
 }
