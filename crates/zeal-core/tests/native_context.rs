@@ -703,7 +703,101 @@ async fn long_tool_loop_stays_within_the_budget() {
             msg_tokens <= 4_000,
             "request {idx} exceeded usable budget: {msg_tokens} tokens"
         );
+        if idx > 0 {
+            let expected_id = format!("c{}", idx - 1);
+            let has_newest = req.messages.last().is_some_and(|m| {
+                m.content.iter().any(|b| match b {
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        ..
+                    } => {
+                        tool_use_id == &expected_id
+                            && !content.contains("output removed to save context")
+                    }
+                    _ => false,
+                })
+            });
+            assert!(
+                has_newest,
+                "request {idx} must contain newest tool result {expected_id}"
+            );
+        }
     }
+}
+
+#[tokio::test]
+async fn large_file_read_is_cut_and_kept_in_next_request() {
+    let context = ContextConfig {
+        auto_compact: false,
+        budget_tokens: Some(20_000),
+        compact_at_percent: 80,
+        keep_recent_turns: 2,
+    };
+    let llm = LlmConfig {
+        max_tokens: 4_096,
+        max_steps: 5,
+        ..LlmConfig::default()
+    };
+
+    let session = NativeSession::new(
+        vec![
+            tool_call("c_big", "read_file", json!({ "path": "huge.txt" })),
+            reply("saw the truncated file"),
+        ],
+        context,
+        MemoryConfig::default(),
+        llm,
+        AutonomyMode::Yolo,
+    )
+    .await;
+
+    // 56 KB file (~19,115 tokens) > usable (20_000 - 4_096 = 15_904 tokens).
+    let file_body = format!("HEADER-MARKER\n{}", "A".repeat(56 * 1024));
+    std::fs::write(session.ws.join("huge.txt"), &file_body).expect("write huge.txt");
+
+    let events = session.turn("read huge.txt").await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.event, ServerEvent::TurnCompleted)),
+        "turn must complete"
+    );
+
+    let reqs = session.requests.lock().expect("reqs");
+    assert_eq!(reqs.len(), 2);
+    assert_well_formed(&reqs[1].messages);
+    let last_result = reqs[1]
+        .messages
+        .last()
+        .and_then(|m| {
+            m.content.iter().find_map(|b| match b {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } if tool_use_id == "c_big" => Some(content.as_str()),
+                _ => None,
+            })
+        })
+        .expect("next request must contain the tool result for c_big");
+    assert!(
+        last_result.contains("HEADER-MARKER"),
+        "cut result should keep the beginning of the file"
+    );
+    assert!(
+        last_result.chars().count() >= 2_000,
+        "cut result should keep at least 2,000 characters"
+    );
+    assert!(
+        last_result.len() < file_body.len(),
+        "56 KB result should have been cut to fit budget_tokens = 20_000"
+    );
+    assert!(
+        last_result.to_ascii_lowercase().contains("truncat")
+            || last_result.to_ascii_lowercase().contains("cut"),
+        "cut result should include a visible truncation note"
+    );
 }
 
 #[tokio::test]

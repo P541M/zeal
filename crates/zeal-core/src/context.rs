@@ -12,8 +12,13 @@ const MAX_TRANSCRIPT_MSG_CHARS: usize = 4_000;
 const MAX_SUMMARY_CHARS: usize = 16_000;
 const SUMMARY_MAX_OUTPUT_TOKENS: u32 = 4_096;
 const KEEP_RECENT_STEPS_UNTOUCHED: usize = 2;
+const MIN_LAST_STEP_RESULT_CHARS: usize = 2_000;
 const REMOVED_OUTPUT_PLACEHOLDER: &str =
     "[output removed to save context; run the tool again if needed]";
+const TRUNCATED_RESULT_NOTE: &str = "\n[output truncated to fit context; re-run with a smaller range, offset, or filter to get the rest]";
+const HISTORY_OMITTED_SUFFIX: &str = " older history messages omitted to fit context]";
+const STEPS_OMITTED_SUFFIX: &str = " earlier tool steps omitted to fit context]";
+const SUMMARY_OMITTED_MARKER: &str = "omitted to fit context as a last resort]";
 
 /// Marker included in `ToolCallCompleted.summary` when `search_memory` returns
 /// an unapproved tainted memory, so `history_is_tainted` preserves taint across
@@ -153,6 +158,23 @@ pub struct Conversation {
     pub messages: Vec<LlmMessage>,
     /// Index of the message with the prompt.
     pub turn_start: usize,
+    /// Cumulative number of finished history messages omitted by [`fit`].
+    pub omitted_history: usize,
+    /// Cumulative number of earlier tool steps omitted by [`fit`].
+    pub omitted_steps: usize,
+}
+
+impl Conversation {
+    /// Creates a new conversation with zero omitted history messages and steps.
+    #[must_use]
+    pub fn new(messages: Vec<LlmMessage>, turn_start: usize) -> Self {
+        Self {
+            messages,
+            turn_start,
+            omitted_history: 0,
+            omitted_steps: 0,
+        }
+    }
 }
 
 /// Reconstructs the conversation for a turn from live session events.
@@ -284,10 +306,7 @@ pub fn build_conversation(events: &[EventEnvelope], turn_seq: u64, prompt: &str)
     }
 
     let turn_start = messages.len().saturating_sub(1);
-    Conversation {
-        messages,
-        turn_start,
-    }
+    Conversation::new(messages, turn_start)
 }
 
 fn push_assistant_text(messages: &mut Vec<LlmMessage>, content: String) {
@@ -655,68 +674,246 @@ pub fn fit(
         return Ok(());
     }
 
-    // 2a. Still over usable: drop oldest finished history before `turn_start`.
-    let mut dropped_history = 0usize;
+    // 2a. Still over usable: drop kept finished turns before `turn_start`, oldest first,
+    // preserving framed blocks (covered user messages, summary, pins, memories).
     while current_tokens(conversation) > budget.usable && conversation.turn_start > 0 {
         let remove_len = next_history_chunk_len(&conversation.messages, conversation.turn_start);
+        let preserved_framed = extract_framed_blocks(&conversation.messages[0]);
         conversation.messages.drain(0..remove_len);
         conversation.turn_start -= remove_len;
-        dropped_history += remove_len;
-    }
-    if dropped_history > 0
-        && let Some(first) = conversation.messages.first_mut()
-    {
-        first.content.insert(
-            0,
-            ContentBlock::Text {
-                text: format!("[{dropped_history} older history messages omitted to fit context]"),
-            },
-        );
+        conversation.omitted_history += remove_len;
+        if !preserved_framed.is_empty()
+            && let Some(first) = conversation.messages.first_mut()
+        {
+            for (idx, block) in preserved_framed.into_iter().enumerate() {
+                first.content.insert(idx, block);
+            }
+        }
+        upsert_history_omission_note(conversation);
     }
 
     if current_tokens(conversation) <= budget.usable {
         return Ok(());
     }
 
-    // 2b. Still over usable: drop whole oldest steps after `turn_start`.
-    let mut dropped_steps = 0usize;
-    let mut note_idx: Option<usize> = None;
-
+    // 2b. Still over usable: drop whole oldest steps after `turn_start`, never the last one.
     while current_tokens(conversation) > budget.usable {
-        let step_start = conversation.turn_start + 1;
-        if step_start + 1 >= conversation.messages.len() {
+        let steps = collect_step_starts(conversation);
+        if steps.len() <= 1 {
             break;
         }
-        if conversation.messages[step_start].role != MessageRole::Assistant
-            || conversation.messages[step_start + 1].role != MessageRole::User
-        {
-            break;
-        }
+        let step_start = steps[0];
         conversation.messages.drain(step_start..=step_start + 1);
-        dropped_steps += 1;
+        conversation.omitted_steps += 1;
+        upsert_steps_omission_note(conversation);
+    }
 
-        let note = format!("[{dropped_steps} earlier tool steps omitted to fit context]");
-        if let Some(idx) = note_idx {
-            if let Some(ContentBlock::Text { text }) = conversation.messages
-                [conversation.turn_start]
+    if current_tokens(conversation) <= budget.usable {
+        return Ok(());
+    }
+
+    // 2c. Still over usable: cut the results of the last step, largest first,
+    // keeping at least MIN_LAST_STEP_RESULT_CHARS of each.
+    if let Some(&last_step_assistant_idx) = collect_step_starts(conversation).last() {
+        let result_idx = last_step_assistant_idx + 1;
+        let mut floored = vec![false; conversation.messages[result_idx].content.len()];
+        while current_tokens(conversation) > budget.usable {
+            let excess_tokens = current_tokens(conversation).saturating_sub(budget.usable);
+            let target_block = conversation.messages[result_idx]
                 .content
-                .get_mut(idx)
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, block)| match block {
+                    ContentBlock::ToolResult { content, .. } if !floored[idx] => {
+                        Some((idx, content.len()))
+                    }
+                    _ => None,
+                })
+                .max_by_key(|&(_, len)| len);
+            let Some((block_idx, _)) = target_block else {
+                break;
+            };
+            let shrunk = if let Some(ContentBlock::ToolResult { content, .. }) =
+                conversation.messages[result_idx].content.get_mut(block_idx)
             {
-                *text = note;
+                truncate_last_step_result(content, excess_tokens)
+            } else {
+                false
+            };
+            if !shrunk {
+                floored[block_idx] = true;
             }
-        } else {
-            let content = &mut conversation.messages[conversation.turn_start].content;
-            content.push(ContentBlock::Text { text: note });
-            note_idx = Some(content.len() - 1);
         }
     }
 
-    // 3. Still over usable: fail with remedies.
+    if current_tokens(conversation) <= budget.usable {
+        return Ok(());
+    }
+
+    // 2d. Last resort: drop the compaction summary and covered-user-messages blocks,
+    // with their own note.
+    let mut dropped_summary = false;
+    let mut dropped_covered = false;
+    if remove_framed_kind(conversation, "compaction-summary") {
+        dropped_summary = true;
+        upsert_summary_omission_note(conversation, dropped_summary, dropped_covered);
+    }
+    if current_tokens(conversation) > budget.usable
+        && remove_framed_kind(conversation, "covered-user-messages")
+    {
+        dropped_covered = true;
+        upsert_summary_omission_note(conversation, dropped_summary, dropped_covered);
+    }
+
+    // 2e. Still over usable: fail with remedies.
     if current_tokens(conversation) > budget.usable {
         return Err(ContextFull);
     }
 
     Ok(())
+}
+
+fn is_framed_block(text: &str) -> bool {
+    text.starts_with("<zeal-context ") && text.ends_with("</zeal-context>")
+}
+
+fn is_framed_kind(text: &str, kind: &str) -> bool {
+    let prefix = format!("<zeal-context kind=\"{kind}\" ");
+    text.starts_with(&prefix) && text.ends_with("</zeal-context>")
+}
+
+fn extract_framed_blocks(msg: &LlmMessage) -> Vec<ContentBlock> {
+    msg.content
+        .iter()
+        .filter(|b| matches!(b, ContentBlock::Text { text } if is_framed_block(text)))
+        .cloned()
+        .collect()
+}
+
+fn upsert_history_omission_note(conversation: &mut Conversation) {
+    let note = format!(
+        "[{} older history messages omitted to fit context]",
+        conversation.omitted_history
+    );
+    let Some(first) = conversation.messages.first_mut() else {
+        return;
+    };
+    if let Some(ContentBlock::Text { text }) = first.content.iter_mut().find(|b| {
+        matches!(
+            b,
+            ContentBlock::Text { text }
+                if text.starts_with('[') && text.ends_with(HISTORY_OMITTED_SUFFIX)
+        )
+    }) {
+        *text = note;
+        return;
+    }
+    let insert_idx = first
+        .content
+        .iter()
+        .take_while(|b| matches!(b, ContentBlock::Text { text } if is_framed_block(text)))
+        .count();
+    first
+        .content
+        .insert(insert_idx, ContentBlock::Text { text: note });
+}
+
+fn upsert_steps_omission_note(conversation: &mut Conversation) {
+    let note = format!(
+        "[{} earlier tool steps omitted to fit context]",
+        conversation.omitted_steps
+    );
+    let Some(turn_msg) = conversation.messages.get_mut(conversation.turn_start) else {
+        return;
+    };
+    if let Some(ContentBlock::Text { text }) = turn_msg.content.iter_mut().find(|b| {
+        matches!(
+            b,
+            ContentBlock::Text { text }
+                if text.starts_with('[') && text.ends_with(STEPS_OMITTED_SUFFIX)
+        )
+    }) {
+        *text = note;
+        return;
+    }
+    turn_msg.content.push(ContentBlock::Text { text: note });
+}
+
+fn remove_framed_kind(conversation: &mut Conversation, kind: &str) -> bool {
+    let mut removed = false;
+    for msg in &mut conversation.messages[..=conversation.turn_start] {
+        let before = msg.content.len();
+        msg.content
+            .retain(|b| !matches!(b, ContentBlock::Text { text } if is_framed_kind(text, kind)));
+        if msg.content.len() < before {
+            removed = true;
+        }
+    }
+    removed
+}
+
+fn upsert_summary_omission_note(
+    conversation: &mut Conversation,
+    dropped_summary: bool,
+    dropped_covered: bool,
+) {
+    let label = match (dropped_summary, dropped_covered) {
+        (true, true) => "compaction summary and covered user messages",
+        (true, false) => "compaction summary",
+        (false, true) => "covered user messages",
+        (false, false) => return,
+    };
+    let note = format!("[{label} {SUMMARY_OMITTED_MARKER}");
+    let Some(first) = conversation.messages.first_mut() else {
+        return;
+    };
+    if let Some(ContentBlock::Text { text }) = first.content.iter_mut().find(|b| {
+        matches!(
+            b,
+            ContentBlock::Text { text }
+                if text.starts_with('[') && text.ends_with(SUMMARY_OMITTED_MARKER)
+        )
+    }) {
+        *text = note;
+        return;
+    }
+    let insert_idx = first
+        .content
+        .iter()
+        .take_while(|b| matches!(b, ContentBlock::Text { text } if is_framed_block(text)))
+        .count();
+    first
+        .content
+        .insert(insert_idx, ContentBlock::Text { text: note });
+}
+
+fn truncate_last_step_result(content: &mut String, excess_tokens: u64) -> bool {
+    let body = content
+        .strip_suffix(TRUNCATED_RESULT_NOTE)
+        .unwrap_or(content.as_str());
+    let min_keep_bytes = body
+        .char_indices()
+        .nth(MIN_LAST_STEP_RESULT_CHARS)
+        .map_or(body.len(), |(idx, _)| idx);
+    if min_keep_bytes >= body.len() {
+        return false;
+    }
+    let reduce_bytes =
+        usize::try_from(excess_tokens.saturating_mul(3).saturating_add(2)).unwrap_or(usize::MAX);
+    let desired_bytes = content
+        .len()
+        .saturating_sub(reduce_bytes)
+        .saturating_sub(TRUNCATED_RESULT_NOTE.len());
+    let mut keep_bytes = desired_bytes.max(min_keep_bytes);
+    while keep_bytes > min_keep_bytes && !body.is_char_boundary(keep_bytes) {
+        keep_bytes -= 1;
+    }
+    let new_len = keep_bytes.saturating_add(TRUNCATED_RESULT_NOTE.len());
+    if new_len >= content.len() {
+        return false;
+    }
+    *content = format!("{}{TRUNCATED_RESULT_NOTE}", &body[..keep_bytes]);
+    true
 }
 
 fn collect_step_starts(conversation: &Conversation) -> Vec<usize> {

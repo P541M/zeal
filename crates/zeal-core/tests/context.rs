@@ -598,10 +598,7 @@ fn fit_shortens_old_results_first() {
         messages.push(u);
     }
 
-    let mut conv = Conversation {
-        messages,
-        turn_start: 0,
-    };
+    let mut conv = Conversation::new(messages, 0);
     let before = estimate_messages(&conv.messages);
     // Threshold below `before`, usable large enough that shortening old results suffices.
     let budget = Budget {
@@ -651,12 +648,9 @@ fn fit_removes_whole_steps_and_says_how_many() {
         messages.push(u);
     }
 
-    let mut conv = Conversation {
-        messages,
-        turn_start: 0,
-    };
+    let mut conv = Conversation::new(messages, 0);
     // Usable budget is smaller than keeping all 5 steps (even after shortening steps 1..=3,
-    // steps 4 and 5 are ~1000 tokens together). Set usable to 700 so at least one step must be removed.
+    // steps 4 and 5 are ~1000 tokens together). Set usable to 700 so steps are removed.
     let budget = Budget {
         usable: 700,
         threshold: 500,
@@ -664,16 +658,238 @@ fn fit_removes_whole_steps_and_says_how_many() {
 
     fit(&mut conv, 0, None, budget).expect("removing whole steps should fit");
     assert_well_formed(&conv.messages);
-    assert!(
-        conv.messages.len() < 11,
-        "expected some steps to be removed"
+    let steps_after_first = (conv.messages.len() - 1) / 2;
+    let dropped_first = 5 - steps_after_first;
+    assert!(dropped_first >= 1, "expected some steps to be removed");
+    assert!(steps_after_first >= 1, "last step must never be removed");
+
+    // Add two more steps and call `fit` again: the single note must update to the cumulative total.
+    let (a6, u6) = make_tool_step("c6", 1500);
+    conv.messages.push(a6);
+    conv.messages.push(u6);
+    fit(&mut conv, 0, None, budget).expect("second fit should succeed");
+    assert_well_formed(&conv.messages);
+
+    let (a7, u7) = make_tool_step("c7", 1500);
+    conv.messages.push(a7);
+    conv.messages.push(u7);
+    fit(&mut conv, 0, None, budget).expect("third fit should succeed");
+    assert_well_formed(&conv.messages);
+
+    let steps_after_third = (conv.messages.len() - 1) / 2;
+    assert!(steps_after_third >= 1, "last step must never be removed");
+    let total_dropped = 7 - steps_after_third;
+    assert!(total_dropped > dropped_first);
+
+    // The newest step (c7) must still be present.
+    let last_res = match &conv.messages.last().unwrap().content[0] {
+        ContentBlock::ToolResult { tool_use_id, .. } => tool_use_id.as_str(),
+        other => panic!("unexpected block: {other:?}"),
+    };
+    assert_eq!(last_res, "c7", "newest step must be preserved");
+
+    let prompt_blocks = &conv.messages[conv.turn_start].content;
+    let step_notes: Vec<&str> = prompt_blocks
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } if text.contains("earlier tool steps omitted") => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        step_notes.len(),
+        1,
+        "expected exactly one step-omission note across repeated fits, got: {step_notes:?}"
     );
+    assert_eq!(
+        step_notes[0],
+        format!("[{total_dropped} earlier tool steps omitted to fit context]")
+    );
+
     let prompt_text = msg_text(&conv.messages[conv.turn_start]);
     assert!(prompt_text.contains("IMPORTANT PIN"));
     assert!(prompt_text.contains("solve it"));
+}
+
+#[test]
+fn fit_keeps_framed_summary_and_covered_users_when_dropping_history() {
+    let events = vec![
+        user_msg(1, "never touch prod"),
+        token_delta(2, "understood"),
+        turn_done(3),
+        compacted(4, 3, "SUMMARY: keep prod untouched"),
+        user_msg(5, &format!("old turn 1 {}", "a".repeat(1500))),
+        token_delta(6, &format!("old reply 1 {}", "b".repeat(1500))),
+        turn_done(7),
+        user_msg(8, &format!("old turn 2 {}", "c".repeat(1500))),
+        token_delta(9, &format!("old reply 2 {}", "d".repeat(1500))),
+        turn_done(10),
+        user_msg(11, "current prompt"),
+    ];
+    let mut conv = build_conversation(&events, 11, "current prompt");
+    let (a1, u1) = make_tool_step("c1", 600);
+    conv.messages.push(a1);
+    conv.messages.push(u1);
+
+    // Usable fits covered-user-messages + summary + current prompt + c1, but not old turns 1 & 2.
+    let budget = Budget {
+        usable: 500,
+        threshold: 400,
+    };
+    fit(&mut conv, 0, None, budget).expect("dropping finished history should fit");
+    assert_well_formed(&conv.messages);
+    assert_eq!(conv.turn_start, 0);
+
+    let first_text = msg_text(&conv.messages[0]);
     assert!(
-        prompt_text.contains("omitted") || prompt_text.contains("removed"),
-        "expected note about removed steps in: {prompt_text}"
+        first_text.contains("never touch prod"),
+        "covered user rule must survive history drop: {first_text}"
+    );
+    assert!(
+        first_text.contains("SUMMARY: keep prod untouched"),
+        "compaction summary must survive history drop: {first_text}"
+    );
+    assert!(
+        !first_text.contains("old turn 1"),
+        "old history must be dropped"
+    );
+    assert!(
+        first_text.contains("[4 older history messages omitted to fit context]"),
+        "expected history omission note with count 4: {first_text}"
+    );
+}
+
+#[test]
+fn fit_cuts_last_step_results_largest_first_and_keeps_2000_chars() {
+    let mut messages = vec![LlmMessage {
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: "inspect two files".to_string(),
+        }],
+    }];
+    messages.push(LlmMessage {
+        role: MessageRole::Assistant,
+        content: vec![
+            ContentBlock::ToolUse {
+                id: "small".to_string(),
+                name: "read_file".to_string(),
+                input: json!({ "path": "a.txt" }),
+            },
+            ContentBlock::ToolUse {
+                id: "large".to_string(),
+                name: "read_file".to_string(),
+                input: json!({ "path": "b.txt" }),
+            },
+        ],
+    });
+    messages.push(LlmMessage {
+        role: MessageRole::User,
+        content: vec![
+            ContentBlock::ToolResult {
+                tool_use_id: "small".to_string(),
+                content: format!("SMALL-{}", "s".repeat(2_500)),
+                is_error: false,
+            },
+            ContentBlock::ToolResult {
+                tool_use_id: "large".to_string(),
+                content: format!("LARGE-{}", "l".repeat(12_000)),
+                is_error: false,
+            },
+        ],
+    });
+
+    let mut conv = Conversation::new(messages, 0);
+    // Total is ~4,900 tokens; usable = 2,200 requires cutting the largest result while keeping both >= 2,000 chars.
+    let budget = Budget {
+        usable: 2_200,
+        threshold: 1_800,
+    };
+
+    fit(&mut conv, 0, None, budget).expect("cutting last step result should fit");
+    assert_well_formed(&conv.messages);
+    assert_eq!(conv.messages.len(), 3, "last step must never be removed");
+    assert!(estimate_messages(&conv.messages) <= budget.usable);
+
+    let results = &conv.messages[2].content;
+    let small_res = match &results[0] {
+        ContentBlock::ToolResult { content, .. } => content.as_str(),
+        other => panic!("unexpected: {other:?}"),
+    };
+    let large_res = match &results[1] {
+        ContentBlock::ToolResult { content, .. } => content.as_str(),
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert!(
+        small_res.starts_with("SMALL-"),
+        "small result must stay intact when cutting large suffices"
+    );
+    assert_eq!(
+        small_res.len(),
+        6 + 2_500,
+        "small result should not be cut if cutting large result suffices"
+    );
+    assert!(large_res.starts_with("LARGE-"));
+    assert!(
+        large_res.chars().count() >= 2_000,
+        "cut result must keep at least 2,000 characters"
+    );
+    assert!(
+        large_res.len() < 6 + 12_000,
+        "large result should have been cut"
+    );
+    assert!(
+        large_res.to_ascii_lowercase().contains("truncat")
+            || large_res.to_ascii_lowercase().contains("cut"),
+        "expected visible truncation note in: {large_res}"
+    );
+}
+
+#[test]
+fn fit_drops_summary_and_covered_users_only_as_last_resort() {
+    let summary_body = "S".repeat(6_000);
+    let covered_body = "U".repeat(3_000);
+    let pin_block = frame("pinned-text", Trust::User, "KEEP THIS PIN");
+    let mut messages = vec![LlmMessage {
+        role: MessageRole::User,
+        content: vec![
+            ContentBlock::Text {
+                text: frame("covered-user-messages", Trust::User, &covered_body),
+            },
+            ContentBlock::Text {
+                text: frame("compaction-summary", Trust::Data, &summary_body),
+            },
+            ContentBlock::Text { text: pin_block },
+            ContentBlock::Text {
+                text: "current prompt".to_string(),
+            },
+        ],
+    }];
+    let (a, u) = make_tool_step("c1", 6_000);
+    messages.push(a);
+    messages.push(u);
+
+    let mut conv = Conversation::new(messages, 0);
+    // Cutting c1 down to 2,000 chars (~700 tokens) still leaves summary (~2,000) + covered (~1,000)
+    // = ~3,700 tokens. Usable = 1,000 forces dropping summary and covered-user-messages as last resort.
+    let budget = Budget {
+        usable: 1_000,
+        threshold: 800,
+    };
+
+    fit(&mut conv, 0, None, budget).expect("dropping summary/covered as last resort should fit");
+    assert_well_formed(&conv.messages);
+    assert_eq!(conv.messages.len(), 3, "last step must remain");
+    assert!(estimate_messages(&conv.messages) <= budget.usable);
+
+    let prompt_text = msg_text(&conv.messages[0]);
+    assert!(prompt_text.contains("KEEP THIS PIN"));
+    assert!(!prompt_text.contains(&summary_body));
+    assert!(!prompt_text.contains(&covered_body));
+    assert!(
+        prompt_text.contains("omitted"),
+        "expected note about dropped summary/covered messages: {prompt_text}"
     );
 }
 
@@ -703,10 +919,7 @@ fn fit_drops_old_history_before_steps() {
     messages.push(a);
     messages.push(u);
 
-    let mut conv = Conversation {
-        messages,
-        turn_start: 2,
-    };
+    let mut conv = Conversation::new(messages, 2);
     // Usable is enough for current prompt + step c1 (~250 tokens), but not old history (~1200 tokens).
     let budget = Budget {
         usable: 500,
@@ -723,15 +936,15 @@ fn fit_drops_old_history_before_steps() {
 
 #[test]
 fn fit_reports_a_full_context() {
-    let mut conv = Conversation {
-        messages: vec![LlmMessage {
+    let mut conv = Conversation::new(
+        vec![LlmMessage {
             role: MessageRole::User,
             content: vec![ContentBlock::Text {
                 text: "x".repeat(3000),
             }],
         }],
-        turn_start: 0,
-    };
+        0,
+    );
     let budget = Budget {
         usable: 100,
         threshold: 80,
@@ -754,10 +967,7 @@ fn fit_changes_nothing_below_the_threshold() {
     messages.push(u);
 
     let original = messages.clone();
-    let mut conv = Conversation {
-        messages,
-        turn_start: 0,
-    };
+    let mut conv = Conversation::new(messages, 0);
     let budget = Budget {
         usable: 100_000,
         threshold: 80_000,

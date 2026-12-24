@@ -40,7 +40,7 @@
 ### 3.3 Inside a running turn
 A *step* is one assistant message with tool calls plus the message with all their results. Before each request:
 1. Over the threshold: results of all but the last 2 steps are replaced by `[output removed to save context; run the tool again if needed]`, oldest first. The result blocks stay.
-2. Still over usable: the oldest finished history is left out, then whole oldest steps, never half of one. A note states how many.
+2. Still over usable: (a) oldest kept finished turns are left out while keeping framed blocks (covered user messages, summary, pins, memories); (b) whole oldest steps are left out, never the last one, updating one note each for omitted history and steps; (c) results of the last step are cut, largest first, keeping at least ~2,000 characters of each with a visible note; (d) as a last resort, the summary and covered-user-messages blocks are dropped with a note.
 3. Still over: the turn ends with an error that names the remedies (unpin, raise `budget_tokens`).
 
 ### 3.4 Rewind
