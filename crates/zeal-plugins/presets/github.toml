@@ -1,0 +1,40 @@
+id = "github"
+name = "GitHub"
+
+[server]
+url = "https://api.githubcopilot.com/mcp/"
+bearer_from = "secret:github"
+
+[server.headers]
+X-MCP-Readonly = "true"
+X-MCP-Toolsets = "repos,issues,pull_requests"
+
+[[mentions]]
+pattern = "pr/{number}"
+tool = "pull_request_read"
+
+[mentions.args]
+method = "get"
+owner = "{git_owner}"
+repo = "{git_repo}"
+pullNumber = "{number}"
+
+[[mentions]]
+pattern = "issue/{number}"
+tool = "issue_read"
+
+[mentions.args]
+method = "get"
+owner = "{git_owner}"
+repo = "{git_repo}"
+issue_number = "{number}"
+
+[[mentions]]
+pattern = "{owner}/{repo}/pr/{number}"
+tool = "pull_request_read"
+
+[mentions.args]
+method = "get"
+owner = "{owner}"
+repo = "{repo}"
+pullNumber = "{number}"
