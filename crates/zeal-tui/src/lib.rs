@@ -230,6 +230,16 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                 return UiAction::None;
             }
 
+            if matches!(key.code, KeyCode::Char('r'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                if matches!(app.active_modal(), ActiveModal::Rewind { .. }) {
+                    app.close_modal();
+                } else {
+                    app.open_rewind_modal();
+                }
+                return UiAction::None;
+            }
             if matches!(key.code, KeyCode::Char('t'))
                 && key.modifiers.contains(KeyModifiers::CONTROL)
             {
@@ -300,6 +310,20 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                     }
                     _ => return UiAction::None,
                 },
+                ActiveModal::Rewind { .. } => {
+                    match key.code {
+                        KeyCode::Esc => app.back_from_rewind(),
+                        KeyCode::Up => app.modal_move_up(),
+                        KeyCode::Down => app.modal_move_down(),
+                        KeyCode::Enter => {
+                            if let Some(command) = app.accept_rewind() {
+                                return UiAction::SendCommand(command);
+                            }
+                        }
+                        _ => {}
+                    }
+                    return UiAction::None;
+                }
                 ActiveModal::Trust { .. } => {
                     match key.code {
                         KeyCode::Esc => app.dismiss_trust_review(),

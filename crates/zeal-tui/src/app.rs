@@ -1,7 +1,7 @@
 //! Pure state reducer and ratatui renderer for the Zeal TUI.
 
 use crate::markdown::render_markdown_lines;
-use crate::trust_view::TrustReview;
+use crate::trust_view::{TrustReview, escape_untrusted};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -9,8 +9,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use std::cell::Cell;
 use zeal_protocol::{
-    AutonomyMode, BackendKind, ClientCommand, EventEnvelope, ServerEvent, SessionSummary,
-    WorkspaceRef, WorkspaceTrustState,
+    AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, ClientCommand, EventEnvelope,
+    ServerEvent, SessionSummary, WorkspaceRef, WorkspaceTrustState,
 };
 
 /// Transport mode displayed in the TUI status bar.
@@ -44,6 +44,11 @@ pub enum ActiveModal {
     },
     Trust {
         scroll: usize,
+    },
+    Rewind {
+        selected: usize,
+        /// The user chose a checkpoint and must confirm it.
+        confirm: bool,
     },
 }
 
@@ -130,6 +135,8 @@ pub struct TuiApp {
     tool_tree_expanded: bool,
     pending_approval: Option<PendingApproval>,
     sessions: Vec<SessionSummary>,
+    /// Checkpoints of the session, newest first. `None` until the list has arrived.
+    checkpoints: Option<Vec<CheckpointSummary>>,
     active_modal: ActiveModal,
     /// Commands that follow from received events, sent by the event loop.
     outbox: Vec<ClientCommand>,
@@ -171,6 +178,7 @@ impl TuiApp {
             tool_tree_expanded: true,
             pending_approval: None,
             sessions: Vec::new(),
+            checkpoints: None,
             active_modal: ActiveModal::None,
             outbox: Vec::new(),
             replaying: true,
@@ -230,6 +238,7 @@ impl TuiApp {
     pub fn reset_for_session(&mut self, session_id: Option<String>) {
         self.session_id = session_id;
         self.trust = None;
+        self.checkpoints = None;
         self.clear_transcript();
     }
 
@@ -327,6 +336,54 @@ impl TuiApp {
         self.active_modal = ActiveModal::ModelMode { selected: 0 };
     }
 
+    /// Opens the `Ctrl+R` Rewind overlay modal and asks for the checkpoint list.
+    pub fn open_rewind_modal(&mut self) {
+        let Some(session_id) = self.session_id.clone() else {
+            return;
+        };
+        self.checkpoints = None;
+        self.active_modal = ActiveModal::Rewind {
+            selected: 0,
+            confirm: false,
+        };
+        self.outbox
+            .push(ClientCommand::ListCheckpoints { session_id });
+    }
+
+    /// `Enter` in the Rewind modal: the first press selects, the second confirms and
+    /// returns the command.
+    pub fn accept_rewind(&mut self) -> Option<ClientCommand> {
+        let ActiveModal::Rewind { selected, confirm } = self.active_modal else {
+            return None;
+        };
+        let checkpoint_id = self
+            .checkpoints
+            .as_ref()?
+            .get(selected)?
+            .checkpoint_id
+            .clone();
+        if !confirm {
+            self.active_modal = ActiveModal::Rewind {
+                selected,
+                confirm: true,
+            };
+            return None;
+        }
+        self.close_modal();
+        Some(ClientCommand::RestoreCheckpoint {
+            session_id: self.session_id.clone()?,
+            checkpoint_id,
+        })
+    }
+
+    /// `Esc` in the Rewind modal: back to the list, or close it.
+    pub fn back_from_rewind(&mut self) {
+        match &mut self.active_modal {
+            ActiveModal::Rewind { confirm, .. } if *confirm => *confirm = false,
+            _ => self.close_modal(),
+        }
+    }
+
     /// Closes any active overlay modal.
     pub fn close_modal(&mut self) {
         self.active_modal = ActiveModal::None;
@@ -340,6 +397,10 @@ impl TuiApp {
                 *selected = selected.saturating_sub(1);
             }
             ActiveModal::Trust { scroll } => *scroll = scroll.saturating_sub(1),
+            ActiveModal::Rewind { selected, confirm } => {
+                *selected = selected.saturating_sub(1);
+                *confirm = false;
+            }
         }
     }
 
@@ -358,6 +419,11 @@ impl TuiApp {
             }
             ActiveModal::Trust { scroll } => {
                 *scroll = (*scroll + 1).min(self.trust_max_scroll.get());
+            }
+            ActiveModal::Rewind { selected, confirm } => {
+                let count = self.checkpoints.as_ref().map_or(0, Vec::len);
+                *selected = (*selected + 1).min(count.saturating_sub(1));
+                *confirm = false;
             }
         }
     }
@@ -605,7 +671,15 @@ impl TuiApp {
                     }
                 }
             }
-            ServerEvent::CheckpointCreated { .. } | ServerEvent::CheckpointList { .. } => {}
+            ServerEvent::CheckpointCreated { .. } => {}
+            ServerEvent::CheckpointList {
+                session_id,
+                checkpoints,
+            } => {
+                if self.session_id.as_deref() == Some(session_id.as_str()) {
+                    self.checkpoints = Some(checkpoints);
+                }
+            }
             ServerEvent::CheckpointFailed { reason, .. } => {
                 self.push_system(format!("no checkpoint taken: {reason}"));
             }
@@ -622,6 +696,14 @@ impl TuiApp {
                     text.push_str(&format!("\nleft untouched: {}", skipped.join(", ")));
                 }
                 self.push_system(text);
+                if !self.replaying
+                    && let Some(session_id) = self.session_id.clone()
+                {
+                    // Part of the conversation no longer exists; load what is left.
+                    self.replaying = true;
+                    self.outbox
+                        .push(ClientCommand::ResyncSession { session_id });
+                }
             }
             ServerEvent::HookCompleted {
                 stage,
@@ -836,7 +918,7 @@ impl TuiApp {
         }
         let input_widget = Paragraph::new(composer_text).block(
             Block::default().borders(Borders::ALL).title(
-                "Prompt (Enter: send | Alt+Enter: newline | Ctrl+O: tools | Ctrl+B: sessions | Ctrl+P: mode | Ctrl+T: trust | Ctrl+C: detach)",
+                "Prompt (Enter: send | Alt+Enter: newline | Ctrl+O: tools | Ctrl+B: sessions | Ctrl+P: mode | Ctrl+R: rewind | Ctrl+T: trust | Ctrl+C: detach)",
             ),
         );
         frame.render_widget(input_widget, chunks[3]);
@@ -878,6 +960,9 @@ impl TuiApp {
                 self.render_model_mode_modal(frame, selected);
             }
             ActiveModal::Trust { scroll } => self.render_trust_modal(frame, scroll),
+            ActiveModal::Rewind { selected, confirm } => {
+                self.render_rewind_modal(frame, selected, confirm);
+            }
         }
     }
 
@@ -1053,6 +1138,46 @@ impl TuiApp {
         frame.render_widget(modal, area);
     }
 
+    fn render_rewind_modal(&self, frame: &mut Frame, selected: usize, confirm: bool) {
+        let area = centered_rect(80, 60, frame.area());
+        frame.render_widget(Clear, area);
+
+        let width = area.width.saturating_sub(2);
+        let height = usize::from(area.height.saturating_sub(2)).max(1);
+        let lines: Vec<Line<'_>> = match self.checkpoints.as_deref() {
+            None => vec![Line::from("loading checkpoints…")],
+            Some([]) => vec![Line::from("this session has no checkpoints yet")],
+            Some(list) => list
+                .iter()
+                .enumerate()
+                .skip(selected.saturating_sub(height - 1))
+                .take(height)
+                .map(|(idx, checkpoint)| {
+                    let (marker, style) = if idx == selected {
+                        let color = if confirm { Color::Yellow } else { Color::Cyan };
+                        let style = Style::default()
+                            .fg(Color::Black)
+                            .bg(color)
+                            .add_modifier(Modifier::BOLD);
+                        ("▶ ", style)
+                    } else {
+                        ("  ", Style::default())
+                    };
+                    let text = format!("{marker}{}", checkpoint_label(checkpoint));
+                    Line::from(Span::styled(truncate_single_line(&text, width), style))
+                })
+                .collect(),
+        };
+        let title = if confirm {
+            "Rewind files and conversation to here? (Enter: rewind | Esc: back)"
+        } else {
+            "Rewind (Enter: choose | Esc: close)"
+        };
+        let modal =
+            Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title));
+        frame.render_widget(modal, area);
+    }
+
     fn render_trust_modal(&self, frame: &mut Frame, scroll: usize) {
         let Some(review) = &self.trust else { return };
         let area = centered_rect(90, 80, frame.area());
@@ -1112,6 +1237,34 @@ impl TuiApp {
         );
         frame.render_widget(modal, area);
     }
+}
+
+fn checkpoint_label(checkpoint: &CheckpointSummary) -> String {
+    let point = match checkpoint.kind {
+        CheckpointKind::Turn => "before message",
+        CheckpointKind::PreShell => "before command",
+        CheckpointKind::Safety => "before rewind",
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        });
+    let minutes = now.saturating_sub(checkpoint.created_at).max(0) / 60;
+    let age = match minutes {
+        0 => "just now".to_string(),
+        1..=59 => format!("{minutes}m ago"),
+        60..=1439 => format!("{}h ago", minutes / 60),
+        _ => format!("{}d ago", minutes / 1440),
+    };
+    let uncovered = match checkpoint.skipped_files {
+        0 => String::new(),
+        n => format!(" [{n} file(s) not covered]"),
+    };
+    format!(
+        "{age:>8}  {point}: {}{uncovered}",
+        escape_untrusted(&checkpoint.summary)
+    )
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
@@ -1720,5 +1873,91 @@ mod tests {
         let mut app = attached_app();
         app.apply_event(restricted());
         assert_eq!(app.take_commands().len(), 1);
+    }
+
+    fn checkpoint(id: &str, kind: CheckpointKind, summary: &str) -> CheckpointSummary {
+        CheckpointSummary {
+            checkpoint_id: id.to_string(),
+            kind,
+            summary: summary.to_string(),
+            created_at: 0,
+            skipped_files: 0,
+        }
+    }
+
+    #[test]
+    fn rewind_needs_a_choice_and_a_confirmation() {
+        let mut app = attached_app();
+        app.open_rewind_modal();
+        assert_eq!(
+            app.take_commands(),
+            [ClientCommand::ListCheckpoints {
+                session_id: "s1".to_string()
+            }]
+        );
+        assert_eq!(app.accept_rewind(), None, "the list has not arrived");
+        app.apply_event(direct(ServerEvent::CheckpointList {
+            session_id: "s1".to_string(),
+            checkpoints: vec![
+                checkpoint("c2", CheckpointKind::PreShell, "cargo test"),
+                checkpoint("c1", CheckpointKind::Turn, "fix the bug"),
+            ],
+        }));
+        app.modal_move_down();
+        app.modal_move_down();
+        let rendered = render_to_string(&app, 120, 24);
+        assert!(
+            rendered.contains("before command: cargo test"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("▶"), "{rendered}");
+
+        assert_eq!(app.accept_rewind(), None);
+        app.back_from_rewind();
+        assert_eq!(app.accept_rewind(), None, "Esc withdrew the first Enter");
+        assert_eq!(
+            app.accept_rewind(),
+            Some(ClientCommand::RestoreCheckpoint {
+                session_id: "s1".to_string(),
+                checkpoint_id: "c1".to_string(),
+            })
+        );
+        assert_eq!(app.active_modal(), &ActiveModal::None);
+    }
+
+    #[test]
+    fn a_live_rewind_reloads_the_transcript_once() {
+        let mut app = attached_app();
+        let restored = || {
+            live(ServerEvent::CheckpointRestored {
+                checkpoint_id: "c1".to_string(),
+                safety_checkpoint_id: "c9".to_string(),
+                restored_files: 2,
+                deleted_files: 1,
+                skipped: vec!["big.bin".to_string()],
+            })
+        };
+        app.apply_event(live(ServerEvent::UserMessage {
+            content: "undone message".to_string(),
+        }));
+        app.apply_event(restored());
+        assert_eq!(
+            app.take_commands(),
+            [ClientCommand::ResyncSession {
+                session_id: "s1".to_string()
+            }]
+        );
+
+        // The replay starts with `SessionCreated` and ends with the rewind itself.
+        app.apply_event(live(ServerEvent::SessionCreated {
+            session_id: "s1".to_string(),
+            title: "t".to_string(),
+        }));
+        app.apply_event(restored());
+        assert!(app.take_commands().is_empty(), "no endless reload");
+        let rendered = render_to_string(&app, 100, 24);
+        assert!(!rendered.contains("undone message"), "{rendered}");
+        assert!(rendered.contains("2 file(s) restored"), "{rendered}");
+        assert!(rendered.contains("big.bin"), "{rendered}");
     }
 }
