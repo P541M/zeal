@@ -18,7 +18,7 @@ use zeal_agents::{
 use zeal_core::{BackendRegistry, CommandOutcome, CoreEngine, EventStore, ZealConfig};
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, ClientCommand, EventEnvelope,
-    ServerEvent, WorkspaceRef, WorkspaceTrustState,
+    HookStage, ServerEvent, WorkspaceRef, WorkspaceTrustState,
 };
 
 type Effect = Box<dyn Fn() + Send + Sync>;
@@ -169,7 +169,9 @@ impl Harness {
             calls: Arc::clone(&calls),
         }));
         let engine = Arc::new(
-            CoreEngine::with_shared_store(store, config, state, registry, kind).with_safety_net(),
+            CoreEngine::with_shared_store(store, config, state, registry, kind)
+                .with_safety_net()
+                .with_global_hooks(dir.path().join("config")),
         );
         let rx = engine.subscribe_broadcast();
         let outcome = engine
@@ -309,6 +311,13 @@ impl Harness {
         let path = self.ws.join(rel);
         fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         fs::write(path, content).expect("write");
+    }
+
+    /// Writes the user's own `hooks.toml`.
+    fn write_global_hooks(&self, content: &str) {
+        let config = self.dir.path().join("config");
+        fs::create_dir_all(&config).expect("mkdir");
+        fs::write(config.join("hooks.toml"), content).expect("write");
     }
 
     fn read(&self, rel: &str) -> String {
@@ -648,4 +657,167 @@ async fn checkpoints_of_another_session_are_unknown() {
         "{outcome:?}"
     );
     assert_eq!(h.list().await.len(), 1, "no safety checkpoint was taken");
+}
+
+/// Program and leading arguments that run a shell one-liner on this platform.
+fn shell_hook(stage: &str, name: &str, windows: &str, unix: &str, extra: &str) -> String {
+    let command = if cfg!(windows) {
+        json!(["cmd", "/D", "/C", windows])
+    } else {
+        json!(["sh", "-c", unix])
+    };
+    format!("[[{stage}]]\nname = \"{name}\"\ncommand = {command}\n{extra}\n")
+}
+
+/// `(stage, hook name, ok)` of every reported hook run.
+fn hook_runs(events: &[ServerEvent]) -> Vec<(HookStage, String, bool)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            ServerEvent::HookCompleted {
+                stage, hook, ok, ..
+            } => Some((*stage, hook.clone(), *ok)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn failing_pre_tool_hook_blocks_the_call_even_in_yolo() {
+    let (dir, ws) = workspace();
+    let turns = vec![vec![
+        edit(&ws, "a.txt", "agent"),
+        shell(&ws, "echo hi", "b.txt", "agent"),
+    ]];
+    let mut h = Harness::in_dir(
+        dir,
+        ws,
+        ZealConfig::default(),
+        BackendKind::Claude,
+        AutonomyMode::Yolo,
+        turns,
+    )
+    .await;
+    h.write_global_hooks(&shell_hook(
+        "pre_tool",
+        "no-edits",
+        "echo edits are frozen& exit 1",
+        "echo edits are frozen; exit 1",
+        "tools = [\"edit\"]",
+    ));
+    let events = h.turn("go").await;
+    assert!(!h.ws.join("a.txt").exists());
+    assert_eq!(
+        h.read("b.txt"),
+        "agent",
+        "the filter leaves other tools alone"
+    );
+    assert_eq!(
+        hook_runs(&events),
+        [(HookStage::PreTool, "no-edits".to_string(), false)]
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ServerEvent::ToolCallCompleted { is_error: true, summary, .. }
+            if summary.contains("no-edits") && summary.contains("edits are frozen")
+    )));
+    let audit = h
+        .engine
+        .list_permission_audit(&h.session_id)
+        .await
+        .expect("audit");
+    assert!(audit.iter().any(|r| r.rule_matched == "hook:no-edits"));
+}
+
+#[tokio::test]
+async fn passing_pre_tool_hook_does_not_approve_a_call() {
+    let (dir, ws) = workspace();
+    let turns = vec![vec![edit(&ws, "a.txt", "agent")]];
+    let mut h = Harness::in_dir(
+        dir,
+        ws,
+        ZealConfig::default(),
+        BackendKind::Claude,
+        AutonomyMode::Supervised,
+        turns,
+    )
+    .await;
+    h.write_global_hooks(&shell_hook("pre_tool", "ok", "exit 0", "exit 0", ""));
+    h.command(ClientCommand::SendMessage {
+        session_id: h.session_id.clone(),
+        content: "go".to_string(),
+    })
+    .await;
+    let events = h
+        .until(|e| {
+            matches!(
+                e,
+                ServerEvent::PermissionRequested { .. } | ServerEvent::ToolCallCompleted { .. }
+            )
+        })
+        .await;
+    let Some(ServerEvent::PermissionRequested { request_id, .. }) = events.last() else {
+        panic!("expected a prompt: {events:?}");
+    };
+    assert!(hook_runs(&events).is_empty());
+    h.command(ClientCommand::DenyPermission {
+        request_id: request_id.clone(),
+        reason: None,
+    })
+    .await;
+    h.until(|e| matches!(e, ServerEvent::AgentStateChanged { state } if state == "idle"))
+        .await;
+}
+
+#[tokio::test]
+async fn project_hooks_run_only_while_trusted() {
+    let (dir, ws) = workspace();
+    let turns = (0..3).map(|_| vec![edit(&ws, "a.txt", "agent")]).collect();
+    let mut h = Harness::in_dir(
+        dir,
+        ws,
+        ZealConfig::default(),
+        BackendKind::Claude,
+        AutonomyMode::Yolo,
+        turns,
+    )
+    .await;
+    let hook = shell_hook(
+        "post_edit",
+        "mark",
+        "echo ran>hook-ran.txt",
+        "echo ran >hook-ran.txt",
+        "",
+    );
+    h.write(".zeal/hooks.toml", &hook);
+    let events = h.turn("go").await;
+    assert!(hook_runs(&events).is_empty());
+    assert!(!h.ws.join("hook-ran.txt").exists());
+
+    h.trust().await;
+    let events = h.turn("go").await;
+    assert_eq!(
+        hook_runs(&events),
+        [(HookStage::PostEdit, "mark".to_string(), true)]
+    );
+    assert!(h.ws.join("hook-ran.txt").exists());
+
+    fs::remove_file(h.ws.join("hook-ran.txt")).expect("remove");
+    h.write(".zeal/hooks.toml", &format!("# edited\n{hook}"));
+    let events = h.turn("go").await;
+    assert!(hook_runs(&events).is_empty(), "an edited file is untrusted");
+    assert!(!h.ws.join("hook-ran.txt").exists());
+}
+
+#[tokio::test]
+async fn invalid_global_hooks_stop_the_turn_before_the_agent_runs() {
+    let mut h = Harness::new(BackendKind::Claude, AutonomyMode::Yolo, vec![Vec::new()]).await;
+    h.write_global_hooks("[[pre_tol]]\nname = \"guard\"\n");
+    let events = h.turn("go").await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ServerEvent::Error { message } if message.contains("hooks.toml")))
+    );
+    assert!(h.calls.lock().expect("lock").is_empty());
 }

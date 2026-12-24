@@ -309,6 +309,7 @@ fn build_claude_args_never_uses_bypass_and_scrubs_zeal_env() {
         external_session_id: Some("claude-prev-99".to_string()),
         model: Some("sonnet".to_string()),
         effort: Some("high".to_string()),
+        after_tool: None,
     };
 
     let args = backend.build_args(&req);

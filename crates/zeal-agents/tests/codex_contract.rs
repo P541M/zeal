@@ -19,6 +19,7 @@ fn sample_req(ext_id: Option<&str>) -> BackendTurnRequest {
         external_session_id: ext_id.map(str::to_string),
         model: Some("codex-1".to_string()),
         effort: None,
+        after_tool: None,
     }
 }
 

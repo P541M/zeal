@@ -59,6 +59,24 @@ pub struct BackendTurnRequest {
     pub external_session_id: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// Called after each successful tool call by backends that run tools themselves.
+    /// External CLIs ignore it.
+    pub after_tool: Option<ToolResultCallback>,
+}
+
+type ToolResultFuture = Pin<Box<dyn Future<Output = Option<String>> + Send>>;
+
+/// Async callback that receives the name and input of a tool that succeeded.
+/// Text it returns is appended to the result the model sees.
+#[derive(Clone)]
+pub struct ToolResultCallback(
+    pub Arc<dyn Fn(String, serde_json::Value) -> ToolResultFuture + Send + Sync>,
+);
+
+impl std::fmt::Debug for ToolResultCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ToolResultCallback")
+    }
 }
 
 /// Permission query raised by an external backend (e.g. Claude `can_use_tool`).

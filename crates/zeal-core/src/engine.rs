@@ -1,6 +1,7 @@
 use crate::CoreError;
 use crate::checkpoints::{CheckpointService, TurnGuard};
 use crate::config::ZealConfig;
+use crate::hooks::{Hook, HookContext, HookOutcome, HookSet, run_hook};
 use crate::native_agent::NativeAgentBackend;
 use crate::permissions::{
     BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest, redact_secrets,
@@ -10,7 +11,7 @@ use crate::store::{
     now_unix_secs,
 };
 use crate::trust::{ProjectPolicy, WorkspaceTrust};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
@@ -20,12 +21,12 @@ use uuid::Uuid;
 use zeal_agents::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
     BackendTurnRequest, ChildPidCallback, ClaudeCodeBackend, ClaudeCodeConfig, CodexBackend,
-    CodexConfig, EchoBackend, PermissionCallback,
+    CodexConfig, EchoBackend, PermissionCallback, ToolResultCallback,
 };
 use zeal_llm::SecretStore;
 use zeal_protocol::{
-    AutonomyMode, BackendKind, CheckpointKind, ClientCommand, EventEnvelope, PermissionDecision,
-    PermissionScope, ServerEvent, SessionSummary, WorkspaceRef,
+    AutonomyMode, BackendKind, CheckpointKind, ClientCommand, EventEnvelope, HookStage,
+    PermissionDecision, PermissionScope, ServerEvent, SessionSummary, WorkspaceRef,
 };
 use zeal_workspace::{Snapshot, WorkspaceError};
 
@@ -135,6 +136,8 @@ struct EngineShared {
     child_pid_hook: Arc<std::sync::Mutex<Option<ChildPidCallback>>>,
     child_pid_exit_hook: Arc<std::sync::Mutex<Option<ChildPidCallback>>>,
     checkpoints: Option<Arc<CheckpointService>>,
+    /// Directory of the user's own `hooks.toml`.
+    hooks_dir: Option<PathBuf>,
 }
 
 impl EngineShared {
@@ -328,6 +331,83 @@ impl EngineShared {
         Some(reason)
     }
 
+    /// Runs one hook. Every failure is reported to clients, and so is every completed
+    /// `post_edit` and `on_stop` hook; a passing `pre_tool` hook would only be noise.
+    async fn run_scoped_hook(
+        &self,
+        scope: &TurnScope,
+        hook: &Hook,
+        tool: Option<(&str, &serde_json::Value)>,
+    ) -> HookOutcome {
+        let context = HookContext {
+            session_id: &scope.session_id,
+            workspace_root: &scope.workspace_root,
+            tool,
+        };
+        let outcome = run_hook(hook, context, Some(&scope.on_spawn), &scope.cancel).await;
+        if !outcome.ok || hook.stage != HookStage::PreTool {
+            self.emit(
+                &scope.session_id,
+                ServerEvent::HookCompleted {
+                    stage: hook.stage,
+                    hook: hook.name.clone(),
+                    ok: outcome.ok,
+                    detail: outcome.detail.clone(),
+                },
+            )
+            .await;
+        }
+        outcome
+    }
+
+    /// Runs the `pre_tool` hooks for a call the broker did not deny. The first hook
+    /// that does not exit with 0 denies the call. A passing hook approves nothing.
+    async fn denied_by_hook(
+        &self,
+        scope: &TurnScope,
+        action: ToolActionKind,
+        tool_name: &str,
+        input: &serde_json::Value,
+    ) -> Option<BrokerVerdict> {
+        for hook in scope.hooks_for(HookStage::PreTool, action, tool_name) {
+            let outcome = self
+                .run_scoped_hook(scope, hook, Some((tool_name, input)))
+                .await;
+            if !outcome.ok {
+                return Some(BrokerVerdict::Deny {
+                    reason: format!("blocked by hook '{}': {}", hook.name, outcome.detail),
+                    rule_matched: format!("hook:{}", hook.name),
+                });
+            }
+        }
+        None
+    }
+
+    /// Runs the `post_edit` hooks after a successful edit and returns what the model
+    /// should know about failures.
+    async fn run_post_edit_hooks(
+        &self,
+        scope: &TurnScope,
+        tool_name: &str,
+        input: &serde_json::Value,
+    ) -> Option<String> {
+        let mut notes = Vec::new();
+        for hook in scope.hooks_for(HookStage::PostEdit, ToolActionKind::Edit, tool_name) {
+            let outcome = self
+                .run_scoped_hook(scope, hook, Some((tool_name, input)))
+                .await;
+            let mut failures = scope.post_edit_failures.lock().await;
+            if outcome.ok {
+                failures.remove(&hook.name);
+            } else {
+                let note = format!("Hook '{}' failed: {}", hook.name, outcome.detail);
+                failures.insert(hook.name.clone(), note.clone());
+                notes.push(note);
+            }
+        }
+        (!notes.is_empty()).then(|| notes.join("\n\n"))
+    }
+
     /// Persists and broadcasts `event`. A storage failure is logged, not returned,
     /// because a turn must still finish and release its resources.
     async fn emit(&self, session_id: &str, event: ServerEvent) {
@@ -381,6 +461,13 @@ struct TurnScope {
     turn_seq: u64,
     /// User and project globs that must not enter a checkpoint.
     protected_globs: Vec<String>,
+    /// The user's hooks, then those of a trusted project.
+    hooks: HookSet,
+    /// Latest failure of each `post_edit` hook, by hook name.
+    post_edit_failures: Mutex<BTreeMap<String, String>>,
+    /// Registers a child process so it cannot use privileged commands (D18).
+    on_spawn: ChildPidCallback,
+    cancel: CancellationToken,
     /// Shell commands that already passed through the permission callback. The lock
     /// is held while snapshotting, so the late fallback for commands an external
     /// CLI runs without asking can never record a state from after a command.
@@ -388,6 +475,17 @@ struct TurnScope {
 }
 
 impl TurnScope {
+    fn hooks_for<'a>(
+        &'a self,
+        stage: HookStage,
+        action: ToolActionKind,
+        tool_name: &'a str,
+    ) -> impl Iterator<Item = &'a Hook> {
+        self.hooks
+            .stage(stage)
+            .filter(move |hook| hook.applies_to(tool_name, action.as_str()))
+    }
+
     fn checkpoint(&self, kind: CheckpointKind, summary: String) -> CheckpointRequest {
         CheckpointRequest {
             session_id: self.session_id.clone(),
@@ -507,6 +605,7 @@ pub struct CoreEngine {
     config: ZealConfig,
     state_dir: PathBuf,
     checkpoints: Option<Arc<CheckpointService>>,
+    hooks_dir: Option<PathBuf>,
     broker: Arc<PermissionBroker>,
     backends: Arc<BackendRegistry>,
     default_backend: BackendKind,
@@ -572,6 +671,7 @@ impl CoreEngine {
             config,
             state_dir,
             checkpoints: None,
+            hooks_dir: None,
             broker,
             backends: Arc::new(backends),
             default_backend,
@@ -580,6 +680,16 @@ impl CoreEngine {
             session_turns: Arc::new(Mutex::new(HashMap::new())),
             pending_permissions: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Runs the hooks in `<config_dir>/hooks.toml` in every workspace.
+    ///
+    /// Hooks of trusted repositories always run; the `zeal` binary calls this to add
+    /// the user's own.
+    #[must_use]
+    pub fn with_global_hooks(mut self, config_dir: PathBuf) -> Self {
+        self.hooks_dir = Some(config_dir);
+        self
     }
 
     /// Enables checkpoints and rewind, as configured by `[checkpoints]`.
@@ -1043,6 +1153,7 @@ impl CoreEngine {
             child_pid_hook: Arc::clone(&self.child_pid_hook),
             child_pid_exit_hook: Arc::clone(&self.child_pid_exit_hook),
             checkpoints: self.checkpoints.clone(),
+            hooks_dir: self.hooks_dir.clone(),
         }
     }
 
@@ -1097,13 +1208,19 @@ async fn run_single_turn(
 ) {
     let store = Arc::clone(&shared.store);
     let sid = sid_task.to_string();
+    let hooks_dir = shared.hooks_dir.clone();
     let loaded = blocking(move || {
         let session = store.get_session(&sid)?;
         let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
-        Ok((session, trust))
+        let mut hooks = match hooks_dir {
+            Some(dir) => HookSet::load_global(&dir).map_err(CoreError::InvalidData)?,
+            None => HookSet::default(),
+        };
+        hooks.extend(trust.policy.hooks.clone());
+        Ok((session, trust, hooks))
     })
     .await;
-    let (latest, trust) = match loaded {
+    let (latest, trust, hooks) = match loaded {
         Ok(loaded) => loaded,
         Err(err) => {
             shared
@@ -1111,6 +1228,15 @@ async fn run_single_turn(
                     sid_task,
                     ServerEvent::Error {
                         message: err.to_string(),
+                    },
+                )
+                .await;
+            drop(queued.workspace_guard);
+            shared
+                .emit(
+                    sid_task,
+                    ServerEvent::AgentStateChanged {
+                        state: "idle".to_string(),
                     },
                 )
                 .await;
@@ -1130,6 +1256,20 @@ async fn run_single_turn(
         shared.emit(sid_task, trust.to_event(false)).await;
     }
 
+    let spawned_pids: Arc<std::sync::Mutex<Vec<u32>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let on_spawn: ChildPidCallback = {
+        let outer = shared.child_pid_hook.lock().ok().and_then(|s| s.clone());
+        let recorded = Arc::clone(&spawned_pids);
+        Arc::new(move |pid| {
+            if let Ok(mut list) = recorded.lock() {
+                list.push(pid);
+            }
+            if let Some(ref hook) = outer {
+                hook(pid);
+            }
+        })
+    };
+
     let workspace_root = PathBuf::from(&latest.workspace_root);
     let scope = Arc::new(TurnScope {
         session_id: sid_task.to_string(),
@@ -1142,6 +1282,10 @@ async fn run_single_turn(
             .cloned()
             .collect(),
         policy: trust.policy,
+        hooks,
+        post_edit_failures: Mutex::new(BTreeMap::new()),
+        on_spawn: Arc::clone(&on_spawn),
+        cancel: cancel.clone(),
         turn_seq: queued.user_seq,
         prompted_commands: Mutex::new(HashSet::new()),
     });
@@ -1183,20 +1327,6 @@ async fn run_single_turn(
         })
     };
 
-    let spawned_pids: Arc<std::sync::Mutex<Vec<u32>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let spawn_hook: Option<ChildPidCallback> = {
-        let outer = shared.child_pid_hook.lock().ok().and_then(|s| s.clone());
-        let recorded = Arc::clone(&spawned_pids);
-        Some(Arc::new(move |pid| {
-            if let Ok(mut list) = recorded.lock() {
-                list.push(pid);
-            }
-            if let Some(ref hook) = outer {
-                hook(pid);
-            }
-        }))
-    };
-
     let mut prompt = queued.content;
     // The native agent rebuilds its history from the store, so only external CLIs
     // lose the conversation when their session is replaced by a rewind.
@@ -1217,6 +1347,23 @@ async fn run_single_turn(
         }
     }
 
+    let after_tool = {
+        let shared = shared.clone();
+        let scope = Arc::clone(&scope);
+        ToolResultCallback(Arc::new(move |tool_name, input| {
+            let shared = shared.clone();
+            let scope = Arc::clone(&scope);
+            Box::pin(async move {
+                let (action, _, _) =
+                    PermissionBroker::classify_tool(&tool_name, &input, &scope.workspace_root);
+                if action != ToolActionKind::Edit {
+                    return None;
+                }
+                shared.run_post_edit_hooks(&scope, &tool_name, &input).await
+            })
+        }))
+    };
+
     let turn_req = BackendTurnRequest {
         session_id: sid_task.to_string(),
         workspace_root,
@@ -1224,6 +1371,7 @@ async fn run_single_turn(
         external_session_id: latest.external_session_id,
         model: latest.model,
         effort: None,
+        after_tool: Some(after_tool),
     };
 
     let forward = shared.clone();
@@ -1232,6 +1380,8 @@ async fn run_single_turn(
     let forward_scope = Arc::clone(&scope);
     let forward_task = tokio::spawn(async move {
         let mut saw_completed = false;
+        // Edits in progress, by call ID. The native agent runs its hooks itself.
+        let mut edits: HashMap<String, (String, String)> = HashMap::new();
         while let Some(ev) = ev_rx.recv().await {
             match ev {
                 BackendEvent::ExternalSessionId(ext_id) => {
@@ -1262,6 +1412,9 @@ async fn run_single_turn(
                         &serde_json::Value::Null,
                         &forward_scope.workspace_root,
                     );
+                    if action == ToolActionKind::Edit && forward_backend != BackendKind::Native {
+                        edits.insert(call_id.clone(), (tool_name.clone(), input_summary.clone()));
+                    }
                     // External CLIs run some commands without asking. The native agent
                     // always asks first.
                     if action == ToolActionKind::Shell && forward_backend != BackendKind::Native {
@@ -1304,6 +1457,7 @@ async fn run_single_turn(
                     is_error,
                     summary,
                 } => {
+                    let finished_edit = edits.remove(&call_id);
                     forward
                         .emit(
                             &forward_sid,
@@ -1314,6 +1468,16 @@ async fn run_single_turn(
                             },
                         )
                         .await;
+                    if let Some((tool_name, input_summary)) = finished_edit
+                        && !is_error
+                    {
+                        // The CLI already has the tool result, so the failure is only
+                        // recorded here.
+                        let input = serde_json::json!({ "summary": input_summary });
+                        forward
+                            .run_post_edit_hooks(&forward_scope, &tool_name, &input)
+                            .await;
+                    }
                 }
                 BackendEvent::UsageUpdated {
                     input_tokens,
@@ -1359,7 +1523,7 @@ async fn run_single_turn(
 
     let run_res = queued
         .backend
-        .run_turn(turn_req, ev_tx, on_permission, spawn_hook, cancel)
+        .run_turn(turn_req, ev_tx, on_permission, Some(on_spawn), cancel)
         .await;
     let saw_completed = forward_task.await.unwrap_or(false);
 
@@ -1556,6 +1720,13 @@ async fn evaluate_and_await_permission(
         &perm_req,
         &scope.policy.overlay,
     );
+    if !matches!(verdict, BrokerVerdict::Deny { .. })
+        && let Some(denial) = shared
+            .denied_by_hook(&scope, action, &query.tool_name, &query.input)
+            .await
+    {
+        verdict = denial;
+    }
     let shell_command = (action == ToolActionKind::Shell
         && !matches!(verdict, BrokerVerdict::Deny { .. }))
     .then(|| perm_req.command.clone().unwrap_or_default());

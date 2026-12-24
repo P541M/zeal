@@ -17,6 +17,20 @@ pub enum ToolActionKind {
     External,
 }
 
+impl ToolActionKind {
+    /// Name used in the `tools` filter of hooks.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Search => "search",
+            Self::Edit => "edit",
+            Self::Shell => "shell",
+            Self::External => "external",
+        }
+    }
+}
+
 /// Normalized tool call evaluated by [`PermissionBroker`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolPermissionRequest {

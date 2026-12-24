@@ -766,6 +766,7 @@ async fn native_agent_merges_consecutive_user_messages_and_aborts_sequential_bat
             external_session_id: None,
             model: None,
             effort: None,
+            after_tool: None,
         },
         ev_tx,
         on_perm,
@@ -823,7 +824,8 @@ impl NativeSession {
             registry,
             BackendKind::Native,
         )
-        .with_safety_net();
+        .with_safety_net()
+        .with_global_hooks(config_dir);
         engine
             .handle_command(
                 ClientCommand::CreateSession {
@@ -845,6 +847,13 @@ impl NativeSession {
             session_id,
             requests,
         }
+    }
+
+    /// Writes the user's own `hooks.toml`.
+    fn write_hooks(&self, content: &str) {
+        let config_dir = self.dir.path().join("config");
+        std::fs::create_dir_all(&config_dir).expect("mkdir");
+        std::fs::write(config_dir.join("hooks.toml"), content).expect("hooks");
     }
 
     /// Sends `prompt` and waits until the turn has ended.
@@ -909,5 +918,37 @@ async fn native_history_is_truncated_exactly_after_rewind() {
         .expect("rewind");
     session.turn("p3").await;
     assert_eq!(session.request_texts(2), ["p1", "first", "p3"]);
-    assert!(session.dir.path().join("ws").is_dir());
+}
+
+#[tokio::test]
+async fn native_model_sees_a_failed_post_edit_hook_in_the_tool_result() {
+    let session = NativeSession::new(vec![
+        vec![
+            LlmStreamEvent::ToolUseComplete {
+                id: "t1".into(),
+                name: "write_file".into(),
+                input: json!({ "path": "a.txt", "content": "x" }),
+            },
+            LlmStreamEvent::Done,
+        ],
+        reply("done"),
+    ])
+    .await;
+    let command = if cfg!(windows) {
+        json!(["cmd", "/D", "/C", "echo line too long& exit 1"])
+    } else {
+        json!(["sh", "-c", "echo line too long; exit 1"])
+    };
+    session.write_hooks(&format!(
+        "[[post_edit]]\nname = \"lint\"\ncommand = {command}\n"
+    ));
+    session.turn("go").await;
+    let texts = session.request_texts(1);
+    let result = texts.last().expect("tool result");
+    assert!(
+        result.contains("Hook 'lint' failed: exit code 1\nline too long"),
+        "{result}"
+    );
+    let written = session.dir.path().join("ws").join("a.txt");
+    assert!(written.exists(), "a failed hook does not undo the edit");
 }

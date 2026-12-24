@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeal_agents::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
-    BackendTurnRequest, ChildPidCallback, PermissionCallback,
+    BackendTurnRequest, ChildPidCallback, PermissionCallback, ToolResultCallback,
 };
 use zeal_llm::{
     AnthropicProvider, ContentBlock, GeminiProvider, LlmError, LlmMessage, LlmProvider, LlmRequest,
@@ -292,6 +292,7 @@ impl AgentBackend for NativeAgentBackend {
                             &event_tx,
                             &on_permission,
                             &on_spawn,
+                            &req.after_tool,
                             &cancel,
                         )
                     });
@@ -316,6 +317,7 @@ impl AgentBackend for NativeAgentBackend {
                             &event_tx,
                             &on_permission,
                             &on_spawn,
+                            &req.after_tool,
                             &cancel,
                         )
                         .await?;
@@ -441,6 +443,7 @@ async fn execute_single_tool(
     event_tx: &mpsc::Sender<BackendEvent>,
     on_permission: &PermissionCallback,
     on_spawn: &Option<ChildPidCallback>,
+    after_tool: &Option<ToolResultCallback>,
     cancel: &CancellationToken,
 ) -> Result<ContentBlock, AgentError> {
     if cancel.is_cancelled() {
@@ -479,7 +482,7 @@ async fn execute_single_tool(
         })
         .await;
 
-    let (output, is_error) = run_tool_dispatch(
+    let (mut output, is_error) = run_tool_dispatch(
         &call_id,
         &tool_name,
         &effective_input,
@@ -492,6 +495,13 @@ async fn execute_single_tool(
     .await;
 
     let summary = truncate_first_line(&output, 120);
+    if let Some(after_tool) = after_tool
+        && !is_error
+        && let Some(note) = (after_tool.0)(tool_name, effective_input).await
+    {
+        output.push_str("\n\n");
+        output.push_str(&note);
+    }
     let _ = event_tx
         .send(BackendEvent::ToolCallCompleted {
             call_id: call_id.clone(),
