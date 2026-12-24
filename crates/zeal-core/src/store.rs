@@ -1501,5 +1501,7 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::WorktreeList { .. } => "worktree_list",
         ServerEvent::DiffUpdated { .. } => "diff_updated",
         ServerEvent::WorktreeMerged { .. } => "worktree_merged",
+        ServerEvent::HandoffCreated { .. } => "handoff_created",
+        ServerEvent::ProviderHealthUpdated { .. } => "provider_health_updated",
     }
 }

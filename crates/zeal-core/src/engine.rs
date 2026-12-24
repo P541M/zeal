@@ -1472,6 +1472,14 @@ impl CoreEngine {
                 Ok(CommandOutcome::Accepted { session_id: None })
             }
 
+            ClientCommand::SwitchBackend { .. } => Ok(CommandOutcome::Rejected {
+                reason: "backend handoff not yet implemented".to_string(),
+            }),
+
+            ClientCommand::CheckProviderHealth => Ok(CommandOutcome::Rejected {
+                reason: "provider health check not yet implemented".to_string(),
+            }),
+
             ClientCommand::GetWorkspaceTrust { workspace } => {
                 self.with_workspace(workspace, |store, root| {
                     Ok(WorkspaceTrust::evaluate(store, root))

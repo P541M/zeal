@@ -807,6 +807,7 @@ impl TuiApp {
                     applied_files.join(", ")
                 ));
             }
+            ServerEvent::HandoffCreated { .. } | ServerEvent::ProviderHealthUpdated { .. } => {}
         }
     }
 

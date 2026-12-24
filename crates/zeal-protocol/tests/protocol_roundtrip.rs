@@ -63,7 +63,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 5);
+    assert_eq!(PROTOCOL_VERSION, 6);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -425,7 +425,7 @@ fn restricted_trust_states() {
 async fn roundtrip_phase_3a_acp_and_worktree_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 5);
+    assert_eq!(PROTOCOL_VERSION, 6);
     assert_eq!(BackendKind::Acp.as_str(), "acp");
 
     for mode in [CheckoutMode::Local, CheckoutMode::Worktree] {
@@ -589,4 +589,88 @@ async fn roundtrip_phase_3a_acp_and_worktree_types() {
             ..
         }
     ));
+}
+
+#[tokio::test]
+async fn roundtrip_phase_3b_handoff_and_health_types() {
+    use zeal_protocol::{ProviderHealthEntry, ProviderHealthStatus, SandboxMode};
+
+    let (mut client, mut server) = tokio::io::duplex(32 * 1024);
+
+    assert_eq!(PROTOCOL_VERSION, 6);
+    assert_eq!(SandboxMode::default(), SandboxMode::WorkspaceWrite);
+
+    for mode in [
+        SandboxMode::Off,
+        SandboxMode::WorkspaceWrite,
+        SandboxMode::ReadOnly,
+    ] {
+        write_frame(&mut client, &mode).await.unwrap();
+        let decoded: Option<SandboxMode> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(mode));
+    }
+
+    let entries = vec![
+        ProviderHealthEntry {
+            backend: BackendKind::Native,
+            acp_agent: None,
+            status: ProviderHealthStatus::Ready,
+            last_checked_at: 1_760_000_000,
+        },
+        ProviderHealthEntry {
+            backend: BackendKind::Claude,
+            acp_agent: None,
+            status: ProviderHealthStatus::RateLimited {
+                reset_at_unix: Some(1_760_000_500),
+            },
+            last_checked_at: 1_760_000_000,
+        },
+        ProviderHealthEntry {
+            backend: BackendKind::Acp,
+            acp_agent: Some("agy".to_string()),
+            status: ProviderHealthStatus::Unavailable {
+                reason: "not installed".to_string(),
+            },
+            last_checked_at: 1_760_000_000,
+        },
+    ];
+
+    let commands = [
+        ClientCommand::SwitchBackend {
+            session_id: "sess-3b".to_string(),
+            target_backend: BackendKind::Codex,
+            target_model: Some("o4-mini".to_string()),
+            target_acp_agent: None,
+            reason: Some("rate limit".to_string()),
+        },
+        ClientCommand::CheckProviderHealth,
+    ];
+    for cmd in &commands {
+        assert!(!cmd.is_privileged(), "expected unprivileged: {cmd:?}");
+        write_frame(&mut client, cmd).await.unwrap();
+        let decoded: Option<ClientCommand> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded.as_ref(), Some(cmd));
+    }
+
+    let events = [
+        ServerEvent::HandoffCreated {
+            handoff_id: "ho-1".to_string(),
+            session_id: "sess-3b".to_string(),
+            from_backend: BackendKind::Claude,
+            to_backend: BackendKind::Codex,
+            reason: "rate limit".to_string(),
+            summary_md: "## Handoff".to_string(),
+        },
+        ServerEvent::ProviderHealthUpdated { providers: entries },
+    ];
+    for (idx, event) in events.into_iter().enumerate() {
+        let env = EventEnvelope {
+            session_id: "sess-3b".to_string(),
+            seq: idx as u64 + 1,
+            event,
+        };
+        write_frame(&mut server, &env).await.unwrap();
+        let decoded: Option<EventEnvelope> = read_frame(&mut client).await.unwrap();
+        assert_eq!(decoded, Some(env));
+    }
 }
