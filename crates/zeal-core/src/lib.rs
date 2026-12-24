@@ -10,6 +10,7 @@ pub mod instructions;
 pub mod native_agent;
 pub mod paths;
 pub mod permissions;
+pub mod routing;
 pub mod store;
 pub mod transport;
 pub mod trust;
@@ -20,7 +21,7 @@ use thiserror::Error;
 pub use acl::{restrict_path_to_owner, write_owner_only_file};
 pub use config::{
     AcpAgentEntry, AcpSettings, CheckpointConfig, CodexSettings, DaemonConfig, LlmConfig,
-    LoggingConfig, PermissionsConfig, SandboxSettings, ZealConfig,
+    LoggingConfig, PermissionsConfig, RoutingConfig, SandboxSettings, ZealConfig,
 };
 pub use engine::{BackendRegistry, CommandOutcome, CoreEngine};
 pub use handoff::{HandoffRecord, MAX_HANDOFF_BYTES, build_handoff_bundle};
@@ -32,6 +33,7 @@ pub use permissions::{
     BrokerVerdict, PermissionBroker, PolicyOverlay, ToolActionKind, ToolPermissionRequest,
     canonicalize_with_ancestors, redact_secrets,
 };
+pub use routing::{RateLimitTracker, TRACKED_PROVIDERS};
 pub use store::{
     CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,
     WorktreeRecord,

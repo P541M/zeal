@@ -7,6 +7,7 @@ use crate::native_agent::NativeAgentBackend;
 use crate::permissions::{
     BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest, redact_secrets,
 };
+use crate::routing::{RateLimitTracker, TRACKED_PROVIDERS};
 use crate::store::{
     CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,
     WorktreeRecord, now_unix_secs,
@@ -149,6 +150,7 @@ struct EngineShared {
     hooks_dir: Option<PathBuf>,
     state_dir: PathBuf,
     sandbox: SandboxSettings,
+    rate_limits: Arc<RateLimitTracker>,
 }
 
 impl EngineShared {
@@ -725,6 +727,7 @@ pub struct CoreEngine {
     child_pid_exit_hook: Arc<std::sync::Mutex<Option<ChildPidCallback>>>,
     session_turns: Arc<Mutex<HashMap<String, SessionTurnState>>>,
     pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    rate_limits: Arc<RateLimitTracker>,
 }
 
 impl CoreEngine {
@@ -776,6 +779,7 @@ impl CoreEngine {
             config.permissions.clone(),
             state_dir.clone(),
         ));
+        let rate_limits = Arc::new(RateLimitTracker::new(config.routing.clone()));
         Self {
             store,
             write_lock: Arc::new(Mutex::new(())),
@@ -791,6 +795,7 @@ impl CoreEngine {
             child_pid_exit_hook: Arc::new(std::sync::Mutex::new(None)),
             session_turns: Arc::new(Mutex::new(HashMap::new())),
             pending_permissions: Arc::new(Mutex::new(HashMap::new())),
+            rate_limits,
         }
     }
 
@@ -839,6 +844,12 @@ impl CoreEngine {
     #[must_use]
     pub fn config(&self) -> &ZealConfig {
         &self.config
+    }
+
+    /// Returns the shared [`RateLimitTracker`] (used by background routing and Phase 3C queues).
+    #[must_use]
+    pub fn rate_limits(&self) -> Arc<RateLimitTracker> {
+        Arc::clone(&self.rate_limits)
     }
 
     /// Subscribes to live [`EventEnvelope`]s emitted after SQLite persistence.
@@ -1612,9 +1623,14 @@ impl CoreEngine {
                 })
             }
 
-            ClientCommand::CheckProviderHealth => Ok(CommandOutcome::Rejected {
-                reason: "provider health check not yet implemented".to_string(),
-            }),
+            ClientCommand::CheckProviderHealth => {
+                let providers = self
+                    .rate_limits
+                    .snapshot(TRACKED_PROVIDERS, now_unix_secs());
+                Ok(CommandOutcome::Direct(ServerEvent::ProviderHealthUpdated {
+                    providers,
+                }))
+            }
 
             ClientCommand::GetWorkspaceTrust { workspace } => {
                 self.with_workspace(workspace, |store, root| {
@@ -1719,6 +1735,7 @@ impl CoreEngine {
             hooks_dir: self.hooks_dir.clone(),
             state_dir: self.state_dir.clone(),
             sandbox: self.config.sandbox.clone(),
+            rate_limits: Arc::clone(&self.rate_limits),
         }
     }
 
@@ -2241,6 +2258,21 @@ async fn run_backend(
                                 reset_at_unix,
                                 message: redact_secrets(&message),
                             },
+                        )
+                        .await;
+                    let now = now_unix_secs();
+                    forward
+                        .rate_limits
+                        .record_rate_limit(forward_backend, reset_at_unix, now);
+                    let mut tracked = TRACKED_PROVIDERS.to_vec();
+                    if !tracked.contains(&forward_backend) {
+                        tracked.push(forward_backend);
+                    }
+                    let providers = forward.rate_limits.snapshot(&tracked, now);
+                    forward
+                        .emit(
+                            &forward_sid,
+                            ServerEvent::ProviderHealthUpdated { providers },
                         )
                         .await;
                 }
