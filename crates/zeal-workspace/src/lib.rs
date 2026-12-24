@@ -1,10 +1,15 @@
 //! Shadow Git checkpoints of a workspace, isolated from the user's own repository.
 
+mod diff;
 mod filter;
 mod git;
 mod shadow;
 mod worktree;
 
+pub use diff::{
+    ApplyReport, WorkspaceDiffHunk, WorkspaceDiffLine, WorkspaceDiffLineKind, WorkspaceFileDiff,
+    WorkspaceFileDiffStatus, apply_selected_hunks, compute_worktree_diff,
+};
 pub use filter::{is_builtin_secret, matches_protected_glob};
 #[doc(hidden)]
 pub use git::redact_git_text;
@@ -56,6 +61,10 @@ pub enum WorkspaceError {
         rolled_back: bool,
         safety_commit: String,
     },
+
+    /// Selective hunk application conflicted with the target checkout. Nothing was changed.
+    #[error("diff conflict: {0}")]
+    Conflict(String),
 
     /// Filesystem error.
     #[error("I/O error at '{}': {source}", path.display())]

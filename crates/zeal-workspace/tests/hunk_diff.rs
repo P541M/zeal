@@ -1,0 +1,174 @@
+use std::collections::HashSet;
+use std::path::Path;
+use std::process::Command;
+use tempfile::TempDir;
+use zeal_workspace::{
+    WorkspaceDiffHunk, WorkspaceDiffLine, WorkspaceDiffLineKind, WorkspaceError, WorkspaceFileDiff,
+    WorkspaceFileDiffStatus, WorktreeManager, apply_selected_hunks, compute_worktree_diff,
+    find_git,
+};
+
+fn git_cmd(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@localhost")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@localhost")
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn init_repo(dir: &Path, files: &[(&str, &str)]) {
+    git_cmd(dir, &["init"]);
+    git_cmd(dir, &["config", "core.autocrlf", "false"]);
+    for (rel, content) in files {
+        let p = dir.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&p, content).expect("write");
+    }
+    git_cmd(dir, &["add", "-A"]);
+    git_cmd(dir, &["commit", "-m", "initial"]);
+}
+
+#[test]
+fn computes_two_separate_hunks_and_applies_only_selected_hunk() {
+    let dir = TempDir::new().expect("tempdir");
+    let orig_lines: Vec<String> = (1..=30).map(|i| format!("line {i}")).collect();
+    let orig_crlf = format!("{}\r\n", orig_lines.join("\r\n"));
+    init_repo(dir.path(), &[("notes.txt", &orig_crlf)]);
+
+    let git = find_git(None, dir.path()).expect("find git");
+    let mgr = WorktreeManager::new(git.clone(), dir.path().to_path_buf()).expect("mgr");
+    let wt = mgr.create("s1", "wt-crlf").expect("create");
+
+    let mut mod_lines = orig_lines.clone();
+    mod_lines[1] = "line 2 MODIFIED".to_string();
+    mod_lines[24] = "line 25 MODIFIED".to_string();
+    let mod_crlf = format!("{}\r\n", mod_lines.join("\r\n"));
+    std::fs::write(wt.path.join("notes.txt"), &mod_crlf).expect("write wt");
+
+    let diffs = compute_worktree_diff(&git, &wt.path, &wt.base_oid).expect("diff");
+    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs[0].path, "notes.txt");
+    assert_eq!(diffs[0].status, WorkspaceFileDiffStatus::Modified);
+    assert_eq!(diffs[0].hunks.len(), 2, "expected 2 hunks: {:?}", diffs[0]);
+
+    let mut selected = HashSet::new();
+    selected.insert(diffs[0].hunks[0].id.clone());
+
+    let report = apply_selected_hunks(dir.path(), &wt.path, &diffs, &selected).expect("apply");
+    assert_eq!(report.applied_files, vec!["notes.txt".to_string()]);
+    assert_eq!(report.applied_hunks, 1);
+
+    let result = std::fs::read_to_string(dir.path().join("notes.txt")).expect("read target");
+    assert!(result.contains("\r\n"), "CRLF must be preserved");
+    assert!(result.contains("line 2 MODIFIED\r\n"));
+    assert!(result.contains("line 25\r\n"));
+    assert!(!result.contains("line 25 MODIFIED"));
+}
+
+#[test]
+fn excludes_secret_files_and_supports_added_and_deleted_files() {
+    let dir = TempDir::new().expect("tempdir");
+    init_repo(dir.path(), &[("old.rs", "fn old() {}\n")]);
+
+    let git = find_git(None, dir.path()).expect("find git");
+    let mgr = WorktreeManager::new(git.clone(), dir.path().to_path_buf()).expect("mgr");
+    let wt = mgr.create("s2", "wt-files").expect("create");
+
+    std::fs::write(wt.path.join(".env.local"), "SECRET=super\n").expect("write env");
+    std::fs::write(wt.path.join("new.rs"), "fn brand_new() {}\n").expect("write new");
+    std::fs::remove_file(wt.path.join("old.rs")).expect("delete old");
+
+    let diffs = compute_worktree_diff(&git, &wt.path, &wt.base_oid).expect("diff");
+    assert!(
+        !diffs.iter().any(|d| d.path.contains(".env")),
+        ".env.local must never appear in diff: {diffs:?}"
+    );
+    let added = diffs.iter().find(|d| d.path == "new.rs").expect("new.rs");
+    assert_eq!(added.status, WorkspaceFileDiffStatus::Added);
+    let deleted = diffs.iter().find(|d| d.path == "old.rs").expect("old.rs");
+    assert_eq!(deleted.status, WorkspaceFileDiffStatus::Deleted);
+
+    let mut selected = HashSet::new();
+    selected.insert(added.hunks[0].id.clone());
+    selected.insert(deleted.hunks[0].id.clone());
+    let report = apply_selected_hunks(dir.path(), &wt.path, &diffs, &selected).expect("apply");
+    assert_eq!(report.applied_hunks, 2);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("new.rs")).expect("read new"),
+        "fn brand_new() {}\n"
+    );
+    assert!(!dir.path().join("old.rs").exists());
+
+    // Direct forged secret diff must be rejected.
+    let forged = vec![WorkspaceFileDiff {
+        path: ".env.local".to_string(),
+        status: WorkspaceFileDiffStatus::Added,
+        hunks: vec![WorkspaceDiffHunk {
+            id: "forged".to_string(),
+            old_start: 0,
+            old_lines: 0,
+            new_start: 1,
+            new_lines: 1,
+            lines: vec![WorkspaceDiffLine {
+                kind: WorkspaceDiffLineKind::Add,
+                content: "LEAK=1".to_string(),
+            }],
+        }],
+    }];
+    let mut forged_sel = HashSet::new();
+    forged_sel.insert("forged".to_string());
+    let err = apply_selected_hunks(dir.path(), &wt.path, &forged, &forged_sel)
+        .expect_err("forged secret path must be rejected");
+    assert!(matches!(err, WorkspaceError::Unsupported(_)), "got {err:?}");
+}
+
+#[test]
+fn rolls_back_all_files_atomically_when_second_file_conflicts() {
+    let dir = TempDir::new().expect("tempdir");
+    init_repo(
+        dir.path(),
+        &[("a.rs", "fn a() { 1 }\n"), ("b.rs", "fn b() { 1 }\n")],
+    );
+
+    let git = find_git(None, dir.path()).expect("find git");
+    let mgr = WorktreeManager::new(git.clone(), dir.path().to_path_buf()).expect("mgr");
+    let wt = mgr.create("s3", "wt-conflict").expect("create");
+
+    std::fs::write(wt.path.join("a.rs"), "fn a() { 2 }\n").expect("write wt a");
+    std::fs::write(wt.path.join("b.rs"), "fn b() { 2 }\n").expect("write wt b");
+
+    let diffs = compute_worktree_diff(&git, &wt.path, &wt.base_oid).expect("diff");
+    assert_eq!(diffs.len(), 2);
+
+    // Diverge b.rs in target_root so hunk application conflicts.
+    std::fs::write(dir.path().join("b.rs"), "fn b() { DIVERGED }\n").expect("diverge b");
+
+    let selected: HashSet<String> = diffs
+        .iter()
+        .flat_map(|d| d.hunks.iter().map(|h| h.id.clone()))
+        .collect();
+    let err = apply_selected_hunks(dir.path(), &wt.path, &diffs, &selected)
+        .expect_err("expected conflict");
+    assert!(matches!(err, WorkspaceError::Conflict(_)), "got {err:?}");
+
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.rs")).expect("read a"),
+        "fn a() { 1 }\n",
+        "a.rs must remain completely untouched on conflict"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("b.rs")).expect("read b"),
+        "fn b() { DIVERGED }\n"
+    );
+}

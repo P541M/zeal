@@ -1,0 +1,573 @@
+//! `similar`-based hunk diff engine with atomic, CRLF-preserving selective apply.
+
+use crate::WorkspaceError;
+use crate::filter::is_builtin_secret;
+use crate::git::GitBinary;
+use sha2::{Digest, Sha256};
+use similar::{ChangeTag, TextDiff};
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Component, Path, PathBuf};
+
+const CONTEXT_RADIUS: usize = 3;
+
+/// Kind of line inside a [`WorkspaceDiffHunk`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceDiffLineKind {
+    Context,
+    Add,
+    Remove,
+}
+
+/// One line inside a [`WorkspaceDiffHunk`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceDiffLine {
+    pub kind: WorkspaceDiffLineKind,
+    pub content: String,
+}
+
+/// One selectable unified diff hunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceDiffHunk {
+    pub id: String,
+    pub old_start: usize,
+    pub old_lines: usize,
+    pub new_start: usize,
+    pub new_lines: usize,
+    pub lines: Vec<WorkspaceDiffLine>,
+}
+
+/// Change kind for a file in a worktree diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceFileDiffStatus {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// Structured diff for one non-secret file in a worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceFileDiff {
+    pub path: String,
+    pub status: WorkspaceFileDiffStatus,
+    pub hunks: Vec<WorkspaceDiffHunk>,
+}
+
+/// Summary of a successful [`apply_selected_hunks`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyReport {
+    pub applied_files: Vec<String>,
+    pub applied_hunks: usize,
+}
+
+/// Computes structured hunk diffs for all modified, added, and deleted non-secret
+/// UTF-8 files in `worktree_root` relative to `base_oid`.
+pub fn compute_worktree_diff(
+    git: &GitBinary,
+    worktree_root: &Path,
+    base_oid: &str,
+) -> Result<Vec<WorkspaceFileDiff>, WorkspaceError> {
+    let paths = collect_changed_paths(git, worktree_root, base_oid)?;
+    let mut file_diffs = Vec::new();
+
+    for rel in paths {
+        if !is_safe_rel_path(&rel) || is_builtin_secret(&rel) {
+            continue;
+        }
+        let base_bytes = read_base_blob(git, worktree_root, base_oid, &rel)?;
+        let wt_path = worktree_root.join(Path::new(&rel));
+        let wt_bytes = match std::fs::read(&wt_path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(WorkspaceError::io(&wt_path, err)),
+        };
+
+        let (status, base_str, wt_str) = match (base_bytes, wt_bytes) {
+            (None, Some(wt)) => {
+                let Ok(text) = String::from_utf8(wt) else {
+                    continue;
+                };
+                (WorkspaceFileDiffStatus::Added, String::new(), text)
+            }
+            (Some(base), None) => {
+                let Ok(text) = String::from_utf8(base) else {
+                    continue;
+                };
+                (WorkspaceFileDiffStatus::Deleted, text, String::new())
+            }
+            (Some(base), Some(wt)) => {
+                let (Ok(b), Ok(w)) = (String::from_utf8(base), String::from_utf8(wt)) else {
+                    continue;
+                };
+                if b == w {
+                    continue;
+                }
+                (WorkspaceFileDiffStatus::Modified, b, w)
+            }
+            (None, None) => continue,
+        };
+
+        let base_norm = base_str.replace("\r\n", "\n");
+        let wt_norm = wt_str.replace("\r\n", "\n");
+        let hunks = build_hunks(&rel, status, &base_norm, &wt_norm);
+        if hunks.is_empty() {
+            continue;
+        }
+
+        file_diffs.push(WorkspaceFileDiff {
+            path: rel,
+            status,
+            hunks,
+        });
+    }
+
+    Ok(file_diffs)
+}
+
+/// Applies only the hunks whose IDs appear in `selected_hunk_ids` from `diffs`
+/// onto `target_root`.
+///
+/// Validation and buffer construction run completely in memory before any file
+/// is modified on disk; any conflict returns [`WorkspaceError::Conflict`] with
+/// `target_root` untouched. Disk write failures roll back all previously touched
+/// files from in-memory backups.
+pub fn apply_selected_hunks(
+    target_root: &Path,
+    worktree_root: &Path,
+    diffs: &[WorkspaceFileDiff],
+    selected_hunk_ids: &HashSet<String>,
+) -> Result<ApplyReport, WorkspaceError> {
+    if selected_hunk_ids.is_empty() {
+        return Ok(ApplyReport {
+            applied_files: Vec::new(),
+            applied_hunks: 0,
+        });
+    }
+
+    let mut planned: Vec<PlannedOp> = Vec::new();
+    let mut applied_files = Vec::new();
+    let mut applied_hunks = 0usize;
+
+    // Phase 1: Validate every selected file/hunk and build target buffers in memory.
+    for diff in diffs {
+        let selected: Vec<&WorkspaceDiffHunk> = diff
+            .hunks
+            .iter()
+            .filter(|h| selected_hunk_ids.contains(&h.id))
+            .collect();
+        if selected.is_empty() {
+            continue;
+        }
+
+        if !is_safe_rel_path(&diff.path) || is_builtin_secret(&diff.path) {
+            return Err(WorkspaceError::Unsupported(format!(
+                "refusing to apply diff for protected or unsafe path '{}'",
+                diff.path
+            )));
+        }
+
+        let target_path = target_root.join(Path::new(&diff.path));
+        match diff.status {
+            WorkspaceFileDiffStatus::Added => {
+                if target_path.exists() {
+                    return Err(WorkspaceError::Conflict(format!(
+                        "cannot add '{}': file already exists in target checkout",
+                        diff.path
+                    )));
+                }
+                let src_path = worktree_root.join(Path::new(&diff.path));
+                let bytes = std::fs::read(&src_path).map_err(|err| {
+                    WorkspaceError::Conflict(format!(
+                        "cannot read added file '{}' from worktree: {err}",
+                        diff.path
+                    ))
+                })?;
+                planned.push(PlannedOp::Write {
+                    path: target_path,
+                    rel: diff.path.clone(),
+                    backup: None,
+                    new_bytes: bytes,
+                });
+            }
+            WorkspaceFileDiffStatus::Deleted => {
+                let orig = std::fs::read(&target_path).map_err(|_| {
+                    WorkspaceError::Conflict(format!(
+                        "cannot delete '{}': file is missing in target checkout",
+                        diff.path
+                    ))
+                })?;
+                let orig_text = String::from_utf8(orig.clone()).map_err(|_| {
+                    WorkspaceError::Conflict(format!(
+                        "cannot delete '{}': target file is not valid UTF-8",
+                        diff.path
+                    ))
+                })?;
+                let orig_norm = orig_text.replace("\r\n", "\n");
+                let (orig_lines, _) = split_lines_preserving_trailing(&orig_norm);
+                let expected_removed: Vec<&str> = selected
+                    .iter()
+                    .flat_map(|h| h.lines.iter())
+                    .filter(|l| l.kind != WorkspaceDiffLineKind::Add)
+                    .map(|l| l.content.as_str())
+                    .collect();
+                if orig_lines.as_slice() != expected_removed.as_slice() {
+                    return Err(WorkspaceError::Conflict(format!(
+                        "cannot delete '{}': target file contents diverged",
+                        diff.path
+                    )));
+                }
+                planned.push(PlannedOp::Delete {
+                    path: target_path,
+                    rel: diff.path.clone(),
+                    backup: orig,
+                });
+            }
+            WorkspaceFileDiffStatus::Modified => {
+                let orig = std::fs::read(&target_path).map_err(|_| {
+                    WorkspaceError::Conflict(format!(
+                        "cannot modify '{}': file is missing in target checkout",
+                        diff.path
+                    ))
+                })?;
+                let orig_text = String::from_utf8(orig.clone()).map_err(|_| {
+                    WorkspaceError::Conflict(format!(
+                        "cannot modify '{}': target file is not valid UTF-8",
+                        diff.path
+                    ))
+                })?;
+                let uses_crlf = orig_text.contains("\r\n");
+                let orig_norm = orig_text.replace("\r\n", "\n");
+                let (mut lines, mut trailing_nl) = split_lines_preserving_trailing(&orig_norm);
+                let mut line_offset: isize = 0;
+
+                for hunk in &selected {
+                    let expected_old: Vec<&str> = hunk
+                        .lines
+                        .iter()
+                        .filter(|l| l.kind != WorkspaceDiffLineKind::Add)
+                        .map(|l| l.content.as_str())
+                        .collect();
+                    let replacement_new: Vec<String> = hunk
+                        .lines
+                        .iter()
+                        .filter(|l| l.kind != WorkspaceDiffLineKind::Remove)
+                        .map(|l| l.content.clone())
+                        .collect();
+
+                    let base_idx = hunk.old_start.saturating_sub(1);
+                    let shifted = (base_idx as isize) + line_offset;
+                    let Ok(start_idx) = usize::try_from(shifted) else {
+                        return Err(WorkspaceError::Conflict(format!(
+                            "hunk '{}' in '{}' shifted before start of file",
+                            hunk.id, diff.path
+                        )));
+                    };
+                    let end_idx = start_idx.saturating_add(expected_old.len());
+                    if end_idx > lines.len() {
+                        return Err(WorkspaceError::Conflict(format!(
+                            "hunk '{}' in '{}' extends past end of target file",
+                            hunk.id, diff.path
+                        )));
+                    }
+                    let current_slice: Vec<&str> = lines[start_idx..end_idx]
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    if current_slice != expected_old {
+                        return Err(WorkspaceError::Conflict(format!(
+                            "context mismatch applying hunk '{}' in '{}'",
+                            hunk.id, diff.path
+                        )));
+                    }
+
+                    let was_at_end = end_idx == lines.len();
+                    lines.splice(start_idx..end_idx, replacement_new.iter().cloned());
+                    if !replacement_new.is_empty() && was_at_end && orig_norm.ends_with('\n') {
+                        trailing_nl = true;
+                    }
+                    line_offset += (replacement_new.len() as isize) - (expected_old.len() as isize);
+                }
+
+                let joined = if lines.is_empty() {
+                    String::new()
+                } else {
+                    let sep = if uses_crlf { "\r\n" } else { "\n" };
+                    let mut s = lines.join(sep);
+                    if trailing_nl {
+                        s.push_str(sep);
+                    }
+                    s
+                };
+                planned.push(PlannedOp::Write {
+                    path: target_path,
+                    rel: diff.path.clone(),
+                    backup: Some(orig),
+                    new_bytes: joined.into_bytes(),
+                });
+            }
+        }
+
+        applied_files.push(diff.path.clone());
+        applied_hunks += selected.len();
+    }
+
+    // Phase 2: Commit planned operations to disk with rollback on any I/O error.
+    let mut completed: Vec<&PlannedOp> = Vec::new();
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+    for op in &planned {
+        let res = match op {
+            PlannedOp::Write {
+                path, new_bytes, ..
+            } => {
+                if let Some(parent) = path.parent()
+                    && !parent.exists()
+                {
+                    if let Err(err) = std::fs::create_dir_all(parent) {
+                        Err(err)
+                    } else {
+                        created_dirs.push(parent.to_path_buf());
+                        std::fs::write(path, new_bytes)
+                    }
+                } else {
+                    std::fs::write(path, new_bytes)
+                }
+            }
+            PlannedOp::Delete { path, .. } => std::fs::remove_file(path),
+        };
+        if let Err(err) = res {
+            let mut rolled_back = true;
+            for done in completed.into_iter().rev() {
+                let restore = match done {
+                    PlannedOp::Write {
+                        path,
+                        backup: Some(old),
+                        ..
+                    } => std::fs::write(path, old),
+                    PlannedOp::Write {
+                        path, backup: None, ..
+                    } => std::fs::remove_file(path),
+                    PlannedOp::Delete { path, backup, .. } => std::fs::write(path, backup),
+                };
+                if restore.is_err() {
+                    rolled_back = false;
+                }
+            }
+            for dir in created_dirs.into_iter().rev() {
+                let _ = std::fs::remove_dir(dir);
+            }
+            return Err(WorkspaceError::RestoreFailed {
+                path: op.rel().to_string(),
+                detail: err.to_string(),
+                rolled_back,
+                safety_commit: "worktree-diff".to_string(),
+            });
+        }
+        completed.push(op);
+    }
+
+    Ok(ApplyReport {
+        applied_files,
+        applied_hunks,
+    })
+}
+
+enum PlannedOp {
+    Write {
+        path: PathBuf,
+        rel: String,
+        backup: Option<Vec<u8>>,
+        new_bytes: Vec<u8>,
+    },
+    Delete {
+        path: PathBuf,
+        rel: String,
+        backup: Vec<u8>,
+    },
+}
+
+impl PlannedOp {
+    fn rel(&self) -> &str {
+        match self {
+            Self::Write { rel, .. } | Self::Delete { rel, .. } => rel,
+        }
+    }
+}
+
+fn collect_changed_paths(
+    git: &GitBinary,
+    worktree_root: &Path,
+    base_oid: &str,
+) -> Result<Vec<String>, WorkspaceError> {
+    let mut set = BTreeSet::new();
+
+    // Tracked changes relative to base_oid.
+    let diff_out = git.run_in_repo(
+        worktree_root,
+        ["diff", "--name-status", "-z", "--no-renames", base_oid],
+    )?;
+    let mut parts = diff_out.split(|b| *b == 0);
+    while let Some(status) = parts.next() {
+        if status.is_empty() {
+            continue;
+        }
+        if let Some(path_bytes) = parts.next() {
+            let rel = String::from_utf8_lossy(path_bytes).replace('\\', "/");
+            if !rel.is_empty() {
+                set.insert(rel);
+            }
+        }
+    }
+
+    // Working tree status (captures untracked files too).
+    let status_out = git.run_in_repo(worktree_root, ["status", "--porcelain=v1", "-z", "-uall"])?;
+    for entry in status_out.split(|b| *b == 0) {
+        if entry.len() < 4 {
+            continue;
+        }
+        let rel = String::from_utf8_lossy(&entry[3..]).replace('\\', "/");
+        if !rel.is_empty() {
+            set.insert(rel);
+        }
+    }
+
+    Ok(set.into_iter().collect())
+}
+
+fn read_base_blob(
+    git: &GitBinary,
+    worktree_root: &Path,
+    base_oid: &str,
+    rel: &str,
+) -> Result<Option<Vec<u8>>, WorkspaceError> {
+    let spec = format!("{base_oid}:{rel}");
+    match git.run_in_repo(worktree_root, ["show", &spec]) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(WorkspaceError::Git { detail, .. }) => {
+            let lower = detail.to_ascii_lowercase();
+            if lower.contains("does not exist")
+                || lower.contains("exists on disk, but not in")
+                || lower.contains("not in")
+            {
+                Ok(None)
+            } else {
+                Err(WorkspaceError::Git {
+                    command: "show".to_string(),
+                    detail,
+                })
+            }
+        }
+        Err(other) => Err(other),
+    }
+}
+
+fn build_hunks(
+    rel: &str,
+    status: WorkspaceFileDiffStatus,
+    base_norm: &str,
+    wt_norm: &str,
+) -> Vec<WorkspaceDiffHunk> {
+    let diff = TextDiff::from_lines(base_norm, wt_norm);
+    let groups = diff.grouped_ops(CONTEXT_RADIUS);
+    let mut hunks = Vec::new();
+
+    for (idx, group) in groups.into_iter().enumerate() {
+        let mut lines = Vec::new();
+        let mut old_start = usize::MAX;
+        let mut old_end = 0usize;
+        let mut new_start = usize::MAX;
+        let mut new_end = 0usize;
+
+        for op in group {
+            let old_r = op.old_range();
+            let new_r = op.new_range();
+            old_start = old_start.min(old_r.start);
+            old_end = old_end.max(old_r.end);
+            new_start = new_start.min(new_r.start);
+            new_end = new_end.max(new_r.end);
+
+            for change in diff.iter_changes(&op) {
+                let kind = match change.tag() {
+                    ChangeTag::Equal => WorkspaceDiffLineKind::Context,
+                    ChangeTag::Delete => WorkspaceDiffLineKind::Remove,
+                    ChangeTag::Insert => WorkspaceDiffLineKind::Add,
+                };
+                let content = change.value().trim_end_matches('\n').to_string();
+                lines.push(WorkspaceDiffLine { kind, content });
+            }
+        }
+
+        if old_start == usize::MAX {
+            old_start = 0;
+        }
+        if new_start == usize::MAX {
+            new_start = 0;
+        }
+        let id = hunk_id(rel, idx, &lines);
+        hunks.push(WorkspaceDiffHunk {
+            id,
+            old_start: old_start + 1,
+            old_lines: old_end.saturating_sub(old_start),
+            new_start: new_start + 1,
+            new_lines: new_end.saturating_sub(new_start),
+            lines,
+        });
+    }
+
+    // Ensure empty added or deleted files still produce a selectable hunk.
+    if hunks.is_empty()
+        && matches!(
+            status,
+            WorkspaceFileDiffStatus::Added | WorkspaceFileDiffStatus::Deleted
+        )
+    {
+        hunks.push(WorkspaceDiffHunk {
+            id: hunk_id(rel, 0, &[]),
+            old_start: 0,
+            old_lines: 0,
+            new_start: 0,
+            new_lines: 0,
+            lines: Vec::new(),
+        });
+    }
+
+    hunks
+}
+
+fn hunk_id(rel: &str, idx: usize, lines: &[WorkspaceDiffLine]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(rel.as_bytes());
+    hasher.update([0]);
+    for line in lines {
+        let tag = match line.kind {
+            WorkspaceDiffLineKind::Context => b' ',
+            WorkspaceDiffLineKind::Add => b'+',
+            WorkspaceDiffLineKind::Remove => b'-',
+        };
+        hasher.update([tag]);
+        hasher.update(line.content.as_bytes());
+        hasher.update(b"\n");
+    }
+    let digest = hasher.finalize();
+    let short_hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    format!("{rel}#{idx}:{short_hex}")
+}
+
+fn split_lines_preserving_trailing(norm: &str) -> (Vec<String>, bool) {
+    if norm.is_empty() {
+        return (Vec::new(), false);
+    }
+    let trailing_nl = norm.ends_with('\n');
+    let stripped = norm.strip_suffix('\n').unwrap_or(norm);
+    let lines = stripped.split('\n').map(str::to_string).collect();
+    (lines, trailing_nl)
+}
+
+fn is_safe_rel_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains('\\') {
+        return false;
+    }
+    let path = Path::new(rel);
+    if path.is_absolute() {
+        return false;
+    }
+    path.components().all(|c| matches!(c, Component::Normal(_)))
+}
