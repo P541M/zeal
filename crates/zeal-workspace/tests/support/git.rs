@@ -6,6 +6,7 @@
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -30,16 +31,8 @@ pub fn run_git(dir: &Path, args: &[&str]) -> String {
         .spawn()
         .expect("start git");
 
-    let mut stdout = child.stdout.take().expect("stdout");
-    let mut stderr = child.stderr.take().expect("stderr");
-    let out = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).map(|_| bytes)
-    });
-    let err = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes).map(|_| bytes)
-    });
+    let out = read_all(child.stdout.take().expect("stdout"));
+    let err = read_all(child.stderr.take().expect("stderr"));
 
     let started = Instant::now();
     let status = loop {
@@ -53,12 +46,24 @@ pub fn run_git(dir: &Path, args: &[&str]) -> String {
         }
         std::thread::sleep(Duration::from_millis(5));
     };
-    let out = out.join().expect("stdout reader").expect("read stdout");
-    let err = err.join().expect("stderr reader").expect("read stderr");
+    // A background process of git could keep the pipes open.
+    let out = out.recv_timeout(TIMEOUT).expect("read stdout");
+    let err = err.recv_timeout(TIMEOUT).expect("read stderr");
     assert!(
         status.success(),
         "git {args:?} failed: {}",
         String::from_utf8_lossy(&err)
     );
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn read_all(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if pipe.read_to_end(&mut bytes).is_ok() {
+            let _ = tx.send(bytes);
+        }
+    });
+    rx
 }
