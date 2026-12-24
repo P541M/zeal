@@ -356,7 +356,11 @@ impl NativeAgentBackend {
 
         for env in events {
             match env.event {
-                ServerEvent::UserMessage { content } => {
+                // Feedback of a verification gate reached the model as a prompt.
+                ServerEvent::UserMessage { content }
+                | ServerEvent::VerificationFailed {
+                    feedback: content, ..
+                } => {
                     if !assistant_buf.is_empty() {
                         messages.push(LlmMessage {
                             role: MessageRole::Assistant,

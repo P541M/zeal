@@ -14,6 +14,7 @@ use crate::trust::{ProjectPolicy, WorkspaceTrust};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -408,6 +409,35 @@ impl EngineShared {
         (!notes.is_empty()).then(|| notes.join("\n\n"))
     }
 
+    /// Runs the `on_stop` hooks in order until one fails. Returns that hook and the
+    /// prompt that tells the agent about it.
+    async fn first_failed_gate<'a>(&self, scope: &'a TurnScope) -> Option<(&'a Hook, String)> {
+        let mode = scope.policy.overlay.clamp(scope.autonomy_mode);
+        if mode == AutonomyMode::Plan || !scope.used_tools.load(Ordering::Relaxed) {
+            return None;
+        }
+        for hook in scope.hooks.stage(HookStage::OnStop) {
+            if scope.cancel.is_cancelled() {
+                return None;
+            }
+            let outcome = self.run_scoped_hook(scope, hook, None).await;
+            if outcome.ok {
+                continue;
+            }
+            let mut feedback = format!(
+                "The verification hook '{}' failed, so the task is not complete. Fix the \
+                 cause, then finish.\n\n{}",
+                hook.name, outcome.detail
+            );
+            for note in scope.post_edit_failures.lock().await.values() {
+                feedback.push_str("\n\n");
+                feedback.push_str(note);
+            }
+            return Some((hook, feedback));
+        }
+        None
+    }
+
     /// Persists and broadcasts `event`. A storage failure is logged, not returned,
     /// because a turn must still finish and release its resources.
     async fn emit(&self, session_id: &str, event: ServerEvent) {
@@ -463,6 +493,9 @@ struct TurnScope {
     protected_globs: Vec<String>,
     /// The user's hooks, then those of a trusted project.
     hooks: HookSet,
+    /// Set once the agent uses a tool that can change something. Turns that only read
+    /// or talk are not verified.
+    used_tools: AtomicBool,
     /// Latest failure of each `post_edit` hook, by hook name.
     post_edit_failures: Mutex<BTreeMap<String, String>>,
     /// Registers a child process so it cannot use privileged commands (D18).
@@ -1284,7 +1317,8 @@ async fn run_single_turn(
         policy: trust.policy,
         hooks,
         post_edit_failures: Mutex::new(BTreeMap::new()),
-        on_spawn: Arc::clone(&on_spawn),
+        on_spawn,
+        used_tools: AtomicBool::new(false),
         cancel: cancel.clone(),
         turn_seq: queued.user_seq,
         prompted_commands: Mutex::new(HashSet::new()),
@@ -1305,8 +1339,6 @@ async fn run_single_turn(
                 .await;
         }
     }
-
-    let (ev_tx, mut ev_rx) = mpsc::channel::<BackendEvent>(TURN_EVENT_CAPACITY);
 
     let cleanup_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1364,7 +1396,7 @@ async fn run_single_turn(
         }))
     };
 
-    let turn_req = BackendTurnRequest {
+    let request = BackendTurnRequest {
         session_id: sid_task.to_string(),
         workspace_root,
         prompt,
@@ -1374,12 +1406,132 @@ async fn run_single_turn(
         after_tool: Some(after_tool),
     };
 
+    let end = run_until_verified(shared, &scope, &queued.backend, request, on_permission).await;
+
+    // Ensure any dropped permission cleanup tasks complete before reporting `idle`.
+    let pending_cleanups = cleanup_tasks
+        .lock()
+        .map(|mut v| std::mem::take(&mut *v))
+        .unwrap_or_default();
+    for task in pending_cleanups {
+        let _ = task.await;
+    }
+
+    // Unregister every spawned PID now that the backend turn has exited (avoid PID reuse lockouts).
+    if let Some(exit_hook) = shared
+        .child_pid_exit_hook
+        .lock()
+        .ok()
+        .and_then(|s| s.clone())
+        && let Ok(pids) = spawned_pids.lock()
+    {
+        for pid in pids.iter().copied() {
+            exit_hook(pid);
+        }
+    }
+
+    match end {
+        TurnEnd::Completed => shared.emit(sid_task, ServerEvent::TurnCompleted).await,
+        TurnEnd::Cancelled => {}
+        TurnEnd::Failed(message) => {
+            shared
+                .emit(
+                    sid_task,
+                    ServerEvent::Error {
+                        message: redact_secrets(&message),
+                    },
+                )
+                .await;
+        }
+    }
+
+    // Release the workspace first, so a client that sees `idle` can rewind at once.
+    drop(queued.workspace_guard);
+    shared
+        .emit(
+            sid_task,
+            ServerEvent::AgentStateChanged {
+                state: "idle".to_string(),
+            },
+        )
+        .await;
+}
+
+enum TurnEnd {
+    Completed,
+    Cancelled,
+    Failed(String),
+}
+
+/// Runs the backend, then the `on_stop` hooks. While a hook fails, its output is sent
+/// back to the backend as the next prompt, up to the hook's `max_attempts`.
+async fn run_until_verified(
+    shared: &EngineShared,
+    scope: &Arc<TurnScope>,
+    backend: &Arc<dyn AgentBackend>,
+    mut request: BackendTurnRequest,
+    on_permission: PermissionCallback,
+) -> TurnEnd {
+    // One counter for all hooks, so alternating failures cannot loop forever.
+    let mut failures = 0;
+    loop {
+        let on_permission = Arc::clone(&on_permission);
+        match run_backend(shared, scope, backend, request.clone(), on_permission).await {
+            Ok(()) => {}
+            Err(AgentError::Cancelled) => return TurnEnd::Cancelled,
+            Err(err) => return TurnEnd::Failed(err.to_string()),
+        }
+        let failed = shared.first_failed_gate(scope).await;
+        if scope.cancel.is_cancelled() {
+            return TurnEnd::Cancelled;
+        }
+        let Some((hook, feedback)) = failed else {
+            return TurnEnd::Completed;
+        };
+        failures += 1;
+        shared
+            .emit(
+                &scope.session_id,
+                ServerEvent::VerificationFailed {
+                    hook: hook.name.clone(),
+                    attempt: failures,
+                    max_attempts: hook.max_attempts,
+                    feedback: feedback.clone(),
+                },
+            )
+            .await;
+        if failures >= hook.max_attempts {
+            return TurnEnd::Failed(format!(
+                "verification hook '{}' still fails after {failures} attempts",
+                hook.name
+            ));
+        }
+
+        // Continue the CLI session the previous run created or resumed.
+        let store = Arc::clone(&shared.store);
+        let session_id = scope.session_id.clone();
+        match blocking(move || store.get_session(&session_id)).await {
+            Ok(session) => request.external_session_id = session.external_session_id,
+            Err(err) => return TurnEnd::Failed(err.to_string()),
+        }
+        request.prompt = feedback;
+    }
+}
+
+/// Runs the backend once and forwards its events until it has exited.
+async fn run_backend(
+    shared: &EngineShared,
+    scope: &Arc<TurnScope>,
+    backend: &Arc<dyn AgentBackend>,
+    request: BackendTurnRequest,
+    on_permission: PermissionCallback,
+) -> Result<(), AgentError> {
+    let (ev_tx, mut ev_rx) = mpsc::channel::<BackendEvent>(TURN_EVENT_CAPACITY);
     let forward = shared.clone();
-    let forward_sid = sid_task.to_string();
-    let forward_backend = latest.active_backend;
-    let forward_scope = Arc::clone(&scope);
+    let forward_sid = scope.session_id.clone();
+    let forward_backend = backend.kind();
+    let forward_scope = Arc::clone(scope);
     let forward_task = tokio::spawn(async move {
-        let mut saw_completed = false;
         // Edits in progress, by call ID. The native agent runs its hooks itself.
         let mut edits: HashMap<String, (String, String)> = HashMap::new();
         while let Some(ev) = ev_rx.recv().await {
@@ -1412,6 +1564,9 @@ async fn run_single_turn(
                         &serde_json::Value::Null,
                         &forward_scope.workspace_root,
                     );
+                    if !matches!(action, ToolActionKind::Read | ToolActionKind::Search) {
+                        forward_scope.used_tools.store(true, Ordering::Relaxed);
+                    }
                     if action == ToolActionKind::Edit && forward_backend != BackendKind::Native {
                         edits.insert(call_id.clone(), (tool_name.clone(), input_summary.clone()));
                     }
@@ -1512,72 +1667,24 @@ async fn run_single_turn(
                         )
                         .await;
                 }
-                BackendEvent::TurnCompleted => {
-                    saw_completed = true;
-                    forward.emit(&forward_sid, ServerEvent::TurnCompleted).await;
-                }
+                // Reported by the engine once the verification gate has passed.
+                BackendEvent::TurnCompleted => {}
             }
         }
-        saw_completed
     });
 
-    let run_res = queued
-        .backend
-        .run_turn(turn_req, ev_tx, on_permission, Some(on_spawn), cancel)
-        .await;
-    let saw_completed = forward_task.await.unwrap_or(false);
-
-    // Ensure any dropped permission cleanup tasks complete before reporting `idle`.
-    let pending_cleanups = cleanup_tasks
-        .lock()
-        .map(|mut v| std::mem::take(&mut *v))
-        .unwrap_or_default();
-    for task in pending_cleanups {
-        let _ = task.await;
-    }
-
-    // Unregister every spawned PID now that the backend turn has exited (avoid PID reuse lockouts).
-    if let Some(exit_hook) = shared
-        .child_pid_exit_hook
-        .lock()
-        .ok()
-        .and_then(|s| s.clone())
-        && let Ok(pids) = spawned_pids.lock()
-    {
-        for pid in pids.iter().copied() {
-            exit_hook(pid);
-        }
-    }
-
-    match run_res {
-        Ok(()) => {
-            if !saw_completed {
-                shared.emit(sid_task, ServerEvent::TurnCompleted).await;
-            }
-        }
-        Err(AgentError::Cancelled) => {}
-        Err(err) => {
-            shared
-                .emit(
-                    sid_task,
-                    ServerEvent::Error {
-                        message: redact_secrets(&err.to_string()),
-                    },
-                )
-                .await;
-        }
-    }
-
-    // Release the workspace first, so a client that sees `idle` can rewind at once.
-    drop(queued.workspace_guard);
-    shared
-        .emit(
-            sid_task,
-            ServerEvent::AgentStateChanged {
-                state: "idle".to_string(),
-            },
+    let on_spawn = Some(Arc::clone(&scope.on_spawn));
+    let result = backend
+        .run_turn(
+            request,
+            ev_tx,
+            on_permission,
+            on_spawn,
+            scope.cancel.clone(),
         )
         .await;
+    let _ = forward_task.await;
+    result
 }
 
 async fn persist_and_broadcast(
@@ -1604,7 +1711,10 @@ fn seed_prompt(events: &[EventEnvelope], before_seq: u64, prompt: &str) -> Strin
     let mut in_reply = false;
     for env in events.iter().filter(|env| env.seq < before_seq) {
         match &env.event {
-            ServerEvent::UserMessage { content } => {
+            ServerEvent::UserMessage { content }
+            | ServerEvent::VerificationFailed {
+                feedback: content, ..
+            } => {
                 transcript.push_str(&format!("\n\nUser: {content}"));
                 in_reply = false;
             }

@@ -821,3 +821,167 @@ async fn invalid_global_hooks_stop_the_turn_before_the_agent_runs() {
     );
     assert!(h.calls.lock().expect("lock").is_empty());
 }
+
+/// An `on_stop` hook that passes once `fixed.txt` exists.
+fn needs_fixed_txt(extra: &str) -> String {
+    shell_hook(
+        "on_stop",
+        "tests",
+        "if not exist fixed.txt (echo fixed.txt is missing& exit 1)",
+        "test -e fixed.txt || { echo fixed.txt is missing; exit 1; }",
+        extra,
+    )
+}
+
+#[tokio::test]
+async fn on_stop_gate_sends_failures_back_until_it_passes() {
+    let (dir, ws) = workspace();
+    let turns = vec![
+        vec![Step::ExternalId("cli-1"), edit(&ws, "a.txt", "agent")],
+        vec![edit(&ws, "fixed.txt", "agent")],
+    ];
+    let mut h = Harness::in_dir(
+        dir,
+        ws,
+        ZealConfig::default(),
+        BackendKind::Claude,
+        AutonomyMode::Yolo,
+        turns,
+    )
+    .await;
+    h.write_global_hooks(&needs_fixed_txt(""));
+    let events = h.turn("go").await;
+
+    assert_eq!(
+        hook_runs(&events),
+        [
+            (HookStage::OnStop, "tests".to_string(), false),
+            (HookStage::OnStop, "tests".to_string(), true),
+        ]
+    );
+    let completed: Vec<usize> = positions(&events, |e| matches!(e, ServerEvent::TurnCompleted));
+    let failed = positions(&events, |e| {
+        matches!(
+            e,
+            ServerEvent::VerificationFailed {
+                attempt: 1,
+                max_attempts: 3,
+                ..
+            }
+        )
+    });
+    assert_eq!((completed.len(), failed.len()), (1, 1));
+    assert!(failed[0] < completed[0], "completion waits for the gate");
+
+    let calls = h.calls.lock().expect("lock");
+    assert_eq!(calls.len(), 2);
+    let (prompt, external_id) = &calls[1];
+    assert!(prompt.contains("fixed.txt is missing"), "{prompt}");
+    assert_eq!(external_id.as_deref(), Some("cli-1"));
+}
+
+fn positions(events: &[ServerEvent], matches: impl Fn(&ServerEvent) -> bool) -> Vec<usize> {
+    events
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, event)| matches(event).then_some(idx))
+        .collect()
+}
+
+#[tokio::test]
+async fn on_stop_gate_gives_up_after_max_attempts() {
+    let (dir, ws) = workspace();
+    let turns = (0..5).map(|_| vec![edit(&ws, "a.txt", "agent")]).collect();
+    let mut h = Harness::in_dir(
+        dir,
+        ws,
+        ZealConfig::default(),
+        BackendKind::Claude,
+        AutonomyMode::Yolo,
+        turns,
+    )
+    .await;
+    h.write_global_hooks(&needs_fixed_txt("max_attempts = 2"));
+    let events = h.turn("go").await;
+    assert_eq!(h.calls.lock().expect("lock").len(), 2);
+    assert!(positions(&events, |e| matches!(e, ServerEvent::TurnCompleted)).is_empty());
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ServerEvent::Error { message } if message.contains("after 2 attempts")
+    )));
+}
+
+#[tokio::test]
+async fn on_stop_gate_is_skipped_for_turns_that_change_nothing() {
+    let turns = vec![vec![
+        Step::Text("hello"),
+        Step::Tool("Read", json!({ "file_path": "a.txt" }), Box::new(|| {})),
+    ]];
+    let mut h = Harness::new(BackendKind::Claude, AutonomyMode::Yolo, turns).await;
+    h.write_global_hooks(&needs_fixed_txt(""));
+    let events = h.turn("go").await;
+    assert!(hook_runs(&events).is_empty());
+    assert_eq!(
+        positions(&events, |e| matches!(e, ServerEvent::TurnCompleted)).len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn cancelling_during_the_gate_ends_the_turn_and_unregisters_the_hook() {
+    let (dir, ws) = workspace();
+    let turns = vec![vec![edit(&ws, "a.txt", "agent")]];
+    let mut h = Harness::in_dir(
+        dir,
+        ws,
+        ZealConfig::default(),
+        BackendKind::Claude,
+        AutonomyMode::Yolo,
+        turns,
+    )
+    .await;
+    h.write_global_hooks(&shell_hook(
+        "on_stop",
+        "slow",
+        "ping -n 120 127.0.0.1",
+        "sleep 120",
+        "",
+    ));
+    let (spawned_tx, mut spawned_rx) = mpsc::unbounded_channel();
+    let (exited_tx, mut exited_rx) = mpsc::unbounded_channel();
+    h.engine.set_child_pid_hook(Arc::new(move |pid| {
+        let _ = spawned_tx.send(pid);
+    }));
+    h.engine.set_child_pid_exit_hook(Arc::new(move |pid| {
+        let _ = exited_tx.send(pid);
+    }));
+    h.command(ClientCommand::SendMessage {
+        session_id: h.session_id.clone(),
+        content: "go".to_string(),
+    })
+    .await;
+    let limit = Duration::from_secs(20);
+    let pid = tokio::time::timeout(limit, spawned_rx.recv())
+        .await
+        .expect("the hook was not started")
+        .expect("pid");
+    h.command(ClientCommand::CancelTurn {
+        session_id: h.session_id.clone(),
+    })
+    .await;
+    let events = h
+        .until(|e| matches!(e, ServerEvent::AgentStateChanged { state } if state == "idle"))
+        .await;
+    assert!(
+        positions(&events, |e| {
+            matches!(
+                e,
+                ServerEvent::TurnCompleted | ServerEvent::VerificationFailed { .. }
+            )
+        })
+        .is_empty()
+    );
+    assert_eq!(h.calls.lock().expect("lock").len(), 1);
+    let exited = tokio::time::timeout(limit, exited_rx.recv()).await;
+    assert_eq!(exited.expect("the hook was not unregistered"), Some(pid));
+}

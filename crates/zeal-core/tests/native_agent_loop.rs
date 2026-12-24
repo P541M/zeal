@@ -952,3 +952,41 @@ async fn native_model_sees_a_failed_post_edit_hook_in_the_tool_result() {
     let written = session.dir.path().join("ws").join("a.txt");
     assert!(written.exists(), "a failed hook does not undo the edit");
 }
+
+#[tokio::test]
+async fn native_model_sees_gate_feedback_once_in_its_history() {
+    let write = |path: &str| {
+        vec![
+            LlmStreamEvent::ToolUseComplete {
+                id: "t1".into(),
+                name: "write_file".into(),
+                input: json!({ "path": path, "content": "x" }),
+            },
+            LlmStreamEvent::Done,
+        ]
+    };
+    let session = NativeSession::new(vec![
+        write("a.txt"),
+        reply("finished"),
+        write("fixed.txt"),
+        reply("fixed it"),
+        reply("later"),
+    ])
+    .await;
+    let command = if cfg!(windows) {
+        json!(["cmd", "/D", "/C", "if not exist fixed.txt exit 1"])
+    } else {
+        json!(["sh", "-c", "test -e fixed.txt"])
+    };
+    session.write_hooks(&format!(
+        "[[on_stop]]\nname = \"tests\"\ncommand = {command}\n"
+    ));
+    session.turn("go").await;
+    session.turn("next").await;
+
+    let texts = session.request_texts(4);
+    assert_eq!(texts.len(), 5, "{texts:?}");
+    assert_eq!([&texts[0], &texts[1]], ["go", "finished"]);
+    assert!(texts[2].contains("'tests' failed"), "{}", texts[2]);
+    assert_eq!([&texts[3], &texts[4]], ["fixed it", "next"]);
+}
