@@ -90,6 +90,8 @@ struct ServerSlot {
 }
 
 struct ManagerState {
+    /// Directories whose files are being replaced, see [`LspManager::pause`].
+    paused: Vec<PathBuf>,
     next_gen: u64,
     workspaces: HashMap<PathBuf, WorkspaceServers>,
     servers: HashMap<(PathBuf, String), ServerSlot>,
@@ -100,6 +102,23 @@ struct ManagerInner {
     idle_stop: Duration,
     exclude: ExcludeFn,
     state: Mutex<ManagerState>,
+}
+
+/// Keeps static-profile servers stopped until it is dropped.
+#[must_use]
+pub struct LspPause {
+    inner: Arc<ManagerInner>,
+    dir: PathBuf,
+}
+
+impl Drop for LspPause {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.inner.state.lock()
+            && let Some(at) = state.paused.iter().position(|dir| *dir == self.dir)
+        {
+            state.paused.swap_remove(at);
+        }
+    }
 }
 
 /// Manages one language server process per `(canonical_workspace, server_name)`.
@@ -118,6 +137,7 @@ impl LspManager {
                 idle_stop,
                 exclude,
                 state: Mutex::new(ManagerState {
+                    paused: Vec::new(),
                     next_gen: 1,
                     workspaces: HashMap::new(),
                     servers: HashMap::new(),
@@ -242,13 +262,8 @@ impl LspManager {
         {
             debug!("static profile refused open for {}: {reason}", spec.name);
             let key = (canonical_root, spec.name);
-            if let Some(tx) = state
-                .servers
-                .get_mut(&key)
-                .and_then(|slot| slot.running.take())
-                .map(|r| r.stop_tx)
-            {
-                let _ = tx.try_send(());
+            if let Some(server) = state.servers.get_mut(&key).and_then(take_running) {
+                let _ = server.stop_tx.try_send(());
             }
             return;
         }
@@ -286,31 +301,37 @@ impl LspManager {
         }
     }
 
-    /// Stops the servers of a workspace in the static profile that match `which` and
-    /// waits until they have exited. Does nothing in the full profile.
+    /// Call before many files below `root` are replaced, for example by a merge: stops
+    /// the static-profile servers and keeps them stopped until the result is dropped.
+    /// The new files may contain a blocker that no `before_edit` announced.
+    pub async fn pause(&self, root: &Path) -> LspPause {
+        let dir = canonicalize_root(root);
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.paused.push(dir.clone());
+        }
+        self.stop_static_servers(&dir, |_| true).await;
+        LspPause {
+            inner: Arc::clone(&self.inner),
+            dir,
+        }
+    }
+
+    /// Stops the servers in the static profile that match `which` and waits until they
+    /// have exited: those of the workspace, and of workspaces above and below it,
+    /// because Cargo settings apply to all directories below them.
     async fn stop_static_servers(&self, canonical_root: &Path, which: fn(&LspClient) -> bool) {
         let running: Vec<RunningServer> = {
             let Ok(mut state) = self.inner.state.lock() else {
                 return;
             };
-            let is_static = state
-                .workspaces
-                .get(canonical_root)
-                .is_some_and(|cfg| !cfg.run_project_code);
-            if !is_static {
-                return;
-            }
             state
                 .servers
                 .iter_mut()
-                .filter(|((root, _), _)| root == canonical_root)
-                .filter_map(|(_, slot)| {
-                    let server = slot.running.take_if(|server| which(&server.client))?;
-                    if server.client.has_load_options() {
-                        keep_unchecked(slot);
-                    }
-                    Some(server)
+                .filter(|((root, _), slot)| {
+                    !slot.run_project_code && are_nested(root, canonical_root)
                 })
+                .filter(|(_, slot)| slot.running.as_ref().is_some_and(|r| which(&r.client)))
+                .filter_map(|(_, slot)| take_running(slot))
                 .collect()
         };
         stop_and_wait(running).await;
@@ -345,13 +366,8 @@ impl LspManager {
             if !ws_cfg.run_project_code
                 && let Some(reason) = static_profile_refusal(&canonical_root, &spec)
             {
-                let stop_tx = state
-                    .servers
-                    .get_mut(&key)
-                    .and_then(|slot| slot.running.take())
-                    .map(|r| r.stop_tx);
-                if let Some(tx) = stop_tx {
-                    let _ = tx.try_send(());
+                if let Some(server) = state.servers.get_mut(&key).and_then(take_running) {
+                    let _ = server.stop_tx.try_send(());
                 }
                 return Some(LspReport {
                     server: spec.name,
@@ -499,7 +515,12 @@ impl LspManager {
             if !running.client.is_closed() {
                 return Ok(Arc::clone(&running.client));
             }
-            slot.running = None;
+            take_running(slot);
+        }
+
+        let is_paused = |dir: &PathBuf| are_nested(dir, canonical_root);
+        if !ws_cfg.run_project_code && state.paused.iter().any(is_paused) {
+            return Err("paused while files are replaced".to_string());
         }
 
         if slot.failures >= MAX_CONSECUTIVE_FAILURES {
@@ -737,7 +758,6 @@ fn spawn_supervisor(mut args: SupervisorArgs) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut exited_by_itself = false;
         let mut exit_status_desc = String::new();
-        let mut finished_loading = true;
         let started = Instant::now();
 
         loop {
@@ -781,7 +801,6 @@ fn spawn_supervisor(mut args: SupervisorArgs) -> JoinHandle<()> {
                     }
                     if started.elapsed() >= MAX_LOAD_TIME {
                         exited_by_itself = true;
-                        finished_loading = false;
                         exit_status_desc = "it did not finish loading the project".to_string();
                         break;
                     }
@@ -814,6 +833,7 @@ fn spawn_supervisor(mut args: SupervisorArgs) -> JoinHandle<()> {
             && let Some(slot) = state.servers.get_mut(&args.key)
         {
             if exited_by_itself {
+                let finished_loading = !args.client.has_load_options();
                 let ran_for = args.client.initialized_at().map(|t| t.elapsed());
                 slot.failures = failures_after_stop(slot.failures, ran_for, finished_loading);
 
@@ -835,10 +855,7 @@ fn spawn_supervisor(mut args: SupervisorArgs) -> JoinHandle<()> {
                 .as_ref()
                 .is_some_and(|r| r.generation == args.generation)
             {
-                slot.running = None;
-                if args.client.has_load_options() {
-                    keep_unchecked(slot);
-                }
+                take_running(slot);
             }
         }
 
@@ -846,10 +863,20 @@ fn spawn_supervisor(mut args: SupervisorArgs) -> JoinHandle<()> {
     })
 }
 
-/// Remembers the edited files of a server that was stopped during its load.
-fn keep_unchecked(slot: &mut ServerSlot) {
-    let edited = slot.open_docs.drain(..).filter(|doc| doc.edited);
-    slot.unchecked.extend(edited.map(|doc| doc.path));
+/// Removes the running server from its slot. If it was still loading, the files that
+/// it should have checked are remembered for the next one.
+fn take_running(slot: &mut ServerSlot) -> Option<RunningServer> {
+    let server = slot.running.take()?;
+    if server.client.has_load_options() {
+        let edited = slot.open_docs.drain(..).filter(|doc| doc.edited);
+        slot.unchecked.extend(edited.map(|doc| doc.path));
+    }
+    Some(server)
+}
+
+/// Returns `true` if one directory is the other one or below it.
+fn are_nested(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
 }
 
 /// Number of failed starts after a server ended by itself, `ran_for` after it had

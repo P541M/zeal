@@ -294,12 +294,18 @@ impl EngineShared {
             .map_err(|reason| format!("nothing was changed: no safety checkpoint: {reason}"))?;
         let safety = safety.ok_or("safety checkpoint was not recorded")?;
 
+        // The restored files may contain settings that a running server would act on.
+        let pause = match &self.lsp {
+            Some(lsp) => Some(lsp.pause(Path::new(&session.workspace_root)).await),
+            None => None,
+        };
         let files = Arc::clone(service);
         let root = session.workspace_root.clone();
         let commit = target.shadow_commit_oid.clone();
         let target_skipped = target.skipped_paths.clone();
         let target_globs = target.protected_globs.clone();
         let restored = tokio::task::spawn_blocking(move || {
+            let _pause = pause;
             files
                 .repo(&root)?
                 .restore(
@@ -1496,8 +1502,26 @@ impl CoreEngine {
                 let git_bin = self.config.checkpoints.git_binary.clone();
                 let checkpoints = self.checkpoints.clone();
                 let write_lock = Arc::clone(&self.write_lock);
+                // The merged files may contain settings that a running server would
+                // act on.
+                let pause = match &self.lsp {
+                    Some(lsp) => {
+                        let (store, id) = (Arc::clone(&store), worktree_id.clone());
+                        let root = blocking(move || {
+                            store.get_session(&store.get_worktree(&id)?.session_id)
+                        })
+                        .await
+                        .map(|session| session.workspace_root);
+                        match root {
+                            Ok(root) => Some(lsp.pause(Path::new(&root)).await),
+                            Err(_) => None, // Reported below.
+                        }
+                    }
+                    None => None,
+                };
                 let _wl_guard = write_lock.lock().await;
                 blocking(move || {
+                    let _pause = pause;
                     let rec = match store.get_worktree(&worktree_id) {
                         Ok(r) => r,
                         Err(err) => {

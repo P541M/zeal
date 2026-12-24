@@ -1,6 +1,6 @@
 //! Language server profiles and static-mode safety blockers.
 
-use crate::lsp::diagnostics::{path_key, strip_verbatim_prefix};
+use crate::lsp::diagnostics::strip_verbatim_prefix;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -178,8 +178,22 @@ fn is_checked_dir(dir: &Path, path: &str, real_root: &Path) -> bool {
             part => full.push(part),
         }
     }
-    let full = path_key(&full);
-    real_root.ancestors().any(|dir| path_key(dir) == full)
+    real_root
+        .ancestors()
+        .any(|dir| same_path(&strip_verbatim_prefix(dir), &full))
+}
+
+/// Compares paths as the system does, without a detour through lossy text.
+fn same_path(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        let same = |(a, b): (Component<'_>, Component<'_>)| {
+            a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+        };
+        a.components().count() == b.components().count()
+            && a.components().zip(b.components()).all(same)
+    } else {
+        a == b
+    }
 }
 
 /// Returns `true` if writing to `path` can create or change a static-profile
@@ -265,7 +279,7 @@ fn display_blocker(root: &Path, candidate: &Path, rel: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_blocker_name, rust_analyzer_options, static_blocker, static_blocker_with,
+        is_blocker_name, rust_analyzer_options, same_path, static_blocker, static_blocker_with,
         strip_verbatim_prefix,
     };
     use serde_json::json;
@@ -415,6 +429,14 @@ mod tests {
         assert!(!blocked(".."));
         let absolute = strip_verbatim_prefix(&repo);
         assert!(!blocked(&absolute.to_string_lossy()));
+    }
+
+    #[test]
+    fn a_backslash_separates_directories_only_on_windows() {
+        let same = same_path(Path::new("/a\\b"), Path::new("/a/b"));
+        assert_eq!(same, cfg!(windows));
+        assert_eq!(same_path(Path::new("/a"), Path::new("/A")), cfg!(windows));
+        assert!(!same_path(Path::new("/a"), Path::new("/a/b")));
     }
 
     #[test]

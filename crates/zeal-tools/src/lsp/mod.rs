@@ -6,7 +6,7 @@ pub mod manager;
 pub(crate) mod profile;
 pub(crate) mod wire;
 
-pub use manager::{ExcludeFn, LspManager, ProcessHooks, ServerSpec, WorkspaceServers};
+pub use manager::{ExcludeFn, LspManager, LspPause, ProcessHooks, ServerSpec, WorkspaceServers};
 
 use std::io;
 use std::path::{Path, PathBuf};

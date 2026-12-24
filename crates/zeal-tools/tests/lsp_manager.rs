@@ -817,3 +817,49 @@ async fn an_error_survives_a_blocker_that_disappears_again() {
     let reports = mgr.unreported_errors(&root, Duration::from_secs(5)).await;
     assert_eq!(reports.len(), 1);
 }
+
+#[tokio::test]
+async fn a_pause_stops_the_server_and_delays_the_next_start() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("log");
+    let (root, lib) = rust_ws(&ws);
+    let log = log_dir.path().join("l");
+    let (mgr, exited) = started("normal", &log, &root);
+    fs::write(&lib, "BROKEN\n").expect("write");
+    mgr.after_edit(&root, &lib, Duration::ZERO).await;
+
+    // A change of a directory above the workspace can add settings for it too.
+    let parent = root.parent().expect("parent").to_path_buf();
+    let pause = mgr.pause(&parent).await;
+    let second = mgr.pause(&root).await;
+    assert_eq!(exited.lock().expect("exited").len(), 1);
+    drop(second);
+    mgr.open(&root, &lib);
+    assert!(matches!(
+        edit(&mgr, &root, &lib).await,
+        LspStatus::Unavailable(_)
+    ));
+    assert_eq!(count_starts(&log), 1);
+
+    drop(pause);
+    let reports = mgr.unreported_errors(&root, Duration::from_secs(5)).await;
+    assert_eq!(reports.len(), 1);
+    assert_eq!(count_starts(&log), 2);
+}
+
+#[tokio::test]
+async fn an_error_survives_a_read_while_a_blocker_exists() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("log");
+    let (root, lib) = rust_ws(&ws);
+    let (mgr, _) = started("normal", &log_dir.path().join("l"), &root);
+    fs::write(&lib, "BROKEN\n").expect("write");
+    mgr.after_edit(&root, &lib, Duration::ZERO).await;
+
+    let blocker = root.join("rust-analyzer.toml");
+    fs::write(&blocker, "").expect("write");
+    mgr.open(&root, &lib);
+    fs::remove_file(&blocker).expect("remove");
+    let reports = mgr.unreported_errors(&root, Duration::from_secs(5)).await;
+    assert_eq!(reports.len(), 1);
+}

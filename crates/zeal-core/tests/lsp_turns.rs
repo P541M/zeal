@@ -22,6 +22,10 @@ use zeal_protocol::{
     WorkspaceRef,
 };
 
+#[path = "../../zeal-workspace/tests/support/git.rs"]
+mod git_support;
+use git_support::run_git;
+
 type StepFn = Box<dyn FnMut(&LlmRequest, usize) -> Vec<LlmStreamEvent> + Send>;
 
 struct DynamicProvider {
@@ -220,6 +224,9 @@ impl LspHarness {
         let mut engine =
             CoreEngine::with_shared_store(store.clone(), config, state, reg, BackendKind::Native)
                 .with_code_intel();
+        if ws.join(".git").exists() {
+            engine = engine.with_safety_net();
+        }
         if global_hooks.is_some() {
             engine = engine.with_global_hooks(cfg_dir);
         }
@@ -952,4 +959,103 @@ async fn cancelling_during_the_wait_ends_the_turn() {
         elapsed < Duration::from_secs(5),
         "cancelling during LSP wait took too long: {elapsed:?}"
     );
+}
+
+#[tokio::test]
+async fn worktree_merge_and_rewind_stop_the_server_first() {
+    let dir = TempDir::new().expect("dir");
+    let ws = dir.path().join("ws");
+    write_ws_file(
+        &ws,
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    write_ws_file(&ws, "src/lib.rs", "pub fn ok() {}\n");
+    run_git(&ws, &["init", "-q"]);
+    run_git(&ws, &["add", "."]);
+    run_git(&ws, &["commit", "-qm", "init"]);
+    let cfg = fake_rust_config("normal", &dir.path().join("lsp.log"), 5_000, 5_000);
+    let h = LspHarness::start(
+        dir,
+        cfg,
+        AutonomyMode::Yolo,
+        BackendKind::Native,
+        None,
+        |_req, step| match step % 2 {
+            0 => tool_call("t1", "read_file", json!({ "path": "src/lib.rs" })),
+            _ => reply("done"),
+        },
+    )
+    .await;
+    let run = async |command: ClientCommand| {
+        let outcome = h.engine.handle_command(command, true).await;
+        match outcome.expect("command") {
+            CommandOutcome::Direct(event) => event,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    let stopped = || h.exited.lock().expect("exited").len();
+
+    h.turn("read").await;
+    assert_eq!(
+        (h.spawned.lock().expect("spawned").len(), stopped()),
+        (1, 0)
+    );
+    let session_id = h.session_id.clone();
+    let created = run(ClientCommand::CreateWorktree {
+        session_id,
+        label: None,
+    })
+    .await;
+    let ServerEvent::WorktreeStatusChanged { worktree } = created else {
+        panic!("unexpected {created:?}");
+    };
+    write_ws_file(
+        Path::new(&worktree.path),
+        "src/lib.rs",
+        "pub fn changed() {}\n",
+    );
+    let worktree_id = worktree.id;
+    let diff = run(ClientCommand::GetWorktreeDiff {
+        worktree_id: worktree_id.clone(),
+    })
+    .await;
+    let ServerEvent::DiffUpdated { files, .. } = diff else {
+        panic!("unexpected {diff:?}");
+    };
+    let hunks = files.iter().flat_map(|file| &file.hunks);
+    run(ClientCommand::ApplyWorktreeHunks {
+        worktree_id,
+        selected_hunk_ids: hunks.map(|hunk| hunk.id.clone()).collect(),
+    })
+    .await;
+    assert_eq!(stopped(), 1, "merge");
+
+    h.turn("read again").await;
+    assert_eq!(h.spawned.lock().expect("spawned").len(), 2, "started again");
+    let session_id = h.session_id.clone();
+    let list = run(ClientCommand::ListCheckpoints {
+        session_id: session_id.clone(),
+    })
+    .await;
+    let ServerEvent::CheckpointList { checkpoints, .. } = list else {
+        panic!("unexpected {list:?}");
+    };
+    let checkpoint_id = checkpoints[0].checkpoint_id.clone();
+    let outcome = h
+        .engine
+        .handle_command(
+            ClientCommand::RestoreCheckpoint {
+                session_id,
+                checkpoint_id,
+            },
+            true,
+        )
+        .await
+        .expect("rewind");
+    assert!(
+        !matches!(outcome, CommandOutcome::Rejected { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(stopped(), 2, "rewind");
 }
