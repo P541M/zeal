@@ -116,6 +116,7 @@ async fn supervised_tool_call_pauses_for_approval_without_deadlocking_other_comm
                 backend: Some(BackendKind::Claude),
                 model: None,
                 autonomy_mode: Some(AutonomyMode::Supervised),
+                acp_agent: None,
             },
             true,
         )
@@ -256,6 +257,7 @@ async fn deny_permission_and_cancel_turn_unblock_pending_prompt() {
                 backend: Some(BackendKind::Claude),
                 model: None,
                 autonomy_mode: Some(AutonomyMode::Supervised),
+                acp_agent: None,
             },
             true,
         )
@@ -402,6 +404,7 @@ async fn session_persists_external_session_id_and_resumes_on_second_turn() {
                 backend: Some(BackendKind::Claude),
                 model: None,
                 autonomy_mode: None,
+                acp_agent: None,
             },
             true,
         )
@@ -452,6 +455,7 @@ async fn session_persists_external_session_id_and_resumes_on_second_turn() {
                 session_id: session_id.clone(),
                 backend: BackendKind::Echo,
                 model: None,
+                acp_agent: None,
             },
             true,
         )
@@ -522,6 +526,7 @@ async fn dropped_permission_future_cleans_up_pending_and_emits_resolved() {
                 backend: Some(BackendKind::Claude),
                 model: None,
                 autonomy_mode: Some(AutonomyMode::Supervised),
+                acp_agent: None,
             },
             true,
         )

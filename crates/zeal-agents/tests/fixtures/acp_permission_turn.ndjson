@@ -1,0 +1,6 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-perm-1"}}
+{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"acp-perm-1","toolCall":{"toolCallId":"tc-exec","title":"Run tests","kind":"execute","rawInput":{"command":"cargo test"},"locations":[{"path":"src/lib.rs"}]},"options":[{"optionId":"opt-allow","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject","name":"Reject once","kind":"reject_once"}]}}
+{"jsonrpc":"2.0","id":901,"method":"session/request_permission","params":{"sessionId":"acp-perm-1","toolCall":{"toolCallId":"tc-edit","title":"Edit secret","kind":"edit","rawInput":{"file_path":".env"},"locations":[{"path":".env"}]},"options":[{"optionId":"opt-allow-2","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-2","name":"Reject once","kind":"reject_once"}]}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-perm-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}

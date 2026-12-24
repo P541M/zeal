@@ -1,0 +1,359 @@
+//! Smart Git worktree lifecycle isolated under `<repo_root>/.zeal/worktrees/`.
+
+use crate::WorkspaceError;
+use crate::git::GitBinary;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const MAX_IDENT_LEN: usize = 48;
+const LOCK_RETRY_BACKOFFS: [Duration; 3] = [
+    Duration::from_millis(50),
+    Duration::from_millis(150),
+    Duration::from_millis(300),
+];
+
+/// Metadata for a Zeal-managed Git worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeInfo {
+    pub id: String,
+    pub path: PathBuf,
+    pub branch: String,
+    pub base_oid: String,
+}
+
+/// Manages isolated Git worktrees stored under `<repo_root>/.zeal/worktrees/<id>`
+/// on dedicated `zeal/<session_short>/<id>` branches.
+#[derive(Debug, Clone)]
+pub struct WorktreeManager {
+    git: GitBinary,
+    repo_root: PathBuf,
+}
+
+impl WorktreeManager {
+    /// Constructs a [`WorktreeManager`] after verifying `repo_root` is inside a Git repository.
+    pub fn new(git: GitBinary, repo_root: PathBuf) -> Result<Self, WorkspaceError> {
+        let out = git.run_in_repo(&repo_root, ["rev-parse", "--show-toplevel"])?;
+        let top = String::from_utf8_lossy(&out).trim().to_string();
+        if top.is_empty() {
+            return Err(WorkspaceError::Unsupported(format!(
+                "'{}' is not inside a Git repository",
+                repo_root.display()
+            )));
+        }
+        Ok(Self {
+            git,
+            repo_root: normalize_path(&PathBuf::from(top)),
+        })
+    }
+
+    /// Returns the resolved repository root path.
+    #[must_use]
+    pub fn repo_root(&self) -> &Path {
+        &self.repo_root
+    }
+
+    /// Returns the `<repo_root>/.zeal/worktrees` directory path.
+    #[must_use]
+    pub fn worktrees_dir(&self) -> PathBuf {
+        self.repo_root.join(".zeal").join("worktrees")
+    }
+
+    /// Creates a new worktree at `<repo_root>/.zeal/worktrees/<id>` on branch
+    /// `zeal/<session_short>/<id>` branching from `HEAD`.
+    pub fn create(&self, session_short: &str, id: &str) -> Result<WorktreeInfo, WorkspaceError> {
+        validate_ident(session_short, "session_short")?;
+        validate_ident(id, "worktree id")?;
+
+        let base_out = self
+            .git
+            .run_in_repo(&self.repo_root, ["rev-parse", "HEAD"])?;
+        let base_oid = String::from_utf8_lossy(&base_out).trim().to_string();
+        if base_oid.is_empty() {
+            return Err(WorkspaceError::Git {
+                command: "rev-parse".to_string(),
+                detail: "HEAD resolved to an empty commit OID".to_string(),
+            });
+        }
+
+        let worktrees_dir = self.worktrees_dir();
+        std::fs::create_dir_all(&worktrees_dir)
+            .map_err(|err| WorkspaceError::io(&worktrees_dir, err))?;
+
+        let target_path = worktrees_dir.join(id);
+        let branch = format!("zeal/{session_short}/{id}");
+        self.git.run_in_repo(
+            &self.repo_root,
+            [
+                "worktree",
+                "add",
+                "-b",
+                branch.as_str(),
+                &target_path.to_string_lossy(),
+                base_oid.as_str(),
+            ],
+        )?;
+
+        Ok(WorktreeInfo {
+            id: id.to_string(),
+            path: normalize_path(&target_path),
+            branch,
+            base_oid,
+        })
+    }
+
+    /// Lists active Zeal-managed worktrees under `<repo_root>/.zeal/worktrees/`.
+    pub fn list(&self) -> Result<Vec<WorktreeInfo>, WorkspaceError> {
+        let out = self
+            .git
+            .run_in_repo(&self.repo_root, ["worktree", "list", "--porcelain"])?;
+        let text = String::from_utf8_lossy(&out);
+        let managed_prefix = normalize_compare_key(&self.worktrees_dir());
+        let mut results = Vec::new();
+
+        for entry in parse_porcelain(&text) {
+            if entry.prunable {
+                continue;
+            }
+            let norm = normalize_path(&entry.path);
+            let key = normalize_compare_key(&norm);
+            let prefix_with_sep = format!("{managed_prefix}/");
+            let Some(rest) = key.strip_prefix(&prefix_with_sep) else {
+                continue;
+            };
+            if rest.is_empty() || rest.contains('/') {
+                continue;
+            }
+            let id = norm
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| rest.to_string());
+            results.push(WorktreeInfo {
+                id,
+                path: norm,
+                branch: entry
+                    .branch
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(&entry.branch)
+                    .to_string(),
+                base_oid: entry.head,
+            });
+        }
+        Ok(results)
+    }
+
+    /// Removes the managed worktree `id` and deletes its `zeal/...` branch.
+    pub fn remove(&self, id: &str, force: bool) -> Result<(), WorkspaceError> {
+        validate_ident(id, "worktree id")?;
+        let out = self
+            .git
+            .run_in_repo(&self.repo_root, ["worktree", "list", "--porcelain"])?;
+        let text = String::from_utf8_lossy(&out);
+        let managed_prefix = normalize_compare_key(&self.worktrees_dir());
+        let prefix_with_sep = format!("{managed_prefix}/");
+        let existing = parse_porcelain(&text).into_iter().find(|entry| {
+            let norm = normalize_path(&entry.path);
+            let key = normalize_compare_key(&norm);
+            key.strip_prefix(&prefix_with_sep).is_some_and(|rest| {
+                !rest.is_empty() && !rest.contains('/') && {
+                    let entry_id = norm
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| rest.to_string());
+                    entry_id == id
+                }
+            })
+        });
+
+        let target_path = existing.as_ref().map_or_else(
+            || self.worktrees_dir().join(id),
+            |w| normalize_path(&w.path),
+        );
+        let branch = existing.as_ref().map(|w| {
+            w.branch
+                .strip_prefix("refs/heads/")
+                .unwrap_or(&w.branch)
+                .to_string()
+        });
+        let is_prunable = existing.as_ref().is_some_and(|w| w.prunable) || !target_path.exists();
+
+        if force && is_prunable {
+            self.git
+                .run_in_repo(&self.repo_root, ["worktree", "prune"])?;
+        } else {
+            let mut last_err = None;
+            for (attempt, backoff) in std::iter::once(Duration::ZERO)
+                .chain(LOCK_RETRY_BACKOFFS)
+                .enumerate()
+            {
+                if attempt > 0 {
+                    std::thread::sleep(backoff);
+                }
+                let target_str = target_path.to_string_lossy().into_owned();
+                let args: Vec<&str> = if force {
+                    vec!["worktree", "remove", "--force", &target_str]
+                } else {
+                    vec!["worktree", "remove", &target_str]
+                };
+                match self.git.run_in_repo(&self.repo_root, args) {
+                    Ok(_) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(err) => {
+                        let msg = err.to_string().to_ascii_lowercase();
+                        let transient = cfg!(windows)
+                            && (msg.contains("permission denied")
+                                || msg.contains("being used by another process")
+                                || msg.contains("unable to delete")
+                                || msg.contains("device or resource busy"));
+                        last_err = Some(err);
+                        if !transient {
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
+
+        if let Some(branch_name) = branch
+            && branch_name.starts_with("zeal/")
+        {
+            let flag = if force { "-D" } else { "-d" };
+            if let Err(err) = self
+                .git
+                .run_in_repo(&self.repo_root, ["branch", flag, &branch_name])
+            {
+                if !force {
+                    return Err(err);
+                }
+                tracing::warn!(branch = %branch_name, error = %err, "could not delete worktree branch");
+            }
+        }
+
+        let _ = self.git.run_in_repo(&self.repo_root, ["worktree", "prune"]);
+        Ok(())
+    }
+
+    /// Prunes orphaned Git worktree metadata and removes stale empty directories
+    /// under `.zeal/worktrees/`. Returns the number of pruned entries.
+    pub fn prune_orphans(&self) -> Result<usize, WorkspaceError> {
+        let out = self
+            .git
+            .run_in_repo(&self.repo_root, ["worktree", "list", "--porcelain"])?;
+        let text = String::from_utf8_lossy(&out);
+        let entries = parse_porcelain(&text);
+        let mut pruned = entries.iter().filter(|e| e.prunable).count();
+
+        self.git
+            .run_in_repo(&self.repo_root, ["worktree", "prune"])?;
+
+        let wt_dir = self.worktrees_dir();
+        if wt_dir.is_dir() {
+            let active: HashSet<String> = self
+                .list()?
+                .into_iter()
+                .map(|w| normalize_compare_key(&w.path))
+                .collect();
+            if let Ok(read_dir) = std::fs::read_dir(&wt_dir) {
+                for entry in read_dir.flatten() {
+                    let path = entry.path();
+                    if path.is_dir()
+                        && !active.contains(&normalize_compare_key(&normalize_path(&path)))
+                        && std::fs::remove_dir(&path).is_ok()
+                    {
+                        pruned += 1;
+                    }
+                }
+            }
+        }
+
+        Ok(pruned)
+    }
+}
+
+struct PorcelainEntry {
+    path: PathBuf,
+    head: String,
+    branch: String,
+    prunable: bool,
+}
+
+fn parse_porcelain(text: &str) -> Vec<PorcelainEntry> {
+    let mut entries = Vec::new();
+    let mut current: Option<PorcelainEntry> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            if let Some(entry) = current.take() {
+                entries.push(entry);
+            }
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("worktree ") {
+            if let Some(entry) = current.take() {
+                entries.push(entry);
+            }
+            current = Some(PorcelainEntry {
+                path: PathBuf::from(path),
+                head: String::new(),
+                branch: String::new(),
+                prunable: false,
+            });
+        } else if let Some(entry) = current.as_mut() {
+            if let Some(head) = line.strip_prefix("HEAD ") {
+                entry.head = head.to_string();
+            } else if let Some(branch) = line.strip_prefix("branch ") {
+                entry.branch = branch.to_string();
+            } else if line.starts_with("prunable") {
+                entry.prunable = true;
+            }
+        }
+    }
+    if let Some(entry) = current {
+        entries.push(entry);
+    }
+    entries
+}
+
+fn validate_ident(value: &str, label: &str) -> Result<(), WorkspaceError> {
+    if value.is_empty()
+        || value.len() > MAX_IDENT_LEN
+        || value.starts_with('-')
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(WorkspaceError::Unsupported(format!(
+            "invalid {label} '{value}': must match [a-zA-Z0-9_-]{{1,{MAX_IDENT_LEN}}} and not start with '-'"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn normalize_path(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    PathBuf::from(stripped)
+}
+
+fn normalize_compare_key(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    let trimmed = s.trim_end_matches('/');
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}

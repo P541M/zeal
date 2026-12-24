@@ -1,9 +1,11 @@
 use tokio::io::AsyncWriteExt;
 use zeal_protocol::{
-    AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, ClientCommand, ClientKind,
-    EventEnvelope, Hello, HelloResponse, HookStage, LlmProviderKind, MAX_FRAME_BYTES,
-    PROTOCOL_VERSION, PermissionDecision, PermissionScope, ProjectConfigFile, ProtocolError,
-    ServerEvent, SessionSummary, WorkspaceRef, WorkspaceTrustState, read_frame, write_frame,
+    AutonomyMode, BackendKind, CheckoutMode, CheckpointKind, CheckpointSummary, ClientCommand,
+    ClientKind, DiffHunk, DiffLine, DiffLineKind, EventEnvelope, FileDiff, FileDiffStatus, Hello,
+    HelloResponse, HookStage, LlmProviderKind, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+    PermissionDecision, PermissionScope, ProjectConfigFile, ProtocolError, ServerEvent,
+    SessionSummary, WorkspaceRef, WorkspaceTrustState, WorktreeStatus, WorktreeSummary, read_frame,
+    write_frame,
 };
 
 #[tokio::test]
@@ -22,6 +24,7 @@ async fn roundtrip_hello_and_commands() {
         backend: Some(BackendKind::Claude),
         model: Some("sonnet".to_string()),
         autonomy_mode: Some(AutonomyMode::Supervised),
+        acp_agent: None,
     };
     let send_cmd = ClientCommand::SendMessage {
         session_id: "sess-1".to_string(),
@@ -60,7 +63,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 4);
+    assert_eq!(PROTOCOL_VERSION, 5);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -76,6 +79,7 @@ async fn roundtrip_phase_1a_commands_and_events() {
             session_id: "sess-1".to_string(),
             backend: BackendKind::Echo,
             model: Some("echo-1".to_string()),
+            acp_agent: None,
         },
     ];
 
@@ -94,6 +98,7 @@ async fn roundtrip_phase_1a_commands_and_events() {
                 autonomy_mode: AutonomyMode::Supervised,
                 active_backend: BackendKind::Claude,
                 model: Some("sonnet".to_string()),
+                acp_agent: None,
                 created_at: 1_700_000_000,
             }],
         },
@@ -102,6 +107,7 @@ async fn roundtrip_phase_1a_commands_and_events() {
             autonomy_mode: AutonomyMode::AutoWorkspace,
             active_backend: BackendKind::Claude,
             model: None,
+            acp_agent: None,
         },
         ServerEvent::ReplayComplete {
             session_id: "sess-1".to_string(),
@@ -174,6 +180,7 @@ async fn roundtrip_phase_1b_backends_and_rate_limit() {
             session_id: "sess-1b".to_string(),
             backend,
             model: Some("test-model".to_string()),
+            acp_agent: None,
         };
         write_frame(&mut client, &cmd).await.unwrap();
         let decoded: Option<ClientCommand> = read_frame(&mut server).await.unwrap();
@@ -254,6 +261,7 @@ fn privileged_command_classification() {
             backend: None,
             model: None,
             autonomy_mode: None,
+            acp_agent: None,
         },
         ClientCommand::ListSessions,
         ClientCommand::SubscribeSession {
@@ -271,6 +279,7 @@ fn privileged_command_classification() {
             session_id: "sess-1".to_string(),
             backend: BackendKind::Claude,
             model: None,
+            acp_agent: None,
         },
         ClientCommand::GetWorkspaceTrust {
             workspace: WorkspaceRef::Session {
@@ -410,4 +419,174 @@ fn restricted_trust_states() {
     assert!(WorkspaceTrustState::Untrusted.is_restricted());
     assert!(WorkspaceTrustState::Changed.is_restricted());
     assert!(WorkspaceTrustState::Invalid.is_restricted());
+}
+
+#[tokio::test]
+async fn roundtrip_phase_3a_acp_and_worktree_types() {
+    let (mut client, mut server) = tokio::io::duplex(32 * 1024);
+
+    assert_eq!(PROTOCOL_VERSION, 5);
+    assert_eq!(BackendKind::Acp.as_str(), "acp");
+
+    for mode in [CheckoutMode::Local, CheckoutMode::Worktree] {
+        write_frame(&mut client, &mode).await.unwrap();
+        let decoded: Option<CheckoutMode> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(mode));
+    }
+
+    let wt = WorktreeSummary {
+        id: "wt-1".to_string(),
+        session_id: "sess-3a".to_string(),
+        path: "C:\\repo\\.zeal\\worktrees\\wt-1".to_string(),
+        branch: "zeal/sess-3a/wt-1".to_string(),
+        base_oid: "abc123".to_string(),
+        changed_files: 2,
+        status: WorktreeStatus::Active,
+        created_at: 1_760_000_000,
+    };
+    let diff = FileDiff {
+        path: "src/lib.rs".to_string(),
+        status: FileDiffStatus::Modified,
+        hunks: vec![DiffHunk {
+            id: "src/lib.rs#0:deadbeef".to_string(),
+            old_start: 1,
+            old_lines: 2,
+            new_start: 1,
+            new_lines: 2,
+            lines: vec![
+                DiffLine {
+                    kind: DiffLineKind::Context,
+                    content: "fn a() {}".to_string(),
+                },
+                DiffLine {
+                    kind: DiffLineKind::Remove,
+                    content: "let x = 1;".to_string(),
+                },
+                DiffLine {
+                    kind: DiffLineKind::Add,
+                    content: "let x = 2;".to_string(),
+                },
+            ],
+        }],
+    };
+
+    let commands = [
+        ClientCommand::CreateSession {
+            workspace_root: "C:\\repo".to_string(),
+            title: Some("ACP".to_string()),
+            backend: Some(BackendKind::Acp),
+            model: None,
+            autonomy_mode: Some(AutonomyMode::Supervised),
+            acp_agent: Some("agy".to_string()),
+        },
+        ClientCommand::SetSessionBackend {
+            session_id: "sess-3a".to_string(),
+            backend: BackendKind::Acp,
+            model: None,
+            acp_agent: Some("gemini".to_string()),
+        },
+        ClientCommand::CreateWorktree {
+            session_id: "sess-3a".to_string(),
+            label: Some("feature".to_string()),
+        },
+        ClientCommand::ListWorktrees {
+            session_id: "sess-3a".to_string(),
+        },
+        ClientCommand::GetWorktreeDiff {
+            worktree_id: "wt-1".to_string(),
+        },
+        ClientCommand::ApplyWorktreeHunks {
+            worktree_id: "wt-1".to_string(),
+            selected_hunk_ids: vec!["src/lib.rs#0:deadbeef".to_string()],
+        },
+        ClientCommand::RemoveWorktree {
+            worktree_id: "wt-1".to_string(),
+            force: true,
+        },
+    ];
+    for cmd in &commands {
+        write_frame(&mut client, cmd).await.unwrap();
+        let decoded: Option<ClientCommand> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded.as_ref(), Some(cmd));
+    }
+
+    assert!(
+        commands[5].is_privileged(),
+        "ApplyWorktreeHunks must be privileged"
+    );
+    assert!(
+        commands[6].is_privileged(),
+        "RemoveWorktree must be privileged"
+    );
+    assert!(
+        !commands[2].is_privileged(),
+        "CreateWorktree must be non-privileged"
+    );
+    assert!(
+        !commands[3].is_privileged(),
+        "ListWorktrees must be non-privileged"
+    );
+    assert!(
+        !commands[4].is_privileged(),
+        "GetWorktreeDiff must be non-privileged"
+    );
+
+    let events = [
+        ServerEvent::SessionList {
+            sessions: vec![SessionSummary {
+                session_id: "sess-3a".to_string(),
+                title: "ACP".to_string(),
+                workspace_root: "C:\\repo".to_string(),
+                autonomy_mode: AutonomyMode::Supervised,
+                active_backend: BackendKind::Acp,
+                model: None,
+                acp_agent: Some("agy".to_string()),
+                created_at: 1_760_000_000,
+            }],
+        },
+        ServerEvent::SessionUpdated {
+            session_id: "sess-3a".to_string(),
+            autonomy_mode: AutonomyMode::Supervised,
+            active_backend: BackendKind::Acp,
+            model: None,
+            acp_agent: Some("agy".to_string()),
+        },
+        ServerEvent::WorktreeStatusChanged {
+            worktree: wt.clone(),
+        },
+        ServerEvent::WorktreeList {
+            worktrees: vec![wt],
+        },
+        ServerEvent::DiffUpdated {
+            worktree_id: "wt-1".to_string(),
+            files: vec![diff],
+        },
+        ServerEvent::WorktreeMerged {
+            worktree_id: "wt-1".to_string(),
+            applied_files: vec!["src/lib.rs".to_string()],
+            applied_hunks: 1,
+        },
+    ];
+    for (idx, event) in events.into_iter().enumerate() {
+        let env = EventEnvelope {
+            session_id: "sess-3a".to_string(),
+            seq: idx as u64 + 1,
+            event,
+        };
+        write_frame(&mut server, &env).await.unwrap();
+        let decoded: Option<EventEnvelope> = read_frame(&mut client).await.unwrap();
+        assert_eq!(decoded, Some(env));
+    }
+
+    // Ensure v4 JSON without `acp_agent` still deserializes cleanly via #[serde(default)].
+    let legacy_json =
+        r#"{"type":"set_session_backend","session_id":"s1","backend":"claude","model":null}"#;
+    let decoded: ClientCommand = serde_json::from_str(legacy_json).unwrap();
+    assert!(matches!(
+        decoded,
+        ClientCommand::SetSessionBackend {
+            acp_agent: None,
+            ..
+        }
+    ));
 }

@@ -8,11 +8,11 @@ use crate::permissions::{
 };
 use crate::store::{
     CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,
-    now_unix_secs,
+    WorktreeRecord, now_unix_secs,
 };
 use crate::trust::{ProjectPolicy, WorkspaceTrust};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
@@ -20,16 +20,22 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
 use zeal_agents::{
-    AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
-    BackendTurnRequest, ChildPidCallback, ClaudeCodeBackend, ClaudeCodeConfig, CodexBackend,
-    CodexConfig, EchoBackend, PermissionCallback, ToolResultCallback,
+    AcpAgentConfig, AcpBackend, AgentBackend, AgentError, BackendEvent, BackendPermissionQuery,
+    BackendPermissionReply, BackendTurnRequest, ChildPidCallback, ClaudeCodeBackend,
+    ClaudeCodeConfig, CodexBackend, CodexConfig, EchoBackend, PermissionCallback,
+    ToolResultCallback, builtin_acp_presets,
 };
 use zeal_llm::SecretStore;
 use zeal_protocol::{
-    AutonomyMode, BackendKind, CheckpointKind, ClientCommand, EventEnvelope, HookStage,
-    PermissionDecision, PermissionScope, ServerEvent, SessionSummary, WorkspaceRef,
+    AutonomyMode, BackendKind, CheckpointKind, ClientCommand, DiffHunk, DiffLine, DiffLineKind,
+    EventEnvelope, FileDiff, FileDiffStatus, HookStage, PermissionDecision, PermissionScope,
+    ServerEvent, SessionSummary, WorkspaceRef, WorkspaceTrustState, WorktreeStatus,
 };
-use zeal_workspace::{RestoreTarget, Snapshot, WorkspaceError};
+use zeal_workspace::{
+    RestoreTarget, Snapshot, WorkspaceDiffLineKind, WorkspaceError, WorkspaceFileDiff,
+    WorkspaceFileDiffStatus, WorktreeManager, apply_selected_hunks, compute_worktree_diff,
+    find_git,
+};
 
 /// Default capacity of the live event broadcast channel.
 const BROADCAST_CAPACITY: usize = 1024;
@@ -869,6 +875,42 @@ impl CoreEngine {
             .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))?
     }
 
+    /// Resolves an ACP agent configuration respecting Workspace Trust (D19).
+    ///
+    /// Precedence: global user `[acp.agents.*]` -> built-in presets (`agy`,
+    /// `gemini`, `opencode`) -> project `.zeal/config.toml` `[acp.agents.*]`
+    /// (ONLY when `trust.state == WorkspaceTrustState::Trusted`).
+    /// A project config can never override or hijack a global or built-in preset.
+    pub fn resolve_acp_agent(
+        &self,
+        agent_name: &str,
+        trust: &WorkspaceTrust,
+    ) -> Result<AcpAgentConfig, String> {
+        let name = agent_name.trim();
+        if name.is_empty() {
+            return Err("ACP agent name must not be empty".to_string());
+        }
+        if let Some(entry) = self.config.acp.agents.get(name) {
+            return Ok(acp_entry_to_config(name, entry));
+        }
+        if let Some(preset) = builtin_acp_presets().into_iter().find(|p| p.name == name) {
+            return Ok(preset);
+        }
+        if trust.state == WorkspaceTrustState::Trusted {
+            if let Some(entry) = trust.policy.acp_agents.get(name) {
+                return Ok(acp_entry_to_config(name, entry));
+            }
+        } else if trust.state.is_restricted() {
+            return Err(format!(
+                "ACP agent '{name}' is not built-in or globally configured; \
+                 project-defined [acp.agents.*] binaries require Workspace Trust (D19)"
+            ));
+        }
+        Err(format!(
+            "unknown ACP agent '{name}' (available built-ins: agy, gemini, opencode)"
+        ))
+    }
+
     /// Handles a [`ClientCommand`], enforcing `allow_privileged` for privileged
     /// commands, persisting resulting events to SQLite, and broadcasting them
     /// after commit.
@@ -890,17 +932,19 @@ impl CoreEngine {
                 backend,
                 model,
                 autonomy_mode,
+                acp_agent,
             } => {
                 let resolved_backend = backend.unwrap_or(self.default_backend);
                 let resolved_mode = autonomy_mode.unwrap_or(self.config.permissions.default_mode);
                 let _guard = self.write_lock.lock().await;
                 let store = Arc::clone(&self.store);
                 let (session_id, envelope) = tokio::task::spawn_blocking(move || {
-                    let session = store.create_session_with_options(
+                    let session = store.create_session_with_acp_agent(
                         &workspace_root,
                         title.as_deref(),
                         resolved_backend,
                         model.as_deref(),
+                        acp_agent.as_deref(),
                         resolved_mode,
                     )?;
                     let env = store.append_event(
@@ -953,13 +997,32 @@ impl CoreEngine {
                     .await
                     .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))??;
 
-                let Some(backend) = self.backends.get(session.active_backend) else {
-                    return Ok(CommandOutcome::Rejected {
-                        reason: format!(
-                            "backend '{}' is not registered",
-                            session.active_backend.as_str()
-                        ),
-                    });
+                let backend: Arc<dyn AgentBackend> = if session.active_backend == BackendKind::Acp {
+                    let store_t = Arc::clone(&self.store);
+                    let root_t = session.workspace_root.clone();
+                    let trust =
+                        blocking(move || Ok(WorkspaceTrust::evaluate(&store_t, &root_t))).await?;
+                    let agent_name = session
+                        .acp_agent
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(self.config.acp.default_agent.as_str());
+                    match self.resolve_acp_agent(agent_name, &trust) {
+                        Ok(cfg) => Arc::new(AcpBackend::new(cfg)),
+                        Err(reason) => {
+                            return Ok(CommandOutcome::Rejected { reason });
+                        }
+                    }
+                } else {
+                    let Some(backend) = self.backends.get(session.active_backend) else {
+                        return Ok(CommandOutcome::Rejected {
+                            reason: format!(
+                                "backend '{}' is not registered",
+                                session.active_backend.as_str()
+                            ),
+                        });
+                    };
+                    backend
                 };
 
                 let workspace_guard = match &self.checkpoints {
@@ -1110,6 +1173,7 @@ impl CoreEngine {
                             autonomy_mode: updated.autonomy_mode,
                             active_backend: updated.active_backend,
                             model: updated.model,
+                            acp_agent: updated.acp_agent,
                         },
                     )
                 })
@@ -1126,12 +1190,18 @@ impl CoreEngine {
                 session_id,
                 backend,
                 model,
+                acp_agent,
             } => {
                 let _guard = self.write_lock.lock().await;
                 let store = Arc::clone(&self.store);
                 let sid = session_id.clone();
                 let envelope = tokio::task::spawn_blocking(move || {
-                    let updated = store.update_session_backend(&sid, backend, model.as_deref())?;
+                    let updated = store.update_session_backend_with_acp(
+                        &sid,
+                        backend,
+                        model.as_deref(),
+                        acp_agent.as_deref(),
+                    )?;
                     store.append_event(
                         &sid,
                         None,
@@ -1140,6 +1210,7 @@ impl CoreEngine {
                             autonomy_mode: updated.autonomy_mode,
                             active_backend: updated.active_backend,
                             model: updated.model,
+                            acp_agent: updated.acp_agent,
                         },
                     )
                 })
@@ -1150,6 +1221,251 @@ impl CoreEngine {
                 Ok(CommandOutcome::Accepted {
                     session_id: Some(session_id),
                 })
+            }
+
+            ClientCommand::CreateWorktree { session_id, label } => {
+                let store = Arc::clone(&self.store);
+                let git_bin = self.config.checkpoints.git_binary.clone();
+                blocking(move || {
+                    let session = store.get_session(&session_id)?;
+                    let root = PathBuf::from(&session.workspace_root);
+                    let git = match find_git(git_bin.as_deref(), &root) {
+                        Ok(g) => g,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: err.to_string(),
+                            });
+                        }
+                    };
+                    let mgr = match WorktreeManager::new(git, root) {
+                        Ok(m) => m,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: err.to_string(),
+                            });
+                        }
+                    };
+                    let session_short = short_ident(&session_id);
+                    let id = match label.as_deref() {
+                        Some(l) if !l.trim().is_empty() => format!(
+                            "{}-{}",
+                            short_ident(l),
+                            &Uuid::new_v4().simple().to_string()[..6]
+                        ),
+                        _ => format!("wt-{}", &Uuid::new_v4().simple().to_string()[..8]),
+                    };
+                    let info = match mgr.create(&session_short, &id) {
+                        Ok(info) => info,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: err.to_string(),
+                            });
+                        }
+                    };
+                    let record = WorktreeRecord {
+                        id: info.id,
+                        session_id,
+                        path: info.path.to_string_lossy().into_owned(),
+                        branch: info.branch,
+                        base_oid: info.base_oid,
+                        status: WorktreeStatus::Active,
+                        created_at: now_unix_secs(),
+                    };
+                    store.insert_worktree(&record)?;
+                    Ok(CommandOutcome::Direct(ServerEvent::WorktreeStatusChanged {
+                        worktree: record.to_summary(0),
+                    }))
+                })
+                .await
+            }
+
+            ClientCommand::ListWorktrees { session_id } => {
+                let store = Arc::clone(&self.store);
+                let git_bin = self.config.checkpoints.git_binary.clone();
+                blocking(move || {
+                    let records = store.list_worktrees(&session_id)?;
+                    let mut summaries = Vec::with_capacity(records.len());
+                    for rec in records {
+                        let changed = if rec.status == WorktreeStatus::Active {
+                            let wt_path = Path::new(&rec.path);
+                            if wt_path.is_dir() {
+                                find_git(git_bin.as_deref(), wt_path)
+                                    .and_then(|git| {
+                                        compute_worktree_diff(&git, wt_path, &rec.base_oid)
+                                    })
+                                    .map_or(0, |d| u32::try_from(d.len()).unwrap_or(u32::MAX))
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        };
+                        summaries.push(rec.to_summary(changed));
+                    }
+                    Ok(CommandOutcome::Direct(ServerEvent::WorktreeList {
+                        worktrees: summaries,
+                    }))
+                })
+                .await
+            }
+
+            ClientCommand::GetWorktreeDiff { worktree_id } => {
+                let store = Arc::clone(&self.store);
+                let git_bin = self.config.checkpoints.git_binary.clone();
+                blocking(move || {
+                    let rec = match store.get_worktree(&worktree_id) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: err.to_string(),
+                            });
+                        }
+                    };
+                    let wt_path = Path::new(&rec.path);
+                    let git = match find_git(git_bin.as_deref(), wt_path) {
+                        Ok(g) => g,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: err.to_string(),
+                            });
+                        }
+                    };
+                    let diffs = match compute_worktree_diff(&git, wt_path, &rec.base_oid) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: err.to_string(),
+                            });
+                        }
+                    };
+                    let files = diffs.into_iter().map(to_protocol_file_diff).collect();
+                    Ok(CommandOutcome::Direct(ServerEvent::DiffUpdated {
+                        worktree_id,
+                        files,
+                    }))
+                })
+                .await
+            }
+
+            ClientCommand::ApplyWorktreeHunks {
+                worktree_id,
+                selected_hunk_ids,
+            } => {
+                let store = Arc::clone(&self.store);
+                let git_bin = self.config.checkpoints.git_binary.clone();
+                let checkpoints = self.checkpoints.clone();
+                let write_lock = Arc::clone(&self.write_lock);
+                let _wl_guard = write_lock.lock().await;
+                blocking(move || {
+                    let rec = match store.get_worktree(&worktree_id) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: err.to_string(),
+                            });
+                        }
+                    };
+                    let session = store.get_session(&rec.session_id)?;
+                    // Coordinate with active turns and rewinds in the target workspace.
+                    let _turn_guard = match checkpoints.as_ref() {
+                        Some(service) => match service.try_begin_turn(&session.workspace_root) {
+                            Some(g) => Some(g),
+                            None => {
+                                return Ok(CommandOutcome::Rejected {
+                                    reason: "workspace is busy with a turn or rewind; try again"
+                                        .to_string(),
+                                });
+                            }
+                        },
+                        None => None,
+                    };
+                    let target_root = Path::new(&session.workspace_root);
+                    let wt_path = Path::new(&rec.path);
+                    let git = match find_git(git_bin.as_deref(), wt_path) {
+                        Ok(g) => g,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: err.to_string(),
+                            });
+                        }
+                    };
+                    let diffs = match compute_worktree_diff(&git, wt_path, &rec.base_oid) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: err.to_string(),
+                            });
+                        }
+                    };
+                    let selected: HashSet<String> = selected_hunk_ids.into_iter().collect();
+                    let report = match apply_selected_hunks(target_root, wt_path, &diffs, &selected)
+                    {
+                        Ok(r) => r,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: err.to_string(),
+                            });
+                        }
+                    };
+                    let all_hunk_ids: HashSet<String> = diffs
+                        .iter()
+                        .flat_map(|d| d.hunks.iter().map(|h| h.id.clone()))
+                        .collect();
+                    let remaining_hunks = all_hunk_ids.difference(&selected).count();
+                    if report.applied_hunks > 0 && remaining_hunks == 0 {
+                        store.update_worktree_status(&worktree_id, WorktreeStatus::Merged)?;
+                    }
+                    Ok(CommandOutcome::Direct(ServerEvent::WorktreeMerged {
+                        worktree_id,
+                        applied_files: report.applied_files,
+                        applied_hunks: report.applied_hunks,
+                    }))
+                })
+                .await
+            }
+
+            ClientCommand::RemoveWorktree { worktree_id, force } => {
+                let store = Arc::clone(&self.store);
+                let git_bin = self.config.checkpoints.git_binary.clone();
+                blocking(move || {
+                    let rec = match store.get_worktree(&worktree_id) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: err.to_string(),
+                            });
+                        }
+                    };
+                    let session = store.get_session(&rec.session_id)?;
+                    let root = PathBuf::from(&session.workspace_root);
+                    let git = match find_git(git_bin.as_deref(), &root) {
+                        Ok(g) => g,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: err.to_string(),
+                            });
+                        }
+                    };
+                    let mgr = match WorktreeManager::new(git, root) {
+                        Ok(m) => m,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: err.to_string(),
+                            });
+                        }
+                    };
+                    if let Err(err) = mgr.remove(&rec.id, force) {
+                        return Ok(CommandOutcome::Rejected {
+                            reason: err.to_string(),
+                        });
+                    }
+                    let updated =
+                        store.update_worktree_status(&worktree_id, WorktreeStatus::Discarded)?;
+                    Ok(CommandOutcome::Direct(ServerEvent::WorktreeStatusChanged {
+                        worktree: updated.to_summary(0),
+                    }))
+                })
+                .await
             }
 
             ClientCommand::UpdateSettings { .. } => {
@@ -1443,7 +1759,7 @@ async fn run_single_turn(
     if latest.rewind_seed_pending
         && matches!(
             latest.active_backend,
-            BackendKind::Claude | BackendKind::Codex
+            BackendKind::Claude | BackendKind::Codex | BackendKind::Acp
         )
     {
         let store = Arc::clone(&shared.store);
@@ -2103,6 +2419,68 @@ async fn evaluate_and_await_permission(
 async fn record_audit(store: &Arc<EventStore>, entry: PermissionAuditRecord) {
     let s = Arc::clone(store);
     let _ = tokio::task::spawn_blocking(move || s.record_permission_audit(&entry)).await;
+}
+
+fn acp_entry_to_config(name: &str, entry: &crate::config::AcpAgentEntry) -> AcpAgentConfig {
+    AcpAgentConfig {
+        name: name.to_string(),
+        command: PathBuf::from(&entry.command),
+        args: entry.args.clone(),
+        env: entry
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        permission_timeout: zeal_agents::acp::DEFAULT_ACP_PERMISSION_TIMEOUT,
+    }
+}
+
+fn short_ident(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(12)
+        .collect();
+    let trimmed = cleaned.trim_start_matches('-');
+    if trimmed.is_empty() {
+        "item".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn to_protocol_file_diff(file: WorkspaceFileDiff) -> FileDiff {
+    FileDiff {
+        path: file.path,
+        status: match file.status {
+            WorkspaceFileDiffStatus::Added => FileDiffStatus::Added,
+            WorkspaceFileDiffStatus::Modified => FileDiffStatus::Modified,
+            WorkspaceFileDiffStatus::Deleted => FileDiffStatus::Deleted,
+        },
+        hunks: file
+            .hunks
+            .into_iter()
+            .map(|h| DiffHunk {
+                id: h.id,
+                old_start: h.old_start,
+                old_lines: h.old_lines,
+                new_start: h.new_start,
+                new_lines: h.new_lines,
+                lines: h
+                    .lines
+                    .into_iter()
+                    .map(|l| DiffLine {
+                        kind: match l.kind {
+                            WorkspaceDiffLineKind::Context => DiffLineKind::Context,
+                            WorkspaceDiffLineKind::Add => DiffLineKind::Add,
+                            WorkspaceDiffLineKind::Remove => DiffLineKind::Remove,
+                        },
+                        content: l.content,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
 }
 
 #[cfg(test)]

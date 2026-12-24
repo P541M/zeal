@@ -2917,6 +2917,8 @@ dependencies = [
 name = "zeal-workspace"
 version = "0.1.0"
 dependencies = [
+ "sha2",
+ "similar",
  "tempfile",
  "thiserror 2.0.24",
  "tracing",
