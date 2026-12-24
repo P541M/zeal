@@ -28,7 +28,7 @@ const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 const PIPE_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Which file a hook came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HookSource {
     /// The user's own `hooks.toml` in the Zeal config directory.
     Global,

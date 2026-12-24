@@ -1,7 +1,7 @@
 use crate::CoreError;
 use crate::checkpoints::{CheckpointService, TurnGuard};
 use crate::config::ZealConfig;
-use crate::hooks::{Hook, HookContext, HookOutcome, HookSet, run_hook};
+use crate::hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
 use crate::native_agent::NativeAgentBackend;
 use crate::permissions::{
     BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest, redact_secrets,
@@ -433,17 +433,19 @@ impl EngineShared {
         tool_name: &str,
         input: &serde_json::Value,
     ) -> Option<String> {
+        let file_key = post_edit_file_key(input);
         let mut notes = Vec::new();
         for hook in scope.hooks_for(HookStage::PostEdit, ToolActionKind::Edit, tool_name) {
             let outcome = self
                 .run_scoped_hook(scope, hook, Some((tool_name, input)))
                 .await;
+            let key = (hook.source, hook.name.clone(), file_key.clone());
             let mut failures = scope.post_edit_failures.lock().await;
             if outcome.ok {
-                failures.remove(&hook.name);
+                failures.remove(&key);
             } else {
                 let note = format!("Hook '{}' failed: {}", hook.name, outcome.detail);
-                failures.insert(hook.name.clone(), note.clone());
+                failures.insert(key, note.clone());
                 notes.push(note);
             }
         }
@@ -470,9 +472,10 @@ impl EngineShared {
                  cause, then finish.\n\n{}",
                 hook.name, outcome.detail
             );
-            for note in scope.post_edit_failures.lock().await.values() {
+            let delivered = std::mem::take(&mut *scope.post_edit_failures.lock().await);
+            for note in delivered.into_values() {
                 feedback.push_str("\n\n");
-                feedback.push_str(note);
+                feedback.push_str(&note);
             }
             return Some((hook, feedback));
         }
@@ -499,6 +502,17 @@ where
     tokio::task::spawn_blocking(op)
         .await
         .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))?
+}
+
+fn post_edit_file_key(input: &serde_json::Value) -> String {
+    for key in ["file_path", "path", "notebook_path", "summary"] {
+        if let Some(val) = input.get(key).and_then(serde_json::Value::as_str)
+            && !val.is_empty()
+        {
+            return val.to_string();
+        }
+    }
+    String::new()
 }
 
 /// First line of `text`, redacted and short enough for a list entry.
@@ -541,8 +555,8 @@ struct TurnScope {
     /// Set once the agent uses a tool that can change something. Turns that only read
     /// or talk are not verified.
     used_tools: AtomicBool,
-    /// Latest failure of each `post_edit` hook, by hook name.
-    post_edit_failures: Mutex<BTreeMap<String, String>>,
+    /// Latest failure of each `post_edit` hook, keyed by `(source, hook name, file)`.
+    post_edit_failures: Mutex<BTreeMap<(HookSource, String, String), String>>,
     /// Registers a child process so it cannot use privileged commands (D18).
     on_spawn: ChildPidCallback,
     cancel: CancellationToken,

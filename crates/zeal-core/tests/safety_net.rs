@@ -1327,3 +1327,57 @@ async fn checkpoint_failed_reason_and_rewind_errors_redact_secrets() {
         }
     }
 }
+
+#[tokio::test]
+async fn post_edit_failures_are_keyed_by_source_name_and_file_and_delivered_once() {
+    let (dir, ws) = workspace();
+    let turns = vec![
+        vec![edit(&ws, "a.txt", "bad"), edit(&ws, "b.txt", "good")],
+        vec![shell(&ws, "echo still-working", "c.txt", "1")],
+        vec![edit(&ws, "fixed.txt", "ok")],
+    ];
+    let mut h = Harness::in_dir(
+        dir,
+        ws,
+        ZealConfig::default(),
+        BackendKind::Claude,
+        AutonomyMode::Yolo,
+        turns,
+    )
+    .await;
+
+    // Global `lint` fails only when the edited file input mentions `a.txt`;
+    // project `lint` has the same name and always passes.
+    let global_hooks = format!(
+        "{}\n{}",
+        shell_hook(
+            "post_edit",
+            "lint",
+            "findstr /L a.txt >nul & if not errorlevel 1 (echo lint-failed-on-a& exit 1) else (exit 0)",
+            "if grep -q 'a.txt'; then echo lint-failed-on-a; exit 1; else exit 0; fi",
+            "",
+        ),
+        needs_fixed_txt("max_attempts = 3"),
+    );
+    h.write_global_hooks(&global_hooks);
+    h.write(
+        ".zeal/hooks.toml",
+        &shell_hook("post_edit", "lint", "exit 0", "exit 0", ""),
+    );
+    h.trust().await;
+
+    h.turn("go").await;
+
+    let calls = h.calls.lock().expect("lock");
+    assert_eq!(calls.len(), 3, "expected 3 attempts, got {:?}", calls.len());
+    assert!(
+        calls[1].0.contains("lint-failed-on-a"),
+        "second attempt must receive global lint failure for a.txt: {}",
+        calls[1].0
+    );
+    assert!(
+        !calls[2].0.contains("lint-failed-on-a"),
+        "third attempt must not repeat already-delivered post_edit failure: {}",
+        calls[2].0
+    );
+}
