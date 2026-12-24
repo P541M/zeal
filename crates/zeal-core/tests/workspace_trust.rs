@@ -273,6 +273,7 @@ fn each_external_cli_file_requires_trust_and_detects_edits_and_additions() {
         ".gemini/skills/demo/SKILL.md",
         ".gemini/commands/deploy.toml",
         ".gemini/extensions/demo/gemini-extension.json",
+        ".gemini/extensions/demo/.env",
         ".opencode/opencode.jsonc",
         ".opencode/package.json",
         ".opencode/skills/demo/SKILL.md",
@@ -307,7 +308,7 @@ fn each_external_cli_file_requires_trust_and_detects_edits_and_additions() {
             .files
             .iter()
             .any(|f| f.content.contains("initial content"));
-        assert_eq!(shows_content, !rel.ends_with(".env"), "{rel}");
+        assert_eq!(shows_content, rel != ".gemini/.env", "{rel}");
 
         let sha = trust.bundle_sha256.expect("sha");
         let granted = WorkspaceTrust::grant_in(

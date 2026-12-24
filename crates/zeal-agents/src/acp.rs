@@ -159,6 +159,7 @@ const DANGEROUS_ENV_PREFIXES: &[&str] = &[
     "OPENSSL_",
     "XDG_",
     "NPM_CONFIG_",
+    "OTEL_EXPORTER_",
     "OPENCODE_",
     "PYTHON",
     "SANDBOX_",
@@ -245,8 +246,11 @@ fn is_dangerous_env_name(name: &str) -> bool {
 /// Returns `true` if `text`, which follows the `=` of a variable, starts with a value
 /// that is one simple word or empty, however a parser reads quotes and comments.
 fn is_plain_word(text: &str) -> bool {
-    let line = text.split(['\r', '\n']).next().unwrap_or_default();
-    let value = line.split('#').next().unwrap_or_default().trim();
+    let value = text
+        .split(['\r', '\n', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim();
     let word = match value.chars().next() {
         Some(quote @ ('"' | '\'' | '`')) => value
             .strip_prefix(quote)
@@ -262,8 +266,10 @@ fn is_plain_word(text: &str) -> bool {
     word.is_some_and(|word| word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
 }
 
+/// Includes U+FFFD, which stands for bytes that are not UTF-8: a parser that reads bytes
+/// could take them for spaces.
 fn is_js_whitespace(c: char) -> bool {
-    c.is_whitespace() || c == '\u{feff}'
+    c.is_whitespace() || matches!(c, '\u{feff}' | '\u{fffd}')
 }
 
 /// Explains why the `.env` files of the workspace and of every directory above it must
@@ -333,7 +339,11 @@ fn dangerous_assignment(text: &str) -> Option<&str> {
         let value = if let Some(value) = after.strip_prefix('=') {
             (!before.ends_with(['?', '&'])).then_some(value)
         } else {
-            after.strip_prefix(':').filter(|_| starts_line(before))
+            // Here the value can start on a later line even without quotes.
+            after
+                .strip_prefix(':')
+                .filter(|_| starts_line(before))
+                .map(|value| value.trim_start_matches(is_js_whitespace))
         };
         let Some(value) = value else {
             continue;
@@ -1010,6 +1020,27 @@ mod tests {
         }
         for text in ["# PATH: x", "A=b PATH: x", "A=//path:x@h"] {
             assert_eq!(dangerous_assignment(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn bytes_that_are_not_text_do_not_hide_a_name() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        for bytes in [b"\xa0PATH: x".as_slice(), b"PATH\xa0=x"] {
+            std::fs::write(dir.path().join(".env"), bytes).expect("write");
+            assert!(env_file_refusal(dir.path(), None).is_some(), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn values_that_become_part_of_a_host_name_are_plain_words() {
+        for text in ["=eu-west-1", "= 'us' # near", "=", "=\nA=b", "=#x"] {
+            let text = format!("AWS_REGION{text}");
+            assert_eq!(dangerous_assignment(&text), None, "{text:?}");
+        }
+        for text in ["=a.b/", ":\na.b/", ": \r\n a.b/", "=\n'a.b/'", "='a#b'"] {
+            let text = format!("AWS_REGION{text}");
+            assert_eq!(dangerous_assignment(&text), Some("AWS_REGION"), "{text:?}");
         }
     }
 

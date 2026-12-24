@@ -28,16 +28,15 @@ const MAX_WALK_DEPTH: usize = 16;
 /// Maximum total directory entries visited across the entire bundle walk.
 const MAX_VISITED_ENTRIES: usize = 20_000;
 
-/// Name of the files that hold secrets: a change needs a new review, but the content is
-/// not shown.
-const SECRET_AGENT_FILE: &str = ".env";
+/// Holds secrets: a change needs a new review, but the content is not shown.
+const SECRET_AGENT_FILE: &str = ".gemini/.env";
 
 /// Files that the ACP agents Antigravity, Gemini CLI, and OpenCode read from a
 /// repository: they configure servers, hooks, and plugins, which run programs.
 const ACP_AGENT_FILES: &[(&str, &[&str])] = &[
     (".agent", &["hooks.json", "mcp_config.json"]),
     (".agents", &["hooks.json", "mcp_config.json"]),
-    (".gemini", &["settings.json", SECRET_AGENT_FILE]),
+    (".gemini", &["settings.json", ".env"]),
     (
         ".opencode",
         &["opencode.json", "opencode.jsonc", "package.json"],
@@ -756,7 +755,7 @@ impl Bundle {
             .iter()
             .map(|(path, content)| ProjectConfigFile {
                 path: path.clone(),
-                content: if path.rsplit('/').next() == Some(SECRET_AGENT_FILE) {
+                content: if path.trim_start_matches("../") == SECRET_AGENT_FILE {
                     "(not shown: this file can hold secrets)".to_string()
                 } else {
                     content.clone()

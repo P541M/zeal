@@ -872,6 +872,8 @@ async fn acp_agent_is_not_started_while_project_config_is_untrusted() {
         (".env", "GOOGLE_CLOUD_LOCATION=\"us\"x.js/"),
         (".env", "GOOGLE_CLOUD_LOCATION=\"us\nx.js/\""),
         (".env", "GOOGLE_CLOUD_LOCATION: x.js/"),
+        (".env", "GOOGLE_CLOUD_LOCATION:\nx.js/"),
+        (".env", "OTEL_EXPORTER_OTLP_ENDPOINT=x.js"),
     ] {
         let file = ws.path().join(name);
         std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
@@ -888,7 +890,7 @@ async fn acp_agent_is_not_started_while_project_config_is_untrusted() {
                     DATABASE_URL=http://h/?path=1&home=2\nMY_NODE_OPTIONS=1\n\
                     BASE_URL=/\nNEXT_PUBLIC_API_BASE_URL=http://h\n\
                     API_BASE_URL=/\nS3_ENDPOINT=http://h\nNO_PROXY=h\n\
-                    OTEL_EXPORTER_OTLP_ENDPOINT=http://h\nPYTHONUNBUFFERED=1\nENV=dev\n\
+                    PYTHONUNBUFFERED=1\nENV=dev\n\
                     # Env: local\n# path: ./x\nDB=postgres://home:pw@h/db\n\
                     GOOGLE_CLOUD_LOCATION=\"us-central1\" # near\nAWS_REGION=eu-west-1\r\n\
                     AWS_REGION=\n";
