@@ -595,3 +595,14 @@ fn missing_workspace_root_never_falls_back_to_global() {
     assert!(store.approve_memory(&nonexistent_str, "1234").is_err());
     assert!(store.delete_memory(&nonexistent_str, "1234").is_err());
 }
+
+#[test]
+fn text_that_cannot_be_seen_is_removed() {
+    // Bidi override, zero-width space, and tag characters that spell "hi".
+    let raw = "use\u{202e} make\u{200b}\u{e0068}\u{e0069} test";
+    assert_eq!(normalize_memory(raw).expect("normalize"), "use make test");
+    assert!(normalize_memory("\u{200b}\u{feff}").is_err());
+    // A key that an invisible character split is still recognised.
+    let split = normalize_memory("sk-ant-api03-\u{200b}secretvalue1234567890").expect("normalize");
+    assert_eq!(split, "[REDACTED]");
+}

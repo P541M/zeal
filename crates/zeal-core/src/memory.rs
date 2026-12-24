@@ -25,17 +25,16 @@ const MIN_ID_PREFIX_CHARS: usize = 4;
 /// One line without control characters, redacted. This exact text is shown for approval and stored.
 /// Error if it is empty or longer than `MAX_MEMORY_CHARS` afterwards.
 pub fn normalize_memory(raw: &str) -> Result<String, CoreError> {
-    let redacted = redact_secrets(raw);
-    let mut single_line = String::with_capacity(redacted.len());
+    let mut single_line = String::with_capacity(raw.len());
     let mut pending_space = false;
 
-    for ch in redacted.chars() {
+    for ch in raw.chars() {
         if ch.is_whitespace() {
             if !single_line.is_empty() {
                 pending_space = true;
             }
-        } else if ch.is_control() {
-            // Strip non-whitespace control characters (ESC, NUL, C1 controls, etc.).
+        } else if ch.is_control() || is_invisible(ch) {
+            // The user approves what is on the screen, so nothing unseen may be stored.
         } else {
             if pending_space {
                 single_line.push(' ');
@@ -45,6 +44,7 @@ pub fn normalize_memory(raw: &str) -> Result<String, CoreError> {
         }
     }
 
+    // Last, so that a removed character cannot hide the rest of a key.
     let cleaned = redact_secrets(&single_line);
     if cleaned.is_empty() {
         return Err(CoreError::InvalidData(
@@ -57,6 +57,29 @@ pub fn normalize_memory(raw: &str) -> Result<String, CoreError> {
         )));
     }
     Ok(cleaned)
+}
+
+/// Format characters that have no glyph or change the order of the text around them.
+const fn is_invisible(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
 }
 
 /// Parameters for storing or updating a memory entry.
