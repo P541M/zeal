@@ -205,3 +205,81 @@ fn a_missing_object_is_never_fetched() {
     let _ = compute_worktree_diff(&git, &wt.path, &wt.base_oid);
     repo.assert_nothing_ran("diff");
 }
+
+/// Filters such as Git LFS read further settings from the repository, and these can name
+/// programs too. The home directory of a process holds the user's own settings, so the
+/// check runs in a process of its own.
+#[test]
+fn filters_of_the_user_never_run() {
+    let home = TempDir::new().expect("home");
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", "with_filters_of_the_user", "--ignored"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .output()
+        .expect("run the check");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("1 passed"), "{text}");
+}
+
+#[test]
+#[ignore = "started by filters_of_the_user_never_run with a home directory of its own"]
+fn with_filters_of_the_user() {
+    let home = PathBuf::from(std::env::var_os("HOME").expect("home"));
+    let repo = Repo::new();
+    let config = home.join(".gitconfig");
+    let config = config.to_string_lossy();
+    set_filter(&repo.root, &["-f", &config], &repo.command());
+
+    let mgr = repo.manager();
+    let wt = mgr.create("sess", "wt").expect("create");
+    repo.assert_nothing_ran("create");
+    std::fs::write(wt.path.join("a.txt"), "two\n").expect("write");
+    let git = find_git(None, &repo.root).expect("git");
+    compute_worktree_diff(&git, &wt.path, &wt.base_oid).expect("diff");
+    repo.assert_nothing_ran("diff");
+    mgr.remove("wt", true).expect("remove");
+    repo.assert_nothing_ran("remove");
+}
+
+#[test]
+fn a_file_in_place_of_a_submodule_shows_no_commit() {
+    let repo = Repo::new();
+    std::fs::write(repo.root.join(".gitattributes"), "*.txt diff=evil\n").expect("write");
+    std::fs::write(repo.root.join("a.txt"), "two\n").expect("write");
+    run_git(&repo.root, &["add", "-A"]);
+    run_git(&repo.root, &["commit", "-qm", "attributes"]);
+    // The link names a commit of this repository, so that git can find it.
+    let commit = run_git(&repo.root, &["rev-parse", "HEAD"]);
+    let entry = format!("160000,{},sub", commit.trim());
+    run_git(
+        &repo.root,
+        &["update-index", "--add", "--cacheinfo", &entry],
+    );
+    run_git(&repo.root, &["commit", "-qm", "link"]);
+    run_git(
+        &repo.root,
+        &["config", "diff.evil.textconv", &repo.command()],
+    );
+    let wt = repo.manager().create("sess", "wt").expect("create");
+    let sub = wt.path.join("sub");
+    if sub.exists() {
+        std::fs::remove_dir(&sub).expect("remove the empty directory");
+    }
+    std::fs::write(&sub, "now a file\n").expect("write");
+    run_git(&wt.path, &["add", "sub"]);
+
+    let git = find_git(None, &repo.root).expect("git");
+    let files = compute_worktree_diff(&git, &wt.path, &wt.base_oid).expect("diff");
+    repo.assert_nothing_ran("diff");
+    let file = files.iter().find(|f| f.path == "sub").expect("sub");
+    let lines: Vec<&str> = file
+        .hunks
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .map(|line| line.content.as_str())
+        .collect();
+    assert_eq!(lines, ["now a file"]);
+}

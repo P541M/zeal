@@ -143,12 +143,12 @@ impl GitBinary {
 
 /// Overrides for the output of `git config --list --show-scope --name-only -z`.
 ///
-/// Hooks are switched off in every scope, like those in the hooks directory. Filters in
-/// the settings of the user are the user's own choice, unless the repository changes them.
+/// This includes those of the user: a filter such as Git LFS reads further settings from
+/// the repository, which can name programs. Filtered files therefore appear as stored.
 fn overrides_for(listing: &str) -> BTreeMap<String, &'static str> {
     let mut fields = listing.split('\0');
     let mut overrides = BTreeMap::new();
-    while let (Some(scope), Some(key)) = (fields.next(), fields.next()) {
+    while let (Some(_scope), Some(key)) = (fields.next(), fields.next()) {
         // `section.name.variable`; the name can contain dots.
         let Some((section, rest)) = key.split_once('.') else {
             continue;
@@ -156,10 +156,9 @@ fn overrides_for(listing: &str) -> BTreeMap<String, &'static str> {
         let Some((name, _)) = rest.rsplit_once('.') else {
             continue;
         };
-        let is_users = matches!(scope, "system" | "global" | "command");
         let values: &[(&str, &'static str)] = match section {
             "hook" => &[("enabled", "false")],
-            "filter" if !is_users => &[
+            "filter" => &[
                 ("clean", ""),
                 ("smudge", ""),
                 ("process", ""),
@@ -668,7 +667,7 @@ mod tests {
     }
 
     #[test]
-    fn hooks_of_all_scopes_and_filters_of_the_repository_are_switched_off() {
+    fn hooks_and_filters_of_all_scopes_are_switched_off() {
         let listing = "global\0filter.lfs.process\0global\0hook.mine.command\0\
                        local\0filter.a.b=c.clean\0worktree\0hook.x.y.event\0\
                        local\0hook.jobs\0local\0core.bare\0";
@@ -681,6 +680,10 @@ mod tests {
                 "filter.a.b=c.process",
                 "filter.a.b=c.required",
                 "filter.a.b=c.smudge",
+                "filter.lfs.clean",
+                "filter.lfs.process",
+                "filter.lfs.required",
+                "filter.lfs.smudge",
                 "hook.mine.enabled",
                 "hook.x.y.enabled",
             ]

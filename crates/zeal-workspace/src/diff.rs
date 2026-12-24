@@ -59,8 +59,20 @@ pub struct ApplyReport {
     pub applied_hunks: usize,
 }
 
-const EXCLUDED_CONTROL_DIRS: &[&str] = &[".claude", ".codex", ".agents", ".gemini", ".opencode"];
-const EXCLUDED_CONTROL_FILES: &[&str] = &[".mcp.json", "opencode.json", "opencode.jsonc"];
+const EXCLUDED_CONTROL_DIRS: &[&str] = &[
+    ".claude",
+    ".codex",
+    ".agent",
+    ".agents",
+    ".gemini",
+    ".opencode",
+];
+const EXCLUDED_CONTROL_FILES: &[&str] = &[
+    ".mcp.json",
+    "opencode.json",
+    "opencode.jsonc",
+    "bunfig.toml",
+];
 
 fn is_excluded_diff_path(rel: &str) -> bool {
     if is_builtin_secret(rel) {
@@ -522,31 +534,26 @@ fn collect_changed_paths(
     Ok(set.into_iter().collect())
 }
 
+/// Reads the file `rel` of the base commit, or `None` if there is no file at that path.
 fn read_base_blob(
     git: &GitBinary,
     worktree_root: &Path,
     base_oid: &str,
     rel: &str,
 ) -> Result<Option<Vec<u8>>, WorkspaceError> {
-    let spec = format!("{base_oid}:{rel}");
-    match git.run_in_repo(worktree_root, ["show", &spec]) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(WorkspaceError::Git { detail, .. }) => {
-            let lower = detail.to_ascii_lowercase();
-            if lower.contains("does not exist")
-                || lower.contains("exists on disk, but not in")
-                || lower.contains("not in")
-            {
-                Ok(None)
-            } else {
-                Err(WorkspaceError::Git {
-                    command: "show".to_string(),
-                    detail,
-                })
-            }
-        }
-        Err(other) => Err(other),
-    }
+    let entry = git.run_in_repo(
+        worktree_root,
+        ["ls-tree", "-z", "--full-tree", base_oid, "--", rel],
+    )?;
+    // `<mode> <type> <id>\t<path>`. The type is `commit` for a submodule.
+    let entry = String::from_utf8_lossy(&entry);
+    let mut fields = entry.split([' ', '\t']).skip(1);
+    let (Some("blob"), Some(oid)) = (fields.next(), fields.next()) else {
+        return Ok(None);
+    };
+    // Unlike `show`, this prints the content as stored and starts no program.
+    git.run_in_repo(worktree_root, ["cat-file", "blob", oid])
+        .map(Some)
 }
 
 fn build_hunks(
