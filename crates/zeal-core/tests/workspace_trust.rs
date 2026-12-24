@@ -263,10 +263,13 @@ fn each_external_cli_file_requires_trust_and_detects_edits_and_additions() {
         ".agents/rules/style.md",
         ".agents/skills/demo/SKILL.md",
         ".agents/workflows/deploy.md",
+        ".agent/hooks.json",
+        ".agent/rules/style.md",
+        ".agent/skills/demo/SKILL.md",
+        ".agent/workflows/deploy.md",
         ".gemini/settings.json",
         ".gemini/policies/allow.toml",
         ".gemini/skills/demo/SKILL.md",
-        ".gemini/.env",
         ".gemini/commands/deploy.toml",
         ".gemini/extensions/demo/gemini-extension.json",
         ".opencode/opencode.jsonc",
@@ -276,6 +279,7 @@ fn each_external_cli_file_requires_trust_and_detects_edits_and_additions() {
         ".opencode/tools/demo.ts",
         "opencode.json",
         "opencode.jsonc",
+        "bunfig.toml",
     ];
     for rel in covered {
         let dir = TempDir::new().expect("tempdir");

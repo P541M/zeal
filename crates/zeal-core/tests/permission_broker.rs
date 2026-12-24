@@ -164,6 +164,8 @@ fn hard_protected_control_and_secret_paths_never_auto_approve() {
         ws.path().join(".zeal").join("config.toml"),
         ws.path().join(".claude").join("settings.json"),
         ws.path().join(".agents").join("policy.toml"),
+        ws.path().join(".agent").join("rules").join("style.md"),
+        ws.path().join("bunfig.toml"),
         ws.path().join(".mcp.json"),
     ];
 

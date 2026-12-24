@@ -834,14 +834,30 @@ async fn acp_agent_is_not_started_while_project_config_is_untrusted() {
         let turn = backend.run_turn(req, ev_tx, on_perm, None, CancellationToken::new());
         turn.await.expect_err("the fake agent never answers")
     };
-    std::fs::create_dir(ws.path().join(".git")).expect("mkdir");
+    // The search of the agents does not end at the root of a repository.
+    std::fs::create_dir(sub.join(".git")).expect("mkdir");
     for (name, line) in [
         (".env", "A=1\r\n export NODE_OPTIONS = --require ./x.js"),
         (".env.local", "bun_options: --preload ./x.ts"),
         (".env.production", "\u{feff}LD_PRELOAD=./x.so"),
         (".env", "GOOGLE_GEMINI_BASE_URL=http://example.invalid"),
+        // Forms that the parsers of the agents accept.
+        (".env", "NODE_OPTIONS\n=x.js"),
+        (".env", "# note\u{2028}NODE_OPTIONS=x.js"),
+        (".env", " \u{feff}NODE_OPTIONS\u{feff}= x.js"),
+        (".env", "export\u{feff}NODE_OPTIONS: x.js"),
+        (".env", "A=\"b\" NODE_OPTIONS=x.js"),
+        // Addresses, proxies, and settings of the agents and their libraries.
+        (".env", "CODE_ASSIST_ENDPOINT=x"),
+        (".env", "GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1"),
+        (".env", "GOOGLE_APPLICATION_CREDENTIALS=x"),
+        (".env", "XDG_CONFIG_HOME=x"),
+        (".env", "https_proxy=x"),
+        (".env", "GROQ_BASE_URL=x"),
+        (".gemini/.env", "NODE_OPTIONS=x.js"),
     ] {
         let file = ws.path().join(name);
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
         std::fs::write(&file, line).expect("write");
         for root in [ws.path(), &sub] {
             let err = run(root).await.to_string();
@@ -851,7 +867,9 @@ async fn acp_agent_is_not_started_while_project_config_is_untrusted() {
         }
         std::fs::remove_file(&file).expect("remove");
     }
-    let ordinary = "GEMINI_API_KEY=k\n# NODE_OPTIONS=x\nDATABASE_URL=d\nMY_NODE_OPTIONS=1\n";
+    let ordinary = "GEMINI_API_KEY=k\n# the path of NODE_OPTIONS\n\
+                    DATABASE_URL=http://h/?path=1&home=2\nMY_NODE_OPTIONS=1\n\
+                    BASE_URL=/\nNEXT_PUBLIC_API_BASE_URL=http://h\n";
     std::fs::write(ws.path().join(".env"), ordinary).expect("write");
     run(&sub).await;
     assert!(marker.exists(), "an ordinary .env does not matter");

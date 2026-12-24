@@ -109,11 +109,17 @@ const CONTROL_DIR_NAMES: &[&str] = &[
     ".zeal",
     ".claude",
     ".codex",
+    ".agent",
     ".agents",
     ".gemini",
     ".opencode",
 ];
-const CONTROL_FILE_NAMES: &[&str] = &[".mcp.json", "opencode.json", "opencode.jsonc"];
+const CONTROL_FILE_NAMES: &[&str] = &[
+    ".mcp.json",
+    "opencode.json",
+    "opencode.jsonc",
+    "bunfig.toml",
+];
 
 /// Shell chaining, subshell, and redirection operators that disqualify a command
 /// from prefix-based auto-approval in `AutoWorkspace` mode.
@@ -136,11 +142,13 @@ const SHELL_UNSAFE_ALLOWLIST_TOKENS: &[&str] = &[
     ".aws",
     ".claude",
     ".codex",
+    ".agent",
     ".agents",
     ".gemini",
     ".opencode",
     ".mcp.json",
     "opencode.json",
+    "bunfig.toml",
 ];
 
 /// Authoritative permission broker shared across sessions.

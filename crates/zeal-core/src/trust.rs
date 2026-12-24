@@ -31,8 +31,9 @@ const MAX_VISITED_ENTRIES: usize = 20_000;
 /// Files that the ACP agents Antigravity, Gemini CLI, and OpenCode read from a
 /// repository: they configure servers, hooks, and plugins, which run programs.
 const ACP_AGENT_FILES: &[(&str, &[&str])] = &[
+    (".agent", &["hooks.json", "mcp_config.json"]),
     (".agents", &["hooks.json", "mcp_config.json"]),
-    (".gemini", &["settings.json", ".env"]),
+    (".gemini", &["settings.json"]),
     (
         ".opencode",
         &["opencode.json", "opencode.jsonc", "package.json"],
@@ -40,8 +41,11 @@ const ACP_AGENT_FILES: &[(&str, &[&str])] = &[
 ];
 
 /// Directories of these agents and which of their files are covered. OpenCode accepts
-/// the singular and the plural form.
+/// the singular and the plural form, and Antigravity still reads the older `.agent`.
 const ACP_AGENT_DIRS: &[(&str, FileMatch, &[&str])] = &[
+    (".agent", FileMatch::Any, &["plugins"]),
+    (".agent", FileMatch::MarkdownExt, &["rules", "workflows"]),
+    (".agent", FileMatch::SkillMd, &["skills"]),
     (".agents", FileMatch::Any, &["plugins"]),
     (".agents", FileMatch::MarkdownExt, &["rules", "workflows"]),
     (".agents", FileMatch::SkillMd, &["skills"]),
@@ -63,7 +67,14 @@ const ACP_AGENT_DIRS: &[(&str, FileMatch, &[&str])] = &[
 ];
 
 /// Files that agents look for in the workspace and in every directory above it.
-const FILES_IN_ALL_PARENTS: &[&str] = &[".mcp.json", "opencode.json", "opencode.jsonc"];
+///
+/// `bunfig.toml` can name scripts that the runtime of OpenCode loads when it starts.
+const FILES_IN_ALL_PARENTS: &[&str] = &[
+    ".mcp.json",
+    "opencode.json",
+    "opencode.jsonc",
+    "bunfig.toml",
+];
 
 /// Prefix of the bundle hash input, so the format can change without collisions.
 const BUNDLE_DOMAIN: &str = "zeal-trust-v3";
@@ -508,7 +519,7 @@ fn read_bundle_with_limit(
         }
     }
 
-    // `.mcp.json` and `opencode.json` in the workspace and every parent up to the filesystem root.
+    // Single files in the workspace and every parent up to the filesystem root.
     // Inside the enclosing Git repository, links may point anywhere in `repo_root`;
     // above the Git root, a link must stay in its own directory.
     for (depth, dir) in &ancestors {

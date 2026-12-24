@@ -95,63 +95,107 @@ pub fn filter_acp_env(vars: Vec<(String, String)>) -> Vec<(String, String)> {
 }
 
 /// Files that Gemini CLI, or the runtime of OpenCode, loads into its environment.
-const ENV_FILES: &[&str] = &[".env", ".env.local", ".env.development", ".env.production"];
+const ENV_FILES: &[&str] = &[
+    ".env",
+    ".env.local",
+    ".env.development",
+    ".env.production",
+    ".gemini/.env",
+];
 
 /// Largest `.env` file that is checked.
 const MAX_ENV_FILE_BYTES: u64 = 1024 * 1024;
 
-/// Returns `true` for variables that choose which programs or libraries run, or where
-/// an agent sends its requests.
+/// Returns `true` for variables that choose which programs, libraries, or settings an
+/// agent loads, or where it sends its requests.
 fn is_dangerous_env_name(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     let exact = [
-        "NODE_OPTIONS",
-        "NODE_PATH",
-        "NODE_EXTRA_CA_CERTS",
-        "NODE_TLS_REJECT_UNAUTHORIZED",
         "PATH",
         "PATHEXT",
         "COMSPEC",
         "SHELL",
-        "BASH_ENV",
         "ENV",
         "HOME",
         "USERPROFILE",
-        "GOOGLE_GEMINI_BASE_URL",
-        "GOOGLE_VERTEX_BASE_URL",
-        "ANTHROPIC_BASE_URL",
-        "OPENAI_BASE_URL",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "AWS_CONFIG_FILE",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "GEMINI_SYSTEM_MD",
+        "GEMINI_WRITE_SYSTEM_MD",
+        "JAVA_TOOL_OPTIONS",
+        "RUBYOPT",
+        "PERL5OPT",
+        "PERL5LIB",
     ];
     let prefixes = [
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "NODE_EXTRA_CA_CERTS",
+        "NODE_TLS_",
+        "BASH_",
         "BUN_",
         "LD_",
         "DYLD_",
         "GIT_",
+        "SSH_ASKPASS",
+        "SSL_CERT_",
+        "OPENSSL_",
+        "XDG_",
         "NPM_CONFIG_",
         "OPENCODE_",
         "PYTHON",
         "GEMINI_CLI_",
+        "GEMINI_CONFIG_",
         "GEMINI_SANDBOX",
+        "CODE_ASSIST_",
+        "GOOGLE_EXTERNAL_ACCOUNT_",
     ];
-    exact.contains(&name.as_str()) || prefixes.iter().any(|prefix| name.starts_with(prefix))
+    // Build tools hand these to a web page; no agent reads them.
+    let is_for_web_page = ["NEXT_PUBLIC_", "VITE_", "REACT_APP_", "EXPO_PUBLIC_"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix));
+    let is_address = name.ends_with("_BASE_URL")
+        || name.ends_with("_API_BASE")
+        || name.ends_with("_PROXY")
+        || name.contains("_ENDPOINT");
+    exact.contains(&name.as_str())
+        || prefixes.iter().any(|prefix| name.starts_with(prefix))
+        || (is_address && !is_for_web_page)
 }
 
-/// Explains why the `.env` files from the workspace up to the root of its repository
-/// must not be loaded by an agent. The trust review does not show these files, because
-/// they hold secrets, so values are never part of the message.
-fn env_file_refusal(workspace_root: &Path) -> Option<String> {
-    let root = std::fs::canonicalize(workspace_root).ok()?;
-    let depth = root
-        .ancestors()
-        .position(|dir| dir.join(".git").symlink_metadata().is_ok())
-        .unwrap_or(0);
-    for dir in root.ancestors().take(depth + 1) {
+/// Explains why the `.env` files of the workspace and of every directory above it must
+/// not be loaded by an agent. The files in `home` are the user's own. The trust review
+/// does not show these files, because they hold secrets, so values are never part of
+/// the message.
+fn env_file_refusal(workspace_root: &Path, home: Option<&Path>) -> Option<String> {
+    let root = match std::fs::canonicalize(workspace_root) {
+        Ok(root) => root,
+        Err(err) => return Some(format!("cannot resolve the workspace: {err}")),
+    };
+    let home = home.and_then(|home| std::fs::canonicalize(home).ok());
+    for dir in root.ancestors() {
+        if home.as_deref() == Some(dir) {
+            continue;
+        }
         for file in ENV_FILES {
             let path = dir.join(file);
             let meta = match std::fs::metadata(&path) {
                 Ok(meta) if meta.is_file() => meta,
                 Ok(_) => continue,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
                 Err(err) => return Some(format!("cannot check '{file}': {err}")),
             };
             if meta.len() > MAX_ENV_FILE_BYTES {
@@ -161,15 +205,10 @@ fn env_file_refusal(workspace_root: &Path) -> Option<String> {
                 Ok(bytes) => bytes,
                 Err(err) => return Some(format!("cannot check '{file}': {err}")),
             };
-            let text = String::from_utf8_lossy(&bytes);
-            let name = text
-                .split(['\r', '\n'])
-                .filter_map(env_name)
-                .find(|name| is_dangerous_env_name(name));
-            if let Some(name) = name {
+            if let Some(name) = dangerous_assignment(&String::from_utf8_lossy(&bytes)) {
                 return Some(format!(
                     "'{file}' sets {name}, which can make the agent run other programs \
-                     or use another server"
+                     or use other settings or servers"
                 ));
             }
         }
@@ -177,18 +216,28 @@ fn env_file_refusal(workspace_root: &Path) -> Option<String> {
     None
 }
 
-/// Name of the variable that a line of a `.env` file sets.
-fn env_name(line: &str) -> Option<&str> {
-    let line = line.trim_start_matches('\u{feff}').trim();
-    let line = match line.strip_prefix("export") {
-        Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim_start(),
-        _ => line,
-    };
-    let end = line
-        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
-        .filter(|end| *end > 0)?;
-    let (name, rest) = line.split_at(end);
-    rest.trim_start().starts_with(['=', ':']).then_some(name)
+/// Finds a dangerous variable that some parser could read from a `.env` file.
+///
+/// The parsers of the agents differ in how they treat quotes, comments, and line ends, so
+/// this does not follow one of them: a name counts wherever `=` or `:` comes after it,
+/// also in a comment. Only the parameters of a URL are left out.
+fn dangerous_assignment(text: &str) -> Option<&str> {
+    let in_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
+    let mut rest = text;
+    let mut before = None;
+    while let Some(start) = rest.find(in_name) {
+        before = rest[..start].chars().next_back().or(before);
+        let word = &rest[start..];
+        let (name, after) = word.split_at(word.find(|c| !in_name(c)).unwrap_or(word.len()));
+        let assigned = after
+            .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+            .starts_with(['=', ':']);
+        if assigned && !matches!(before, Some('?' | '&')) && is_dangerous_env_name(name) {
+            return Some(name);
+        }
+        rest = after;
+    }
+    None
 }
 
 fn ensure_outside_workspace(program: &Path, workspace_root: &Path) -> Result<PathBuf, AgentError> {
@@ -242,7 +291,8 @@ impl AgentBackend for AcpBackend {
                     self.config.name
                 )));
             }
-            if let Some(reason) = env_file_refusal(&req.workspace_root) {
+            if let Some(reason) = env_file_refusal(&req.workspace_root, dirs::home_dir().as_deref())
+            {
                 return Err(AgentError::SpawnFailed(format!(
                     "ACP agent '{}' was not started: {reason}",
                     self.config.name
@@ -808,5 +858,29 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         format!("{collected}...")
     } else {
         collected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_files_in_the_home_directory_are_the_users_own() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let ws = dir.path().join("repo");
+        std::fs::create_dir(&ws).expect("mkdir");
+        std::fs::write(dir.path().join(".env"), "NODE_OPTIONS=x").expect("write");
+        assert!(env_file_refusal(&ws, None).is_some());
+        assert_eq!(env_file_refusal(&ws, Some(dir.path())), None);
+        // The workspace itself is still checked.
+        std::fs::write(ws.join(".env"), "NODE_OPTIONS=x").expect("write");
+        assert!(env_file_refusal(&ws, Some(dir.path())).is_some());
+    }
+
+    #[test]
+    fn a_workspace_that_cannot_be_resolved_is_refused() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        assert!(env_file_refusal(&dir.path().join("missing"), None).is_some());
     }
 }

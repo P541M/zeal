@@ -28,13 +28,13 @@ impl TrustReview {
     pub(crate) fn lines(&self, width: usize) -> Vec<Line<'static>> {
         let headline = match self.state {
             WorkspaceTrustState::Untrusted => {
-                "Project configuration found (.zeal, .claude, .codex, .agents, .gemini, .opencode, \
-                 .mcp.json, opencode.json). It can run programs and approve tool calls without \
+                "Project configuration found (.zeal, .claude, .codex, .agent, .agents, .gemini, \
+                 .opencode, .mcp.json, opencode.json, bunfig.toml). It can run programs and approve tool calls without \
                  asking. It stays inactive, and agents stay read-only, until you trust it."
             }
             WorkspaceTrustState::Changed => {
-                "Project configuration changed (.zeal, .claude, .codex, .agents, .gemini, \
-                 .opencode, .mcp.json, opencode.json). It can run programs and approve tool calls \
+                "Project configuration changed (.zeal, .claude, .codex, .agent, .agents, .gemini, \
+                 .opencode, .mcp.json, opencode.json, bunfig.toml). It can run programs and approve tool calls \
                  without asking. Agents are read-only until you review it again."
             }
             WorkspaceTrustState::Invalid => {
@@ -162,8 +162,11 @@ mod tests {
             for expected in [
                 ".claude",
                 ".codex",
+                ".agent,",
+                ".agents",
                 ".gemini",
                 ".opencode",
+                "bunfig.toml",
                 ".mcp.json",
                 "run programs",
                 "approve tool calls without asking",
