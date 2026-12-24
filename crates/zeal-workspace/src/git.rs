@@ -50,12 +50,26 @@ impl GitBinary {
         S: AsRef<OsStr>,
     {
         let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().into()).collect();
-        let output = self.run_isolated_raw(cwd, &args, &BTreeMap::new())?;
+        let output = self.run_isolated_raw(cwd, &args, &BTreeMap::new(), None)?;
         if output.status.success() {
             Ok(Some(output.stdout))
         } else {
             Ok(None)
         }
+    }
+
+    /// Like [`Self::run_in_repo`], but reads at most `max_stdout` bytes and then stops git.
+    /// The flag tells whether the output was cut.
+    pub(crate) fn run_in_repo_limited(
+        &self,
+        cwd: &Path,
+        args: &[OsString],
+        max_stdout: usize,
+    ) -> Result<(Vec<u8>, bool), WorkspaceError> {
+        let overrides = self.program_overrides(cwd)?;
+        let output = self.run_isolated_raw(cwd, args, &overrides, Some(max_stdout))?;
+        let cut = output.cut;
+        Ok((checked_stdout(args, output)?, cut))
     }
 
     /// Like [`Self::run_in_repo`], for a command that also works in `other`, a worktree
@@ -110,19 +124,7 @@ impl GitBinary {
         args: &[OsString],
         overrides: &BTreeMap<String, &str>,
     ) -> Result<Vec<u8>, WorkspaceError> {
-        let name = args
-            .first()
-            .map(|a| a.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let output = self.run_isolated_raw(cwd, args, overrides)?;
-        if !output.status.success() {
-            let text = format_git_stderr(&output.stderr);
-            return Err(WorkspaceError::Git {
-                command: name,
-                detail: format!("{}: {text}", output.status),
-            });
-        }
-        Ok(output.stdout)
+        checked_stdout(args, self.run_isolated_raw(cwd, args, overrides, None)?)
     }
 
     fn run_isolated_raw(
@@ -130,6 +132,7 @@ impl GitBinary {
         cwd: &Path,
         args: &[OsString],
         overrides: &BTreeMap<String, &str>,
+        max_stdout: Option<usize>,
     ) -> Result<CmdOutput, WorkspaceError> {
         let name = args
             .first()
@@ -179,8 +182,23 @@ impl GitBinary {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        run_with_timeout(&mut cmd, None, GIT_TIMEOUT).map_err(fail)
+        run_with_timeout(&mut cmd, None, GIT_TIMEOUT, max_stdout).map_err(fail)
     }
+}
+
+/// The output of a command that succeeded, or was stopped because its output was long enough.
+fn checked_stdout(args: &[OsString], output: CmdOutput) -> Result<Vec<u8>, WorkspaceError> {
+    if output.cut || output.status.success() {
+        return Ok(output.stdout);
+    }
+    let text = format_git_stderr(&output.stderr);
+    Err(WorkspaceError::Git {
+        command: args
+            .first()
+            .map(|a| a.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        detail: format!("{}: {text}", output.status),
+    })
 }
 
 /// Overrides for the output of `git config --list --show-scope --name-only -z`.
@@ -277,7 +295,7 @@ fn find_git_with_timeout(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let output =
-        run_with_timeout(&mut cmd, None, timeout).map_err(WorkspaceError::GitUnavailable)?;
+        run_with_timeout(&mut cmd, None, timeout, None).map_err(WorkspaceError::GitUnavailable)?;
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     match parse_version(&text) {
         Some(version) if version >= MIN_GIT_VERSION => Ok(GitBinary { path }),
@@ -296,15 +314,18 @@ struct CmdOutput {
     status: std::process::ExitStatus,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    /// Whether output was left out because of the limit.
+    cut: bool,
 }
 
 fn run_with_timeout(
     cmd: &mut Command,
     stdin: Option<Vec<u8>>,
     timeout: Duration,
+    max_stdout: Option<usize>,
 ) -> Result<CmdOutput, String> {
     let mut child = cmd.spawn().map_err(|err| err.to_string())?;
-    let (Some(mut child_in), Some(mut child_out), Some(mut child_err)) =
+    let (Some(mut child_in), Some(child_out), Some(mut child_err)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {
         return Err("missing standard streams".to_string());
@@ -324,11 +345,13 @@ fn run_with_timeout(
     let (out_tx, out_rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let result = child_out.read_to_end(&mut buf).map(|_| buf);
+        // One byte more than allowed shows that there is more.
+        let limit = max_stdout.map_or(u64::MAX, |max| (max as u64).saturating_add(1));
+        let result = child_out.take(limit).read_to_end(&mut buf).map(|_| buf);
         let _ = out_tx.send(result);
     });
 
-    let stdout = match out_rx.recv_timeout(timeout) {
+    let mut stdout = match out_rx.recv_timeout(timeout) {
         Ok(result) => result.map_err(|err| err.to_string())?,
         Err(_) => {
             let _ = child.kill();
@@ -336,6 +359,11 @@ fn run_with_timeout(
             return Err(format!("timed out after {}s", timeout.as_secs()));
         }
     };
+    let cut = max_stdout.is_some_and(|max| stdout.len() > max);
+    if cut {
+        stdout.truncate(max_stdout.unwrap_or_default());
+        let _ = child.kill();
+    }
     let status = child.wait().map_err(|err| err.to_string())?;
     let stderr = err_rx
         .recv_timeout(Duration::from_secs(5))
@@ -344,6 +372,7 @@ fn run_with_timeout(
         status,
         stdout,
         stderr,
+        cut,
     })
 }
 
@@ -419,12 +448,13 @@ impl ShadowGit {
     ) -> Result<Vec<u8>, WorkspaceError> {
         let mut cmd = self.base_command(index, work_tree, work_tree, excludes_file, cfg!(windows));
         cmd.args(["check-ignore", "--no-index", "-z", "--stdin"]);
-        let output = run_with_timeout(&mut cmd, Some(stdin), GIT_TIMEOUT).map_err(|detail| {
-            WorkspaceError::Git {
-                command: "check-ignore".to_string(),
-                detail,
-            }
-        })?;
+        let output =
+            run_with_timeout(&mut cmd, Some(stdin), GIT_TIMEOUT, None).map_err(|detail| {
+                WorkspaceError::Git {
+                    command: "check-ignore".to_string(),
+                    detail,
+                }
+            })?;
         // Exit code 0 = at least one ignored; 1 = none ignored; anything else = error.
         if output.status.success() || output.status.code() == Some(1) {
             return Ok(output.stdout);
@@ -466,7 +496,7 @@ impl ShadowGit {
         );
         cmd.args(&args);
 
-        let output = run_with_timeout(&mut cmd, stdin, GIT_TIMEOUT).map_err(fail)?;
+        let output = run_with_timeout(&mut cmd, stdin, GIT_TIMEOUT, None).map_err(fail)?;
         if !output.status.success() {
             let text = format_git_stderr(&output.stderr);
             return Err(fail(format!("{}: {text}", output.status)));

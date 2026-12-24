@@ -36,6 +36,7 @@ pub fn git_view(
     exclude: &dyn Fn(&str) -> bool,
     max_bytes: usize,
 ) -> Result<String, WorkspaceError> {
+    check_work_tree(git, root)?;
     let collect_limit = max_bytes.saturating_add(REDACTION_MARGIN_BYTES);
     let mut raw = String::new();
     let mut truncated_early = false;
@@ -250,7 +251,7 @@ pub fn git_view(
         }
     }
 
-    let redacted = redact_git_text(&raw);
+    let redacted = redact_git_text(&redact_key_parts(&raw));
     if redacted.len() <= max_bytes && !truncated_early {
         return Ok(redacted);
     }
@@ -282,6 +283,89 @@ pub fn github_origin(
     };
     let url = String::from_utf8_lossy(&bytes);
     Ok(parse_github_origin(url.trim()))
+}
+
+/// Fails unless git works on files at or around `root`. The repository can name any other
+/// folder with `core.worktree`.
+fn check_work_tree(git: &GitBinary, root: &Path) -> Result<(), WorkspaceError> {
+    let fail = |detail: &str| WorkspaceError::Git {
+        command: "rev-parse".to_string(),
+        detail: detail.to_string(),
+    };
+    let out = git
+        .run_in_repo_optional(root, ["rev-parse", "--show-toplevel"])?
+        .ok_or_else(|| fail("the workspace is not a git work tree"))?;
+    let text = String::from_utf8_lossy(&out);
+    let top = Path::new(text.trim_end_matches(['\r', '\n']));
+    let top = std::fs::canonicalize(top).map_err(|err| WorkspaceError::io(top, err))?;
+    let root = std::fs::canonicalize(root).map_err(|err| WorkspaceError::io(root, err))?;
+    if root.starts_with(&top) {
+        Ok(())
+    } else {
+        Err(fail("the repository's work tree is outside the workspace"))
+    }
+}
+
+/// Redacts private keys of which a diff shows only a part.
+///
+/// A hunk can start or end inside a key, so either marker or both can be missing.
+fn redact_key_parts(diff: &str) -> String {
+    const MARK: &str = "[REDACTED]\n";
+    let mut out = String::with_capacity(diff.len());
+    // Where text that may belong to a key without a first line starts.
+    let mut section = 0usize;
+    let mut in_key = false;
+    for line in diff.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            in_key = false;
+            out.push_str(line);
+            section = out.len();
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("@@ ") {
+            in_key = false;
+            // Git repeats an earlier line of the file after the second `@@`.
+            match rest.split_once(" @@ ") {
+                Some((range, heading)) if is_base64(heading.trim(), 16) => {
+                    out.push_str(&format!("@@ {range} @@\n"));
+                }
+                _ => out.push_str(line),
+            }
+            section = out.len();
+            continue;
+        }
+        let begins = line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----");
+        let ends = line.contains("-----END ") && line.contains("PRIVATE KEY-----");
+        if ends && !begins {
+            if !in_key {
+                out.truncate(section);
+                out.push_str(MARK);
+            }
+            in_key = false;
+            section = out.len();
+        } else if in_key {
+            // Already marked.
+        } else if begins && !ends {
+            in_key = true;
+            out.push_str(MARK);
+        } else if is_base64(line.get(1..).unwrap_or_default().trim(), 60) {
+            out.push_str(MARK);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// Whether `text` is one word of at least `min_len` characters that looks like encoded data.
+fn is_base64(text: &str, min_len: usize) -> bool {
+    text.len() >= min_len
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        && text.bytes().any(|b| b.is_ascii_digit())
+        && text.bytes().any(|b| b.is_ascii_uppercase())
+        && text.bytes().any(|b| b.is_ascii_lowercase())
 }
 
 fn is_valid_commit_sha(sha: &str) -> bool {
@@ -371,6 +455,9 @@ fn collect_diff_batches(
             return Ok(true);
         }
         let mut args: Vec<OsString> = base_args.iter().map(OsString::from).collect();
+        // The settings could add colour codes, which would hide secrets from redaction, or
+        // leave out the lines around a change, which show where a private key ends.
+        args.splice(1..1, ["--no-color", "--unified=3"].map(OsString::from));
         args.push(OsString::from("--"));
 
         let mut batch_count = 0usize;
@@ -389,8 +476,12 @@ fn collect_diff_batches(
             idx += 1;
         }
 
-        let chunk = git.run_in_repo(root, &args)?;
+        let room = collect_limit.saturating_sub(out.len());
+        let (chunk, cut) = git.run_in_repo_limited(root, &args, room)?;
         out.push_str(&String::from_utf8_lossy(&chunk));
+        if cut {
+            return Ok(true);
+        }
     }
 
     Ok(out.len() >= collect_limit)

@@ -404,3 +404,66 @@ async fn lines_from_inside_a_private_key_are_redacted() {
         assert_eq!(block.contains("after"), shows_after, "{lines:?}: {block}");
     }
 }
+
+#[tokio::test]
+async fn credential_files_are_refused_and_not_listed() {
+    let ws = TempDir::new().expect("ws");
+    std::fs::create_dir(ws.path().join(".aws")).expect("mkdir");
+    let names = [
+        ".npmrc",
+        ".aws/credentials",
+        "id_rsa",
+        "credentials.json",
+        ".envrc",
+    ];
+    for name in names {
+        std::fs::write(ws.path().join(name), "CREDENTIAL_CONTENT").expect("write");
+    }
+    std::fs::write(ws.path().join("open.txt"), "open").expect("write");
+    let ctx = LocalContext::new(ws.path().to_path_buf(), Vec::new(), None);
+    let cancel = CancellationToken::new();
+
+    for name in names {
+        let found = path_found(&format!("@{name}"), name, None, false);
+        let att = attach_local(&ctx, &found, 64_000, &cancel)
+            .await
+            .expect("attachment");
+        assert!(att.item.error.is_some(), "{name}");
+        assert!(att.block.is_none(), "{name}");
+    }
+    let folder = path_found("@./", "./", None, false);
+    let block = attach_local(&ctx, &folder, 64_000, &cancel)
+        .await
+        .expect("attachment")
+        .block
+        .expect("block");
+    assert!(block.contains("open.txt"), "{block}");
+    for name in names {
+        assert!(!block.contains(name), "{name}: {block}");
+    }
+}
+
+/// Looking up a network path would sign in to that server with the user's account.
+#[cfg(windows)]
+#[tokio::test]
+async fn network_and_device_paths_are_refused_without_a_lookup() {
+    let ws = TempDir::new().expect("ws");
+    let ctx = LocalContext::new(ws.path().to_path_buf(), Vec::new(), None);
+    let cancel = CancellationToken::new();
+    for path in [
+        r"\\127.0.0.1\zeal-missing\x.txt",
+        "//127.0.0.1/zeal-missing/x.txt",
+        r"\\?\UNC\127.0.0.1\zeal-missing\x.txt",
+        "//?/UNC/127.0.0.1/zeal-missing/x.txt",
+        r"\\.\pipe\zeal-missing",
+    ] {
+        let att = attach_local(&ctx, &path_found("@x", path, None, true), 64_000, &cancel)
+            .await
+            .expect("attachment");
+        let error = att.item.error.expect("error");
+        assert!(
+            error.contains("not a valid workspace path"),
+            "{path}: {error}"
+        );
+    }
+}

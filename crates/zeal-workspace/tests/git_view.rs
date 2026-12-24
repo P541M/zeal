@@ -376,3 +376,120 @@ fn a_file_replaced_by_a_folder_does_not_show_excluded_files() {
     let sha = run_git(&repo.root, &["rev-parse", "HEAD"]);
     check(GitView::Commit(sha.trim().to_string()));
 }
+
+#[test]
+fn a_work_tree_outside_the_workspace_is_refused() {
+    let repo = TestRepo::new();
+    std::fs::write(repo.root.join("a.txt"), "one\n").expect("write");
+    run_git(&repo.root, &["add", "-A"]);
+    run_git(&repo.root, &["commit", "-qm", "initial"]);
+
+    let elsewhere = TempDir::new().expect("elsewhere");
+    std::fs::write(elsewhere.path().join("a.txt"), "OUTSIDE_CONTENT\n").expect("write");
+    std::fs::write(elsewhere.path().join("OUTSIDE_NAME"), "x\n").expect("write");
+    let target = elsewhere.path().to_string_lossy().replace('\\', "/");
+    run_git(&repo.root, &["config", "core.worktree", &target]);
+
+    let git = find_git(None, &repo.root).expect("git");
+    let out = git_view(&git, &repo.root, &GitView::WorkingTree, &|_| false, 24_000);
+    assert!(out.is_err(), "{out:?}");
+}
+
+#[test]
+fn a_folder_inside_the_work_tree_is_a_valid_root() {
+    let repo = TestRepo::new();
+    std::fs::create_dir(repo.root.join("sub")).expect("mkdir");
+    std::fs::write(repo.root.join("sub/a.txt"), "one\n").expect("write");
+    std::fs::write(repo.root.join("top.txt"), "one\n").expect("write");
+    run_git(&repo.root, &["add", "-A"]);
+    run_git(&repo.root, &["commit", "-qm", "initial"]);
+    std::fs::write(repo.root.join("sub/a.txt"), "two\n").expect("write");
+    std::fs::write(repo.root.join("top.txt"), "two\n").expect("write");
+
+    let sub = repo.root.join("sub");
+    let git = find_git(None, &sub).expect("git");
+    let out = git_view(&git, &sub, &GitView::WorkingTree, &|_| false, 24_000).expect("view");
+    assert!(out.contains("a.txt") && !out.contains("top.txt"), "{out}");
+}
+
+#[test]
+fn colour_settings_do_not_hide_secrets_from_redaction() {
+    let repo = TestRepo::new();
+    std::fs::write(repo.root.join("a.txt"), "one\n").expect("write");
+    run_git(&repo.root, &["add", "-A"]);
+    run_git(&repo.root, &["commit", "-qm", "initial"]);
+    run_git(&repo.root, &["config", "color.ui", "always"]);
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    std::fs::write(repo.root.join("a.txt"), format!("{token}\n")).expect("write");
+
+    let git = find_git(None, &repo.root).expect("git");
+    let out = git_view(&git, &repo.root, &GitView::WorkingTree, &|_| false, 24_000).expect("view");
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+    assert!(!out.contains("a1B2"), "{out:?}");
+}
+
+/// A made-up private key whose lines all contain `KeyBody`.
+fn key_lines() -> Vec<String> {
+    let mut lines = vec!["-----BEGIN PRIVATE KEY-----".to_string()];
+    lines.extend((10..34).map(|n| format!("KeyBody{n}{}", "Ab3/".repeat(14))[..64].to_string()));
+    lines.push("KeyBodyLastShortLine1234567890==".to_string());
+    lines.push("-----END PRIVATE KEY-----".to_string());
+    lines
+}
+
+#[test]
+fn parts_of_a_private_key_in_a_diff_are_redacted() {
+    let repo = TestRepo::new();
+    let mut original = vec!["intro".to_string()];
+    original.extend(key_lines());
+    original.extend((0..14).map(|n| format!("  tail{n}")));
+    std::fs::write(repo.root.join("notes.txt"), original.join("\n")).expect("write");
+    run_git(&repo.root, &["add", "-A"]);
+    run_git(&repo.root, &["commit", "-qm", "initial"]);
+    let git = find_git(None, &repo.root).expect("git");
+
+    for context in ["0", "3"] {
+        run_git(&repo.root, &["config", "diff.context", context]);
+        // Which line changes: inside the key, just before its end, and after it.
+        for (index, shows) in [
+            (14, None),
+            (24, None),
+            (29, Some("tail1")),
+            (38, Some("tail10")),
+        ] {
+            let mut lines = original.clone();
+            lines[index] = if index < 26 {
+                format!("KeyBodyNew{}", "Zz9+".repeat(14))[..64].to_string()
+            } else {
+                "  changed".to_string()
+            };
+            std::fs::write(repo.root.join("notes.txt"), lines.join("\n")).expect("write");
+
+            let out = git_view(&git, &repo.root, &GitView::WorkingTree, &|_| false, 24_000)
+                .expect("view");
+            assert!(out.contains("notes.txt"), "line {index}: {out}");
+            assert!(!out.contains("KeyBody"), "line {index}: {out}");
+            if let Some(text) = shows {
+                assert!(out.contains(text), "line {index}: {out}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_huge_diff_is_cut() {
+    let repo = TestRepo::new();
+    std::fs::write(repo.root.join("a.txt"), "one\n").expect("write");
+    run_git(&repo.root, &["add", "-A"]);
+    run_git(&repo.root, &["commit", "-qm", "initial"]);
+    std::fs::write(repo.root.join("a.txt"), "some text\n".repeat(400_000)).expect("write");
+
+    let git = find_git(None, &repo.root).expect("git");
+    let out = git_view(&git, &repo.root, &GitView::WorkingTree, &|_| false, 1_000).expect("view");
+    assert!(out.len() < 1_100, "{}", out.len());
+    assert!(out.contains("+some text"), "{out}");
+    assert!(
+        out.ends_with("[truncated: diff exceeded 1000 bytes]"),
+        "{out}"
+    );
+}

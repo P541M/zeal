@@ -140,6 +140,27 @@ pub(crate) fn has_windows_ads(raw: &str) -> bool {
     }
 }
 
+/// Whether `raw` names a network share or device other than that of `root`.
+///
+/// Must be checked before any file system call: Windows signs in to a server with the
+/// user's account as soon as a path on it is looked up.
+fn is_foreign_device(root: &Path, raw: &str) -> bool {
+    use std::path::{Component, Prefix};
+    let prefix = |path: &Path| match path.components().next() {
+        Some(Component::Prefix(found)) => match found.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => None,
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                let share = Path::new(server).join(share);
+                Some(share.to_string_lossy().to_lowercase())
+            }
+            _ => Some(String::new()),
+        },
+        _ => None,
+    };
+    let found = prefix(Path::new(raw));
+    found.is_some() && (found.as_deref() == Some("") || found != prefix(root))
+}
+
 /// Validates that `raw_path` resolves inside `root` and is not a protected path.
 /// Returns `(posix_relative_path, canonical_path)`.
 pub(crate) fn resolve_and_validate_path(
@@ -151,7 +172,7 @@ pub(crate) fn resolve_and_validate_path(
     if trimmed.is_empty() {
         return Err("path must not be empty".to_string());
     }
-    if has_windows_ads(trimmed) {
+    if has_windows_ads(trimmed) || is_foreign_device(root, trimmed) {
         return Err(format!("'{trimmed}' is not a valid workspace path"));
     }
 
