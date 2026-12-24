@@ -1,5 +1,6 @@
 use crate::CoreError;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use zeal_protocol::AutonomyMode;
@@ -167,6 +168,82 @@ impl Default for RepoMapConfig {
     }
 }
 
+/// Configuration for one language server under `[lsp.servers.<name>]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LspServerConfig {
+    /// Program and arguments. Empty is only valid for the built-in `rust` server.
+    pub command: Vec<String>,
+    /// File extensions handled by this server (without leading dot).
+    pub extensions: Vec<String>,
+    /// LSP `languageId` (defaults to the server name when omitted).
+    pub language_id: Option<String>,
+}
+
+/// Language server configuration (`[lsp]`, global config).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LspConfig {
+    /// Master switch for language servers. Projects cannot override `false`.
+    pub enabled: bool,
+    /// Allow language servers to run repository code (build scripts, proc macros,
+    /// `cargo check`, and non-Rust servers).
+    pub run_project_code: bool,
+    /// Milliseconds to wait for diagnostics after an edit (capped at 5,000 when used).
+    pub wait_ms: u64,
+    /// Milliseconds to wait for late diagnostics at the end of a turn (capped at 30,000).
+    pub final_wait_ms: u64,
+    /// Seconds of inactivity before an idle language server is stopped.
+    pub idle_stop_secs: u64,
+    /// Per-language server definitions keyed by server name.
+    pub servers: BTreeMap<String, LspServerConfig>,
+}
+
+impl Default for LspConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            run_project_code: false,
+            wait_ms: 800,
+            final_wait_ms: 3_000,
+            idle_stop_secs: 600,
+            servers: BTreeMap::new(),
+        }
+    }
+}
+
+/// Validates a `[lsp.servers.<name>]` table.
+pub(crate) fn validate_lsp_server(name: &str, cfg: &LspServerConfig) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("[lsp.servers]: server name must not be empty".to_string());
+    }
+    if cfg.command.is_empty() {
+        if name != "rust" {
+            return Err(format!("[lsp.servers.{name}]: command must not be empty"));
+        }
+    } else if cfg.command[0].trim().is_empty() {
+        return Err(format!(
+            "[lsp.servers.{name}]: command program must not be empty"
+        ));
+    }
+    if cfg.extensions.is_empty() {
+        if name != "rust" {
+            return Err(format!(
+                "[lsp.servers.{name}]: extensions must not be empty"
+            ));
+        }
+    } else if cfg
+        .extensions
+        .iter()
+        .any(|ext| ext.trim().trim_start_matches('.').is_empty())
+    {
+        return Err(format!(
+            "[lsp.servers.{name}]: extensions must not contain empty entries"
+        ));
+    }
+    Ok(())
+}
+
 /// Top-level Zeal configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -178,6 +255,7 @@ pub struct ZealConfig {
     pub codex: CodexSettings,
     pub checkpoints: CheckpointConfig,
     pub repo_map: RepoMapConfig,
+    pub lsp: LspConfig,
 }
 
 impl ZealConfig {
@@ -195,9 +273,18 @@ impl ZealConfig {
             }
         };
 
-        toml::from_str(&raw).map_err(|source| CoreError::ConfigParse {
+        let cfg: Self = toml::from_str(&raw).map_err(|source| CoreError::ConfigParse {
             path: path.to_path_buf(),
             source: Box::new(source),
-        })
+        })?;
+        for (name, server) in &cfg.lsp.servers {
+            if let Err(reason) = validate_lsp_server(name, server) {
+                return Err(CoreError::InvalidData(format!(
+                    "{}: {reason}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(cfg)
     }
 }

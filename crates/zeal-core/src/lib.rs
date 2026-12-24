@@ -19,8 +19,8 @@ use thiserror::Error;
 
 pub use acl::{restrict_path_to_owner, write_owner_only_file};
 pub use config::{
-    CheckpointConfig, CodexSettings, DaemonConfig, LlmConfig, LoggingConfig, PermissionsConfig,
-    RepoMapConfig, ZealConfig,
+    CheckpointConfig, CodexSettings, DaemonConfig, LlmConfig, LoggingConfig, LspConfig,
+    LspServerConfig, PermissionsConfig, RepoMapConfig, ZealConfig,
 };
 pub use engine::{BackendRegistry, CommandOutcome, CoreEngine};
 pub use hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
@@ -35,7 +35,7 @@ pub use store::{
     CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,
 };
 pub use transport::InProcessClient;
-pub use trust::{ProjectPolicy, WorkspaceTrust, workspace_key};
+pub use trust::{ProjectLsp, ProjectPolicy, WorkspaceTrust, workspace_key};
 pub use zeal_protocol::PROTOCOL_VERSION;
 
 /// Errors returned by `zeal-core` operations.
