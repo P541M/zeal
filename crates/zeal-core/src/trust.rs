@@ -24,6 +24,9 @@ const MAX_FILES: usize = 256;
 /// Maximum subdirectory depth when walking `.claude/commands`, `.claude/skills`, or `.codex/rules`.
 const MAX_WALK_DEPTH: usize = 16;
 
+/// Maximum total directory entries visited across the entire bundle walk.
+const MAX_VISITED_ENTRIES: usize = 20_000;
+
 /// Prefix of the bundle hash input, so the format can change without collisions.
 const BUNDLE_DOMAIN: &str = "zeal-trust-v2";
 
@@ -229,13 +232,34 @@ struct Bundle {
     files: Vec<(String, String)>,
 }
 
-#[derive(Default)]
 struct BundleCollector {
     files: Vec<(String, String)>,
     total_bytes: u64,
+    visited_entries: usize,
+    max_visited_entries: usize,
 }
 
 impl BundleCollector {
+    fn new(max_visited_entries: usize) -> Self {
+        Self {
+            files: Vec::new(),
+            total_bytes: 0,
+            visited_entries: 0,
+            max_visited_entries,
+        }
+    }
+
+    fn visit_entry(&mut self, label: &str) -> Result<(), String> {
+        self.visited_entries += 1;
+        if self.visited_entries > self.max_visited_entries {
+            return Err(format!(
+                "{label}: scanned more than {} directory entries in project configuration",
+                self.max_visited_entries
+            ));
+        }
+        Ok(())
+    }
+
     fn push(&mut self, label: String, content: String) -> Result<(), String> {
         if self.files.len() >= MAX_FILES {
             return Err(format!(
@@ -290,6 +314,15 @@ fn read_bundle(
     home: Option<&Path>,
     ancestor_stop: Option<&Path>,
 ) -> Result<Option<Bundle>, String> {
+    read_bundle_with_limit(root, home, ancestor_stop, MAX_VISITED_ENTRIES)
+}
+
+fn read_bundle_with_limit(
+    root: &Path,
+    home: Option<&Path>,
+    ancestor_stop: Option<&Path>,
+    max_visited_entries: usize,
+) -> Result<Option<Bundle>, String> {
     match fs::symlink_metadata(root) {
         Ok(_) => {}
         Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
@@ -326,14 +359,15 @@ fn read_bundle(
     let max_repo_depth = git_root_depth.unwrap_or(0);
     let repo_root = &ancestors[max_repo_depth].1;
 
-    let mut collector = BundleCollector::default();
+    let mut collector = BundleCollector::new(max_visited_entries);
 
-    // Workspace-only Zeal configuration.
-    check_container_dir(&real_root, ".zeal", ".zeal", &real_root)?;
+    // Workspace-only Zeal configuration; links may point anywhere inside the
+    // enclosing Git repository (or workspace if there is none).
+    check_container_dir(&real_root, ".zeal", ".zeal", repo_root)?;
     for name in ["config.toml", "hooks.toml"] {
         let rel = Path::new(".zeal").join(name);
         let label = format!(".zeal/{name}");
-        if let Some(content) = read_contained_file(&real_root, &rel, &label, &real_root)? {
+        if let Some(content) = read_contained_file(&real_root, &rel, &label, repo_root)? {
             collector.push(label, content)?;
         }
     }
@@ -400,10 +434,17 @@ fn read_bundle(
     }
 
     // `.mcp.json` in the workspace and every parent up to the filesystem root.
+    // Inside the enclosing Git repository, links may point anywhere in `repo_root`;
+    // above the Git root, a link must stay in its own directory.
     for (depth, dir) in &ancestors {
         let prefix = "../".repeat(*depth);
         let label = format!("{prefix}.mcp.json");
-        if let Some(content) = read_contained_file(dir, Path::new(".mcp.json"), &label, dir)? {
+        let boundary = if *depth <= max_repo_depth {
+            repo_root
+        } else {
+            dir.as_path()
+        };
+        if let Some(content) = read_contained_file(dir, Path::new(".mcp.json"), &label, boundary)? {
             collector.push(label, content)?;
         }
     }
@@ -517,6 +558,7 @@ fn walk_recursive(
     let read_dir = fs::read_dir(cur_dir).map_err(|err| format!("{label_prefix}: {err}"))?;
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
     for entry in read_dir {
+        collector.visit_entry(label_prefix)?;
         let entry = entry.map_err(|err| format!("{label_prefix}: {err}"))?;
         let name = entry
             .file_name()
@@ -707,5 +749,44 @@ impl RawProjectPermissions {
             shell_denylist: self.shell_denylist,
             extra_protected_globs: self.extra_protected_globs,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundle_scan_fails_closed_when_total_visited_entries_exceeds_limit() {
+        assert_eq!(MAX_VISITED_ENTRIES, 20_000);
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let root = dir.path();
+        let commands = root.join(".claude").join("commands");
+        let rules = root.join(".codex").join("rules");
+        fs::create_dir_all(&commands).expect("mkdir commands");
+        fs::create_dir_all(&rules).expect("mkdir rules");
+
+        // 6 non-matching files in .claude/commands + 5 files in .codex/rules = 11 entries total.
+        for i in 0..6 {
+            fs::write(commands.join(format!("ignored-{i}.txt")), "noop").expect("write");
+        }
+        for i in 0..5 {
+            fs::write(rules.join(format!("rule-{i}.txt")), "allow").expect("write");
+        }
+
+        let err = read_bundle_with_limit(root, None, Some(root), 10)
+            .err()
+            .expect("11 visited entries must fail with limit 10");
+        assert!(
+            err.contains("10"),
+            "error notice must mention the entry limit: {err}"
+        );
+
+        let ok = read_bundle_with_limit(root, None, Some(root), 11);
+        assert!(
+            ok.is_ok(),
+            "11 visited entries must pass with limit 11: {:?}",
+            ok.err()
+        );
     }
 }

@@ -1381,3 +1381,82 @@ async fn post_edit_failures_are_keyed_by_source_name_and_file_and_delivered_once
         calls[2].0
     );
 }
+
+#[tokio::test]
+async fn second_session_inherits_previous_workspace_globs_while_restricted() {
+    let (dir, ws) = workspace();
+    let turns = vec![
+        vec![edit(&ws, "a.txt", "after-1")],
+        vec![edit(&ws, "a.txt", "after-2")],
+    ];
+    let mut h = Harness::in_dir(
+        dir,
+        ws,
+        ZealConfig::default(),
+        BackendKind::Claude,
+        AutonomyMode::Yolo,
+        turns,
+    )
+    .await;
+
+    h.write(
+        ".zeal/config.toml",
+        "[permissions]\nextra_protected_globs = [\"private/**\"]\n",
+    );
+    h.write("private/k.txt", "top-secret-key");
+    h.write("a.txt", "before-1");
+    h.trust().await;
+
+    // Session 1 takes a checkpoint with `private/**` in force, then rewinds so that
+    // the turn checkpoint is superseded (only the safety checkpoint remains live).
+    h.turn("turn 1").await;
+    let cp1 = h.list().await[0].clone();
+    let outcome = h.rewind(&cp1.checkpoint_id).await;
+    assert!(
+        matches!(outcome, CommandOutcome::Accepted { .. }),
+        "{outcome:?}"
+    );
+
+    // Mutate `.zeal/config.toml` -> trust becomes Changed (restricted).
+    h.write(".zeal/config.toml", "[permissions]\n");
+
+    // Start a second session on the SAME workspace while restricted.
+    let created = h
+        .command(ClientCommand::CreateSession {
+            workspace_root: h.ws.to_string_lossy().into_owned(),
+            title: Some("session-2".to_string()),
+            backend: Some(BackendKind::Claude),
+            model: None,
+            autonomy_mode: Some(AutonomyMode::Yolo),
+        })
+        .await;
+    let CommandOutcome::Accepted {
+        session_id: Some(session2_id),
+    } = created
+    else {
+        panic!("second session not created: {created:?}");
+    };
+    h.session_id = session2_id;
+    h.turn("turn in session 2").await;
+
+    // Verify `private/k.txt` never entered the shadow repo.
+    let shadows_dir = h.dir.path().join("state").join("shadows");
+    let shadow_entry = fs::read_dir(&shadows_dir)
+        .expect("shadows dir")
+        .next()
+        .expect("one shadow")
+        .expect("entry");
+    let repo_git = shadow_entry.path().join("repo.git");
+    let git = zeal_workspace::find_git(None, &h.ws).expect("git");
+    let objects = std::process::Command::new(git.path())
+        .arg("--git-dir")
+        .arg(&repo_git)
+        .args(["rev-list", "--all", "--objects"])
+        .output()
+        .expect("rev-list");
+    let listed = String::from_utf8_lossy(&objects.stdout);
+    assert!(
+        !listed.contains("private/k.txt"),
+        "protected file entered shadow repo from second session: {listed}"
+    );
+}

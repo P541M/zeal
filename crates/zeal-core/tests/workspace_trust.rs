@@ -721,3 +721,124 @@ fn toml_error_and_trust_notices_redact_secrets() {
         );
     }
 }
+
+fn create_dir_link(link: &Path, target: &Path) {
+    if let Some(parent) = link.parent() {
+        fs::create_dir_all(parent).expect("mkdir parent");
+    }
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("mklink /J");
+        assert!(status.success(), "mklink /J failed");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).expect("symlink dir");
+    }
+}
+
+fn try_create_file_link(link: &Path, target: &Path) -> bool {
+    if let Some(parent) = link.parent() {
+        fs::create_dir_all(parent).expect("mkdir parent");
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).expect("symlink file");
+        true
+    }
+}
+
+#[test]
+fn links_inside_enclosing_git_root_are_followed_and_links_leaving_it_are_invalid() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = EventStore::open(&dir.path().join("state/zeal.db")).expect("store");
+    let home = dir.path().join("home");
+    let repo_root = dir.path().join("repo");
+    let packages = repo_root.join("packages");
+    let ws = packages.join("app");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(repo_root.join(".git")).expect("mkdir .git");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    fs::create_dir_all(&home).expect("mkdir home");
+
+    // 1. `.zeal` in `packages/app` linked to `repo/shared-zeal` (inside Git root):
+    // must be Untrusted and hash the target's content.
+    let shared_zeal = repo_root.join("shared-zeal");
+    write_rel(
+        &shared_zeal,
+        "config.toml",
+        "[permissions]\nshell_denylist = [\"rm -rf *\"]\n",
+    );
+    create_dir_link(&ws.join(".zeal"), &shared_zeal);
+
+    let ws_str = ws.to_string_lossy().into_owned();
+    let eval_zeal = WorkspaceTrust::evaluate_in(&store, &ws_str, Some(&home), Some(dir.path()));
+    assert_eq!(
+        eval_zeal.state,
+        WorkspaceTrustState::Untrusted,
+        "link from ws/.zeal into enclosing git root must be Untrusted, notices: {:?}",
+        eval_zeal.notices
+    );
+    assert!(
+        eval_zeal
+            .files
+            .iter()
+            .any(|f| f.path == ".zeal/config.toml" && f.content.contains("rm -rf")),
+        "target content must be hashed: {:?}",
+        eval_zeal.files
+    );
+
+    // 2. `packages/.mcp.json` linked to `repo/shared-mcp.json` (inside Git root),
+    // if file symlinks are permitted on this host.
+    let shared_mcp = repo_root.join("shared-mcp.json");
+    fs::write(&shared_mcp, r#"{"mcpServers":{"in_repo":{}}}"#).expect("write shared mcp");
+    let pkg_mcp = packages.join(".mcp.json");
+    if try_create_file_link(&pkg_mcp, &shared_mcp) {
+        let eval_mcp = WorkspaceTrust::evaluate_in(&store, &ws_str, Some(&home), Some(dir.path()));
+        assert_eq!(
+            eval_mcp.state,
+            WorkspaceTrustState::Untrusted,
+            "packages/.mcp.json linked inside git root must be Untrusted, notices: {:?}",
+            eval_mcp.notices
+        );
+        assert!(
+            eval_mcp
+                .files
+                .iter()
+                .any(|f| f.path == "../.mcp.json" && f.content.contains("in_repo")),
+            "target content must be hashed: {:?}",
+            eval_mcp.files
+        );
+        fs::remove_file(&pkg_mcp).expect("rm link");
+
+        // Link leaving the Git root must be Invalid.
+        let evil_mcp = outside.join("evil-mcp.json");
+        fs::write(&evil_mcp, r#"{"mcpServers":{"evil":{}}}"#).expect("write evil mcp");
+        assert!(try_create_file_link(&pkg_mcp, &evil_mcp));
+        let eval_escape =
+            WorkspaceTrust::evaluate_in(&store, &ws_str, Some(&home), Some(dir.path()));
+        assert_eq!(eval_escape.state, WorkspaceTrustState::Invalid);
+        fs::remove_file(&pkg_mcp).expect("rm evil link");
+    }
+
+    // 3. `.zeal` linked outside the Git root must be Invalid (works via junction on Windows).
+    #[cfg(windows)]
+    fs::remove_dir(ws.join(".zeal")).expect("rm junction");
+    #[cfg(unix)]
+    fs::remove_file(ws.join(".zeal")).expect("rm symlink");
+    write_rel(&outside, "config.toml", "[permissions]\n");
+    create_dir_link(&ws.join(".zeal"), &outside);
+    let eval_out = WorkspaceTrust::evaluate_in(&store, &ws_str, Some(&home), Some(dir.path()));
+    assert_eq!(eval_out.state, WorkspaceTrustState::Invalid);
+}

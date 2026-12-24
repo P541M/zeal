@@ -371,6 +371,9 @@ fn claude_isolates_untrusted_project_config_and_neutralizes_extra_args() {
             "--setting-sources".to_string(),
             "project,local".to_string(),
             "--setting-sources=project".to_string(),
+            "--settings".to_string(),
+            "evil-settings.json".to_string(),
+            "--settings=other-settings.json".to_string(),
             "--mcp-config".to_string(),
             "evil.json".to_string(),
             "--mcp-config=other.json".to_string(),
@@ -429,6 +432,15 @@ fn claude_isolates_untrusted_project_config_and_neutralizes_extra_args() {
             .any(|a| a.starts_with("--mcp-config") || a == "evil.json"),
         "extra_args --mcp-config must be stripped: {args:?}"
     );
+    assert!(
+        !args.iter().any(|a| {
+            a == "--settings"
+                || a.starts_with("--settings=")
+                || a == "evil-settings.json"
+                || a == "other-settings.json"
+        }),
+        "extra_args --settings must be stripped while restricted: {args:?}"
+    );
 
     let trusted = BackendTurnRequest {
         project_config_trusted: true,
@@ -437,6 +449,8 @@ fn claude_isolates_untrusted_project_config_and_neutralizes_extra_args() {
     let trusted_args = backend.build_args(&trusted);
     assert!(!trusted_args.iter().any(|a| a == "--strict-mcp-config"));
     assert!(trusted_args.iter().any(|a| a == "project,local"));
+    assert!(trusted_args.iter().any(|a| a == "--settings"));
+    assert!(trusted_args.iter().any(|a| a == "evil-settings.json"));
 }
 
 #[tokio::test]

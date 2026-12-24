@@ -248,10 +248,7 @@ impl EngineShared {
             // Claimed before anything is read, so no turn can change it afterwards.
             let guard = claims.try_begin_rewind(&session.workspace_root);
             let checkpoints = store.list_checkpoints(&sid)?;
-            let latest_globs = checkpoints
-                .first()
-                .map(|c| c.protected_globs.clone())
-                .unwrap_or_default();
+            let latest_globs = store.latest_workspace_protected_globs(&session.workspace_root)?;
             let target = checkpoints.into_iter().find(|c| c.id == cid);
             let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
             Ok((guard, session, latest_globs, target, trust))
@@ -1318,11 +1315,7 @@ async fn run_single_turn(
     let loaded = blocking(move || {
         let session = store.get_session(&sid)?;
         let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
-        let latest_globs = store
-            .list_checkpoints(&sid)?
-            .first()
-            .map(|c| c.protected_globs.clone())
-            .unwrap_or_default();
+        let latest_globs = store.latest_workspace_protected_globs(&session.workspace_root)?;
         let mut hooks = match hooks_dir {
             Some(dir) => HookSet::load_global(&dir).map_err(CoreError::InvalidData)?,
             None => HookSet::default(),

@@ -308,14 +308,24 @@ impl EventStore {
             )
             .optional()?;
 
+        let canonical_key = crate::trust::workspace_key(Path::new(workspace_root)).ok();
         let workspace_id = match existing_ws {
-            Some(id) => id,
+            Some(id) => {
+                if let Some(ref key) = canonical_key {
+                    tx.execute(
+                        "UPDATE workspaces SET canonical_key = ?1
+                         WHERE id = ?2 AND canonical_key IS NULL",
+                        params![key, id],
+                    )?;
+                }
+                id
+            }
             None => {
                 let id = Uuid::new_v4().to_string();
                 tx.execute(
-                    "INSERT INTO workspaces (id, root_path, trusted, created_at)
-                     VALUES (?1, ?2, 0, ?3)",
-                    params![id, workspace_root, now],
+                    "INSERT INTO workspaces (id, root_path, canonical_key, trusted, created_at)
+                     VALUES (?1, ?2, ?3, 0, ?4)",
+                    params![id, workspace_root, canonical_key, now],
                 )?;
                 id
             }
@@ -693,6 +703,49 @@ impl EventStore {
             records.push(record);
         }
         Ok(records)
+    }
+
+    /// Returns the `protected_globs` from the latest checkpoint of `workspace_root`
+    /// across all sessions (including superseded checkpoints), matched by canonical
+    /// workspace key.
+    pub fn latest_workspace_protected_globs(
+        &self,
+        workspace_root: &str,
+    ) -> Result<Vec<String>, CoreError> {
+        let conn = self.lock_conn()?;
+        let canonical = crate::trust::workspace_key(Path::new(workspace_root)).ok();
+        let row: Option<String> = match canonical.as_deref() {
+            Some(key) => conn
+                .query_row(
+                    "SELECT c.protected_globs_json
+                     FROM checkpoints c
+                     JOIN sessions s ON s.id = c.session_id
+                     JOIN workspaces w ON w.id = s.workspace_id
+                     WHERE w.canonical_key = ?1 OR w.root_path = ?2
+                     ORDER BY c.created_at DESC, c.rowid DESC
+                     LIMIT 1",
+                    params![key, workspace_root],
+                    |row| row.get(0),
+                )
+                .optional()?,
+            None => conn
+                .query_row(
+                    "SELECT c.protected_globs_json
+                     FROM checkpoints c
+                     JOIN sessions s ON s.id = c.session_id
+                     JOIN workspaces w ON w.id = s.workspace_id
+                     WHERE w.root_path = ?1
+                     ORDER BY c.created_at DESC, c.rowid DESC
+                     LIMIT 1",
+                    params![workspace_root],
+                    |row| row.get(0),
+                )
+                .optional()?,
+        };
+        match row {
+            Some(json) => Ok(serde_json::from_str(&json)?),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Moves the conversation of `target.session_id` back to `target` after the

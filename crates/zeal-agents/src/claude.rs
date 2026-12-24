@@ -127,6 +127,15 @@ impl ClaudeCodeBackend {
                     let _ = iter.next();
                     continue;
                 }
+                if arg == "--settings" {
+                    warn!("dropping --settings from extra_args while workspace is restricted");
+                    let _ = iter.next();
+                    continue;
+                }
+                if arg.starts_with("--settings=") {
+                    warn!("dropping --settings from extra_args while workspace is restricted");
+                    continue;
+                }
                 if arg.starts_with("--setting-sources=")
                     || arg.starts_with("--mcp-config=")
                     || arg == "--strict-mcp-config"
