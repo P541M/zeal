@@ -94,6 +94,7 @@ pub struct CheckpointRecord {
     pub skipped_files: u32,
     pub skipped_paths: Vec<String>,
     pub protected_globs: Vec<String>,
+    pub active_backend: Option<BackendKind>,
     pub external_session_id: Option<String>,
     pub rewind_seed_pending: bool,
     pub summary: String,
@@ -212,6 +213,9 @@ impl EventStore {
                 skipped_files INTEGER NOT NULL DEFAULT 0,
                 skipped_paths_json TEXT NOT NULL DEFAULT '[]',
                 protected_globs_json TEXT NOT NULL DEFAULT '[]',
+                active_backend TEXT,
+                rewind_hid_seqs_json TEXT NOT NULL DEFAULT '[]',
+                rewind_revealed_seqs_json TEXT NOT NULL DEFAULT '[]',
                 external_session_id TEXT,
                 rewind_seed_pending INTEGER NOT NULL DEFAULT 0,
                 summary TEXT NOT NULL,
@@ -240,6 +244,19 @@ impl EventStore {
             &tx,
             "checkpoints",
             "protected_globs_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        ensure_column(&tx, "checkpoints", "active_backend", "TEXT")?;
+        ensure_column(
+            &tx,
+            "checkpoints",
+            "rewind_hid_seqs_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        ensure_column(
+            &tx,
+            "checkpoints",
+            "rewind_revealed_seqs_json",
             "TEXT NOT NULL DEFAULT '[]'",
         )?;
         tx.execute_batch(
@@ -537,16 +554,22 @@ impl EventStore {
     ) -> Result<(CheckpointRecord, EventEnvelope), CoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let session: Option<(String, Option<String>, bool)> = tx
+        let session: Option<(String, Option<String>, Option<String>, bool)> = tx
             .query_row(
-                "SELECT workspace_id, external_session_id, rewind_seed_pending
+                "SELECT workspace_id, active_backend, external_session_id, rewind_seed_pending
                  FROM sessions WHERE id = ?1",
                 params![new.session_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        let Some((workspace_id, external_session_id, rewind_seed_pending)) = session else {
+        let Some((workspace_id, active_backend_str, external_session_id, rewind_seed_pending)) =
+            session
+        else {
             return Err(CoreError::SessionNotFound(new.session_id.to_string()));
+        };
+        let active_backend = match active_backend_str.as_deref() {
+            Some(s) => Some(backend_kind_from_str(s)?),
+            None => Some(BackendKind::Echo),
         };
 
         let mut record = CheckpointRecord {
@@ -560,6 +583,7 @@ impl EventStore {
             skipped_files: new.skipped_files,
             skipped_paths: new.skipped_paths.to_vec(),
             protected_globs: new.protected_globs.to_vec(),
+            active_backend,
             external_session_id,
             rewind_seed_pending,
             summary: redact_secrets(new.summary),
@@ -580,9 +604,9 @@ impl EventStore {
         tx.execute(
             "INSERT INTO checkpoints (
                 id, session_id, turn_seq, event_seq, kind, shadow_commit_oid, tree_oid,
-                skipped_files, skipped_paths_json, protected_globs_json,
+                skipped_files, skipped_paths_json, protected_globs_json, active_backend,
                 external_session_id, rewind_seed_pending, summary, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 record.id,
                 record.session_id,
@@ -594,6 +618,7 @@ impl EventStore {
                 record.skipped_files,
                 skipped_paths_json,
                 protected_globs_json,
+                record.active_backend.map(BackendKind::as_str),
                 record.external_session_id,
                 record.rewind_seed_pending,
                 record.summary,
@@ -617,7 +642,8 @@ impl EventStore {
         let mut stmt = conn.prepare(
             "SELECT c.id, c.session_id, c.turn_seq, c.event_seq, c.kind, c.shadow_commit_oid,
                     c.tree_oid, c.skipped_files, c.skipped_paths_json, c.protected_globs_json,
-                    c.external_session_id, c.rewind_seed_pending, c.summary, c.created_at
+                    c.active_backend, c.external_session_id, c.rewind_seed_pending, c.summary,
+                    c.created_at
              FROM checkpoints c
              JOIN events e ON e.session_id = c.session_id AND e.seq = c.event_seq
              WHERE c.session_id = ?1 AND e.superseded_by_checkpoint_id IS NULL
@@ -630,6 +656,7 @@ impl EventStore {
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(8)?,
                 row.get::<_, String>(9)?,
+                row.get::<_, Option<String>>(10)?,
                 CheckpointRecord {
                     id: row.get(0)?,
                     session_id: row.get(1)?,
@@ -641,22 +668,28 @@ impl EventStore {
                     skipped_files: row.get(7)?,
                     skipped_paths: Vec::new(),
                     protected_globs: Vec::new(),
-                    external_session_id: row.get(10)?,
-                    rewind_seed_pending: row.get(11)?,
-                    summary: row.get(12)?,
-                    created_at: row.get(13)?,
+                    active_backend: None,
+                    external_session_id: row.get(11)?,
+                    rewind_seed_pending: row.get(12)?,
+                    summary: row.get(13)?,
+                    created_at: row.get(14)?,
                 },
             ))
         })?;
 
         let mut records = Vec::new();
         for row in rows {
-            let (turn_seq, event_seq, kind, skipped_json, globs_json, mut record) = row?;
+            let (turn_seq, event_seq, kind, skipped_json, globs_json, backend_str, mut record) =
+                row?;
             record.turn_seq = seq_from_i64(turn_seq)?;
             record.event_seq = seq_from_i64(event_seq)?;
             record.kind = checkpoint_kind_from_str(&kind)?;
             record.skipped_paths = serde_json::from_str(&skipped_json)?;
             record.protected_globs = serde_json::from_str(&globs_json)?;
+            record.active_backend = match backend_str.as_deref() {
+                Some(s) => Some(backend_kind_from_str(s)?),
+                None => None,
+            };
             records.push(record);
         }
         Ok(records)
@@ -684,28 +717,116 @@ impl EventStore {
 
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE events SET superseded_by_checkpoint_id = ?1
-             WHERE session_id = ?2
-               AND superseded_by_checkpoint_id IS NULL
-               AND seq < ?3
-               AND event_type <> 'session_updated'
-               AND (seq >= ?4 OR (event_type = 'user_message' AND seq >= ?5))",
-            params![
-                safety.id,
-                target.session_id,
-                seq_to_i64(safety.event_seq)?,
-                seq_to_i64(target.event_seq)?,
-                seq_to_i64(first_user_seq)?,
-            ],
-        )?;
 
-        let (external_session_id, seed_pending) = if target.kind == CheckpointKind::Safety {
+        // Collect all currently-live events that this rewind hides.
+        let mut hid_seqs: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT seq FROM events
+                 WHERE session_id = ?1
+                   AND superseded_by_checkpoint_id IS NULL
+                   AND seq < ?2
+                   AND event_type <> 'session_updated'
+                   AND (seq >= ?3 OR (event_type = 'user_message' AND seq >= ?4))
+                 ORDER BY seq ASC",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    target.session_id,
+                    seq_to_i64(safety.event_seq)?,
+                    seq_to_i64(target.event_seq)?,
+                    seq_to_i64(first_user_seq)?,
+                ],
+                |row| row.get::<_, i64>(0),
+            )?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut revealed_seqs: Vec<i64> = Vec::new();
+        if target.kind == CheckpointKind::Safety {
+            // Reversing a previous rewind hides what it revealed and reveals what it hid.
+            let (prev_hid_json, prev_rev_json): (String, String) = tx.query_row(
+                "SELECT rewind_hid_seqs_json, rewind_revealed_seqs_json
+                 FROM checkpoints WHERE id = ?1",
+                params![target.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let prev_hid: Vec<i64> = serde_json::from_str(&prev_hid_json)?;
+            let prev_rev: Vec<i64> = serde_json::from_str(&prev_rev_json)?;
+
+            for seq in prev_rev {
+                if !hid_seqs.contains(&seq) {
+                    let is_live: Option<i64> = tx
+                        .query_row(
+                            "SELECT 1 FROM events
+                             WHERE session_id = ?1 AND seq = ?2
+                               AND superseded_by_checkpoint_id IS NULL",
+                            params![target.session_id, seq],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if is_live.is_some() {
+                        hid_seqs.push(seq);
+                    }
+                }
+            }
+            for seq in prev_hid {
+                let is_superseded: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM events
+                         WHERE session_id = ?1 AND seq = ?2
+                           AND superseded_by_checkpoint_id IS NOT NULL",
+                        params![target.session_id, seq],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if is_superseded.is_some() {
+                    revealed_seqs.push(seq);
+                }
+            }
+        }
+
+        hid_seqs.sort_unstable();
+        hid_seqs.dedup();
+        revealed_seqs.sort_unstable();
+        revealed_seqs.dedup();
+
+        for &seq in &hid_seqs {
+            tx.execute(
+                "UPDATE events SET superseded_by_checkpoint_id = ?1
+                 WHERE session_id = ?2 AND seq = ?3",
+                params![safety.id, target.session_id, seq],
+            )?;
+        }
+        for &seq in &revealed_seqs {
             tx.execute(
                 "UPDATE events SET superseded_by_checkpoint_id = NULL
-                 WHERE session_id = ?1 AND superseded_by_checkpoint_id = ?2",
-                params![target.session_id, target.id],
+                 WHERE session_id = ?1 AND seq = ?2",
+                params![target.session_id, seq],
             )?;
+        }
+
+        let hid_json = serde_json::to_string(&hid_seqs)?;
+        let rev_json = serde_json::to_string(&revealed_seqs)?;
+        tx.execute(
+            "UPDATE checkpoints
+             SET rewind_hid_seqs_json = ?1, rewind_revealed_seqs_json = ?2
+             WHERE id = ?3",
+            params![hid_json, rev_json, safety.id],
+        )?;
+
+        let current_backend_str: Option<String> = tx.query_row(
+            "SELECT active_backend FROM sessions WHERE id = ?1",
+            params![target.session_id],
+            |row| row.get(0),
+        )?;
+        let current_backend = match current_backend_str.as_deref() {
+            Some(s) => backend_kind_from_str(s)?,
+            None => BackendKind::Echo,
+        };
+
+        let (external_session_id, seed_pending) = if target.kind == CheckpointKind::Safety
+            && target.active_backend == Some(current_backend)
+        {
             (
                 target.external_session_id.as_deref(),
                 target.rewind_seed_pending,

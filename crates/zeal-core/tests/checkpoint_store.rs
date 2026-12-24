@@ -234,3 +234,154 @@ fn trust_is_looked_up_by_canonical_key() {
         .expect("revoke");
     assert_eq!(store.trusted_bundle("K1").expect("get"), None);
 }
+
+#[test]
+fn repeated_rewind_and_undo_chain_is_exact() {
+    let dir = TempDir::new().expect("tempdir");
+    let (store, sid) = open_store(&dir);
+
+    let m1 = store
+        .append_event(&sid, None, &user("original"))
+        .expect("u1");
+    let cp1 = checkpoint(&store, &sid, CheckpointKind::Turn, m1.seq);
+    store
+        .append_event(&sid, None, &token("orig-reply"))
+        .expect("a1");
+
+    // 1. Rewind to cp1.
+    let s1 = checkpoint(&store, &sid, CheckpointKind::Safety, 0);
+    store
+        .rewind_session(&cp1, &s1, &restored())
+        .expect("rewind 1");
+    assert_eq!(conversation(&store, &sid), Vec::<String>::new());
+    assert_eq!(
+        store
+            .list_checkpoints(&sid)
+            .expect("list")
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>(),
+        [s1.id.as_str()]
+    );
+
+    // 2. Send "replacement".
+    let m2 = store
+        .append_event(&sid, None, &user("replacement"))
+        .expect("u2");
+    let cp2 = checkpoint(&store, &sid, CheckpointKind::Turn, m2.seq);
+    store
+        .append_event(&sid, None, &token("rep-reply"))
+        .expect("a2");
+    assert_eq!(conversation(&store, &sid), ["u:replacement", "a:rep-reply"]);
+
+    // 3. Undo (restore s1) -> back to original.
+    let s1_loaded = store
+        .list_checkpoints(&sid)
+        .expect("list")
+        .into_iter()
+        .find(|c| c.id == s1.id)
+        .expect("s1 live");
+    let s2 = checkpoint(&store, &sid, CheckpointKind::Safety, 0);
+    store
+        .rewind_session(&s1_loaded, &s2, &restored())
+        .expect("undo 1");
+    assert_eq!(conversation(&store, &sid), ["u:original", "a:orig-reply"]);
+    assert_eq!(
+        store
+            .list_checkpoints(&sid)
+            .expect("list")
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>(),
+        [s2.id.as_str(), cp1.id.as_str()]
+    );
+
+    // 4. Undo the undo (restore s2) -> back to replacement.
+    let s2_loaded = store
+        .list_checkpoints(&sid)
+        .expect("list")
+        .into_iter()
+        .find(|c| c.id == s2.id)
+        .expect("s2 live");
+    let s3 = checkpoint(&store, &sid, CheckpointKind::Safety, 0);
+    store
+        .rewind_session(&s2_loaded, &s3, &restored())
+        .expect("undo 2");
+    assert_eq!(conversation(&store, &sid), ["u:replacement", "a:rep-reply"]);
+    assert_eq!(
+        store
+            .list_checkpoints(&sid)
+            .expect("list")
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>(),
+        [s3.id.as_str(), cp2.id.as_str(), s1.id.as_str()]
+    );
+
+    // 5. Undo once more (restore s3) -> back to original again.
+    let s3_loaded = store
+        .list_checkpoints(&sid)
+        .expect("list")
+        .into_iter()
+        .find(|c| c.id == s3.id)
+        .expect("s3 live");
+    let s4 = checkpoint(&store, &sid, CheckpointKind::Safety, 0);
+    store
+        .rewind_session(&s3_loaded, &s4, &restored())
+        .expect("undo 3");
+    assert_eq!(conversation(&store, &sid), ["u:original", "a:orig-reply"]);
+    assert_eq!(
+        store
+            .list_checkpoints(&sid)
+            .expect("list")
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>(),
+        [s4.id.as_str(), s2.id.as_str(), cp1.id.as_str()]
+    );
+}
+
+#[test]
+fn undo_after_switching_backend_clears_external_session_id_and_sets_seed() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = EventStore::open(&dir.path().join("zeal.db")).expect("open");
+    let sid = store
+        .create_session_with_options("/ws", None, BackendKind::Claude, None, AutonomyMode::Yolo)
+        .expect("session")
+        .id;
+
+    let msg = store.append_event(&sid, None, &user("go")).expect("u");
+    let cp = checkpoint(&store, &sid, CheckpointKind::Turn, msg.seq);
+    store.append_event(&sid, None, &token("done")).expect("a");
+    store
+        .update_external_session_id(&sid, Some("claude-ext-1"))
+        .expect("ext");
+
+    let safety = checkpoint(&store, &sid, CheckpointKind::Safety, 0);
+    store
+        .rewind_session(&cp, &safety, &restored())
+        .expect("rewind");
+
+    // Switch backend from Claude to Codex, then undo.
+    store
+        .update_session_backend(&sid, BackendKind::Codex, None)
+        .expect("switch backend");
+    let safety_loaded = store
+        .list_checkpoints(&sid)
+        .expect("list")
+        .into_iter()
+        .find(|c| c.id == safety.id)
+        .expect("safety");
+    let safety2 = checkpoint(&store, &sid, CheckpointKind::Safety, 0);
+    store
+        .rewind_session(&safety_loaded, &safety2, &restored())
+        .expect("undo");
+
+    let session = store.get_session(&sid).expect("session");
+    assert_eq!(session.active_backend, BackendKind::Codex);
+    assert_eq!(
+        session.external_session_id, None,
+        "Claude external session ID must not be resumed under Codex"
+    );
+    assert!(session.rewind_seed_pending);
+}
