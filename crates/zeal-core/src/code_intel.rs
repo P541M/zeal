@@ -6,7 +6,7 @@ use crate::trust::WorkspaceTrust;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant, SystemTime};
 use tracing::warn;
 use zeal_tools::ToolError;
@@ -17,6 +17,7 @@ use zeal_workspace::matches_protected_glob;
 const MAX_CACHED_WORKSPACES: usize = 8;
 const MAX_REPO_MAP_CHARS: usize = 20_000;
 const REPO_MAP_DEADLINE: Duration = Duration::from_millis(1_500);
+const LOCK_RETRY: Duration = Duration::from_millis(10);
 const SYMBOL_SEARCH_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Returns `true` if `rel` (workspace-relative `/` path) is a built-in secret
@@ -47,7 +48,32 @@ pub(crate) fn is_excluded(rel: &str, globs: &[String]) -> bool {
         .any(|glob| matches_protected_glob(glob, &rel_lower))
 }
 
+/// Locks `index`, but gives up at `deadline` if another session keeps it busy.
+fn lock_until(
+    index: &Mutex<SymbolIndex>,
+    deadline: Instant,
+) -> Option<MutexGuard<'_, SymbolIndex>> {
+    loop {
+        match index.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(_)) => {
+                warn!("symbol index lock poisoned");
+                return None;
+            }
+            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_RETRY),
+        }
+    }
+}
+
 type SharedIndex = Arc<Mutex<SymbolIndex>>;
+
+/// Results of a search, and whether every file was indexed.
+#[derive(Debug)]
+pub(crate) struct FoundSymbols {
+    pub(crate) symbols: Vec<Symbol>,
+    pub(crate) complete: bool,
+}
 
 struct CachedIndex {
     last_used: u64,
@@ -111,11 +137,8 @@ impl SymbolIndexes {
         let globs = globs.to_vec();
 
         let result = tokio::task::spawn_blocking(move || {
-            let Ok(mut guard) = index.lock() else {
-                warn!("symbol index lock poisoned while building repo map");
-                return None;
-            };
             let deadline = Instant::now() + REPO_MAP_DEADLINE;
+            let mut guard = lock_until(&index, deadline)?;
             let stats = guard.refresh(&|rel| is_excluded(rel, &globs), deadline);
             let body = guard.repo_map(budget, SystemTime::now())?;
             let redacted = redact_secrets(&body);
@@ -145,7 +168,7 @@ impl SymbolIndexes {
         root: &Path,
         globs: &[String],
         args: SymbolSearchArgs,
-    ) -> Result<Vec<Symbol>, ToolError> {
+    ) -> Result<FoundSymbols, ToolError> {
         let Some(index) = self.get_or_create(root) else {
             return Err(ToolError::Search(
                 "symbol index cache lock poisoned".to_string(),
@@ -154,13 +177,18 @@ impl SymbolIndexes {
         let globs = globs.to_vec();
 
         tokio::task::spawn_blocking(move || {
-            let Ok(mut guard) = index.lock() else {
-                warn!("symbol index lock poisoned during symbol_search");
-                return Err(ToolError::Search("symbol index lock poisoned".to_string()));
-            };
             let deadline = Instant::now() + SYMBOL_SEARCH_DEADLINE;
-            let _ = guard.refresh(&|rel| is_excluded(rel, &globs), deadline);
-            guard.search(&args, SystemTime::now())
+            let Some(mut guard) = lock_until(&index, deadline) else {
+                return Err(ToolError::Search(
+                    "the symbol index is busy, try again or use search_files".to_string(),
+                ));
+            };
+            let stats = guard.refresh(&|rel| is_excluded(rel, &globs), deadline);
+            let symbols = guard.search(&args, SystemTime::now())?;
+            Ok(FoundSymbols {
+                symbols,
+                complete: stats.complete,
+            })
         })
         .await
         .unwrap_or_else(|err| {
@@ -270,6 +298,16 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn waiting_for_a_busy_index_ends_at_the_deadline() {
+        let index = Mutex::new(SymbolIndex::new(Path::new(".")));
+        assert!(lock_until(&index, Instant::now()).is_some());
+        let _busy = index.lock().expect("lock");
+        let deadline = Instant::now() + Duration::from_millis(30);
+        assert!(lock_until(&index, deadline).is_none());
+        assert!(Instant::now() >= deadline);
+    }
 
     fn make_trust(dir: &TempDir, project_config: Option<&str>, grant: bool) -> WorkspaceTrust {
         let ws = dir.path().join("ws");

@@ -713,3 +713,58 @@ async fn a_blocker_that_appears_stops_the_server_after_any_edit() {
         *spawned.lock().expect("spawned")
     );
 }
+
+fn started(scenario: &str, log: &Path, root: &Path) -> (LspManager, PidLog) {
+    let (hooks, _, exited) = recording_hooks();
+    let mgr = LspManager::new(hooks, Duration::from_secs(600), default_exclude());
+    mgr.configure(root, servers(scenario, log, &[]));
+    (mgr, exited)
+}
+
+#[tokio::test]
+async fn a_blocker_that_appears_during_the_load_stops_the_server() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("log");
+    let (root, lib) = rust_ws(&ws);
+    let (mgr, exited) = started("normal", &log_dir.path().join("l"), &root);
+    assert_eq!(edit(&mgr, &root, &lib).await, LspStatus::Confirmed);
+
+    // Created by another program; nobody tells the manager.
+    fs::write(root.join("rust-analyzer.toml"), "").expect("write");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while exited.lock().expect("exited").is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "still running");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn editing_a_manifest_during_the_load_stops_the_server_first() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("log");
+    let (root, lib) = rust_ws(&ws);
+    let (mgr, exited) = started("normal", &log_dir.path().join("l"), &root);
+    assert_eq!(edit(&mgr, &root, &lib).await, LspStatus::Confirmed);
+    mgr.before_edit(&root, &root.join("Cargo.toml")).await;
+    assert_eq!(exited.lock().expect("exited").len(), 1);
+}
+
+#[tokio::test]
+async fn the_final_check_uses_the_text_on_disk() {
+    for fix in ["rewrite", "delete"] {
+        let ws = TempDir::new().expect("ws");
+        let log_dir = TempDir::new().expect("log");
+        let (root, lib) = rust_ws(&ws);
+        let (mgr, _) = started("normal", &log_dir.path().join("l"), &root);
+        fs::write(&lib, "BROKEN\n").expect("write");
+        // Sends the broken text without waiting for the result.
+        mgr.after_edit(&root, &lib, Duration::ZERO).await;
+        if fix == "delete" {
+            fs::remove_file(&lib).expect("remove");
+        } else {
+            fs::write(&lib, "pub fn ok() {}\n").expect("write");
+        }
+        let reports = mgr.unreported_errors(&root, Duration::from_secs(5)).await;
+        assert!(reports.is_empty(), "{fix}: {reports:?}");
+    }
+}

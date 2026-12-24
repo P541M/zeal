@@ -25,11 +25,26 @@ use zeal_llm::{
     parse_provider_and_model,
 };
 use zeal_protocol::{BackendKind, LlmProviderKind, ServerEvent};
+use zeal_tools::symbols::Symbol;
 use zeal_tools::{
     AstOutlineArgs, EditFileArgs, ListFilesArgs, ReadFileArgs, RunShellArgs, SearchFilesArgs,
     SymbolSearchArgs, WriteFileArgs, ast_outline, edit_file, list_files, read_file, run_shell,
     search_files, write_file,
 };
+
+/// Most symbols in the result of `ast_outline`.
+const MAX_OUTLINE_SYMBOLS: usize = 300;
+
+/// Renders symbols as the redacted result of a tool, with `note` on the last line.
+fn render_symbols(symbols: &[Symbol], note: Option<String>) -> (String, bool) {
+    match serde_json::to_string_pretty(symbols) {
+        Ok(json) => {
+            let note = note.map(|note| format!("\n[{note}]")).unwrap_or_default();
+            (format!("{}{note}", redact_secrets(&json)), false)
+        }
+        Err(err) => (redact_secrets(&err.to_string()), true),
+    }
+}
 
 /// Native Rust agent backend implementing [`AgentBackend`] over `zeal-llm` and `zeal-tools`.
 pub struct NativeAgentBackend {
@@ -155,18 +170,21 @@ impl AgentBackend for NativeAgentBackend {
             let project_ctx =
                 ProjectContext::discover(&req.workspace_root, &self.config_dir).unwrap_or_default();
             let mut system_prompt = project_ctx.render_system_prompt(&req.workspace_root);
-            if self.repo_map.enabled
-                && let Some(map_section) = self
-                    .symbol_indexes
-                    .repo_map(
-                        &req.workspace_root,
-                        &req.protected_globs,
-                        self.repo_map.max_chars,
-                    )
-                    .await
-            {
-                system_prompt.push_str("\n\n");
-                system_prompt.push_str(&map_section);
+            if self.repo_map.enabled {
+                let map = self.symbol_indexes.repo_map(
+                    &req.workspace_root,
+                    &req.protected_globs,
+                    self.repo_map.max_chars,
+                );
+                let map = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(AgentError::Cancelled),
+                    map = map => map,
+                };
+                if let Some(map_section) = map {
+                    system_prompt.push_str("\n\n");
+                    system_prompt.push_str(&map_section);
+                }
             }
             let tools = native_tool_definitions();
 
@@ -650,9 +668,12 @@ async fn run_tool_dispatch(
         }
         "symbol_search" => match serde_json::from_value::<SymbolSearchArgs>(input_owned) {
             Ok(args) => match symbol_indexes.search(&ws, protected_globs, args).await {
-                Ok(out) => serde_json::to_string_pretty(&out)
-                    .map(|s| (redact_secrets(&s), false))
-                    .unwrap_or_else(|e| (redact_secrets(&e.to_string()), true)),
+                Ok(found) => {
+                    let note = (!found.complete).then(|| {
+                        "The index is not complete, so symbols may be missing.".to_string()
+                    });
+                    render_symbols(&found.symbols, note)
+                }
                 Err(e) => (redact_secrets(&e.to_string()), true),
             },
             Err(e) => (format!("invalid symbol_search arguments: {e}"), true),
@@ -662,9 +683,14 @@ async fn run_tool_dispatch(
             spawn_tool_blocking(move || {
                 match serde_json::from_value::<AstOutlineArgs>(input_owned) {
                     Ok(args) => match ast_outline(&ws, &args, &|rel| is_excluded(rel, &globs)) {
-                        Ok(out) => serde_json::to_string_pretty(&out)
-                            .map(|s| (redact_secrets(&s), false))
-                            .unwrap_or_else(|e| (redact_secrets(&e.to_string()), true)),
+                        Ok(symbols) => {
+                            let shown = &symbols[..symbols.len().min(MAX_OUTLINE_SYMBOLS)];
+                            let omitted = symbols.len() - shown.len();
+                            let note = (omitted > 0).then(|| {
+                                format!("{omitted} more symbols not shown. Use `symbol_search` with this path.")
+                            });
+                            render_symbols(shown, note)
+                        }
                         Err(e) => (redact_secrets(&e.to_string()), true),
                     },
                     Err(e) => (format!("invalid ast_outline arguments: {e}"), true),

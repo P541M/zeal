@@ -1,13 +1,16 @@
 //! Language grammar bindings, queries, and AST symbol extraction.
 
 use crate::symbols::{Symbol, SymbolKind};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 use tracing::error;
-use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator};
+use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator, Tree};
 
 const MAX_SIGNATURE_CHARS: usize = 160;
+/// Symbols and references deeper in the syntax tree are left out, so that the time
+/// for a file stays in proportion to its size.
+const MAX_DEPTH: u32 = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lang {
@@ -154,9 +157,10 @@ pub(crate) fn extract_file(lang: Lang, rel_path: &str, source: &str) -> Extracte
 
     let capture_names = query.capture_names();
     let mut cursor = QueryCursor::new();
+    cursor.set_max_start_depth(Some(MAX_DEPTH));
     let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
 
-    let mut symbols = Vec::new();
+    let mut defs = Vec::new();
     let mut refs = HashSet::new();
     let mut seen_defs: HashSet<(usize, usize)> = HashSet::new();
 
@@ -183,19 +187,23 @@ pub(crate) fn extract_file(lang: Lang, rel_path: &str, source: &str) -> Extracte
             }
         }
 
-        let (Some(def), Some(mut kind), Some(name_n)) = (def_node, def_kind, name_node) else {
+        let (Some(def), Some(kind), Some(name)) = (def_node, def_kind, name_node) else {
             continue;
         };
 
-        // Top-level arrow functions only in TypeScript/TSX.
-        if matches!(lang, Lang::TypeScript | Lang::Tsx)
-            && def.kind() == "lexical_declaration"
-            && !is_ts_top_level(def)
-        {
-            continue;
+        if seen_defs.insert((def.start_byte(), name.start_byte())) {
+            defs.push((def, kind, name));
         }
+    }
 
-        if !seen_defs.insert((def.start_byte(), name_n.start_byte())) {
+    let places = find_places(lang, &tree, &defs, source);
+    let mut symbols = Vec::new();
+    for (def, mut kind, name_n) in defs {
+        let Some(place) = places.get(&def.id()) else {
+            continue;
+        };
+        // Top-level arrow functions only in TypeScript/TSX.
+        if def.kind() == "lexical_declaration" && !place.is_top_level {
             continue;
         }
 
@@ -206,8 +214,7 @@ pub(crate) fn extract_file(lang: Lang, rel_path: &str, source: &str) -> Extracte
             continue;
         }
 
-        let (container, inside_type_or_trait) = find_enclosing_container(lang, def, source);
-        if inside_type_or_trait && kind == SymbolKind::Function {
+        if place.container.is_type && kind == SymbolKind::Function {
             kind = SymbolKind::Method;
         }
 
@@ -221,7 +228,7 @@ pub(crate) fn extract_file(lang: Lang, rel_path: &str, source: &str) -> Extracte
             path: rel_path.to_string(),
             line,
             end_line,
-            container,
+            container: place.container.name.clone(),
             signature,
         });
     }
@@ -247,80 +254,86 @@ fn parse_symbol_kind(s: &str) -> Option<SymbolKind> {
     }
 }
 
-fn is_ts_top_level(node: Node<'_>) -> bool {
-    match node.parent() {
-        Some(p) if p.kind() == "program" => true,
-        Some(p) if p.kind() == "export_statement" => {
-            p.parent().is_some_and(|gp| gp.kind() == "program")
+/// Nearest enclosing impl type, class, trait, interface, or module.
+#[derive(Clone, Default)]
+struct Container {
+    name: Option<String>,
+    /// Functions in it are methods.
+    is_type: bool,
+}
+
+struct Place {
+    container: Container,
+    is_top_level: bool,
+}
+
+/// Finds the surroundings of all `defs` in one walk down the tree. Looking up the
+/// parents of each definition takes far too long in deeply nested files.
+fn find_places(
+    lang: Lang,
+    tree: &Tree,
+    defs: &[(Node<'_>, SymbolKind, Node<'_>)],
+    source: &str,
+) -> HashMap<usize, Place> {
+    let wanted: HashSet<usize> = defs.iter().map(|(def, _, _)| def.id()).collect();
+    let mut places = HashMap::new();
+    let mut cursor = tree.walk();
+    // Kind of each node above the current one, and the container inside of it.
+    let mut above: Vec<(&'static str, Container)> = Vec::new();
+    loop {
+        let node = cursor.node();
+        let container = above.last().map(|(_, inner)| inner.clone());
+        let container = container.unwrap_or_default();
+        if wanted.contains(&node.id()) {
+            let is_top_level = match above.as_slice() {
+                [_] => true,
+                [_, (parent, _)] => *parent == "export_statement",
+                _ => false,
+            };
+            places.insert(
+                node.id(),
+                Place {
+                    container: container.clone(),
+                    is_top_level,
+                },
+            );
         }
-        _ => false,
+        if above.len() < MAX_DEPTH as usize && cursor.goto_first_child() {
+            let inner = container_of(lang, node, source).unwrap_or(container);
+            above.push((node.kind(), inner));
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return places;
+            }
+            above.pop();
+        }
     }
 }
 
-/// Returns `(container_name, is_method_container)` for the nearest enclosing
-/// impl type, class, trait, interface, or module.
-fn find_enclosing_container(lang: Lang, node: Node<'_>, source: &str) -> (Option<String>, bool) {
-    let mut cur = node.parent();
-    while let Some(parent) = cur {
-        match lang {
-            Lang::Rust => match parent.kind() {
-                "impl_item" => {
-                    if let Some(ty) = parent.child_by_field_name("type")
-                        && let Ok(text) = ty.utf8_text(source.as_bytes())
-                    {
-                        return (Some(clean_single_line(text)), true);
-                    }
-                    return (None, true);
-                }
-                "trait_item" => {
-                    if let Some(name) = parent.child_by_field_name("name")
-                        && let Ok(text) = name.utf8_text(source.as_bytes())
-                    {
-                        return (Some(text.to_string()), true);
-                    }
-                    return (None, true);
-                }
-                "mod_item" => {
-                    if let Some(name) = parent.child_by_field_name("name")
-                        && let Ok(text) = name.utf8_text(source.as_bytes())
-                    {
-                        return (Some(text.to_string()), false);
-                    }
-                }
-                _ => {}
-            },
-            Lang::Python => {
-                if parent.kind() == "class_definition" {
-                    if let Some(name) = parent.child_by_field_name("name")
-                        && let Ok(text) = name.utf8_text(source.as_bytes())
-                    {
-                        return (Some(text.to_string()), true);
-                    }
-                    return (None, true);
-                }
-            }
-            Lang::TypeScript | Lang::Tsx => match parent.kind() {
-                "class_declaration" | "abstract_class_declaration" | "interface_declaration" => {
-                    if let Some(name) = parent.child_by_field_name("name")
-                        && let Ok(text) = name.utf8_text(source.as_bytes())
-                    {
-                        return (Some(text.to_string()), true);
-                    }
-                    return (None, true);
-                }
-                "internal_module" | "module" => {
-                    if let Some(name) = parent.child_by_field_name("name")
-                        && let Ok(text) = name.utf8_text(source.as_bytes())
-                    {
-                        return (Some(text.to_string()), false);
-                    }
-                }
-                _ => {}
-            },
+/// Returns the container that `node` is for the definitions in it, if it is one.
+fn container_of(lang: Lang, node: Node<'_>, source: &str) -> Option<Container> {
+    let text = |field: &str| {
+        let text = node
+            .child_by_field_name(field)?
+            .utf8_text(source.as_bytes());
+        text.ok().map(clean_single_line)
+    };
+    let (name, is_type) = match (lang, node.kind()) {
+        (Lang::Rust, "impl_item") => (text("type"), true),
+        (Lang::Rust, "trait_item")
+        | (Lang::Python, "class_definition")
+        | (
+            Lang::TypeScript | Lang::Tsx,
+            "class_declaration" | "abstract_class_declaration" | "interface_declaration",
+        ) => (text("name"), true),
+        (Lang::Rust, "mod_item") | (Lang::TypeScript | Lang::Tsx, "internal_module" | "module") => {
+            (Some(text("name")?), false)
         }
-        cur = parent.parent();
-    }
-    (None, false)
+        _ => return None,
+    };
+    Some(Container { name, is_type })
 }
 
 fn extract_signature(def: Node<'_>, source: &str) -> String {
@@ -444,4 +457,28 @@ fn clean_single_line(s: &str) -> String {
         out.pop();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Lang, extract_file};
+
+    #[test]
+    fn deeply_nested_source_is_read_quickly() {
+        let source = format!("impl T {{ {} }}", "fn a() { ".repeat(20_000));
+        let file = extract_file(Lang::Rust, "a.rs", &source);
+        assert!(file.symbols.len() < 200, "{}", file.symbols.len());
+
+        let source = "mod m { impl T { fn a() { fn b() {} } } fn c() {} }";
+        let symbols = extract_file(Lang::Rust, "a.rs", source).symbols;
+        let container = |name: &str| {
+            let symbol = symbols.iter().find(|s| s.name == name).expect(name);
+            symbol.container.clone().unwrap_or_default()
+        };
+        assert_eq!(
+            [container("a"), container("b"), container("c")],
+            ["T", "T", "m"]
+        );
+        assert_eq!(container("m"), "");
+    }
 }

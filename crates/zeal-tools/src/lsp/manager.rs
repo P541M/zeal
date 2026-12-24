@@ -25,6 +25,10 @@ const STABLE_RUN_RESET: Duration = Duration::from_secs(60);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const CLOSED_GRACE: Duration = Duration::from_millis(500);
 const STOP_WAIT: Duration = Duration::from_secs(5);
+/// How often the files that block the static profile are checked during the load,
+/// and when a load counts as finished although the server did not say so.
+const LOAD_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_LOAD_TIME: Duration = Duration::from_secs(120);
 const MAX_OPEN_DOCS: usize = 32;
 const MAX_DOC_BYTES: u64 = 1024 * 1024;
 const STDERR_TAIL_BYTES: usize = 2048;
@@ -265,17 +269,22 @@ impl LspManager {
 
     /// Call before an edit is executed: calls `open`, or stops running static-profile
     /// servers and waits until they have exited if `path` is a static-profile blocker.
+    /// A manifest is one too while a server loads, because it then runs `cargo` again.
     pub async fn before_edit(&self, root: &Path, path: &Path) {
         if profile::is_blocker_name(path) {
-            self.stop_static_servers(&canonicalize_root(root)).await;
+            self.stop_static_servers(&canonicalize_root(root), |_| true)
+                .await;
+        } else if profile::is_manifest_name(path) {
+            self.stop_static_servers(&canonicalize_root(root), LspClient::has_load_options)
+                .await;
         } else {
             self.open(root, path);
         }
     }
 
-    /// Stops the servers of a workspace in the static profile and waits until they
-    /// have exited. Does nothing in the full profile.
-    async fn stop_static_servers(&self, canonical_root: &Path) {
+    /// Stops the servers of a workspace in the static profile that match `which` and
+    /// waits until they have exited. Does nothing in the full profile.
+    async fn stop_static_servers(&self, canonical_root: &Path, which: fn(&LspClient) -> bool) {
         let running: Vec<RunningServer> = {
             let Ok(mut state) = self.inner.state.lock() else {
                 return;
@@ -291,7 +300,7 @@ impl LspManager {
                 .servers
                 .iter_mut()
                 .filter(|((root, _), _)| root == canonical_root)
-                .filter_map(|(_, slot)| slot.running.take())
+                .filter_map(|(_, slot)| slot.running.take_if(|server| which(&server.client)))
                 .collect()
         };
         stop_and_wait(running).await;
@@ -304,7 +313,7 @@ impl LspManager {
         let canonical_root = canonicalize_root(root);
         // The edit, or a hook after it, may have created a blocker in any file type.
         if profile::static_blocker(&canonical_root).is_some() {
-            self.stop_static_servers(&canonical_root).await;
+            self.stop_static_servers(&canonical_root, |_| true).await;
         }
 
         let (key, real_path, client, mut stopped_rx) = {
@@ -362,7 +371,7 @@ impl LspManager {
                 slot,
                 &client,
                 &canonical_root,
-                &real_path,
+                Some(&real_path),
                 &ws_cfg.protected_globs,
                 &self.inner.exclude,
             );
@@ -407,19 +416,39 @@ impl LspManager {
         Some(report)
     }
 
-    /// Checks all currently running servers for `root` for unreported errors.
+    /// Checks all currently running servers for `root` for unreported errors, after
+    /// sending them the open files that have changed on disk since.
     pub async fn unreported_errors(&self, root: &Path, wait: Duration) -> Vec<LspReport> {
         let canonical_root = canonicalize_root(root);
+        if profile::static_blocker(&canonical_root).is_some() {
+            self.stop_static_servers(&canonical_root, |_| true).await;
+        }
         let clients: Vec<Arc<LspClient>> = {
-            let Ok(state) = self.inner.state.lock() else {
+            let Ok(mut state) = self.inner.state.lock() else {
                 return Vec::new();
             };
-            state
-                .servers
-                .iter()
-                .filter(|((r, _), _)| r == &canonical_root)
-                .filter_map(|(_, slot)| slot.running.as_ref().map(|r| Arc::clone(&r.client)))
-                .collect()
+            let Some(ws_cfg) = state.workspaces.get(&canonical_root).cloned() else {
+                return Vec::new();
+            };
+            let mut clients = Vec::new();
+            for ((slot_root, _), slot) in &mut state.servers {
+                if *slot_root != canonical_root {
+                    continue;
+                }
+                let Some(client) = slot.running.as_ref().map(|r| Arc::clone(&r.client)) else {
+                    continue;
+                };
+                sync_dirty_open_docs(
+                    slot,
+                    &client,
+                    &canonical_root,
+                    None,
+                    &ws_cfg.protected_globs,
+                    &self.inner.exclude,
+                );
+                clients.push(client);
+            }
+            clients
         };
 
         let deadline = Instant::now() + wait;
@@ -662,6 +691,7 @@ fn spawn_supervisor(mut args: SupervisorArgs) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut exited_by_itself = false;
         let mut exit_status_desc = String::new();
+        let started = Instant::now();
 
         loop {
             let next_idle = args
@@ -696,6 +726,15 @@ fn spawn_supervisor(mut args: SupervisorArgs) -> JoinHandle<()> {
                 _ = args.stop_rx.recv() => {
                     graceful_stop(&mut args.child, &args.client).await;
                     break;
+                }
+                () = tokio::time::sleep(LOAD_CHECK_INTERVAL), if args.client.has_load_options() => {
+                    if profile::static_blocker(&args.key.0).is_some() {
+                        // Ended at once: the server may be about to run `cargo`.
+                        break;
+                    }
+                    if started.elapsed() >= MAX_LOAD_TIME {
+                        args.client.end_load_options();
+                    }
                 }
                 _ = tokio::time::sleep_until(next_idle) => {
                     let elapsed = args
@@ -916,18 +955,18 @@ fn sync_dirty_open_docs(
     slot: &mut ServerSlot,
     client: &LspClient,
     canonical_root: &Path,
-    edited_path: &Path,
+    edited_path: Option<&Path>,
     protected_globs: &[String],
     exclude: &ExcludeFn,
 ) {
     let mut kept = VecDeque::with_capacity(slot.open_docs.len());
     while let Some(mut doc) = slot.open_docs.pop_front() {
-        if doc.path == edited_path {
+        if Some(doc.path.as_path()) == edited_path {
             kept.push_back(doc);
             continue;
         }
         if is_allowed_file(canonical_root, &doc.path, protected_globs, exclude).is_none() {
-            client.close(&doc.path);
+            client.forget(&doc.path);
             continue;
         }
         match read_capped_file(&doc.path) {
@@ -939,7 +978,7 @@ fn sync_dirty_open_docs(
                 kept.push_back(doc);
             }
             None => {
-                client.close(&doc.path);
+                client.forget(&doc.path);
             }
         }
     }

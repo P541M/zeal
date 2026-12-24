@@ -14,8 +14,42 @@ type ProblemKey = (Severity, Option<String>, String);
 #[derive(Default)]
 struct FileProblems {
     known: HashMap<ProblemKey, usize>,
+    /// Problems the server published.
+    published: Vec<Problem>,
+    /// Problems in the last answer to a request, and the edit it was given for.
+    answered: Vec<Problem>,
+    answered_at_edit: u64,
+    /// Both together.
     current: Vec<Problem>,
     has_baseline: bool,
+}
+
+impl FileProblems {
+    fn merge(&mut self, before_first_edit: bool) {
+        let mut published = count_keys(&self.published);
+        self.current = self.published.clone();
+        self.current.extend(
+            self.answered
+                .iter()
+                .filter(|problem| !take_one(&mut published, problem))
+                .cloned(),
+        );
+        if before_first_edit {
+            self.known = count_keys(&self.current);
+            self.has_baseline = true;
+        }
+    }
+}
+
+/// Removes one `problem` from `counts`. Returns `false` if there is none.
+fn take_one(counts: &mut HashMap<ProblemKey, usize>, problem: &Problem) -> bool {
+    match counts.get_mut(&problem_key(problem)) {
+        Some(count) if *count > 0 => {
+            *count -= 1;
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Tracks known vs current diagnostics across workspace files so only newly
@@ -26,42 +60,48 @@ pub(crate) struct ProblemTracker {
 }
 
 impl ProblemTracker {
-    /// Records a diagnostic publication for `path`.
+    /// Records a diagnostic publication for `path` that arrived after `edit` edits.
+    /// An answer for the same edit is kept, because servers publish in stages.
     pub(crate) fn publish(
         &mut self,
         path: PathBuf,
         problems: Vec<Problem>,
+        edit: u64,
         before_first_edit: bool,
     ) {
-        let key = path_key(&path);
-        let entry = self.files.entry(key).or_default();
-        if before_first_edit {
-            entry.known = count_keys(&problems);
-            entry.current = problems;
-            entry.has_baseline = true;
-        } else {
-            entry.current = problems;
+        let entry = self.files.entry(path_key(&path)).or_default();
+        entry.published = problems;
+        if entry.answered_at_edit != edit {
+            entry.answered.clear();
         }
+        entry.merge(before_first_edit);
     }
 
-    /// Adds the `problems` of `path` that no publication has contained yet.
-    pub(crate) fn add(&mut self, path: PathBuf, problems: Vec<Problem>, before_first_edit: bool) {
-        let mut all = self
-            .files
-            .get(&path_key(&path))
-            .map(|entry| entry.current.clone())
-            .unwrap_or_default();
-        let mut present = count_keys(&all);
-        let before = all.len();
-        for problem in problems {
-            match present.get_mut(&problem_key(&problem)) {
-                Some(count) if *count > 0 => *count -= 1,
-                _ => all.push(problem),
-            }
-        }
-        if all.len() > before {
-            self.publish(path, all, before_first_edit);
-        }
+    /// Records the answer to a request for the problems of `path` at `edit`, which
+    /// replaces the previous answer. Published problems that no answer contained,
+    /// such as those of a project check, are kept.
+    pub(crate) fn answer(
+        &mut self,
+        path: &Path,
+        problems: Vec<Problem>,
+        edit: u64,
+        before_first_edit: bool,
+    ) {
+        let entry = self.files.entry(path_key(path)).or_default();
+        let mut previous = count_keys(&entry.answered);
+        let published = std::mem::take(&mut entry.published);
+        entry.published = published
+            .into_iter()
+            .filter(|problem| !take_one(&mut previous, problem))
+            .collect();
+        entry.answered = problems;
+        entry.answered_at_edit = edit;
+        entry.merge(before_first_edit);
+    }
+
+    /// Forgets a file that no longer exists or may no longer be read.
+    pub(crate) fn forget(&mut self, path: &Path) {
+        self.files.remove(&path_key(path));
     }
 
     /// Returns `true` if `path` has problems that no report has contained yet.
@@ -79,6 +119,13 @@ impl ProblemTracker {
         self.files
             .get(&path_key(path))
             .is_some_and(|entry| entry.has_baseline)
+    }
+
+    /// Returns `true` if every file in `problems` has an earlier state.
+    pub(crate) fn have_baseline(&self, problems: &[Problem]) -> bool {
+        problems
+            .iter()
+            .all(|problem| self.has_baseline(&problem.path))
     }
 
     /// Returns problems in `current` that are not in `known`, filtered by `min`
@@ -364,6 +411,7 @@ mod tests {
                 Some("E0308"),
                 "mismatched",
             )],
+            0,
             true,
         );
         tracker.publish(
@@ -375,6 +423,7 @@ mod tests {
                 Some("E0308"),
                 "mismatched",
             )],
+            0,
             false,
         );
         let new = tracker.take_new(Some(&file), Severity::Warning, true);
@@ -409,8 +458,8 @@ mod tests {
             Some("E0308"),
             "mismatched",
         );
-        tracker.publish(file.clone(), vec![p1.clone()], true);
-        tracker.publish(file.clone(), vec![p1, p2], false);
+        tracker.publish(file.clone(), vec![p1.clone()], 0, true);
+        tracker.publish(file.clone(), vec![p1, p2], 0, false);
         let new = tracker.take_new(Some(&file), Severity::Warning, true);
         assert_eq!(new.len(), 1);
         assert_eq!(new[0].line, 20);
@@ -420,7 +469,7 @@ mod tests {
     fn late_problem_is_reported_by_the_next_take() {
         let mut tracker = ProblemTracker::default();
         let file = PathBuf::from("/ws/src/lib.rs");
-        tracker.publish(file.clone(), vec![], true);
+        tracker.publish(file.clone(), vec![], 0, true);
         // First take happens before the late publish arrives (unconfirmed).
         let first = tracker.take_new(Some(&file), Severity::Warning, false);
         assert!(first.is_empty());
@@ -435,6 +484,7 @@ mod tests {
                 Some("E0308"),
                 "late",
             )],
+            0,
             false,
         );
         let second = tracker.take_new(Some(&file), Severity::Warning, true);
@@ -447,15 +497,15 @@ mod tests {
         let mut tracker = ProblemTracker::default();
         let file = PathBuf::from("/ws/src/lib.rs");
         let old = prob("/ws/src/lib.rs", 3, Severity::Error, Some("E0308"), "old");
-        tracker.publish(file.clone(), vec![old.clone()], true);
+        tracker.publish(file.clone(), vec![old.clone()], 0, true);
 
         // Early stage temporarily omits `old`, and check times out (confirmed = false).
-        tracker.publish(file.clone(), vec![], false);
+        tracker.publish(file.clone(), vec![], 0, false);
         let first = tracker.take_new(Some(&file), Severity::Warning, false);
         assert!(first.is_empty());
 
         // Next stage brings `old` back.
-        tracker.publish(file.clone(), vec![old], false);
+        tracker.publish(file.clone(), vec![old], 0, false);
         let second = tracker.take_new(Some(&file), Severity::Warning, true);
         assert!(
             second.is_empty(),
@@ -468,15 +518,15 @@ mod tests {
         let mut tracker = ProblemTracker::default();
         let file = PathBuf::from("/ws/src/lib.rs");
         let p = prob("/ws/src/lib.rs", 3, Severity::Error, Some("E0308"), "boom");
-        tracker.publish(file.clone(), vec![p.clone()], true);
+        tracker.publish(file.clone(), vec![p.clone()], 0, true);
 
         // Fixed and confirmed.
-        tracker.publish(file.clone(), vec![], false);
+        tracker.publish(file.clone(), vec![], 0, false);
         let first = tracker.take_new(Some(&file), Severity::Warning, true);
         assert!(first.is_empty());
 
         // Re-introduced.
-        tracker.publish(file.clone(), vec![p], false);
+        tracker.publish(file.clone(), vec![p], 0, false);
         let second = tracker.take_new(Some(&file), Severity::Warning, true);
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].message, "boom");

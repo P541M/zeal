@@ -576,6 +576,7 @@ impl EngineShared {
             () = scope.cancel.cancelled() => return None,
             reps = lsp.unreported_errors(&scope.workspace_root, wait) => reps,
         };
+        let compared = reports.iter().all(|report| report.compared);
         let rendered: Vec<String> = reports
             .into_iter()
             .filter(|r| !r.new.is_empty())
@@ -584,10 +585,13 @@ impl EngineShared {
         if rendered.is_empty() {
             return None;
         }
-        Some(format!(
-            "The language server reports errors that your last edits introduced. Fix them, then finish.\n\n{}",
-            rendered.join("\n\n")
-        ))
+        // Without an earlier state, the agent must not "fix" errors of the user.
+        let request = if compared {
+            "The language server reports errors that your last edits introduced. Fix them, then finish."
+        } else {
+            "The language server reports errors. It has no earlier state of some of these files, so errors may have existed before your edits. Fix only those that your edits caused, then finish."
+        };
+        Some(format!("{request}\n\n{}", rendered.join("\n\n")))
     }
 
     /// Persists and broadcasts `event`. A storage failure is logged, not returned,

@@ -50,20 +50,47 @@ pub(crate) fn rust_analyzer_options(run_project_code: bool, root: &Path) -> (Val
     }
 }
 
-/// Returns the first repository file between `root` and its enclosing Git root
-/// (or only `root` if no Git root exists) that could make Rust tools run a program.
+/// Returns the first file that could make Rust tools run a program chosen by the
+/// repository. Cargo and rustup look in the directory of the workspace and in all of
+/// its parents, also above a Git root.
 pub(crate) fn static_blocker(root: &Path) -> Option<String> {
-    let dirs = dirs_up_to_git_root(root);
+    static_blocker_with(root, &user_cargo_dirs())
+}
 
-    for dir in &dirs {
-        for rel in [
-            ".cargo/config.toml",
-            ".cargo/config",
-            "rust-analyzer.toml",
-            ".rust-analyzer.toml",
-        ] {
+/// Cargo's directories of the user: `CARGO_HOME` and its default.
+fn user_cargo_dirs() -> Vec<PathBuf> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(home.map(|home| Path::new(&home).join(".cargo")))
+        .filter(|dir| dir.is_absolute())
+        .collect()
+}
+
+fn static_blocker_with(root: &Path, user_cargo_dirs: &[PathBuf]) -> Option<String> {
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    let exists = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    let real_root = real(root).unwrap_or_else(|| root.to_path_buf());
+    let (inside, outside): (Vec<PathBuf>, Vec<PathBuf>) = user_cargo_dirs
+        .iter()
+        .filter_map(|dir| real(dir))
+        .partition(|dir| dir.starts_with(&real_root));
+
+    for dir in root.ancestors() {
+        let cargo_dir = dir.join(".cargo");
+        let is_users_own = real(&cargo_dir).is_some_and(|dir| outside.contains(&dir));
+        let cargo_files: &[&str] = if is_users_own {
+            &[]
+        } else {
+            &[".cargo/config.toml", ".cargo/config"]
+        };
+        for rel in cargo_files
+            .iter()
+            .chain(&["rust-analyzer.toml", ".rust-analyzer.toml"])
+        {
             let candidate = dir.join(rel);
-            if std::fs::symlink_metadata(&candidate).is_ok() {
+            if exists(&candidate) {
                 return Some(display_blocker(root, &candidate, rel));
             }
         }
@@ -76,7 +103,43 @@ pub(crate) fn static_blocker(root: &Path) -> Option<String> {
         }
     }
 
-    None
+    // The user's directory is trusted, but not if the repository provides it.
+    for dir in inside {
+        for name in ["config.toml", "config"] {
+            let candidate = dir.join(name);
+            if exists(&candidate) {
+                return Some(display_blocker(root, &candidate, name));
+            }
+        }
+    }
+
+    redirected_manifest(root, &real_root)
+}
+
+/// Returns why the manifest in `root` makes cargo work in a directory that is
+/// neither `root` nor one of its parents, where other settings would apply.
+fn redirected_manifest(root: &Path, real_root: &Path) -> Option<String> {
+    let manifest = root.join("Cargo.toml");
+    if std::fs::symlink_metadata(&manifest).is_err() {
+        return None;
+    }
+    let target = std::fs::canonicalize(&manifest).ok();
+    if target.as_deref().and_then(Path::parent) != Some(real_root) {
+        return Some("Cargo.toml, a link to another directory".to_string());
+    }
+    // Fail closed: cargo might understand what cannot be read here.
+    let value = std::fs::read_to_string(&manifest)
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok());
+    let Some(value) = value else {
+        return Some("Cargo.toml, which cannot be read".to_string());
+    };
+    let workspace = value.get("package")?.get("workspace")?;
+    let is_checked = workspace
+        .as_str()
+        .and_then(|dir| std::fs::canonicalize(root.join(dir)).ok())
+        .is_some_and(|dir| real_root.starts_with(dir));
+    (!is_checked).then(|| "package.workspace in Cargo.toml".to_string())
 }
 
 /// Returns `true` if writing to `path` can create or change a static-profile
@@ -84,6 +147,15 @@ pub(crate) fn static_blocker(root: &Path) -> Option<String> {
 pub(crate) fn is_blocker_name(path: &Path) -> bool {
     has_blocker_name(path)
         || write_target(path, MAX_LINK_DEPTH).is_none_or(|target| has_blocker_name(&target))
+}
+
+/// Returns `true` if writing to `path` can change a `Cargo.toml`.
+pub(crate) fn is_manifest_name(path: &Path) -> bool {
+    let is_manifest = |path: &Path| {
+        path.file_name()
+            .is_some_and(|name| plain_name(name) == "cargo.toml")
+    };
+    is_manifest(path) || write_target(path, MAX_LINK_DEPTH).is_none_or(|t| is_manifest(&t))
 }
 
 fn has_blocker_name(path: &Path) -> bool {
@@ -125,20 +197,6 @@ fn plain_name(name: &OsStr) -> String {
     }
 }
 
-fn dirs_up_to_git_root(root: &Path) -> Vec<PathBuf> {
-    let mut visited = Vec::new();
-    let mut cur = Some(root);
-    while let Some(dir) = cur {
-        visited.push(dir.to_path_buf());
-        if dir.join(".git").exists() {
-            return visited;
-        }
-        cur = dir.parent();
-    }
-    // No enclosing Git root: check only `root`.
-    vec![root.to_path_buf()]
-}
-
 fn is_blocking_toolchain_file(path: &Path) -> bool {
     if std::fs::symlink_metadata(path).is_err() {
         return false;
@@ -166,7 +224,7 @@ fn display_blocker(root: &Path, candidate: &Path, rel: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_blocker_name, rust_analyzer_options, static_blocker};
+    use super::{is_blocker_name, rust_analyzer_options, static_blocker, static_blocker_with};
     use serde_json::json;
     use std::fs;
     use std::path::Path;
@@ -214,7 +272,43 @@ mod tests {
     }
 
     #[test]
-    fn static_blockers_are_found_up_to_the_git_root() {
+    fn cargo_settings_that_cargo_finds_elsewhere_block() {
+        let base = TempDir::new().expect("tempdir");
+        let root = fs::canonicalize(base.path()).expect("canonical").join("ws");
+        fs::create_dir_all(root.join(".git")).expect("mkdir");
+        let manifest = |text: &str| fs::write(root.join("Cargo.toml"), text).expect("write");
+        manifest("[package]\nname = \"a\"\n");
+        assert_eq!(static_blocker(&root), None);
+
+        // A manifest can move the directory in which cargo looks for its settings.
+        manifest("[package]\nname = \"a\"\nworkspace = \"evil\"\n");
+        assert!(static_blocker(&root).is_some(), "redirected");
+        manifest("[package]\nname = \"a\"\nworkspace = \"..\"\n");
+        assert_eq!(static_blocker(&root), None, "parents are checked");
+        manifest("[package\n");
+        assert!(static_blocker(&root).is_some(), "unreadable");
+        manifest("[package]\nname = \"a\"\n");
+
+        // Settings above a nested repository apply too, except the user's own.
+        let above = base.path().join(".cargo");
+        fs::create_dir(&above).expect("mkdir");
+        fs::write(above.join("config.toml"), "").expect("write");
+        assert!(static_blocker(&root).is_some(), "parent");
+        assert_eq!(
+            static_blocker_with(&root, std::slice::from_ref(&above)),
+            None
+        );
+
+        // The user's own directory inside the workspace holds repository content.
+        fs::remove_dir_all(&above).expect("remove");
+        let inside = root.join("cache");
+        fs::create_dir(&inside).expect("mkdir");
+        fs::write(inside.join("config.toml"), "").expect("write");
+        assert!(static_blocker_with(&root, &[inside]).is_some());
+    }
+
+    #[test]
+    fn static_blockers_are_found_in_every_parent() {
         let base = TempDir::new().expect("tempdir");
         // Layout: base/ (above git root) -> repo/ (.git) -> sub/ -> ws/
         let repo = base.path().join("repo");
@@ -223,8 +317,11 @@ mod tests {
         fs::create_dir_all(repo.join(".git")).expect("git dir");
         fs::create_dir_all(&ws).expect("ws dir");
 
-        // Blocker above the Git root must NOT block.
-        fs::write(base.path().join("rust-analyzer.toml"), "").expect("write above git");
+        // Cargo and rustup do not stop at the Git root.
+        let above = base.path().join("rust-analyzer.toml");
+        fs::write(&above, "").expect("write above git");
+        assert!(static_blocker(&ws).is_some());
+        fs::remove_file(&above).expect("remove above git");
         assert_eq!(static_blocker(&ws), None);
 
         // Each blocker name in the workspace root blocks.

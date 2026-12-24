@@ -22,6 +22,11 @@ const MAX_RETRIES: u32 = 100;
 /// LSP error codes for requests outdated by a change in the server.
 const CONTENT_MODIFIED: i64 = -32801;
 const SERVER_CANCELLED: i64 = -32802;
+/// Limit for the answer to `initialize`.
+const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest final wait for a server that does not report whether it has loaded: if it
+/// publishes only changed results, there is nothing to wait for.
+const FINAL_WAIT_WITHOUT_STATUS: Duration = Duration::from_secs(3);
 const INITIALIZE_ID: i64 = 1;
 const SHUTDOWN_ID: i64 = 2;
 const FIRST_REQUEST_ID: i64 = 3;
@@ -48,6 +53,10 @@ struct DocState {
     /// problems are its earlier state. `None` if it had unreported problems then.
     opened_at_edit: Option<u64>,
     confirmed: bool,
+    /// Results for the latest version were published.
+    published: bool,
+    /// The request for the latest version failed, so a publish has to confirm it.
+    request_failed: bool,
     /// Cancelled requests repeated for the latest version.
     retries: u32,
 }
@@ -131,7 +140,9 @@ impl SharedState {
                 answer.pointer("/error/code").and_then(Value::as_i64),
                 Some(CONTENT_MODIFIED | SERVER_CANCELLED)
             );
-            if !cancelled || doc.confirmed || doc.retries >= MAX_RETRIES {
+            if !cancelled || doc.retries >= MAX_RETRIES {
+                doc.request_failed = true;
+                doc.confirmed |= doc.published;
                 return None;
             }
             doc.retries += 1;
@@ -143,7 +154,8 @@ impl SharedState {
         if let Some(path) = uri_to_file_path(&doc.uri) {
             let problems = parse_problems(&path, result.get("items"));
             let is_earlier_state = doc.opened_at_edit == Some(self.edits);
-            self.tracker.add(path, problems, is_earlier_state);
+            self.tracker
+                .answer(&path, problems, self.edits, is_earlier_state);
         }
         None
     }
@@ -163,15 +175,7 @@ impl SharedState {
     fn handle_server_status(&mut self, loaded: bool, tx: &mpsc::UnboundedSender<Value>) {
         let was_loaded = self.loaded.replace(loaded);
         if loaded && was_loaded != Some(true) {
-            if let Some(options) = self.options_after_load.take() {
-                // Servers fetch the new options with `workspace/configuration`.
-                self.configuration = options.clone();
-                let _ = tx.send(json!({
-                    "jsonrpc": "2.0",
-                    "method": "workspace/didChangeConfiguration",
-                    "params": { "settings": options }
-                }));
-            }
+            self.switch_options(tx);
             let waiting: Vec<String> = self
                 .docs
                 .iter()
@@ -181,6 +185,19 @@ impl SharedState {
             for key in waiting {
                 self.request_results(&key, tx);
             }
+        }
+    }
+
+    /// Sends the options for the time after the load, once.
+    fn switch_options(&mut self, tx: &mpsc::UnboundedSender<Value>) {
+        if let Some(options) = self.options_after_load.take() {
+            // Servers fetch the new options with `workspace/configuration`.
+            self.configuration = options.clone();
+            let _ = tx.send(json!({
+                "jsonrpc": "2.0",
+                "method": "workspace/didChangeConfiguration",
+                "params": { "settings": options }
+            }));
         }
     }
 
@@ -290,8 +307,23 @@ impl LspClient {
         let accept = setup.accept;
         let reader_task = tokio::spawn(async move {
             let mut buf_reader = BufReader::new(reader);
+            let initialize_deadline = Instant::now() + INITIALIZE_TIMEOUT;
             loop {
-                match read_message(&mut buf_reader).await {
+                let next = read_message(&mut buf_reader);
+                let initialized = reader_state.lock().is_ok_and(|guard| guard.initialized);
+                let next = if initialized {
+                    next.await
+                } else if let Ok(next) = tokio::time::timeout_at(initialize_deadline, next).await {
+                    next
+                } else {
+                    mark_closed(
+                        &reader_state,
+                        &reader_watch,
+                        "no answer to 'initialize'".to_string(),
+                    );
+                    break;
+                };
+                match next {
                     Ok(Some(msg)) => {
                         handle_incoming(
                             msg,
@@ -362,10 +394,14 @@ impl LspClient {
             first_edit_version: None,
             opened_at_edit,
             confirmed: false,
+            published: false,
+            request_failed: false,
             retries: 0,
         });
         doc.text = text;
         doc.confirmed = false;
+        doc.published = false;
+        doc.request_failed = false;
         doc.retries = 0;
 
         if !state.initialized {
@@ -413,6 +449,30 @@ impl LspClient {
                 "method": "textDocument/didClose",
                 "params": { "textDocument": { "uri": uri } }
             }));
+        }
+    }
+
+    /// Closes a file that no longer exists or may no longer be read, and forgets
+    /// its problems.
+    pub(crate) fn forget(&self, path: &Path) {
+        self.close(path);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.tracker.forget(path);
+        }
+    }
+
+    /// Returns `true` until the options for the time after the load are sent.
+    pub(crate) fn has_load_options(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|guard| guard.options_after_load.is_some())
+    }
+
+    /// Sends the options for the time after the load although the server has not
+    /// reported that it has loaded.
+    pub(crate) fn end_load_options(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.switch_options(&self.tx);
         }
     }
 
@@ -490,10 +550,12 @@ impl LspClient {
             };
         };
 
-        let compared = guard.tracker.has_baseline(path);
+        let has_baseline = guard.tracker.has_baseline(path);
         let new = guard
             .tracker
             .take_new(Some(path), Severity::Warning, confirmed);
+        // `take_new` counts a confirmed check of `path` as an earlier state.
+        let compared = has_baseline && guard.tracker.have_baseline(&new);
         let status = if let Some(reason) = closed_reason {
             if confirmed {
                 LspStatus::Confirmed
@@ -517,11 +579,11 @@ impl LspClient {
     /// Waits up to `wait` for all edited documents to confirm and settle, then
     /// returns any newly introduced errors that have not yet been reported.
     pub(crate) async fn unreported_errors(&self, wait: Duration) -> Option<LspReport> {
-        let deadline = Instant::now() + wait;
+        let start = Instant::now();
         let mut rx = self.watch_rx.clone();
 
         let all_confirmed = loop {
-            let (is_closed, all_conf, last_publish) = match self.state.lock() {
+            let (is_closed, all_conf, last_publish, has_status) = match self.state.lock() {
                 Ok(guard) => {
                     let all_conf = guard.running_checks.is_empty()
                         && guard
@@ -529,10 +591,17 @@ impl LspClient {
                             .values()
                             .filter(|d| d.first_edit_version.is_some())
                             .all(|d| d.confirmed);
-                    (guard.closed, all_conf, guard.last_publish_at)
+                    let has_status = !guard.initialized || guard.loaded.is_some();
+                    (guard.closed, all_conf, guard.last_publish_at, has_status)
                 }
                 Err(_) => return None,
             };
+            let deadline = start
+                + if has_status {
+                    wait
+                } else {
+                    wait.min(FINAL_WAIT_WITHOUT_STATUS)
+                };
 
             if is_closed {
                 break all_conf;
@@ -582,8 +651,8 @@ impl LspClient {
         Some(LspReport {
             server: self.server.clone(),
             status,
+            compared: guard.tracker.have_baseline(&new),
             new,
-            compared: true,
         })
     }
 
@@ -826,17 +895,26 @@ fn handle_publish_diagnostics(
                         .first_edit_version
                         .is_some_and(|edit| version < Some(edit))
                 {
-                    state.tracker.publish(path, problems, true);
+                    state.tracker.publish(path, problems, state.edits, true);
                 }
                 return;
             }
-            // Results that arrive while the server loads may be incomplete.
-            if doc.sent_open && version.is_none_or(|v| v == doc.version) {
-                doc.confirmed = state.loaded != Some(false);
+            // Results that arrive while the server loads may be incomplete, and so
+            // may the first of several stages: an expected answer confirms instead.
+            if doc.sent_open
+                && version.is_none_or(|v| v == doc.version)
+                && state.loaded != Some(false)
+            {
+                doc.published = true;
+                let answer_expected =
+                    state.answers_requests && state.loaded.is_some() && !doc.request_failed;
+                doc.confirmed |= !answer_expected;
             }
         }
         state.last_publish_at = Some(Instant::now());
-        state.tracker.publish(path, problems, is_earlier_state);
+        state
+            .tracker
+            .publish(path, problems, state.edits, is_earlier_state);
     }
     notify_watch(watch_tx);
 }
@@ -1373,9 +1451,13 @@ mod tests {
         }
 
         async fn answer_request(&mut self) {
+            self.answer_request_with(json!([])).await;
+        }
+
+        async fn answer_request_with(&mut self, items: Value) {
             let msg = self.expect("textDocument/diagnostic").await;
             self.send(json!({"jsonrpc": "2.0", "id": msg["id"],
-                "result": {"kind": "full", "items": []}}))
+                "result": {"kind": "full", "items": items}}))
                 .await;
         }
 
@@ -1509,6 +1591,132 @@ mod tests {
             peer.answer_request().await;
         });
         assert_eq!(report.new.len(), 1, "{report:?}");
+    }
+
+    /// Lets the server answer an edit of `file` with `items`.
+    async fn edit_answered_with(
+        client: &LspClient,
+        peer: &mut Peer,
+        file: &Path,
+        items: Value,
+    ) -> crate::lsp::LspReport {
+        client.sync(file, "// edit".into(), true);
+        let (report, ()) = tokio::join!(client.check(file, WAIT), async {
+            read_next(&mut peer.reader).await; // didOpen or didChange
+            peer.expect("textDocument/didSave").await;
+            peer.answer_request_with(items).await;
+        });
+        assert_eq!(report.status, LspStatus::Confirmed);
+        report
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_replaces_the_previous_one() {
+        let (client, mut peer, src) = Peer::connect("zeal-lsp-test-replace").await;
+        peer.loaded(true).await;
+        let file = src.join("lib.rs");
+        let broken = json!([err_diag(0, "E0308", "boom")]);
+        // The error may also be published, but the fix is only in the answer.
+        for published in [false, true] {
+            let report = edit_answered_with(&client, &mut peer, &file, broken.clone()).await;
+            assert_eq!(report.new.len(), 1, "published before: {published}");
+            peer.publish(&file, 100, broken.clone()).await;
+            settle().await;
+            let report = edit_answered_with(&client, &mut peer, &file, json!([])).await;
+            assert_eq!(report.new, Vec::new());
+        }
+        let report = edit_answered_with(&client, &mut peer, &file, broken).await;
+        assert_eq!(report.new.len(), 1, "broken again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_stage_publish_confirms_nothing_while_a_request_is_open() {
+        let (client, mut peer, src) = Peer::connect("zeal-lsp-test-stage").await;
+        peer.loaded(true).await;
+        let file = src.join("lib.rs");
+        client.sync(&file, "// 1".into(), true);
+        let (report, ()) = tokio::join!(client.check(&file, WAIT), async {
+            peer.expect("textDocument/didOpen").await;
+            peer.expect("textDocument/didSave").await;
+            peer.publish(&file, 1, json!([])).await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            peer.answer_request_with(json!([err_diag(0, "E0308", "boom")]))
+                .await;
+            // A stage that arrives late does not hide the answer.
+            peer.publish(&file, 1, json!([])).await;
+        });
+        assert_eq!(report.status, LspStatus::Confirmed);
+        assert_eq!(report.new.len(), 1, "{report:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_publish_confirms_when_the_request_fails() {
+        let (client, mut peer, src) = Peer::connect("zeal-lsp-test-failed").await;
+        peer.loaded(true).await;
+        let file = src.join("lib.rs");
+        client.sync(&file, "// 1".into(), true);
+        let (report, ()) = tokio::join!(client.check(&file, WAIT), async {
+            peer.expect("textDocument/didOpen").await;
+            peer.expect("textDocument/didSave").await;
+            peer.publish(&file, 1, json!([])).await;
+            let msg = peer.expect("textDocument/diagnostic").await;
+            peer.send(json!({"jsonrpc": "2.0", "id": msg["id"],
+                "error": {"code": -32603, "message": "internal error"}}))
+                .await;
+        });
+        assert_eq!(report.status, LspStatus::Confirmed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn errors_without_an_earlier_state_are_marked() {
+        let (client, mut peer, src) = Peer::connect("zeal-lsp-test-marked").await;
+        peer.loaded(false).await;
+        let (a, b) = (src.join("a.rs"), src.join("b.rs"));
+        client.sync(&a, "// 1".into(), false);
+        client.sync(&b, "// 1".into(), false);
+        client.sync(&a, "// 2".into(), true);
+        for _ in 0..4 {
+            read_next(&mut peer.reader).await;
+        }
+        peer.loaded(true).await;
+        let (report, ()) = tokio::join!(client.unreported_errors(WAIT), async {
+            for _ in 0..2 {
+                peer.answer_request_with(json!([err_diag(0, "E0308", "old?")]))
+                    .await;
+            }
+        });
+        let report = report.expect("report");
+        assert_eq!(report.new.len(), 2);
+        assert!(!report.compared);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_final_wait_is_short_without_a_load_status() {
+        let (client, mut peer, src) = Peer::connect("zeal-lsp-test-short").await;
+        settle().await;
+        client.sync(&src.join("lib.rs"), "// 1".into(), true);
+        peer.expect("textDocument/didOpen").await;
+        let start = tokio::time::Instant::now();
+        let wait = Duration::from_secs(15);
+        assert!(client.unreported_errors(wait).await.is_none());
+        assert!(start.elapsed() <= Duration::from_secs(3));
+
+        peer.loaded(false).await;
+        let start = tokio::time::Instant::now();
+        assert!(client.unreported_errors(wait).await.is_none());
+        assert_eq!(start.elapsed(), wait);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_never_answers_initialize_is_closed() {
+        let (client_read, _writer) = tokio::io::duplex(65_536);
+        let (_reader, client_write) = tokio::io::duplex(65_536);
+        let root = std::env::temp_dir().join("zeal-lsp-test-mute");
+        let client = LspClient::start(client_read, client_write, test_setup(root));
+        let reason = tokio::time::timeout(Duration::from_secs(60), client.closed())
+            .await
+            .expect("closed");
+        assert!(reason.contains("initialize"), "{reason}");
     }
 
     #[tokio::test(start_paused = true)]

@@ -358,3 +358,36 @@ async fn symbol_index_works_in_an_untrusted_workspace() {
     assert!(results[0].contains("untrusted_visible"), "{}", results[0]);
     assert!(results[0].contains("src/lib.rs"), "{}", results[0]);
 }
+
+#[tokio::test]
+async fn a_long_outline_is_cut_and_says_so() {
+    let dir = TempDir::new().expect("dir");
+    let ws = dir.path().join("ws");
+    let source: String = (0..400).map(|i| format!("pub fn f{i}() {{}}\n")).collect();
+    write_ws_file(&ws, "src/lib.rs", &source);
+    let session = NativeSession::start(
+        dir,
+        ZealConfig::default(),
+        RepoMapConfig::default(),
+        AutonomyMode::Plan,
+        vec![
+            vec![
+                LlmStreamEvent::ToolUseComplete {
+                    id: "t1".into(),
+                    name: "ast_outline".into(),
+                    input: json!({ "path": "src/lib.rs" }),
+                },
+                LlmStreamEvent::Done,
+            ],
+            reply("done"),
+        ],
+    )
+    .await;
+
+    session.turn("outline").await;
+
+    let results = session.request_tool_results(1);
+    assert!(results[0].contains("\"f299\""), "{}", results[0]);
+    assert!(!results[0].contains("\"f300\""));
+    assert!(results[0].contains("100 more symbols not shown"));
+}
