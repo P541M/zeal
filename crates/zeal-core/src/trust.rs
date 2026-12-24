@@ -28,6 +28,57 @@ const MAX_WALK_DEPTH: usize = 16;
 /// Maximum total directory entries visited across the entire bundle walk.
 const MAX_VISITED_ENTRIES: usize = 20_000;
 
+/// Holds secrets: a change needs a new review, but the content is not shown.
+const SECRET_AGENT_FILE: &str = ".gemini/.env";
+
+/// Files that the ACP agents Antigravity, Gemini CLI, and OpenCode read from a
+/// repository: they configure servers, hooks, and plugins, which run programs.
+const ACP_AGENT_FILES: &[(&str, &[&str])] = &[
+    (".agent", &["hooks.json", "mcp_config.json"]),
+    (".agents", &["hooks.json", "mcp_config.json"]),
+    (".gemini", &["settings.json", ".env"]),
+    (
+        ".opencode",
+        &["opencode.json", "opencode.jsonc", "package.json"],
+    ),
+];
+
+/// Directories of these agents and which of their files are covered. OpenCode accepts
+/// the singular and the plural form, and Antigravity still reads the older `.agent`.
+const ACP_AGENT_DIRS: &[(&str, FileMatch, &[&str])] = &[
+    (".agent", FileMatch::Any, &["plugins"]),
+    (".agent", FileMatch::MarkdownExt, &["rules", "workflows"]),
+    (".agent", FileMatch::SkillMd, &["skills"]),
+    (".agents", FileMatch::Any, &["plugins"]),
+    (".agents", FileMatch::MarkdownExt, &["rules", "workflows"]),
+    (".agents", FileMatch::SkillMd, &["skills"]),
+    (
+        ".gemini",
+        FileMatch::Any,
+        &["agents", "commands", "extensions", "hooks", "policies"],
+    ),
+    (".gemini", FileMatch::SkillMd, &["skills"]),
+    (
+        ".opencode",
+        FileMatch::Any,
+        &[
+            "agent", "agents", "command", "commands", "mode", "modes", "plugin", "plugins", "tool",
+            "tools",
+        ],
+    ),
+    (".opencode", FileMatch::SkillMd, &["skill", "skills"]),
+];
+
+/// Files that agents look for in the workspace and in every directory above it.
+///
+/// `bunfig.toml` can name scripts that the runtime of OpenCode loads when it starts.
+const FILES_IN_ALL_PARENTS: &[&str] = &[
+    ".mcp.json",
+    "opencode.json",
+    "opencode.jsonc",
+    "bunfig.toml",
+];
+
 /// Prefix of the bundle hash input, so the format can change without collisions.
 const BUNDLE_DOMAIN: &str = "zeal-trust-v3";
 
@@ -387,7 +438,7 @@ fn read_bundle_with_limit(
         }
     }
 
-    // Workspace and enclosing Git repository ancestors for Claude Code and Codex.
+    // Workspace and enclosing Git repository ancestors for the external agents.
     for (depth, dir) in ancestors.iter().take(max_repo_depth + 1) {
         if real_home.as_deref() == Some(dir.as_path()) {
             continue;
@@ -446,21 +497,46 @@ fn read_bundle_with_limit(
             repo_root,
             FileMatch::Any,
         )?;
+
+        for (container, names) in ACP_AGENT_FILES {
+            check_container_dir(dir, container, &format!("{prefix}{container}"), repo_root)?;
+            for name in *names {
+                let rel = Path::new(container).join(name);
+                let label = format!("{prefix}{container}/{name}");
+                if let Some(content) = read_contained_file(dir, &rel, &label, repo_root)? {
+                    collector.push(label, content)?;
+                }
+            }
+        }
+        for (container, matcher, names) in ACP_AGENT_DIRS {
+            for name in *names {
+                walk_contained_dir(
+                    &mut collector,
+                    dir,
+                    &Path::new(container).join(name),
+                    &format!("{prefix}{container}/{name}"),
+                    repo_root,
+                    *matcher,
+                )?;
+            }
+        }
     }
 
-    // `.mcp.json` in the workspace and every parent up to the filesystem root.
+    // Single files in the workspace and every parent up to the filesystem root.
     // Inside the enclosing Git repository, links may point anywhere in `repo_root`;
     // above the Git root, a link must stay in its own directory.
     for (depth, dir) in &ancestors {
         let prefix = "../".repeat(*depth);
-        let label = format!("{prefix}.mcp.json");
         let boundary = if *depth <= max_repo_depth {
             repo_root
         } else {
             dir.as_path()
         };
-        if let Some(content) = read_contained_file(dir, Path::new(".mcp.json"), &label, boundary)? {
-            collector.push(label, content)?;
+        for name in FILES_IN_ALL_PARENTS {
+            let label = format!("{prefix}{name}");
+            if let Some(content) = read_contained_file(dir, Path::new(name), &label, boundary)? {
+                collector.push(label, content)?;
+            }
         }
     }
 
@@ -679,7 +755,11 @@ impl Bundle {
             .iter()
             .map(|(path, content)| ProjectConfigFile {
                 path: path.clone(),
-                content: content.clone(),
+                content: if path.trim_start_matches("../") == SECRET_AGENT_FILE {
+                    "(not shown: this file can hold secrets)".to_string()
+                } else {
+                    content.clone()
+                },
             })
             .collect()
     }

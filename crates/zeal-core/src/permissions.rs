@@ -104,8 +104,22 @@ const fn autonomy_rank(mode: AutonomyMode) -> u8 {
 }
 
 /// Immutable control paths inside a workspace that may never be auto-written.
-const CONTROL_DIR_NAMES: &[&str] = &[".git", ".zeal", ".claude", ".codex", ".agents"];
-const CONTROL_FILE_NAMES: &[&str] = &[".mcp.json"];
+const CONTROL_DIR_NAMES: &[&str] = &[
+    ".git",
+    ".zeal",
+    ".claude",
+    ".codex",
+    ".agent",
+    ".agents",
+    ".gemini",
+    ".opencode",
+];
+const CONTROL_FILE_NAMES: &[&str] = &[
+    ".mcp.json",
+    "opencode.json",
+    "opencode.jsonc",
+    "bunfig.toml",
+];
 
 /// Shell chaining, subshell, and redirection operators that disqualify a command
 /// from prefix-based auto-approval in `AutoWorkspace` mode.
@@ -128,8 +142,13 @@ const SHELL_UNSAFE_ALLOWLIST_TOKENS: &[&str] = &[
     ".aws",
     ".claude",
     ".codex",
+    ".agent",
     ".agents",
+    ".gemini",
+    ".opencode",
     ".mcp.json",
+    "opencode.json",
+    "bunfig.toml",
 ];
 
 /// Authoritative permission broker shared across sessions.

@@ -164,6 +164,8 @@ fn hard_protected_control_and_secret_paths_never_auto_approve() {
         ws.path().join(".zeal").join("config.toml"),
         ws.path().join(".claude").join("settings.json"),
         ws.path().join(".agents").join("policy.toml"),
+        ws.path().join(".agent").join("rules").join("style.md"),
+        ws.path().join("bunfig.toml"),
         ws.path().join(".mcp.json"),
     ];
 
@@ -756,24 +758,35 @@ fn skill_tool_always_asks_with_preapproved_tools_warning_and_ignores_session_gra
 }
 
 #[test]
-fn codex_control_dir_is_protected() {
+fn control_files_of_external_agents_are_protected() {
     let ws = TempDir::new().expect("ws");
     let state = TempDir::new().expect("state");
     let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
-    let req = ToolPermissionRequest {
-        session_id: "s".to_string(),
-        agent_id: None,
-        backend: "native".to_string(),
-        tool_name: "write_file".to_string(),
-        action: ToolActionKind::Edit,
-        target_paths: vec![ws.path().join(".codex").join("config.toml")],
-        command: None,
-        raw_args_json: "{}".to_string(),
-    };
-    assert!(matches!(
-        broker.evaluate(AutonomyMode::Yolo, ws.path(), &req),
-        BrokerVerdict::Ask { ref rule_matched, .. } if rule_matched == "protected_control_path"
-    ));
+    for path in [
+        ".codex/config.toml",
+        ".gemini/settings.json",
+        ".opencode/plugin/demo.ts",
+        "opencode.json",
+        "opencode.jsonc",
+    ] {
+        let req = ToolPermissionRequest {
+            session_id: "s".to_string(),
+            agent_id: None,
+            backend: "native".to_string(),
+            tool_name: "write_file".to_string(),
+            action: ToolActionKind::Edit,
+            target_paths: vec![ws.path().join(path)],
+            command: None,
+            raw_args_json: "{}".to_string(),
+        };
+        assert!(
+            matches!(
+                broker.evaluate(AutonomyMode::Yolo, ws.path(), &req),
+                BrokerVerdict::Ask { ref rule_matched, .. } if rule_matched == "protected_control_path"
+            ),
+            "{path}"
+        );
+    }
 }
 
 #[test]

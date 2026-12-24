@@ -12,7 +12,7 @@ use zeal_core::{BackendRegistry, CoreEngine, EventStore, InProcessClient, ZealCo
 use zeal_daemon::{DaemonClient, DaemonServer};
 use zeal_llm::{KeyringSecretStore, SecretStore, SecretString};
 use zeal_protocol::{
-    AutonomyMode, BackendKind, ClientCommand, ClientKind, DiffLineKind, FileDiffStatus,
+    AutonomyMode, BackendKind, ClientCommand, ClientKind, DiffLineKind, FileDiff, FileDiffStatus,
     LlmProviderKind, ServerEvent, WorkspaceRef, WorkspaceTrustState,
 };
 use zeal_tui::{ClientConnection, TrustReview, TuiLaunchOptions, escape_untrusted, run_tui};
@@ -1022,6 +1022,62 @@ impl AcpServerHandler for ZealAcpHandler {
     }
 }
 
+/// Renders a worktree diff. Paths, lines, and hunk IDs come from the repository, so
+/// characters that could control the terminal or hide a change are made visible.
+fn render_diff(files: &[FileDiff]) -> String {
+    let mut out = String::new();
+    for file in files {
+        let tag = match file.status {
+            FileDiffStatus::Added => "A",
+            FileDiffStatus::Modified => "M",
+            FileDiffStatus::Deleted => "D",
+        };
+        out.push_str(&format!("[{tag}] {}\n", escape_untrusted(&file.path)));
+        for hunk in &file.hunks {
+            out.push_str(&format!(
+                "@@ -{},{} +{},{} @@ ({})\n",
+                hunk.old_start,
+                hunk.old_lines,
+                hunk.new_start,
+                hunk.new_lines,
+                escape_untrusted(&hunk.id)
+            ));
+            for line in &hunk.lines {
+                let prefix = match line.kind {
+                    DiffLineKind::Context => " ",
+                    DiffLineKind::Add => "+",
+                    DiffLineKind::Remove => "-",
+                };
+                out.push_str(&format!("{prefix}{}\n", escape_untrusted(&line.content)));
+            }
+        }
+    }
+    out
+}
+
+/// Finds the hunks to merge, or all if `wanted` is empty. IDs are compared as
+/// `render_diff` shows them, so an ID can be copied from the output.
+fn select_hunks(files: &[FileDiff], wanted: &[String]) -> Result<Vec<String>> {
+    let ids: Vec<&String> = files
+        .iter()
+        .flat_map(|file| file.hunks.iter().map(|hunk| &hunk.id))
+        .collect();
+    if wanted.is_empty() {
+        return Ok(ids.into_iter().cloned().collect());
+    }
+    let mut selected = Vec::new();
+    for want in wanted {
+        let shown = escape_untrusted(want);
+        let mut matching = ids.iter().filter(|id| escape_untrusted(id) == shown);
+        match (matching.next(), matching.next()) {
+            (Some(id), None) => selected.push((*id).clone()),
+            (None, _) => bail!("unknown hunk '{shown}'"),
+            (Some(_), Some(_)) => bail!("hunk '{shown}' is ambiguous"),
+        }
+    }
+    Ok(selected)
+}
+
 async fn run_worktree_cmd(
     mut conn: ClientConnection,
     session: Option<String>,
@@ -1036,13 +1092,13 @@ async fn run_worktree_cmd(
                 match conn.recv_event().await? {
                     Some(env) => match env.event {
                         ServerEvent::WorktreeStatusChanged { worktree } => {
-                            println!("id: {}", worktree.id);
-                            println!("branch: {}", worktree.branch);
-                            println!("path: {}", worktree.path);
+                            println!("id: {}", escape_untrusted(&worktree.id));
+                            println!("branch: {}", escape_untrusted(&worktree.branch));
+                            println!("path: {}", escape_untrusted(&worktree.path));
                             return Ok(());
                         }
                         ServerEvent::CommandRejected { reason } => {
-                            bail!("command rejected: {reason}");
+                            bail!("command rejected: {}", escape_untrusted(&reason));
                         }
                         _ => {}
                     },
@@ -1061,13 +1117,17 @@ async fn run_worktree_cmd(
                             for wt in worktrees {
                                 println!(
                                     "{}\t{:?}\t{}\tchanged={}\t{}",
-                                    wt.id, wt.status, wt.branch, wt.changed_files, wt.path
+                                    escape_untrusted(&wt.id),
+                                    wt.status,
+                                    escape_untrusted(&wt.branch),
+                                    wt.changed_files,
+                                    escape_untrusted(&wt.path)
                                 );
                             }
                             return Ok(());
                         }
                         ServerEvent::CommandRejected { reason } => {
-                            bail!("command rejected: {reason}");
+                            bail!("command rejected: {}", escape_untrusted(&reason));
                         }
                         _ => {}
                     },
@@ -1082,36 +1142,11 @@ async fn run_worktree_cmd(
                 match conn.recv_event().await? {
                     Some(env) => match env.event {
                         ServerEvent::DiffUpdated { files, .. } => {
-                            for file in files {
-                                let tag = match file.status {
-                                    FileDiffStatus::Added => "A",
-                                    FileDiffStatus::Modified => "M",
-                                    FileDiffStatus::Deleted => "D",
-                                };
-                                println!("[{tag}] {}", file.path);
-                                for hunk in file.hunks {
-                                    println!(
-                                        "@@ -{},{} +{},{} @@ ({})",
-                                        hunk.old_start,
-                                        hunk.old_lines,
-                                        hunk.new_start,
-                                        hunk.new_lines,
-                                        hunk.id
-                                    );
-                                    for line in hunk.lines {
-                                        let prefix = match line.kind {
-                                            DiffLineKind::Context => " ",
-                                            DiffLineKind::Add => "+",
-                                            DiffLineKind::Remove => "-",
-                                        };
-                                        println!("{prefix}{}", line.content);
-                                    }
-                                }
-                            }
+                            print!("{}", render_diff(&files));
                             return Ok(());
                         }
                         ServerEvent::CommandRejected { reason } => {
-                            bail!("command rejected: {reason}");
+                            bail!("command rejected: {}", escape_untrusted(&reason));
                         }
                         _ => {}
                     },
@@ -1120,30 +1155,23 @@ async fn run_worktree_cmd(
             }
         }
         WorktreeAction::Merge { worktree_id, hunks } => {
-            let selected_hunk_ids = if hunks.is_empty() {
-                conn.send_command(ClientCommand::GetWorktreeDiff {
-                    worktree_id: worktree_id.clone(),
-                })
-                .await?;
-                loop {
-                    match conn.recv_event().await? {
-                        Some(env) => match env.event {
-                            ServerEvent::DiffUpdated { files, .. } => {
-                                break files
-                                    .into_iter()
-                                    .flat_map(|f| f.hunks.into_iter().map(|h| h.id))
-                                    .collect();
-                            }
-                            ServerEvent::CommandRejected { reason } => {
-                                bail!("command rejected: {reason}");
-                            }
-                            _ => {}
-                        },
-                        None => bail!("connection closed before diff arrived"),
-                    }
+            conn.send_command(ClientCommand::GetWorktreeDiff {
+                worktree_id: worktree_id.clone(),
+            })
+            .await?;
+            let selected_hunk_ids = loop {
+                match conn.recv_event().await? {
+                    Some(env) => match env.event {
+                        ServerEvent::DiffUpdated { files, .. } => {
+                            break select_hunks(&files, &hunks)?;
+                        }
+                        ServerEvent::CommandRejected { reason } => {
+                            bail!("command rejected: {}", escape_untrusted(&reason));
+                        }
+                        _ => {}
+                    },
+                    None => bail!("connection closed before diff arrived"),
                 }
-            } else {
-                hunks
             };
             conn.send_command(ClientCommand::ApplyWorktreeHunks {
                 worktree_id,
@@ -1160,12 +1188,12 @@ async fn run_worktree_cmd(
                         } => {
                             println!(
                                 "merged {applied_hunks} hunk(s) across {}",
-                                applied_files.join(", ")
+                                escape_untrusted(&applied_files.join(", "))
                             );
                             return Ok(());
                         }
                         ServerEvent::CommandRejected { reason } => {
-                            bail!("command rejected: {reason}");
+                            bail!("command rejected: {}", escape_untrusted(&reason));
                         }
                         _ => {}
                     },
@@ -1180,11 +1208,15 @@ async fn run_worktree_cmd(
                 match conn.recv_event().await? {
                     Some(env) => match env.event {
                         ServerEvent::WorktreeStatusChanged { worktree } => {
-                            println!("removed {} ({:?})", worktree.id, worktree.status);
+                            println!(
+                                "removed {} ({:?})",
+                                escape_untrusted(&worktree.id),
+                                worktree.status
+                            );
                             return Ok(());
                         }
                         ServerEvent::CommandRejected { reason } => {
-                            bail!("command rejected: {reason}");
+                            bail!("command rejected: {}", escape_untrusted(&reason));
                         }
                         _ => {}
                     },
@@ -1284,5 +1316,60 @@ async fn main() -> Result<()> {
             .await?;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeal_protocol::{DiffHunk, DiffLine};
+
+    fn file(path: &str, hunk_id: &str, content: &str) -> FileDiff {
+        FileDiff {
+            path: path.to_string(),
+            status: FileDiffStatus::Modified,
+            hunks: vec![DiffHunk {
+                id: hunk_id.to_string(),
+                old_start: 1,
+                old_lines: 0,
+                new_start: 1,
+                new_lines: 1,
+                lines: vec![DiffLine {
+                    kind: DiffLineKind::Add,
+                    content: content.to_string(),
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn a_diff_cannot_control_the_terminal_or_hide_text() {
+        let files = [file(
+            "a\u{202e}b.txt",
+            "a\u{202e}b.txt#0:1",
+            "x\u{1b}]0;title\u{7}y\u{1b}[2K",
+        )];
+        assert_eq!(
+            render_diff(&files),
+            "[M] a\\u{202e}b.txt\n@@ -1,0 +1,1 @@ (a\\u{202e}b.txt#0:1)\n\
+             +x\\u{1b}]0;title\\u{7}y\\u{1b}[2K\n"
+        );
+    }
+
+    #[test]
+    fn hunks_are_selected_by_the_id_that_was_shown() {
+        let files = [file("a", "\u{202e}a#0", ""), file("b", "b#0", "")];
+        let select = |ids: &[&str]| {
+            let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+            select_hunks(&files, &ids)
+        };
+        assert_eq!(select(&[]).expect("all"), ["\u{202e}a#0", "b#0"]);
+        assert_eq!(select(&["\\u{202e}a#0"]).expect("shown"), ["\u{202e}a#0"]);
+        assert_eq!(select(&["b#0"]).expect("plain"), ["b#0"]);
+        assert!(select(&["c#0"]).is_err());
+
+        // A second file whose real name is what the first one is shown as.
+        let files = [file("a", "\u{202e}a#0", ""), file("b", "\\u{202e}a#0", "")];
+        assert!(select_hunks(&files, &["\\u{202e}a#0".to_string()]).is_err());
     }
 }

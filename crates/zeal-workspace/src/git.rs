@@ -1,6 +1,7 @@
 //! Isolated invocations of the system `git` executable.
 
 use crate::WorkspaceError;
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -26,14 +27,65 @@ impl GitBinary {
         &self.path
     }
 
-    /// Runs a git command against a normal repository directory with `GIT_*` / `ZEAL_*`
-    /// variables scrubbed, repository hooks disabled, and interactive prompts off.
+    /// Runs git in a repository of the user, whose settings are not trusted: programs
+    /// that they name, such as hooks and filters, never run.
     pub(crate) fn run_in_repo<I, S>(&self, cwd: &Path, args: I) -> Result<Vec<u8>, WorkspaceError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        self.run_in_repo_and(cwd, None, args)
+    }
+
+    /// Like [`Self::run_in_repo`], for a command that also works in `other`, a worktree
+    /// that can have settings of its own.
+    pub(crate) fn run_in_repo_and<I, S>(
+        &self,
+        cwd: &Path,
+        other: Option<&Path>,
+        args: I,
+    ) -> Result<Vec<u8>, WorkspaceError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().into()).collect();
+        let can_run_programs = args
+            .first()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                matches!(name, "branch" | "diff" | "reset" | "status" | "worktree")
+            });
+        let mut overrides = BTreeMap::new();
+        if can_run_programs {
+            for dir in std::iter::once(cwd).chain(other) {
+                overrides.extend(self.program_overrides(dir)?);
+            }
+        }
+        self.run_isolated(cwd, &args, &overrides)
+    }
+
+    /// Settings that switch off the hooks and filters which the settings for `dir` name.
+    fn program_overrides(
+        &self,
+        dir: &Path,
+    ) -> Result<BTreeMap<String, &'static str>, WorkspaceError> {
+        let args = ["config", "--list", "--show-scope", "--name-only", "-z"].map(OsString::from);
+        let out = self.run_isolated(dir, &args, &BTreeMap::new())?;
+        // A name that cannot be switched off exactly must not be overlooked.
+        let text = String::from_utf8(out).map_err(|_| WorkspaceError::Git {
+            command: "config".to_string(),
+            detail: "the repository has a setting that is not valid UTF-8".to_string(),
+        })?;
+        Ok(overrides_for(&text))
+    }
+
+    fn run_isolated(
+        &self,
+        cwd: &Path,
+        args: &[OsString],
+        overrides: &BTreeMap<String, &str>,
+    ) -> Result<Vec<u8>, WorkspaceError> {
         let name = args
             .first()
             .map(|a| a.to_string_lossy().into_owned())
@@ -48,7 +100,19 @@ impl GitBinary {
         cmd.env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
+            // In a partial clone, git fetches missing objects from an address in the
+            // settings, which can name a program. No protocol has the name "none".
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "none")
+            // A path that starts with a colon would be a pattern otherwise.
+            .env("GIT_LITERAL_PATHSPECS", "1")
             .env("LC_ALL", "C");
+        // Passed as variables because a name with `=` is ambiguous after `-c`.
+        cmd.env("GIT_CONFIG_COUNT", overrides.len().to_string());
+        for (index, (key, value)) in overrides.iter().enumerate() {
+            cmd.env(format!("GIT_CONFIG_KEY_{index}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{index}"), value);
+        }
         let hooks_null = if cfg!(windows) { "NUL" } else { "/dev/null" };
         for setting in [
             "core.longpaths=true",
@@ -58,7 +122,7 @@ impl GitBinary {
         ] {
             cmd.arg("-c").arg(setting);
         }
-        cmd.args(&args)
+        cmd.args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -77,6 +141,38 @@ impl GitBinary {
         }
         Ok(output.stdout)
     }
+}
+
+/// Overrides for the output of `git config --list --show-scope --name-only -z`.
+///
+/// This includes those of the user: a filter such as Git LFS reads further settings from
+/// the repository, which can name programs. Filtered files therefore appear as stored.
+fn overrides_for(listing: &str) -> BTreeMap<String, &'static str> {
+    let mut fields = listing.split('\0');
+    let mut overrides = BTreeMap::new();
+    while let (Some(_scope), Some(key)) = (fields.next(), fields.next()) {
+        // `section.name.variable`; the name can contain dots.
+        let Some((section, rest)) = key.split_once('.') else {
+            continue;
+        };
+        let Some((name, _)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        let values: &[(&str, &'static str)] = match section {
+            "hook" => &[("enabled", "false")],
+            "filter" => &[
+                ("clean", ""),
+                ("smudge", ""),
+                ("process", ""),
+                ("required", "false"),
+            ],
+            _ => &[],
+        };
+        for (variable, value) in values {
+            overrides.insert(format!("{section}.{name}.{variable}"), *value);
+        }
+    }
+    overrides
 }
 
 /// Locates `git`, either at the absolute path `configured` or on `PATH`.
@@ -570,6 +666,31 @@ mod tests {
             Some((2, 39))
         );
         assert_eq!(parse_version("nonsense"), None);
+    }
+
+    #[test]
+    fn hooks_and_filters_of_all_scopes_are_switched_off() {
+        let listing = "global\0filter.lfs.process\0global\0hook.mine.command\0\
+                       local\0filter.a.b=c.clean\0worktree\0hook.x.y.event\0\
+                       local\0hook.jobs\0local\0core.bare\0";
+        let overrides = overrides_for(listing);
+        let keys: Vec<&str> = overrides.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "filter.a.b=c.clean",
+                "filter.a.b=c.process",
+                "filter.a.b=c.required",
+                "filter.a.b=c.smudge",
+                "filter.lfs.clean",
+                "filter.lfs.process",
+                "filter.lfs.required",
+                "filter.lfs.smudge",
+                "hook.mine.enabled",
+                "hook.x.y.enabled",
+            ]
+        );
+        assert_eq!(overrides["hook.x.y.enabled"], "false");
     }
 
     #[test]

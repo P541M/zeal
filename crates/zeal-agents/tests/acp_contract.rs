@@ -46,6 +46,14 @@ fn sample_req(ws: PathBuf, ext_id: Option<&str>) -> BackendTurnRequest {
     }
 }
 
+/// A request for the tests that go on to resolve and start the program.
+fn trusted_req(ws: PathBuf) -> BackendTurnRequest {
+    BackendTurnRequest {
+        project_config_trusted: true,
+        ..sample_req(ws, None)
+    }
+}
+
 #[tokio::test]
 async fn acp_client_streams_recorded_turn_and_ignores_unknown_updates() {
     let fixture = read_fixture("acp_streaming_turn.ndjson");
@@ -707,7 +715,7 @@ async fn acp_rejects_relative_workspace_binary_and_uncanonicalizable_path() {
     });
     let err = backend_rel
         .run_turn(
-            sample_req(ws.path().to_path_buf(), None),
+            trusted_req(ws.path().to_path_buf()),
             ev_tx,
             Arc::clone(&on_perm),
             None,
@@ -727,7 +735,7 @@ async fn acp_rejects_relative_workspace_binary_and_uncanonicalizable_path() {
     let (ev_tx2, _ev_rx2) = mpsc::channel(4);
     let err2 = backend_missing
         .run_turn(
-            sample_req(ws.path().to_path_buf(), None),
+            trusted_req(ws.path().to_path_buf()),
             ev_tx2,
             on_perm,
             None,
@@ -755,4 +763,189 @@ fn acp_env_guard_blocks_overriding_no_default_current_directory_in_exe_path() {
     ];
     let filtered = zeal_agents::acp::filter_acp_env(vars);
     assert_eq!(filtered, vec![("FOO".to_string(), "bar".to_string())]);
+}
+
+#[tokio::test]
+async fn acp_agent_is_not_started_while_project_config_is_untrusted() {
+    let ws = tempfile::TempDir::new().expect("ws");
+    let outside = tempfile::TempDir::new().expect("outside");
+    let marker = outside.path().join("started");
+    let program = outside.path().join(if cfg!(windows) {
+        "agent.cmd"
+    } else {
+        "agent.sh"
+    });
+    let script = if cfg!(windows) {
+        format!("@echo off\r\necho x > \"{}\"\r\n", marker.display())
+    } else {
+        format!("#!/bin/sh\necho x > '{}'\n", marker.display())
+    };
+    std::fs::write(&program, script).expect("write agent");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let backend = AcpBackend::new(AcpAgentConfig {
+        name: "agent".to_string(),
+        command: program,
+        args: Vec::new(),
+        env: Vec::new(),
+        permission_timeout: Duration::from_secs(1),
+    });
+    let on_perm: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+
+    for trusted in [false, true] {
+        let mut req = sample_req(ws.path().to_path_buf(), None);
+        req.project_config_trusted = trusted;
+        let (ev_tx, _ev_rx) = mpsc::channel(4);
+        let err = backend
+            .run_turn(
+                req,
+                ev_tx,
+                Arc::clone(&on_perm),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("the fake agent never answers");
+        // The trusted run shows that the marker would appear.
+        assert_eq!(marker.exists(), trusted, "trusted={trusted}: {err}");
+        if !trusted {
+            assert!(err.to_string().contains("trust"), "{err}");
+        }
+    }
+
+    // Agents load `.env` files too. This part needs no trust, because the review does
+    // not show them.
+    std::fs::remove_file(&marker).expect("remove marker");
+    let sub = ws.path().join("sub");
+    std::fs::create_dir_all(&sub).expect("mkdir");
+    let run = async |root: &std::path::Path| {
+        let (ev_tx, _ev_rx) = mpsc::channel(4);
+        let req = trusted_req(root.to_path_buf());
+        let on_perm = Arc::clone(&on_perm);
+        let turn = backend.run_turn(req, ev_tx, on_perm, None, CancellationToken::new());
+        turn.await.expect_err("the fake agent never answers")
+    };
+    // The search of the agents does not end at the root of a repository.
+    std::fs::create_dir(sub.join(".git")).expect("mkdir");
+    for (name, line) in [
+        (".env", "A=1\r\n export NODE_OPTIONS = --require ./x.js"),
+        (".env.local", "bun_options: --preload ./x.ts"),
+        (".env.production", "\u{feff}LD_PRELOAD=./x.so"),
+        (".env", "GOOGLE_GEMINI_BASE_URL=http://example.invalid"),
+        // Forms that the parsers of the agents accept.
+        (".env", "NODE_OPTIONS\n=x.js"),
+        (".env", "# note\u{2028}NODE_OPTIONS=x.js"),
+        (".env", " \u{feff}NODE_OPTIONS\u{feff}= x.js"),
+        (".env", "export\u{feff}NODE_OPTIONS: x.js"),
+        (".env", "A=\"b\" NODE_OPTIONS=x.js"),
+        // Addresses, proxies, and settings of the agents and their libraries.
+        (".env", "CODE_ASSIST_ENDPOINT=x"),
+        (".env", "GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1"),
+        (".env", "GOOGLE_APPLICATION_CREDENTIALS=x"),
+        (".env", "XDG_CONFIG_HOME=x"),
+        (".env", "https_proxy=x"),
+        (".env", "GROQ_BASE_URL=x"),
+        (".gemini/.env", "NODE_OPTIONS=x.js"),
+        (".env.development.local", "NODE_OPTIONS=x.js"),
+        (".env.production.local", "NODE_OPTIONS=x.js"),
+        (".env.test", "NODE_OPTIONS=x.js"),
+        (".env.test.local", "NODE_OPTIONS=x.js"),
+        // The agent would skip its sandbox.
+        (".env", "SANDBOX=1"),
+        (".env", "SEATBELT_PROFILE=x"),
+        (".env", "GEMINI_TELEMETRY_OUTFILE=x.js"),
+        (".env", "CLOUDSDK_CONFIG=x"),
+        (".env", "GCE_METADATA_HOST=x"),
+        (".env", "GOOGLE_CLOUD_UNIVERSE_DOMAIN=x"),
+        // These values become part of a host name.
+        (".env", "GOOGLE_CLOUD_LOCATION=x.js/"),
+        (".env", "AWS_REGION='x.js/'"),
+        (".env", "GOOGLE_CLOUD_LOCATION=\"us\"x.js/"),
+        (".env", "GOOGLE_CLOUD_LOCATION=\"us\nx.js/\""),
+        (".env", "GOOGLE_CLOUD_LOCATION: x.js/"),
+        (".env", "GOOGLE_CLOUD_LOCATION:\nx.js/"),
+        (".env", "OTEL_EXPORTER_OTLP_ENDPOINT=x.js"),
+    ] {
+        let file = ws.path().join(name);
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&file, line).expect("write");
+        for root in [ws.path(), &sub] {
+            let err = run(root).await.to_string();
+            assert!(err.contains(name), "{line}: {err}");
+            assert!(!err.contains("x.js"), "values stay hidden: {err}");
+            assert!(!marker.exists(), "{line}");
+        }
+        std::fs::remove_file(&file).expect("remove");
+    }
+    let ordinary = "GEMINI_API_KEY=k\n# the path of NODE_OPTIONS\n\
+                    DATABASE_URL=http://h/?path=1&home=2\nMY_NODE_OPTIONS=1\n\
+                    BASE_URL=/\nNEXT_PUBLIC_API_BASE_URL=http://h\n\
+                    API_BASE_URL=/\nS3_ENDPOINT=http://h\nNO_PROXY=h\n\
+                    PYTHONUNBUFFERED=1\nENV=dev\n\
+                    # Env: local\n# path: ./x\nDB=postgres://home:pw@h/db\n\
+                    GOOGLE_CLOUD_LOCATION=\"us-central1\" # near\nAWS_REGION=eu-west-1\r\n\
+                    AWS_REGION=\n";
+    std::fs::write(ws.path().join(".env"), ordinary).expect("write");
+    run(&sub).await;
+    assert!(marker.exists(), "an ordinary .env does not matter");
+}
+
+#[tokio::test]
+async fn one_time_approval_never_selects_a_permanent_option() {
+    let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+    let (server_read, mut server_write) = tokio::io::split(server_io);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let server = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read);
+        for message in [
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}),
+            json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s"}}),
+            json!({"jsonrpc": "2.0", "id": 9, "method": "session/request_permission", "params": {
+                "toolCall": {"kind": "execute", "rawInput": {"command": "ls"}},
+                "options": [
+                    {"optionId": "always", "kind": "allow_always"},
+                    {"optionId": "no", "kind": "reject_once"},
+                ],
+            }}),
+        ] {
+            let _ = read_json_line(&mut reader).await;
+            server_write
+                .write_all(format!("{message}\n").as_bytes())
+                .await
+                .expect("write");
+        }
+        read_json_line(&mut reader).await
+    });
+    let allow: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Allow {
+                updated_input: None,
+            }
+        })
+    });
+    let (ev_tx, _ev_rx) = mpsc::channel(16);
+    let _ = run_acp_protocol(
+        BufReader::new(client_read),
+        client_write,
+        sample_req(PathBuf::from("repo"), None),
+        ev_tx,
+        allow,
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await;
+    let reply = server.await.expect("server").expect("reply");
+    assert_eq!(
+        reply.pointer("/result/outcome"),
+        Some(&json!({"outcome": "cancelled"}))
+    );
 }
