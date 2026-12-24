@@ -1,13 +1,17 @@
 //! Pure state reducer and ratatui renderer for the Zeal TUI.
 
 use crate::markdown::render_markdown_lines;
+use crate::trust_view::TrustReview;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use std::cell::Cell;
-use zeal_protocol::{AutonomyMode, BackendKind, EventEnvelope, ServerEvent, SessionSummary};
+use zeal_protocol::{
+    AutonomyMode, BackendKind, ClientCommand, EventEnvelope, ServerEvent, SessionSummary,
+    WorkspaceRef, WorkspaceTrustState,
+};
 
 /// Transport mode displayed in the TUI status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +41,9 @@ pub enum ActiveModal {
     },
     ModelMode {
         selected: usize,
+    },
+    Trust {
+        scroll: usize,
     },
 }
 
@@ -124,6 +131,19 @@ pub struct TuiApp {
     pending_approval: Option<PendingApproval>,
     sessions: Vec<SessionSummary>,
     active_modal: ActiveModal,
+    /// Commands that follow from received events, sent by the event loop.
+    outbox: Vec<ClientCommand>,
+    /// History is being replayed; only live events may trigger commands.
+    replaying: bool,
+    trust: Option<TrustReview>,
+    /// Review the user closed without trusting. It does not open by itself again.
+    dismissed_trust: Option<TrustReview>,
+    /// The user asked for the review, so it opens whatever the state is.
+    trust_requested: bool,
+    /// The last line of the review has been on screen. Set while rendering.
+    trust_fully_shown: Cell<bool>,
+    /// Largest useful scroll offset of the review. Set while rendering.
+    trust_max_scroll: Cell<usize>,
     input: String,
     /// Distance in wrapped display lines from the bottom of the transcript.
     /// Stored in a [`Cell`] so `render(&self, frame)` clamps it cleanly against
@@ -152,6 +172,13 @@ impl TuiApp {
             pending_approval: None,
             sessions: Vec::new(),
             active_modal: ActiveModal::None,
+            outbox: Vec::new(),
+            replaying: true,
+            trust: None,
+            dismissed_trust: None,
+            trust_requested: false,
+            trust_fully_shown: Cell::new(false),
+            trust_max_scroll: Cell::new(0),
             input: String::new(),
             scroll_from_bottom: Cell::new(0),
         }
@@ -202,6 +229,13 @@ impl TuiApp {
     /// Clears transcript entries and pending state before switching sessions.
     pub fn reset_for_session(&mut self, session_id: Option<String>) {
         self.session_id = session_id;
+        self.trust = None;
+        self.clear_transcript();
+    }
+
+    /// Drops everything that a replay from the start of the session rebuilds.
+    fn clear_transcript(&mut self) {
+        self.replaying = true;
         self.agent_state = "idle".to_string();
         self.rate_limit_notice = None;
         self.items.clear();
@@ -209,7 +243,78 @@ impl TuiApp {
         self.streaming_thinking = false;
         self.tool_tree_expanded = true;
         self.pending_approval = None;
+        self.input_tokens = 0;
+        self.output_tokens = 0;
         self.scroll_from_bottom.set(0);
+    }
+
+    /// Takes the commands that received events made necessary.
+    pub fn take_commands(&mut self) -> Vec<ClientCommand> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    /// Asks for the current trust status and opens the review when it arrives.
+    pub fn request_trust_review(&mut self) {
+        self.trust_requested = true;
+        self.query_trust();
+    }
+
+    fn query_trust(&mut self) {
+        if let Some(session_id) = self.session_id.clone() {
+            self.outbox.push(ClientCommand::GetWorkspaceTrust {
+                workspace: WorkspaceRef::Session { session_id },
+            });
+        }
+    }
+
+    /// Command that trusts exactly the content under review. `None` until all of it
+    /// has been on screen, or if there is nothing to trust.
+    #[must_use]
+    pub fn grant_command(&self) -> Option<ClientCommand> {
+        if !self.trust_fully_shown.get() {
+            return None;
+        }
+        Some(ClientCommand::TrustWorkspace {
+            workspace: WorkspaceRef::Session {
+                session_id: self.session_id.clone()?,
+            },
+            bundle_sha256: self.trust.as_ref()?.grantable_sha256()?.to_string(),
+        })
+    }
+
+    /// Closes the review; the workspace stays as it is.
+    pub fn dismiss_trust_review(&mut self) {
+        self.dismissed_trust = self.trust.clone();
+        self.close_modal();
+    }
+
+    /// Handles the reply to a trust command, which is sent to this client only.
+    fn apply_trust_status(&mut self, review: TrustReview) {
+        let restricted = review.state.is_restricted();
+        let was_restricted = self.trust.as_ref().is_some_and(|t| t.state.is_restricted());
+        let requested = std::mem::take(&mut self.trust_requested);
+        let dismissed = self.dismissed_trust.as_ref() == Some(&review);
+        let state = review.state;
+        if self.trust.as_ref() != Some(&review) {
+            // Reading the old content does not count for the new one.
+            self.trust_fully_shown.set(false);
+        }
+        self.trust = Some(review);
+
+        if requested && state == WorkspaceTrustState::NotRequired {
+            self.push_system("this workspace has no project configuration".to_string());
+        } else if requested || (restricted && !dismissed && self.active_modal == ActiveModal::None)
+        {
+            self.trust_fully_shown.set(false);
+            self.active_modal = ActiveModal::Trust { scroll: 0 };
+        } else if was_restricted && !restricted {
+            if matches!(self.active_modal, ActiveModal::Trust { .. }) {
+                self.close_modal();
+            }
+            self.push_system(
+                "project configuration trusted; it applies from the next turn".to_string(),
+            );
+        }
     }
 
     /// Opens the `Ctrl+B` Sessions overlay modal.
@@ -234,6 +339,7 @@ impl TuiApp {
             ActiveModal::Sessions { selected } | ActiveModal::ModelMode { selected } => {
                 *selected = selected.saturating_sub(1);
             }
+            ActiveModal::Trust { scroll } => *scroll = scroll.saturating_sub(1),
         }
     }
 
@@ -249,6 +355,9 @@ impl TuiApp {
             ActiveModal::ModelMode { selected } => {
                 let max_idx = MODEL_MODE_OPTIONS.len().saturating_sub(1);
                 *selected = (*selected + 1).min(max_idx);
+            }
+            ActiveModal::Trust { scroll } => {
+                *scroll = (*scroll + 1).min(self.trust_max_scroll.get());
             }
         }
     }
@@ -281,6 +390,10 @@ impl TuiApp {
 
         match envelope.event {
             ServerEvent::SessionCreated { session_id, .. } => {
+                if self.session_id.as_deref() == Some(session_id.as_str()) {
+                    // First event of every history: what was shown so far is repeated.
+                    self.clear_transcript();
+                }
                 self.session_id = Some(session_id);
             }
             ServerEvent::SessionUpdated {
@@ -307,7 +420,10 @@ impl TuiApp {
                     *selected = (*selected).min(self.sessions.len());
                 }
             }
-            ServerEvent::ReplayComplete { .. } => {}
+            ServerEvent::ReplayComplete { .. } => {
+                self.replaying = false;
+                self.query_trust();
+            }
             ServerEvent::UserMessage { content } => {
                 self.streaming_assistant = false;
                 self.streaming_thinking = false;
@@ -464,11 +580,29 @@ impl TuiApp {
                 )));
                 self.scroll_from_bottom.set(0);
             }
-            ServerEvent::WorkspaceTrustStatus { state, .. } => {
-                if state.is_restricted() {
+            ServerEvent::WorkspaceTrustStatus {
+                workspace_root,
+                state,
+                bundle_sha256,
+                files,
+                notices,
+            } => {
+                // Replies carry no session; the event of a restricted turn does.
+                if envelope.session_id.is_empty() {
+                    self.apply_trust_status(TrustReview {
+                        workspace_root,
+                        state,
+                        bundle_sha256,
+                        files,
+                        notices,
+                    });
+                } else if state.is_restricted() {
                     self.push_system(format!(
                         "project configuration is not trusted ({state:?}); running read-only"
                     ));
+                    if !self.replaying {
+                        self.query_trust();
+                    }
                 }
             }
             ServerEvent::CheckpointCreated { .. } | ServerEvent::CheckpointList { .. } => {}
@@ -615,8 +749,13 @@ impl TuiApp {
             .as_deref()
             .map(|n| format!(" | {n}"))
             .unwrap_or_default();
+        let trust_suffix = if self.trust.as_ref().is_some_and(|t| t.state.is_restricted()) {
+            " | READ-ONLY: untrusted config (Ctrl+T)"
+        } else {
+            ""
+        };
         let status_text = format!(
-            "Zeal | {} | {} | {:?} | {} | {} | tok:{}/{}{limit_suffix}",
+            "Zeal | {} | {} | {:?} | {} | {} | tok:{}/{}{limit_suffix}{trust_suffix}",
             self.mode.as_str(),
             backend_label,
             self.autonomy_mode,
@@ -697,7 +836,7 @@ impl TuiApp {
         }
         let input_widget = Paragraph::new(composer_text).block(
             Block::default().borders(Borders::ALL).title(
-                "Prompt (Enter: send | Alt+Enter: newline | Ctrl+O: tools | Ctrl+B: sessions | Ctrl+P: mode | Ctrl+C: detach)",
+                "Prompt (Enter: send | Alt+Enter: newline | Ctrl+O: tools | Ctrl+B: sessions | Ctrl+P: mode | Ctrl+T: trust | Ctrl+C: detach)",
             ),
         );
         frame.render_widget(input_widget, chunks[3]);
@@ -738,6 +877,7 @@ impl TuiApp {
             ActiveModal::ModelMode { selected } => {
                 self.render_model_mode_modal(frame, selected);
             }
+            ActiveModal::Trust { scroll } => self.render_trust_modal(frame, scroll),
         }
     }
 
@@ -913,6 +1053,37 @@ impl TuiApp {
         frame.render_widget(modal, area);
     }
 
+    fn render_trust_modal(&self, frame: &mut Frame, scroll: usize) {
+        let Some(review) = &self.trust else { return };
+        let area = centered_rect(90, 80, frame.area());
+        frame.render_widget(Clear, area);
+
+        let width = usize::from(area.width.saturating_sub(2));
+        let height = usize::from(area.height.saturating_sub(2));
+        let lines = review.lines(width);
+        let max_scroll = lines.len().saturating_sub(height);
+        self.trust_max_scroll.set(max_scroll);
+        let scroll = scroll.min(max_scroll);
+        if scroll == max_scroll && height > 0 {
+            self.trust_fully_shown.set(true);
+        }
+        let visible: Vec<Line<'_>> = lines.into_iter().skip(scroll).take(height).collect();
+        let action = match review.grantable_sha256() {
+            None => "",
+            Some(_) if self.trust_fully_shown.get() => " | Ctrl+Y: trust",
+            Some(_) => " | read to the end to trust",
+        };
+        let modal = Paragraph::new(visible).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow))
+                .title(format!(
+                    "Workspace Trust (Up/Down: scroll{action} | Esc: close)"
+                )),
+        );
+        frame.render_widget(modal, area);
+    }
+
     fn render_model_mode_modal(&self, frame: &mut Frame, selected: usize) {
         let area = centered_rect(65, 50, frame.area());
         frame.render_widget(Clear, area);
@@ -1032,7 +1203,7 @@ mod tests {
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use zeal_protocol::ServerEvent;
+    use zeal_protocol::{ProjectConfigFile, ServerEvent};
 
     fn render_to_string(app: &TuiApp, width: u16, height: u16) -> String {
         let backend = TestBackend::new(width, height);
@@ -1432,5 +1603,122 @@ mod tests {
             first_line.contains("LIMIT"),
             "status bar missing rate limit notice:\n{first_line}"
         );
+    }
+
+    fn live(event: ServerEvent) -> EventEnvelope {
+        EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event,
+        }
+    }
+
+    /// A reply sent to this client only.
+    fn direct(event: ServerEvent) -> EventEnvelope {
+        EventEnvelope {
+            session_id: String::new(),
+            seq: 0,
+            event,
+        }
+    }
+
+    fn trust_status(state: WorkspaceTrustState, content: &str) -> ServerEvent {
+        ServerEvent::WorkspaceTrustStatus {
+            workspace_root: "/repo".to_string(),
+            state,
+            bundle_sha256: Some("ab".repeat(32)),
+            files: vec![ProjectConfigFile {
+                path: ".zeal/hooks.toml".to_string(),
+                content: content.to_string(),
+            }],
+            notices: Vec::new(),
+        }
+    }
+
+    fn attached_app() -> TuiApp {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        app.apply_event(live(ServerEvent::ReplayComplete {
+            session_id: "s1".to_string(),
+            last_seq: 1,
+        }));
+        let query = ClientCommand::GetWorkspaceTrust {
+            workspace: WorkspaceRef::Session {
+                session_id: "s1".to_string(),
+            },
+        };
+        assert_eq!(app.take_commands(), [query]);
+        app
+    }
+
+    #[test]
+    fn untrusted_config_opens_a_review_that_can_be_granted_once_read() {
+        let mut app = attached_app();
+        let long = format!("{}last = 1", "x = 1\n".repeat(100));
+        app.apply_event(direct(trust_status(WorkspaceTrustState::Untrusted, &long)));
+        assert_eq!(app.active_modal(), &ActiveModal::Trust { scroll: 0 });
+        let rendered = render_to_string(&app, 100, 30);
+        assert!(rendered.contains(".zeal/hooks.toml"), "{rendered}");
+        assert!(rendered.contains("READ-ONLY"), "{rendered}");
+        assert_eq!(app.grant_command(), None, "the end was not shown yet");
+
+        for _ in 0..200 {
+            app.modal_move_down();
+        }
+        assert!(render_to_string(&app, 100, 30).contains("last = 1"));
+        assert_eq!(
+            app.grant_command(),
+            Some(ClientCommand::TrustWorkspace {
+                workspace: WorkspaceRef::Session {
+                    session_id: "s1".to_string()
+                },
+                bundle_sha256: "ab".repeat(32),
+            })
+        );
+
+        app.apply_event(direct(trust_status(WorkspaceTrustState::Trusted, &long)));
+        assert_eq!(app.active_modal(), &ActiveModal::None);
+        assert!(!render_to_string(&app, 100, 30).contains("READ-ONLY"));
+    }
+
+    #[test]
+    fn dismissed_review_reopens_only_for_other_content_or_on_request() {
+        let mut app = attached_app();
+        let status = |content: &str| direct(trust_status(WorkspaceTrustState::Untrusted, content));
+        app.apply_event(status("a = 1"));
+        app.dismiss_trust_review();
+        app.apply_event(status("a = 1"));
+        assert_eq!(app.active_modal(), &ActiveModal::None);
+
+        app.request_trust_review();
+        app.apply_event(status("a = 1"));
+        assert_eq!(app.active_modal(), &ActiveModal::Trust { scroll: 0 });
+        app.dismiss_trust_review();
+
+        app.apply_event(status("a = 2"));
+        assert_eq!(app.active_modal(), &ActiveModal::Trust { scroll: 0 });
+        render_to_string(&app, 100, 30);
+        assert!(app.grant_command().is_some());
+        app.apply_event(status("a = 3"));
+        assert_eq!(app.grant_command(), None, "new content was not shown yet");
+    }
+
+    #[test]
+    fn only_live_restricted_turns_query_trust() {
+        let restricted = || {
+            live(ServerEvent::WorkspaceTrustStatus {
+                workspace_root: "/repo".to_string(),
+                state: WorkspaceTrustState::Changed,
+                bundle_sha256: None,
+                files: Vec::new(),
+                notices: Vec::new(),
+            })
+        };
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        app.apply_event(restricted());
+        assert!(app.take_commands().is_empty());
+
+        let mut app = attached_app();
+        app.apply_event(restricted());
+        assert_eq!(app.take_commands().len(), 1);
     }
 }
