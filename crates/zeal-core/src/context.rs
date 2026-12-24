@@ -196,9 +196,6 @@ pub fn build_conversation(events: &[EventEnvelope], turn_seq: u64, prompt: &str)
             ServerEvent::VerificationFailed {
                 feedback: content, ..
             } => {
-                if env.seq > turn_seq {
-                    continue;
-                }
                 push_user_text(&mut messages, &mut assistant_buf, content);
             }
             ServerEvent::TokenDelta { text } => {
@@ -346,14 +343,12 @@ pub struct CompactionPlan {
     pub transcript: String,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct FinishedTurn {
-    start_seq: u64,
-    end_seq: u64,
-    tokens: u64,
-}
-
 /// Plans compaction of finished turns strictly before `turn_seq`.
+///
+/// Messages are handled in the order of their sequence numbers, so every user message
+/// below `turn_seq` belongs to a turn that has ended, also if it was cancelled or failed.
+/// The cut lies directly before a user message. A reply that was written after a later
+/// message had been queued lies behind the cut and stays in the conversation.
 ///
 /// Returns `None` if no finished turn can be covered.
 #[must_use]
@@ -377,87 +372,31 @@ pub fn plan_compaction(
         None => (None, 0),
     };
 
-    // Pair user messages with TurnCompleted events in FIFO order.
-    let user_seqs: Vec<u64> = events
+    let starts: Vec<u64> = events
         .iter()
-        .filter_map(|e| matches!(e.event, ServerEvent::UserMessage { .. }).then_some(e.seq))
+        .filter(|env| env.seq > prev_through_seq && env.seq < turn_seq)
+        .filter(|env| matches!(env.event, ServerEvent::UserMessage { .. }))
+        .map(|env| env.seq)
         .collect();
-    let completed_seqs: Vec<u64> = events
-        .iter()
-        .filter_map(|e| matches!(e.event, ServerEvent::TurnCompleted).then_some(e.seq))
-        .collect();
-
-    // Never cover any unfinished user message (e.g. queued while an earlier turn ran).
-    let first_unfinished_user_seq = user_seqs.get(completed_seqs.len()).copied();
-    let effective_bound = match first_unfinished_user_seq {
-        Some(u) => turn_seq.min(u),
-        None => turn_seq,
-    };
-
-    // Collect finished turns after `prev_through_seq` whose start and completion are
-    // both strictly below `effective_bound`.
-    let mut finished_turns: Vec<FinishedTurn> = Vec::new();
-    for (idx, &start_seq) in user_seqs.iter().enumerate() {
-        let Some(&end_seq) = completed_seqs.get(idx) else {
-            break;
-        };
-        if start_seq <= prev_through_seq {
-            continue;
-        }
-        if start_seq >= effective_bound || end_seq >= effective_bound {
-            break;
-        }
-        let next_start = user_seqs
-            .get(idx + 1)
-            .copied()
-            .unwrap_or(effective_bound)
-            .min(effective_bound);
-        let turn_end = end_seq.max(start_seq);
-        let tokens = estimate_turn_tokens(events, start_seq, next_start);
-        finished_turns.push(FinishedTurn {
-            start_seq,
-            end_seq: turn_end,
-            tokens,
-        });
-    }
-
-    if finished_turns.is_empty() {
-        return None;
-    }
 
     // Keep up to `keep_turns` newest finished turns while they fit in `max_kept_tokens`.
-    let mut kept = 0usize;
-    let mut kept_tokens = 0u64;
-    for turn in finished_turns.iter().rev() {
-        if kept >= keep_turns {
+    let mut cut = turn_seq;
+    let mut covered = starts.len();
+    for &start in starts.iter().rev().take(keep_turns) {
+        if estimate_turn_tokens(events, start, turn_seq) > max_kept_tokens {
             break;
         }
-        if kept_tokens.saturating_add(turn.tokens) > max_kept_tokens {
-            break;
-        }
-        kept_tokens = kept_tokens.saturating_add(turn.tokens);
-        kept += 1;
+        cut = start;
+        covered -= 1;
     }
-
-    let cover_count = finished_turns.len().saturating_sub(kept);
-    if cover_count == 0 {
+    if covered == 0 {
         return None;
     }
-
-    // Cut directly before the first kept UserMessage, or at the end of the last covered turn.
-    let through_seq = if let Some(first_kept) = finished_turns.get(cover_count) {
-        events
-            .iter()
-            .rev()
-            .find(|e| e.seq < first_kept.start_seq)
-            .map_or(finished_turns[cover_count - 1].end_seq, |e| e.seq)
-    } else {
-        finished_turns[cover_count - 1].end_seq
-    };
-
-    if through_seq <= prev_through_seq || through_seq >= effective_bound {
-        return None;
-    }
+    let through_seq = events
+        .iter()
+        .map(|env| env.seq)
+        .filter(|seq| *seq > prev_through_seq && *seq < cut)
+        .max()?;
 
     let transcript = build_transcript(
         events,

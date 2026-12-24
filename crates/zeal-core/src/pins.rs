@@ -16,6 +16,7 @@ const MAX_PINS: usize = 20;
 const MAX_PIN_TEXT_CHARS: usize = 4_000;
 const MAX_PIN_FILE_BYTES: usize = 24_000;
 const MAX_TOTAL_PIN_BYTES: usize = 64_000;
+const REDACTION_MARGIN_BYTES: usize = 64 * 1024;
 
 /// Validates, normalizes, and redacts a [`PinSource`] before it is persisted.
 pub fn check_pin(root: &Path, source: PinSource, globs: &[String]) -> Result<PinSource, String> {
@@ -162,39 +163,36 @@ fn read_pinned_file(
 
     let cap = MAX_PIN_FILE_BYTES.min(remaining_bytes);
     let file = File::open(&canonical_path).map_err(|e| format!("cannot open '{rel}': {e}"))?;
+    // Read past the limit, so that a secret across the cut is still recognised.
     let mut bytes = Vec::new();
-    file.take((cap as u64).saturating_add(1))
+    file.take((cap + REDACTION_MARGIN_BYTES) as u64)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("cannot read '{rel}': {e}"))?;
+    let read_all = bytes.len() < cap + REDACTION_MARGIN_BYTES;
 
-    if bytes.contains(&0) {
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        // Reading stopped inside a character.
+        Err(err) if !read_all && err.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..err.valid_up_to()]).unwrap_or_default()
+        }
+        Err(_) => return Err(format!("'{rel}' is not a valid UTF-8 text file")),
+    };
+    if text.contains('\0') {
         return Err(format!("'{rel}' is not a valid UTF-8 text file"));
     }
 
-    let truncated = bytes.len() > cap;
-    if truncated {
-        bytes.truncate(cap);
-        // Back off up to 3 bytes if we split a multi-byte UTF-8 character at `cap`.
-        while !bytes.is_empty() && std::str::from_utf8(&bytes).is_err() {
-            bytes.pop();
-        }
-    }
-
-    let text =
-        String::from_utf8(bytes).map_err(|_| format!("'{rel}' is not a valid UTF-8 text file"))?;
-    let redacted = redact_secrets(&text);
-    let used = redacted.len();
-
-    let body = if truncated {
-        let limit_name = if cap < MAX_PIN_FILE_BYTES {
-            format!("total {MAX_TOTAL_PIN_BYTES}-byte pin limit")
-        } else {
-            format!("{MAX_PIN_FILE_BYTES}-byte file limit")
-        };
-        format!("{redacted}\n[truncated: file exceeded {limit_name}]")
+    let limit_name = if cap < MAX_PIN_FILE_BYTES {
+        "total pin limit"
     } else {
-        redacted
+        "file limit"
     };
+    let redacted = redact_secrets(text);
+    let (mut body, used) = fit_bytes(&redacted, cap, limit_name);
+    // Redaction can make the text shorter than the limit although the file is longer.
+    if bytes.len() > cap && redacted.len() <= cap {
+        body.push_str(&format!("\n[truncated: exceeded {limit_name}]"));
+    }
 
     Ok((rel, body, used))
 }

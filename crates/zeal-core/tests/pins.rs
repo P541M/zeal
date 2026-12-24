@@ -347,3 +347,41 @@ fn file_content_and_text_are_redacted() {
     assert!(rendered.contains("trust=\"user\""));
     assert!(rendered.contains("trust=\"data\""));
 }
+
+#[test]
+fn a_secret_across_the_cut_of_a_long_file_is_redacted() {
+    let ws = TempDir::new().expect("ws");
+    let secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz1234567890";
+    let head = "a ".repeat(11_995);
+    std::fs::write(
+        ws.path().join("long.txt"),
+        format!("{head}{secret} {}", "b ".repeat(4_000)),
+    )
+    .expect("write long file");
+    let pins = vec![PinnedItem {
+        id: "pin-long".to_string(),
+        source: PinSource::File {
+            path: "long.txt".to_string(),
+        },
+    }];
+    let rendered = render_pins(ws.path(), &pins, &[]).expect("render");
+    assert!(!rendered.contains("sk-ant"));
+    assert!(rendered.contains("truncated"));
+}
+
+#[test]
+fn a_long_file_with_invalid_text_is_refused() {
+    let ws = TempDir::new().expect("ws");
+    let mut bytes = b"start ".to_vec();
+    bytes.push(0xff);
+    bytes.extend(std::iter::repeat_n(b'a', 30_000));
+    std::fs::write(ws.path().join("bad.txt"), bytes).expect("write");
+    let pins = vec![PinnedItem {
+        id: "pin-bad".to_string(),
+        source: PinSource::File {
+            path: "bad.txt".to_string(),
+        },
+    }];
+    let rendered = render_pins(ws.path(), &pins, &[]).expect("render");
+    assert!(rendered.contains("not a valid UTF-8"), "{rendered}");
+}

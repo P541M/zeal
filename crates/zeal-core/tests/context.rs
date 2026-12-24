@@ -382,12 +382,82 @@ fn plan_never_reaches_the_running_turn() {
     assert!(plan_for_queued.through_seq < 5);
     assert!(!plan_for_queued.transcript.contains("queued during turn 2"));
 
-    // Even if we plan at turn_seq = 8 (e.g. manual /compact before the queued message ran),
-    // the queued message at seq 5 is unfinished, so it must NOT be covered!
+    // The queue runs in order, so by the time a compaction queued at seq 8 starts, the
+    // message at seq 5 has been answered. Its reply lies above the bound and stays live.
+    let mut answered = events;
+    answered.push(token_delta(9, "reply to the queued message"));
+    answered.push(turn_done(10));
     let plan_manual =
-        plan_compaction(&events, 8, 0, 10_000, 100_000).expect("turn 1 should be compactable");
-    assert!(plan_manual.through_seq < 5);
-    assert!(!plan_manual.transcript.contains("queued during turn 2"));
+        plan_compaction(&answered, 8, 0, 10_000, 100_000).expect("both turns are compactable");
+    assert!(plan_manual.through_seq < 8);
+    assert!(!plan_manual.transcript.contains("reply to the queued"));
+    answered.push(compacted(11, plan_manual.through_seq, "SUMMARY"));
+    let conversation = build_conversation(&answered, 12, "next");
+    let all: String = conversation.messages.iter().map(msg_text).collect();
+    assert!(all.contains("queued during turn 2"));
+    assert!(all.contains("reply to the queued message"));
+    assert_well_formed(&conversation.messages);
+}
+
+#[test]
+fn cancelled_and_failed_turns_do_not_hold_back_compaction() {
+    // Turn 1 was cancelled and turn 2 failed, so neither has a `TurnCompleted`.
+    let events = vec![
+        user_msg(1, "turn 1"),
+        token_delta(2, "partial reply 1"),
+        user_msg(3, "turn 2"),
+        env(
+            4,
+            ServerEvent::Error {
+                message: "provider failed".to_string(),
+            },
+        ),
+        user_msg(5, "turn 3"),
+        token_delta(6, "reply 3"),
+        turn_done(7),
+        user_msg(8, "turn 4"),
+        token_delta(9, "reply 4"),
+        turn_done(10),
+        user_msg(11, "turn 5"),
+    ];
+    let plan = plan_compaction(&events, 11, 1, 10_000, 100_000).expect("turns 1 to 3");
+    assert_eq!(plan.through_seq, 7);
+    assert!(plan.transcript.contains("reply 3"));
+    assert!(!plan.transcript.contains("turn 4"));
+}
+
+#[test]
+fn feedback_of_earlier_gate_attempts_stays_in_the_conversation() {
+    let gate = |seq, feedback: &str| {
+        env(
+            seq,
+            ServerEvent::VerificationFailed {
+                hook: "tests".to_string(),
+                attempt: 1,
+                max_attempts: 3,
+                feedback: feedback.to_string(),
+            },
+        )
+    };
+    let events = vec![
+        user_msg(1, "fix it"),
+        token_delta(2, "attempt 1"),
+        gate(3, "first failure"),
+        token_delta(4, "attempt 2"),
+        gate(5, "second failure"),
+    ];
+    let conversation = build_conversation(&events, 1, "second failure");
+    let texts: Vec<String> = conversation.messages.iter().map(msg_text).collect();
+    assert_eq!(
+        texts,
+        [
+            "fix it",
+            "attempt 1",
+            "first failure",
+            "attempt 2",
+            "second failure"
+        ]
+    );
 }
 
 #[test]
