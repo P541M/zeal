@@ -91,6 +91,10 @@ fn wrap_unix_command(cmd: &mut Command, policy: &SandboxPolicy) -> Option<Comman
         if let Some(cwd) = std_cmd.get_current_dir() {
             wrapped.current_dir(cwd);
         }
+        wrapped
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
         wrapped.env_clear();
         for (k, v) in std_cmd.get_envs() {
             if let Some(val) = v {
