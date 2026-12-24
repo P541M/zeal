@@ -136,6 +136,15 @@ impl AgentBackend for AcpBackend {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
         Box::pin(async move {
+            // ACP has no option that keeps an agent from loading project settings,
+            // which can start programs before any permission prompt (D19).
+            if !req.project_config_trusted {
+                return Err(AgentError::SpawnFailed(format!(
+                    "ACP agent '{}' would load the project configuration of this workspace, \
+                     which you have not trusted; review and trust it first",
+                    self.config.name
+                )));
+            }
             let resolved =
                 resolve_cli(&self.config.command, &req.workspace_root).map_err(|err| {
                     AgentError::SpawnFailed(format!(
@@ -550,6 +559,8 @@ fn parse_permission_query(req_id: &Value, params: &Value) -> BackendPermissionQu
     }
 }
 
+/// Selects the option for a reply. An approval is for one call only, so an agent that
+/// offers nothing but a permanent approval gets none.
 fn select_permission_outcome(reply: &BackendPermissionReply, options: &[Value]) -> Value {
     let find_option = |preferred: &[&str]| -> Option<String> {
         for kind in preferred {
@@ -565,7 +576,7 @@ fn select_permission_outcome(reply: &BackendPermissionReply, options: &[Value]) 
     };
 
     let chosen = match reply {
-        BackendPermissionReply::Allow { .. } => find_option(&["allow_once", "allow_always"]),
+        BackendPermissionReply::Allow { .. } => find_option(&["allow_once"]),
         BackendPermissionReply::Deny { .. } => find_option(&["reject_once", "reject_always"]),
     };
 

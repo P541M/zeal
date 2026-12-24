@@ -256,6 +256,19 @@ fn each_external_cli_file_requires_trust_and_detects_edits_and_additions() {
         ".codex/hooks.json",
         ".codex/rules/allow.rules",
         ".mcp.json",
+        ".agents/hooks.json",
+        ".agents/mcp_config.json",
+        ".agents/plugins/demo/plugin.json",
+        ".gemini/settings.json",
+        ".gemini/.env",
+        ".gemini/commands/deploy.toml",
+        ".gemini/extensions/demo/gemini-extension.json",
+        ".opencode/opencode.jsonc",
+        ".opencode/package.json",
+        ".opencode/plugin/demo.ts",
+        ".opencode/tools/demo.ts",
+        "opencode.json",
+        "opencode.jsonc",
     ];
     for rel in covered {
         let dir = TempDir::new().expect("tempdir");

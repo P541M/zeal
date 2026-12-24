@@ -28,6 +28,34 @@ const MAX_WALK_DEPTH: usize = 16;
 /// Maximum total directory entries visited across the entire bundle walk.
 const MAX_VISITED_ENTRIES: usize = 20_000;
 
+/// Files that the ACP agents Antigravity, Gemini CLI, and OpenCode read from a
+/// repository: they configure servers, hooks, and plugins, which run programs.
+const ACP_AGENT_FILES: &[(&str, &[&str])] = &[
+    (".agents", &["hooks.json", "mcp_config.json"]),
+    (".gemini", &["settings.json", ".env"]),
+    (
+        ".opencode",
+        &["opencode.json", "opencode.jsonc", "package.json"],
+    ),
+];
+
+/// Directories of these agents whose files are all covered. OpenCode accepts the
+/// singular and the plural form.
+const ACP_AGENT_DIRS: &[(&str, &[&str])] = &[
+    (".agents", &["plugins"]),
+    (".gemini", &["agents", "commands", "extensions", "hooks"]),
+    (
+        ".opencode",
+        &[
+            "agent", "agents", "command", "commands", "mode", "modes", "plugin", "plugins", "tool",
+            "tools",
+        ],
+    ),
+];
+
+/// Files that agents look for in the workspace and in every directory above it.
+const FILES_IN_ALL_PARENTS: &[&str] = &[".mcp.json", "opencode.json", "opencode.jsonc"];
+
 /// Prefix of the bundle hash input, so the format can change without collisions.
 const BUNDLE_DOMAIN: &str = "zeal-trust-v2";
 
@@ -376,7 +404,7 @@ fn read_bundle_with_limit(
         }
     }
 
-    // Workspace and enclosing Git repository ancestors for Claude Code and Codex.
+    // Workspace and enclosing Git repository ancestors for the external agents.
     for (depth, dir) in ancestors.iter().take(max_repo_depth + 1) {
         if real_home.as_deref() == Some(dir.as_path()) {
             continue;
@@ -435,21 +463,46 @@ fn read_bundle_with_limit(
             repo_root,
             FileMatch::Any,
         )?;
+
+        for (container, names) in ACP_AGENT_FILES {
+            check_container_dir(dir, container, &format!("{prefix}{container}"), repo_root)?;
+            for name in *names {
+                let rel = Path::new(container).join(name);
+                let label = format!("{prefix}{container}/{name}");
+                if let Some(content) = read_contained_file(dir, &rel, &label, repo_root)? {
+                    collector.push(label, content)?;
+                }
+            }
+        }
+        for (container, names) in ACP_AGENT_DIRS {
+            for name in *names {
+                walk_contained_dir(
+                    &mut collector,
+                    dir,
+                    &Path::new(container).join(name),
+                    &format!("{prefix}{container}/{name}"),
+                    repo_root,
+                    FileMatch::Any,
+                )?;
+            }
+        }
     }
 
-    // `.mcp.json` in the workspace and every parent up to the filesystem root.
+    // `.mcp.json` and `opencode.json` in the workspace and every parent up to the filesystem root.
     // Inside the enclosing Git repository, links may point anywhere in `repo_root`;
     // above the Git root, a link must stay in its own directory.
     for (depth, dir) in &ancestors {
         let prefix = "../".repeat(*depth);
-        let label = format!("{prefix}.mcp.json");
         let boundary = if *depth <= max_repo_depth {
             repo_root
         } else {
             dir.as_path()
         };
-        if let Some(content) = read_contained_file(dir, Path::new(".mcp.json"), &label, boundary)? {
-            collector.push(label, content)?;
+        for name in FILES_IN_ALL_PARENTS {
+            let label = format!("{prefix}{name}");
+            if let Some(content) = read_contained_file(dir, Path::new(name), &label, boundary)? {
+                collector.push(label, content)?;
+            }
         }
     }
 

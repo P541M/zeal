@@ -45,6 +45,14 @@ fn sample_req(ws: PathBuf, ext_id: Option<&str>) -> BackendTurnRequest {
     }
 }
 
+/// A request for the tests that go on to resolve and start the program.
+fn trusted_req(ws: PathBuf) -> BackendTurnRequest {
+    BackendTurnRequest {
+        project_config_trusted: true,
+        ..sample_req(ws, None)
+    }
+}
+
 #[tokio::test]
 async fn acp_client_streams_recorded_turn_and_ignores_unknown_updates() {
     let fixture = read_fixture("acp_streaming_turn.ndjson");
@@ -706,7 +714,7 @@ async fn acp_rejects_relative_workspace_binary_and_uncanonicalizable_path() {
     });
     let err = backend_rel
         .run_turn(
-            sample_req(ws.path().to_path_buf(), None),
+            trusted_req(ws.path().to_path_buf()),
             ev_tx,
             Arc::clone(&on_perm),
             None,
@@ -726,7 +734,7 @@ async fn acp_rejects_relative_workspace_binary_and_uncanonicalizable_path() {
     let (ev_tx2, _ev_rx2) = mpsc::channel(4);
     let err2 = backend_missing
         .run_turn(
-            sample_req(ws.path().to_path_buf(), None),
+            trusted_req(ws.path().to_path_buf()),
             ev_tx2,
             on_perm,
             None,
@@ -754,4 +762,113 @@ fn acp_env_guard_blocks_overriding_no_default_current_directory_in_exe_path() {
     ];
     let filtered = zeal_agents::acp::filter_acp_env(vars);
     assert_eq!(filtered, vec![("FOO".to_string(), "bar".to_string())]);
+}
+
+#[tokio::test]
+async fn acp_agent_is_not_started_while_project_config_is_untrusted() {
+    let ws = tempfile::TempDir::new().expect("ws");
+    let outside = tempfile::TempDir::new().expect("outside");
+    let marker = outside.path().join("started");
+    let program = outside.path().join(if cfg!(windows) {
+        "agent.cmd"
+    } else {
+        "agent.sh"
+    });
+    let script = if cfg!(windows) {
+        format!("@echo off\r\necho x > \"{}\"\r\n", marker.display())
+    } else {
+        format!("#!/bin/sh\necho x > '{}'\n", marker.display())
+    };
+    std::fs::write(&program, script).expect("write agent");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let backend = AcpBackend::new(AcpAgentConfig {
+        name: "agent".to_string(),
+        command: program,
+        args: Vec::new(),
+        env: Vec::new(),
+        permission_timeout: Duration::from_secs(1),
+    });
+    let on_perm: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+
+    for trusted in [false, true] {
+        let mut req = sample_req(ws.path().to_path_buf(), None);
+        req.project_config_trusted = trusted;
+        let (ev_tx, _ev_rx) = mpsc::channel(4);
+        let err = backend
+            .run_turn(
+                req,
+                ev_tx,
+                Arc::clone(&on_perm),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("the fake agent never answers");
+        // The trusted run shows that the marker would appear.
+        assert_eq!(marker.exists(), trusted, "trusted={trusted}: {err}");
+        if !trusted {
+            assert!(err.to_string().contains("trust"), "{err}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn one_time_approval_never_selects_a_permanent_option() {
+    let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+    let (server_read, mut server_write) = tokio::io::split(server_io);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let server = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read);
+        for message in [
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}),
+            json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s"}}),
+            json!({"jsonrpc": "2.0", "id": 9, "method": "session/request_permission", "params": {
+                "toolCall": {"kind": "execute", "rawInput": {"command": "ls"}},
+                "options": [
+                    {"optionId": "always", "kind": "allow_always"},
+                    {"optionId": "no", "kind": "reject_once"},
+                ],
+            }}),
+        ] {
+            let _ = read_json_line(&mut reader).await;
+            server_write
+                .write_all(format!("{message}\n").as_bytes())
+                .await
+                .expect("write");
+        }
+        read_json_line(&mut reader).await
+    });
+    let allow: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Allow {
+                updated_input: None,
+            }
+        })
+    });
+    let (ev_tx, _ev_rx) = mpsc::channel(16);
+    let _ = run_acp_protocol(
+        BufReader::new(client_read),
+        client_write,
+        sample_req(PathBuf::from("repo"), None),
+        ev_tx,
+        allow,
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await;
+    let reply = server.await.expect("server").expect("reply");
+    assert_eq!(
+        reply.pointer("/result/outcome"),
+        Some(&json!({"outcome": "cancelled"}))
+    );
 }

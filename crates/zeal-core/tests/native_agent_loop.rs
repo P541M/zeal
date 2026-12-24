@@ -876,10 +876,12 @@ impl NativeSession {
             )
             .await
             .expect("send");
-        recv_until(
-            &mut rx,
-            |env| matches!(&env.event, ServerEvent::AgentStateChanged { state } if state == "idle"),
-        )
+        recv_until(&mut rx, |env| {
+            if let ServerEvent::CheckpointFailed { reason, .. } = &env.event {
+                panic!("checkpoint failed: {reason}");
+            }
+            matches!(&env.event, ServerEvent::AgentStateChanged { state } if state == "idle")
+        })
         .await;
     }
 
