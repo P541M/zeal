@@ -37,6 +37,27 @@ impl GitBinary {
         self.run_in_repo_and(cwd, None, args)
     }
 
+    /// Runs git in a repository of the user, returning `Ok(None)` if git exits
+    /// with a non-zero status (used for read-only lookups such as `rev-parse`
+    /// or `config --get`).
+    pub(crate) fn run_in_repo_optional<I, S>(
+        &self,
+        cwd: &Path,
+        args: I,
+    ) -> Result<Option<Vec<u8>>, WorkspaceError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().into()).collect();
+        let output = self.run_isolated_raw(cwd, &args, &BTreeMap::new())?;
+        if output.status.success() {
+            Ok(Some(output.stdout))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Like [`Self::run_in_repo`], for a command that also works in `other`, a worktree
     /// that can have settings of its own.
     pub(crate) fn run_in_repo_and<I, S>(
@@ -54,7 +75,10 @@ impl GitBinary {
             .first()
             .and_then(|name| name.to_str())
             .is_some_and(|name| {
-                matches!(name, "branch" | "diff" | "reset" | "status" | "worktree")
+                matches!(
+                    name,
+                    "branch" | "diff" | "diff-tree" | "ls-files" | "reset" | "status" | "worktree"
+                )
             });
         let mut overrides = BTreeMap::new();
         if can_run_programs {
@@ -86,6 +110,27 @@ impl GitBinary {
         args: &[OsString],
         overrides: &BTreeMap<String, &str>,
     ) -> Result<Vec<u8>, WorkspaceError> {
+        let name = args
+            .first()
+            .map(|a| a.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let output = self.run_isolated_raw(cwd, args, overrides)?;
+        if !output.status.success() {
+            let text = format_git_stderr(&output.stderr);
+            return Err(WorkspaceError::Git {
+                command: name,
+                detail: format!("{}: {text}", output.status),
+            });
+        }
+        Ok(output.stdout)
+    }
+
+    fn run_isolated_raw(
+        &self,
+        cwd: &Path,
+        args: &[OsString],
+        overrides: &BTreeMap<String, &str>,
+    ) -> Result<CmdOutput, WorkspaceError> {
         let name = args
             .first()
             .map(|a| a.to_string_lossy().into_owned())
@@ -134,12 +179,7 @@ impl GitBinary {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let output = run_with_timeout(&mut cmd, None, GIT_TIMEOUT).map_err(fail)?;
-        if !output.status.success() {
-            let text = format_git_stderr(&output.stderr);
-            return Err(fail(format!("{}: {text}", output.status)));
-        }
-        Ok(output.stdout)
+        run_with_timeout(&mut cmd, None, GIT_TIMEOUT).map_err(fail)
     }
 }
 
@@ -166,6 +206,7 @@ fn overrides_for(listing: &str) -> BTreeMap<String, &'static str> {
                 ("process", ""),
                 ("required", "false"),
             ],
+            "diff" => &[("textconv", ""), ("command", "")],
             _ => &[],
         };
         for (variable, value) in values {

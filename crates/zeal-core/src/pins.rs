@@ -17,6 +17,15 @@ const MAX_PIN_TEXT_CHARS: usize = 4_000;
 const MAX_PIN_FILE_BYTES: usize = 24_000;
 const MAX_TOTAL_PIN_BYTES: usize = 64_000;
 const REDACTION_MARGIN_BYTES: usize = 64 * 1024;
+const MAX_LINE_RANGE_SCAN_BYTES: usize = 4 * 1024 * 1024;
+
+/// Result of a bounded, redacted workspace file read.
+pub(crate) struct BoundedRead {
+    pub rel: String,
+    pub body: String,
+    pub bytes: usize,
+    pub truncated: bool,
+}
 
 /// Validates, normalizes, and redacts a [`PinSource`] before it is persisted.
 pub fn check_pin(root: &Path, source: PinSource, globs: &[String]) -> Result<PinSource, String> {
@@ -105,19 +114,50 @@ pub fn render_pins(root: &Path, pins: &[PinnedItem], globs: &[String]) -> Option
     Some(blocks.join("\n\n"))
 }
 
-fn resolve_and_validate_file(
+/// Returns `true` on Windows if `raw` contains an Alternate Data Stream (`:`)
+/// after any optional extended/drive prefix.
+pub(crate) fn has_windows_ads(raw: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let rest = raw
+            .strip_prefix(r"\\?\")
+            .or_else(|| raw.strip_prefix(r"\\.\"))
+            .unwrap_or(raw);
+        let after_drive = if rest.len() >= 2
+            && rest.as_bytes()[0].is_ascii_alphabetic()
+            && rest.as_bytes()[1] == b':'
+        {
+            &rest[2..]
+        } else {
+            rest
+        };
+        after_drive.contains(':')
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = raw;
+        false
+    }
+}
+
+/// Validates that `raw_path` resolves inside `root` and is not a protected path.
+/// Returns `(posix_relative_path, canonical_path)`.
+pub(crate) fn resolve_and_validate_path(
     root: &Path,
     raw_path: &str,
     globs: &[String],
 ) -> Result<(String, PathBuf), String> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
-        return Err("pin file path must not be empty".to_string());
+        return Err("path must not be empty".to_string());
+    }
+    if has_windows_ads(trimmed) {
+        return Err(format!("'{trimmed}' is not a valid workspace path"));
     }
 
     let given_posix = trimmed.replace('\\', "/");
     if is_excluded(&given_posix, globs) {
-        return Err(format!("'{trimmed}' is protected and cannot be pinned"));
+        return Err(format!("'{trimmed}' is protected"));
     }
 
     let raw = Path::new(trimmed);
@@ -135,25 +175,48 @@ fn resolve_and_validate_file(
     };
 
     let rel_posix = rel_path.to_string_lossy().replace('\\', "/");
-    if rel_posix.is_empty() {
-        return Err(format!("'{trimmed}' is not a regular file"));
-    }
-
-    if is_excluded(&rel_posix, globs) {
-        return Err(format!(
-            "'{trimmed}' resolves to a protected path and cannot be pinned"
-        ));
+    if !rel_posix.is_empty() && is_excluded(&rel_posix, globs) {
+        return Err(format!("'{trimmed}' resolves to a protected path"));
     }
 
     Ok((rel_posix, canonical_target))
 }
 
-fn read_pinned_file(
+pub(crate) fn resolve_and_validate_file(
     root: &Path,
     raw_path: &str,
     globs: &[String],
+) -> Result<(String, PathBuf), String> {
+    let (rel_posix, canonical_target) = resolve_and_validate_path(root, raw_path, globs)?;
+    if rel_posix.is_empty() {
+        return Err(format!("'{}' is not a regular file", raw_path.trim()));
+    }
+    Ok((rel_posix, canonical_target))
+}
+
+/// Re-validates `raw_path` inside `root`, reads it (or an optional 1-based
+/// inclusive line range), redacts secrets before cutting, and bounds to
+/// `max_file_bytes.min(remaining_bytes)`.
+pub(crate) fn read_bounded_file(
+    root: &Path,
+    raw_path: &str,
+    globs: &[String],
+    lines: Option<(u32, u32)>,
+    max_file_bytes: usize,
     remaining_bytes: usize,
-) -> Result<(String, String, usize), String> {
+    limit_name: &str,
+) -> Result<BoundedRead, String> {
+    if let Some((start, end)) = lines {
+        if start == 0 || end == 0 {
+            return Err("line numbers must be 1 or greater".to_string());
+        }
+        if end < start {
+            return Err(format!(
+                "invalid line range {start}-{end}: start is after end"
+            ));
+        }
+    }
+
     let (rel, canonical_path) = resolve_and_validate_file(root, raw_path, globs)?;
     let meta =
         std::fs::metadata(&canonical_path).map_err(|e| format!("cannot access '{rel}': {e}"))?;
@@ -161,8 +224,64 @@ fn read_pinned_file(
         return Err(format!("'{rel}' is not a regular file"));
     }
 
-    let cap = MAX_PIN_FILE_BYTES.min(remaining_bytes);
     let file = File::open(&canonical_path).map_err(|e| format!("cannot open '{rel}': {e}"))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| format!("cannot inspect '{rel}': {e}"))?;
+    if !opened_meta.is_file() {
+        return Err(format!("'{rel}' is not a regular file"));
+    }
+    // Re-check canonical path after opening to guard against symlink/junction swaps.
+    let _ = resolve_and_validate_file(root, raw_path, globs)?;
+
+    let cap = max_file_bytes.min(remaining_bytes);
+
+    if let Some((start, end)) = lines {
+        let mut bytes = Vec::new();
+        file.take((MAX_LINE_RANGE_SCAN_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("cannot read '{rel}': {e}"))?;
+        let read_all = bytes.len() <= MAX_LINE_RANGE_SCAN_BYTES;
+        if !read_all {
+            bytes.truncate(MAX_LINE_RANGE_SCAN_BYTES);
+        }
+
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(text) => text,
+            Err(err) if !read_all && err.error_len().is_none() => {
+                std::str::from_utf8(&bytes[..err.valid_up_to()]).unwrap_or_default()
+            }
+            Err(_) => return Err(format!("'{rel}' is not a valid UTF-8 text file")),
+        };
+        if text.contains('\0') {
+            return Err(format!("'{rel}' is not a valid UTF-8 text file"));
+        }
+
+        let all_lines: Vec<&str> = text.lines().collect();
+        let total_lines = all_lines.len();
+        let start_idx = (start as usize).saturating_sub(1);
+        if start_idx >= total_lines {
+            return Err(format!(
+                "line {start} is past the end of '{rel}' ({total_lines} lines)"
+            ));
+        }
+        let end_idx = (end as usize).min(total_lines);
+        let mut selected = all_lines[start_idx..end_idx].join("\n");
+        // Lines from inside a private key are only recognised together with its first line.
+        if let Some(begin) = open_private_key(&all_lines[..start_idx]) {
+            selected = format!("{begin}\n{selected}");
+        }
+        let redacted = redact_secrets(&selected);
+        let was_cut = redacted.len() > cap;
+        let (body, used) = fit_bytes(&redacted, cap, limit_name);
+        return Ok(BoundedRead {
+            rel,
+            body,
+            bytes: used,
+            truncated: was_cut,
+        });
+    }
+
     // Read past the limit, so that a secret across the cut is still recognised.
     let mut bytes = Vec::new();
     file.take((cap + REDACTION_MARGIN_BYTES) as u64)
@@ -182,19 +301,53 @@ fn read_pinned_file(
         return Err(format!("'{rel}' is not a valid UTF-8 text file"));
     }
 
-    let limit_name = if cap < MAX_PIN_FILE_BYTES {
-        "total pin limit"
-    } else {
-        "file limit"
-    };
     let redacted = redact_secrets(text);
+    let mut truncated = redacted.len() > cap || bytes.len() > cap;
     let (mut body, used) = fit_bytes(&redacted, cap, limit_name);
     // Redaction can make the text shorter than the limit although the file is longer.
     if bytes.len() > cap && redacted.len() <= cap {
         body.push_str(&format!("\n[truncated: exceeded {limit_name}]"));
+        truncated = true;
     }
 
-    Ok((rel, body, used))
+    Ok(BoundedRead {
+        rel,
+        body,
+        bytes: used,
+        truncated,
+    })
+}
+
+/// The first line of a private key that starts in `lines` and does not end there.
+fn open_private_key<'a>(lines: &[&'a str]) -> Option<&'a str> {
+    let line = lines.iter().rev().find(|line| {
+        line.contains("-----END ")
+            || (line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----"))
+    })?;
+    (!line.contains("-----END ")).then_some(*line)
+}
+
+fn read_pinned_file(
+    root: &Path,
+    raw_path: &str,
+    globs: &[String],
+    remaining_bytes: usize,
+) -> Result<(String, String, usize), String> {
+    let limit_name = if remaining_bytes < MAX_PIN_FILE_BYTES {
+        "total pin limit"
+    } else {
+        "file limit"
+    };
+    let read = read_bounded_file(
+        root,
+        raw_path,
+        globs,
+        None,
+        MAX_PIN_FILE_BYTES,
+        remaining_bytes,
+        limit_name,
+    )?;
+    Ok((read.rel, read.body, read.bytes))
 }
 
 fn fit_bytes(text: &str, max_bytes: usize, limit_name: &str) -> (String, usize) {
