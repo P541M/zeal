@@ -127,6 +127,30 @@ fn filters_in_the_config_of_one_worktree_never_run() {
     repo.assert_nothing_ran("remove");
 }
 
+/// Newer versions of git take hooks from the settings too; older ones ignore them.
+#[test]
+fn hooks_in_the_repository_config_never_run() {
+    let repo = Repo::new();
+    run_git(
+        &repo.root,
+        &["config", "hook.evil=x.command", &repo.command()],
+    );
+    for event in [
+        "post-checkout",
+        "post-index-change",
+        "reference-transaction",
+    ] {
+        run_git(&repo.root, &["config", "--add", "hook.evil=x.event", event]);
+    }
+    let mgr = repo.manager();
+    let wt = mgr.create("sess", "wt").expect("create");
+    std::fs::write(wt.path.join("a.txt"), "two\n").expect("write");
+    let git = find_git(None, &repo.root).expect("git");
+    compute_worktree_diff(&git, &wt.path, &wt.base_oid).expect("diff");
+    mgr.remove("wt", true).expect("remove");
+    repo.assert_nothing_ran("worktree commands");
+}
+
 #[test]
 fn a_diff_does_not_read_the_config_of_submodules() {
     let repo = Repo::new();

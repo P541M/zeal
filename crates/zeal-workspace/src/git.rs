@@ -1,7 +1,7 @@
 //! Isolated invocations of the system `git` executable.
 
 use crate::WorkspaceError;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -50,48 +50,41 @@ impl GitBinary {
         S: AsRef<OsStr>,
     {
         let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().into()).collect();
-        let runs_filters = args
+        let can_run_programs = args
             .first()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| matches!(name, "diff" | "reset" | "status" | "worktree"));
-        let mut filters = BTreeSet::new();
-        if runs_filters {
+            .is_some_and(|name| {
+                matches!(name, "branch" | "diff" | "reset" | "status" | "worktree")
+            });
+        let mut overrides = BTreeMap::new();
+        if can_run_programs {
             for dir in std::iter::once(cwd).chain(other) {
-                filters.extend(self.repo_filters(dir)?);
+                overrides.extend(self.program_overrides(dir)?);
             }
         }
-        self.run_isolated(cwd, &args, &filters)
+        self.run_isolated(cwd, &args, &overrides)
     }
 
-    /// Names of the filter drivers in the settings of the repository. Filters in the
-    /// settings of the user are the user's own choice, unless the repository changes them.
-    fn repo_filters(&self, dir: &Path) -> Result<BTreeSet<String>, WorkspaceError> {
+    /// Settings that switch off the hooks and filters which the settings for `dir` name.
+    fn program_overrides(
+        &self,
+        dir: &Path,
+    ) -> Result<BTreeMap<String, &'static str>, WorkspaceError> {
         let args = ["config", "--list", "--show-scope", "--name-only", "-z"].map(OsString::from);
-        let out = self.run_isolated(dir, &args, &BTreeSet::new())?;
+        let out = self.run_isolated(dir, &args, &BTreeMap::new())?;
         // A name that cannot be switched off exactly must not be overlooked.
         let text = String::from_utf8(out).map_err(|_| WorkspaceError::Git {
             command: "config".to_string(),
             detail: "the repository has a setting that is not valid UTF-8".to_string(),
         })?;
-        let mut fields = text.split('\0');
-        let mut filters = BTreeSet::new();
-        while let (Some(scope), Some(key)) = (fields.next(), fields.next()) {
-            if !matches!(scope, "system" | "global" | "command")
-                && let Some((name, _)) = key
-                    .strip_prefix("filter.")
-                    .and_then(|rest| rest.rsplit_once('.'))
-            {
-                filters.insert(name.to_string());
-            }
-        }
-        Ok(filters)
+        Ok(overrides_for(&text))
     }
 
     fn run_isolated(
         &self,
         cwd: &Path,
         args: &[OsString],
-        disabled_filters: &BTreeSet<String>,
+        overrides: &BTreeMap<String, &str>,
     ) -> Result<Vec<u8>, WorkspaceError> {
         let name = args
             .first()
@@ -113,22 +106,11 @@ impl GitBinary {
             .env("GIT_ALLOW_PROTOCOL", "none")
             .env("LC_ALL", "C");
         // Passed as variables because a name with `=` is ambiguous after `-c`.
-        let settings = disabled_filters.iter().flat_map(|filter| {
-            [
-                ("clean", ""),
-                ("smudge", ""),
-                ("process", ""),
-                ("required", "false"),
-            ]
-            .map(|(key, value)| (format!("filter.{filter}.{key}"), value))
-        });
-        let mut count = 0_usize;
-        for (key, value) in settings {
-            cmd.env(format!("GIT_CONFIG_KEY_{count}"), key)
-                .env(format!("GIT_CONFIG_VALUE_{count}"), value);
-            count += 1;
+        cmd.env("GIT_CONFIG_COUNT", overrides.len().to_string());
+        for (index, (key, value)) in overrides.iter().enumerate() {
+            cmd.env(format!("GIT_CONFIG_KEY_{index}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{index}"), value);
         }
-        cmd.env("GIT_CONFIG_COUNT", count.to_string());
         let hooks_null = if cfg!(windows) { "NUL" } else { "/dev/null" };
         for setting in [
             "core.longpaths=true",
@@ -157,6 +139,39 @@ impl GitBinary {
         }
         Ok(output.stdout)
     }
+}
+
+/// Overrides for the output of `git config --list --show-scope --name-only -z`.
+///
+/// Hooks are switched off in every scope, like those in the hooks directory. Filters in
+/// the settings of the user are the user's own choice, unless the repository changes them.
+fn overrides_for(listing: &str) -> BTreeMap<String, &'static str> {
+    let mut fields = listing.split('\0');
+    let mut overrides = BTreeMap::new();
+    while let (Some(scope), Some(key)) = (fields.next(), fields.next()) {
+        // `section.name.variable`; the name can contain dots.
+        let Some((section, rest)) = key.split_once('.') else {
+            continue;
+        };
+        let Some((name, _)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        let is_users = matches!(scope, "system" | "global" | "command");
+        let values: &[(&str, &'static str)] = match section {
+            "hook" => &[("enabled", "false")],
+            "filter" if !is_users => &[
+                ("clean", ""),
+                ("smudge", ""),
+                ("process", ""),
+                ("required", "false"),
+            ],
+            _ => &[],
+        };
+        for (variable, value) in values {
+            overrides.insert(format!("{section}.{name}.{variable}"), *value);
+        }
+    }
+    overrides
 }
 
 /// Locates `git`, either at the absolute path `configured` or on `PATH`.
@@ -650,6 +665,27 @@ mod tests {
             Some((2, 39))
         );
         assert_eq!(parse_version("nonsense"), None);
+    }
+
+    #[test]
+    fn hooks_of_all_scopes_and_filters_of_the_repository_are_switched_off() {
+        let listing = "global\0filter.lfs.process\0global\0hook.mine.command\0\
+                       local\0filter.a.b=c.clean\0worktree\0hook.x.y.event\0\
+                       local\0hook.jobs\0local\0core.bare\0";
+        let overrides = overrides_for(listing);
+        let keys: Vec<&str> = overrides.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "filter.a.b=c.clean",
+                "filter.a.b=c.process",
+                "filter.a.b=c.required",
+                "filter.a.b=c.smudge",
+                "hook.mine.enabled",
+                "hook.x.y.enabled",
+            ]
+        );
+        assert_eq!(overrides["hook.x.y.enabled"], "false");
     }
 
     #[test]
