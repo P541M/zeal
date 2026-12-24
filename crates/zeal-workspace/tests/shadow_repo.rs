@@ -6,6 +6,10 @@ use zeal_workspace::{
     RestoreTarget, ShadowOptions, ShadowRepo, SkipReason, Snapshot, WorkspaceError, find_git,
 };
 
+#[path = "support/git.rs"]
+mod git_support;
+use git_support::run_git;
+
 struct Fixture {
     _dir: TempDir,
     root: PathBuf,
@@ -95,6 +99,21 @@ impl Fixture {
             )
             .expect("restore")
     }
+
+    fn stored_names(&self, snapshot: &Snapshot) -> String {
+        let git_dir = self.repo.shadow_dir().join("repo.git");
+        run_git(
+            &self.root,
+            &[
+                "--git-dir",
+                git_dir.to_str().expect("utf-8 path"),
+                "ls-tree",
+                "-r",
+                "--name-only",
+                &snapshot.commit_oid,
+            ],
+        )
+    }
 }
 
 fn skipped<'a>(snapshot: &'a Snapshot, path: &str) -> Option<&'a SkipReason> {
@@ -103,17 +122,6 @@ fn skipped<'a>(snapshot: &'a Snapshot, path: &str) -> Option<&'a SkipReason> {
         .iter()
         .find(|s| s.path == path)
         .map(|s| &s.reason)
-}
-
-fn user_git(root: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-        .args(args)
-        .current_dir(root)
-        .output()
-        .expect("git");
-    assert!(out.status.success(), "{args:?}: {out:?}");
-    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 #[test]
@@ -170,10 +178,10 @@ fn bytes_survive_regardless_of_git_attributes() {
 #[test]
 fn user_repository_is_never_modified_and_its_hooks_never_run() {
     let fx = Fixture::new();
-    user_git(&fx.root, &["init", "-q"]);
+    run_git(&fx.root, &["init", "-q"]);
     fx.write("tracked.txt", "v1");
-    user_git(&fx.root, &["add", "."]);
-    user_git(&fx.root, &["commit", "-qm", "base"]);
+    run_git(&fx.root, &["add", "."]);
+    run_git(&fx.root, &["commit", "-qm", "base"]);
     let marker = fx.outside.join("hook-ran");
     for hook in [
         "post-index-change",
@@ -189,7 +197,7 @@ fn user_repository_is_never_modified_and_its_hooks_never_run() {
         (
             fx.read(".git/index"),
             fx.read(".git/HEAD"),
-            user_git(&fx.root, &["for-each-ref"]),
+            run_git(&fx.root, &["for-each-ref"]),
         )
     };
     let user_state = state(&fx);
@@ -238,14 +246,7 @@ fn secrets_are_never_stored_or_touched() {
     assert_eq!(fx.read(".env"), b"KEY=2");
     assert_eq!(fx.read("mine.private"), b"p2");
 
-    let git = find_git(None, &fx.root).expect("git");
-    let stored = Command::new(git.path())
-        .arg("--git-dir")
-        .arg(fx.repo.shadow_dir().join("repo.git"))
-        .args(["ls-tree", "-r", "--name-only", &before.commit_oid])
-        .output()
-        .expect("ls-tree");
-    let names = String::from_utf8_lossy(&stored.stdout).into_owned();
+    let names = fx.stored_names(&before);
     assert_eq!(names.lines().collect::<Vec<_>>(), [".gitignore", "a.txt"]);
 }
 
@@ -316,7 +317,7 @@ fn large_files_are_reported_and_left_alone() {
 fn nested_repositories_are_skipped() {
     let fx = Fixture::new();
     fx.write("sub/file.txt", "inner");
-    user_git(&fx.root.join("sub"), &["init", "-q"]);
+    run_git(&fx.root.join("sub"), &["init", "-q"]);
     // A submodule or linked worktree has a `.git` file instead of a directory.
     fx.write("linked/.git", "gitdir: ../elsewhere\n");
     fx.write("linked/file.txt", "inner");
@@ -628,14 +629,7 @@ mod windows {
         assert_eq!(fx.read("logs/app.log"), b"keep-updated");
         assert!(report.deleted.is_empty(), "{:?}", report.deleted);
 
-        let git = find_git(None, &fx.root).expect("git");
-        let stored = Command::new(git.path())
-            .arg("--git-dir")
-            .arg(fx.repo.shadow_dir().join("repo.git"))
-            .args(["ls-tree", "-r", "--name-only", &before.commit_oid])
-            .output()
-            .expect("ls-tree");
-        let names = String::from_utf8_lossy(&stored.stdout);
+        let names = fx.stored_names(&before);
         assert!(!names.contains("app.log"), "ignored file stored: {names}");
     }
 }
@@ -683,7 +677,7 @@ fn target_file_matching_user_glob_is_created_if_absent_on_disk() {
 fn skipped_directory_covers_everything_below_it_but_not_siblings() {
     let fx = Fixture::new();
     fx.write("vendor/lib.rs", "vendored");
-    user_git(&fx.root.join("vendor"), &["init", "-q"]);
+    run_git(&fx.root.join("vendor"), &["init", "-q"]);
     fx.write("a.txt", "1");
     let before = fx.snap();
     assert!(

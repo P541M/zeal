@@ -5,7 +5,8 @@ pub mod acp_server;
 pub mod claude;
 pub mod codex;
 pub mod echo;
-pub mod process;
+
+pub use zeal_process as process;
 
 pub use acp::{AcpAgentConfig, AcpBackend, builtin_acp_presets};
 pub use acp_server::{AcpServerHandler, AcpServerUpdate, run_acp_server};
@@ -69,6 +70,9 @@ pub struct BackendTurnRequest {
     /// Called after each successful tool call by backends that run tools themselves.
     /// External CLIs ignore it.
     pub after_tool: Option<ToolResultCallback>,
+    /// Protected path globs from global and trusted project policy.
+    /// External CLIs ignore it.
+    pub protected_globs: Vec<String>,
 }
 
 type ToolResultFuture = Pin<Box<dyn Future<Output = Option<String>> + Send>>;

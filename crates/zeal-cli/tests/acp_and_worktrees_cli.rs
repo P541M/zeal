@@ -4,25 +4,12 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
 
+#[path = "../../zeal-workspace/tests/support/git.rs"]
+mod git_support;
+use git_support::run_git;
+
 fn zeal_bin() -> &'static str {
     env!("CARGO_BIN_EXE_zeal")
-}
-
-fn git_cmd(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "test")
-        .env("GIT_AUTHOR_EMAIL", "test@localhost")
-        .env("GIT_COMMITTER_NAME", "test")
-        .env("GIT_COMMITTER_EMAIL", "test@localhost")
-        .output()
-        .expect("git");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
 }
 
 #[test]
@@ -195,11 +182,11 @@ fn cli_worktree_ls_diff_merge_rm_roundtrip() {
     let config = TempDir::new().expect("config");
     let repo = TempDir::new().expect("repo");
 
-    git_cmd(repo.path(), &["init"]);
-    git_cmd(repo.path(), &["config", "core.autocrlf", "false"]);
+    run_git(repo.path(), &["init"]);
+    run_git(repo.path(), &["config", "core.autocrlf", "false"]);
     std::fs::write(repo.path().join("hello.txt"), "hello world\n").expect("write");
-    git_cmd(repo.path(), &["add", "-A"]);
-    git_cmd(repo.path(), &["commit", "-m", "initial"]);
+    run_git(repo.path(), &["add", "-A"]);
+    run_git(repo.path(), &["commit", "-m", "initial"]);
 
     // Create a session via `zeal send --no-daemon`.
     let send_out = Command::new(zeal_bin())

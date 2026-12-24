@@ -151,7 +151,7 @@ pub fn list_files(workspace_root: &Path, args: &ListFilesArgs) -> Result<Vec<Str
     Ok(files)
 }
 
-fn build_safe_walker(workspace_root: &Path, root: &Path) -> WalkBuilder {
+pub(crate) fn build_safe_walker(workspace_root: &Path, root: &Path) -> WalkBuilder {
     let ws = workspace_root.to_path_buf();
     let mut builder = WalkBuilder::new(root);
     builder
@@ -169,7 +169,7 @@ fn is_excluded_entry(workspace_root: &Path, entry: &DirEntry) -> bool {
     is_hard_excluded_relative(workspace_root, entry.path())
 }
 
-fn is_hard_excluded_relative(workspace_root: &Path, path: &Path) -> bool {
+pub(crate) fn is_hard_excluded_relative(workspace_root: &Path, path: &Path) -> bool {
     let check_path = path.strip_prefix(workspace_root).unwrap_or(path);
     for comp in check_path.components() {
         if let Component::Normal(os_name) = comp {
@@ -198,7 +198,7 @@ fn is_excluded_name(name: &str) -> bool {
         || lower.ends_with(".key")
 }
 
-fn format_relative_posix(workspace_root: &Path, path: &Path) -> String {
+pub(crate) fn format_relative_posix(workspace_root: &Path, path: &Path) -> String {
     path.strip_prefix(workspace_root)
         .unwrap_or(path)
         .to_string_lossy()

@@ -42,6 +42,7 @@ fn sample_req(ws: PathBuf, ext_id: Option<&str>) -> BackendTurnRequest {
         effort: None,
         project_config_trusted: false,
         after_tool: None,
+        protected_globs: Vec::new(),
     }
 }
 

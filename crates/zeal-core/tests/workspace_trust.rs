@@ -1,8 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-use zeal_core::{EventStore, WorkspaceTrust, workspace_key};
+use zeal_core::{EventStore, ProjectLsp, WorkspaceTrust, workspace_key};
 use zeal_protocol::{AutonomyMode, HookStage, WorkspaceTrustState};
+use zeal_tools::sha256_hex;
 
 struct Fixture {
     _dir: TempDir,
@@ -860,4 +861,73 @@ fn links_inside_enclosing_git_root_are_followed_and_links_leaving_it_are_invalid
     create_dir_link(&ws.join(".zeal"), &outside);
     let eval_out = WorkspaceTrust::evaluate_in(&store, &ws_str, Some(&home), Some(dir.path()));
     assert_eq!(eval_out.state, WorkspaceTrustState::Invalid);
+}
+
+#[test]
+fn project_lsp_settings_are_inert_until_trusted() {
+    let fx = Fixture::new();
+    let cfg = r#"
+[lsp]
+run_project_code = true
+
+[lsp.servers.python]
+command = ["pyright-langserver", "--stdio"]
+extensions = ["py"]
+"#;
+    fx.write("config.toml", cfg);
+
+    let untrusted = fx.evaluate();
+    assert_eq!(untrusted.state, WorkspaceTrustState::Untrusted);
+    assert_eq!(untrusted.policy.lsp, ProjectLsp::default());
+    assert!(
+        untrusted.notices.iter().any(|n| n
+            == ".zeal/config.toml: [lsp] starts 'pyright-langserver --stdio' as the 'python' language server"),
+        "missing server notice: {:?}",
+        untrusted.notices
+    );
+    assert!(
+        untrusted.notices.iter().any(|n| n
+            == ".zeal/config.toml: [lsp] lets language servers run this repository's build scripts and macros without asking"),
+        "missing run_project_code notice: {:?}",
+        untrusted.notices
+    );
+
+    let trusted = fx.trust();
+    assert_eq!(trusted.state, WorkspaceTrustState::Trusted);
+    assert_eq!(trusted.policy.lsp.run_project_code, Some(true));
+    assert!(trusted.policy.lsp.servers.contains_key("python"));
+
+    // Changing one byte makes it Changed and clears policy.lsp again.
+    fx.write("config.toml", format!("{cfg}#"));
+    let changed = fx.evaluate();
+    assert_eq!(changed.state, WorkspaceTrustState::Changed);
+    assert_eq!(changed.policy.lsp, ProjectLsp::default());
+}
+
+#[test]
+fn trust_granted_before_lsp_settings_existed_asks_again() {
+    let fx = Fixture::new();
+    let content = "[permissions]\nshell_denylist = [\"rm\"]\n";
+    fx.write("config.toml", content);
+
+    let label = ".zeal/config.toml";
+    let digest = sha256_hex(content.as_bytes());
+    let v2_input = format!("zeal-trust-v2\n{}:{label}={digest}", label.len());
+    let v2_sha = sha256_hex(v2_input.as_bytes());
+
+    let key = workspace_key(&fx.root).expect("key");
+    fx.store
+        .set_workspace_trust(&key, &fx.root.to_string_lossy(), Some(&v2_sha))
+        .expect("store v2 trust");
+
+    let eval = fx.evaluate();
+    assert_eq!(eval.state, WorkspaceTrustState::Changed);
+}
+
+#[test]
+fn misspelled_lsp_key_is_invalid() {
+    let fx = Fixture::new();
+    fx.write("config.toml", "[lsp]\nrun_projekt_code = true\n");
+    let eval = fx.evaluate();
+    assert_eq!(eval.state, WorkspaceTrustState::Invalid);
 }

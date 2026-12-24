@@ -21,6 +21,10 @@ use zeal_protocol::{
     HookStage, ServerEvent, WorkspaceRef, WorkspaceTrustState,
 };
 
+#[path = "../../zeal-workspace/tests/support/git.rs"]
+mod git_support;
+use git_support::run_git;
+
 type Effect = Box<dyn Fn() + Send + Sync>;
 
 /// One scripted action of the fake agent.
@@ -1076,14 +1080,11 @@ async fn glob_dropped_when_trust_changes_keeps_protected_file_out_of_shadow_and_
         .expect("one shadow")
         .expect("entry");
     let repo_git = shadow_entry.path().join("repo.git");
-    let git = zeal_workspace::find_git(None, &h.ws).expect("git");
-    let objects = std::process::Command::new(git.path())
-        .arg("--git-dir")
-        .arg(&repo_git)
-        .args(["rev-list", "--all", "--objects"])
-        .output()
-        .expect("rev-list");
-    let listed = String::from_utf8_lossy(&objects.stdout);
+    let git_dir = repo_git.to_str().expect("utf-8 path");
+    let listed = run_git(
+        &h.ws,
+        &["--git-dir", git_dir, "rev-list", "--all", "--objects"],
+    );
     assert!(
         !listed.contains("private/k.txt"),
         "protected file entered shadow repo: {listed}"
@@ -1450,14 +1451,11 @@ async fn second_session_inherits_previous_workspace_globs_while_restricted() {
         .expect("one shadow")
         .expect("entry");
     let repo_git = shadow_entry.path().join("repo.git");
-    let git = zeal_workspace::find_git(None, &h.ws).expect("git");
-    let objects = std::process::Command::new(git.path())
-        .arg("--git-dir")
-        .arg(&repo_git)
-        .args(["rev-list", "--all", "--objects"])
-        .output()
-        .expect("rev-list");
-    let listed = String::from_utf8_lossy(&objects.stdout);
+    let git_dir = repo_git.to_str().expect("utf-8 path");
+    let listed = run_git(
+        &h.ws,
+        &["--git-dir", git_dir, "rev-list", "--all", "--objects"],
+    );
     assert!(
         !listed.contains("private/k.txt"),
         "protected file entered shadow repo from second session: {listed}"
