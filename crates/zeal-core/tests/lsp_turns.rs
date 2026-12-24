@@ -9,9 +9,12 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
-use zeal_agents::EchoBackend;
+use zeal_agents::{
+    AgentBackend, AgentError, BackendEvent, BackendTurnRequest, ChildPidCallback, EchoBackend,
+    PermissionCallback,
+};
 use zeal_core::{
     BackendRegistry, CommandOutcome, CoreEngine, EventStore, LlmConfig, LspConfig, LspServerConfig,
     NativeAgentBackend, RepoMapConfig, ZealConfig,
@@ -77,6 +80,38 @@ impl LlmProvider for DynamicProvider {
             Ok(())
         })
     }
+}
+
+/// Stands for an external agent: each turn announces itself and then waits.
+struct GatedBackend {
+    started: Arc<Semaphore>,
+    finish: Arc<Semaphore>,
+}
+
+impl AgentBackend for GatedBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Claude
+    }
+
+    fn run_turn<'a>(
+        &'a self,
+        _req: BackendTurnRequest,
+        _event_tx: mpsc::Sender<BackendEvent>,
+        _on_permission: PermissionCallback,
+        _on_spawn: Option<ChildPidCallback>,
+        _cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.started.add_permits(1);
+            acquire(&self.finish).await;
+            Ok(())
+        })
+    }
+}
+
+async fn acquire(semaphore: &Semaphore) {
+    let permit = tokio::time::timeout(Duration::from_secs(20), semaphore.acquire()).await;
+    permit.expect("timed out").expect("open").forget();
 }
 
 fn reply(text: &str) -> Vec<LlmStreamEvent> {
@@ -182,6 +217,8 @@ struct LspHarness {
     exited: Arc<Mutex<Vec<u32>>>,
     /// Content of `src/lib.rs` whenever a server exited.
     source_at_exit: Arc<Mutex<Vec<String>>>,
+    external_started: Arc<Semaphore>,
+    external_finish: Arc<Semaphore>,
 }
 
 impl LspHarness {
@@ -222,6 +259,12 @@ impl LspHarness {
             }),
         ));
         reg.register(Arc::new(EchoBackend::new()));
+        let external_started = Arc::new(Semaphore::new(0));
+        let external_finish = Arc::new(Semaphore::new(0));
+        reg.register(Arc::new(GatedBackend {
+            started: Arc::clone(&external_started),
+            finish: Arc::clone(&external_finish),
+        }));
 
         let mut engine =
             CoreEngine::with_shared_store(store.clone(), config, state, reg, BackendKind::Native)
@@ -273,6 +316,8 @@ impl LspHarness {
             spawned,
             exited,
             source_at_exit,
+            external_started,
+            external_finish,
         }
     }
 
@@ -1048,7 +1093,11 @@ async fn worktree_merge_and_rewind_stop_the_server_first() {
     let ServerEvent::CheckpointList { checkpoints, .. } = list else {
         panic!("unexpected {list:?}");
     };
-    let checkpoint_id = checkpoints[0].checkpoint_id.clone();
+    let checkpoint_id = checkpoints
+        .last()
+        .expect("first turn")
+        .checkpoint_id
+        .clone();
     let outcome = h
         .engine
         .handle_command(
@@ -1065,27 +1114,98 @@ async fn worktree_merge_and_rewind_stop_the_server_first() {
         "{outcome:?}"
     );
     assert_eq!(stopped(), 2, "rewind");
+    let source = std::fs::read_to_string(h.ws.join("src/lib.rs")).expect("read");
+    assert_eq!(source, "pub fn ok() {}\n");
     // Both stopped the server before they wrote the file.
     assert_eq!(
         *h.source_at_exit.lock().expect("sources"),
         ["pub fn ok() {}\n", "pub fn changed() {}\n"]
     );
+}
 
-    // An external agent may edit files without asking, so its turn stops it too.
-    h.turn("read a third time").await;
-    assert_eq!(h.spawned.lock().expect("spawned").len(), 3);
-    h.engine
-        .handle_command(
-            ClientCommand::SetSessionBackend {
-                session_id: h.session_id.clone(),
-                backend: BackendKind::Echo,
-                model: None,
-                acp_agent: None,
-            },
-            true,
+/// External agents may edit files without asking, so no server runs during their turn.
+/// What counts is the agent of the turn, not the one the session has now.
+#[tokio::test]
+async fn no_server_runs_during_the_turn_of_an_external_agent() {
+    let dir = TempDir::new().expect("dir");
+    let ws = dir.path().join("ws");
+    write_ws_file(
+        &ws,
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    write_ws_file(&ws, "src/lib.rs", "pub fn ok() {}\n");
+    let cfg = fake_rust_config("normal", &dir.path().join("lsp.log"), 5_000, 5_000);
+    let mut h = LspHarness::start(
+        dir,
+        cfg,
+        AutonomyMode::Yolo,
+        BackendKind::Native,
+        None,
+        |_req, step| match step % 2 {
+            0 => tool_call("t1", "read_file", json!({ "path": "src/lib.rs" })),
+            _ => reply("done"),
+        },
+    )
+    .await;
+    let counts = |h: &LspHarness| {
+        (
+            h.spawned.lock().expect("spawned").len(),
+            h.exited.lock().expect("exited").len(),
         )
-        .await
-        .expect("set backend");
-    h.turn("external").await;
-    assert_eq!(stopped(), 3, "external turn");
+    };
+    h.turn("read").await;
+    assert_eq!(counts(&h), (1, 0));
+
+    // Two messages for the external agent, then a switch before the second one runs.
+    let first = h.session_id.clone();
+    let set_backend = async |backend| {
+        let command = ClientCommand::SetSessionBackend {
+            session_id: first.clone(),
+            backend,
+            model: None,
+            acp_agent: None,
+        };
+        h.engine.handle_command(command, true).await.expect("set");
+    };
+    set_backend(BackendKind::Claude).await;
+    for content in ["one", "two"] {
+        let command = ClientCommand::SendMessage {
+            session_id: first.clone(),
+            content: content.to_string(),
+        };
+        h.engine.handle_command(command, true).await.expect("send");
+    }
+    acquire(&h.external_started).await;
+    assert_eq!(counts(&h), (1, 1), "stopped before the agent runs");
+    set_backend(BackendKind::Native).await;
+    h.external_finish.add_permits(1);
+    acquire(&h.external_started).await;
+
+    // A native turn of another session cannot start one either.
+    let create = ClientCommand::CreateSession {
+        workspace_root: h.ws.to_string_lossy().into_owned(),
+        title: None,
+        backend: Some(BackendKind::Native),
+        model: None,
+        acp_agent: None,
+        autonomy_mode: Some(AutonomyMode::Yolo),
+    };
+    let created = h.engine.handle_command(create, true).await.expect("create");
+    let CommandOutcome::Accepted {
+        session_id: Some(session_id),
+        ..
+    } = created
+    else {
+        panic!("unexpected {created:?}");
+    };
+    h.session_id = session_id;
+    h.turn("read during the external turn").await;
+    assert_eq!(counts(&h), (1, 1), "during the second external turn");
+
+    let mut rx = h.engine.subscribe_broadcast();
+    h.external_finish.add_permits(1);
+    collect_until_idle(&mut rx).await;
+    h.turn("read afterwards").await;
+    assert_eq!(counts(&h), (2, 1), "after it");
 }

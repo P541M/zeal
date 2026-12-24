@@ -1866,6 +1866,8 @@ async fn run_single_turn(
     };
 
     let workspace_root = PathBuf::from(&latest.workspace_root);
+    // The session may have been switched to another agent since the message was sent.
+    let backend_kind = queued.backend.kind();
     let mut protected_globs: Vec<String> = shared
         .broker
         .protected_globs(&trust.policy.overlay)
@@ -1880,7 +1882,7 @@ async fn run_single_turn(
     if let Some(lsp) = &shared.lsp {
         if trust.state.is_restricted() {
             lsp.configure(&workspace_root, None);
-        } else if latest.active_backend == BackendKind::Native {
+        } else if backend_kind == BackendKind::Native {
             lsp.configure(
                 &workspace_root,
                 workspace_servers(&shared.lsp_config, &trust, &protected_globs),
@@ -1889,17 +1891,15 @@ async fn run_single_turn(
     }
     // External agents can change project settings without asking, so no server may
     // load the project during their turn.
-    let _lsp_pause = match &shared.lsp {
-        Some(lsp) if latest.active_backend != BackendKind::Native => {
-            Some(lsp.pause(&workspace_root).await)
-        }
+    let lsp_pause = match &shared.lsp {
+        Some(lsp) if backend_kind != BackendKind::Native => Some(lsp.pause(&workspace_root).await),
         _ => None,
     };
 
     let scope = Arc::new(TurnScope {
         session_id: sid_task.to_string(),
         workspace_root: workspace_root.clone(),
-        backend_name: latest.active_backend.as_str().to_string(),
+        backend_name: backend_kind.as_str().to_string(),
         autonomy_mode: latest.autonomy_mode,
         protected_globs,
         policy: trust.policy,
@@ -1976,7 +1976,7 @@ async fn run_single_turn(
     // lose the conversation when their session is replaced by a rewind.
     if latest.rewind_seed_pending
         && matches!(
-            latest.active_backend,
+            backend_kind,
             BackendKind::Claude | BackendKind::Codex | BackendKind::Acp
         )
     {
@@ -2074,6 +2074,7 @@ async fn run_single_turn(
         }
     }
 
+    drop(lsp_pause);
     // Release the workspace first, so a client that sees `idle` can rewind at once.
     drop(queued.workspace_guard);
     shared

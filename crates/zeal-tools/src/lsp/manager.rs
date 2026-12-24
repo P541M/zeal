@@ -83,6 +83,8 @@ struct ServerSlot {
     running: Option<RunningServer>,
     failures: u32,
     last_error: Option<String>,
+    /// Failures of servers started before this one belong to earlier settings.
+    first_generation: u64,
     open_docs: VecDeque<OpenDoc>,
     /// Edited files whose results were lost when the server was stopped during its
     /// load. They are sent again after the next start.
@@ -213,12 +215,14 @@ impl LspManager {
                 continue;
             }
             state.stop_server(&key);
+            let next_generation = state.next_gen;
             // Files that still have to be checked are kept for the next server.
             if let Some(slot) = state.servers.get_mut(&key) {
                 slot.spec = spec.clone();
                 slot.run_project_code = run_project_code;
                 slot.failures = 0;
                 slot.last_error = None;
+                slot.first_generation = next_generation;
                 slot.open_docs.clear();
             }
         }
@@ -302,9 +306,10 @@ impl LspManager {
         }
     }
 
-    /// Call before many files below `root` are replaced, for example by a merge,
-    /// or by a program that does not announce its edits: stops the static-profile servers and keeps them stopped until the result is dropped.
-    /// The new files may contain a blocker that no `before_edit` announced.
+    /// Call before many files below `root` are replaced, for example by a merge, or by
+    /// a program that does not announce its edits: stops the static-profile servers and
+    /// keeps them stopped until the result is dropped. The new files may contain a
+    /// blocker that no `before_edit` announced.
     pub async fn pause(&self, root: &Path) -> LspPause {
         let dir = canonicalize_root(root);
         if let Ok(mut state) = self.inner.state.lock() {
@@ -557,6 +562,7 @@ impl LspManager {
                 running: None,
                 failures: 0,
                 last_error: None,
+                first_generation: 0,
                 open_docs: VecDeque::new(),
                 unchecked: Vec::new(),
             });
@@ -875,9 +881,15 @@ fn spawn_supervisor(mut args: SupervisorArgs) -> JoinHandle<()> {
 
         if let Some(inner) = args.weak_inner.upgrade()
             && let Ok(mut state) = inner.state.lock()
-            && let Some(slot) = state.servers.get_mut(&args.key)
         {
-            if exited_by_itself {
+            state
+                .stopping
+                .retain(|server| !Arc::ptr_eq(&server.client, &args.client));
+            let Some(slot) = state.servers.get_mut(&args.key) else {
+                let _ = args.stopped_tx.send(true);
+                return;
+            };
+            if exited_by_itself && args.generation >= slot.first_generation {
                 let finished_loading = !args.client.has_load_options();
                 let ran_for = args.client.initialized_at().map(|t| t.elapsed());
                 slot.failures = failures_after_stop(slot.failures, ran_for, finished_loading);
