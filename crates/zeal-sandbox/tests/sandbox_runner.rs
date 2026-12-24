@@ -211,10 +211,17 @@ fn seatbelt_and_bwrap_generators_scope_writes_and_deny_secret_paths() {
     assert!(!ro_seatbelt.contains(r#"(subpath "/work/repo")"#));
     assert!(!ro_seatbelt.contains("(deny network*)"));
     let ro_bwrap = SandboxRunner::build_bwrap_args(&policy, "/bin/sh", &[]);
+    let ro_ws_idx = ro_bwrap
+        .windows(3)
+        .position(|w| w == ["--ro-bind", "/work/repo", "/work/repo"])
+        .expect("workspace bound read-only");
+    let tmp_bind_idx = ro_bwrap
+        .windows(3)
+        .position(|w| w == ["--bind", "/work/tmp", "/work/tmp"])
+        .expect("temp_dir bound rw");
     assert!(
-        ro_bwrap
-            .windows(3)
-            .any(|w| w == ["--ro-bind", "/work/repo", "/work/repo"])
+        tmp_bind_idx > ro_ws_idx,
+        "temp_dir bind must come after workspace_root bind so nested temp dirs stay writable: {ro_bwrap:?}"
     );
     assert!(!ro_bwrap.contains(&"--unshare-net".to_string()));
 }

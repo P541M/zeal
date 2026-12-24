@@ -879,7 +879,6 @@ impl TuiApp {
                 ..
             } => {
                 self.active_backend = to_backend;
-                self.model = None;
                 self.push_system(format!(
                     "── Handoff: {} -> {} ({}) ──",
                     from_backend.as_str(),
@@ -2199,6 +2198,13 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("time")
             .as_secs() as i64;
+        app.apply_event(live(ServerEvent::SessionUpdated {
+            session_id: "s1".to_string(),
+            autonomy_mode: AutonomyMode::Supervised,
+            active_backend: BackendKind::Codex,
+            model: Some("o4-mini".to_string()),
+            acp_agent: None,
+        }));
         app.apply_event(live(ServerEvent::HandoffCreated {
             handoff_id: "ho-1".to_string(),
             session_id: "s1".to_string(),
@@ -2228,8 +2234,8 @@ mod tests {
             "missing handoff banner:\n{rendered}"
         );
         assert!(
-            rendered.contains("codex"),
-            "active backend should update to codex:\n{rendered}"
+            rendered.contains("codex/o4-mini"),
+            "HandoffCreated must preserve model set by SessionUpdated:\n{rendered}"
         );
         assert!(
             rendered.contains("claude: 4m"),

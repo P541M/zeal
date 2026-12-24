@@ -78,12 +78,8 @@ pub async fn run_shell_sandboxed(
 
     let sandbox_enabled = effective_policy.mode != SandboxMode::Off;
     if sandbox_enabled {
-        std::fs::create_dir_all(&effective_policy.temp_dir).map_err(|err| {
-            ToolError::Shell(format!(
-                "failed to create sandbox temp_dir '{}': {err}",
-                effective_policy.temp_dir.display()
-            ))
-        })?;
+        SandboxRunner::create_private_temp_dir(&effective_policy.temp_dir)
+            .map_err(|err| ToolError::Shell(err.to_string()))?;
     }
 
     let cwd = args
@@ -359,9 +355,13 @@ fn build_shell_command(
     };
     #[cfg(not(windows))]
     let (mut cmd, guard) = {
-        let mut c = CommandBuilder::new("sh");
-        c.arg("-c");
-        c.arg(command);
+        let base_args = vec!["-c".to_string(), command.to_string()];
+        let (prog, argv) = SandboxRunner::wrap_command_argv(policy, "sh", &base_args)
+            .unwrap_or_else(|| ("sh".to_string(), base_args));
+        let mut c = CommandBuilder::new(prog);
+        for arg in argv {
+            c.arg(arg);
+        }
         (c, TempScriptGuard)
     };
 
@@ -369,6 +369,11 @@ fn build_shell_command(
     cmd.env_clear();
     for (k, v) in SandboxRunner::build_env(policy, std::env::vars().collect()) {
         cmd.env(k, v);
+    }
+    #[cfg(windows)]
+    {
+        // Prevent cmd.exe from searching the repository cwd for bare executables.
+        cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
     }
     Ok((cmd, guard))
 }

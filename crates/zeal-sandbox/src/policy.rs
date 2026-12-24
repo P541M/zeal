@@ -240,13 +240,6 @@ pub fn build_bwrap_args(policy: &SandboxPolicy, program: &str, args: &[String]) 
         "/proc".to_string(),
     ];
 
-    if !policy.temp_dir.as_os_str().is_empty() {
-        let tmp = policy.temp_dir.to_string_lossy().into_owned();
-        out.push("--bind".to_string());
-        out.push(tmp.clone());
-        out.push(tmp);
-    }
-
     if !policy.workspace_root.as_os_str().is_empty() {
         let ws = policy.workspace_root.to_string_lossy().into_owned();
         let flag = if policy.mode == SandboxMode::WorkspaceWrite {
@@ -257,6 +250,13 @@ pub fn build_bwrap_args(policy: &SandboxPolicy, program: &str, args: &[String]) 
         out.push(flag.to_string());
         out.push(ws.clone());
         out.push(ws);
+    }
+
+    if !policy.temp_dir.as_os_str().is_empty() {
+        let tmp = policy.temp_dir.to_string_lossy().into_owned();
+        out.push("--bind".to_string());
+        out.push(tmp.clone());
+        out.push(tmp);
     }
 
     if policy.mode == SandboxMode::WorkspaceWrite {

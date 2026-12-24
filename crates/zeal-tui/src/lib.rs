@@ -563,6 +563,8 @@ pub async fn run_tui(mut conn: ClientConnection, opts: TuiLaunchOptions) -> Resu
         })
         .await?;
     }
+    conn.send_command(ClientCommand::CheckProviderHealth)
+        .await?;
 
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Event>();
     let _input_guard = InputThreadGuard::spawn(input_tx);

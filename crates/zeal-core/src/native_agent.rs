@@ -424,10 +424,19 @@ impl NativeAgentBackend {
                 && last.role == MessageRole::User
                 && let Some(ContentBlock::Text { text }) = last.content.last_mut()
             {
-                if current_prompt.starts_with("<handoff>\n")
-                    && current_prompt.ends_with(&format!("\n\n{text}"))
+                if let Some((_prefix, orig)) = current_prompt
+                    .starts_with("<handoff>\n")
+                    .then(|| current_prompt.split_once("</handoff>\n\n"))
+                    .flatten()
                 {
-                    *text = current_prompt.to_string();
+                    if text == orig {
+                        *text = current_prompt.to_string();
+                    } else if let Some(head) = text.strip_suffix(&format!("\n\n{orig}")) {
+                        *text = format!("{head}\n\n{current_prompt}");
+                    } else {
+                        text.push_str("\n\n");
+                        text.push_str(current_prompt);
+                    }
                 } else {
                     text.push_str("\n\n");
                     text.push_str(current_prompt);
@@ -812,4 +821,54 @@ pub fn native_tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reconstruct_messages_does_not_duplicate_user_text_on_handoff_after_orphan() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = Arc::new(EventStore::open(&dir.path().join("zeal.db")).expect("open"));
+        let sess = store
+            .create_session(&dir.path().to_string_lossy(), Some("t"))
+            .expect("session");
+        store
+            .append_event(
+                &sess.id,
+                None,
+                &ServerEvent::UserMessage {
+                    content: "prev".to_string(),
+                },
+            )
+            .expect("ev1");
+        store
+            .append_event(
+                &sess.id,
+                None,
+                &ServerEvent::UserMessage {
+                    content: "new".to_string(),
+                },
+            )
+            .expect("ev2");
+
+        let backend = NativeAgentBackend {
+            store,
+            config: LlmConfig::default(),
+            config_dir: dir.path().to_path_buf(),
+            secrets: None,
+            provider_override: None,
+        };
+        let prompt = "<handoff>\n## Summary\n</handoff>\n\nnew";
+        let msgs = backend
+            .reconstruct_messages(&sess.id, prompt)
+            .await
+            .expect("reconstruct");
+        assert_eq!(msgs.len(), 1);
+        let ContentBlock::Text { ref text } = msgs[0].content[0] else {
+            panic!("expected text block");
+        };
+        assert_eq!(text, "prev\n\n<handoff>\n## Summary\n</handoff>\n\nnew");
+    }
 }

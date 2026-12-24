@@ -1007,6 +1007,10 @@ impl CoreEngine {
                 session_id,
                 content,
             } => {
+                // Hold `write_lock` across session read, backend resolution,
+                // UserMessage persistence, and queue enqueueing so `SwitchBackend`
+                // (which acquires `write_lock -> session_turns`) can never race.
+                let _wl_guard = self.write_lock.lock().await;
                 let store = Arc::clone(&self.store);
                 let sid_check = session_id.clone();
                 let session = tokio::task::spawn_blocking(move || store.get_session(&sid_check))
@@ -1056,17 +1060,21 @@ impl CoreEngine {
                     None => None,
                 };
 
-                // Persist UserMessage synchronously before enqueuing the turn.
-                let user_event = persist_and_broadcast(
-                    &self.store,
-                    &self.write_lock,
-                    &self.tx,
-                    &session_id,
-                    ServerEvent::UserMessage {
-                        content: content.clone(),
-                    },
-                )
+                // Persist UserMessage synchronously before enqueuing the turn (under _wl_guard).
+                let store_msg = Arc::clone(&self.store);
+                let sid_msg = session_id.clone();
+                let content_msg = content.clone();
+                let user_event = blocking(move || {
+                    store_msg.append_event(
+                        &sid_msg,
+                        None,
+                        &ServerEvent::UserMessage {
+                            content: content_msg,
+                        },
+                    )
+                })
                 .await?;
+                let _ = self.tx.send(user_event.clone());
 
                 let queue_tx = self.ensure_session_worker(&session_id).await;
                 {
@@ -1569,7 +1577,11 @@ impl CoreEngine {
                 let summary_for_db = summary_md.clone();
                 let reason_for_db = handoff_reason.clone();
                 let handoff_id_db = handoff_id.clone();
-                let (session_env, handoff_env) = blocking(move || {
+                let result = blocking(move || {
+                    let current = store_write.get_session(&sid_write)?;
+                    if current.active_backend != from_backend {
+                        return Ok(None);
+                    }
                     let updated = store_write.update_session_backend_with_acp(
                         &sid_write,
                         target_backend,
@@ -1612,9 +1624,15 @@ impl CoreEngine {
                             summary_md: summary_for_db,
                         },
                     )?;
-                    Ok((session_env, handoff_env))
+                    Ok(Some((session_env, handoff_env)))
                 })
                 .await?;
+
+                let Some((session_env, handoff_env)) = result else {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: "session backend changed concurrently; retry handoff".to_string(),
+                    });
+                };
 
                 let _ = self.tx.send(session_env);
                 let _ = self.tx.send(handoff_env);
@@ -1919,18 +1937,8 @@ async fn run_single_turn(
     };
 
     let mut prompt = queued.content;
-    let handoff_seed = {
-        let store = Arc::clone(&shared.store);
-        let sid = sid_task.to_string();
-        match blocking(move || store.take_handoff_seed(&sid)).await {
-            Ok(seed) => seed,
-            Err(err) => {
-                warn!(error = %err, "failed to load handoff seed for session");
-                None
-            }
-        }
-    };
-    if let Some(handoff_md) = handoff_seed {
+    let used_handoff_seed = latest.handoff_seed_md.is_some();
+    if let Some(ref handoff_md) = latest.handoff_seed_md {
         prompt = format!("<handoff>\n{handoff_md}\n</handoff>\n\n{prompt}");
     } else if latest.rewind_seed_pending
         && matches!(
@@ -2011,7 +2019,16 @@ async fn run_single_turn(
     }
 
     match end {
-        TurnEnd::Completed => shared.emit(sid_task, ServerEvent::TurnCompleted).await,
+        TurnEnd::Completed => {
+            if used_handoff_seed {
+                let store = Arc::clone(&shared.store);
+                let sid = sid_task.to_string();
+                if let Err(err) = blocking(move || store.clear_handoff_seed(&sid)).await {
+                    warn!(session_id = sid_task, error = %err, "failed to clear handoff seed");
+                }
+            }
+            shared.emit(sid_task, ServerEvent::TurnCompleted).await;
+        }
         TurnEnd::Cancelled => {}
         TurnEnd::Failed(message) => {
             shared
@@ -2647,8 +2664,21 @@ fn build_turn_sandbox_policy(
             denied_read_paths.push(home.join(rel));
         }
     }
-    let safe_sid = short_ident(session_id);
-    let temp_dir = std::env::temp_dir().join("zeal-sandbox").join(safe_sid);
+    let safe_sid: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let dir_name = if safe_sid.is_empty() {
+        "session".to_string()
+    } else {
+        safe_sid
+    };
+    let temp_root = state_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("zeal-sandbox-tmp"))
+        .unwrap_or_else(|| std::env::temp_dir().join("zeal-sandbox-tmp"));
+    let temp_dir = temp_root.join(dir_name);
     SandboxPolicy {
         mode: settings.mode,
         workspace_root: workspace_root.to_path_buf(),

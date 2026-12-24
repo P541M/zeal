@@ -147,8 +147,60 @@ impl SandboxRunner {
         policy::build_bwrap_args(policy, program, args)
     }
 
+    /// Returns a wrapped `(program, args)` invocation using `sandbox-exec` (macOS)
+    /// or `bwrap` (Linux) when `policy.mode != SandboxMode::Off` and the platform
+    /// sandbox binary is available. Returns `None` on Windows or when no Unix
+    /// sandbox wrapper binary is installed.
+    #[must_use]
+    pub fn wrap_command_argv(
+        policy: &SandboxPolicy,
+        program: &str,
+        args: &[String],
+    ) -> Option<(String, Vec<String>)> {
+        #[cfg(unix)]
+        {
+            unix::wrap_command_argv(policy, program, args)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (policy, program, args);
+            None
+        }
+    }
+
+    /// Creates `dir` with owner-only permissions (`0700` on Unix).
+    pub fn create_private_temp_dir(dir: &std::path::Path) -> Result<(), SandboxError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(dir).map_err(|err| {
+                SandboxError::SetupFailed(format!(
+                    "failed to create sandbox temp_dir '{}': {err}",
+                    dir.display()
+                ))
+            })?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(dir).map_err(|err| {
+                SandboxError::SetupFailed(format!(
+                    "failed to create sandbox temp_dir '{}': {err}",
+                    dir.display()
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
     /// Validates `policy`, prepares the isolated temp directory, scrubs `ZEAL_*`
     /// env vars, and spawns `cmd` inside the platform process-tree sandbox.
+    ///
+    /// Note: Because `std::process::Command::get_envs()` does not reveal whether
+    /// `cmd.env_clear()` was called, this method merges `std::env::vars()` with
+    /// explicit `cmd.env(...)` / `cmd.env_remove(...)` overrides. Callers that
+    /// must withhold specific ambient variables should use `cmd.env_remove(...)`.
     ///
     /// Fails closed (returns `Err`) whenever `policy.mode != SandboxMode::Off`
     /// and validation or OS sandbox setup fails.
@@ -159,12 +211,7 @@ impl SandboxRunner {
         Self::validate_policy(policy)?;
 
         if policy.mode != SandboxMode::Off {
-            std::fs::create_dir_all(&policy.temp_dir).map_err(|err| {
-                SandboxError::SetupFailed(format!(
-                    "failed to create sandbox temp_dir '{}': {err}",
-                    policy.temp_dir.display()
-                ))
-            })?;
+            Self::create_private_temp_dir(&policy.temp_dir)?;
         }
 
         let effective_env = Self::build_env(policy, merge_command_env(cmd));

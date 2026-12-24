@@ -812,6 +812,20 @@ impl EventStore {
         Ok(seed)
     }
 
+    /// Clears `sessions.handoff_seed_md` (and `rewind_seed_pending`) once a
+    /// turn that received the handoff bundle has completed successfully.
+    pub fn clear_handoff_seed(&self, session_id: &str) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        let updated = conn.execute(
+            "UPDATE sessions SET handoff_seed_md = NULL, rewind_seed_pending = 0 WHERE id = ?1",
+            params![session_id],
+        )?;
+        if updated == 0 {
+            return Err(CoreError::SessionNotFound(session_id.to_string()));
+        }
+        Ok(())
+    }
+
     /// Persists the backend-native external session ID for future turn resumption.
     pub fn update_external_session_id(
         &self,
@@ -1163,7 +1177,9 @@ impl EventStore {
             (None, true)
         };
         tx.execute(
-            "UPDATE sessions SET external_session_id = ?1, rewind_seed_pending = ?2 WHERE id = ?3",
+            "UPDATE sessions
+             SET external_session_id = ?1, rewind_seed_pending = ?2, handoff_seed_md = NULL
+             WHERE id = ?3",
             params![external_session_id, seed_pending, target.session_id],
         )?;
         let envelope = insert_event(&tx, &target.session_id, None, restored_event)?;

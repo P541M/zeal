@@ -456,3 +456,299 @@ async fn switch_backend_while_turn_running_rejects_or_cancels_without_race() {
         "two backends must never run concurrently on the same session"
     );
 }
+
+#[tokio::test]
+async fn rewind_clears_stale_handoff_seed_and_preserves_rewind_seed() {
+    let dir = TempDir::new().expect("tempdir");
+    let ws = dir.path().join("repo");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&ws).expect("create ws");
+    std::fs::create_dir_all(&state_dir).expect("create state");
+    init_git_repo(&ws);
+
+    let store = Arc::new(EventStore::open(&state_dir.join("zeal.db")).expect("open store"));
+    let claude = Arc::new(RecordingBackend::new(BackendKind::Claude, "ok1", None));
+    let codex = Arc::new(RecordingBackend::new(BackendKind::Codex, "ok2", None));
+    let codex_prompts = Arc::clone(&codex.prompts);
+
+    let mut reg = BackendRegistry::new();
+    reg.register(claude);
+    reg.register(codex);
+
+    let engine = CoreEngine::with_shared_store(
+        Arc::clone(&store),
+        ZealConfig::default(),
+        state_dir,
+        reg,
+        BackendKind::Claude,
+    )
+    .with_safety_net();
+    let mut rx = engine.subscribe_broadcast();
+
+    let sid = match engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws.to_string_lossy().into_owned(),
+                title: Some("Rewind Handoff Test".to_string()),
+                backend: Some(BackendKind::Claude),
+                model: None,
+                autonomy_mode: Some(AutonomyMode::Supervised),
+                acp_agent: None,
+            },
+            true,
+        )
+        .await
+        .expect("create")
+    {
+        CommandOutcome::Accepted {
+            session_id: Some(id),
+        } => id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: sid.clone(),
+                content: "Initial goal".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("turn 1");
+    wait_for_idle(&mut rx, &sid).await;
+
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: sid.clone(),
+                content: "TURN2_LEAK_AFTER_REWIND".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("turn 2");
+    wait_for_idle(&mut rx, &sid).await;
+
+    // Handoff saves TURN2 inside handoff_seed_md.
+    engine
+        .handle_command(
+            ClientCommand::SwitchBackend {
+                session_id: sid.clone(),
+                target_backend: BackendKind::Codex,
+                target_model: None,
+                target_acp_agent: None,
+                reason: Some("switch".to_string()),
+            },
+            false,
+        )
+        .await
+        .expect("switch");
+    assert!(
+        store
+            .get_session(&sid)
+            .expect("get")
+            .handoff_seed_md
+            .is_some()
+    );
+
+    // Rewind Turn 2 — must clear stale handoff_seed_md!
+    let checkpoints = store.list_checkpoints(&sid).expect("list checkpoints");
+    let turn2_cp = checkpoints.first().expect("cp");
+    engine
+        .handle_command(
+            ClientCommand::RestoreCheckpoint {
+                session_id: sid.clone(),
+                checkpoint_id: turn2_cp.id.clone(),
+            },
+            true,
+        )
+        .await
+        .expect("rewind");
+
+    assert_eq!(
+        store.get_session(&sid).expect("get").handoff_seed_md,
+        None,
+        "rewind must clear stale handoff_seed_md"
+    );
+
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: sid.clone(),
+                content: "After rewind".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("post-rewind turn");
+    wait_for_idle(&mut rx, &sid).await;
+
+    let prompts = codex_prompts.lock().expect("prompts");
+    assert_eq!(prompts.len(), 1);
+    assert!(
+        !prompts[0].contains("TURN2_LEAK_AFTER_REWIND"),
+        "rewound turn leaked via stale handoff_seed_md: {:?}",
+        prompts[0]
+    );
+    assert!(
+        !prompts[0].contains("<handoff>"),
+        "stale <handoff> must not be injected after rewind: {:?}",
+        prompts[0]
+    );
+}
+
+struct FailOnceBackend {
+    fail_first: AtomicUsize,
+    prompts: Arc<Mutex<Vec<String>>>,
+}
+
+impl AgentBackend for FailOnceBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Codex
+    }
+
+    fn run_turn<'a>(
+        &'a self,
+        req: BackendTurnRequest,
+        event_tx: mpsc::Sender<BackendEvent>,
+        _on_permission: PermissionCallback,
+        _on_spawn: Option<ChildPidCallback>,
+        _cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        let prompts = Arc::clone(&self.prompts);
+        let should_fail = self.fail_first.fetch_add(1, Ordering::SeqCst) == 0;
+        Box::pin(async move {
+            prompts.lock().expect("prompts").push(req.prompt);
+            if should_fail {
+                return Err(AgentError::SpawnFailed("simulated spawn failure".into()));
+            }
+            let _ = event_tx
+                .send(BackendEvent::TokenDelta("recovered".into()))
+                .await;
+            let _ = event_tx.send(BackendEvent::TurnCompleted).await;
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn failed_turn_preserves_handoff_seed_until_turn_completes() {
+    let dir = TempDir::new().expect("tempdir");
+    let ws = dir.path().join("repo");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&ws).expect("create ws");
+    std::fs::create_dir_all(&state_dir).expect("create state");
+
+    let store = Arc::new(EventStore::open(&state_dir.join("zeal.db")).expect("open store"));
+    let codex_prompts = Arc::new(Mutex::new(Vec::new()));
+    let mut reg = BackendRegistry::new();
+    reg.register(Arc::new(RecordingBackend::new(
+        BackendKind::Claude,
+        "initial reply",
+        None,
+    )));
+    reg.register(Arc::new(FailOnceBackend {
+        fail_first: AtomicUsize::new(0),
+        prompts: Arc::clone(&codex_prompts),
+    }));
+
+    let engine = CoreEngine::with_shared_store(
+        Arc::clone(&store),
+        ZealConfig::default(),
+        state_dir,
+        reg,
+        BackendKind::Claude,
+    );
+    let mut rx = engine.subscribe_broadcast();
+
+    let sid = match engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws.to_string_lossy().into_owned(),
+                title: Some("Seed Retry".to_string()),
+                backend: Some(BackendKind::Claude),
+                model: None,
+                autonomy_mode: Some(AutonomyMode::Supervised),
+                acp_agent: None,
+            },
+            true,
+        )
+        .await
+        .expect("create")
+    {
+        CommandOutcome::Accepted {
+            session_id: Some(id),
+        } => id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: sid.clone(),
+                content: "First turn".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("turn 1");
+    wait_for_idle(&mut rx, &sid).await;
+
+    engine
+        .handle_command(
+            ClientCommand::SwitchBackend {
+                session_id: sid.clone(),
+                target_backend: BackendKind::Codex,
+                target_model: None,
+                target_acp_agent: None,
+                reason: Some("rate limit".to_string()),
+            },
+            false,
+        )
+        .await
+        .expect("switch");
+
+    // Attempt 1 fails to spawn — handoff seed MUST be preserved!
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: sid.clone(),
+                content: "Retry me".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("failed attempt");
+    wait_for_idle(&mut rx, &sid).await;
+    assert!(
+        store
+            .get_session(&sid)
+            .expect("get")
+            .handoff_seed_md
+            .is_some(),
+        "handoff_seed_md must survive a failed turn"
+    );
+
+    // Attempt 2 succeeds — receives <handoff> and clears seed.
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: sid.clone(),
+                content: "Second try".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("retry attempt");
+    wait_for_idle(&mut rx, &sid).await;
+    assert_eq!(
+        store.get_session(&sid).expect("get").handoff_seed_md,
+        None,
+        "handoff_seed_md must be cleared after successful turn"
+    );
+
+    let prompts = codex_prompts.lock().expect("prompts");
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("<handoff>") && prompts[1].contains("Second try"));
+}
