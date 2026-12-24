@@ -28,7 +28,7 @@ Later slices: compaction, FTS5 memory, usage ledger (2B-2); MCP client, plugins,
 ## 3. Symbol Index
 
 - **Languages:** Rust, Python, TypeScript (`.ts`, `.tsx`). Grammars are compiled in, with Zeal's own queries: the query bundled with the TypeScript grammar finds no classes or functions.
-- **Content:** name, kind, file, lines, container, and a one-line signature. A signature ends before the body or the `=`, so values of constants never enter it. It has at most 160 characters and no control characters.
+- **Content:** name, kind, file, lines, container, and a one-line signature. A signature ends before the body or the `=`, so values of constants never enter it. Default values of parameters are replaced by `…`. It has at most 160 characters and no control characters.
 - **Files:** the walker of `search_files`: `.gitignore` and `.zealignore` apply, links and junctions are not followed, `.git`, `.zeal`, and `.env*` are excluded. The built-in secret names and `extra_protected_globs` are excluded too.
 - **Limits:** 5,000 files, 512 KiB per file. Only files whose size or modification time changed are parsed again. Refreshing has a deadline (1.5 s at turn start, 10 s for a tool). A partial index is used, labelled as partial, and completed by later refreshes.
 - **Ranking:** the number of other files that mention the name, divided by the number of definitions with that name. Symbols in files changed in the last 24 hours count double, unless more than 20 files changed.
@@ -68,11 +68,12 @@ Language servers can run code from the repository. `rust-analyzer` runs build sc
 | Workspace | Behaviour |
 | :--- | :--- |
 | Untrusted, changed, or invalid configuration | No server starts, and running ones stop. Agents are read-only there anyway. The symbol index works |
-| Everything else, by default (**static profile**) | Only the server named `rust` starts, with build scripts, procedural macros, `cargo check`, and automatic reload off, and only for the `Cargo.toml` in the workspace root. The analyzer still reports syntax errors, unresolved names, and type mismatches |
+| Everything else, by default (**static profile**) | Only the server named `rust` starts, with build scripts, procedural macros, `cargo check`, and automatic reload off, and only for the `Cargo.toml` in the workspace root. The analyzer still reports syntax errors and type mismatches, but not unresolved names, methods, or imports |
 | `run_project_code = true` (**full profile**) | Everything the server offers, including `cargo check` in its own target directory. Other servers start only with this setting |
 
 - `run_project_code` is off by default. The user can set it globally, a project in its trusted configuration. A project can also switch it off. The trust review states what the setting and custom commands do.
 - **The static profile refuses to start** if, between the workspace and its Git root, there is a `.cargo/config` or `.cargo/config.toml`, a `rust-analyzer.toml` or `.rust-analyzer.toml`, or a `rust-toolchain` file with a `path`. Each can make the tools run a program chosen by the repository. The check is repeated before every message with file content, and the server is stopped **before** an edit of such a file is executed. Otherwise permission to edit would become permission to run programs.
+- **Checked with rust-analyzer 1.100.1:** in the static profile no build script, macro, or `rustc-wrapper` ran. With `rust-analyzer.toml` or `.cargo/config.toml` in the root they did, so both must block. The same files in a member crate had no effect. `diagnostics.experimental.enable` would add unresolved names, but it also reports valid code that uses generated items, so it stays off.
 - In the static profile the server's working directory is that of its program, so the toolchain file cannot select a different `rust-analyzer`.
 - `cargo metadata` may still download dependencies. It does not run them.
 - **Trust given in 2A does not carry over.** `[lsp]` was ignored when the user reviewed it, so the bundle hash label becomes `zeal-trust-v3` and every trusted workspace asks once more.
