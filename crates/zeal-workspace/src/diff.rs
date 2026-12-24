@@ -152,6 +152,8 @@ pub fn compute_worktree_diff(
         let wt_path = worktree_root.join(Path::new(&rel));
         let wt_bytes = match std::fs::read(&wt_path) {
             Ok(bytes) => Some(bytes),
+            // There is no file any more if a directory took its place.
+            Err(_) if wt_path.is_dir() => None,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => return Err(WorkspaceError::io(&wt_path, err)),
         };
@@ -523,7 +525,8 @@ fn collect_changed_paths(
         }
         let is_rename_or_copy = matches!(entry[0], b'R' | b'C') || matches!(entry[1], b'R' | b'C');
         let rel = String::from_utf8_lossy(&entry[3..]).replace('\\', "/");
-        if !rel.is_empty() {
+        // A path with `/` at the end is a repository inside this one, not a file.
+        if !rel.is_empty() && !rel.ends_with('/') {
             set.insert(rel);
         }
         if is_rename_or_copy {
@@ -681,4 +684,34 @@ fn is_safe_rel_path(rel: &str) -> bool {
         return false;
     }
     path.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+#[cfg(test)]
+#[path = "../tests/support/git.rs"]
+mod git_support;
+
+#[cfg(test)]
+mod tests {
+    use super::git_support::run_git;
+    use super::*;
+
+    #[test]
+    fn a_base_file_is_found_by_its_exact_path_only() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).expect("mkdir");
+        run_git(&root, &["init", "-q"]);
+        std::fs::write(root.join("a.txt"), "one\n").expect("write");
+        std::fs::write(root.join("[a].txt"), "two\n").expect("write");
+        run_git(&root, &["add", "-A"]);
+        run_git(&root, &["commit", "-qm", "initial"]);
+        let git = crate::find_git(None, &root).expect("git");
+        let read = |rel| read_base_blob(&git, &root, "HEAD", rel).expect("read");
+        assert_eq!(read("a.txt").as_deref(), Some(b"one\n".as_slice()));
+        assert_eq!(read("[a].txt").as_deref(), Some(b"two\n".as_slice()));
+        // Git gives these a special meaning unless told otherwise.
+        for rel in [":a.txt", ":/a.txt", ":(top)a.txt", ":(glob)*"] {
+            assert_eq!(read(rel), None, "{rel}");
+        }
+    }
 }

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-use zeal_workspace::{WorktreeManager, compute_worktree_diff, find_git};
+use zeal_workspace::{WorkspaceFileDiffStatus, WorktreeManager, compute_worktree_diff, find_git};
 
 #[path = "support/git.rs"]
 mod git_support;
@@ -282,4 +282,33 @@ fn a_file_in_place_of_a_submodule_shows_no_commit() {
         .map(|line| line.content.as_str())
         .collect();
     assert_eq!(lines, ["now a file"]);
+}
+
+#[test]
+fn directories_do_not_hide_the_other_changes() {
+    let repo = Repo::new();
+    std::fs::write(repo.root.join("b.txt"), "one\n").expect("write");
+    run_git(&repo.root, &["add", "-A"]);
+    run_git(&repo.root, &["commit", "-qm", "second"]);
+    let wt = repo.manager().create("sess", "wt").expect("create");
+    std::fs::remove_file(wt.path.join("a.txt")).expect("remove");
+    std::fs::create_dir(wt.path.join("a.txt")).expect("mkdir");
+    std::fs::write(wt.path.join("b.txt"), "two\n").expect("write");
+    let nested = wt.path.join("nested");
+    std::fs::create_dir(&nested).expect("mkdir");
+    run_git(&nested, &["init", "-q"]);
+    std::fs::write(nested.join("c.txt"), "three\n").expect("write");
+    run_git(&nested, &["add", "-A"]);
+    run_git(&nested, &["commit", "-qm", "nested"]);
+
+    let git = find_git(None, &repo.root).expect("git");
+    let files = compute_worktree_diff(&git, &wt.path, &wt.base_oid).expect("diff");
+    let changes: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.status)).collect();
+    assert_eq!(
+        changes,
+        [
+            ("a.txt", WorkspaceFileDiffStatus::Deleted),
+            ("b.txt", WorkspaceFileDiffStatus::Modified),
+        ]
+    );
 }

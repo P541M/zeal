@@ -104,6 +104,8 @@ impl GitBinary {
             // settings, which can name a program. No protocol has the name "none".
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_ALLOW_PROTOCOL", "none")
+            // A path that starts with a colon would be a pattern otherwise.
+            .env("GIT_LITERAL_PATHSPECS", "1")
             .env("LC_ALL", "C");
         // Passed as variables because a name with `=` is ambiguous after `-c`.
         cmd.env("GIT_CONFIG_COUNT", overrides.len().to_string());
