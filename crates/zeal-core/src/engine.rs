@@ -890,6 +890,7 @@ impl CoreEngine {
                 backend,
                 model,
                 autonomy_mode,
+                ..
             } => {
                 let resolved_backend = backend.unwrap_or(self.default_backend);
                 let resolved_mode = autonomy_mode.unwrap_or(self.config.permissions.default_mode);
@@ -1110,6 +1111,7 @@ impl CoreEngine {
                             autonomy_mode: updated.autonomy_mode,
                             active_backend: updated.active_backend,
                             model: updated.model,
+                            acp_agent: None,
                         },
                     )
                 })
@@ -1126,6 +1128,7 @@ impl CoreEngine {
                 session_id,
                 backend,
                 model,
+                ..
             } => {
                 let _guard = self.write_lock.lock().await;
                 let store = Arc::clone(&self.store);
@@ -1140,6 +1143,7 @@ impl CoreEngine {
                             autonomy_mode: updated.autonomy_mode,
                             active_backend: updated.active_backend,
                             model: updated.model,
+                            acp_agent: None,
                         },
                     )
                 })
@@ -1151,6 +1155,14 @@ impl CoreEngine {
                     session_id: Some(session_id),
                 })
             }
+
+            ClientCommand::CreateWorktree { .. }
+            | ClientCommand::ListWorktrees { .. }
+            | ClientCommand::GetWorktreeDiff { .. }
+            | ClientCommand::ApplyWorktreeHunks { .. }
+            | ClientCommand::RemoveWorktree { .. } => Ok(CommandOutcome::Rejected {
+                reason: "worktree commands are not yet implemented".to_string(),
+            }),
 
             ClientCommand::UpdateSettings { .. } => {
                 Ok(CommandOutcome::Accepted { session_id: None })

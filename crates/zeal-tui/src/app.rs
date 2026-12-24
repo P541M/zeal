@@ -73,6 +73,7 @@ impl ModelModeOption {
             Self::SetBackend(BackendKind::Native) => "Backend: Native Rust Agent",
             Self::SetBackend(BackendKind::Claude) => "Backend: Claude Code",
             Self::SetBackend(BackendKind::Codex) => "Backend: Codex CLI",
+            Self::SetBackend(BackendKind::Acp) => "Backend: ACP",
             Self::SetBackend(BackendKind::Echo) => "Backend: Echo",
         }
     }
@@ -467,6 +468,7 @@ impl TuiApp {
                 autonomy_mode,
                 active_backend,
                 model,
+                ..
             } => {
                 self.session_id = Some(session_id);
                 self.autonomy_mode = autonomy_mode;
@@ -737,6 +739,10 @@ impl TuiApp {
                     "verification '{hook}' failed (attempt {attempt}/{max_attempts}){next}"
                 ));
             }
+            ServerEvent::WorktreeStatusChanged { .. }
+            | ServerEvent::WorktreeList { .. }
+            | ServerEvent::DiffUpdated { .. }
+            | ServerEvent::WorktreeMerged { .. } => {}
         }
     }
 
@@ -1624,6 +1630,7 @@ mod tests {
                         autonomy_mode: zeal_protocol::AutonomyMode::Supervised,
                         active_backend: zeal_protocol::BackendKind::Claude,
                         model: Some("sonnet".to_string()),
+                        acp_agent: None,
                         created_at: 1,
                     },
                     zeal_protocol::SessionSummary {
@@ -1633,6 +1640,7 @@ mod tests {
                         autonomy_mode: zeal_protocol::AutonomyMode::Plan,
                         active_backend: zeal_protocol::BackendKind::Echo,
                         model: None,
+                        acp_agent: None,
                         created_at: 2,
                     },
                 ],
@@ -1737,6 +1745,7 @@ mod tests {
                 session_id: "s1".to_string(),
                 backend: BackendKind::Native,
                 model: None,
+                acp_agent: None,
             })
         );
 

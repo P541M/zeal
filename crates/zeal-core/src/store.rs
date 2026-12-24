@@ -44,6 +44,7 @@ impl SessionRecord {
             autonomy_mode: self.autonomy_mode,
             active_backend: self.active_backend,
             model: self.model.clone(),
+            acp_agent: None,
             created_at: self.created_at,
         }
     }
@@ -1213,6 +1214,7 @@ fn backend_kind_from_str(s: &str) -> Result<BackendKind, CoreError> {
         "native" => Ok(BackendKind::Native),
         "claude" => Ok(BackendKind::Claude),
         "codex" => Ok(BackendKind::Codex),
+        "acp" => Ok(BackendKind::Acp),
         "echo" => Ok(BackendKind::Echo),
         other => Err(CoreError::InvalidData(format!(
             "unknown active_backend in SQLite: '{other}'"
@@ -1285,5 +1287,9 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::CheckpointRestored { .. } => "checkpoint_restored",
         ServerEvent::HookCompleted { .. } => "hook_completed",
         ServerEvent::VerificationFailed { .. } => "verification_failed",
+        ServerEvent::WorktreeStatusChanged { .. } => "worktree_status_changed",
+        ServerEvent::WorktreeList { .. } => "worktree_list",
+        ServerEvent::DiffUpdated { .. } => "diff_updated",
+        ServerEvent::WorktreeMerged { .. } => "worktree_merged",
     }
 }

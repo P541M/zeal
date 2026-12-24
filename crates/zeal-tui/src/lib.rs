@@ -302,6 +302,7 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                                         session_id: sid,
                                         backend: *backend,
                                         model: None,
+                                        acp_agent: None,
                                     })
                                 }
                             };
@@ -468,6 +469,7 @@ pub async fn run_tui(mut conn: ClientConnection, opts: TuiLaunchOptions) -> Resu
             backend: opts.backend,
             model: opts.model.clone(),
             autonomy_mode: opts.autonomy_mode,
+            acp_agent: None,
         })
         .await?;
     }
@@ -537,6 +539,7 @@ pub async fn run_tui(mut conn: ClientConnection, opts: TuiLaunchOptions) -> Resu
                             backend: opts.backend,
                             model: opts.model.clone(),
                             autonomy_mode: opts.autonomy_mode,
+                            acp_agent: None,
                         })
                         .await?;
                     }

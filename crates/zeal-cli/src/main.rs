@@ -397,6 +397,7 @@ async fn attach_or_create_session(
                 backend: target.backend,
                 model: target.model,
                 autonomy_mode: target.autonomy_mode,
+                acp_agent: None,
             })
             .await?;
 
