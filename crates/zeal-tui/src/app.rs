@@ -1,5 +1,6 @@
 //! Pure state reducer and ratatui renderer for the Zeal TUI.
 
+use crate::diff_view::DiffReviewState;
 use crate::markdown::render_markdown_lines;
 use crate::trust_view::{TrustReview, escape_untrusted};
 use ratatui::Frame;
@@ -50,6 +51,7 @@ pub enum ActiveModal {
         /// The user chose a checkpoint and must confirm it.
         confirm: bool,
     },
+    DiffReview,
 }
 
 /// Option shown in the `Ctrl+P` Mode / Backend picker modal.
@@ -57,12 +59,13 @@ pub enum ActiveModal {
 pub enum ModelModeOption {
     SetAutonomy(AutonomyMode),
     SetBackend(BackendKind),
+    SetAcpAgent(&'static str),
 }
 
 impl ModelModeOption {
     /// Returns the display label for this modal item.
     #[must_use]
-    pub const fn label(&self) -> &'static str {
+    pub fn label(&self) -> &'static str {
         match self {
             Self::SetAutonomy(AutonomyMode::Plan) => "Mode: Plan (read-only)",
             Self::SetAutonomy(AutonomyMode::Supervised) => "Mode: Supervised (ask on edits/shell)",
@@ -75,6 +78,10 @@ impl ModelModeOption {
             Self::SetBackend(BackendKind::Codex) => "Backend: Codex CLI",
             Self::SetBackend(BackendKind::Acp) => "Backend: ACP",
             Self::SetBackend(BackendKind::Echo) => "Backend: Echo",
+            Self::SetAcpAgent("agy") => "ACP: agy",
+            Self::SetAcpAgent("gemini") => "ACP: gemini",
+            Self::SetAcpAgent("opencode") => "ACP: opencode",
+            Self::SetAcpAgent(_) => "ACP: custom",
         }
     }
 }
@@ -87,6 +94,9 @@ pub const MODEL_MODE_OPTIONS: &[ModelModeOption] = &[
     ModelModeOption::SetBackend(BackendKind::Claude),
     ModelModeOption::SetBackend(BackendKind::Codex),
     ModelModeOption::SetBackend(BackendKind::Native),
+    ModelModeOption::SetAcpAgent("agy"),
+    ModelModeOption::SetAcpAgent("gemini"),
+    ModelModeOption::SetAcpAgent("opencode"),
     ModelModeOption::SetBackend(BackendKind::Echo),
 ];
 
@@ -138,6 +148,7 @@ pub struct TuiApp {
     sessions: Vec<SessionSummary>,
     /// Checkpoints of the session, newest first. `None` until the list has arrived.
     checkpoints: Option<Vec<CheckpointSummary>>,
+    diff_review: DiffReviewState,
     active_modal: ActiveModal,
     /// Commands that follow from received events, sent by the event loop.
     outbox: Vec<ClientCommand>,
@@ -180,6 +191,7 @@ impl TuiApp {
             pending_approval: None,
             sessions: Vec::new(),
             checkpoints: None,
+            diff_review: DiffReviewState::default(),
             active_modal: ActiveModal::None,
             outbox: Vec::new(),
             replaying: true,
@@ -390,6 +402,29 @@ impl TuiApp {
         self.active_modal = ActiveModal::None;
     }
 
+    /// Opens the `Ctrl+D` Diff Review modal.
+    pub fn open_diff_review_modal(&mut self) {
+        self.diff_review.reset();
+        self.active_modal = ActiveModal::DiffReview;
+    }
+
+    /// Toggles accept/reject on the currently focused diff hunk.
+    pub fn diff_toggle_current(&mut self) {
+        self.diff_review.toggle_current();
+    }
+
+    /// Returns the `ApplyWorktreeHunks` command for selected hunks in Diff Review.
+    #[must_use]
+    pub fn diff_apply_command(&self) -> Option<ClientCommand> {
+        self.diff_review.apply_command()
+    }
+
+    /// Returns the `RemoveWorktree` command for the worktree in Diff Review.
+    #[must_use]
+    pub fn diff_remove_command(&self) -> Option<ClientCommand> {
+        self.diff_review.remove_command()
+    }
+
     /// Moves modal selection upward by one row.
     pub fn modal_move_up(&mut self) {
         match &mut self.active_modal {
@@ -402,6 +437,7 @@ impl TuiApp {
                 *selected = selected.saturating_sub(1);
                 *confirm = false;
             }
+            ActiveModal::DiffReview => self.diff_review.move_up(),
         }
     }
 
@@ -426,6 +462,7 @@ impl TuiApp {
                 *selected = (*selected + 1).min(count.saturating_sub(1));
                 *confirm = false;
             }
+            ActiveModal::DiffReview => self.diff_review.move_down(),
         }
     }
 
@@ -739,10 +776,37 @@ impl TuiApp {
                     "verification '{hook}' failed (attempt {attempt}/{max_attempts}){next}"
                 ));
             }
-            ServerEvent::WorktreeStatusChanged { .. }
-            | ServerEvent::WorktreeList { .. }
-            | ServerEvent::DiffUpdated { .. }
-            | ServerEvent::WorktreeMerged { .. } => {}
+            ServerEvent::WorktreeList { worktrees } => {
+                if let Some(active) = worktrees
+                    .into_iter()
+                    .find(|w| w.status == zeal_protocol::WorktreeStatus::Active)
+                {
+                    self.outbox.push(ClientCommand::GetWorktreeDiff {
+                        worktree_id: active.id,
+                    });
+                } else {
+                    self.diff_review.loaded = true;
+                }
+            }
+            ServerEvent::DiffUpdated { worktree_id, files } => {
+                self.diff_review.set_diff(worktree_id, files);
+            }
+            ServerEvent::WorktreeStatusChanged { worktree } => {
+                self.push_system(format!(
+                    "worktree {} status: {:?}",
+                    worktree.id, worktree.status
+                ));
+            }
+            ServerEvent::WorktreeMerged {
+                worktree_id,
+                applied_files,
+                applied_hunks,
+            } => {
+                self.push_system(format!(
+                    "merged {applied_hunks} hunk(s) from {worktree_id} ({})",
+                    applied_files.join(", ")
+                ));
+            }
         }
     }
 
@@ -971,6 +1035,10 @@ impl TuiApp {
             ActiveModal::Trust { scroll } => self.render_trust_modal(frame, scroll),
             ActiveModal::Rewind { selected, confirm } => {
                 self.render_rewind_modal(frame, selected, confirm);
+            }
+            ActiveModal::DiffReview => {
+                let area = centered_rect(90, 80, frame.area());
+                self.diff_review.render(frame, area);
             }
         }
     }
