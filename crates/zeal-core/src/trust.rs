@@ -1,11 +1,12 @@
 //! Workspace Trust: hash-pinned activation of repo-local configuration (D19).
 
 use crate::CoreError;
+use crate::config::AcpAgentEntry;
 use crate::hooks::{HookSet, HookSource};
 use crate::permissions::{PolicyOverlay, redact_secrets, strip_windows_verbatim_prefix};
 use crate::store::EventStore;
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, Metadata};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -35,6 +36,8 @@ const BUNDLE_DOMAIN: &str = "zeal-trust-v2";
 pub struct ProjectPolicy {
     pub overlay: PolicyOverlay,
     pub hooks: HookSet,
+    /// Custom ACP binaries declared in `.zeal/config.toml` (only populated when trusted).
+    pub acp_agents: HashMap<String, AcpAgentEntry>,
 }
 
 /// Result of evaluating a workspace's project configuration once.
@@ -207,6 +210,7 @@ impl WorkspaceTrust {
         self.policy = ProjectPolicy {
             overlay: PolicyOverlay::read_only(),
             hooks: HookSet::default(),
+            acp_agents: HashMap::new(),
         };
     }
 }
@@ -678,7 +682,7 @@ impl Bundle {
 
     fn parse(&self) -> Result<(ProjectPolicy, Vec<String>), String> {
         let mut notices = Vec::new();
-        let overlay = match self.get(".zeal/config.toml") {
+        let (overlay, acp_agents) = match self.get(".zeal/config.toml") {
             Some(text) => {
                 let raw: RawProjectConfig =
                     toml::from_str(text).map_err(|err| format!(".zeal/config.toml: {err}"))?;
@@ -687,23 +691,37 @@ impl Bundle {
                         ".zeal/config.toml: [{key}] is ignored; projects can only tighten [permissions]"
                     ));
                 }
-                raw.permissions.into_overlay()
+                (raw.permissions.into_overlay(), raw.acp.agents)
             }
-            None => PolicyOverlay::default(),
+            None => (PolicyOverlay::default(), HashMap::new()),
         };
         let hooks = match self.get(".zeal/hooks.toml") {
             Some(text) => HookSet::parse(text, HookSource::Project)
                 .map_err(|err| format!(".zeal/hooks.toml: {err}"))?,
             None => HookSet::default(),
         };
-        Ok((ProjectPolicy { overlay, hooks }, notices))
+        Ok((
+            ProjectPolicy {
+                overlay,
+                hooks,
+                acp_agents,
+            },
+            notices,
+        ))
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawProjectAcp {
+    agents: HashMap<String, AcpAgentEntry>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RawProjectConfig {
     permissions: RawProjectPermissions,
+    acp: RawProjectAcp,
     #[serde(flatten)]
     other: toml::Table,
 }

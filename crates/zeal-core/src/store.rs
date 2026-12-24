@@ -9,12 +9,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, EventEnvelope,
-    PermissionDecision, ServerEvent, SessionSummary,
+    PermissionDecision, ServerEvent, SessionSummary, WorktreeStatus, WorktreeSummary,
 };
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
-/// Databases written before Phase 2A report version 0.
-const SCHEMA_VERSION: i64 = 1;
+/// Databases written before Phase 2A report version 0; Phase 2A reports version 1.
+const SCHEMA_VERSION: i64 = 2;
 
 /// Persisted metadata for a Zeal session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +26,7 @@ pub struct SessionRecord {
     pub autonomy_mode: AutonomyMode,
     pub active_backend: BackendKind,
     pub model: Option<String>,
+    pub acp_agent: Option<String>,
     pub external_session_id: Option<String>,
     /// Set by a rewind: the next external CLI turn starts a fresh CLI session and
     /// must be given a summary of the surviving conversation.
@@ -44,7 +45,36 @@ impl SessionRecord {
             autonomy_mode: self.autonomy_mode,
             active_backend: self.active_backend,
             model: self.model.clone(),
-            acp_agent: None,
+            acp_agent: self.acp_agent.clone(),
+            created_at: self.created_at,
+        }
+    }
+}
+
+/// Persisted metadata for a managed Git worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeRecord {
+    pub id: String,
+    pub session_id: String,
+    pub path: String,
+    pub branch: String,
+    pub base_oid: String,
+    pub status: WorktreeStatus,
+    pub created_at: i64,
+}
+
+impl WorktreeRecord {
+    /// Converts this record into a wire [`WorktreeSummary`].
+    #[must_use]
+    pub fn to_summary(&self, changed_files: u32) -> WorktreeSummary {
+        WorktreeSummary {
+            id: self.id.clone(),
+            session_id: self.session_id.clone(),
+            path: self.path.clone(),
+            branch: self.branch.clone(),
+            base_oid: self.base_oid.clone(),
+            changed_files,
+            status: self.status,
             created_at: self.created_at,
         }
     }
@@ -223,10 +253,23 @@ impl EventStore {
                 created_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_checkpoints_session
-                ON checkpoints(session_id, event_seq);",
+                ON checkpoints(session_id, event_seq);
+
+            CREATE TABLE IF NOT EXISTS worktrees (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id),
+                path TEXT NOT NULL,
+                branch TEXT NOT NULL,
+                base_oid TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_worktrees_session
+                ON worktrees(session_id);",
         )?;
 
         ensure_column(&tx, "sessions", "model", "TEXT")?;
+        ensure_column(&tx, "sessions", "acp_agent", "TEXT")?;
         ensure_column(&tx, "sessions", "external_session_id", "TEXT")?;
         ensure_column(
             &tx,
@@ -297,6 +340,27 @@ impl EventStore {
         model: Option<&str>,
         autonomy_mode: AutonomyMode,
     ) -> Result<SessionRecord, CoreError> {
+        self.create_session_with_acp_agent(
+            workspace_root,
+            title,
+            active_backend,
+            model,
+            None,
+            autonomy_mode,
+        )
+    }
+
+    /// Creates a new session with explicit backend, model, optional ACP agent name,
+    /// and autonomy mode.
+    pub fn create_session_with_acp_agent(
+        &self,
+        workspace_root: &str,
+        title: Option<&str>,
+        active_backend: BackendKind,
+        model: Option<&str>,
+        acp_agent: Option<&str>,
+        autonomy_mode: AutonomyMode,
+    ) -> Result<SessionRecord, CoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now_unix_secs();
@@ -337,8 +401,8 @@ impl EventStore {
 
         tx.execute(
             "INSERT INTO sessions (
-                id, workspace_id, title, autonomy_mode, active_backend, model, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                id, workspace_id, title, autonomy_mode, active_backend, model, acp_agent, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 session_id,
                 workspace_id,
@@ -346,6 +410,7 @@ impl EventStore {
                 autonomy_mode_to_str(autonomy_mode),
                 active_backend.as_str(),
                 model,
+                acp_agent,
                 now
             ],
         )?;
@@ -360,6 +425,7 @@ impl EventStore {
             autonomy_mode,
             active_backend,
             model: model.map(str::to_string),
+            acp_agent: acp_agent.map(str::to_string),
             external_session_id: None,
             rewind_seed_pending: false,
             created_at: now,
@@ -372,8 +438,8 @@ impl EventStore {
         let row = conn
             .query_row(
                 "SELECT s.id, s.workspace_id, w.root_path, s.title, s.autonomy_mode,
-                        s.active_backend, s.model, s.external_session_id, s.created_at,
-                        s.rewind_seed_pending
+                        s.active_backend, s.model, s.acp_agent, s.external_session_id,
+                        s.created_at, s.rewind_seed_pending
                  FROM sessions s
                  JOIN workspaces w ON w.id = s.workspace_id
                  WHERE s.id = ?1",
@@ -466,8 +532,8 @@ impl EventStore {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT s.id, s.workspace_id, w.root_path, s.title, s.autonomy_mode,
-                    s.active_backend, s.model, s.external_session_id, s.created_at,
-                        s.rewind_seed_pending
+                    s.active_backend, s.model, s.acp_agent, s.external_session_id,
+                    s.created_at, s.rewind_seed_pending
              FROM sessions s
              JOIN workspaces w ON w.id = s.workspace_id
              ORDER BY s.created_at ASC, s.id ASC",
@@ -519,23 +585,116 @@ impl EventStore {
         backend: BackendKind,
         model: Option<&str>,
     ) -> Result<SessionRecord, CoreError> {
+        self.update_session_backend_with_acp(session_id, backend, model, None)
+    }
+
+    /// Updates backend, model, and optional ACP agent name for `session_id`.
+    /// Clears `external_session_id` if either `backend` or `acp_agent` changed.
+    pub fn update_session_backend_with_acp(
+        &self,
+        session_id: &str,
+        backend: BackendKind,
+        model: Option<&str>,
+        acp_agent: Option<&str>,
+    ) -> Result<SessionRecord, CoreError> {
         let current = self.get_session(session_id)?;
-        let reset_external = current.active_backend != backend;
+        let reset_external =
+            current.active_backend != backend || current.acp_agent.as_deref() != acp_agent;
         {
             let conn = self.lock_conn()?;
             if reset_external {
                 conn.execute(
-                    "UPDATE sessions SET active_backend = ?1, model = ?2, external_session_id = NULL WHERE id = ?3",
-                    params![backend.as_str(), model, session_id],
+                    "UPDATE sessions
+                     SET active_backend = ?1, model = ?2, acp_agent = ?3, external_session_id = NULL
+                     WHERE id = ?4",
+                    params![backend.as_str(), model, acp_agent, session_id],
                 )?;
             } else {
                 conn.execute(
-                    "UPDATE sessions SET active_backend = ?1, model = ?2 WHERE id = ?3",
-                    params![backend.as_str(), model, session_id],
+                    "UPDATE sessions
+                     SET active_backend = ?1, model = ?2, acp_agent = ?3
+                     WHERE id = ?4",
+                    params![backend.as_str(), model, acp_agent, session_id],
                 )?;
             }
         }
         self.get_session(session_id)
+    }
+
+    /// Inserts a newly created managed Git worktree record.
+    pub fn insert_worktree(&self, record: &WorktreeRecord) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO worktrees (id, session_id, path, branch, base_oid, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                record.id,
+                record.session_id,
+                record.path,
+                record.branch,
+                record.base_oid,
+                worktree_status_to_str(record.status),
+                record.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Looks up a managed Git worktree record by ID.
+    pub fn get_worktree(&self, worktree_id: &str) -> Result<WorktreeRecord, CoreError> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT id, session_id, path, branch, base_oid, status, created_at
+                 FROM worktrees WHERE id = ?1",
+                params![worktree_id],
+                read_worktree_row,
+            )
+            .optional()?;
+        match row {
+            Some(r) => worktree_record_from_row(r),
+            None => Err(CoreError::InvalidData(format!(
+                "worktree not found: {worktree_id}"
+            ))),
+        }
+    }
+
+    /// Lists all worktree records belonging to `session_id`, newest first.
+    pub fn list_worktrees(&self, session_id: &str) -> Result<Vec<WorktreeRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, path, branch, base_oid, status, created_at
+             FROM worktrees
+             WHERE session_id = ?1
+             ORDER BY created_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![session_id], read_worktree_row)?;
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(worktree_record_from_row(row?)?);
+        }
+        Ok(results)
+    }
+
+    /// Updates the persisted lifecycle status of a managed worktree.
+    pub fn update_worktree_status(
+        &self,
+        worktree_id: &str,
+        status: WorktreeStatus,
+    ) -> Result<WorktreeRecord, CoreError> {
+        {
+            let conn = self.lock_conn()?;
+            let updated = conn.execute(
+                "UPDATE worktrees SET status = ?1 WHERE id = ?2",
+                params![worktree_status_to_str(status), worktree_id],
+            )?;
+            if updated == 0 {
+                return Err(CoreError::InvalidData(format!(
+                    "worktree not found: {worktree_id}"
+                )));
+            }
+        }
+        self.get_worktree(worktree_id)
     }
 
     /// Persists the backend-native external session ID for future turn resumption.
@@ -1107,6 +1266,7 @@ type RawSessionRow = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
     i64,
     bool,
 );
@@ -1123,6 +1283,7 @@ fn read_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSessionRow> 
         row.get(7)?,
         row.get(8)?,
         row.get(9)?,
+        row.get(10)?,
     ))
 }
 
@@ -1135,6 +1296,7 @@ fn session_record_from_row(row: RawSessionRow) -> Result<SessionRecord, CoreErro
         mode_str,
         backend_str,
         model,
+        acp_agent,
         external_session_id,
         created_at,
         rewind_seed_pending,
@@ -1152,10 +1314,58 @@ fn session_record_from_row(row: RawSessionRow) -> Result<SessionRecord, CoreErro
         autonomy_mode,
         active_backend,
         model,
+        acp_agent,
         external_session_id,
         rewind_seed_pending,
         created_at,
     })
+}
+
+type RawWorktreeRow = (String, String, String, String, String, String, i64);
+
+fn read_worktree_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawWorktreeRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+    ))
+}
+
+fn worktree_record_from_row(row: RawWorktreeRow) -> Result<WorktreeRecord, CoreError> {
+    let (id, session_id, path, branch, base_oid, status_str, created_at) = row;
+    let status = worktree_status_from_str(&status_str)?;
+    Ok(WorktreeRecord {
+        id,
+        session_id,
+        path,
+        branch,
+        base_oid,
+        status,
+        created_at,
+    })
+}
+
+fn worktree_status_to_str(status: WorktreeStatus) -> &'static str {
+    match status {
+        WorktreeStatus::Active => "active",
+        WorktreeStatus::Merged => "merged",
+        WorktreeStatus::Discarded => "discarded",
+    }
+}
+
+fn worktree_status_from_str(s: &str) -> Result<WorktreeStatus, CoreError> {
+    match s {
+        "active" => Ok(WorktreeStatus::Active),
+        "merged" => Ok(WorktreeStatus::Merged),
+        "discarded" => Ok(WorktreeStatus::Discarded),
+        other => Err(CoreError::InvalidData(format!(
+            "unknown worktree status in SQLite: '{other}'"
+        ))),
+    }
 }
 
 fn ensure_column(
