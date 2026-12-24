@@ -2878,6 +2878,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeal-sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "windows-sys 0.59.0",
+ "zeal-protocol",
+]
+
+[[package]]
 name = "zeal-tools"
 version = "0.1.0"
 dependencies = [
