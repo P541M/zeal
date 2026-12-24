@@ -430,3 +430,49 @@ pub fn lonely_symbol() {}
         "did not expect lonely_symbol in {map1:?}"
     );
 }
+
+#[test]
+fn signature_never_contains_a_default_value() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    write_file(
+        root,
+        "a.py",
+        "def connect(host, key=\"sk-secret\", port: int = 5) -> int:\n    pass\n",
+    );
+    write_file(
+        root,
+        "b.ts",
+        "export function open(key: string = \"sk-secret\", { mode = \"sk-secret\" } = {}): void {}\n",
+    );
+    let signature = |path: &str| {
+        let args = AstOutlineArgs {
+            path: path.to_string(),
+        };
+        ast_outline(root, &args, &no_exclude).expect("outline")[0]
+            .signature
+            .clone()
+    };
+    assert_eq!(
+        signature("a.py"),
+        "def connect(host, key=…, port: int = …) -> int"
+    );
+    assert_eq!(
+        signature("b.ts"),
+        "function open(key: string = …, { mode = … } = …): void"
+    );
+}
+
+#[test]
+fn newly_protected_files_leave_the_index_even_without_time() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    write_file(root, "private/x.rs", "pub struct Hidden;\n");
+    let mut index = SymbolIndex::new(root);
+    index.refresh(&no_exclude, Instant::now() + Duration::from_secs(10));
+    assert!(index.repo_map(1_000, SystemTime::now()).is_some());
+
+    let exclude = |rel: &str| rel.starts_with("private/");
+    assert!(!index.refresh(&exclude, Instant::now()).complete);
+    assert_eq!(index.repo_map(1_000, SystemTime::now()), None);
+}

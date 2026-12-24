@@ -70,14 +70,13 @@ fn resolve_outside_workspace_in(
         return search_path_outside_workspace(binary, Some(&workspace), path_var);
     }
     if binary.is_absolute() {
-        let real = std::fs::canonicalize(binary)?;
-        if !real.is_file() {
+        if !binary.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "program path is not a file",
             ));
         }
-        if real.starts_with(&workspace) {
+        if resolves_into(binary, &workspace) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "program resolves inside the workspace",
@@ -102,6 +101,15 @@ fn resolve_cli_in(
     }
     let workspace = std::fs::canonicalize(workspace_root).ok();
     search_path_outside_workspace(binary, workspace.as_deref(), path_var)
+}
+
+/// Whether the real location of `file` is below the canonical `workspace`.
+/// Store app aliases on Windows run but have no canonical path; for them the
+/// directory decides.
+fn resolves_into(file: &Path, workspace: &Path) -> bool {
+    std::fs::canonicalize(file)
+        .or_else(|err| file.parent().map_or(Err(err), std::fs::canonicalize))
+        .map_or(true, |real| real.starts_with(workspace))
 }
 
 fn is_bare_name(path: &Path) -> bool {
@@ -141,10 +149,7 @@ fn search_path_outside_workspace(
             if !candidate.is_file() {
                 continue;
             }
-            let Ok(real_file) = std::fs::canonicalize(&candidate) else {
-                continue;
-            };
-            if workspace.is_some_and(|ws| real_file.starts_with(ws)) {
+            if workspace.is_some_and(|ws| resolves_into(&candidate, ws)) {
                 continue;
             }
             return Ok(candidate);
@@ -474,6 +479,34 @@ mod resolve_tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(!stdout.contains("hijacked"), "{stdout}");
         assert!(!output.status.success());
+    }
+
+    /// Windows cannot resolve the real path of these links, but it can run them.
+    /// Checks the ones installed on this machine, if any.
+    #[cfg(windows)]
+    #[test]
+    fn store_app_aliases_are_found() {
+        let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+            return;
+        };
+        let aliases = PathBuf::from(local).join("Microsoft").join("WindowsApps");
+        let Ok(entries) = fs::read_dir(&aliases) else {
+            return;
+        };
+        let dirs = Dirs::new("alias");
+        let ws = dirs.base.join("ws");
+        for path in entries.flatten().map(|entry| entry.path()) {
+            if !path.is_file() || fs::canonicalize(&path).is_ok() {
+                continue;
+            }
+            let name = Path::new(path.file_name().expect("file name"));
+            let path_var = Some(aliases.as_os_str());
+            assert_eq!(resolve_cli_in(name, &ws, path_var).ok(), Some(path.clone()));
+            assert_eq!(
+                resolve_outside_workspace_in(&path, &ws, None).ok(),
+                Some(path.clone())
+            );
+        }
     }
 
     #[cfg(windows)]

@@ -38,6 +38,7 @@ struct FileEntry {
 pub struct SymbolIndex {
     root: PathBuf,
     files: BTreeMap<String, FileEntry>,
+    max_files: usize,
 }
 
 impl SymbolIndex {
@@ -47,6 +48,7 @@ impl SymbolIndex {
         Self {
             root: workspace_root.to_path_buf(),
             files: BTreeMap::new(),
+            max_files: MAX_INDEX_FILES,
         }
     }
 
@@ -55,7 +57,11 @@ impl SymbolIndex {
     pub fn refresh(&mut self, exclude: PathFilter<'_>, deadline: Instant) -> RefreshStats {
         let mut parsed = 0usize;
         let mut complete = true;
+        let mut at_limit = false;
         let mut seen: HashSet<String> = HashSet::new();
+
+        // Protection applies at once, even if this pass runs out of time.
+        self.files.retain(|path, _| !exclude(path));
 
         let mut builder = build_safe_walker(&self.root, &self.root);
         builder.follow_links(false);
@@ -91,8 +97,9 @@ impl SymbolIndex {
             if meta.len() > MAX_INDEX_FILE_BYTES {
                 continue;
             }
-            if seen.len() >= MAX_INDEX_FILES {
+            if seen.len() >= self.max_files {
                 complete = false;
+                at_limit = true;
                 break;
             }
 
@@ -127,7 +134,7 @@ impl SymbolIndex {
             parsed += 1;
         }
 
-        if complete {
+        if complete || at_limit {
             self.files.retain(|path, _| seen.contains(path));
         }
 
@@ -280,17 +287,13 @@ impl SymbolIndex {
 
         // Precompute how many files reference each unique symbol name hash.
         let mut ref_file_counts: HashMap<u64, usize> = HashMap::new();
-        let mut unique_hashes: HashSet<u64> = HashSet::new();
         for name in def_counts.keys() {
-            unique_hashes.insert(hash_ident(name));
+            ref_file_counts.insert(hash_ident(name), 0);
         }
-        for hash in &unique_hashes {
-            let count = self
-                .files
-                .values()
-                .filter(|entry| entry.refs.contains(hash))
-                .count();
-            ref_file_counts.insert(*hash, count);
+        for hash in self.files.values().flat_map(|entry| &entry.refs) {
+            if let Some(count) = ref_file_counts.get_mut(hash) {
+                *count += 1;
+            }
         }
 
         let mut out = Vec::new();
@@ -391,4 +394,31 @@ pub fn ast_outline(
 
     let content = std::fs::read_to_string(&canonical_file)?;
     Ok(extract_file(lang, &rel, &content).symbols)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(10)
+    }
+
+    #[test]
+    fn deleted_files_leave_an_index_that_is_at_its_file_limit() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        for name in ["a", "b", "c", "d"] {
+            let text = format!("pub struct {};\n", name.to_uppercase());
+            std::fs::write(dir.path().join(format!("{name}.rs")), text).expect("write");
+        }
+        let mut index = SymbolIndex::new(dir.path());
+        index.max_files = 2;
+        assert_eq!(index.refresh(&|_| false, deadline()).files, 2);
+
+        let gone = index.files.keys().next().cloned().expect("indexed file");
+        std::fs::remove_file(dir.path().join(&gone)).expect("remove");
+        let stats = index.refresh(&|_| false, deadline());
+        assert_eq!(stats.files, 2);
+        assert!(!index.files.contains_key(&gone));
+    }
 }

@@ -360,7 +360,8 @@ fn extract_signature(def: Node<'_>, source: &str) -> String {
 
     // For declarations that assign a value (`const`, `static`, `type`, `lexical_declaration`),
     // ensure nothing at or after `=` ever enters the signature.
-    let mut slice = source.get(start..end).unwrap_or("");
+    let header = without_default_values(def, start, end, source);
+    let mut slice = header.as_str();
     if matches!(
         def.kind(),
         "const_item"
@@ -375,6 +376,43 @@ fn extract_signature(def: Node<'_>, source: &str) -> String {
 
     let trimmed = slice.trim().trim_end_matches(';').trim();
     clean_single_line(trimmed)
+}
+
+/// Source from `start` to `end` with the default value of every parameter
+/// replaced by `…`, because a default can hold a secret.
+fn without_default_values(def: Node<'_>, start: usize, end: usize, source: &str) -> String {
+    let mut defaults = Vec::new();
+    let mut pending = vec![def];
+    while let Some(node) = pending.pop() {
+        if node.start_byte() >= end {
+            continue;
+        }
+        let value = match node.kind() {
+            "default_parameter"
+            | "typed_default_parameter"
+            | "required_parameter"
+            | "optional_parameter" => node.child_by_field_name("value"),
+            "assignment_pattern" | "object_assignment_pattern" => node.child_by_field_name("right"),
+            _ => None,
+        };
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.children(&mut cursor).collect();
+        pending.extend(children.into_iter().filter(|child| Some(*child) != value));
+        if let Some(value) = value {
+            defaults.push(value.byte_range());
+        }
+    }
+    defaults.sort_by_key(|range| range.start);
+
+    let mut out = String::new();
+    let mut copied_to = start;
+    for range in defaults {
+        out.push_str(source.get(copied_to..range.start).unwrap_or(""));
+        out.push('…');
+        copied_to = range.end;
+    }
+    out.push_str(source.get(copied_to..end).unwrap_or(""));
+    out
 }
 
 fn clean_single_line(s: &str) -> String {
