@@ -5,11 +5,13 @@ use crate::permissions::{
     BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest, redact_secrets,
 };
 use crate::store::{EventStore, PermissionAuditRecord, SessionRecord, now_unix_secs};
+use crate::trust::{ProjectPolicy, WorkspaceTrust};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 use uuid::Uuid;
 use zeal_agents::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
@@ -18,8 +20,8 @@ use zeal_agents::{
 };
 use zeal_llm::SecretStore;
 use zeal_protocol::{
-    BackendKind, ClientCommand, EventEnvelope, PermissionDecision, PermissionScope, ServerEvent,
-    SessionSummary,
+    AutonomyMode, BackendKind, ClientCommand, EventEnvelope, PermissionDecision, PermissionScope,
+    ServerEvent, SessionSummary, WorkspaceRef,
 };
 
 /// Default capacity of the live event broadcast channel.
@@ -112,6 +114,51 @@ pub enum CommandOutcome {
     Rejected {
         reason: String,
     },
+}
+
+/// Handles shared by a session worker and the callbacks of its turns.
+#[derive(Clone)]
+struct EngineShared {
+    store: Arc<EventStore>,
+    write_lock: Arc<Mutex<()>>,
+    tx: broadcast::Sender<EventEnvelope>,
+    broker: Arc<PermissionBroker>,
+    pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    child_pid_hook: Arc<std::sync::Mutex<Option<ChildPidCallback>>>,
+    child_pid_exit_hook: Arc<std::sync::Mutex<Option<ChildPidCallback>>>,
+}
+
+impl EngineShared {
+    /// Persists and broadcasts `event`. A storage failure is logged, not returned,
+    /// because a turn must still finish and release its resources.
+    async fn emit(&self, session_id: &str, event: ServerEvent) {
+        if let Err(err) =
+            persist_and_broadcast(&self.store, &self.write_lock, &self.tx, session_id, event).await
+        {
+            warn!(session_id, error = %err, "failed to persist event");
+        }
+    }
+}
+
+/// Runs a blocking store or filesystem operation off the async runtime.
+async fn blocking<T, F>(op: F) -> Result<T, CoreError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, CoreError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(op)
+        .await
+        .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))?
+}
+
+/// Fixed facts about the running turn that permission decisions depend on.
+struct TurnScope {
+    session_id: String,
+    workspace_root: PathBuf,
+    backend_name: String,
+    autonomy_mode: AutonomyMode,
+    /// Parsed once at turn start, so edits to `.zeal/` never affect a running turn.
+    policy: ProjectPolicy,
 }
 
 struct QueuedTurn {
@@ -614,17 +661,70 @@ impl CoreEngine {
                 Ok(CommandOutcome::Accepted { session_id: None })
             }
 
-            ClientCommand::GetWorkspaceTrust { .. }
-            | ClientCommand::TrustWorkspace { .. }
-            | ClientCommand::RevokeWorkspaceTrust { .. } => Ok(CommandOutcome::Rejected {
-                reason: "workspace trust is not available yet".to_string(),
-            }),
+            ClientCommand::GetWorkspaceTrust { workspace } => {
+                self.with_workspace(workspace, |store, root| {
+                    Ok(WorkspaceTrust::evaluate(store, root))
+                })
+                .await
+            }
+
+            ClientCommand::TrustWorkspace {
+                workspace,
+                bundle_sha256,
+            } => {
+                self.with_workspace(workspace, move |store, root| {
+                    WorkspaceTrust::grant(store, root, &bundle_sha256)
+                })
+                .await
+            }
+
+            ClientCommand::RevokeWorkspaceTrust { workspace } => {
+                self.with_workspace(workspace, WorkspaceTrust::revoke).await
+            }
 
             ClientCommand::ListCheckpoints { .. } | ClientCommand::RestoreCheckpoint { .. } => {
                 Ok(CommandOutcome::Rejected {
                     reason: "checkpoints are not enabled".to_string(),
                 })
             }
+        }
+    }
+
+    /// Runs a trust operation on the workspace root named by `workspace` and
+    /// replies with the resulting status.
+    async fn with_workspace<F>(
+        &self,
+        workspace: WorkspaceRef,
+        op: F,
+    ) -> Result<CommandOutcome, CoreError>
+    where
+        F: FnOnce(&EventStore, &str) -> Result<WorkspaceTrust, String> + Send + 'static,
+    {
+        let store = Arc::clone(&self.store);
+        blocking(move || {
+            let root = match workspace {
+                WorkspaceRef::Session { session_id } => {
+                    store.get_session(&session_id)?.workspace_root
+                }
+                WorkspaceRef::Path { workspace_root } => workspace_root,
+            };
+            Ok(match op(&store, &root) {
+                Ok(trust) => CommandOutcome::Direct(trust.to_event(true)),
+                Err(reason) => CommandOutcome::Rejected { reason },
+            })
+        })
+        .await
+    }
+
+    fn shared(&self) -> EngineShared {
+        EngineShared {
+            store: Arc::clone(&self.store),
+            write_lock: Arc::clone(&self.write_lock),
+            tx: self.tx.clone(),
+            broker: Arc::clone(&self.broker),
+            pending_permissions: Arc::clone(&self.pending_permissions),
+            child_pid_hook: Arc::clone(&self.child_pid_hook),
+            child_pid_exit_hook: Arc::clone(&self.child_pid_exit_hook),
         }
     }
 
@@ -644,14 +744,8 @@ impl CoreEngine {
         );
         drop(turns);
 
-        let store = Arc::clone(&self.store);
-        let write_lock = Arc::clone(&self.write_lock);
-        let tx = self.tx.clone();
-        let broker = Arc::clone(&self.broker);
-        let pending_permissions = Arc::clone(&self.pending_permissions);
+        let shared = self.shared();
         let session_turns = Arc::clone(&self.session_turns);
-        let child_pid_hook = Arc::clone(&self.child_pid_hook);
-        let child_pid_exit_hook = Arc::clone(&self.child_pid_exit_hook);
         let sid_worker = session_id.to_string();
 
         tokio::spawn(async move {
@@ -664,19 +758,7 @@ impl CoreEngine {
                     }
                 }
 
-                run_single_turn(
-                    &store,
-                    &write_lock,
-                    &tx,
-                    &broker,
-                    &pending_permissions,
-                    &child_pid_hook,
-                    &child_pid_exit_hook,
-                    &sid_worker,
-                    queued,
-                    cancel,
-                )
-                .await;
+                run_single_turn(&shared, &sid_worker, queued, cancel).await;
 
                 let mut turns = session_turns.lock().await;
                 if let Some(state) = turns.get_mut(&sid_worker) {
@@ -689,118 +771,79 @@ impl CoreEngine {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_single_turn(
-    store: &Arc<EventStore>,
-    write_lock: &Arc<Mutex<()>>,
-    tx: &broadcast::Sender<EventEnvelope>,
-    broker: &Arc<PermissionBroker>,
-    pending_permissions: &Arc<Mutex<HashMap<String, PendingPermission>>>,
-    child_pid_hook: &Arc<std::sync::Mutex<Option<ChildPidCallback>>>,
-    child_pid_exit_hook: &Arc<std::sync::Mutex<Option<ChildPidCallback>>>,
+    shared: &EngineShared,
     sid_task: &str,
     queued: QueuedTurn,
     cancel: CancellationToken,
 ) {
-    let store_reload = Arc::clone(store);
-    let sid_reload = sid_task.to_string();
-    let latest =
-        match tokio::task::spawn_blocking(move || store_reload.get_session(&sid_reload)).await {
-            Ok(Ok(rec)) => rec,
-            Ok(Err(err)) => {
-                let _ = persist_and_broadcast(
-                    store,
-                    write_lock,
-                    tx,
+    let store = Arc::clone(&shared.store);
+    let sid = sid_task.to_string();
+    let loaded = blocking(move || {
+        let session = store.get_session(&sid)?;
+        let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
+        Ok((session, trust))
+    })
+    .await;
+    let (latest, trust) = match loaded {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            shared
+                .emit(
                     sid_task,
                     ServerEvent::Error {
                         message: err.to_string(),
                     },
                 )
                 .await;
-                return;
-            }
-            Err(err) => {
-                let _ = persist_and_broadcast(
-                    store,
-                    write_lock,
-                    tx,
-                    sid_task,
-                    ServerEvent::Error {
-                        message: format!("failed to reload session: {err}"),
-                    },
-                )
-                .await;
-                return;
-            }
-        };
+            return;
+        }
+    };
 
-    let _ = persist_and_broadcast(
-        store,
-        write_lock,
-        tx,
-        sid_task,
-        ServerEvent::AgentStateChanged {
-            state: "streaming".to_string(),
-        },
-    )
-    .await;
+    shared
+        .emit(
+            sid_task,
+            ServerEvent::AgentStateChanged {
+                state: "streaming".to_string(),
+            },
+        )
+        .await;
+    if trust.state.is_restricted() {
+        shared.emit(sid_task, trust.to_event(false)).await;
+    }
 
     let (ev_tx, mut ev_rx) = mpsc::channel::<BackendEvent>(TURN_EVENT_CAPACITY);
     let workspace_root = PathBuf::from(&latest.workspace_root);
-    let backend_name = latest.active_backend.as_str().to_string();
-    let autonomy_mode = latest.autonomy_mode;
+    let scope = Arc::new(TurnScope {
+        session_id: sid_task.to_string(),
+        workspace_root: workspace_root.clone(),
+        backend_name: latest.active_backend.as_str().to_string(),
+        autonomy_mode: latest.autonomy_mode,
+        policy: trust.policy,
+    });
 
     let cleanup_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
 
     let on_permission: PermissionCallback = {
-        let store = Arc::clone(store);
-        let write_lock = Arc::clone(write_lock);
-        let tx = tx.clone();
-        let broker = Arc::clone(broker);
-        let pending_permissions = Arc::clone(pending_permissions);
+        let shared = shared.clone();
+        let scope = Arc::clone(&scope);
         let cleanup_tasks = Arc::clone(&cleanup_tasks);
-        let sid = sid_task.to_string();
-        let ws = workspace_root.clone();
-        let backend_name = backend_name.clone();
         let cancel = cancel.clone();
-
         Arc::new(move |query: BackendPermissionQuery| {
-            let store = Arc::clone(&store);
-            let write_lock = Arc::clone(&write_lock);
-            let tx = tx.clone();
-            let broker = Arc::clone(&broker);
-            let pending_permissions = Arc::clone(&pending_permissions);
+            let shared = shared.clone();
+            let scope = Arc::clone(&scope);
             let cleanup_tasks = Arc::clone(&cleanup_tasks);
-            let sid = sid.clone();
-            let ws = ws.clone();
-            let backend_name = backend_name.clone();
             let cancel = cancel.clone();
-
             Box::pin(async move {
-                evaluate_and_await_permission(
-                    store,
-                    write_lock,
-                    tx,
-                    broker,
-                    pending_permissions,
-                    cleanup_tasks,
-                    sid,
-                    ws,
-                    backend_name,
-                    autonomy_mode,
-                    query,
-                    cancel,
-                )
-                .await
+                evaluate_and_await_permission(shared, scope, cleanup_tasks, query, cancel).await
             })
         })
     };
 
     let spawned_pids: Arc<std::sync::Mutex<Vec<u32>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let spawn_hook: Option<ChildPidCallback> = {
-        let outer = child_pid_hook.lock().ok().and_then(|s| s.clone());
+        let outer = shared.child_pid_hook.lock().ok().and_then(|s| s.clone());
         let recorded = Arc::clone(&spawned_pids);
         Some(Arc::new(move |pid| {
             if let Ok(mut list) = recorded.lock() {
@@ -821,9 +864,7 @@ async fn run_single_turn(
         effort: None,
     };
 
-    let forward_store = Arc::clone(store);
-    let forward_write_lock = Arc::clone(write_lock);
-    let forward_tx = tx.clone();
+    let forward = shared.clone();
     let forward_sid = sid_task.to_string();
     let forward_backend = latest.active_backend;
     let forward_task = tokio::spawn(async move {
@@ -831,7 +872,7 @@ async fn run_single_turn(
         while let Some(ev) = ev_rx.recv().await {
             match ev {
                 BackendEvent::ExternalSessionId(ext_id) => {
-                    let s = Arc::clone(&forward_store);
+                    let s = Arc::clone(&forward.store);
                     let sid_c = forward_sid.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         s.update_external_session_id(&sid_c, Some(&ext_id))
@@ -839,78 +880,62 @@ async fn run_single_turn(
                     .await;
                 }
                 BackendEvent::ThinkingDelta(text) => {
-                    let _ = persist_and_broadcast(
-                        &forward_store,
-                        &forward_write_lock,
-                        &forward_tx,
-                        &forward_sid,
-                        ServerEvent::ThinkingDelta { text },
-                    )
-                    .await;
+                    forward
+                        .emit(&forward_sid, ServerEvent::ThinkingDelta { text })
+                        .await;
                 }
                 BackendEvent::TokenDelta(text) => {
-                    let _ = persist_and_broadcast(
-                        &forward_store,
-                        &forward_write_lock,
-                        &forward_tx,
-                        &forward_sid,
-                        ServerEvent::TokenDelta { text },
-                    )
-                    .await;
+                    forward
+                        .emit(&forward_sid, ServerEvent::TokenDelta { text })
+                        .await;
                 }
                 BackendEvent::ToolCallStarted {
                     call_id,
                     tool_name,
                     input_summary,
                 } => {
-                    let _ = persist_and_broadcast(
-                        &forward_store,
-                        &forward_write_lock,
-                        &forward_tx,
-                        &forward_sid,
-                        ServerEvent::ToolCallStarted {
-                            call_id,
-                            tool_name,
-                            input_summary: redact_secrets(&input_summary),
-                        },
-                    )
-                    .await;
+                    forward
+                        .emit(
+                            &forward_sid,
+                            ServerEvent::ToolCallStarted {
+                                call_id,
+                                tool_name,
+                                input_summary: redact_secrets(&input_summary),
+                            },
+                        )
+                        .await;
                 }
                 BackendEvent::ToolCallOutput {
                     call_id,
                     chunk,
                     is_error,
                 } => {
-                    let _ = persist_and_broadcast(
-                        &forward_store,
-                        &forward_write_lock,
-                        &forward_tx,
-                        &forward_sid,
-                        ServerEvent::ToolCallOutput {
-                            call_id,
-                            chunk: redact_secrets(&chunk),
-                            is_error,
-                        },
-                    )
-                    .await;
+                    forward
+                        .emit(
+                            &forward_sid,
+                            ServerEvent::ToolCallOutput {
+                                call_id,
+                                chunk: redact_secrets(&chunk),
+                                is_error,
+                            },
+                        )
+                        .await;
                 }
                 BackendEvent::ToolCallCompleted {
                     call_id,
                     is_error,
                     summary,
                 } => {
-                    let _ = persist_and_broadcast(
-                        &forward_store,
-                        &forward_write_lock,
-                        &forward_tx,
-                        &forward_sid,
-                        ServerEvent::ToolCallCompleted {
-                            call_id,
-                            is_error,
-                            summary: redact_secrets(&summary),
-                        },
-                    )
-                    .await;
+                    forward
+                        .emit(
+                            &forward_sid,
+                            ServerEvent::ToolCallCompleted {
+                                call_id,
+                                is_error,
+                                summary: redact_secrets(&summary),
+                            },
+                        )
+                        .await;
                 }
                 BackendEvent::UsageUpdated {
                     input_tokens,
@@ -918,47 +943,36 @@ async fn run_single_turn(
                     output_tokens,
                     cost_micros,
                 } => {
-                    let _ = persist_and_broadcast(
-                        &forward_store,
-                        &forward_write_lock,
-                        &forward_tx,
-                        &forward_sid,
-                        ServerEvent::UsageUpdated {
-                            input_tokens,
-                            cached_tokens,
-                            output_tokens,
-                            cost_micros,
-                        },
-                    )
-                    .await;
+                    forward
+                        .emit(
+                            &forward_sid,
+                            ServerEvent::UsageUpdated {
+                                input_tokens,
+                                cached_tokens,
+                                output_tokens,
+                                cost_micros,
+                            },
+                        )
+                        .await;
                 }
                 BackendEvent::RateLimitHit {
                     reset_at_unix,
                     message,
                 } => {
-                    let _ = persist_and_broadcast(
-                        &forward_store,
-                        &forward_write_lock,
-                        &forward_tx,
-                        &forward_sid,
-                        ServerEvent::RateLimitHit {
-                            backend: forward_backend,
-                            reset_at_unix,
-                            message: redact_secrets(&message),
-                        },
-                    )
-                    .await;
+                    forward
+                        .emit(
+                            &forward_sid,
+                            ServerEvent::RateLimitHit {
+                                backend: forward_backend,
+                                reset_at_unix,
+                                message: redact_secrets(&message),
+                            },
+                        )
+                        .await;
                 }
                 BackendEvent::TurnCompleted => {
                     saw_completed = true;
-                    let _ = persist_and_broadcast(
-                        &forward_store,
-                        &forward_write_lock,
-                        &forward_tx,
-                        &forward_sid,
-                        ServerEvent::TurnCompleted,
-                    )
-                    .await;
+                    forward.emit(&forward_sid, ServerEvent::TurnCompleted).await;
                 }
             }
         }
@@ -981,7 +995,11 @@ async fn run_single_turn(
     }
 
     // Unregister every spawned PID now that the backend turn has exited (avoid PID reuse lockouts).
-    if let Some(exit_hook) = child_pid_exit_hook.lock().ok().and_then(|s| s.clone())
+    if let Some(exit_hook) = shared
+        .child_pid_exit_hook
+        .lock()
+        .ok()
+        .and_then(|s| s.clone())
         && let Ok(pids) = spawned_pids.lock()
     {
         for pid in pids.iter().copied() {
@@ -992,41 +1010,30 @@ async fn run_single_turn(
     match run_res {
         Ok(()) => {
             if !saw_completed {
-                let _ = persist_and_broadcast(
-                    store,
-                    write_lock,
-                    tx,
-                    sid_task,
-                    ServerEvent::TurnCompleted,
-                )
-                .await;
+                shared.emit(sid_task, ServerEvent::TurnCompleted).await;
             }
         }
         Err(AgentError::Cancelled) => {}
         Err(err) => {
-            let _ = persist_and_broadcast(
-                store,
-                write_lock,
-                tx,
-                sid_task,
-                ServerEvent::Error {
-                    message: redact_secrets(&err.to_string()),
-                },
-            )
-            .await;
+            shared
+                .emit(
+                    sid_task,
+                    ServerEvent::Error {
+                        message: redact_secrets(&err.to_string()),
+                    },
+                )
+                .await;
         }
     }
 
-    let _ = persist_and_broadcast(
-        store,
-        write_lock,
-        tx,
-        sid_task,
-        ServerEvent::AgentStateChanged {
-            state: "idle".to_string(),
-        },
-    )
-    .await;
+    shared
+        .emit(
+            sid_task,
+            ServerEvent::AgentStateChanged {
+                state: "idle".to_string(),
+            },
+        )
+        .await;
 }
 
 async fn persist_and_broadcast(
@@ -1047,23 +1054,25 @@ async fn persist_and_broadcast(
     Ok(envelope)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn evaluate_and_await_permission(
-    store: Arc<EventStore>,
-    write_lock: Arc<Mutex<()>>,
-    tx: broadcast::Sender<EventEnvelope>,
-    broker: Arc<PermissionBroker>,
-    pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    shared: EngineShared,
+    scope: Arc<TurnScope>,
     cleanup_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
-    session_id: String,
-    workspace_root: PathBuf,
-    backend_name: String,
-    autonomy_mode: zeal_protocol::AutonomyMode,
     query: BackendPermissionQuery,
     cancel: CancellationToken,
 ) -> BackendPermissionReply {
+    let EngineShared {
+        store,
+        write_lock,
+        tx,
+        broker,
+        pending_permissions,
+        ..
+    } = shared;
+    let session_id = scope.session_id.clone();
+    let backend_name = scope.backend_name.clone();
     let (action, target_paths, command) =
-        PermissionBroker::classify_tool(&query.tool_name, &query.input, &workspace_root);
+        PermissionBroker::classify_tool(&query.tool_name, &query.input, &scope.workspace_root);
     let raw_args_json = query.input.to_string();
     let perm_req = ToolPermissionRequest {
         session_id: session_id.clone(),
@@ -1076,7 +1085,12 @@ async fn evaluate_and_await_permission(
         raw_args_json: raw_args_json.clone(),
     };
 
-    match broker.evaluate(autonomy_mode, &workspace_root, &perm_req) {
+    match broker.evaluate_with_overlay(
+        scope.autonomy_mode,
+        &scope.workspace_root,
+        &perm_req,
+        &scope.policy.overlay,
+    ) {
         BrokerVerdict::Allow { rule_matched } => {
             record_audit(
                 &store,
