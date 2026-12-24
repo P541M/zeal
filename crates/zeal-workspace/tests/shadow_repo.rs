@@ -2,7 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
-use zeal_workspace::{ShadowOptions, ShadowRepo, SkipReason, Snapshot, WorkspaceError, find_git};
+use zeal_workspace::{
+    RestoreTarget, ShadowOptions, ShadowRepo, SkipReason, Snapshot, WorkspaceError, find_git,
+};
 
 struct Fixture {
     _dir: TempDir,
@@ -66,9 +68,27 @@ impl Fixture {
 
     /// Takes the safety snapshot and restores `target`, as a rewind does.
     fn rewind(&self, target: &Snapshot) -> zeal_workspace::RestoreReport {
-        let safety = self.snap();
+        self.rewind_with_globs(target, &[], &[])
+    }
+
+    fn rewind_with_globs(
+        &self,
+        target: &Snapshot,
+        target_globs: &[String],
+        current_globs: &[String],
+    ) -> zeal_workspace::RestoreReport {
+        let safety = self.repo.snapshot("test", current_globs).expect("snapshot");
+        let skipped_paths: Vec<String> = target.skipped.iter().map(|s| s.path.clone()).collect();
         self.repo
-            .restore(&safety, &target.commit_oid, &[])
+            .restore(
+                &safety,
+                &RestoreTarget {
+                    commit_oid: &target.commit_oid,
+                    skipped_paths: &skipped_paths,
+                    protected_globs: target_globs,
+                },
+                current_globs,
+            )
             .expect("restore")
     }
 }
@@ -200,7 +220,15 @@ fn secrets_are_never_stored_or_touched() {
     let safety = fx.repo.snapshot("test", &globs).expect("snapshot");
     let report = fx
         .repo
-        .restore(&safety, &before.commit_oid, &globs)
+        .restore(
+            &safety,
+            &RestoreTarget {
+                commit_oid: &before.commit_oid,
+                skipped_paths: &[],
+                protected_globs: &globs,
+            },
+            &globs,
+        )
         .expect("restore");
     assert_eq!(report.restored, ["a.txt"]);
     assert_eq!(fx.read(".env"), b"KEY=2");
@@ -342,7 +370,15 @@ fn a_file_that_appeared_in_the_way_is_not_overwritten() {
     fs::write(fx.root.join("b"), "in the way").expect("write");
     let report = fx
         .repo
-        .restore(&safety, &before.commit_oid, &[])
+        .restore(
+            &safety,
+            &RestoreTarget {
+                commit_oid: &before.commit_oid,
+                skipped_paths: &[],
+                protected_globs: &[],
+            },
+            &[],
+        )
         .expect("restore");
     assert_eq!(report.skipped, ["b/c.txt"]);
     assert_eq!(fx.read("b"), b"in the way");
@@ -358,7 +394,15 @@ fn edits_made_after_the_safety_snapshot_abort_the_restore() {
     let safety = fx.snap();
     fx.write("a.txt", "edited by the user meanwhile");
     assert!(matches!(
-        fx.repo.restore(&safety, &before.commit_oid, &[]),
+        fx.repo.restore(
+            &safety,
+            &RestoreTarget {
+                commit_oid: &before.commit_oid,
+                skipped_paths: &[],
+                protected_globs: &[],
+            },
+            &[],
+        ),
         Err(WorkspaceError::ChangedDuringRestore(_))
     ));
     assert_eq!(fx.read("a.txt"), b"edited by the user meanwhile");
@@ -404,7 +448,15 @@ mod windows {
         assert_eq!(skipped(&safety, "dir/f.txt"), Some(&SkipReason::Link));
         let report = fx
             .repo
-            .restore(&safety, &before.commit_oid, &[])
+            .restore(
+                &safety,
+                &RestoreTarget {
+                    commit_oid: &before.commit_oid,
+                    skipped_paths: &[],
+                    protected_globs: &[],
+                },
+                &[],
+            )
             .expect("restore");
         assert_eq!(report.skipped, ["dir/f.txt"]);
         assert_eq!(
@@ -428,14 +480,30 @@ mod windows {
             .share_mode(1)
             .open(fx.root.join("b.txt"))
             .expect("lock");
-        match fx.repo.restore(&safety, &before.commit_oid, &[]) {
+        match fx.repo.restore(
+            &safety,
+            &RestoreTarget {
+                commit_oid: &before.commit_oid,
+                skipped_paths: &[],
+                protected_globs: &[],
+            },
+            &[],
+        ) {
             Err(WorkspaceError::Locked(files)) => assert_eq!(files, ["b.txt"]),
             other => panic!("expected Locked, got {other:?}"),
         }
         assert_eq!(fx.read("a.txt"), b"2", "nothing may change");
         drop(lock);
         fx.repo
-            .restore(&safety, &before.commit_oid, &[])
+            .restore(
+                &safety,
+                &RestoreTarget {
+                    commit_oid: &before.commit_oid,
+                    skipped_paths: &[],
+                    protected_globs: &[],
+                },
+                &[],
+            )
             .expect("works once unlocked");
         assert_eq!(fx.read("b.txt"), b"1");
     }
@@ -480,5 +548,118 @@ mod windows {
             .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
             .collect();
         assert!(names.contains(&"Name.txt".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn file_locked_at_checkpoint_time_is_not_deleted_on_restore() {
+        let fx = Fixture::new();
+        fx.write("a.txt", "1");
+        fx.write("db.lock", "important");
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(fx.root.join("db.lock"))
+            .expect("lock");
+        let before = fx.snap();
+        assert_eq!(skipped(&before, "db.lock"), Some(&SkipReason::Unreadable));
+        drop(lock);
+
+        fx.write("a.txt", "2");
+        let report = fx.rewind(&before);
+        assert_eq!(fx.read("a.txt"), b"1");
+        assert_eq!(
+            fx.read("db.lock"),
+            b"important",
+            "file skipped at target checkpoint must not be deleted"
+        );
+        assert!(
+            report.skipped.iter().any(|p| p == "db.lock"),
+            "{:?}",
+            report.skipped
+        );
+    }
+
+    #[test]
+    fn gitignore_matches_case_insensitively_on_windows() {
+        let fx = Fixture::new();
+        fx.write(".gitignore", "Logs/\n");
+        fx.write("logs/app.log", "keep");
+        fx.write("a.txt", "1");
+        let before = fx.snap();
+
+        fx.write("a.txt", "2");
+        fx.write("logs/app.log", "keep-updated");
+        let report = fx.rewind(&before);
+        assert_eq!(fx.read("a.txt"), b"1");
+        assert_eq!(fx.read("logs/app.log"), b"keep-updated");
+        assert!(report.deleted.is_empty(), "{:?}", report.deleted);
+
+        let git = find_git(None, &fx.root).expect("git");
+        let stored = Command::new(git.path())
+            .arg("--git-dir")
+            .arg(fx.repo.shadow_dir().join("repo.git"))
+            .args(["ls-tree", "-r", "--name-only", &before.commit_oid])
+            .output()
+            .expect("ls-tree");
+        let names = String::from_utf8_lossy(&stored.stdout);
+        assert!(!names.contains("app.log"), "ignored file stored: {names}");
+    }
+}
+
+#[test]
+fn data_db_ignored_at_checkpoint_is_not_deleted_when_gitignore_changes_later() {
+    let fx = Fixture::new();
+    fx.write(".gitignore", "data.db\n");
+    fx.write("data.db", "precious");
+    fx.write("a.txt", "1");
+    let before = fx.snap();
+
+    // Later `.gitignore` stops ignoring `data.db`.
+    fx.write(".gitignore", "");
+    fx.write("a.txt", "2");
+    let report = fx.rewind(&before);
+    assert_eq!(fx.read("a.txt"), b"1");
+    assert_eq!(fx.read(".gitignore"), b"data.db\n");
+    assert_eq!(
+        fx.read("data.db"),
+        b"precious",
+        "file ignored at target checkpoint must not be deleted"
+    );
+    assert!(
+        report.skipped.iter().any(|p| p == "data.db"),
+        "{:?}",
+        report.skipped
+    );
+}
+
+#[test]
+fn target_file_matching_user_glob_is_created_if_absent_on_disk() {
+    let fx = Fixture::new();
+    fx.write("notes.secret", "v1");
+    let before = fx.snap();
+
+    fs::remove_file(fx.root.join("notes.secret")).expect("rm");
+    let globs = vec!["*.secret".to_string()];
+    let report = fx.rewind_with_globs(&before, &[], &globs);
+    assert_eq!(report.restored, ["notes.secret"]);
+    assert_eq!(fx.read("notes.secret"), b"v1");
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn read_only_file_is_replaced_on_unix() {
+        let fx = Fixture::new();
+        fx.write("ro.txt", "v1");
+        let before = fx.snap();
+        fx.write("ro.txt", "v2");
+        fs::set_permissions(fx.root.join("ro.txt"), fs::Permissions::from_mode(0o444))
+            .expect("chmod 0444");
+
+        fx.rewind(&before);
+        assert_eq!(fx.read("ro.txt"), b"v1");
     }
 }

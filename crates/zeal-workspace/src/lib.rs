@@ -6,7 +6,9 @@ mod shadow;
 
 pub use filter::{is_builtin_secret, matches_protected_glob};
 pub use git::{GitBinary, MIN_GIT_VERSION, find_git};
-pub use shadow::{RestoreReport, ShadowOptions, ShadowRepo, SkipReason, SkippedFile, Snapshot};
+pub use shadow::{
+    RestoreReport, RestoreTarget, ShadowOptions, ShadowRepo, SkipReason, SkippedFile, Snapshot,
+};
 
 use std::path::PathBuf;
 use thiserror::Error;

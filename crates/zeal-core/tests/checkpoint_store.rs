@@ -35,6 +35,8 @@ fn checkpoint(store: &EventStore, sid: &str, kind: CheckpointKind, turn: u64) ->
             shadow_commit_oid: "commit",
             tree_oid: "tree",
             skipped_files: 0,
+            skipped_paths: &[],
+            protected_globs: &[],
             summary: "checkpoint",
         })
         .expect("insert checkpoint")

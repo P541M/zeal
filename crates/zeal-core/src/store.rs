@@ -75,6 +75,8 @@ pub struct NewCheckpoint<'a> {
     pub shadow_commit_oid: &'a str,
     pub tree_oid: &'a str,
     pub skipped_files: u32,
+    pub skipped_paths: &'a [String],
+    pub protected_globs: &'a [String],
     pub summary: &'a str,
 }
 
@@ -90,6 +92,8 @@ pub struct CheckpointRecord {
     pub shadow_commit_oid: String,
     pub tree_oid: String,
     pub skipped_files: u32,
+    pub skipped_paths: Vec<String>,
+    pub protected_globs: Vec<String>,
     pub external_session_id: Option<String>,
     pub rewind_seed_pending: bool,
     pub summary: String,
@@ -206,6 +210,8 @@ impl EventStore {
                 shadow_commit_oid TEXT NOT NULL,
                 tree_oid TEXT NOT NULL,
                 skipped_files INTEGER NOT NULL DEFAULT 0,
+                skipped_paths_json TEXT NOT NULL DEFAULT '[]',
+                protected_globs_json TEXT NOT NULL DEFAULT '[]',
                 external_session_id TEXT,
                 rewind_seed_pending INTEGER NOT NULL DEFAULT 0,
                 summary TEXT NOT NULL,
@@ -224,6 +230,18 @@ impl EventStore {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column(&tx, "workspaces", "canonical_key", "TEXT")?;
+        ensure_column(
+            &tx,
+            "checkpoints",
+            "skipped_paths_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        ensure_column(
+            &tx,
+            "checkpoints",
+            "protected_globs_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_workspaces_canonical_key
                 ON workspaces(canonical_key);",
@@ -540,6 +558,8 @@ impl EventStore {
             shadow_commit_oid: new.shadow_commit_oid.to_string(),
             tree_oid: new.tree_oid.to_string(),
             skipped_files: new.skipped_files,
+            skipped_paths: new.skipped_paths.to_vec(),
+            protected_globs: new.protected_globs.to_vec(),
             external_session_id,
             rewind_seed_pending,
             summary: redact_secrets(new.summary),
@@ -555,11 +575,14 @@ impl EventStore {
         )?;
         record.event_seq = envelope.seq;
 
+        let skipped_paths_json = serde_json::to_string(&record.skipped_paths)?;
+        let protected_globs_json = serde_json::to_string(&record.protected_globs)?;
         tx.execute(
             "INSERT INTO checkpoints (
                 id, session_id, turn_seq, event_seq, kind, shadow_commit_oid, tree_oid,
-                skipped_files, external_session_id, rewind_seed_pending, summary, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                skipped_files, skipped_paths_json, protected_globs_json,
+                external_session_id, rewind_seed_pending, summary, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 record.id,
                 record.session_id,
@@ -569,6 +592,8 @@ impl EventStore {
                 record.shadow_commit_oid,
                 record.tree_oid,
                 record.skipped_files,
+                skipped_paths_json,
+                protected_globs_json,
                 record.external_session_id,
                 record.rewind_seed_pending,
                 record.summary,
@@ -591,8 +616,8 @@ impl EventStore {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT c.id, c.session_id, c.turn_seq, c.event_seq, c.kind, c.shadow_commit_oid,
-                    c.tree_oid, c.skipped_files, c.external_session_id, c.rewind_seed_pending,
-                    c.summary, c.created_at
+                    c.tree_oid, c.skipped_files, c.skipped_paths_json, c.protected_globs_json,
+                    c.external_session_id, c.rewind_seed_pending, c.summary, c.created_at
              FROM checkpoints c
              JOIN events e ON e.session_id = c.session_id AND e.seq = c.event_seq
              WHERE c.session_id = ?1 AND e.superseded_by_checkpoint_id IS NULL
@@ -603,6 +628,8 @@ impl EventStore {
                 row.get::<_, i64>(2)?,
                 row.get::<_, i64>(3)?,
                 row.get::<_, String>(4)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
                 CheckpointRecord {
                     id: row.get(0)?,
                     session_id: row.get(1)?,
@@ -612,20 +639,24 @@ impl EventStore {
                     shadow_commit_oid: row.get(5)?,
                     tree_oid: row.get(6)?,
                     skipped_files: row.get(7)?,
-                    external_session_id: row.get(8)?,
-                    rewind_seed_pending: row.get(9)?,
-                    summary: row.get(10)?,
-                    created_at: row.get(11)?,
+                    skipped_paths: Vec::new(),
+                    protected_globs: Vec::new(),
+                    external_session_id: row.get(10)?,
+                    rewind_seed_pending: row.get(11)?,
+                    summary: row.get(12)?,
+                    created_at: row.get(13)?,
                 },
             ))
         })?;
 
         let mut records = Vec::new();
         for row in rows {
-            let (turn_seq, event_seq, kind, mut record) = row?;
+            let (turn_seq, event_seq, kind, skipped_json, globs_json, mut record) = row?;
             record.turn_seq = seq_from_i64(turn_seq)?;
             record.event_seq = seq_from_i64(event_seq)?;
             record.kind = checkpoint_kind_from_str(&kind)?;
+            record.skipped_paths = serde_json::from_str(&skipped_json)?;
+            record.protected_globs = serde_json::from_str(&globs_json)?;
             records.push(record);
         }
         Ok(records)

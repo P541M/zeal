@@ -29,7 +29,7 @@ use zeal_protocol::{
     AutonomyMode, BackendKind, CheckpointKind, ClientCommand, EventEnvelope, HookStage,
     PermissionDecision, PermissionScope, ServerEvent, SessionSummary, WorkspaceRef,
 };
-use zeal_workspace::{Snapshot, WorkspaceError};
+use zeal_workspace::{RestoreTarget, Snapshot, WorkspaceError};
 
 /// Default capacity of the live event broadcast channel.
 const BROADCAST_CAPACITY: usize = 1024;
@@ -176,10 +176,14 @@ impl EngineShared {
             summary,
             protected_globs,
         } = request;
+        let mut protected_globs = protected_globs;
+        protected_globs.sort();
+        protected_globs.dedup();
+        let snapshot_globs = protected_globs.clone();
         let message = format!("zeal {kind:?} checkpoint");
         let snapshot_task = tokio::task::spawn_blocking(move || {
             let repo = service.repo(&workspace_root)?;
-            let snapshot = repo.snapshot(&message, &protected_globs)?;
+            let snapshot = repo.snapshot(&message, &snapshot_globs)?;
             Ok::<_, WorkspaceError>((snapshot, repo.shadow_dir().to_string_lossy().into_owned()))
         });
         let (snapshot, shadow_repo_path) = snapshot_task
@@ -188,13 +192,21 @@ impl EngineShared {
             .map_err(|err| err.to_string())?;
 
         let recorded = snapshot.clone();
+        let mut skipped_paths: Vec<String> =
+            recorded.skipped.iter().map(|s| s.path.clone()).collect();
+        skipped_paths.sort();
+        skipped_paths.dedup();
         let record = self
             .commit(move |store| {
                 if kind == CheckpointKind::PreShell
                     && store
                         .list_checkpoints(&session_id)?
                         .first()
-                        .is_some_and(|latest| latest.tree_oid == recorded.tree_oid)
+                        .is_some_and(|latest| {
+                            latest.tree_oid == recorded.tree_oid
+                                && latest.skipped_paths == skipped_paths
+                                && latest.protected_globs == protected_globs
+                        })
                 {
                     return Ok(None);
                 }
@@ -207,6 +219,8 @@ impl EngineShared {
                         shadow_commit_oid: &recorded.commit_oid,
                         tree_oid: &recorded.tree_oid,
                         skipped_files: u32::try_from(recorded.skipped.len()).unwrap_or(u32::MAX),
+                        skipped_paths: &skipped_paths,
+                        protected_globs: &protected_globs,
                         summary: &summary,
                     })
                     .map(Some)
@@ -229,27 +243,34 @@ impl EngineShared {
         let store = Arc::clone(&self.store);
         let claims = Arc::clone(service);
         let (sid, cid) = (session_id.to_string(), checkpoint_id.to_string());
-        let (guard, session, target, trust) = blocking(move || {
+        let (guard, session, latest_globs, target, trust) = blocking(move || {
             let session = store.get_session(&sid)?;
             // Claimed before anything is read, so no turn can change it afterwards.
             let guard = claims.try_begin_rewind(&session.workspace_root);
-            let target = store
-                .list_checkpoints(&sid)?
-                .into_iter()
-                .find(|c| c.id == cid);
+            let checkpoints = store.list_checkpoints(&sid)?;
+            let latest_globs = checkpoints
+                .first()
+                .map(|c| c.protected_globs.clone())
+                .unwrap_or_default();
+            let target = checkpoints.into_iter().find(|c| c.id == cid);
             let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
-            Ok((guard, session, target, trust))
+            Ok((guard, session, latest_globs, target, trust))
         })
         .await
         .map_err(|err| err.to_string())?;
         let _guard = guard
             .ok_or("a turn is running or queued in this workspace; cancel it before rewinding")?;
         let target = target.ok_or("unknown checkpoint for this session")?;
-        let protected_globs: Vec<String> = self
+        let mut protected_globs: Vec<String> = self
             .broker
             .protected_globs(&trust.policy.overlay)
             .cloned()
             .collect();
+        if trust.state.is_restricted() {
+            protected_globs.extend(latest_globs);
+        }
+        protected_globs.sort();
+        protected_globs.dedup();
 
         let (safety_snapshot, safety) = self
             .take_checkpoint(
@@ -270,10 +291,20 @@ impl EngineShared {
         let files = Arc::clone(service);
         let root = session.workspace_root.clone();
         let commit = target.shadow_commit_oid.clone();
+        let target_skipped = target.skipped_paths.clone();
+        let target_globs = target.protected_globs.clone();
         let restored = tokio::task::spawn_blocking(move || {
             files
                 .repo(&root)?
-                .restore(&safety_snapshot, &commit, &protected_globs)
+                .restore(
+                    &safety_snapshot,
+                    &RestoreTarget {
+                        commit_oid: &commit,
+                        skipped_paths: &target_skipped,
+                        protected_globs: &target_globs,
+                    },
+                    &protected_globs,
+                )
                 .map(|report| (report, protected_globs))
         })
         .await
@@ -289,6 +320,8 @@ impl EngineShared {
             skipped: report.skipped,
         };
         let safety_commit = safety.shadow_commit_oid.clone();
+        let safety_skipped = safety.skipped_paths.clone();
+        let safety_globs = safety.protected_globs.clone();
         let recorded = self
             .commit(move |store| {
                 store
@@ -303,7 +336,15 @@ impl EngineShared {
             let undone = tokio::task::spawn_blocking(move || {
                 let repo = files.repo(&root)?;
                 let current = repo.snapshot("zeal rewind rollback", &protected_globs)?;
-                repo.restore(&current, &safety_commit, &protected_globs)
+                repo.restore(
+                    &current,
+                    &RestoreTarget {
+                        commit_oid: &safety_commit,
+                        skipped_paths: &safety_skipped,
+                        protected_globs: &safety_globs,
+                    },
+                    &protected_globs,
+                )
             })
             .await;
             let outcome = match undone {
@@ -1246,15 +1287,20 @@ async fn run_single_turn(
     let loaded = blocking(move || {
         let session = store.get_session(&sid)?;
         let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
+        let latest_globs = store
+            .list_checkpoints(&sid)?
+            .first()
+            .map(|c| c.protected_globs.clone())
+            .unwrap_or_default();
         let mut hooks = match hooks_dir {
             Some(dir) => HookSet::load_global(&dir).map_err(CoreError::InvalidData)?,
             None => HookSet::default(),
         };
         hooks.extend(trust.policy.hooks.clone());
-        Ok((session, trust, hooks))
+        Ok((session, trust, latest_globs, hooks))
     })
     .await;
-    let (latest, trust, hooks) = match loaded {
+    let (latest, trust, latest_globs, hooks) = match loaded {
         Ok(loaded) => loaded,
         Err(err) => {
             shared
@@ -1305,16 +1351,22 @@ async fn run_single_turn(
     };
 
     let workspace_root = PathBuf::from(&latest.workspace_root);
+    let mut protected_globs: Vec<String> = shared
+        .broker
+        .protected_globs(&trust.policy.overlay)
+        .cloned()
+        .collect();
+    if trust.state.is_restricted() {
+        protected_globs.extend(latest_globs);
+    }
+    protected_globs.sort();
+    protected_globs.dedup();
     let scope = Arc::new(TurnScope {
         session_id: sid_task.to_string(),
         workspace_root: workspace_root.clone(),
         backend_name: latest.active_backend.as_str().to_string(),
         autonomy_mode: latest.autonomy_mode,
-        protected_globs: shared
-            .broker
-            .protected_globs(&trust.policy.overlay)
-            .cloned()
-            .collect(),
+        protected_globs,
         policy: trust.policy,
         hooks,
         post_edit_failures: Mutex::new(BTreeMap::new()),

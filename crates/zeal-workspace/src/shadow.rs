@@ -64,6 +64,14 @@ pub struct Snapshot {
     pub skipped: Vec<SkippedFile>,
 }
 
+/// Target checkpoint passed to [`ShadowRepo::restore`].
+#[derive(Debug, Clone, Copy)]
+pub struct RestoreTarget<'a> {
+    pub commit_oid: &'a str,
+    pub skipped_paths: &'a [String],
+    pub protected_globs: &'a [String],
+}
+
 /// Outcome of [`ShadowRepo::restore`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RestoreReport {
@@ -101,6 +109,14 @@ struct Change {
     path: String,
     in_target: bool,
     in_safety: bool,
+}
+
+struct RestoreCtx<'a> {
+    index: &'a Path,
+    safety: &'a Snapshot,
+    target: &'a RestoreTarget<'a>,
+    current_globs: &'a [String],
+    stage: &'a Path,
 }
 
 impl ShadowRepo {
@@ -190,7 +206,7 @@ impl ShadowRepo {
         protected_globs: &[String],
     ) -> Result<Snapshot, WorkspaceError> {
         let index = state.index.clone();
-        let listing = self.git.run(
+        let listing = self.git.run_ignore_case(
             &index,
             self.list_args(&["-t", "--cached", "--others", "--modified"]),
             None,
@@ -215,9 +231,9 @@ impl ShadowRepo {
             }
         }
 
-        let ignored = self
-            .git
-            .run(&index, self.list_args(&["--cached", "--ignored"]), None)?;
+        let ignored =
+            self.git
+                .run_ignore_case(&index, self.list_args(&["--cached", "--ignored"]), None)?;
         let mut removals: HashSet<String> = split_paths(&ignored);
         removals.extend(
             cached
@@ -225,20 +241,32 @@ impl ShadowRepo {
                 .filter(|p| is_excluded(p, protected_globs))
                 .cloned(),
         );
-        if cfg!(windows) {
-            // A case-only rename leaves the old spelling in the index, because the
-            // filesystem still resolves it.
-            let renamed: HashSet<String> = candidates
-                .iter()
-                .filter(|(_, untracked)| *untracked)
-                .map(|(p, _)| p.to_lowercase())
-                .collect();
-            removals.extend(
-                cached
-                    .iter()
-                    .filter(|p| renamed.contains(&p.to_lowercase()))
-                    .cloned(),
-            );
+        if cfg!(windows) && !cached.is_empty() {
+            // `core.ignorecase=true` hides case-only renames from `--others`. Check
+            // case-sensitive untracked entries only against already-cached paths so
+            // ignored files are never pulled in.
+            let cached_by_lower: HashMap<String, Vec<String>> = {
+                let mut map: HashMap<String, Vec<String>> = HashMap::new();
+                for path in &cached {
+                    if !removals.contains(path) {
+                        map.entry(path.to_lowercase())
+                            .or_default()
+                            .push(path.clone());
+                    }
+                }
+                map
+            };
+            let sensitive_others = self.git.run(&index, self.list_args(&["--others"]), None)?;
+            for path in split_paths(&sensitive_others) {
+                if let Some(old_spellings) = cached_by_lower.get(&path.to_lowercase())
+                    && !old_spellings.contains(&path)
+                {
+                    removals.extend(old_spellings.iter().cloned());
+                    if !candidates.iter().any(|(c, _)| c == &path) {
+                        candidates.push((path, true));
+                    }
+                }
+            }
         }
 
         let mut dirs = HashMap::new();
@@ -311,35 +339,114 @@ impl ShadowRepo {
         })
     }
 
-    /// Makes the workspace match `target_commit`, given the `safety` snapshot that
+    /// Makes the workspace match `target`, given the `safety` snapshot that
     /// was just taken of the current files.
     ///
-    /// Only files whose current content is in `safety` are changed, so every change
-    /// can be undone. If any write fails, all files are put back.
+    /// Only files whose current content is in `safety` are overwritten or deleted,
+    /// and paths not covered by `target` are never deleted. If any write fails,
+    /// every file this restore changed is put back.
     pub fn restore(
         &self,
         safety: &Snapshot,
-        target_commit: &str,
-        protected_globs: &[String],
+        target: &RestoreTarget<'_>,
+        current_globs: &[String],
+    ) -> Result<RestoreReport, WorkspaceError> {
+        self.restore_with_hook(safety, target, current_globs, || {})
+    }
+
+    fn restore_with_hook(
+        &self,
+        safety: &Snapshot,
+        target: &RestoreTarget<'_>,
+        current_globs: &[String],
+        before_apply: impl FnOnce(),
     ) -> Result<RestoreReport, WorkspaceError> {
         let state = self.lock_state();
         let index = state.index.clone();
-        let changes = self.diff(&index, &safety.commit_oid, target_commit)?;
-        let deleted: HashSet<String> = changes
+        let changes = self.diff(&index, &safety.commit_oid, target.commit_oid)?;
+        let uncovered: HashSet<String> =
+            safety.skipped.iter().map(|s| fold_case(&s.path)).collect();
+        let target_skipped: HashSet<String> =
+            target.skipped_paths.iter().map(|p| fold_case(p)).collect();
+
+        let stage = self.shadow_dir.join("tmp").join(Uuid::new_v4().to_string());
+        let ctx = RestoreCtx {
+            index: &index,
+            safety,
+            target,
+            current_globs,
+            stage: &stage,
+        };
+        let result =
+            self.restore_in_stage(&ctx, changes, &uncovered, &target_skipped, before_apply);
+        let _ = fs::remove_dir_all(&stage);
+        result
+    }
+
+    fn restore_in_stage(
+        &self,
+        ctx: &RestoreCtx<'_>,
+        changes: Vec<Change>,
+        uncovered: &HashSet<String>,
+        target_skipped: &HashSet<String>,
+        before_apply: impl FnOnce(),
+    ) -> Result<RestoreReport, WorkspaceError> {
+        let candidate_deletions: Vec<String> = changes
             .iter()
             .filter(|c| !c.in_target)
-            .map(|c| fold_case(&c.path))
+            .map(|c| c.path.clone())
             .collect();
-        let uncovered: HashSet<&str> = safety.skipped.iter().map(|s| s.path.as_str()).collect();
+        let target_ignored = if candidate_deletions.is_empty() {
+            HashSet::new()
+        } else {
+            self.check_target_ignored(
+                ctx.index,
+                ctx.target.commit_oid,
+                &candidate_deletions,
+                ctx.stage,
+            )?
+        };
+
+        // First decide which deletions are allowed so `is_replaceable` knows which
+        // paths will actually be cleared.
+        let mut allowed_deletions = HashSet::new();
+        for change in changes.iter().filter(|c| !c.in_target) {
+            let folded = fold_case(&change.path);
+            let blocked = is_builtin_secret(&change.path)
+                || matches_any_glob(ctx.target.protected_globs, &change.path)
+                || matches_any_glob(ctx.current_globs, &change.path)
+                || target_skipped.contains(&folded)
+                || target_ignored.contains(&folded)
+                || uncovered.contains(&folded);
+            if !blocked {
+                allowed_deletions.insert(folded);
+            }
+        }
 
         let mut report = RestoreReport::default();
         // Touched files whose current content can be put back from `safety`.
         let mut covered = Vec::new();
         let mut dirs = HashMap::new();
         for change in changes {
-            let blocked = is_excluded(&change.path, protected_globs)
-                || uncovered.contains(change.path.as_str())
-                || !self.is_replaceable(&change, &deleted, &mut dirs);
+            let folded = fold_case(&change.path);
+            let blocked = if !change.in_target {
+                !allowed_deletions.contains(&folded)
+                    || !self.is_replaceable(&change, &allowed_deletions, &mut dirs)
+            } else if is_builtin_secret(&change.path) || uncovered.contains(&folded) {
+                true
+            } else if matches_any_glob(ctx.current_globs, &change.path) {
+                // A target file that matches only a user glob may be created if absent
+                // on disk (e.g. undoing a rewind), never overwritten.
+                let absent_on_disk = matches!(
+                    fs::symlink_metadata(self.root.join(&change.path)),
+                    Err(err) if err.kind() == ErrorKind::NotFound
+                );
+                change.in_safety
+                    || !absent_on_disk
+                    || !self.is_replaceable(&change, &allowed_deletions, &mut dirs)
+            } else {
+                !self.is_replaceable(&change, &allowed_deletions, &mut dirs)
+            };
             if blocked {
                 report.skipped.push(change.path);
                 continue;
@@ -359,25 +466,64 @@ impl ShadowRepo {
 
         // Materialize both versions first: running out of disk space or a damaged
         // repository is discovered before any workspace file is touched.
-        let stage = self.shadow_dir.join("tmp").join(Uuid::new_v4().to_string());
-        let result = self.restore_staged(&index, safety, target_commit, &stage, &report, &covered);
-        let _ = fs::remove_dir_all(&stage);
-        result.map(|()| report)
+        self.restore_staged(ctx, &report, &covered, before_apply)?;
+        Ok(report)
+    }
+
+    fn check_target_ignored(
+        &self,
+        index: &Path,
+        target_commit: &str,
+        paths: &[String],
+        stage: &Path,
+    ) -> Result<HashSet<String>, WorkspaceError> {
+        let raw_tree = self.git.run(
+            index,
+            ["ls-tree", "-r", "-z", "--name-only", target_commit],
+            None,
+        )?;
+        let ignore_files: Vec<String> = split_paths(&raw_tree)
+            .into_iter()
+            .filter(|p| is_ignore_file_name(p))
+            .collect();
+        let ignore_tree = stage.join("ignore-tree");
+        self.materialize(target_commit, &ignore_files, &ignore_tree)?;
+
+        let mut excludes = DEFAULT_EXCLUDES.to_string();
+        let zealignore = ignore_tree.join(".zealignore");
+        if zealignore.is_file()
+            && let Ok(extra) = fs::read_to_string(&zealignore)
+        {
+            excludes.push('\n');
+            excludes.push_str(&extra);
+        }
+        let excludes_file = stage.join("target-excludes");
+        fs::write(&excludes_file, excludes)
+            .map_err(|err| WorkspaceError::io(&excludes_file, err))?;
+
+        let ignored = self.git.check_ignore(
+            index,
+            &ignore_tree,
+            &excludes_file,
+            join_paths(paths.iter()),
+        )?;
+        Ok(split_paths(&ignored)
+            .into_iter()
+            .map(|p| fold_case(&p))
+            .collect())
     }
 
     fn restore_staged(
         &self,
-        index: &Path,
-        safety: &Snapshot,
-        target_commit: &str,
-        stage: &Path,
+        ctx: &RestoreCtx<'_>,
         plan: &RestoreReport,
         covered: &[String],
+        before_apply: impl FnOnce(),
     ) -> Result<(), WorkspaceError> {
-        let new_files = stage.join("new");
-        let old_files = stage.join("old");
-        self.materialize(target_commit, &plan.restored, &new_files)?;
-        self.materialize(&safety.commit_oid, covered, &old_files)?;
+        let new_files = ctx.stage.join("new");
+        let old_files = ctx.stage.join("old");
+        self.materialize(ctx.target.commit_oid, &plan.restored, &new_files)?;
+        self.materialize(&ctx.safety.commit_oid, covered, &old_files)?;
 
         let locked: Vec<String> = covered
             .iter()
@@ -387,11 +533,11 @@ impl ShadowRepo {
         if !locked.is_empty() {
             return Err(WorkspaceError::Locked(locked));
         }
-        let modified = split_paths(
-            &self
-                .git
-                .run(index, ["ls-files", "-z", "--modified"], None)?,
-        );
+        let modified = split_paths(&self.git.run(
+            ctx.index,
+            ["ls-files", "-z", "--modified"],
+            None,
+        )?);
         let changed: Vec<String> = covered
             .iter()
             .filter(|p| modified.contains(p.as_str()))
@@ -400,11 +546,13 @@ impl ShadowRepo {
         if !changed.is_empty() {
             return Err(WorkspaceError::ChangedDuringRestore(changed));
         }
+        before_apply();
         self.apply(plan, covered, &new_files, &old_files)
     }
 
-    /// Changes the workspace files. On failure puts back every `covered` file from
-    /// `old_files` and removes files that did not exist before.
+    /// Changes the workspace files. Files new to the workspace are created with
+    /// `create_new` semantics so a file that appeared meanwhile is never overwritten.
+    /// On failure, only paths this run actually changed or created are rolled back.
     fn apply(
         &self,
         plan: &RestoreReport,
@@ -412,36 +560,68 @@ impl ShadowRepo {
         new_files: &Path,
         old_files: &Path,
     ) -> Result<(), WorkspaceError> {
+        let covered_set: HashSet<&str> = covered.iter().map(String::as_str).collect();
+        let mut actually_deleted = Vec::new();
+        let mut actually_overwritten = Vec::new();
+        let mut actually_created = Vec::new();
+        let mut already_exists = None;
         let mut failure = None;
+
         for path in &plan.deleted {
             if let Err(err) = remove_file(&self.root.join(path)) {
                 failure = Some((path.clone(), err));
                 break;
             }
+            actually_deleted.push(path.clone());
         }
         if failure.is_none() {
-            for path in &plan.deleted {
+            for path in &actually_deleted {
                 self.remove_empty_parents(path);
             }
             for path in &plan.restored {
-                if let Err(err) = put_file(&new_files.join(path), &self.root.join(path)) {
-                    failure = Some((path.clone(), err));
-                    break;
+                let staged = new_files.join(path);
+                let dest = self.root.join(path);
+                if covered_set.contains(path.as_str()) {
+                    if let Err(err) = put_file(&staged, &dest) {
+                        failure = Some((path.clone(), err));
+                        break;
+                    }
+                    actually_overwritten.push(path.clone());
+                } else {
+                    match put_file_create_new(&staged, &dest) {
+                        Ok(()) => actually_created.push(path.clone()),
+                        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                            already_exists = Some(path.clone());
+                            break;
+                        }
+                        Err(err) => {
+                            failure = Some((path.clone(), err));
+                            break;
+                        }
+                    }
                 }
             }
         }
 
+        if already_exists.is_none() && failure.is_none() {
+            return Ok(());
+        }
+
+        let mut rolled_back = true;
+        for created in &actually_created {
+            let file = self.root.join(created);
+            rolled_back &= !file.is_file() || remove_file(&file).is_ok();
+            self.remove_empty_parents(created);
+        }
+        for old in actually_deleted.iter().chain(&actually_overwritten) {
+            rolled_back &= put_file(&old_files.join(old), &self.root.join(old)).is_ok();
+        }
+        if let Some(path) = already_exists {
+            return Err(WorkspaceError::ChangedDuringRestore(vec![path]));
+        }
         let Some((path, err)) = failure else {
             return Ok(());
         };
-        let mut rolled_back = true;
-        for path in plan.restored.iter().filter(|p| !covered.contains(p)) {
-            let file = self.root.join(path);
-            rolled_back &= !file.is_file() || remove_file(&file).is_ok();
-        }
-        for old in covered {
-            rolled_back &= put_file(&old_files.join(old), &self.root.join(old)).is_ok();
-        }
         Err(WorkspaceError::RestoreFailed {
             path,
             detail: err.to_string(),
@@ -786,8 +966,32 @@ fn clear_read_only(path: &Path) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn clear_read_only(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(path) {
+        let mode = meta.permissions().mode();
+        if mode & 0o200 == 0 {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200));
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
 fn clear_read_only(_path: &Path) {}
+
+fn matches_any_glob(globs: &[String], rel: &str) -> bool {
+    globs.iter().any(|g| matches_protected_glob(g, rel))
+}
+
+fn is_ignore_file_name(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case(".gitignore") || name.eq_ignore_ascii_case(".zealignore")
+    } else {
+        name == ".gitignore" || name == ".zealignore"
+    }
+}
 
 /// Removes a file, retrying briefly because Windows virus scanners and indexers
 /// hold newly written files open for a moment.
@@ -825,6 +1029,30 @@ fn put_file(staged: &Path, dest: &Path) -> std::io::Result<()> {
     }
     clear_read_only(dest);
     fs::copy(staged, dest).map(|_| ())
+}
+
+fn put_file_create_new(staged: &Path, dest: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    let staged_meta = fs::symlink_metadata(staged)?;
+    #[cfg(unix)]
+    if is_link(&staged_meta) {
+        return std::os::unix::fs::symlink(fs::read_link(staged)?, dest);
+    }
+    if fs::symlink_metadata(dest).is_ok_and(|meta| meta.is_dir()) {
+        fs::remove_dir(dest)?;
+    }
+    let mut dst = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)?;
+    let mut src = fs::File::open(staged)?;
+    std::io::copy(&mut src, &mut dst)?;
+    #[cfg(unix)]
+    let _ = fs::set_permissions(dest, staged_meta.permissions());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -876,5 +1104,49 @@ mod tests {
             assert_eq!(fs::read(root.join(name)).expect("read"), b"current");
         }
         assert!(!root.join("created.txt").exists());
+    }
+
+    #[test]
+    fn file_appearing_between_plan_and_apply_aborts_and_rolls_back_only_touched_files() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let root = dir.path().join("ws");
+        fs::create_dir_all(&root).expect("mkdir");
+        let repo = ShadowRepo::open(ShadowOptions {
+            git: find_git(None, &root).expect("git"),
+            workspace_root: root.clone(),
+            shadow_dir: dir.path().join("shadow"),
+            max_file_bytes: 1024,
+        })
+        .expect("open");
+
+        fs::write(root.join("a.txt"), "v1").expect("write");
+        fs::write(root.join("recreated.txt"), "v1").expect("write");
+        let before = repo.snapshot("before", &[]).expect("snap");
+
+        fs::write(root.join("a.txt"), "v2").expect("write");
+        fs::remove_file(root.join("recreated.txt")).expect("rm");
+        fs::write(root.join("new.txt"), "extra").expect("write");
+        let safety = repo.snapshot("safety", &[]).expect("snap");
+
+        let target = RestoreTarget {
+            commit_oid: &before.commit_oid,
+            skipped_paths: &[],
+            protected_globs: &[],
+        };
+        let res = repo.restore_with_hook(&safety, &target, &[], || {
+            // A file appears at `recreated.txt` after planning and before applying.
+            fs::write(root.join("recreated.txt"), "appeared-meanwhile").expect("write");
+        });
+        assert!(
+            matches!(res, Err(WorkspaceError::ChangedDuringRestore(ref files)) if files == &["recreated.txt"]),
+            "expected ChangedDuringRestore, got {res:?}"
+        );
+        assert_eq!(
+            fs::read(root.join("recreated.txt")).expect("read"),
+            b"appeared-meanwhile",
+            "newly appeared file must neither be overwritten nor deleted by rollback"
+        );
+        assert_eq!(fs::read(root.join("a.txt")).expect("read"), b"v2");
+        assert_eq!(fs::read(root.join("new.txt")).expect("read"), b"extra");
     }
 }

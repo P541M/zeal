@@ -1022,3 +1022,103 @@ async fn backend_receives_project_config_trusted_flag_for_each_trust_state() {
     let flags = h.trusted_flags.lock().expect("lock").clone();
     assert_eq!(flags, [true, false, true, false]);
 }
+
+#[tokio::test]
+async fn glob_dropped_when_trust_changes_keeps_protected_file_out_of_shadow_and_survives_rewind() {
+    let (dir, ws) = workspace();
+    let turns = vec![
+        vec![edit(&ws, "a.txt", "after-1")],
+        vec![edit(&ws, "a.txt", "after-2")],
+    ];
+    let mut h = Harness::in_dir(
+        dir,
+        ws,
+        ZealConfig::default(),
+        BackendKind::Claude,
+        AutonomyMode::Yolo,
+        turns,
+    )
+    .await;
+
+    h.write(
+        ".zeal/config.toml",
+        "[permissions]\nextra_protected_globs = [\"private/**\"]\n",
+    );
+    h.write("private/k.txt", "top-secret-key");
+    h.write("a.txt", "before-1");
+    h.trust().await;
+
+    h.turn("turn 1").await;
+    assert_eq!(h.read("a.txt"), "after-1");
+    let cp1 = h.list().await[0].clone();
+
+    // Mutate `.zeal/config.toml` -> trust becomes Changed, dropping project globs.
+    h.write(".zeal/config.toml", "[permissions]\n");
+    let outcome = h.rewind(&cp1.checkpoint_id).await;
+    assert!(
+        matches!(outcome, CommandOutcome::Accepted { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(h.read("a.txt"), "before-1");
+    assert_eq!(
+        h.read("private/k.txt"),
+        "top-secret-key",
+        "protected file must survive rewind even while trust is Changed"
+    );
+
+    // Verify `private/k.txt` never entered the shadow repo.
+    let shadows_dir = h.dir.path().join("state").join("shadows");
+    let shadow_entry = fs::read_dir(&shadows_dir)
+        .expect("shadows dir")
+        .next()
+        .expect("one shadow")
+        .expect("entry");
+    let repo_git = shadow_entry.path().join("repo.git");
+    let git = zeal_workspace::find_git(None, &h.ws).expect("git");
+    let objects = std::process::Command::new(git.path())
+        .arg("--git-dir")
+        .arg(&repo_git)
+        .args(["rev-list", "--all", "--objects"])
+        .output()
+        .expect("rev-list");
+    let listed = String::from_utf8_lossy(&objects.stdout);
+    assert!(
+        !listed.contains("private/k.txt"),
+        "protected file entered shadow repo: {listed}"
+    );
+
+    // Re-trust and undo the rewind.
+    let safety = h.list().await[0].clone();
+    h.trust().await;
+    let undo = h.rewind(&safety.checkpoint_id).await;
+    assert!(matches!(undo, CommandOutcome::Accepted { .. }), "{undo:?}");
+    assert_eq!(h.read("a.txt"), "after-1");
+    assert_eq!(h.read("private/k.txt"), "top-secret-key");
+}
+
+#[tokio::test]
+async fn same_tree_with_different_skip_list_records_new_checkpoint() {
+    let (dir, ws) = workspace();
+    let big_path = ws.join("huge.bin");
+    let mut cfg = ZealConfig::default();
+    cfg.checkpoints.max_file_mb = 1;
+    let turns = vec![vec![
+        Step::Tool(
+            "Bash",
+            json!({ "command": "first" }),
+            Box::new(move || {
+                // Create a >1 MiB file so the tree stays identical while skipped_paths changes.
+                fs::write(&big_path, vec![b'x'; 1024 * 1024 + 16]).expect("write huge");
+            }),
+        ),
+        shell(&ws, "second", "a.txt", "after"),
+    ]];
+    let mut h = Harness::in_dir(dir, ws, cfg, BackendKind::Claude, AutonomyMode::Yolo, turns).await;
+    let events = h.turn("go").await;
+    let kinds: Vec<CheckpointKind> = checkpoints(&events).into_iter().map(|(k, _)| k).collect();
+    assert_eq!(
+        kinds,
+        [CheckpointKind::Turn, CheckpointKind::PreShell],
+        "same tree with new skipped file must record a new PreShell checkpoint"
+    );
+}
