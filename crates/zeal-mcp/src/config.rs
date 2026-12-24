@@ -4,6 +4,7 @@ use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Range;
 use url::{Host, Url};
 use zeal_protocol::redact_secrets;
 
@@ -114,6 +115,25 @@ impl fmt::Debug for McpServerConfig {
             .field("headers_from", &self.headers_from)
             .field("bearer_from", &self.bearer_from)
             .finish()
+    }
+}
+
+/// Describes a TOML error by line and reason. The error's own text quotes the
+/// failing line, which can hold a token.
+#[must_use]
+pub fn describe_toml_error(text: &str, message: &str, span: Option<Range<usize>>) -> String {
+    let mut reason = redact_secrets(message.lines().next().unwrap_or("invalid TOML"));
+    // `invalid type: string "<value>", expected ...`
+    const VALUE_START: &str = "string \"";
+    if let Some(start) = reason.find(VALUE_START)
+        && let Some(end) = reason.rfind('"')
+        && end >= start + VALUE_START.len()
+    {
+        reason.replace_range(start + VALUE_START.len() - 2..=end, "");
+    }
+    match span.and_then(|span| text.get(..span.start)) {
+        Some(before) => format!("line {}: {reason}", before.matches('\n').count() + 1),
+        None => reason,
     }
 }
 
@@ -367,6 +387,15 @@ mod tests {
             url: Some(url.to_string()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn toml_errors_have_a_line_but_no_value() {
+        let text = "command = []\nenv = \"plain \\\"secret\\\" value\"\n";
+        let err = toml::from_str::<McpServerConfig>(text).expect_err("wrong type");
+        let shown = describe_toml_error(text, err.message(), err.span());
+        assert_eq!(shown, "line 2: invalid type: string, expected a map");
+        assert_eq!(describe_toml_error("", "odd", None), "odd");
     }
 
     #[test]

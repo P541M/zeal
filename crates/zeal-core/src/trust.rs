@@ -775,8 +775,11 @@ impl Bundle {
         let mut notices = Vec::new();
         let (overlay, lsp, acp_agents) = match self.get(".zeal/config.toml") {
             Some(text) => {
-                let raw: RawProjectConfig =
-                    toml::from_str(text).map_err(|err| format!(".zeal/config.toml: {err}"))?;
+                let raw: RawProjectConfig = toml::from_str(text).map_err(|err| {
+                    let reason =
+                        zeal_mcp::config::describe_toml_error(text, err.message(), err.span());
+                    format!(".zeal/config.toml: {reason}")
+                })?;
                 for key in raw.other.keys() {
                     notices.push(format!(
                         ".zeal/config.toml: [{key}] is ignored; projects can only configure [permissions], [lsp], and [acp]"

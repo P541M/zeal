@@ -51,11 +51,11 @@ pub use zeal_protocol::PROTOCOL_VERSION;
 #[derive(Debug, Error)]
 pub enum CoreError {
     /// Failed to parse a TOML configuration file.
-    #[error("failed to parse config file '{}': {source}", path.display())]
+    #[error("failed to parse config file '{}': {reason}", path.display())]
     ConfigParse {
         path: PathBuf,
-        #[source]
-        source: Box<toml::de::Error>,
+        /// Line and cause, without text from the file, which can hold a token.
+        reason: String,
     },
 
     /// Filesystem or other I/O error.

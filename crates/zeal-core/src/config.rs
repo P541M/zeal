@@ -384,9 +384,9 @@ impl ZealConfig {
             }
         };
 
-        let cfg: Self = toml::from_str(&raw).map_err(|source| CoreError::ConfigParse {
+        let cfg: Self = toml::from_str(&raw).map_err(|err| CoreError::ConfigParse {
             path: path.to_path_buf(),
-            source: Box::new(source),
+            reason: zeal_mcp::config::describe_toml_error(&raw, err.message(), err.span()),
         })?;
         for (name, server) in &cfg.lsp.servers {
             if let Err(reason) = validate_lsp_server(name, server) {

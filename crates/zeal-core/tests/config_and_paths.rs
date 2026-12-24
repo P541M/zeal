@@ -489,3 +489,27 @@ headers = {{ "Authorization" = "{secret_val}" }}
         "error must not contain the header value: {msg}"
     );
 }
+
+#[test]
+fn syntax_and_type_errors_do_not_quote_the_configuration() {
+    let tmp = TempDir::new().expect("tempdir");
+    let config_path = tmp.path().join("bad.toml");
+    let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    for line in [
+        format!("bearer_from = \"{token}\""),
+        format!("env = \"{token}\""),
+        format!("bearer = \"{token}\""),
+        format!("headers = {{ X-Token = \"{token}\""),
+    ] {
+        fs::write(
+            &config_path,
+            format!("[mcp.servers.docs]\nurl = \"https://docs.example.com/mcp\"\n{line}\n"),
+        )
+        .expect("write");
+        let err = ZealConfig::load_or_default(&config_path).expect_err("must fail");
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(!text.contains(token), "{text}");
+        }
+        assert!(err.to_string().contains("line 3"), "{err}");
+    }
+}
