@@ -19,6 +19,8 @@ struct FileProblems {
     /// Problems in the last answer to a request, and the edit it was given for.
     answered: Vec<Problem>,
     answered_at_edit: u64,
+    /// Counts of the problems in the last answer, also after a later edit.
+    last_answer: HashMap<ProblemKey, usize>,
     /// Both together.
     current: Vec<Problem>,
     has_baseline: bool,
@@ -88,7 +90,7 @@ impl ProblemTracker {
         before_first_edit: bool,
     ) {
         let entry = self.files.entry(path_key(path)).or_default();
-        let mut previous = count_keys(&entry.answered);
+        let mut previous = std::mem::replace(&mut entry.last_answer, count_keys(&problems));
         let published = std::mem::take(&mut entry.published);
         entry.published = published
             .into_iter()

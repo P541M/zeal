@@ -26,9 +26,9 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const CLOSED_GRACE: Duration = Duration::from_millis(500);
 const STOP_WAIT: Duration = Duration::from_secs(5);
 /// How often the files that block the static profile are checked during the load,
-/// and when a load counts as finished although the server did not say so.
+/// and when a server that has not reported the end of its load counts as failed.
 const LOAD_CHECK_INTERVAL: Duration = Duration::from_millis(250);
-const MAX_LOAD_TIME: Duration = Duration::from_secs(120);
+const MAX_LOAD_TIME: Duration = Duration::from_secs(300);
 const MAX_OPEN_DOCS: usize = 32;
 const MAX_DOC_BYTES: u64 = 1024 * 1024;
 const STDERR_TAIL_BYTES: usize = 2048;
@@ -65,6 +65,7 @@ pub type ExcludeFn = Arc<dyn Fn(&str, &[String]) -> bool + Send + Sync>;
 struct OpenDoc {
     path: PathBuf,
     last_text: String,
+    edited: bool,
 }
 
 struct RunningServer {
@@ -83,6 +84,9 @@ struct ServerSlot {
     failures: u32,
     last_error: Option<String>,
     open_docs: VecDeque<OpenDoc>,
+    /// Edited files whose results were lost when the server was stopped during its
+    /// load. They are sent again after the next start.
+    unchecked: Vec<PathBuf>,
 }
 
 struct ManagerState {
@@ -300,7 +304,14 @@ impl LspManager {
                 .servers
                 .iter_mut()
                 .filter(|((root, _), _)| root == canonical_root)
-                .filter_map(|(_, slot)| slot.running.take_if(|server| which(&server.client)))
+                .filter_map(|(_, slot)| {
+                    let server = slot.running.take_if(|server| which(&server.client))?;
+                    if server.client.has_load_options() {
+                        let edited = slot.open_docs.drain(..).filter(|doc| doc.edited);
+                        slot.unchecked.extend(edited.map(|doc| doc.path));
+                    }
+                    Some(server)
+                })
                 .collect()
         };
         stop_and_wait(running).await;
@@ -315,6 +326,7 @@ impl LspManager {
         if profile::static_blocker(&canonical_root).is_some() {
             self.stop_static_servers(&canonical_root, |_| true).await;
         }
+        self.restart_unchecked(&canonical_root);
 
         let (key, real_path, client, mut stopped_rx) = {
             let Ok(mut state) = self.inner.state.lock() else {
@@ -423,6 +435,7 @@ impl LspManager {
         if profile::static_blocker(&canonical_root).is_some() {
             self.stop_static_servers(&canonical_root, |_| true).await;
         }
+        self.restart_unchecked(&canonical_root);
         let clients: Vec<Arc<LspClient>> = {
             let Ok(mut state) = self.inner.state.lock() else {
                 return Vec::new();
@@ -480,6 +493,7 @@ impl LspManager {
                 failures: 0,
                 last_error: None,
                 open_docs: VecDeque::new(),
+                unchecked: Vec::new(),
             });
 
         if let Some(running) = &slot.running {
@@ -643,8 +657,41 @@ impl LspManager {
             stopped_rx,
             supervisor_task,
         });
+        for path in std::mem::take(&mut slot.unchecked) {
+            let globs = &ws_cfg.protected_globs;
+            if let Some(path) = is_allowed_file(canonical_root, &path, globs, &self.inner.exclude)
+                && let Some(text) = read_capped_file(&path)
+            {
+                record_and_sync_doc(slot, &client, path, text, true);
+            }
+        }
 
         Ok(client)
+    }
+
+    /// Starts the servers again that were stopped before they had checked an edit.
+    fn restart_unchecked(&self, canonical_root: &Path) {
+        let Ok(mut state) = self.inner.state.lock() else {
+            return;
+        };
+        let Some(ws_cfg) = state.workspaces.get(canonical_root).cloned() else {
+            return;
+        };
+        for spec in &ws_cfg.servers {
+            let key = (canonical_root.to_path_buf(), spec.name.clone());
+            let is_waiting = state
+                .servers
+                .get(&key)
+                .is_some_and(|slot| !slot.unchecked.is_empty());
+            if !is_waiting
+                || (!ws_cfg.run_project_code
+                    && static_profile_refusal(canonical_root, spec).is_some())
+            {
+                continue;
+            }
+            // A failure is kept in the slot and reported after the next edit.
+            let _ = self.ensure_started_locked(&mut state, &key, canonical_root, spec, &ws_cfg);
+        }
     }
 }
 
@@ -733,7 +780,9 @@ fn spawn_supervisor(mut args: SupervisorArgs) -> JoinHandle<()> {
                         break;
                     }
                     if started.elapsed() >= MAX_LOAD_TIME {
-                        args.client.end_load_options();
+                        exited_by_itself = true;
+                        exit_status_desc = "it did not finish loading the project".to_string();
+                        break;
                     }
                 }
                 _ = tokio::time::sleep_until(next_idle) => {
@@ -933,8 +982,10 @@ fn record_and_sync_doc(
     text: String,
     saved: bool,
 ) {
+    let mut edited = saved;
     if let Some(pos) = slot.open_docs.iter().position(|d| d.path == path) {
         let known = slot.open_docs.remove(pos);
+        edited |= known.as_ref().is_some_and(|doc| doc.edited);
         if let Some(doc) = known.filter(|doc| !saved && doc.last_text == text) {
             slot.open_docs.push_back(doc);
             return;
@@ -947,6 +998,7 @@ fn record_and_sync_doc(
     slot.open_docs.push_back(OpenDoc {
         path: path.clone(),
         last_text: text.clone(),
+        edited,
     });
     client.sync(&path, text, saved);
 }
@@ -974,6 +1026,7 @@ fn sync_dirty_open_docs(
                 if new_text != doc.last_text {
                     client.sync(&doc.path, new_text.clone(), true);
                     doc.last_text = new_text;
+                    doc.edited = true;
                 }
                 kept.push_back(doc);
             }

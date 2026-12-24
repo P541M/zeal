@@ -768,3 +768,31 @@ async fn the_final_check_uses_the_text_on_disk() {
         assert!(reports.is_empty(), "{fix}: {reports:?}");
     }
 }
+
+#[tokio::test]
+async fn an_error_survives_a_manifest_edit_during_the_load() {
+    for next in ["finish", "read"] {
+        let ws = TempDir::new().expect("ws");
+        let log_dir = TempDir::new().expect("log");
+        let (root, lib) = rust_ws(&ws);
+        let log = log_dir.path().join("l");
+        let (mgr, _) = started("normal", &log, &root);
+        let other = root.join("src").join("other.rs");
+        fs::write(&other, "pub fn other() {}\n").expect("write");
+        fs::write(&lib, "BROKEN\n").expect("write");
+        // Sends the broken text without waiting for the result.
+        mgr.after_edit(&root, &lib, Duration::ZERO).await;
+
+        let manifest = root.join("Cargo.toml");
+        mgr.before_edit(&root, &manifest).await;
+        if next == "read" {
+            mgr.open(&root, &other);
+        } else {
+            mgr.after_edit(&root, &manifest, Duration::ZERO).await;
+        }
+        let reports = mgr.unreported_errors(&root, Duration::from_secs(5)).await;
+        assert_eq!(count_starts(&log), 2, "{next}");
+        assert_eq!(reports.len(), 1, "{next}");
+        assert_eq!(reports[0].new.len(), 1, "{next}");
+    }
+}

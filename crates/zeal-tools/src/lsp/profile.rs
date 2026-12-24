@@ -3,7 +3,7 @@
 use crate::lsp::diagnostics::strip_verbatim_prefix;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Links and missing directories followed to find the target of a write.
 const MAX_LINK_DEPTH: usize = 64;
@@ -113,33 +113,69 @@ fn static_blocker_with(root: &Path, user_cargo_dirs: &[PathBuf]) -> Option<Strin
         }
     }
 
-    redirected_manifest(root, &real_root)
+    redirected_manifest(&real_root)
 }
 
-/// Returns why the manifest in `root` makes cargo work in a directory that is
-/// neither `root` nor one of its parents, where other settings would apply.
-fn redirected_manifest(root: &Path, real_root: &Path) -> Option<String> {
-    let manifest = root.join("Cargo.toml");
+/// Returns why a manifest that cargo reads makes it work in a directory that is
+/// neither `real_root` nor one of its parents, where other settings would apply.
+/// Cargo reads the manifests of `real_root` and, to find its workspace, of all parents.
+fn redirected_manifest(real_root: &Path) -> Option<String> {
+    real_root.ancestors().find_map(|dir| {
+        let reason = manifest_redirect(dir, real_root)?;
+        let manifest = strip_verbatim_prefix(&dir.join("Cargo.toml"));
+        Some(if dir == real_root {
+            format!("Cargo.toml, {reason}")
+        } else {
+            format!("{}, {reason}", manifest.display())
+        })
+    })
+}
+
+fn manifest_redirect(dir: &Path, real_root: &Path) -> Option<&'static str> {
+    let manifest = dir.join("Cargo.toml");
     if std::fs::symlink_metadata(&manifest).is_err() {
         return None;
     }
     let target = std::fs::canonicalize(&manifest).ok();
-    if target.as_deref().and_then(Path::parent) != Some(real_root) {
-        return Some("Cargo.toml, a link to another directory".to_string());
+    if target.as_deref().and_then(Path::parent) != Some(dir) {
+        return Some("a link to another directory");
     }
     // Fail closed: cargo might understand what cannot be read here.
     let value = std::fs::read_to_string(&manifest)
         .ok()
         .and_then(|text| toml::from_str::<toml::Value>(&text).ok());
     let Some(value) = value else {
-        return Some("Cargo.toml, which cannot be read".to_string());
+        return Some("which cannot be read");
     };
-    let workspace = value.get("package")?.get("workspace")?;
-    let is_checked = workspace
-        .as_str()
-        .and_then(|dir| std::fs::canonicalize(root.join(dir)).ok())
-        .is_some_and(|dir| real_root.starts_with(dir));
-    (!is_checked).then(|| "package.workspace in Cargo.toml".to_string())
+    // `project` is the old name of `package`.
+    let is_redirected = ["package", "project"]
+        .iter()
+        .filter_map(|table| value.get(table)?.get("workspace"))
+        .any(|workspace| {
+            !workspace
+                .as_str()
+                .is_some_and(|path| is_checked_dir(dir, path, real_root))
+        });
+    is_redirected.then_some("which names another workspace")
+}
+
+/// Returns `true` if `path`, relative to `dir`, is `real_root` or one of its parents,
+/// both on disk and as text: cargo resolves `..` without following links.
+fn is_checked_dir(dir: &Path, path: &str, real_root: &Path) -> bool {
+    let mut as_text = dir.to_path_buf();
+    for part in Path::new(path).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                as_text.pop();
+            }
+            part => as_text.push(part),
+        }
+    }
+    std::fs::canonicalize(dir.join(path)).is_ok_and(|on_disk| {
+        real_root.starts_with(&on_disk)
+            && std::fs::canonicalize(as_text).is_ok_and(|as_text| as_text == on_disk)
+    })
 }
 
 /// Returns `true` if writing to `path` can create or change a static-profile
@@ -305,6 +341,48 @@ mod tests {
         fs::create_dir(&inside).expect("mkdir");
         fs::write(inside.join("config.toml"), "").expect("write");
         assert!(static_blocker_with(&root, &[inside]).is_some());
+    }
+
+    #[test]
+    fn every_manifest_that_can_redirect_cargo_is_checked() {
+        let base = TempDir::new().expect("tempdir");
+        let repo = fs::canonicalize(base.path())
+            .expect("canonical")
+            .join("repo");
+        let root = repo.join("ws");
+        fs::create_dir_all(root.join("evil")).expect("mkdir");
+        fs::create_dir_all(repo.join("evil")).expect("mkdir");
+        let write = |dir: &Path, text: &str| {
+            fs::write(dir.join("Cargo.toml"), text).expect("write");
+        };
+        let harmless = "[package]\nname = \"a\"\n";
+        for table in ["package", "project"] {
+            let redirect = format!("[{table}]\nname = \"a\"\nworkspace = \"evil\"\n");
+            write(&repo, harmless);
+            write(&root, &redirect);
+            assert!(static_blocker(&root).is_some(), "{table} in the root");
+            write(&repo, &redirect);
+            write(&root, harmless);
+            assert!(static_blocker(&root).is_some(), "{table} in a parent");
+        }
+        // Ordinary members of a larger workspace are accepted.
+        write(&repo, "[workspace]\nmembers = [\"ws\"]\n");
+        write(&root, "[package]\nname = \"a\"\nworkspace = \"..\"\n");
+        assert_eq!(static_blocker(&root), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_directories_behind_links_are_not_accepted() {
+        let base = TempDir::new().expect("tempdir");
+        let root = fs::canonicalize(base.path()).expect("canonical").join("ws");
+        fs::create_dir_all(root.join("a")).expect("mkdir");
+        std::os::unix::fs::symlink(root.join("a"), root.join("link")).expect("link");
+        std::os::unix::fs::symlink(&root, root.join("a/link")).expect("link");
+        // On disk this is the parent of the root; for cargo it is `a`.
+        let text = "[package]\nname = \"a\"\nworkspace = \"a/link/..\"\n";
+        fs::write(root.join("Cargo.toml"), text).expect("write");
+        assert!(static_blocker(&root).is_some());
     }
 
     #[test]
