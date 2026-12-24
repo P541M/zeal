@@ -3,7 +3,8 @@
 pub mod claude;
 pub mod codex;
 pub mod echo;
-pub mod process;
+
+pub use zeal_process as process;
 
 pub use claude::{ClaudeCodeBackend, ClaudeCodeConfig};
 pub use codex::{CodexBackend, CodexConfig};
