@@ -3,9 +3,7 @@
 
 use crate::code_intel::{SymbolIndexes, is_excluded};
 use crate::config::{ContextConfig, LlmConfig, MemoryConfig, RepoMapConfig};
-use crate::context::{
-    self, Budget, Conversation, FRAME_RULES, TAINTED_MEMORY_RESULT_MARKER, Trust, frame,
-};
+use crate::context::{self, Budget, Conversation, FRAME_RULES, Trust, frame};
 use crate::instructions::ProjectContext;
 use crate::memory::NewMemory;
 use crate::permissions::redact_secrets;
@@ -422,6 +420,7 @@ impl AgentBackend for NativeAgentBackend {
             let fixed_tokens = estimate_fixed_tokens(&system_prompt, &tools);
 
             let mut tainted = context::history_is_tainted(&events, &req.workspace_root);
+            let taint_emitted = std::sync::atomic::AtomicBool::new(false);
             let mut last_measured_input: Option<u64> = None;
             let mut tokens_added_since_measure: u64 = 0;
 
@@ -579,6 +578,7 @@ impl AgentBackend for NativeAgentBackend {
                             &self.store,
                             self.memory.enabled,
                             tainted,
+                            &taint_emitted,
                             &self.symbol_indexes,
                             &req.protected_globs,
                             &event_tx,
@@ -612,6 +612,7 @@ impl AgentBackend for NativeAgentBackend {
                             &self.store,
                             self.memory.enabled,
                             tainted,
+                            &taint_emitted,
                             &self.symbol_indexes,
                             &req.protected_globs,
                             &event_tx,
@@ -897,6 +898,7 @@ async fn execute_single_tool(
     store: &Arc<EventStore>,
     memory_enabled: bool,
     tainted: bool,
+    taint_emitted: &std::sync::atomic::AtomicBool,
     symbol_indexes: &SymbolIndexes,
     protected_globs: &[String],
     event_tx: &mpsc::Sender<BackendEvent>,
@@ -936,7 +938,14 @@ async fn execute_single_tool(
     };
 
     let input_summary = summarize_input(&effective_input);
-    let mut call_tainted = context::taints(&tool_name, &input_summary, &workspace_root);
+    let mut call_tainted = context::taints_input(&tool_name, &effective_input, &workspace_root);
+    if call_tainted && !taint_emitted.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        let _ = event_tx
+            .send(BackendEvent::ContextTainted {
+                source: tool_name.clone(),
+            })
+            .await;
+    }
     let _ = event_tx
         .send(BackendEvent::ToolCallStarted {
             call_id: call_id.clone(),
@@ -945,7 +954,7 @@ async fn execute_single_tool(
         })
         .await;
 
-    let (mut output, is_error) = run_tool_dispatch(
+    let (mut output, is_error, result_tainted) = run_tool_dispatch(
         &call_id,
         &tool_name,
         &effective_input,
@@ -964,8 +973,15 @@ async fn execute_single_tool(
     .await;
 
     let summary = truncate_first_line(&output, 120);
-    if tool_name == "search_memory" && !is_error && summary.contains(TAINTED_MEMORY_RESULT_MARKER) {
+    if result_tainted {
         call_tainted = true;
+        if !taint_emitted.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let _ = event_tx
+                .send(BackendEvent::ContextTainted {
+                    source: tool_name.clone(),
+                })
+                .await;
+        }
     }
     if let Some(after_tool) = after_tool
         && !is_error
@@ -1012,10 +1028,65 @@ async fn run_tool_dispatch(
     event_tx: &mpsc::Sender<BackendEvent>,
     on_spawn: &Option<ChildPidCallback>,
     cancel: &CancellationToken,
-) -> (String, bool) {
+) -> (String, bool, bool) {
     let ws = workspace_root.to_path_buf();
     let input_owned = input.clone();
-    match tool_name {
+    if tool_name == "search_memory" {
+        if !memory_enabled {
+            return ("memory tools are disabled".to_string(), true, false);
+        }
+        let store = Arc::clone(store);
+        return tokio::task::spawn_blocking(move || {
+            match serde_json::from_value::<SearchMemoryArgs>(input_owned) {
+                Ok(args) => {
+                    let ws_str = ws.to_string_lossy();
+                    let query = (!args.query.trim().is_empty()).then_some(args.query.as_str());
+                    match store.find_memories(&ws_str, query, MAX_MEMORY_SEARCH_RESULTS) {
+                        Ok(entries) => {
+                            if entries.is_empty() {
+                                ("No matching memories found.".to_string(), false, false)
+                            } else {
+                                let has_tainted = entries.iter().any(|e| {
+                                    e.provenance == MemoryProvenance::ExternalTainted && !e.approved
+                                });
+                                let mut out = format!("Found {} memories:", entries.len());
+                                for entry in &entries {
+                                    let scope = match entry.scope {
+                                        MemoryScope::Global => "global",
+                                        MemoryScope::Workspace => "workspace",
+                                    };
+                                    let prov = match entry.provenance {
+                                        MemoryProvenance::User => "user",
+                                        MemoryProvenance::VerifiedTurn => "verified_turn",
+                                        MemoryProvenance::ExternalTainted => "external_tainted",
+                                    };
+                                    let flag = if entry.provenance
+                                        == MemoryProvenance::ExternalTainted
+                                        && !entry.approved
+                                    {
+                                        " [tainted, unapproved]"
+                                    } else {
+                                        ""
+                                    };
+                                    out.push_str(&format!(
+                                        "\n- [{scope}][{prov}]{flag} {}",
+                                        entry.content
+                                    ));
+                                }
+                                (out, false, has_tainted)
+                            }
+                        }
+                        Err(e) => (redact_secrets(&e.to_string()), true, false),
+                    }
+                }
+                Err(e) => (format!("invalid search_memory arguments: {e}"), true, false),
+            }
+        })
+        .await
+        .unwrap_or_else(|err| (format!("tool task failed: {err}"), true, false));
+    }
+
+    let (output, is_error) = match tool_name {
         "read_file" => {
             spawn_tool_blocking(
                 move || match serde_json::from_value::<ReadFileArgs>(input_owned) {
@@ -1127,6 +1198,7 @@ async fn run_tool_dispatch(
                 return (
                     "invalid load_skill arguments: missing 'name'".to_string(),
                     true,
+                    false,
                 );
             };
             spawn_tool_blocking(move || match project_ctx.load_skill_body(&name) {
@@ -1159,71 +1231,9 @@ async fn run_tool_dispatch(
             }
             Err(e) => (format!("invalid run_shell arguments: {e}"), true),
         },
-        "search_memory" => {
-            if !memory_enabled {
-                return ("memory tools are disabled".to_string(), true);
-            }
-            let store = Arc::clone(store);
-            spawn_tool_blocking(move || {
-                match serde_json::from_value::<SearchMemoryArgs>(input_owned) {
-                    Ok(args) => {
-                        let ws_str = ws.to_string_lossy();
-                        let query = (!args.query.trim().is_empty()).then_some(args.query.as_str());
-                        match store.find_memories(&ws_str, query, MAX_MEMORY_SEARCH_RESULTS) {
-                            Ok(entries) => {
-                                if entries.is_empty() {
-                                    ("No matching memories found.".to_string(), false)
-                                } else {
-                                    let has_tainted = entries.iter().any(|e| {
-                                        e.provenance == MemoryProvenance::ExternalTainted
-                                            && !e.approved
-                                    });
-                                    let mut out = if has_tainted {
-                                        format!(
-                                            "Found {} memories {}:",
-                                            entries.len(),
-                                            TAINTED_MEMORY_RESULT_MARKER
-                                        )
-                                    } else {
-                                        format!("Found {} memories:", entries.len())
-                                    };
-                                    for entry in &entries {
-                                        let scope = match entry.scope {
-                                            MemoryScope::Global => "global",
-                                            MemoryScope::Workspace => "workspace",
-                                        };
-                                        let prov = match entry.provenance {
-                                            MemoryProvenance::User => "user",
-                                            MemoryProvenance::VerifiedTurn => "verified_turn",
-                                            MemoryProvenance::ExternalTainted => "external_tainted",
-                                        };
-                                        let flag = if entry.provenance
-                                            == MemoryProvenance::ExternalTainted
-                                            && !entry.approved
-                                        {
-                                            " [tainted, unapproved]"
-                                        } else {
-                                            ""
-                                        };
-                                        out.push_str(&format!(
-                                            "\n- [{scope}][{prov}]{flag} {}",
-                                            entry.content
-                                        ));
-                                    }
-                                    (out, false)
-                                }
-                            }
-                            Err(e) => (redact_secrets(&e.to_string()), true),
-                        }
-                    }
-                    Err(e) => (format!("invalid search_memory arguments: {e}"), true),
-                }
-            })
-            .await
-        }
         "save_memory" => {
             if !memory_enabled {
-                return ("memory tools are disabled".to_string(), true);
+                return ("memory tools are disabled".to_string(), true, false);
             }
             let store = Arc::clone(store);
             let sid = session_id.to_string();
@@ -1260,7 +1270,8 @@ async fn run_tool_dispatch(
             .await
         }
         other => (format!("unknown native tool: '{other}'"), true),
-    }
+    };
+    (output, is_error, false)
 }
 
 async fn spawn_tool_blocking<F>(f: F) -> (String, bool)

@@ -6,7 +6,7 @@ use zeal_core::ContextConfig;
 use zeal_core::context::{
     Budget, ContextFull, Conversation, FRAME_RULES, Trust, accept_summary, build_conversation,
     estimate_messages, estimate_tokens, fit, frame, history_is_tainted, plan_compaction,
-    summary_request, taints,
+    summary_request, taints, taints_input,
 };
 use zeal_llm::{ContentBlock, LlmMessage, MessageRole};
 use zeal_protocol::{EventEnvelope, LlmProviderKind, ServerEvent};
@@ -1025,6 +1025,10 @@ fn only_workspace_tools_do_not_taint() {
         ("read_file", "src/very/long/path...", true),
         ("search_files", "../outside", true),
         ("list_files", "../outside", true),
+        ("search_files", "{outside}/../../etc", true),
+        ("list_files", "{outside}/../../etc", true),
+        ("search_files", r#"{"command":"ls"}"#, true),
+        ("search_files", r#"{"path":"../outside"}"#, true),
     ];
 
     for (tool, summary, expected) in cases {
@@ -1087,7 +1091,67 @@ fn queued_message_during_earlier_turn_is_not_duplicated_or_misplaced() {
 }
 
 #[test]
-fn tainted_search_memory_result_persists_across_compaction() {
+fn taints_input_uses_real_json_arguments() {
+    let ws = TempDir::new().expect("ws");
+    let root = ws.path();
+    std::fs::create_dir_all(root.join("src")).expect("src");
+    std::fs::write(root.join("src/lib.rs"), "fn main() {}").expect("write");
+
+    // Clean workspace calls
+    assert!(!taints_input(
+        "read_file",
+        &json!({"path": "src/lib.rs"}),
+        root
+    ));
+    assert!(!taints_input(
+        "search_files",
+        &json!({"query": "main"}),
+        root
+    ));
+    assert!(!taints_input("list_files", &json!({"path": null}), root));
+    assert!(!taints_input("list_files", &json!({}), root));
+    assert!(!taints_input(
+        "search_memory",
+        &json!({"query": "foo"}),
+        root
+    ));
+
+    // Extra `command` cannot hide an outside path
+    assert!(taints_input(
+        "read_file",
+        &json!({"command": "src/lib.rs", "path": "../outside.txt"}),
+        root
+    ));
+    // Path starting with `{` outside workspace taints
+    assert!(taints_input(
+        "search_files",
+        &json!({"path": "{outside}/../../etc"}),
+        root
+    ));
+    // Non-string path taints
+    assert!(taints_input("read_file", &json!({"path": 123}), root));
+    assert!(taints_input(
+        "search_files",
+        &json!({"path": ["src"]}),
+        root
+    ));
+    assert!(taints_input("list_files", &json!({"path": true}), root));
+    // Unknown tool taints
+    assert!(taints_input(
+        "mcp_fetch",
+        &json!({"path": "src/lib.rs"}),
+        root
+    ));
+    // run_shell always taints
+    assert!(taints_input(
+        "run_shell",
+        &json!({"command": "echo hi"}),
+        root
+    ));
+}
+
+#[test]
+fn context_tainted_event_persists_across_compaction() {
     let ws = TempDir::new().expect("ws");
     let root = ws.path();
 
@@ -1096,21 +1160,24 @@ fn tainted_search_memory_result_persists_across_compaction() {
         tool_started(2, "c-mem", "search_memory", "deploy"),
         env(
             3,
+            ServerEvent::ContextTainted {
+                source: "search_memory".to_string(),
+            },
+        ),
+        env(
+            4,
             ServerEvent::ToolCallCompleted {
                 call_id: "c-mem".to_string(),
                 is_error: false,
-                summary: format!(
-                    "Found 1 memories {}:",
-                    zeal_core::context::TAINTED_MEMORY_RESULT_MARKER
-                ),
+                summary: "Found 1 memories:".to_string(),
             },
         ),
-        turn_done(4),
-        compacted(5, 4, "checked memory"),
+        turn_done(5),
+        compacted(6, 5, "checked memory"),
     ];
     assert!(history_is_tainted(&events, root));
 
-    // A clean search_memory result does not taint.
+    // A clean search_memory result without ContextTainted does not taint.
     let clean_events = vec![
         user_msg(1, "check memory"),
         tool_started(2, "c-mem", "search_memory", "deploy"),

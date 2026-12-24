@@ -866,6 +866,7 @@ impl TuiApp {
             ServerEvent::ContextCompactionFailed { reason } => {
                 self.push_system(format!("context not compacted: {reason}"));
             }
+            ServerEvent::ContextTainted { .. } => {}
             ServerEvent::PinnedContext { session_id, pins } => {
                 if self.session_id.as_deref() == Some(session_id.as_str()) {
                     self.push_system(format_pins(&pins));
@@ -2535,6 +2536,15 @@ mod tests {
         app.apply_event(live(ServerEvent::ContextCompactionFailed {
             reason: "provider timed out".to_string(),
         }));
+        let count_before_taint = app.items.len();
+        app.apply_event(live(ServerEvent::ContextTainted {
+            source: "run_shell".to_string(),
+        }));
+        assert_eq!(
+            app.items.len(),
+            count_before_taint,
+            "ContextTainted must not add any transcript item"
+        );
 
         let rendered = render_to_string(&app, 120, 24);
         assert!(

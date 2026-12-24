@@ -66,7 +66,7 @@ A *step* is one assistant message with tool calls plus the message with all thei
 
 - The rule applies only to the native agent. A tool of the same name from an external agent stays an ordinary external tool. `zeal run` denies every prompt, so it cannot write `global`.
 - **What is approved is what is stored:** the card shows the normalised text in full. Today it cuts to one line, so for this tool it wraps, and the approval keys do nothing while part of the text is hidden.
-- **Provenance:** `user`, `verified_turn` (agent, only workspace content seen), or `external_tainted`. A session is tainted once its live history contains `run_shell`, a tool of an external agent, a read outside the workspace, or a tainted memory. Tool calls stay in the log, so compaction cannot wash this out.
+- **Provenance:** `user`, `verified_turn` (agent, only workspace content seen), or `external_tainted`. A session is tainted once its live history contains a persisted `ContextTainted` event (emitted before any tainting native tool call based on its real JSON arguments, after `search_memory` returns an unapproved tainted entry, or at the start of any Claude Code, Codex, or ACP turn; `Echo` does not taint). Taint events stay in the log across compaction and are hidden by a rewind like any other event.
 - **Use:** at turn start, up to 2,000 characters of matching, then recent, memories. Tainted ones are left out until the user approves them; `search_memory` returns them, marked. `[memory] enabled`, `max_inject_chars`, global only.
 - The user can list, search, add, approve, and delete entries in the TUI.
 
@@ -91,7 +91,7 @@ The summary request says the same about its transcript and asks for the origin o
 | `PinContext`, `UnpinContext`, `CompactSession`, `SaveMemory`, `ApproveMemory`, `DeleteMemory` | Yes. Each changes what later requests contain; a child process could plant text or push the user's instructions out |
 | `ListPins`, `ListMemories`, `GetUsage` | No, read only |
 
-Approving a `global` write of the agent uses `ApprovePermission`, which is already privileged. New persisted events: `ContextCompacted`, `ContextCompactionFailed`. Direct replies: `PinnedContext`, `MemoryList`, `MemoryChanged`, `UsageReport`.
+Approving a `global` write of the agent uses `ApprovePermission`, which is already privileged. New persisted events: `ContextCompacted`, `ContextCompactionFailed`, `ContextTainted`. Direct replies: `PinnedContext`, `MemoryList`, `MemoryChanged`, `UsageReport`.
 
 ## 8. Cut from this slice
 - Live context meter; budget or window per session; a separate, cheaper model for summaries.

@@ -2,6 +2,7 @@
 
 use crate::config::ContextConfig;
 use crate::permissions::{canonicalize_with_ancestors, redact_secrets};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use zeal_llm::{ContentBlock, LlmMessage, LlmRequest, MessageRole};
 use zeal_protocol::{EventEnvelope, LlmProviderKind, ServerEvent};
@@ -19,11 +20,6 @@ const TRUNCATED_RESULT_NOTE: &str = "\n[output truncated to fit context; re-run 
 const HISTORY_OMITTED_SUFFIX: &str = " older history messages omitted to fit context]";
 const STEPS_OMITTED_SUFFIX: &str = " earlier tool steps omitted to fit context]";
 const SUMMARY_OMITTED_MARKER: &str = "omitted to fit context as a last resort]";
-
-/// Marker included in `ToolCallCompleted.summary` when `search_memory` returns
-/// an unapproved tainted memory, so `history_is_tainted` preserves taint across
-/// turns and compactions.
-pub const TAINTED_MEMORY_RESULT_MARKER: &str = "(contains tainted memories)";
 
 /// System prompt guidance explaining the trust boundary of `<zeal-context>` blocks.
 pub const FRAME_RULES: &str = "\
@@ -944,7 +940,36 @@ fn next_history_chunk_len(messages: &[LlmMessage], turn_start: usize) -> usize {
     }
 }
 
-/// Returns `true` if a tool call can bring in content from outside the workspace (spec §4).
+/// Returns `true` if a tool call can bring in content from outside the workspace,
+/// decided from the real JSON arguments passed to the tool (spec §4).
+#[must_use]
+pub fn taints_input(tool_name: &str, input: &Value, workspace_root: &Path) -> bool {
+    match tool_name {
+        "read_file" | "edit_file" | "write_file" | "ast_outline" => {
+            let Some(path) = input.get("path").and_then(Value::as_str) else {
+                return true;
+            };
+            !path_arg_is_inside_workspace(path, workspace_root, false)
+        }
+        "search_files" | "list_files" => {
+            let Some(obj) = input.as_object() else {
+                return true;
+            };
+            match obj.get("path") {
+                None | Some(Value::Null) => false,
+                Some(Value::String(path)) => {
+                    !path_arg_is_inside_workspace(path, workspace_root, true)
+                }
+                Some(_) => true,
+            }
+        }
+        "symbol_search" | "load_skill" | "save_memory" | "search_memory" => false,
+        _ => true,
+    }
+}
+
+/// Fallback taint check for historical `ToolCallStarted` summaries from sessions
+/// created before `ContextTainted` existed. Ambiguous summaries taint.
 #[must_use]
 pub fn taints(tool_name: &str, input_summary: &str, workspace_root: &Path) -> bool {
     match tool_name {
@@ -953,9 +978,18 @@ pub fn taints(tool_name: &str, input_summary: &str, workspace_root: &Path) -> bo
         }
         "search_files" | "list_files" => {
             let trimmed = input_summary.trim();
-            if trimmed.is_empty() || trimmed.starts_with('{') {
-                // Default workspace-rooted invocation (summarize_input produced JSON without `path`).
-                false
+            if trimmed.is_empty() {
+                return true;
+            }
+            if trimmed.starts_with('{') {
+                // Only treat as workspace-rooted if it parses as a complete JSON object
+                // without an ambiguous `command` field, and its `path` (if any) stays inside.
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(Value::Object(map)) if !map.contains_key("command") => {
+                        taints_input(tool_name, &Value::Object(map), workspace_root)
+                    }
+                    _ => true,
+                }
             } else {
                 !path_summary_is_inside_workspace(trimmed, workspace_root)
             }
@@ -965,31 +999,18 @@ pub fn taints(tool_name: &str, input_summary: &str, workspace_root: &Path) -> bo
     }
 }
 
-/// Returns `true` if any live event in `events` performed a tainting tool call
-/// or retrieved an unapproved tainted memory via `search_memory`.
+/// Returns `true` if any live event in `events` recorded `ContextTainted`,
+/// or (as a fallback for older sessions) performed a tainting tool call.
 #[must_use]
 pub fn history_is_tainted(events: &[EventEnvelope], workspace_root: &Path) -> bool {
-    let mut search_memory_calls = std::collections::HashSet::new();
     for env in events {
         match &env.event {
+            ServerEvent::ContextTainted { .. } => return true,
             ServerEvent::ToolCallStarted {
-                call_id,
                 tool_name,
                 input_summary,
-            } => {
-                if tool_name == "search_memory" {
-                    search_memory_calls.insert(call_id.as_str());
-                } else if taints(tool_name, input_summary, workspace_root) {
-                    return true;
-                }
-            }
-            ServerEvent::ToolCallCompleted {
-                call_id,
-                is_error: false,
-                summary,
-            } if search_memory_calls.contains(call_id.as_str())
-                && summary.contains(TAINTED_MEMORY_RESULT_MARKER) =>
-            {
+                ..
+            } if taints(tool_name, input_summary, workspace_root) => {
                 return true;
             }
             _ => {}
@@ -998,10 +1019,10 @@ pub fn history_is_tainted(events: &[EventEnvelope], workspace_root: &Path) -> bo
     false
 }
 
-fn path_summary_is_inside_workspace(summary: &str, workspace_root: &Path) -> bool {
-    let trimmed = summary.trim();
-    if trimmed.is_empty() || trimmed.ends_with("...") {
-        return false;
+fn path_arg_is_inside_workspace(path: &str, workspace_root: &Path, allow_empty_root: bool) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return allow_empty_root;
     }
     if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with(r"~\") {
         return false;
@@ -1015,6 +1036,14 @@ fn path_summary_is_inside_workspace(summary: &str, workspace_root: &Path) -> boo
     let canonical_ws = canonicalize_with_ancestors(workspace_root);
     let canonical_target = canonicalize_with_ancestors(&joined);
     path_is_within(&canonical_target, &canonical_ws)
+}
+
+fn path_summary_is_inside_workspace(summary: &str, workspace_root: &Path) -> bool {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() || trimmed.ends_with("...") {
+        return false;
+    }
+    path_arg_is_inside_workspace(trimmed, workspace_root, false)
 }
 
 pub(crate) fn strip_workspace_prefix(path: &Path, base: &Path) -> Option<PathBuf> {

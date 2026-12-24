@@ -727,6 +727,9 @@ async fn phase_2b2_types_round_trip() {
         ServerEvent::ContextCompactionFailed {
             reason: "provider timeout".to_string(),
         },
+        ServerEvent::ContextTainted {
+            source: "run_shell".to_string(),
+        },
         ServerEvent::PinnedContext {
             session_id: "sess-2b2".to_string(),
             pins: vec![

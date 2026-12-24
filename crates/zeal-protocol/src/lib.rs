@@ -676,6 +676,9 @@ pub enum ServerEvent {
     ContextCompactionFailed {
         reason: String,
     },
+    ContextTainted {
+        source: String,
+    },
     PinnedContext {
         session_id: String,
         pins: Vec<PinnedItem>,

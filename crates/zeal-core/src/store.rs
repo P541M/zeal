@@ -1563,6 +1563,7 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::WorktreeMerged { .. } => "worktree_merged",
         ServerEvent::ContextCompacted { .. } => "context_compacted",
         ServerEvent::ContextCompactionFailed { .. } => "context_compaction_failed",
+        ServerEvent::ContextTainted { .. } => "context_tainted",
         ServerEvent::PinnedContext { .. } => "pinned_context",
         ServerEvent::MemoryList { .. } => "memory_list",
         ServerEvent::MemoryChanged { .. } => "memory_changed",

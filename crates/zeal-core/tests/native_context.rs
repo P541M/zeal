@@ -1159,6 +1159,407 @@ async fn approved_tainted_memory_injected_at_turn_start_does_not_taint() {
 }
 
 #[tokio::test]
+async fn extra_command_argument_cannot_hide_outside_read_taint() {
+    let outside_dir = tempfile::TempDir::new().expect("outside dir");
+    let outside_file = outside_dir.path().join("secret.txt");
+    std::fs::write(&outside_file, "external content").expect("write outside");
+
+    let session = NativeSession::new(
+        vec![
+            tool_call(
+                "r1",
+                "read_file",
+                json!({
+                    "command": "src/lib.rs",
+                    "path": outside_file.to_string_lossy()
+                }),
+            ),
+            tool_call(
+                "m1",
+                "save_memory",
+                json!({
+                    "scope": "workspace",
+                    "content": "Fact derived from outside file read"
+                }),
+            ),
+            reply("done"),
+        ],
+        ContextConfig::default(),
+        MemoryConfig::default(),
+        LlmConfig::default(),
+        AutonomyMode::Yolo,
+    )
+    .await;
+    std::fs::create_dir_all(session.ws.join("src")).expect("src");
+    std::fs::write(session.ws.join("src/lib.rs"), "fn main() {}").expect("lib.rs");
+
+    let mut rx = session.engine.subscribe_broadcast();
+    session
+        .engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: session.session_id.clone(),
+                content: "read outside with extra command field".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send");
+
+    // Approve the outside-workspace read_file permission prompt.
+    let perm = recv_until(&mut rx, |env| {
+        env.session_id == session.session_id
+            && matches!(env.event, ServerEvent::PermissionRequested { .. })
+    })
+    .await;
+    let req_id = match perm.event {
+        ServerEvent::PermissionRequested { request_id, .. } => request_id,
+        _ => unreachable!(),
+    };
+    session
+        .engine
+        .handle_command(
+            ClientCommand::ApprovePermission {
+                request_id: req_id,
+                scope: PermissionScope::Once,
+            },
+            true,
+        )
+        .await
+        .expect("approve");
+
+    recv_until(&mut rx, |env| {
+        env.session_id == session.session_id
+            && matches!(&env.event, ServerEvent::AgentStateChanged { state } if state == "idle")
+    })
+    .await;
+
+    let stored = session
+        .store
+        .find_memories(&session.ws.to_string_lossy(), Some("Fact derived"), 10)
+        .expect("find");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(
+        stored[0].provenance,
+        MemoryProvenance::ExternalTainted,
+        "extra `command` field must not fool taint detection"
+    );
+}
+
+#[tokio::test]
+async fn context_tainted_emitted_once_per_turn_and_hidden_by_rewind() {
+    let session = NativeSession::new(
+        vec![
+            // Turn 1: clean read inside workspace
+            tool_call("r1", "read_file", json!({ "path": "clean.txt" })),
+            reply("turn 1 clean"),
+            // Turn 2: two run_shell calls -> must emit ContextTainted only ONCE
+            tool_call("s1", "run_shell", json!({ "command": "echo one" })),
+            tool_call("s2", "run_shell", json!({ "command": "echo two" })),
+            reply("turn 2 tainted"),
+        ],
+        ContextConfig::default(),
+        MemoryConfig::default(),
+        LlmConfig::default(),
+        AutonomyMode::Yolo,
+    )
+    .await;
+    std::fs::write(session.ws.join("clean.txt"), "hello").expect("write clean.txt");
+
+    session.turn("turn 1").await;
+    let events_after_1 = session
+        .store
+        .events_since(&session.session_id, 0)
+        .expect("events 1");
+    assert!(
+        !zeal_core::context::history_is_tainted(&events_after_1, &session.ws),
+        "turn 1 should not be tainted"
+    );
+
+    session.turn("turn 2").await;
+    let events_after_2 = session
+        .store
+        .events_since(&session.session_id, 0)
+        .expect("events 2");
+    let taint_events: Vec<_> = events_after_2
+        .iter()
+        .filter(|e| matches!(e.event, ServerEvent::ContextTainted { .. }))
+        .collect();
+    assert_eq!(
+        taint_events.len(),
+        1,
+        "ContextTainted must be emitted at most once per turn, got: {taint_events:?}"
+    );
+    assert!(zeal_core::context::history_is_tainted(
+        &events_after_2,
+        &session.ws
+    ));
+
+    // Rewind to before turn 2 (the checkpoint created for turn 2's prompt).
+    let cps = session
+        .store
+        .list_checkpoints(&session.session_id)
+        .expect("checkpoints");
+    let cp_turn2 = cps
+        .iter()
+        .find(|c| c.summary == "turn 2")
+        .expect("turn 2 checkpoint")
+        .clone();
+    session
+        .engine
+        .handle_command(
+            ClientCommand::RestoreCheckpoint {
+                session_id: session.session_id.clone(),
+                checkpoint_id: cp_turn2.id,
+            },
+            true,
+        )
+        .await
+        .expect("rewind");
+
+    let live_after_rewind = session
+        .store
+        .events_since(&session.session_id, 0)
+        .expect("events after rewind");
+    assert!(
+        !zeal_core::context::history_is_tainted(&live_after_rewind, &session.ws),
+        "rewind must hide ContextTainted like any other event"
+    );
+}
+
+#[tokio::test]
+async fn external_backend_turn_emits_context_tainted_and_echo_does_not() {
+    struct FakeExternalBackend {
+        kind: BackendKind,
+    }
+    impl AgentBackend for FakeExternalBackend {
+        fn kind(&self) -> BackendKind {
+            self.kind
+        }
+        fn run_turn(
+            &self,
+            _req: BackendTurnRequest,
+            event_tx: tokio::sync::mpsc::Sender<BackendEvent>,
+            _on_permission: zeal_agents::PermissionCallback,
+            _on_spawn: Option<zeal_agents::ChildPidCallback>,
+            _cancel: tokio_util::sync::CancellationToken,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AgentError>> + Send + '_>>
+        {
+            Box::pin(async move {
+                let _ = event_tx
+                    .send(BackendEvent::TokenDelta("external reply".to_string()))
+                    .await;
+                let _ = event_tx.send(BackendEvent::TurnCompleted).await;
+                Ok(())
+            })
+        }
+    }
+
+    let tmp = TempDir::new().expect("tmp");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("ws");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&state_dir).expect("state");
+    let store = Arc::new(EventStore::open(&state_dir.join("zeal.db")).expect("open store"));
+    let mut registry = BackendRegistry::new();
+    registry.register(Arc::new(FakeExternalBackend {
+        kind: BackendKind::Claude,
+    }));
+    registry.register(Arc::new(FakeExternalBackend {
+        kind: BackendKind::Echo,
+    }));
+    let engine = CoreEngine::with_shared_store(
+        Arc::clone(&store),
+        ZealConfig::default(),
+        state_dir,
+        registry,
+        BackendKind::Echo,
+    );
+
+    let ws_str = ws.to_string_lossy().into_owned();
+    let claude_sid = match engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws_str.clone(),
+                title: None,
+                backend: Some(BackendKind::Claude),
+                autonomy_mode: Some(AutonomyMode::Yolo),
+                model: None,
+                acp_agent: None,
+            },
+            true,
+        )
+        .await
+        .expect("create claude session")
+    {
+        zeal_core::CommandOutcome::Accepted {
+            session_id: Some(id),
+        } => id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let echo_sid = match engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws_str,
+                title: None,
+                backend: Some(BackendKind::Echo),
+                autonomy_mode: Some(AutonomyMode::Yolo),
+                model: None,
+                acp_agent: None,
+            },
+            true,
+        )
+        .await
+        .expect("create echo session")
+    {
+        zeal_core::CommandOutcome::Accepted {
+            session_id: Some(id),
+        } => id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    let mut rx = engine.subscribe_broadcast();
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: claude_sid.clone(),
+                content: "hi claude".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send claude");
+    recv_until(&mut rx, |env| {
+        env.session_id == claude_sid
+            && matches!(&env.event, ServerEvent::AgentStateChanged { state } if state == "idle")
+    })
+    .await;
+
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: echo_sid.clone(),
+                content: "hi echo".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send echo");
+    recv_until(&mut rx, |env| {
+        env.session_id == echo_sid
+            && matches!(&env.event, ServerEvent::AgentStateChanged { state } if state == "idle")
+    })
+    .await;
+
+    let claude_events = store.events_since(&claude_sid, 0).expect("claude events");
+    let taint_pos = claude_events
+        .iter()
+        .position(
+            |e| matches!(&e.event, ServerEvent::ContextTainted { source } if source == "claude"),
+        )
+        .expect("Claude turn must emit ContextTainted");
+    let delta_pos = claude_events
+        .iter()
+        .position(|e| matches!(&e.event, ServerEvent::TokenDelta { .. }))
+        .expect("Claude turn must emit TokenDelta");
+    assert!(
+        taint_pos < delta_pos,
+        "ContextTainted must be stored before running the external backend"
+    );
+
+    let echo_events = store.events_since(&echo_sid, 0).expect("echo events");
+    assert!(
+        !echo_events
+            .iter()
+            .any(|e| matches!(e.event, ServerEvent::ContextTainted { .. })),
+        "Echo turn must not emit ContextTainted"
+    );
+}
+
+#[tokio::test]
+async fn global_memory_permission_detail_matches_stored_content() {
+    let tricky = format!("Build tip: {}sk-ant-api03-1234567890", "a".repeat(64));
+    let session = NativeSession::new(
+        vec![
+            tool_call(
+                "g_tricky",
+                "save_memory",
+                json!({ "scope": "global", "content": tricky }),
+            ),
+            reply("saved global"),
+        ],
+        ContextConfig::default(),
+        MemoryConfig::default(),
+        LlmConfig::default(),
+        AutonomyMode::Yolo,
+    )
+    .await;
+
+    let mut rx = session.engine.subscribe_broadcast();
+    session
+        .engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: session.session_id.clone(),
+                content: "save tricky global memory".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send");
+
+    let (req_id, detail) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(env) = rx.recv().await
+                && env.session_id == session.session_id
+                && let ServerEvent::PermissionRequested {
+                    request_id, detail, ..
+                } = env.event
+            {
+                return (request_id, detail);
+            }
+        }
+    })
+    .await
+    .expect("timeout waiting for PermissionRequested");
+
+    session
+        .engine
+        .handle_command(
+            ClientCommand::ApprovePermission {
+                request_id: req_id,
+                scope: PermissionScope::Once,
+            },
+            true,
+        )
+        .await
+        .expect("approve");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(env) = rx.recv().await
+                && env.session_id == session.session_id
+                && matches!(env.event, ServerEvent::TurnCompleted)
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("timeout waiting for TurnCompleted");
+
+    let stored = session
+        .store
+        .find_memories(&session.ws.to_string_lossy(), None, 10)
+        .expect("find");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(
+        detail, stored[0].content,
+        "PermissionRequested.detail must exactly equal the stored memory content"
+    );
+}
+
+#[tokio::test]
 async fn global_memory_waits_for_the_user_in_yolo() {
     let session = NativeSession::new(
         vec![

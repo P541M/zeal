@@ -22,6 +22,9 @@ const MAX_FTS_TERMS: usize = 16;
 /// Minimum length of an ID prefix accepted by approve/delete operations.
 const MIN_ID_PREFIX_CHARS: usize = 4;
 
+/// Maximum number of redaction passes in [`normalize_memory`] before refusing unstable text.
+const MAX_REDACT_ROUNDS: usize = 8;
+
 /// One line without control characters, redacted. This exact text is shown for approval and stored.
 /// Error if it is empty or longer than `MAX_MEMORY_CHARS` afterwards.
 pub fn normalize_memory(raw: &str) -> Result<String, CoreError> {
@@ -45,7 +48,23 @@ pub fn normalize_memory(raw: &str) -> Result<String, CoreError> {
     }
 
     // Last, so that a removed character cannot hide the rest of a key.
-    let cleaned = redact_secrets(&single_line);
+    // Repeat redaction until it reaches a fixed point so later redaction passes
+    // (such as on the permission card) cannot alter the text the user approved.
+    let mut cleaned = single_line;
+    let mut settled = false;
+    for _ in 0..MAX_REDACT_ROUNDS {
+        let next = redact_secrets(&cleaned);
+        if next == cleaned {
+            settled = true;
+            break;
+        }
+        cleaned = next;
+    }
+    if !settled {
+        return Err(CoreError::InvalidData(
+            "memory content did not stabilize after secret redaction".to_string(),
+        ));
+    }
     if cleaned.is_empty() {
         return Err(CoreError::InvalidData(
             "memory content cannot be empty".to_string(),

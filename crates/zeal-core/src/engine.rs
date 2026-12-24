@@ -2687,6 +2687,20 @@ async fn run_single_turn(
         turn_seq: scope.turn_seq,
     };
 
+    if matches!(
+        backend_kind,
+        BackendKind::Claude | BackendKind::Codex | BackendKind::Acp
+    ) {
+        shared
+            .emit(
+                sid_task,
+                ServerEvent::ContextTainted {
+                    source: backend_kind.as_str().to_string(),
+                },
+            )
+            .await;
+    }
+
     let end = run_until_verified(shared, &scope, &queued.backend, request, on_permission).await;
 
     // Ensure any dropped permission cleanup tasks complete before reporting `idle`.
@@ -3048,6 +3062,16 @@ async fn run_backend(
                             &forward_sid,
                             ServerEvent::ContextCompactionFailed {
                                 reason: redact_secrets(&reason),
+                            },
+                        )
+                        .await;
+                }
+                BackendEvent::ContextTainted { source } => {
+                    forward
+                        .emit(
+                            &forward_sid,
+                            ServerEvent::ContextTainted {
+                                source: redact_secrets(&source),
                             },
                         )
                         .await;

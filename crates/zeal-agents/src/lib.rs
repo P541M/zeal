@@ -152,6 +152,9 @@ pub enum BackendEvent {
     ContextCompactionFailed {
         reason: String,
     },
+    ContextTainted {
+        source: String,
+    },
     TurnCompleted,
 }
 

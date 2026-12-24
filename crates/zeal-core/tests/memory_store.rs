@@ -606,3 +606,23 @@ fn text_that_cannot_be_seen_is_removed() {
     let split = normalize_memory("sk-ant-api03-\u{200b}secretvalue1234567890").expect("normalize");
     assert_eq!(split, "[REDACTED]");
 }
+
+#[test]
+fn normalize_memory_is_idempotent_under_redact_secrets() {
+    let hex_plus_sk = format!("Build tip: {}sk-ant-api03-1234567890", "a".repeat(64));
+    let inputs = [
+        "Build tip: Bearer secret1234567890 Bearer moretext12345",
+        "Use Bearer tok_abcdef123456 Bearer second_tok_987654 for auth",
+        hex_plus_sk.as_str(),
+        "sk-ant-api03-abcdefghijklmnopqrstuvwxyz1234567890 and Bearer xyz1234567890",
+        "plain workspace build tip without secrets",
+    ];
+    for raw in inputs {
+        let normalized = normalize_memory(raw).expect("normalize should succeed");
+        let redacted_again = zeal_core::permissions::redact_secrets(&normalized);
+        assert_eq!(
+            redacted_again, normalized,
+            "redact_secrets(normalize_memory({raw:?})) changed output"
+        );
+    }
+}
