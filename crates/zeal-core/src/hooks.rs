@@ -311,34 +311,22 @@ pub async fn run_hook(
 /// Last [`MAX_OUTPUT_BYTES`] of a hook's redacted output, kept bounded while reading.
 #[derive(Default)]
 struct OutputTail {
+    redactor: zeal_protocol::StreamRedactor,
     buf: String,
     truncated: bool,
-    in_pem: bool,
 }
 
 impl OutputTail {
     fn push(&mut self, chunk: &[u8]) {
-        let piece = String::from_utf8_lossy(chunk);
-        if self.in_pem {
-            if let Some(after_end) = find_pem_end(&piece) {
-                self.in_pem = false;
-                self.buf.push_str(&piece[after_end..]);
-            }
-        } else {
-            self.buf.push_str(&piece);
-        }
-        // Compact once we exceed the retention window plus a chunk margin so
-        // secrets crossing chunk or cut boundaries are redacted before trimming.
-        if self.buf.len() > MAX_OUTPUT_BYTES + 4096 {
-            self.compact();
-        }
+        let piece = self.redactor.push(chunk);
+        self.append_redacted(&piece);
     }
 
-    fn compact(&mut self) {
-        if has_unclosed_pem(&self.buf) {
-            self.in_pem = true;
+    fn append_redacted(&mut self, piece: &str) {
+        if piece.is_empty() {
+            return;
         }
-        self.buf = redact_secrets(&self.buf);
+        self.buf.push_str(piece);
         if self.buf.len() > MAX_OUTPUT_BYTES {
             let cut = next_char_boundary(&self.buf, self.buf.len() - MAX_OUTPUT_BYTES);
             self.buf.drain(..cut);
@@ -347,11 +335,13 @@ impl OutputTail {
     }
 
     fn text(&self) -> String {
-        let mut redacted = redact_secrets(&self.buf);
+        let mut out = self.buf.clone();
+        let mut tail_redactor = self.redactor.clone();
+        out.push_str(&tail_redactor.finish());
         let mut truncated = self.truncated;
-        if redacted.len() > MAX_OUTPUT_BYTES {
-            let cut = next_char_boundary(&redacted, redacted.len() - MAX_OUTPUT_BYTES);
-            redacted.drain(..cut);
+        if out.len() > MAX_OUTPUT_BYTES {
+            let cut = next_char_boundary(&out, out.len() - MAX_OUTPUT_BYTES);
+            out.drain(..cut);
             truncated = true;
         }
         let marker = if truncated {
@@ -359,7 +349,7 @@ impl OutputTail {
         } else {
             ""
         };
-        format!("{marker}{}", redacted.trim())
+        format!("{marker}{}", out.trim())
     }
 }
 
@@ -368,24 +358,6 @@ fn next_char_boundary(s: &str, mut idx: usize) -> usize {
         idx += 1;
     }
     idx
-}
-
-fn has_unclosed_pem(s: &str) -> bool {
-    let Some(start) = s.rfind("-----BEGIN ") else {
-        return false;
-    };
-    let tail = &s[start..];
-    let Some(marker) = tail.find("PRIVATE KEY-----") else {
-        return false;
-    };
-    find_pem_end(&tail[marker + "PRIVATE KEY-----".len()..]).is_none()
-}
-
-fn find_pem_end(s: &str) -> Option<usize> {
-    let close = s.find("-----END ")?;
-    let after_end = &s[close + 5..];
-    let final_dashes = after_end.find("-----")?;
-    Some(close + 5 + final_dashes + 5)
 }
 
 /// Reads `pipe` to its end, so the hook never blocks on a full pipe.
@@ -470,5 +442,221 @@ mod tests {
         );
         assert!(!text.contains("sk-ant-"), "sk prefix leaked");
         assert!(text.len() <= MAX_OUTPUT_BYTES + 64);
+    }
+
+    fn assert_no_8char_piece(output: &str, variable_part: &str, context: &str) {
+        let bytes = variable_part.as_bytes();
+        assert!(bytes.len() >= 8);
+        for window in bytes.windows(8) {
+            let piece = std::str::from_utf8(window).expect("ascii");
+            assert!(
+                !output.contains(piece),
+                "{context}: leaked 8-char piece {piece:?} in output"
+            );
+        }
+    }
+
+    #[test]
+    fn output_tail_redacts_every_secret_format_at_every_split_offset() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "sk-ant",
+                "sk-ant-AbCdEfGhIjKlMnOpQrStUvWxYz012345",
+                "AbCdEfGhIjKlMnOpQrStUvWxYz012345",
+            ),
+            (
+                "sk",
+                "sk-ZzYyXxWwVvUuTtSsRrQqPpOoNnMm1234",
+                "ZzYyXxWwVvUuTtSsRrQqPpOoNnMm1234",
+            ),
+            (
+                "ghp",
+                "ghp_1234567890AbCdEfGhIjKlMnOpQrStUv",
+                "1234567890AbCdEfGhIjKlMnOpQrStUv",
+            ),
+            (
+                "aiza",
+                "AIzaSyDummyKeyValue9876543210AbCdEf",
+                "SyDummyKeyValue9876543210AbCdEf",
+            ),
+            (
+                "bearer",
+                "Bearer MySuperSecretBearerToken987654321",
+                "MySuperSecretBearerToken987654321",
+            ),
+            (
+                "hex64",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+            (
+                "pem",
+                "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretBodyPayload0123456789\n-----END RSA PRIVATE KEY-----",
+                "MIIEowIBAAKCAQEAsecretBodyPayload0123456789",
+            ),
+        ];
+
+        // Test every secret split at every byte offset across:
+        // (a) the compaction boundary (~20480 bytes) in a >40 KiB stream, and
+        // (b) a read boundary near the retained tail (~32768 bytes) in a >40 KiB stream.
+        for &(name, secret, variable) in cases {
+            for &boundary in &[MAX_OUTPUT_BYTES + 4096, 32 * 1024] {
+                for split in 1..secret.len() {
+                    let prefix_marker = "BEFORE_MARK ";
+                    let suffix_marker = " AFTER_MARK\n";
+                    let pad_before = boundary - split - prefix_marker.len();
+                    let total_target: usize = 42 * 1024;
+                    let pad_after = total_target.saturating_sub(
+                        pad_before + prefix_marker.len() + secret.len() + suffix_marker.len(),
+                    );
+
+                    let mut stream = Vec::with_capacity(total_target + 128);
+                    // Use lines of spaces+plain letters so filler is never a giant token run.
+                    let line = "plain output line for padding text.\n";
+                    while stream.len() + line.len() <= pad_before {
+                        stream.extend_from_slice(line.as_bytes());
+                    }
+                    while stream.len() < pad_before {
+                        stream.push(b' ');
+                    }
+                    stream.extend_from_slice(prefix_marker.as_bytes());
+                    stream.extend_from_slice(secret.as_bytes());
+                    stream.extend_from_slice(suffix_marker.as_bytes());
+                    while stream.len() + line.len()
+                        <= pad_before
+                            + prefix_marker.len()
+                            + secret.len()
+                            + suffix_marker.len()
+                            + pad_after
+                    {
+                        stream.extend_from_slice(line.as_bytes());
+                    }
+
+                    let mut tail = OutputTail::default();
+                    for chunk in stream.chunks(4096) {
+                        tail.push(chunk);
+                    }
+                    let text = tail.text();
+                    assert_no_8char_piece(
+                        &text,
+                        variable,
+                        &format!("{name} boundary={boundary} split={split}"),
+                    );
+                    if boundary == 32 * 1024 {
+                        assert!(
+                            text.contains("BEFORE_MARK") && text.contains("AFTER_MARK"),
+                            "{name} split={split}: surrounding text missing"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Runaway delimiter-less token over cap is replaced with [REDACTED] and resumes after delimiter.
+        let mut tail = OutputTail::default();
+        let mut stream = b"start ".to_vec();
+        stream.extend(std::iter::repeat_n(b'q', 5000));
+        stream.extend_from_slice(b" end");
+        for chunk in stream.chunks(512) {
+            tail.push(chunk);
+        }
+        let text = tail.text();
+        assert!(text.contains("start [REDACTED] end"), "got: {text}");
+    }
+
+    #[test]
+    fn output_tail_handles_split_pem_end_marker_and_unclosed_pem() {
+        let header = "-----BEGIN RSA PRIVATE KEY-----\n";
+        let body = "MIIEowIBAAKCAQEAsecretPemBody9876543210\n";
+        let footer = "-----END RSA PRIVATE KEY-----";
+
+        // Split the END marker at every byte offset across a 4096-byte read boundary
+        // after >20 KiB of PEM body so compaction has already fired while inside PEM.
+        for split in 1..footer.len() {
+            let mut stream = Vec::new();
+            stream.extend_from_slice(b"BEFORE_PEM\n");
+            stream.extend_from_slice(header.as_bytes());
+            let target_footer_start = 24 * 1024 - split;
+            while stream.len() + body.len() <= target_footer_start {
+                stream.extend_from_slice(body.as_bytes());
+            }
+            while stream.len() < target_footer_start {
+                stream.push(b'A');
+            }
+            stream.extend_from_slice(footer.as_bytes());
+            stream.extend_from_slice(b"\nAFTER_PEM_SURVIVES\n");
+
+            let mut tail = OutputTail::default();
+            for chunk in stream.chunks(4096) {
+                tail.push(chunk);
+            }
+            let text = tail.text();
+            assert_no_8char_piece(
+                &text,
+                "MIIEowIBAAKCAQEAsecretPemBody9876543210",
+                &format!("pem end split={split}"),
+            );
+            assert!(
+                text.contains("AFTER_PEM_SURVIVES"),
+                "pem end split={split}: text after PEM must survive, got: {text}"
+            );
+        }
+
+        // Unclosed PEM block hides until EOF with bounded memory.
+        let mut tail = OutputTail::default();
+        tail.push(b"BEFORE_UNCLOSED\n");
+        tail.push(header.as_bytes());
+        for _ in 0..1500 {
+            tail.push(body.as_bytes());
+        }
+        let text = tail.text();
+        assert_no_8char_piece(
+            &text,
+            "MIIEowIBAAKCAQEAsecretPemBody9876543210",
+            "unclosed pem",
+        );
+        assert!(
+            text.contains("BEFORE_UNCLOSED"),
+            "before text missing: {text}"
+        );
+        assert!(
+            text.contains("[REDACTED]"),
+            "redacted marker missing: {text}"
+        );
+        assert!(text.len() <= MAX_OUTPUT_BYTES + 64);
+    }
+
+    #[test]
+    fn output_tail_preserves_multibyte_utf8_split_across_reads() {
+        for glyph in ["🦀", "€"] {
+            let glyph_bytes = glyph.as_bytes();
+            for split in 1..glyph_bytes.len() {
+                let mut stream = Vec::new();
+                let line = "ascii padding line.\n";
+                let target_pos = 36 * 1024 - split;
+                while stream.len() + line.len() <= target_pos {
+                    stream.extend_from_slice(line.as_bytes());
+                }
+                while stream.len() < target_pos {
+                    stream.push(b' ');
+                }
+                stream.extend_from_slice(glyph_bytes);
+                stream.extend_from_slice(b" TAIL_OK\n");
+
+                let mut tail = OutputTail::default();
+                for chunk in stream.chunks(4096) {
+                    tail.push(chunk);
+                }
+                let text = tail.text();
+                assert!(
+                    !text.contains('\u{FFFD}'),
+                    "glyph={glyph} split={split}: replacement char appeared"
+                );
+                assert!(
+                    text.contains(glyph) && text.contains("TAIL_OK"),
+                    "glyph={glyph} split={split}: glyph missing"
+                );
+            }
+        }
     }
 }

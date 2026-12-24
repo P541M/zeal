@@ -1460,3 +1460,29 @@ async fn second_session_inherits_previous_workspace_globs_while_restricted() {
         "protected file entered shadow repo from second session: {listed}"
     );
 }
+
+#[test]
+fn workspace_and_protocol_redactors_match_on_all_formats() {
+    let samples = [
+        "plain output with no secrets",
+        "key=sk-ant-AbCdEfGhIjKlMnOpQrStUvWxYz012345 done",
+        "openai sk-ZzYyXxWwVvUuTtSsRrQqPpOoNnMm1234!",
+        "github ghp_1234567890AbCdEfGhIjKlMnOpQrStUv",
+        "google AIzaSyDummyKeyValue9876543210AbCdEf",
+        "Authorization: Bearer MySuperSecretBearerToken987654321",
+        "authorization: bearer   short12",
+        "hash 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef tail",
+        "short hex 0123456789abcdef0123456789abcdef",
+        "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY-----\nafter",
+        "before\n-----BEGIN EC PRIVATE KEY-----\nunclosed secret body",
+        "not a key -----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----",
+        "embeddedwordsk-12345678901234567890",
+    ];
+    for input in samples {
+        assert_eq!(
+            zeal_workspace::redact_git_text(input),
+            zeal_core::redact_secrets(input),
+            "redactor drift on input: {input:?}"
+        );
+    }
+}

@@ -354,7 +354,9 @@ fn format_git_stderr(stderr: &[u8]) -> String {
     redacted.trim().chars().take(500).collect()
 }
 
-fn redact_git_text(input: &str) -> String {
+#[doc(hidden)]
+#[must_use]
+pub fn redact_git_text(input: &str) -> String {
     let mut out = redact_pem(input);
     out = redact_bearer(&out);
     for prefix in ["sk-ant-", "sk-", "ghp_", "AIza"] {

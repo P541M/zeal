@@ -5,6 +5,8 @@ mod git;
 mod shadow;
 
 pub use filter::{is_builtin_secret, matches_protected_glob};
+#[doc(hidden)]
+pub use git::redact_git_text;
 pub use git::{GitBinary, MIN_GIT_VERSION, find_git};
 pub use shadow::{
     RestoreReport, RestoreTarget, ShadowOptions, ShadowRepo, SkipReason, SkippedFile, Snapshot,

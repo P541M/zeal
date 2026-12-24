@@ -4,7 +4,7 @@ pub mod frame;
 pub mod redact;
 
 pub use frame::{MAX_FRAME_BYTES, ProtocolError, read_frame, write_frame};
-pub use redact::redact_secrets;
+pub use redact::{StreamRedactor, redact_secrets};
 
 use serde::{Deserialize, Serialize};
 
