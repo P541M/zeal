@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 use zeal_core::{
     BrokerVerdict, EventStore, PermissionAuditRecord, PermissionBroker, PermissionsConfig,
-    ToolActionKind, ToolPermissionRequest,
+    PolicyOverlay, ToolActionKind, ToolPermissionRequest,
 };
 use zeal_protocol::{AutonomyMode, PermissionDecision};
 
@@ -640,4 +640,81 @@ fn nonexistent_path_under_aliased_workspace_ancestor_stays_inside_workspace() {
             );
         }
     }
+}
+
+fn shell_request(command: &str) -> ToolPermissionRequest {
+    ToolPermissionRequest {
+        session_id: "s".to_string(),
+        agent_id: None,
+        backend: "native".to_string(),
+        tool_name: "run_shell".to_string(),
+        action: ToolActionKind::Shell,
+        target_paths: Vec::new(),
+        command: Some(command.to_string()),
+        raw_args_json: "{}".to_string(),
+    }
+}
+
+#[test]
+fn project_overlay_only_tightens() {
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+    let evaluate = |mode, command: &str, overlay: &PolicyOverlay| {
+        broker.evaluate_with_overlay(mode, ws.path(), &shell_request(command), overlay)
+    };
+
+    // A project allowlist cannot add a command the user did not allow.
+    let widen = PolicyOverlay {
+        shell_allowlist: Some(vec!["curl".to_string()]),
+        ..PolicyOverlay::default()
+    };
+    assert!(matches!(
+        evaluate(AutonomyMode::AutoWorkspace, "curl example.com", &widen),
+        BrokerVerdict::Ask { .. }
+    ));
+    // It narrows the user's list to the intersection.
+    assert!(matches!(
+        evaluate(AutonomyMode::AutoWorkspace, "cargo test", &widen),
+        BrokerVerdict::Ask { .. }
+    ));
+    let keep = PolicyOverlay {
+        shell_allowlist: Some(vec!["cargo test --workspace".to_string()]),
+        ..PolicyOverlay::default()
+    };
+    assert!(matches!(
+        evaluate(AutonomyMode::AutoWorkspace, "cargo test --workspace", &keep),
+        BrokerVerdict::Allow { .. }
+    ));
+
+    let deny = PolicyOverlay {
+        shell_denylist: vec!["terraform".to_string()],
+        ..PolicyOverlay::default()
+    };
+    broker.grant_session_allow("s", "run_shell", ToolActionKind::Shell);
+    assert!(matches!(
+        evaluate(AutonomyMode::Yolo, "terraform apply", &deny),
+        BrokerVerdict::Deny { .. }
+    ));
+    assert!(matches!(
+        evaluate(
+            AutonomyMode::Yolo,
+            "cargo test",
+            &PolicyOverlay::read_only()
+        ),
+        BrokerVerdict::Deny { .. }
+    ));
+
+    let mut read = shell_request("");
+    read.action = ToolActionKind::Read;
+    read.command = None;
+    read.target_paths = vec!["infra/prod.tfvars".into()];
+    let protect = PolicyOverlay {
+        extra_protected_globs: vec!["*.tfvars".to_string()],
+        ..PolicyOverlay::default()
+    };
+    assert!(matches!(
+        broker.evaluate_with_overlay(AutonomyMode::Yolo, ws.path(), &read, &protect),
+        BrokerVerdict::Ask { .. }
+    ));
 }

@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use zeal_protocol::AutonomyMode;
+use zeal_workspace::matches_protected_glob;
 
 /// Broad action category used by [`PermissionBroker`] when evaluating a tool call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -44,6 +45,48 @@ pub enum BrokerVerdict {
         detail: String,
         rule_matched: String,
     },
+}
+
+/// Restrictions a trusted project configuration adds to the user's policy.
+///
+/// Every field can only make a verdict stricter (D19).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PolicyOverlay {
+    /// Highest autonomy mode allowed in this workspace.
+    pub max_mode: Option<AutonomyMode>,
+    /// If set, a command is auto-allowed only if this list matches too.
+    pub shell_allowlist: Option<Vec<String>>,
+    pub shell_denylist: Vec<String>,
+    pub extra_protected_globs: Vec<String>,
+}
+
+impl PolicyOverlay {
+    /// Overlay used while a workspace's project configuration is not trusted.
+    #[must_use]
+    pub fn read_only() -> Self {
+        Self {
+            max_mode: Some(AutonomyMode::Plan),
+            ..Self::default()
+        }
+    }
+
+    /// Returns `mode`, lowered to the overlay's ceiling if it is above it.
+    #[must_use]
+    pub fn clamp(&self, mode: AutonomyMode) -> AutonomyMode {
+        match self.max_mode {
+            Some(max) if autonomy_rank(max) < autonomy_rank(mode) => max,
+            _ => mode,
+        }
+    }
+}
+
+const fn autonomy_rank(mode: AutonomyMode) -> u8 {
+    match mode {
+        AutonomyMode::Plan => 0,
+        AutonomyMode::Supervised => 1,
+        AutonomyMode::AutoWorkspace => 2,
+        AutonomyMode::Yolo => 3,
+    }
 }
 
 /// Immutable control paths inside a workspace that may never be auto-written.
@@ -119,13 +162,26 @@ impl PermissionBroker {
         workspace_root: &Path,
         req: &ToolPermissionRequest,
     ) -> BrokerVerdict {
+        self.evaluate_with_overlay(mode, workspace_root, req, &PolicyOverlay::default())
+    }
+
+    /// Evaluates `req` under the user's policy tightened by `overlay`.
+    #[must_use]
+    pub fn evaluate_with_overlay(
+        &self,
+        mode: AutonomyMode,
+        workspace_root: &Path,
+        req: &ToolPermissionRequest,
+        overlay: &PolicyOverlay,
+    ) -> BrokerVerdict {
+        let mode = overlay.clamp(mode);
         let canonical_ws = canonicalize_with_ancestors(workspace_root);
         let canonical_state = canonicalize_with_ancestors(&self.state_dir);
 
         // 1. Check hard shell denylist before everything else.
         if req.action == ToolActionKind::Shell
             && let Some(cmd) = req.command.as_deref()
-            && let Some(pattern) = self.match_shell_denylist(cmd)
+            && let Some(pattern) = self.match_shell_denylist(cmd, overlay)
         {
             return BrokerVerdict::Deny {
                 reason: format!("command matched shell denylist pattern '{pattern}'"),
@@ -154,7 +210,12 @@ impl PermissionBroker {
             };
             let canonical_target = canonicalize_with_ancestors(&candidate);
 
-            if self.is_hard_protected_secret(&canonical_target, &canonical_ws, &canonical_state) {
+            if self.is_hard_protected_secret(
+                &canonical_target,
+                &canonical_ws,
+                &canonical_state,
+                overlay,
+            ) {
                 return BrokerVerdict::Ask {
                     summary: format!("{} protected path {}", req.tool_name, raw_path.display()),
                     detail: redact_secrets(&req.raw_args_json),
@@ -263,6 +324,10 @@ impl PermissionBroker {
                 ToolActionKind::Shell => {
                     if let Some(cmd) = req.command.as_deref()
                         && let Some(prefix) = self.match_safe_shell_allowlist(cmd)
+                        && overlay
+                            .shell_allowlist
+                            .as_deref()
+                            .is_none_or(|list| match_command_prefix(list, cmd).is_some())
                     {
                         BrokerVerdict::Allow {
                             rule_matched: format!("shell_allowlist:{prefix}"),
@@ -369,11 +434,16 @@ impl PermissionBroker {
         }
     }
 
-    fn match_shell_denylist<'a>(&'a self, command: &str) -> Option<&'a str> {
+    fn match_shell_denylist<'a>(
+        &'a self,
+        command: &str,
+        overlay: &'a PolicyOverlay,
+    ) -> Option<&'a str> {
         let normalized = command.to_ascii_lowercase();
         self.config
             .shell_denylist
             .iter()
+            .chain(&overlay.shell_denylist)
             .map(String::as_str)
             .find(|pat| {
                 let p = pat.trim().to_ascii_lowercase();
@@ -399,22 +469,7 @@ impl PermissionBroker {
         {
             return None;
         }
-        self.config
-            .shell_allowlist
-            .iter()
-            .map(String::as_str)
-            .find(|prefix| {
-                let p = prefix.trim();
-                if p.is_empty() {
-                    return false;
-                }
-                if trimmed == p {
-                    return true;
-                }
-                trimmed
-                    .strip_prefix(p)
-                    .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-            })
+        match_command_prefix(&self.config.shell_allowlist, trimmed)
     }
 
     fn is_hard_protected_secret(
@@ -422,6 +477,7 @@ impl PermissionBroker {
         canonical_target: &Path,
         canonical_ws: &Path,
         canonical_state: &Path,
+        overlay: &PolicyOverlay,
     ) -> bool {
         if path_starts_with(canonical_target, canonical_state) {
             return true;
@@ -447,37 +503,28 @@ impl PermissionBroker {
             }
         }
 
-        // Check extra_protected_globs (supports simple suffix/filename/prefix matching).
-        let rel_str = strip_path_prefix(canonical_target, canonical_ws)
+        let rel = strip_path_prefix(canonical_target, canonical_ws)
             .as_deref()
             .map(path_to_posix_lower)
             .unwrap_or_else(|| path_to_posix_lower(canonical_target));
-        let file_lower = canonical_target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_default();
-
-        for glob in &self.config.extra_protected_globs {
-            let g = glob.trim().replace('\\', "/").to_ascii_lowercase();
-            if g.is_empty() {
-                continue;
-            }
-            if let Some(suffix) = g.strip_prefix('*') {
-                if file_lower.ends_with(suffix) || rel_str.ends_with(suffix) {
-                    return true;
-                }
-            } else if let Some(prefix) = g.strip_suffix("/**") {
-                if rel_str == prefix || rel_str.starts_with(&format!("{prefix}/")) {
-                    return true;
-                }
-            } else if file_lower == g || rel_str == g || rel_str.ends_with(&format!("/{g}")) {
-                return true;
-            }
-        }
-
-        false
+        self.config
+            .extra_protected_globs
+            .iter()
+            .chain(&overlay.extra_protected_globs)
+            .any(|glob| matches_protected_glob(glob, &rel))
     }
+}
+
+/// Finds the entry of `prefixes` that equals `command` or is followed by whitespace in it.
+fn match_command_prefix<'a>(prefixes: &'a [String], command: &str) -> Option<&'a str> {
+    let command = command.trim();
+    prefixes.iter().map(String::as_str).find(|prefix| {
+        let p = prefix.trim();
+        !p.is_empty()
+            && command
+                .strip_prefix(p)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    })
 }
 
 fn is_strict_control_path(canonical_target: &Path, canonical_ws: &Path) -> bool {
@@ -597,7 +644,7 @@ fn resolve_incremental(path: &Path, depth: u8) -> PathBuf {
     }
 }
 
-fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub(crate) fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         let s = path.to_string_lossy();

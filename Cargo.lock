@@ -2821,12 +2821,14 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+ "tracing",
  "uuid",
  "windows-sys 0.59.0",
  "zeal-agents",
  "zeal-llm",
  "zeal-protocol",
  "zeal-tools",
+ "zeal-workspace",
 ]
 
 [[package]]
