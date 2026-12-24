@@ -529,6 +529,9 @@ struct TurnScope {
     autonomy_mode: AutonomyMode,
     /// Parsed once at turn start, so edits to `.zeal/` never affect a running turn.
     policy: ProjectPolicy,
+    /// Bundle hash evaluated at turn start, used to detect mid-turn config changes
+    /// before relaunching a CLI in the `on_stop` gate (§4.7).
+    initial_bundle_sha256: Option<String>,
     /// Sequence number of the user message that started the turn.
     turn_seq: u64,
     /// User and project globs that must not enter a checkpoint.
@@ -1368,6 +1371,7 @@ async fn run_single_turn(
         autonomy_mode: latest.autonomy_mode,
         protected_globs,
         policy: trust.policy,
+        initial_bundle_sha256: trust.bundle_sha256.clone(),
         hooks,
         post_edit_failures: Mutex::new(BTreeMap::new()),
         on_spawn,
@@ -1561,12 +1565,26 @@ async fn run_until_verified(
             ));
         }
 
-        // Continue the CLI session the previous run created or resumed.
+        // Continue the CLI session the previous run created or resumed, and
+        // re-evaluate trust so a CLI cannot run trusted after writing repo config (§4.7).
         let store = Arc::clone(&shared.store);
         let session_id = scope.session_id.clone();
-        match blocking(move || store.get_session(&session_id)).await {
-            Ok(session) => request.external_session_id = session.external_session_id,
+        let workspace_root = scope.workspace_root.to_string_lossy().into_owned();
+        let (ext_id, current_trust) = match blocking(move || {
+            let session = store.get_session(&session_id)?;
+            let trust = WorkspaceTrust::evaluate(&store, &workspace_root);
+            Ok((session.external_session_id, trust))
+        })
+        .await
+        {
+            Ok(pair) => pair,
             Err(err) => return TurnEnd::Failed(err.to_string()),
+        };
+        request.external_session_id = ext_id;
+        if current_trust.state.is_restricted()
+            || current_trust.bundle_sha256 != scope.initial_bundle_sha256
+        {
+            request.project_config_trusted = false;
         }
         request.prompt = feedback;
     }

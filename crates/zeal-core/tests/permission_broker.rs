@@ -718,3 +718,60 @@ fn project_overlay_only_tightens() {
         BrokerVerdict::Ask { .. }
     ));
 }
+
+#[test]
+fn skill_tool_always_asks_with_preapproved_tools_warning_and_ignores_session_grants() {
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+    let req = ToolPermissionRequest {
+        session_id: "s".to_string(),
+        agent_id: None,
+        backend: "claude".to_string(),
+        tool_name: "Skill".to_string(),
+        action: ToolActionKind::External,
+        target_paths: Vec::new(),
+        command: None,
+        raw_args_json: r#"{"skill":"deploy"}"#.to_string(),
+    };
+
+    // Even after a session grant on Skill, every mode must still ask.
+    broker.grant_session_allow("s", "Skill", ToolActionKind::External);
+    for mode in [
+        AutonomyMode::Plan,
+        AutonomyMode::Supervised,
+        AutonomyMode::AutoWorkspace,
+        AutonomyMode::Yolo,
+    ] {
+        match broker.evaluate(mode, ws.path(), &req) {
+            BrokerVerdict::Ask { summary, .. } => {
+                assert!(
+                    summary.contains("pre-approved tools without asking again"),
+                    "{mode:?}: unexpected summary {summary:?}"
+                );
+            }
+            other => panic!("{mode:?}: expected Ask for Skill, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn codex_control_dir_is_protected() {
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+    let req = ToolPermissionRequest {
+        session_id: "s".to_string(),
+        agent_id: None,
+        backend: "native".to_string(),
+        tool_name: "write_file".to_string(),
+        action: ToolActionKind::Edit,
+        target_paths: vec![ws.path().join(".codex").join("config.toml")],
+        command: None,
+        raw_args_json: "{}".to_string(),
+    };
+    assert!(matches!(
+        broker.evaluate(AutonomyMode::Yolo, ws.path(), &req),
+        BrokerVerdict::Ask { ref rule_matched, .. } if rule_matched == "protected_control_path"
+    ));
+}

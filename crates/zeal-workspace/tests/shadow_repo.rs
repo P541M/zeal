@@ -15,9 +15,13 @@ struct Fixture {
 
 fn plain_canonical(path: &Path) -> PathBuf {
     let real = fs::canonicalize(path).expect("canonicalize");
-    match real.to_string_lossy().strip_prefix(r"\\?\") {
-        Some(rest) => PathBuf::from(rest),
-        None => real,
+    let s = real.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        real
     }
 }
 

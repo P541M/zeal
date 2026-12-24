@@ -104,7 +104,7 @@ const fn autonomy_rank(mode: AutonomyMode) -> u8 {
 }
 
 /// Immutable control paths inside a workspace that may never be auto-written.
-const CONTROL_DIR_NAMES: &[&str] = &[".git", ".zeal", ".claude", ".agents"];
+const CONTROL_DIR_NAMES: &[&str] = &[".git", ".zeal", ".claude", ".codex", ".agents"];
 const CONTROL_FILE_NAMES: &[&str] = &[".mcp.json"];
 
 /// Shell chaining, subshell, and redirection operators that disqualify a command
@@ -127,6 +127,7 @@ const SHELL_UNSAFE_ALLOWLIST_TOKENS: &[&str] = &[
     ".ssh",
     ".aws",
     ".claude",
+    ".codex",
     ".agents",
     ".mcp.json",
 ];
@@ -156,6 +157,9 @@ impl PermissionBroker {
     /// Session grants never override hard-protected control or secret paths,
     /// workspace escapes, or the shell denylist.
     pub fn grant_session_allow(&self, session_id: &str, tool_name: &str, action: ToolActionKind) {
+        if tool_name.eq_ignore_ascii_case("skill") {
+            return;
+        }
         if let Ok(mut grants) = self.session_grants.lock() {
             grants.insert((session_id.to_string(), tool_name.to_string(), action));
         }
@@ -304,6 +308,18 @@ impl PermissionBroker {
             };
         }
 
+        // Skills may carry pre-approved tools that execute without asking again (§4.7).
+        if req.tool_name.eq_ignore_ascii_case("skill") {
+            return BrokerVerdict::Ask {
+                summary: format!(
+                    "Run {} (the skill may run its pre-approved tools without asking again)",
+                    req.tool_name
+                ),
+                detail: redact_secrets(&req.raw_args_json),
+                rule_matched: "skill_requires_approval".to_string(),
+            };
+        }
+
         // 3. Session-scoped grants (already past denylist, secret, control, and escape checks).
         if self.has_session_grant(&req.session_id, &req.tool_name, req.action) {
             return BrokerVerdict::Allow {
@@ -423,7 +439,8 @@ impl PermissionBroker {
             "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "edit_file" | "write_file" => {
                 ToolActionKind::Edit
             }
-            "Bash" | "Shell" | "run_shell" => ToolActionKind::Shell,
+            "Bash" | "Shell" | "PowerShell" | "Monitor" | "run_shell" => ToolActionKind::Shell,
+            _ if command.is_some() => ToolActionKind::Shell,
             _ => ToolActionKind::External,
         };
 
@@ -669,15 +686,14 @@ fn resolve_incremental(path: &Path, depth: u8) -> PathBuf {
 pub(crate) fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
-        let s = path.to_string_lossy();
-        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{rest}"));
-        }
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
-        }
+        PathBuf::from(zeal_agents::codex::strip_windows_verbatim_prefix(
+            &path.to_string_lossy(),
+        ))
     }
-    path
+    #[cfg(not(windows))]
+    {
+        path
+    }
 }
 
 fn path_to_posix_lower(path: &Path) -> String {

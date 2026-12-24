@@ -115,6 +115,12 @@ impl ClaudeCodeBackend {
                 args.push(extra.clone());
             }
         } else {
+            // Isolation flags come before `extra_args` so a `--` in `extra_args`
+            // cannot turn them into positional arguments.
+            args.push("--setting-sources".to_string());
+            args.push("user".to_string());
+            args.push("--strict-mcp-config".to_string());
+
             let mut iter = self.config.extra_args.iter().peekable();
             while let Some(arg) = iter.next() {
                 if arg == "--setting-sources" {
@@ -135,9 +141,6 @@ impl ClaudeCodeBackend {
                 }
                 args.push(arg.clone());
             }
-            args.push("--setting-sources".to_string());
-            args.push("user".to_string());
-            args.push("--strict-mcp-config".to_string());
         }
 
         args

@@ -376,6 +376,8 @@ fn claude_isolates_untrusted_project_config_and_neutralizes_extra_args() {
             "--mcp-config=other.json".to_string(),
             "--max-turns".to_string(),
             "5".to_string(),
+            "--".to_string(),
+            "positional".to_string(),
         ],
         ..ClaudeCodeConfig::default()
     };
@@ -396,6 +398,10 @@ fn claude_isolates_untrusted_project_config_and_neutralizes_extra_args() {
         .iter()
         .position(|a| a == "--max-turns")
         .expect("unrelated extra_arg kept");
+    let dash_dash_idx = args
+        .iter()
+        .position(|a| a == "--")
+        .expect("double dash kept");
     let sources_idx = args
         .iter()
         .position(|a| a == "--setting-sources")
@@ -404,7 +410,10 @@ fn claude_isolates_untrusted_project_config_and_neutralizes_extra_args() {
         .iter()
         .position(|a| a == "--strict-mcp-config")
         .expect("isolation --strict-mcp-config added");
-    assert!(sources_idx > max_turns_idx, "{args:?}");
+    assert!(
+        sources_idx < max_turns_idx && strict_idx < max_turns_idx && strict_idx < dash_dash_idx,
+        "isolation flags must come before extra_args and `--`: {args:?}"
+    );
     assert_eq!(args.get(sources_idx + 1).map(String::as_str), Some("user"));
     assert!(strict_idx > sources_idx, "{args:?}");
     assert_eq!(

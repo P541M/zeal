@@ -250,6 +250,7 @@ fn each_external_cli_file_requires_trust_and_detects_edits_and_additions() {
         ".claude/settings.json",
         ".claude/settings.local.json",
         ".claude/commands/deploy.md",
+        ".claude/agents/reviewer.md",
         ".claude/skills/review/SKILL.md",
         ".codex/config.toml",
         ".codex/hooks.json",
@@ -620,5 +621,61 @@ fn external_links_and_junction_loops_are_invalid_and_never_followed() {
         )
         .state,
         WorkspaceTrustState::Invalid
+    );
+}
+
+#[test]
+fn plain_files_at_walk_directories_are_ignored() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = EventStore::open(&dir.path().join("zeal.db")).expect("store");
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&home).expect("home");
+    fs::create_dir_all(&ws).expect("ws");
+
+    for rel in [
+        ".claude/commands",
+        ".claude/agents",
+        ".claude/skills",
+        ".codex/rules",
+    ] {
+        write_rel(&ws, rel, "not a directory");
+    }
+    assert_eq!(
+        WorkspaceTrust::evaluate_in(&store, &ws.to_string_lossy(), Some(&home), Some(dir.path()))
+            .state,
+        WorkspaceTrustState::NotRequired
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn in_repo_junction_at_skills_is_followed_and_hashed() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = EventStore::open(&dir.path().join("zeal.db")).expect("store");
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&home).expect("home");
+    fs::create_dir_all(ws.join(".claude")).expect("claude");
+    write_rel(&ws, ".agents/skills/review/SKILL.md", "skill body");
+
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(ws.join(".claude").join("skills"))
+        .arg(ws.join(".agents").join("skills"))
+        .stdout(std::process::Stdio::null())
+        .status()
+        .expect("mklink");
+    assert!(status.success());
+
+    let eval =
+        WorkspaceTrust::evaluate_in(&store, &ws.to_string_lossy(), Some(&home), Some(dir.path()));
+    assert_eq!(eval.state, WorkspaceTrustState::Untrusted);
+    assert!(
+        eval.files
+            .iter()
+            .any(|f| f.path == ".claude/skills/review/SKILL.md" && f.content == "skill body"),
+        "{:?}",
+        eval.files
     );
 }

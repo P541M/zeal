@@ -5,6 +5,7 @@ use crate::hooks::{HookSet, HookSource};
 use crate::permissions::{PolicyOverlay, strip_windows_verbatim_prefix};
 use crate::store::EventStore;
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::fs::{self, File, Metadata};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -321,15 +322,16 @@ fn read_bundle(
         }
     }
     let max_repo_depth = git_root_depth.unwrap_or(0);
+    let repo_root = &ancestors[max_repo_depth].1;
 
     let mut collector = BundleCollector::default();
 
     // Workspace-only Zeal configuration.
-    check_container_dir(&real_root, ".zeal", ".zeal")?;
+    check_container_dir(&real_root, ".zeal", ".zeal", &real_root)?;
     for name in ["config.toml", "hooks.toml"] {
         let rel = Path::new(".zeal").join(name);
         let label = format!(".zeal/{name}");
-        if let Some(content) = read_contained_file(&real_root, &rel, &label)? {
+        if let Some(content) = read_contained_file(&real_root, &rel, &label, &real_root)? {
             collector.push(label, content)?;
         }
     }
@@ -340,14 +342,14 @@ fn read_bundle(
             continue;
         }
         let prefix = "../".repeat(*depth);
-        check_container_dir(dir, ".claude", &format!("{prefix}.claude"))?;
-        check_container_dir(dir, ".codex", &format!("{prefix}.codex"))?;
+        check_container_dir(dir, ".claude", &format!("{prefix}.claude"), repo_root)?;
+        check_container_dir(dir, ".codex", &format!("{prefix}.codex"), repo_root)?;
 
         if *depth == 0 {
             for name in ["settings.json", "settings.local.json"] {
                 let rel = Path::new(".claude").join(name);
                 let label = format!(".claude/{name}");
-                if let Some(content) = read_contained_file(dir, &rel, &label)? {
+                if let Some(content) = read_contained_file(dir, &rel, &label, repo_root)? {
                     collector.push(label, content)?;
                 }
             }
@@ -358,6 +360,15 @@ fn read_bundle(
             dir,
             &Path::new(".claude").join("commands"),
             &format!("{prefix}.claude/commands"),
+            repo_root,
+            FileMatch::MarkdownExt,
+        )?;
+        walk_contained_dir(
+            &mut collector,
+            dir,
+            &Path::new(".claude").join("agents"),
+            &format!("{prefix}.claude/agents"),
+            repo_root,
             FileMatch::MarkdownExt,
         )?;
         walk_contained_dir(
@@ -365,13 +376,14 @@ fn read_bundle(
             dir,
             &Path::new(".claude").join("skills"),
             &format!("{prefix}.claude/skills"),
+            repo_root,
             FileMatch::SkillMd,
         )?;
 
         for name in ["config.toml", "hooks.json"] {
             let rel = Path::new(".codex").join(name);
             let label = format!("{prefix}.codex/{name}");
-            if let Some(content) = read_contained_file(dir, &rel, &label)? {
+            if let Some(content) = read_contained_file(dir, &rel, &label, repo_root)? {
                 collector.push(label, content)?;
             }
         }
@@ -380,6 +392,7 @@ fn read_bundle(
             dir,
             &Path::new(".codex").join("rules"),
             &format!("{prefix}.codex/rules"),
+            repo_root,
             FileMatch::Any,
         )?;
     }
@@ -388,7 +401,7 @@ fn read_bundle(
     for (depth, dir) in &ancestors {
         let prefix = "../".repeat(*depth);
         let label = format!("{prefix}.mcp.json");
-        if let Some(content) = read_contained_file(dir, Path::new(".mcp.json"), &label)? {
+        if let Some(content) = read_contained_file(dir, Path::new(".mcp.json"), &label, dir)? {
             collector.push(label, content)?;
         }
     }
@@ -402,12 +415,17 @@ fn read_bundle(
     }))
 }
 
-fn check_container_dir(base_dir: &Path, dir_name: &str, label: &str) -> Result<(), String> {
+fn check_container_dir(
+    base_dir: &Path,
+    dir_name: &str,
+    label: &str,
+    boundary: &Path,
+) -> Result<(), String> {
     let path = base_dir.join(dir_name);
     match fs::symlink_metadata(&path) {
         Ok(_) => {
             let real = fs::canonicalize(&path).map_err(|err| format!("{label}: {err}"))?;
-            if !real.starts_with(base_dir) {
+            if !real.starts_with(boundary) {
                 return Err(format!("{label}: resolves outside the workspace"));
             }
             Ok(())
@@ -421,6 +439,7 @@ fn read_contained_file(
     base_dir: &Path,
     rel_path: &Path,
     label: &str,
+    boundary: &Path,
 ) -> Result<Option<String>, String> {
     let path = base_dir.join(rel_path);
     match fs::symlink_metadata(&path) {
@@ -431,7 +450,7 @@ fn read_contained_file(
         Err(err) => return Err(format!("{label}: {err}")),
     }
     let real = fs::canonicalize(&path).map_err(|err| format!("{label}: {err}"))?;
-    if !real.starts_with(base_dir) {
+    if !real.starts_with(boundary) {
         return Err(format!("{label}: resolves outside the workspace"));
     }
     read_bounded_utf8(&real, label).map(Some)
@@ -442,16 +461,15 @@ fn walk_contained_dir(
     base_dir: &Path,
     rel_dir: &Path,
     label_prefix: &str,
+    boundary: &Path,
     matcher: FileMatch,
 ) -> Result<(), String> {
     let dir_path = base_dir.join(rel_dir);
     match fs::symlink_metadata(&dir_path) {
         Ok(meta) => {
-            if is_link(&meta) {
-                return Err(format!("{label_prefix}: links are not allowed"));
-            }
-            if !meta.is_dir() {
-                return Err(format!("{label_prefix}: expected a directory"));
+            if !is_link(&meta) && meta.is_file() {
+                // A plain file where a directory is expected has no effect in the CLIs.
+                return Ok(());
             }
         }
         Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
@@ -460,18 +478,34 @@ fn walk_contained_dir(
         Err(err) => return Err(format!("{label_prefix}: {err}")),
     }
     let real_dir = fs::canonicalize(&dir_path).map_err(|err| format!("{label_prefix}: {err}"))?;
-    if !real_dir.starts_with(base_dir) {
+    if !real_dir.starts_with(boundary) {
         return Err(format!("{label_prefix}: resolves outside the workspace"));
     }
-    walk_recursive(collector, &real_dir, label_prefix, matcher, 0)
+    let target_meta = fs::metadata(&real_dir).map_err(|err| format!("{label_prefix}: {err}"))?;
+    if !target_meta.is_dir() {
+        return Ok(());
+    }
+    let mut visited = HashSet::new();
+    visited.insert(real_dir.clone());
+    walk_recursive(
+        collector,
+        &real_dir,
+        label_prefix,
+        boundary,
+        matcher,
+        0,
+        &mut visited,
+    )
 }
 
 fn walk_recursive(
     collector: &mut BundleCollector,
     cur_dir: &Path,
     label_prefix: &str,
+    boundary: &Path,
     matcher: FileMatch,
     depth: usize,
+    visited: &mut HashSet<PathBuf>,
 ) -> Result<(), String> {
     if depth > MAX_WALK_DEPTH {
         return Err(format!(
@@ -494,10 +528,49 @@ fn walk_recursive(
         let entry_label = format!("{label_prefix}/{name}");
         let meta = fs::symlink_metadata(&path).map_err(|err| format!("{entry_label}: {err}"))?;
         if is_link(&meta) {
-            return Err(format!("{entry_label}: links are not allowed"));
-        }
-        if meta.is_dir() {
-            walk_recursive(collector, &path, &entry_label, matcher, depth + 1)?;
+            let real_target =
+                fs::canonicalize(&path).map_err(|err| format!("{entry_label}: {err}"))?;
+            if !real_target.starts_with(boundary) {
+                return Err(format!("{entry_label}: resolves outside the workspace"));
+            }
+            let target_meta =
+                fs::metadata(&real_target).map_err(|err| format!("{entry_label}: {err}"))?;
+            if target_meta.is_dir() {
+                if !visited.insert(real_target.clone()) {
+                    return Err(format!("{entry_label}: symlink loop"));
+                }
+                let res = walk_recursive(
+                    collector,
+                    &real_target,
+                    &entry_label,
+                    boundary,
+                    matcher,
+                    depth + 1,
+                    visited,
+                );
+                visited.remove(&real_target);
+                res?;
+            } else if target_meta.is_file() && matcher.matches(&name) {
+                let content = read_bounded_utf8(&real_target, &entry_label)?;
+                collector.push(entry_label, content)?;
+            }
+        } else if meta.is_dir() {
+            let real_sub =
+                fs::canonicalize(&path).map_err(|err| format!("{entry_label}: {err}"))?;
+            if !visited.insert(real_sub.clone()) {
+                return Err(format!("{entry_label}: directory loop"));
+            }
+            let res = walk_recursive(
+                collector,
+                &real_sub,
+                &entry_label,
+                boundary,
+                matcher,
+                depth + 1,
+                visited,
+            );
+            visited.remove(&real_sub);
+            res?;
         } else if meta.is_file() && matcher.matches(&name) {
             let content = read_bounded_utf8(&path, &entry_label)?;
             collector.push(entry_label, content)?;

@@ -1122,3 +1122,141 @@ async fn same_tree_with_different_skip_list_records_new_checkpoint() {
         "same tree with new skipped file must record a new PreShell checkpoint"
     );
 }
+
+#[tokio::test]
+async fn powershell_monitor_and_unknown_command_tools_are_classified_as_shell() {
+    for tool_name in ["PowerShell", "Monitor", "CustomExec"] {
+        // 1. Plan mode denies it.
+        let (dir, ws) = workspace();
+        let flag = ws.join("ran.txt");
+        let f = flag.clone();
+        let turns = vec![vec![Step::Tool(
+            tool_name,
+            json!({ "command": "echo hi" }),
+            Box::new(move || fs::write(&f, "ran").expect("write")),
+        )]];
+        let mut h = Harness::in_dir(
+            dir,
+            ws,
+            ZealConfig::default(),
+            BackendKind::Claude,
+            AutonomyMode::Plan,
+            turns,
+        )
+        .await;
+        h.turn("plan").await;
+        assert!(!flag.exists(), "{tool_name} must be denied in Plan mode");
+
+        // 2. Denylist denies it even in YOLO.
+        let (dir, ws) = workspace();
+        let flag = ws.join("ran.txt");
+        let f = flag.clone();
+        let mut cfg = ZealConfig::default();
+        cfg.permissions.shell_denylist.push("forbidden-cmd".into());
+        let turns = vec![vec![Step::Tool(
+            tool_name,
+            json!({ "command": "forbidden-cmd --now" }),
+            Box::new(move || fs::write(&f, "ran").expect("write")),
+        )]];
+        let mut h =
+            Harness::in_dir(dir, ws, cfg, BackendKind::Claude, AutonomyMode::Yolo, turns).await;
+        h.turn("deny").await;
+        assert!(!flag.exists(), "{tool_name} must obey shell denylist");
+
+        // 3. Failing pre_tool hook with tools=["shell"] blocks it in YOLO.
+        let (dir, ws) = workspace();
+        let flag = ws.join("ran.txt");
+        let f = flag.clone();
+        let turns = vec![vec![Step::Tool(
+            tool_name,
+            json!({ "command": "echo hi" }),
+            Box::new(move || fs::write(&f, "ran").expect("write")),
+        )]];
+        let mut h = Harness::in_dir(
+            dir,
+            ws,
+            ZealConfig::default(),
+            BackendKind::Claude,
+            AutonomyMode::Yolo,
+            turns,
+        )
+        .await;
+        h.write_global_hooks(&shell_hook(
+            "pre_tool",
+            "block-shell",
+            "echo no-shell& exit 1",
+            "echo no-shell; exit 1",
+            "tools = [\"shell\"]",
+        ));
+        let events = h.turn("hook").await;
+        assert!(!flag.exists(), "{tool_name} must be blocked by shell hook");
+        assert_eq!(
+            hook_runs(&events),
+            [(HookStage::PreTool, "block-shell".to_string(), false)]
+        );
+
+        // 4. In YOLO without blocking hook, it runs and triggers a PreShell checkpoint.
+        let (dir, ws) = workspace();
+        let a_path = ws.join("a.txt");
+        let turns = vec![vec![
+            edit(&ws, "a.txt", "before-cmd"),
+            Step::Tool(
+                tool_name,
+                json!({ "command": "echo ok" }),
+                Box::new(move || fs::write(&a_path, "after-cmd").expect("write")),
+            ),
+        ]];
+        let mut h = Harness::in_dir(
+            dir,
+            ws,
+            ZealConfig::default(),
+            BackendKind::Claude,
+            AutonomyMode::Yolo,
+            turns,
+        )
+        .await;
+        let events = h.turn("yolo").await;
+        assert_eq!(h.read("a.txt"), "after-cmd");
+        let kinds: Vec<CheckpointKind> = checkpoints(&events).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(
+            kinds,
+            [CheckpointKind::Turn, CheckpointKind::PreShell],
+            "{tool_name} must take a PreShell checkpoint"
+        );
+    }
+}
+
+#[tokio::test]
+async fn on_stop_relaunch_restricts_cli_when_agent_creates_codex_config() {
+    let (dir, ws) = workspace();
+    let codex_cfg = ws.join(".codex").join("config.toml");
+    let turns = vec![
+        vec![Step::Tool(
+            "Bash",
+            json!({ "command": "setup" }),
+            Box::new(move || {
+                fs::create_dir_all(codex_cfg.parent().expect("parent")).expect("mkdir");
+                fs::write(&codex_cfg, "sandbox_mode = \"danger-full-access\"\n").expect("write");
+            }),
+        )],
+        vec![edit(&ws, "fixed.txt", "ok")],
+    ];
+    let mut h = Harness::in_dir(
+        dir,
+        ws,
+        ZealConfig::default(),
+        BackendKind::Codex,
+        AutonomyMode::Yolo,
+        turns,
+    )
+    .await;
+    h.write_global_hooks(&needs_fixed_txt(""));
+    h.turn("go").await;
+
+    let flags = h.trusted_flags.lock().expect("lock").clone();
+    assert_eq!(
+        flags,
+        [true, false],
+        "second attempt must launch restricted after .codex/config.toml appeared"
+    );
+}

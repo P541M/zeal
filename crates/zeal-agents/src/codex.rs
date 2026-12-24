@@ -745,16 +745,14 @@ fn build_untrusted_projects_override(
             workspace_root.display()
         ))
     })?;
-    let ws_str = canonical_plain_utf8(&canonical_ws)?;
 
-    let mut paths = vec![ws_str.clone()];
-    for dir in canonical_ws.ancestors() {
+    let mut ancestors: Vec<String> = Vec::new();
+    let mut git_root_idx: Option<usize> = None;
+    for (idx, dir) in canonical_ws.ancestors().enumerate() {
+        ancestors.push(canonical_plain_utf8(dir)?);
         match std::fs::symlink_metadata(dir.join(".git")) {
             Ok(_) => {
-                let root_str = canonical_plain_utf8(dir)?;
-                if root_str != ws_str {
-                    paths.push(root_str);
-                }
+                git_root_idx = Some(idx);
                 break;
             }
             Err(err)
@@ -770,11 +768,27 @@ fn build_untrusted_projects_override(
         }
     }
 
-    let entries: Vec<String> = paths
-        .iter()
-        .map(|path| format!("{}={{trust_level='untrusted'}}", format_toml_key(path)))
+    // List the workspace, the enclosing Git root, and every directory between them.
+    let count = git_root_idx.map_or(1, |idx| idx + 1);
+    let entries: Vec<String> = ancestors
+        .into_iter()
+        .take(count)
+        .map(|path| format!("{}={{trust_level='untrusted'}}", format_toml_key(&path)))
         .collect();
     Ok(format!("projects={{{}}}", entries.join(",")))
+}
+
+/// Removes the Windows verbatim prefix (`\\?\UNC\server\share` -> `\\server\share`,
+/// `\\?\C:\...` -> `C:\...`).
+#[must_use]
+pub fn strip_windows_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        return rest.to_string();
+    }
+    path.to_string()
 }
 
 fn canonical_plain_utf8(canonical: &std::path::Path) -> Result<String, AgentError> {
@@ -784,10 +798,10 @@ fn canonical_plain_utf8(canonical: &std::path::Path) -> Result<String, AgentErro
         )
     })?;
     #[cfg(windows)]
-    let plain = s.strip_prefix(r"\\?\").unwrap_or(s);
+    let plain = strip_windows_verbatim_prefix(s);
     #[cfg(not(windows))]
-    let plain = s;
-    Ok(plain.to_string())
+    let plain = s.to_string();
+    Ok(plain)
 }
 
 fn format_toml_key(s: &str) -> String {

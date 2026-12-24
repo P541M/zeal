@@ -517,7 +517,8 @@ fn build_codex_args_uses_app_server_without_bypass() {
 fn codex_isolates_untrusted_workspace_and_git_root_with_valid_toml_and_neutralizes_extra_args() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let repo = dir.path().join("O'Brien's repo café");
-    let sub = repo.join("sub dir");
+    let mid = repo.join("packages");
+    let sub = mid.join("sub dir");
     std::fs::create_dir_all(repo.join(".git")).expect("git");
     std::fs::create_dir_all(&sub).expect("sub");
 
@@ -579,13 +580,13 @@ fn codex_isolates_untrusted_workspace_and_git_root_with_valid_toml_and_neutraliz
 
     let canonical_plain = |p: &std::path::Path| -> String {
         let c = std::fs::canonicalize(p).expect("canon");
-        let s = c.to_string_lossy().into_owned();
-        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        zeal_agents::codex::strip_windows_verbatim_prefix(&c.to_string_lossy())
     };
     let ws_key = canonical_plain(&sub);
+    let mid_key = canonical_plain(&mid);
     let repo_key = canonical_plain(&repo);
     assert_ne!(ws_key, repo_key);
-    for key in [&ws_key, &repo_key] {
+    for key in [&ws_key, &mid_key, &repo_key] {
         let entry = projects
             .get(key)
             .and_then(toml::Value::as_table)
@@ -595,6 +596,16 @@ fn codex_isolates_untrusted_workspace_and_git_root_with_valid_toml_and_neutraliz
             Some("untrusted")
         );
     }
+
+    // Verbatim prefix stripping handles both drive paths and UNC shares.
+    assert_eq!(
+        zeal_agents::codex::strip_windows_verbatim_prefix(r"\\?\UNC\server\share\repo"),
+        r"\\server\share\repo"
+    );
+    assert_eq!(
+        zeal_agents::codex::strip_windows_verbatim_prefix(r"\\?\C:\repo"),
+        r"C:\repo"
+    );
 
     // Missing workspace cannot be canonicalized -> fails closed.
     let missing = BackendTurnRequest {
