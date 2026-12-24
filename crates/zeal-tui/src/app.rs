@@ -11,7 +11,8 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use std::cell::Cell;
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, ClientCommand, EventEnvelope,
-    ServerEvent, SessionSummary, WorkspaceRef, WorkspaceTrustState,
+    ProviderHealthEntry, ProviderHealthStatus, ServerEvent, SessionSummary, WorkspaceRef,
+    WorkspaceTrustState,
 };
 
 /// Transport mode displayed in the TUI status bar.
@@ -52,7 +53,57 @@ pub enum ActiveModal {
         confirm: bool,
     },
     DiffReview,
+    Handoff {
+        selected: usize,
+    },
 }
+
+/// Target option shown in the `Ctrl+H` backend handoff modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandoffOption {
+    pub label: &'static str,
+    pub backend: BackendKind,
+    pub acp_agent: Option<&'static str>,
+}
+
+/// Ordered items displayed inside the `Ctrl+H` handoff modal.
+pub const HANDOFF_OPTIONS: &[HandoffOption] = &[
+    HandoffOption {
+        label: "Handoff to Claude Code",
+        backend: BackendKind::Claude,
+        acp_agent: None,
+    },
+    HandoffOption {
+        label: "Handoff to Codex CLI",
+        backend: BackendKind::Codex,
+        acp_agent: None,
+    },
+    HandoffOption {
+        label: "Handoff to Native Rust Agent",
+        backend: BackendKind::Native,
+        acp_agent: None,
+    },
+    HandoffOption {
+        label: "Handoff to ACP: agy",
+        backend: BackendKind::Acp,
+        acp_agent: Some("agy"),
+    },
+    HandoffOption {
+        label: "Handoff to ACP: gemini",
+        backend: BackendKind::Acp,
+        acp_agent: Some("gemini"),
+    },
+    HandoffOption {
+        label: "Handoff to ACP: opencode",
+        backend: BackendKind::Acp,
+        acp_agent: Some("opencode"),
+    },
+    HandoffOption {
+        label: "Handoff to Echo",
+        backend: BackendKind::Echo,
+        acp_agent: None,
+    },
+];
 
 /// Option shown in the `Ctrl+P` Mode / Backend picker modal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +191,7 @@ pub struct TuiApp {
     input_tokens: u64,
     output_tokens: u64,
     rate_limit_notice: Option<String>,
+    provider_health: Vec<ProviderHealthEntry>,
     items: Vec<TranscriptItem>,
     streaming_assistant: bool,
     streaming_thinking: bool,
@@ -184,6 +236,7 @@ impl TuiApp {
             input_tokens: 0,
             output_tokens: 0,
             rate_limit_notice: None,
+            provider_health: Vec::new(),
             items: Vec::new(),
             streaming_assistant: false,
             streaming_thinking: false,
@@ -349,6 +402,11 @@ impl TuiApp {
         self.active_modal = ActiveModal::ModelMode { selected: 0 };
     }
 
+    /// Opens the `Ctrl+H` Backend Handoff overlay modal.
+    pub fn open_handoff_modal(&mut self) {
+        self.active_modal = ActiveModal::Handoff { selected: 0 };
+    }
+
     /// Opens the `Ctrl+R` Rewind overlay modal and asks for the checkpoint list.
     pub fn open_rewind_modal(&mut self) {
         let Some(session_id) = self.session_id.clone() else {
@@ -429,7 +487,9 @@ impl TuiApp {
     pub fn modal_move_up(&mut self) {
         match &mut self.active_modal {
             ActiveModal::None => {}
-            ActiveModal::Sessions { selected } | ActiveModal::ModelMode { selected } => {
+            ActiveModal::Sessions { selected }
+            | ActiveModal::ModelMode { selected }
+            | ActiveModal::Handoff { selected } => {
                 *selected = selected.saturating_sub(1);
             }
             ActiveModal::Trust { scroll } => *scroll = scroll.saturating_sub(1),
@@ -452,6 +512,10 @@ impl TuiApp {
             }
             ActiveModal::ModelMode { selected } => {
                 let max_idx = MODEL_MODE_OPTIONS.len().saturating_sub(1);
+                *selected = (*selected + 1).min(max_idx);
+            }
+            ActiveModal::Handoff { selected } => {
+                let max_idx = HANDOFF_OPTIONS.len().saturating_sub(1);
                 *selected = (*selected + 1).min(max_idx);
             }
             ActiveModal::Trust { scroll } => {
@@ -478,6 +542,7 @@ impl TuiApp {
             ServerEvent::SessionList { .. }
                 | ServerEvent::SessionCreated { .. }
                 | ServerEvent::CommandRejected { .. }
+                | ServerEvent::ProviderHealthUpdated { .. }
         );
         if !is_global
             && !envelope.session_id.is_empty()
@@ -807,7 +872,24 @@ impl TuiApp {
                     applied_files.join(", ")
                 ));
             }
-            ServerEvent::HandoffCreated { .. } | ServerEvent::ProviderHealthUpdated { .. } => {}
+            ServerEvent::HandoffCreated {
+                from_backend,
+                to_backend,
+                reason,
+                ..
+            } => {
+                self.active_backend = to_backend;
+                self.model = None;
+                self.push_system(format!(
+                    "── Handoff: {} -> {} ({}) ──",
+                    from_backend.as_str(),
+                    to_backend.as_str(),
+                    escape_untrusted(&reason)
+                ));
+            }
+            ServerEvent::ProviderHealthUpdated { providers } => {
+                self.provider_health = providers;
+            }
         }
     }
 
@@ -905,13 +987,19 @@ impl TuiApp {
             .as_deref()
             .map(|n| format!(" | {n}"))
             .unwrap_or_default();
+        let cooldown_badges = format_cooldown_badges(&self.provider_health);
+        let cooldown_suffix = if cooldown_badges.is_empty() {
+            String::new()
+        } else {
+            format!(" | {cooldown_badges}")
+        };
         let trust_suffix = if self.trust.as_ref().is_some_and(|t| t.state.is_restricted()) {
             " | READ-ONLY: untrusted config (Ctrl+T)"
         } else {
             ""
         };
         let status_text = format!(
-            "Zeal | {} | {} | {:?} | {} | {} | tok:{}/{}{limit_suffix}{trust_suffix}",
+            "Zeal | {} | {} | {:?} | {} | {} | tok:{}/{}{limit_suffix}{cooldown_suffix}{trust_suffix}",
             self.mode.as_str(),
             backend_label,
             self.autonomy_mode,
@@ -992,7 +1080,7 @@ impl TuiApp {
         }
         let input_widget = Paragraph::new(composer_text).block(
             Block::default().borders(Borders::ALL).title(
-                "Prompt (Enter: send | Alt+Enter: newline | Ctrl+O: tools | Ctrl+B: sessions | Ctrl+P: mode | Ctrl+R: rewind | Ctrl+T: trust | Ctrl+C: detach)",
+                "Prompt (Enter: send | Alt+Enter: newline | Ctrl+O: tools | Ctrl+B: sessions | Ctrl+P: mode | Ctrl+H: handoff | Ctrl+R: rewind | Ctrl+T: trust | Ctrl+C: detach)",
             ),
         );
         frame.render_widget(input_widget, chunks[3]);
@@ -1040,6 +1128,9 @@ impl TuiApp {
             ActiveModal::DiffReview => {
                 let area = centered_rect(90, 80, frame.area());
                 self.diff_review.render(frame, area);
+            }
+            ActiveModal::Handoff { selected } => {
+                self.render_handoff_modal(frame, selected);
             }
         }
     }
@@ -1315,6 +1406,60 @@ impl TuiApp {
         );
         frame.render_widget(modal, area);
     }
+
+    fn render_handoff_modal(&self, frame: &mut Frame, selected: usize) {
+        let area = centered_rect(60, 45, frame.area());
+        frame.render_widget(Clear, area);
+
+        let mut lines = Vec::new();
+        for (idx, opt) in HANDOFF_OPTIONS.iter().enumerate() {
+            let marker = if idx == selected { "▶ " } else { "  " };
+            let style = if idx == selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{marker}{}", opt.label),
+                style,
+            )));
+        }
+
+        let modal = Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Handoff Session (Enter: switch | Esc: close)"),
+        );
+        frame.render_widget(modal, area);
+    }
+}
+
+fn format_cooldown_badges(providers: &[ProviderHealthEntry]) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let mut badges = Vec::new();
+    for entry in providers {
+        if let ProviderHealthStatus::RateLimited { reset_at_unix } = entry.status {
+            let label = match reset_at_unix {
+                Some(until) if until > now => {
+                    let rem = until - now;
+                    if rem >= 60 {
+                        format!("{}: {}m{:02}s", entry.backend.as_str(), rem / 60, rem % 60)
+                    } else {
+                        format!("{}: {rem}s", entry.backend.as_str())
+                    }
+                }
+                Some(_) => continue,
+                None => format!("{}: limited", entry.backend.as_str()),
+            };
+            badges.push(label);
+        }
+    }
+    badges.join(" ")
 }
 
 fn checkpoint_label(checkpoint: &CheckpointSummary) -> String {
@@ -2045,5 +2190,50 @@ mod tests {
         assert!(!rendered.contains("undone message"), "{rendered}");
         assert!(rendered.contains("2 file(s) restored"), "{rendered}");
         assert!(rendered.contains("big.bin"), "{rendered}");
+    }
+
+    #[test]
+    fn tui_renders_handoff_banner_and_provider_cooldown_badge() {
+        let mut app = attached_app();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_secs() as i64;
+        app.apply_event(live(ServerEvent::HandoffCreated {
+            handoff_id: "ho-1".to_string(),
+            session_id: "s1".to_string(),
+            from_backend: BackendKind::Claude,
+            to_backend: BackendKind::Codex,
+            reason: "rate limit".to_string(),
+            summary_md: "## Handoff".to_string(),
+        }));
+        app.apply_event(EventEnvelope {
+            session_id: String::new(),
+            seq: 0,
+            event: ServerEvent::ProviderHealthUpdated {
+                providers: vec![zeal_protocol::ProviderHealthEntry {
+                    backend: BackendKind::Claude,
+                    acp_agent: None,
+                    status: zeal_protocol::ProviderHealthStatus::RateLimited {
+                        reset_at_unix: Some(now + 250),
+                    },
+                    last_checked_at: now,
+                }],
+            },
+        });
+
+        let rendered = render_to_string(&app, 120, 24);
+        assert!(
+            rendered.contains("Handoff: claude -> codex (rate limit)"),
+            "missing handoff banner:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("codex"),
+            "active backend should update to codex:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("claude: 4m"),
+            "missing live rate-limit cooldown badge:\n{rendered}"
+        );
     }
 }

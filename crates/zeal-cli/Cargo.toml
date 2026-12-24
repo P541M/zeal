@@ -16,6 +16,7 @@ zeal-core.workspace = true
 zeal-daemon.workspace = true
 zeal-llm.workspace = true
 zeal-protocol.workspace = true
+zeal-sandbox.workspace = true
 zeal-tui.workspace = true
 anyhow.workspace = true
 clap.workspace = true

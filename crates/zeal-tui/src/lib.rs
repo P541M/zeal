@@ -5,7 +5,10 @@ pub mod diff_view;
 pub mod markdown;
 pub mod trust_view;
 
-pub use app::{ActiveModal, ConnectionMode, MODEL_MODE_OPTIONS, ModelModeOption, TuiApp};
+pub use app::{
+    ActiveModal, ConnectionMode, HANDOFF_OPTIONS, HandoffOption, MODEL_MODE_OPTIONS,
+    ModelModeOption, TuiApp,
+};
 pub use diff_view::DiffReviewState;
 pub use trust_view::{TrustReview, escape_untrusted};
 pub use zeal_protocol::PROTOCOL_VERSION;
@@ -232,6 +235,16 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                 }
                 return UiAction::None;
             }
+            if matches!(key.code, KeyCode::Char('h'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                if matches!(app.active_modal(), ActiveModal::Handoff { .. }) {
+                    app.close_modal();
+                } else {
+                    app.open_handoff_modal();
+                }
+                return UiAction::None;
+            }
 
             if matches!(key.code, KeyCode::Char('r'))
                 && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -392,6 +405,37 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                     }
                     return UiAction::None;
                 }
+                ActiveModal::Handoff { selected } => match key.code {
+                    KeyCode::Esc => {
+                        app.close_modal();
+                        return UiAction::None;
+                    }
+                    KeyCode::Up => {
+                        app.modal_move_up();
+                        return UiAction::None;
+                    }
+                    KeyCode::Down => {
+                        app.modal_move_down();
+                        return UiAction::None;
+                    }
+                    KeyCode::Enter => {
+                        app.close_modal();
+                        if let (Some(sid), Some(opt)) = (
+                            app.session_id().map(str::to_string),
+                            HANDOFF_OPTIONS.get(selected),
+                        ) {
+                            return UiAction::SendCommand(ClientCommand::SwitchBackend {
+                                session_id: sid,
+                                target_backend: opt.backend,
+                                target_model: None,
+                                target_acp_agent: opt.acp_agent.map(str::to_string),
+                                reason: Some("manual handoff".to_string()),
+                            });
+                        }
+                        return UiAction::None;
+                    }
+                    _ => return UiAction::None,
+                },
                 ActiveModal::None => {}
             }
 
@@ -961,5 +1005,34 @@ mod tests {
             rendered.contains("hunk_4_line_3"),
             "diff review must scroll so focused hunk 4 is visible:\n{rendered}"
         );
+    }
+
+    #[test]
+    fn ctrl_h_opens_handoff_modal_and_enter_emits_switch_backend() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('h'), KeyModifiers::CONTROL)),
+            UiAction::None
+        );
+        assert!(matches!(app.active_modal(), ActiveModal::Handoff { .. }));
+
+        // Move down from Claude (0) to Codex (1) and press Enter.
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Down, KeyModifiers::NONE)),
+            UiAction::None
+        );
+        let action = handle_terminal_event(&mut app, press(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            action,
+            UiAction::SendCommand(ClientCommand::SwitchBackend {
+                session_id: "s1".to_string(),
+                target_backend: BackendKind::Codex,
+                target_model: None,
+                target_acp_agent: None,
+                reason: Some("manual handoff".to_string()),
+            })
+        );
+        assert_eq!(app.active_modal(), &ActiveModal::None);
     }
 }
