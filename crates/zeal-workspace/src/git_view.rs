@@ -3,6 +3,7 @@
 use crate::WorkspaceError;
 use crate::filter::is_builtin_secret;
 use crate::git::{GitBinary, redact_git_text};
+use crate::worktree::normalize_path;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -277,6 +278,10 @@ pub fn github_origin(
     git: &GitBinary,
     root: &Path,
 ) -> Result<Option<(String, String)>, WorkspaceError> {
+    let Ok(work_tree) = work_tree_of(root) else {
+        return Ok(None);
+    };
+    let git = git.with_work_tree(work_tree);
     let Some(bytes) = git.run_in_repo_optional(root, ["config", "--get", "remote.origin.url"])?
     else {
         return Ok(None);
@@ -295,7 +300,7 @@ fn work_tree_of(root: &Path) -> Result<PathBuf, WorkspaceError> {
             let marker = dir.join(".git");
             marker.is_file() || marker.join("HEAD").is_file()
         })
-        .map(Path::to_path_buf)
+        .map(normalize_path)
         .ok_or_else(|| {
             WorkspaceError::Unsupported("the workspace is not in a git repository".to_string())
         })

@@ -422,6 +422,27 @@ fn a_linked_work_tree_shows_its_own_changes() {
 }
 
 #[test]
+fn a_broken_repository_does_not_fall_back_to_the_one_above() {
+    let repo = TestRepo::new();
+    std::fs::write(repo.root.join("above.txt"), "ABOVE_CONTENT\n").expect("write");
+    run_git(&repo.root, &["add", "-A"]);
+    run_git(&repo.root, &["commit", "-qm", "initial"]);
+    let url = "https://github.com/above/repo.git";
+    run_git(&repo.root, &["remote", "add", "origin", url]);
+    let inner = repo.root.join("inner");
+    std::fs::create_dir_all(inner.join(".git")).expect("mkdir");
+    std::fs::write(inner.join(".git/HEAD"), "not a repository\n").expect("write");
+
+    let git = find_git(None, &inner).expect("git");
+    // On Windows, the second form starts with `\\?\`.
+    for root in [inner.clone(), inner.canonicalize().expect("canonicalize")] {
+        let out = git_view(&git, &root, &GitView::WorkingTree, &|_| false, 24_000);
+        assert!(out.is_err(), "{out:?}");
+        assert_eq!(github_origin(&git, &root).ok().flatten(), None);
+    }
+}
+
+#[test]
 fn a_folder_without_a_repository_is_an_error() {
     let dir = TempDir::new().expect("dir");
     let git = find_git(None, dir.path()).expect("git");

@@ -39,7 +39,8 @@ impl GitBinary {
         self.run_in_repo_and(cwd, None, args)
     }
 
-    /// The same git, which uses `work_tree` whatever `core.worktree` in the repository says.
+    /// The same git, which uses only the repository in `work_tree`, and that folder whatever
+    /// `core.worktree` in the repository says.
     pub(crate) fn with_work_tree(&self, work_tree: PathBuf) -> Self {
         Self {
             work_tree: Some(work_tree),
@@ -167,6 +168,12 @@ impl GitBinary {
             .env("LC_ALL", "C");
         if let Some(work_tree) = &self.work_tree {
             cmd.env("GIT_WORK_TREE", work_tree);
+            // When the repository there is broken, git would go on with one further up.
+            if let Some(parent) = work_tree.parent() {
+                let ceiling =
+                    std::env::join_paths([parent]).map_err(|err| fail(err.to_string()))?;
+                cmd.env("GIT_CEILING_DIRECTORIES", ceiling);
+            }
         }
         // Passed as variables because a name with `=` is ambiguous after `-c`.
         cmd.env("GIT_CONFIG_COUNT", overrides.len().to_string());
