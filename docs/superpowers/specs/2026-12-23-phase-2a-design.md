@@ -12,7 +12,7 @@
 Phase 2 is split. **Phase 2A (this document)** makes agent work reversible and verifiable. **Phase 2B** adds code intelligence and context features (§8).
 
 **Exit Criteria:**
-1. **Workspace Trust:** a repository's `.zeal/config.toml` and `.zeal/hooks.toml` have no effect, and agents stay read-only, until the user has trusted their exact content. Any change to them asks again.
+1. **Workspace Trust:** a repository's `.zeal/config.toml`, `.zeal/hooks.toml`, and the configuration it carries for Claude Code and Codex (§4.7) have no effect, and agents stay read-only, until the user has trusted their exact content. Any change to them asks again.
 2. **Rewind for every backend:** files and conversation go back to any earlier turn or shell command, for Native, Claude Code, and Codex, and a rewind can itself be undone.
 3. **Hooks:** `pre_tool` can block a tool call, `post_edit` runs after edits, and a turn that changed something completes only once every `on_stop` hook passes, or fails after a fixed number of attempts.
 4. None of this can loosen the global policy, and no process started by an agent can grant trust or rewind.
@@ -85,15 +85,15 @@ Phase 2 is split. **Phase 2A (this document)** makes agent work reversible and v
 
 | State | Meaning | Effect |
 | :--- | :--- | :--- |
-| `NotRequired` | Neither file exists | Global policy only |
-| `Trusted` | The content matches the trusted hash | Global policy, tightened by the project; project hooks run |
-| `Untrusted` / `Changed` | Never trusted / different from what was trusted | Project configuration has no effect. Every mode, including YOLO, acts as Plan |
+| `NotRequired` | None of the covered files (§4.7) exists | Global policy only |
+| `Trusted` | The content matches the trusted hash | Global policy, tightened by the project; project hooks run; external CLIs load their project configuration |
+| `Untrusted` / `Changed` | Never trusted / different from what was trusted | Project configuration has no effect, also not in external CLIs. Every mode, including YOLO, acts as Plan |
 | `Invalid` | Unreadable, larger than 256 KiB, not UTF-8, a parse error, or a link out of the workspace | As `Untrusted`, and cannot be trusted |
 
 A repository without these files is not restricted. The architecture spec says that opening any new repository starts as untrusted; with nothing to activate, a prompt would only teach users to click it away.
 
 ### 4.2 Hash and use
-- Both files are read once. The bundle hash is the SHA-256 over a version label and, for each file, its name and the SHA-256 of its content, or `absent`. Policy and hooks are parsed **from those same bytes**.
+- All covered files are read once. The bundle hash is the SHA-256 over a version label and, for each file, its name and the SHA-256 of its content, or `absent`. Policy and hooks are parsed **from those same bytes**. Files of external CLIs are hashed and shown, never parsed: Zeal takes no policy from them.
 - The result is computed once per turn and used until the turn ends. An edit to `.zeal/` during a turn affects the next turn only.
 - `TrustWorkspace` carries the hash of what the user was shown. If the files have changed since then, the grant fails.
 
@@ -117,6 +117,24 @@ Only `[permissions]` is read from project configuration. An unknown key inside i
 
 ### 4.6 Headless use
 `zeal run` and `zeal send` exit with an error, before starting a turn, if the workspace is restricted. The error names `zeal trust status`. With an explicit `--mode plan` they run read-only. Nothing is written to stdout with `--json`.
+
+### 4.7 Configuration of external CLIs
+Claude Code and Codex read configuration from the repository themselves. Started the way the adapters start them, it can run programs and approve tool calls without a request reaching the broker. Tested with Claude Code 2.1.357 and codex-cli 0.180.0 on Windows, in new repositories, with every permission request denied:
+
+| Repository content | Effect without Workspace Trust |
+| :--- | :--- |
+| `.claude/settings.json` | Hooks run. A `PreToolUse` hook that answers `allow` lets a shell command run with no request to the broker. `permissions.allow` is ignored |
+| `.claude/settings.local.json`, not tracked by Git | Hooks run, and `permissions.allow` lets a shell command run with no request to the broker |
+| `.mcp.json`, in the workspace or any parent directory | The server process starts |
+| `.claude/commands/*.md`, in the workspace or a parent directory | Inline shell runs when a prompt starts with the command |
+| `.codex/config.toml`, user default or `workspace-write` sandbox | Ignored |
+| `.codex/config.toml`, user default `danger-full-access` | `thread/start` stores the project as trusted in the user's Codex configuration, and its MCP server starts |
+| `.codex/config.toml`, project already trusted in Codex | Its MCP server starts, and its `sandbox_mode` applies |
+
+- **Covered files:** `.claude/settings.json` and `.claude/settings.local.json` in the workspace; `.claude/commands/**/*.md`, `.claude/skills/**/SKILL.md`, `.codex/config.toml`, `.codex/hooks.json`, and `.codex/rules/**` in the workspace and its parents up to the enclosing Git root; `.mcp.json` in the workspace and every parent. The user's own `~/.claude` and `~/.codex` are not repository content. All of them belong to the one bundle hash.
+- **While restricted**, Claude Code starts with `--setting-sources user --strict-mcp-config`, and Codex with a `trust_level = "untrusted"` override for the workspace. With these, nothing in the table took effect. Project instructions for Claude Code and MCP servers from the user's configuration are not loaded either.
+- **Codex always** gets `sandbox: "read-only"`. It then asks the broker for everything beyond reading (D6), cannot store trust by itself, and neither the user's nor the repository's `sandbox_mode` can skip the broker.
+- **Remaining risk:** the CLI reads the files after Zeal has hashed them, so a change in between is caught only at the next turn. As with hooks (§6.4), programs and scripts that the files name are not covered. Other CLI versions may read further files.
 
 ---
 
@@ -242,7 +260,7 @@ Global hooks run first. A project can add hooks but cannot remove or replace glo
 4. **`RestoreCheckpoint` is privileged**, which D18 does not list. It overwrites files and discards conversation, so agents must not be able to trigger it.
 5. **"Before every shell command" (D8)** is best effort for commands an external CLI runs without asking (§5.2).
 6. **`pre_merge` (§8.2)** needs worktree merging and stays in Phase 3.
-7. **Configuration of other tools in a repository,** such as `.claude/` settings, is loaded by those tools themselves and is not covered by Workspace Trust. Their tool calls still go through the broker.
+7. **Configuration of external CLIs in a repository** is covered by Workspace Trust, although D19 names only Zeal's own files. Tests showed that it runs programs and bypasses the broker (§4.7).
 
 ---
 
