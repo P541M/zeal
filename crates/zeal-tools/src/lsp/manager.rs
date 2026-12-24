@@ -185,6 +185,39 @@ impl LspManager {
         }
     }
 
+    /// Stops all running servers for `root`, removes its configuration, and waits
+    /// until their processes have exited and `on_exit` has been called.
+    pub async fn stop_workspace(&self, root: &Path) {
+        let canonical_root = canonicalize_root(root);
+        let waiters: Vec<(mpsc::Sender<()>, watch::Receiver<bool>)> = {
+            let Ok(mut state) = self.inner.state.lock() else {
+                return;
+            };
+            state.workspaces.remove(&canonical_root);
+            let keys: Vec<(PathBuf, String)> = state
+                .servers
+                .keys()
+                .filter(|(r, _)| r == &canonical_root)
+                .cloned()
+                .collect();
+            let mut waiters = Vec::new();
+            for key in keys {
+                if let Some(slot) = state.servers.remove(&key)
+                    && let Some(running) = slot.running
+                {
+                    waiters.push((running.stop_tx, running.stopped_rx));
+                }
+            }
+            waiters
+        };
+
+        for (tx, mut rx) in waiters {
+            let _ = tx.try_send(());
+            let _ =
+                tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|&stopped| stopped)).await;
+        }
+    }
+
     /// Starts the server for `path` in the background if needed and sends the
     /// current file content. Never blocks waiting for diagnostics.
     pub fn open(&self, root: &Path, path: &Path) {

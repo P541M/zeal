@@ -5,7 +5,7 @@
 
 A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, headless CLI, and `gpui` desktop app later) that treats its own native Rust agent engine and subscribed CLI agents (**Claude Code**, **Codex CLI**, **Gemini CLI**, **OpenCode**, and custom ACP agents) as equal, first-class peers.
 
-> **Status:** Early development — **Phase 0, Phase 1A, Phase 1B & Phase 2A complete**, next up **Phase 2B (Code Intelligence & Context)**.
+> **Status:** Early development — **Phase 0, Phase 1A, Phase 1B, Phase 2A & Phase 2B-1 complete**, next up **Phase 2B-2 (Compaction, Memory & Ledger)**.
 
 ## Why Zeal?
 
@@ -23,6 +23,7 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, hea
 - [Phase 1A Design](docs/superpowers/specs/2026-12-23-phase-1a-design.md) & [Phase 1A Implementation Plan](docs/superpowers/plans/2026-12-23-phase-1a-tui-broker-claude.md) — Completed design and task-by-task plan for Phase 1A.
 - [Phase 1B Design](docs/superpowers/specs/2026-12-23-phase-1b-design.md) & [Phase 1B Implementation Plan](docs/superpowers/plans/2026-12-23-phase-1b-native-agent-and-codex.md) — Completed design and task-by-task plan for Phase 1B.
 - [Phase 2A Design](docs/superpowers/specs/2026-12-23-phase-2a-design.md) & [Phase 2A Implementation Plan](docs/superpowers/plans/2026-12-23-phase-2a.md) — Completed design and task-by-task plan for Phase 2A.
+- [Phase 2B-1 Design](docs/superpowers/specs/2026-12-23-phase-2b1-design.md) & [Phase 2B-1 Implementation Plan](docs/superpowers/plans/2026-12-23-phase-2b1.md) — Design and task-by-task plan for Phase 2B-1 (Code Intelligence).
 
 ## Roadmap
 
@@ -32,7 +33,8 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, hea
 | **Phase 1A** | Daily-driver `ratatui` TUI, authoritative Permission Broker, Claude Code adapter (`stream-json`), `zeal run` | Complete |
 | **Phase 1B** | Native Rust agent (`zeal-llm` + `zeal-tools`), Codex CLI adapter (`app-server`) | Complete |
 | **Phase 2A** | Workspace Trust, shadow Git checkpoints & rewind, lifecycle hooks with `on_stop` verification gates | Complete |
-| **Phase 2B** | `tree-sitter` repo map, LSP-on-edit, compaction & memory, Side Chat, MCP/Plugins & `@` mentions | Planned |
+| **Phase 2B-1** | `tree-sitter` symbol index, ranked repo map, and LSP diagnostics on edit for the native agent | Complete |
+| **Phase 2B-2/3** | Compaction, FTS5 memory, usage ledger, Side Chat, MCP/Plugins & `@` mentions | Planned |
 | **Phase 3** | Baseline OS `SandboxRunner`, smart Git worktrees & hunk review, delegation, background task queue, handoff, cross-agent review, ACP | Planned |
 | **Phase 4** | Pure Rust `gpui` desktop app (3-pane Mission Control, Settings, Profile heatmap) with full TUI parity | Planned |
 | **Phase 5** | CDP browser automation (`zeal-browser`), advanced sandbox network policies, packaging & release | Planned |
@@ -66,6 +68,27 @@ max_attempts = 3
 ```
 
 Hooks run in the workspace root without a shell and receive the event as one JSON object on stdin.
+
+## Code Intelligence
+
+**Repository Map & Symbol Tools.** The native agent starts each turn with a compact, ranked `tree-sitter` map of Rust, Python, and TypeScript symbols in the repository (`[repo_map] enabled`, `max_chars`), and can call `symbol_search` and `ast_outline` in any mode, including Plan mode and untrusted workspaces. Ignored files, protected paths, and links outside the workspace are excluded.
+
+**Language Servers.** The native agent attaches newly introduced compiler diagnostics to edit results and checks once more before ending a turn that edited files. Rust support is built in using `rust-analyzer` (install with `rustup component add rust-analyzer`). By default, `rust-analyzer` runs in a static profile with build scripts, proc macros, and `cargo check` disabled so repository code is never executed automatically.
+
+To allow build scripts, proc macros, `cargo check`, or additional language servers, set `run_project_code = true` under `[lsp]` in your global `config.toml` or in a trusted project's `.zeal/config.toml`:
+
+```toml
+[lsp]
+enabled = true
+run_project_code = true
+
+[lsp.servers.python]
+command = ["pyright-langserver", "--stdio"]
+extensions = ["py"]
+language_id = "python"
+```
+
+Project `[lsp]` settings remain inert until reviewed and trusted via Workspace Trust, and a project cannot enable language servers if you disabled them globally.
 
 ## Development
 

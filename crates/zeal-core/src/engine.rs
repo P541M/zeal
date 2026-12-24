@@ -1,6 +1,7 @@
 use crate::CoreError;
 use crate::checkpoints::{CheckpointService, TurnGuard};
-use crate::config::ZealConfig;
+use crate::code_intel::{is_excluded, workspace_servers};
+use crate::config::{LspConfig, ZealConfig};
 use crate::hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
 use crate::native_agent::NativeAgentBackend;
 use crate::permissions::{
@@ -12,9 +13,10 @@ use crate::store::{
 };
 use crate::trust::{ProjectPolicy, WorkspaceTrust};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -29,6 +31,7 @@ use zeal_protocol::{
     AutonomyMode, BackendKind, CheckpointKind, ClientCommand, EventEnvelope, HookStage,
     PermissionDecision, PermissionScope, ServerEvent, SessionSummary, WorkspaceRef,
 };
+use zeal_tools::lsp::{LspManager, LspStatus, ProcessHooks};
 use zeal_workspace::{RestoreTarget, Snapshot, WorkspaceError};
 
 /// Default capacity of the live event broadcast channel.
@@ -137,6 +140,8 @@ struct EngineShared {
     checkpoints: Option<Arc<CheckpointService>>,
     /// Directory of the user's own `hooks.toml`.
     hooks_dir: Option<PathBuf>,
+    lsp: Option<Arc<LspManager>>,
+    lsp_config: Arc<LspConfig>,
 }
 
 impl EngineShared {
@@ -489,6 +494,102 @@ impl EngineShared {
         None
     }
 
+    /// Returns `true` when language servers are active for this turn.
+    fn lsp_active(&self, scope: &TurnScope) -> Option<&Arc<LspManager>> {
+        if scope.backend_name != BackendKind::Native.as_str() {
+            return None;
+        }
+        if scope.policy.overlay.clamp(scope.autonomy_mode) == AutonomyMode::Plan {
+            return None;
+        }
+        self.lsp.as_ref()
+    }
+
+    /// Runs before an allowed tool executes: stops a static-profile server if
+    /// an edit targets a blocker file, or pre-opens the file.
+    async fn lsp_before_tool(&self, scope: &TurnScope, action: ToolActionKind, paths: &[PathBuf]) {
+        if action != ToolActionKind::Edit {
+            return;
+        }
+        let Some(lsp) = self.lsp_active(scope) else {
+            return;
+        };
+        for path in paths {
+            lsp.before_edit(&scope.workspace_root, path).await;
+        }
+    }
+
+    /// Runs after a successful tool call: opens read files or collects bounded
+    /// diagnostics for edited files.
+    async fn lsp_after_tool(
+        &self,
+        scope: &TurnScope,
+        action: ToolActionKind,
+        paths: &[PathBuf],
+    ) -> Option<String> {
+        let lsp = self.lsp_active(scope)?;
+        match action {
+            ToolActionKind::Read => {
+                for path in paths {
+                    lsp.open(&scope.workspace_root, path);
+                }
+                None
+            }
+            ToolActionKind::Edit => {
+                let wait = Duration::from_millis(self.lsp_config.wait_ms.min(5_000));
+                let mut notes = Vec::new();
+                for path in paths {
+                    let report = tokio::select! {
+                        biased;
+                        () = scope.cancel.cancelled() => return None,
+                        rep = lsp.after_edit(&scope.workspace_root, path, wait) => rep,
+                    };
+                    let Some(report) = report else {
+                        continue;
+                    };
+                    let rendered = redact_secrets(&report.render(&scope.workspace_root));
+                    if matches!(report.status, LspStatus::Unavailable(_)) {
+                        let mut seen = scope.lsp_notes.lock().await;
+                        if seen.insert(rendered.clone()) {
+                            notes.push(rendered);
+                        }
+                    } else {
+                        notes.push(rendered);
+                    }
+                }
+                (!notes.is_empty()).then(|| notes.join("\n"))
+            }
+            _ => None,
+        }
+    }
+
+    /// Waits up to `final_wait_ms` for unreported language server errors at the
+    /// end of a turn that edited files.
+    async fn lsp_final_feedback(&self, scope: &TurnScope) -> Option<String> {
+        if !scope.edited_files.load(Ordering::Relaxed) {
+            return None;
+        }
+        let lsp = self.lsp_active(scope)?;
+        let wait = Duration::from_millis(self.lsp_config.final_wait_ms.min(30_000));
+        let reports = tokio::select! {
+            biased;
+            () = scope.cancel.cancelled() => return None,
+            reps = lsp.unreported_errors(&scope.workspace_root, wait) => reps,
+        };
+        let rendered: Vec<String> = reports
+            .into_iter()
+            .filter(|r| !r.new.is_empty())
+            .map(|r| redact_secrets(&r.render(&scope.workspace_root)))
+            .collect();
+        if rendered.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "The language server reports errors that your last edits introduced. Fix them, then finish.\n\n{}",
+            rendered.join("\n\n")
+        ))
+    }
+
     /// Persists and broadcasts `event`. A storage failure is logged, not returned,
     /// because a turn must still finish and release its resources.
     async fn emit(&self, session_id: &str, event: ServerEvent) {
@@ -562,6 +663,10 @@ struct TurnScope {
     /// Set once the agent uses a tool that can change something. Turns that only read
     /// or talk are not verified.
     used_tools: AtomicBool,
+    /// Set once a successful edit tool runs during this turn.
+    edited_files: AtomicBool,
+    /// Deduplicates `Unavailable` language server notes within a single turn.
+    lsp_notes: Mutex<HashSet<String>>,
     /// Latest failure of each `post_edit` hook, keyed by `(source, hook name, file)`.
     post_edit_failures: Mutex<BTreeMap<(HookSource, String, String), String>>,
     /// Registers a child process so it cannot use privileged commands (D18).
@@ -705,6 +810,8 @@ pub struct CoreEngine {
     state_dir: PathBuf,
     checkpoints: Option<Arc<CheckpointService>>,
     hooks_dir: Option<PathBuf>,
+    lsp: Option<Arc<LspManager>>,
+    lsp_config: Arc<LspConfig>,
     broker: Arc<PermissionBroker>,
     backends: Arc<BackendRegistry>,
     default_backend: BackendKind,
@@ -763,6 +870,7 @@ impl CoreEngine {
             config.permissions.clone(),
             state_dir.clone(),
         ));
+        let lsp_config = Arc::new(config.lsp.clone());
         Self {
             store,
             write_lock: Arc::new(Mutex::new(())),
@@ -771,6 +879,8 @@ impl CoreEngine {
             state_dir,
             checkpoints: None,
             hooks_dir: None,
+            lsp: None,
+            lsp_config,
             broker,
             backends: Arc::new(backends),
             default_backend,
@@ -803,6 +913,34 @@ impl CoreEngine {
                 self.state_dir.clone(),
             )));
         }
+        self
+    }
+
+    /// Enables language servers as configured by `[lsp]`. The `zeal` binary always calls this.
+    #[must_use]
+    pub fn with_code_intel(mut self) -> Self {
+        let spawn_slot = Arc::clone(&self.child_pid_hook);
+        let exit_slot = Arc::clone(&self.child_pid_exit_hook);
+        let hooks = ProcessHooks {
+            on_spawn: Arc::new(move |pid| {
+                let hook = spawn_slot.lock().ok().and_then(|s| s.clone());
+                if let Some(hook) = hook {
+                    hook(pid);
+                }
+            }),
+            on_exit: Arc::new(move |pid| {
+                let hook = exit_slot.lock().ok().and_then(|s| s.clone());
+                if let Some(hook) = hook {
+                    hook(pid);
+                }
+            }),
+        };
+        let idle_stop = Duration::from_secs(self.config.lsp.idle_stop_secs);
+        self.lsp = Some(Arc::new(LspManager::new(
+            hooks,
+            idle_stop,
+            Arc::new(is_excluded),
+        )));
         self
     }
 
@@ -1172,7 +1310,18 @@ impl CoreEngine {
             }
 
             ClientCommand::RevokeWorkspaceTrust { workspace } => {
-                self.with_workspace(workspace, WorkspaceTrust::revoke).await
+                let outcome = self
+                    .with_workspace(workspace, WorkspaceTrust::revoke)
+                    .await?;
+                if let CommandOutcome::Direct(ServerEvent::WorkspaceTrustStatus {
+                    ref workspace_root,
+                    ..
+                }) = outcome
+                    && let Some(lsp) = &self.lsp
+                {
+                    lsp.stop_workspace(Path::new(workspace_root)).await;
+                }
+                Ok(outcome)
             }
 
             ClientCommand::ListCheckpoints { session_id } => {
@@ -1255,6 +1404,8 @@ impl CoreEngine {
             child_pid_exit_hook: Arc::clone(&self.child_pid_exit_hook),
             checkpoints: self.checkpoints.clone(),
             hooks_dir: self.hooks_dir.clone(),
+            lsp: self.lsp.clone(),
+            lsp_config: Arc::clone(&self.lsp_config),
         }
     }
 
@@ -1275,14 +1426,14 @@ impl CoreEngine {
         drop(turns);
 
         let shared = self.shared();
-        let session_turns = Arc::clone(&self.session_turns);
+        let session_turns = Arc::downgrade(&self.session_turns);
         let sid_worker = session_id.to_string();
 
         tokio::spawn(async move {
             while let Some(queued) = queue_rx.recv().await {
                 let cancel = CancellationToken::new();
-                {
-                    let mut turns = session_turns.lock().await;
+                if let Some(turns_arc) = session_turns.upgrade() {
+                    let mut turns = turns_arc.lock().await;
                     if let Some(state) = turns.get_mut(&sid_worker) {
                         state.active_cancel = Some(cancel.clone());
                     }
@@ -1290,9 +1441,11 @@ impl CoreEngine {
 
                 run_single_turn(&shared, &sid_worker, queued, cancel).await;
 
-                let mut turns = session_turns.lock().await;
-                if let Some(state) = turns.get_mut(&sid_worker) {
-                    state.active_cancel = None;
+                if let Some(turns_arc) = session_turns.upgrade() {
+                    let mut turns = turns_arc.lock().await;
+                    if let Some(state) = turns.get_mut(&sid_worker) {
+                        state.active_cancel = None;
+                    }
                 }
             }
         });
@@ -1383,6 +1536,18 @@ async fn run_single_turn(
     }
     protected_globs.sort();
     protected_globs.dedup();
+
+    if let Some(lsp) = &shared.lsp {
+        if trust.state.is_restricted() {
+            lsp.configure(&workspace_root, None);
+        } else if latest.active_backend == BackendKind::Native {
+            lsp.configure(
+                &workspace_root,
+                workspace_servers(&shared.lsp_config, &trust, &protected_globs),
+            );
+        }
+    }
+
     let scope = Arc::new(TurnScope {
         session_id: sid_task.to_string(),
         workspace_root: workspace_root.clone(),
@@ -1395,6 +1560,8 @@ async fn run_single_turn(
         post_edit_failures: Mutex::new(BTreeMap::new()),
         on_spawn,
         used_tools: AtomicBool::new(false),
+        edited_files: AtomicBool::new(false),
+        lsp_notes: Mutex::new(HashSet::new()),
         cancel: cancel.clone(),
         turn_seq: queued.user_seq,
         prompted_commands: Mutex::new(HashSet::new()),
@@ -1430,7 +1597,28 @@ async fn run_single_turn(
             let cleanup_tasks = Arc::clone(&cleanup_tasks);
             let cancel = cancel.clone();
             Box::pin(async move {
-                evaluate_and_await_permission(shared, scope, cleanup_tasks, query, cancel).await
+                let tool_name = query.tool_name.clone();
+                let original_input = query.input.clone();
+                let reply = evaluate_and_await_permission(
+                    shared.clone(),
+                    Arc::clone(&scope),
+                    cleanup_tasks,
+                    query,
+                    cancel,
+                )
+                .await;
+                if let BackendPermissionReply::Allow { ref updated_input } = reply {
+                    let effective_input = updated_input.as_ref().unwrap_or(&original_input);
+                    let (action, paths, _) = PermissionBroker::classify_tool(
+                        &tool_name,
+                        effective_input,
+                        &scope.workspace_root,
+                    );
+                    if action == ToolActionKind::Edit {
+                        shared.lsp_before_tool(&scope, action, &paths).await;
+                    }
+                }
+                reply
             })
         })
     };
@@ -1462,12 +1650,27 @@ async fn run_single_turn(
             let shared = shared.clone();
             let scope = Arc::clone(&scope);
             Box::pin(async move {
-                let (action, _, _) =
+                let (action, paths, _) =
                     PermissionBroker::classify_tool(&tool_name, &input, &scope.workspace_root);
-                if action != ToolActionKind::Edit {
-                    return None;
+                match action {
+                    ToolActionKind::Read => {
+                        shared.lsp_after_tool(&scope, action, &paths).await;
+                        None
+                    }
+                    ToolActionKind::Edit => {
+                        scope.edited_files.store(true, Ordering::Relaxed);
+                        let hook_note =
+                            shared.run_post_edit_hooks(&scope, &tool_name, &input).await;
+                        let lsp_note = shared.lsp_after_tool(&scope, action, &paths).await;
+                        match (hook_note, lsp_note) {
+                            (Some(h), Some(l)) => Some(format!("{h}\n\n{l}")),
+                            (Some(h), None) => Some(h),
+                            (None, Some(l)) => Some(l),
+                            (None, None) => None,
+                        }
+                    }
+                    _ => None,
                 }
-                shared.run_post_edit_hooks(&scope, &tool_name, &input).await
             })
         }))
     };
@@ -1541,8 +1744,9 @@ enum TurnEnd {
     Failed(String),
 }
 
-/// Runs the backend, then the `on_stop` hooks. While a hook fails, its output is sent
-/// back to the backend as the next prompt, up to the hook's `max_attempts`.
+/// Runs the backend, then late language server diagnostics (at most once), then
+/// the `on_stop` hooks. While a hook fails, its output is sent back to the backend
+/// as the next prompt, up to the hook's `max_attempts`.
 async fn run_until_verified(
     shared: &EngineShared,
     scope: &Arc<TurnScope>,
@@ -1552,6 +1756,7 @@ async fn run_until_verified(
 ) -> TurnEnd {
     // One counter for all hooks, so alternating failures cannot loop forever.
     let mut failures = 0;
+    let mut lsp_feedback_sent = false;
     loop {
         let on_permission = Arc::clone(&on_permission);
         match run_backend(shared, scope, backend, request.clone(), on_permission).await {
@@ -1559,6 +1764,33 @@ async fn run_until_verified(
             Err(AgentError::Cancelled) => return TurnEnd::Cancelled,
             Err(err) => return TurnEnd::Failed(err.to_string()),
         }
+
+        if !lsp_feedback_sent {
+            let lsp_feedback = shared.lsp_final_feedback(scope).await;
+            if scope.cancel.is_cancelled() {
+                return TurnEnd::Cancelled;
+            }
+            if let Some(feedback) = lsp_feedback {
+                lsp_feedback_sent = true;
+                shared
+                    .emit(
+                        &scope.session_id,
+                        ServerEvent::VerificationFailed {
+                            hook: "language-server".to_string(),
+                            attempt: 1,
+                            max_attempts: 2,
+                            feedback: feedback.clone(),
+                        },
+                    )
+                    .await;
+                if let Err(err) = refresh_request_after_gate(shared, scope, &mut request).await {
+                    return TurnEnd::Failed(err);
+                }
+                request.prompt = feedback;
+                continue;
+            }
+        }
+
         let failed = shared.first_failed_gate(scope).await;
         if scope.cancel.is_cancelled() {
             return TurnEnd::Cancelled;
@@ -1585,29 +1817,37 @@ async fn run_until_verified(
             ));
         }
 
-        // Continue the CLI session the previous run created or resumed, and
-        // re-evaluate trust so a CLI cannot run trusted after writing repo config (§4.7).
-        let store = Arc::clone(&shared.store);
-        let session_id = scope.session_id.clone();
-        let workspace_root = scope.workspace_root.to_string_lossy().into_owned();
-        let (ext_id, current_trust) = match blocking(move || {
-            let session = store.get_session(&session_id)?;
-            let trust = WorkspaceTrust::evaluate(&store, &workspace_root);
-            Ok((session.external_session_id, trust))
-        })
-        .await
-        {
-            Ok(pair) => pair,
-            Err(err) => return TurnEnd::Failed(err.to_string()),
-        };
-        request.external_session_id = ext_id;
-        if current_trust.state.is_restricted()
-            || current_trust.bundle_sha256 != scope.initial_bundle_sha256
-        {
-            request.project_config_trusted = false;
+        if let Err(err) = refresh_request_after_gate(shared, scope, &mut request).await {
+            return TurnEnd::Failed(err);
         }
         request.prompt = feedback;
     }
+}
+
+/// Continues the CLI session the previous run created or resumed, and re-evaluates
+/// trust so a CLI cannot run trusted after writing repo config (§4.7).
+async fn refresh_request_after_gate(
+    shared: &EngineShared,
+    scope: &TurnScope,
+    request: &mut BackendTurnRequest,
+) -> Result<(), String> {
+    let store = Arc::clone(&shared.store);
+    let session_id = scope.session_id.clone();
+    let workspace_root = scope.workspace_root.to_string_lossy().into_owned();
+    let (ext_id, current_trust) = blocking(move || {
+        let session = store.get_session(&session_id)?;
+        let trust = WorkspaceTrust::evaluate(&store, &workspace_root);
+        Ok((session.external_session_id, trust))
+    })
+    .await
+    .map_err(|err| err.to_string())?;
+    request.external_session_id = ext_id;
+    if current_trust.state.is_restricted()
+        || current_trust.bundle_sha256 != scope.initial_bundle_sha256
+    {
+        request.project_config_trusted = false;
+    }
+    Ok(())
 }
 
 /// Runs the backend once and forwards its events until it has exited.

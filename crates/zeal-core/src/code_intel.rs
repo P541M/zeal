@@ -172,7 +172,6 @@ impl SymbolIndexes {
     }
 }
 
-#[allow(dead_code)] // Wired into CoreEngine in Task 7.
 fn build_server_spec(name: &str, cfg: &LspServerConfig, from_project: bool) -> Option<ServerSpec> {
     if let Err(reason) = validate_lsp_server(name, cfg) {
         warn!("skipping invalid language server config: {reason}");
@@ -210,7 +209,6 @@ fn build_server_spec(name: &str, cfg: &LspServerConfig, from_project: bool) -> O
 ///
 /// Returns `None` when no language server may run (restricted trust state,
 /// globally disabled, or disabled by a trusted project).
-#[allow(dead_code)] // Wired into CoreEngine in Task 7.
 pub(crate) fn workspace_servers(
     global: &LspConfig,
     trust: &WorkspaceTrust,
