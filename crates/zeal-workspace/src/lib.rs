@@ -42,14 +42,15 @@ pub enum WorkspaceError {
 
     /// Restoring failed part-way. `rolled_back` tells whether the files were put back.
     #[error("restore failed at '{path}': {detail} ({})", if *.rolled_back {
-        "all files were put back"
+        "all files were put back".to_string()
     } else {
-        "some files could not be put back; rewind to the safety checkpoint to recover them"
+        format!("some files could not be put back; the content is in safety checkpoint {safety_commit}")
     })]
     RestoreFailed {
         path: String,
         detail: String,
         rolled_back: bool,
+        safety_commit: String,
     },
 
     /// Filesystem error.

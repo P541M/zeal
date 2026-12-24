@@ -309,7 +309,19 @@ impl EngineShared {
         })
         .await
         .map_err(|err| format!("rewind task failed: {err}"))?;
-        let (report, protected_globs) = restored.map_err(|err| err.to_string())?;
+        let (report, protected_globs) = restored.map_err(|err| match err {
+            WorkspaceError::RestoreFailed {
+                path,
+                detail,
+                rolled_back: false,
+                ..
+            } => format!(
+                "restore failed at '{path}': {detail} (some files could not be put back; \
+                 the content is in safety checkpoint '{}')",
+                safety.id
+            ),
+            other => other.to_string(),
+        })?;
 
         let count = |files: &[String]| u32::try_from(files.len()).unwrap_or(u32::MAX);
         let event = ServerEvent::CheckpointRestored {

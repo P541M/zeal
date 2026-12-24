@@ -584,6 +584,36 @@ mod windows {
     }
 
     #[test]
+    fn file_locked_at_target_checkpoint_is_not_restored_with_stale_v1() {
+        let fx = Fixture::new();
+        fx.write("f.txt", "v1");
+        let _s1 = fx.snap();
+
+        fx.write("f.txt", "v2");
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(fx.root.join("f.txt"))
+            .expect("lock");
+        let s2 = fx.snap();
+        assert_eq!(skipped(&s2, "f.txt"), Some(&SkipReason::Unreadable));
+        drop(lock);
+
+        fx.write("f.txt", "v3");
+        let report = fx.rewind(&s2);
+        assert_eq!(
+            fx.read("f.txt"),
+            b"v3",
+            "stale v1 from target checkpoint must not overwrite v3"
+        );
+        assert!(
+            report.skipped.iter().any(|p| p == "f.txt"),
+            "{:?}",
+            report.skipped
+        );
+    }
+
+    #[test]
     fn gitignore_matches_case_insensitively_on_windows() {
         let fx = Fixture::new();
         fx.write(".gitignore", "Logs/\n");
@@ -647,6 +677,112 @@ fn target_file_matching_user_glob_is_created_if_absent_on_disk() {
     let report = fx.rewind_with_globs(&before, &[], &globs);
     assert_eq!(report.restored, ["notes.secret"]);
     assert_eq!(fx.read("notes.secret"), b"v1");
+}
+
+#[test]
+fn skipped_directory_covers_everything_below_it_but_not_siblings() {
+    let fx = Fixture::new();
+    fx.write("vendor/lib.rs", "vendored");
+    user_git(&fx.root.join("vendor"), &["init", "-q"]);
+    fx.write("a.txt", "1");
+    let before = fx.snap();
+    assert!(
+        before
+            .skipped
+            .iter()
+            .any(|s| s.path == "vendor/" && s.reason == SkipReason::NestedRepository),
+        "{:?}",
+        before.skipped
+    );
+
+    // Remove vendor/.git so safety snapshot now tracks vendor/lib.rs, and also create vendor2/x.txt.
+    fs::remove_dir_all(fx.root.join("vendor").join(".git")).expect("rm nested .git");
+    fx.write("vendor2/x.txt", "sibling");
+    fx.write("a.txt", "2");
+
+    let report = fx.rewind(&before);
+    assert_eq!(fx.read("a.txt"), b"1");
+    assert_eq!(
+        fx.read("vendor/lib.rs"),
+        b"vendored",
+        "file inside skipped directory must not be deleted"
+    );
+    assert!(
+        !fx.exists("vendor2/x.txt"),
+        "sibling directory `vendor2/` must not be covered by `vendor/`"
+    );
+    assert!(
+        report.skipped.iter().any(|p| p == "vendor/lib.rs"),
+        "{:?}",
+        report.skipped
+    );
+}
+
+#[test]
+fn target_ignore_files_handle_utf8_bom_and_latin1_comments() {
+    let fx = Fixture::new();
+    // UTF-8 BOM + Latin-1 comment (0xe9 = 'é') + pattern `*.tmp`.
+    let mut zealignore = vec![0xEF, 0xBB, 0xBF];
+    zealignore.extend_from_slice(b"# caf\xe9\n*.tmp\n");
+    fx.write(".zealignore", &zealignore);
+    fx.write("keep.tmp", "precious");
+    fx.write("a.txt", "1");
+    let before = fx.snap();
+
+    fx.write(".zealignore", "");
+    fx.write("a.txt", "2");
+    let report = fx.rewind(&before);
+    assert_eq!(fx.read("a.txt"), b"1");
+    assert_eq!(
+        fx.read("keep.tmp"),
+        b"precious",
+        "file ignored by BOM + Latin-1 .zealignore must survive rewind"
+    );
+    assert!(
+        report.skipped.iter().any(|p| p == "keep.tmp"),
+        "{:?}",
+        report.skipped
+    );
+}
+
+#[test]
+fn zealignore_negation_of_default_exclude_deletes_new_files_in_target_dir() {
+    let fx = Fixture::new();
+    fx.write(".zealignore", "!target/\n");
+    fx.write("a.txt", "1");
+    let before = fx.snap();
+
+    fx.write("target/generated.txt", "new-file");
+    fx.write("a.txt", "2");
+    let report = fx.rewind(&before);
+    assert_eq!(fx.read("a.txt"), b"1");
+    assert!(
+        !fx.exists("target/generated.txt"),
+        "file under un-ignored target/ created after checkpoint must be deleted: {report:?}"
+    );
+}
+
+#[test]
+fn target_globs_protect_file_even_when_current_globs_are_empty() {
+    let fx = Fixture::new();
+    let target_globs = vec!["*.secret".to_string()];
+    fx.write("keep.secret", "secret-val");
+    fx.write("a.txt", "1");
+    let before = fx.repo.snapshot("before", &target_globs).expect("snap");
+
+    fx.write("a.txt", "2");
+    let report = fx.rewind_with_globs(&before, &target_globs, &[]);
+    assert_eq!(fx.read("a.txt"), b"1");
+    assert_eq!(
+        fx.read("keep.secret"),
+        b"secret-val",
+        "file protected by target globs must survive even when current globs are empty"
+    );
+    assert!(
+        report.skipped.iter().any(|p| p == "keep.secret"),
+        "{:?}",
+        report.skipped
+    );
 }
 
 #[cfg(unix)]

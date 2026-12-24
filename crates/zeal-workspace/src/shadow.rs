@@ -415,9 +415,9 @@ impl ShadowRepo {
             let blocked = is_builtin_secret(&change.path)
                 || matches_any_glob(ctx.target.protected_globs, &change.path)
                 || matches_any_glob(ctx.current_globs, &change.path)
-                || target_skipped.contains(&folded)
+                || is_covered_by_skipped(target_skipped, &folded)
                 || target_ignored.contains(&folded)
-                || uncovered.contains(&folded);
+                || is_covered_by_skipped(uncovered, &folded);
             if !blocked {
                 allowed_deletions.insert(folded);
             }
@@ -432,7 +432,10 @@ impl ShadowRepo {
             let blocked = if !change.in_target {
                 !allowed_deletions.contains(&folded)
                     || !self.is_replaceable(&change, &allowed_deletions, &mut dirs)
-            } else if is_builtin_secret(&change.path) || uncovered.contains(&folded) {
+            } else if is_builtin_secret(&change.path)
+                || is_covered_by_skipped(uncovered, &folded)
+                || is_covered_by_skipped(target_skipped, &folded)
+            {
                 true
             } else if matches_any_glob(ctx.current_globs, &change.path) {
                 // A target file that matches only a user glob may be created if absent
@@ -489,22 +492,45 @@ impl ShadowRepo {
         let ignore_tree = stage.join("ignore-tree");
         self.materialize(target_commit, &ignore_files, &ignore_tree)?;
 
-        let mut excludes = DEFAULT_EXCLUDES.to_string();
-        let zealignore = ignore_tree.join(".zealignore");
-        if zealignore.is_file()
-            && let Ok(extra) = fs::read_to_string(&zealignore)
-        {
-            excludes.push('\n');
-            excludes.push_str(&extra);
+        // Strip any leading UTF-8 BOM from materialized `.gitignore` files as raw bytes
+        // so non-UTF-8 comments (e.g. Latin-1) still work and read errors abort early.
+        for rel in &ignore_files {
+            if is_gitignore_name(rel) {
+                let path = ignore_tree.join(rel);
+                let bytes = fs::read(&path).map_err(|err| WorkspaceError::io(&path, err))?;
+                if let Some(stripped) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+                    fs::write(&path, stripped).map_err(|err| WorkspaceError::io(&path, err))?;
+                }
+            }
         }
-        let excludes_file = stage.join("target-excludes");
-        fs::write(&excludes_file, excludes)
-            .map_err(|err| WorkspaceError::io(&excludes_file, err))?;
+
+        // At snapshot time `--exclude-from .zealignore` has higher precedence than
+        // `info/exclude` (DEFAULT_EXCLUDES) and root `.gitignore`. Appending
+        // `.zealignore` bytes onto `ignore_tree/.gitignore` reproduces that exact
+        // precedence under `git check-ignore --no-index`.
+        let zealignore = ignore_tree.join(".zealignore");
+        if zealignore.is_file() {
+            let extra =
+                fs::read(&zealignore).map_err(|err| WorkspaceError::io(&zealignore, err))?;
+            let extra = extra.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&extra);
+            let root_gitignore = ignore_tree.join(".gitignore");
+            let mut combined = if root_gitignore.is_file() {
+                fs::read(&root_gitignore).map_err(|err| WorkspaceError::io(&root_gitignore, err))?
+            } else {
+                Vec::new()
+            };
+            if !combined.is_empty() && !combined.ends_with(b"\n") {
+                combined.push(b'\n');
+            }
+            combined.extend_from_slice(extra);
+            fs::write(&root_gitignore, &combined)
+                .map_err(|err| WorkspaceError::io(&root_gitignore, err))?;
+        }
 
         let ignored = self.git.check_ignore(
             index,
             &ignore_tree,
-            &excludes_file,
+            &self.git.empty_file,
             join_paths(paths.iter()),
         )?;
         Ok(split_paths(&ignored)
@@ -547,12 +573,21 @@ impl ShadowRepo {
             return Err(WorkspaceError::ChangedDuringRestore(changed));
         }
         before_apply();
-        self.apply(plan, covered, &new_files, &old_files)
+        self.apply_with_write_hook(
+            plan,
+            covered,
+            &new_files,
+            &old_files,
+            &ctx.safety.commit_oid,
+            |_| Ok(()),
+        )
     }
 
     /// Changes the workspace files. Files new to the workspace are created with
     /// `create_new` semantics so a file that appeared meanwhile is never overwritten.
-    /// On failure, only paths this run actually changed or created are rolled back.
+    /// Each path is recorded BEFORE it is touched so a mid-copy failure always puts
+    /// that path back too.
+    #[cfg(test)]
     fn apply(
         &self,
         plan: &RestoreReport,
@@ -560,35 +595,47 @@ impl ShadowRepo {
         new_files: &Path,
         old_files: &Path,
     ) -> Result<(), WorkspaceError> {
+        self.apply_with_write_hook(plan, covered, new_files, old_files, "safety", |_| Ok(()))
+    }
+
+    fn apply_with_write_hook(
+        &self,
+        plan: &RestoreReport,
+        covered: &[String],
+        new_files: &Path,
+        old_files: &Path,
+        safety_commit: &str,
+        mut on_write: impl FnMut(&str) -> std::io::Result<()>,
+    ) -> Result<(), WorkspaceError> {
         let covered_set: HashSet<&str> = covered.iter().map(String::as_str).collect();
-        let mut actually_deleted = Vec::new();
-        let mut actually_overwritten = Vec::new();
+        let mut touched_deletions = Vec::new();
+        let mut touched_overwrites = Vec::new();
         let mut actually_created = Vec::new();
         let mut already_exists = None;
         let mut failure = None;
 
         for path in &plan.deleted {
+            touched_deletions.push(path.clone());
             if let Err(err) = remove_file(&self.root.join(path)) {
                 failure = Some((path.clone(), err));
                 break;
             }
-            actually_deleted.push(path.clone());
         }
         if failure.is_none() {
-            for path in &actually_deleted {
+            for path in &touched_deletions {
                 self.remove_empty_parents(path);
             }
             for path in &plan.restored {
                 let staged = new_files.join(path);
                 let dest = self.root.join(path);
                 if covered_set.contains(path.as_str()) {
-                    if let Err(err) = put_file(&staged, &dest) {
+                    touched_overwrites.push(path.clone());
+                    if let Err(err) = on_write(path).and_then(|()| put_file(&staged, &dest)) {
                         failure = Some((path.clone(), err));
                         break;
                     }
-                    actually_overwritten.push(path.clone());
                 } else {
-                    match put_file_create_new(&staged, &dest) {
+                    match put_file_create_new(&staged, &dest, || on_write(path)) {
                         Ok(()) => actually_created.push(path.clone()),
                         Err(err) if err.kind() == ErrorKind::AlreadyExists => {
                             already_exists = Some(path.clone());
@@ -610,14 +657,27 @@ impl ShadowRepo {
         let mut rolled_back = true;
         for created in &actually_created {
             let file = self.root.join(created);
-            rolled_back &= !file.is_file() || remove_file(&file).is_ok();
+            let removed = !file.exists() || remove_file(&file).is_ok();
+            rolled_back &= removed && !file.exists();
             self.remove_empty_parents(created);
         }
-        for old in actually_deleted.iter().chain(&actually_overwritten) {
-            rolled_back &= put_file(&old_files.join(old), &self.root.join(old)).is_ok();
+        for old in touched_deletions.iter().chain(&touched_overwrites) {
+            let staged_old = old_files.join(old);
+            let dest = self.root.join(old);
+            let restored =
+                put_file(&staged_old, &dest).is_ok() && fs::symlink_metadata(&dest).is_ok();
+            rolled_back &= restored;
         }
         if let Some(path) = already_exists {
-            return Err(WorkspaceError::ChangedDuringRestore(vec![path]));
+            if rolled_back {
+                return Err(WorkspaceError::ChangedDuringRestore(vec![path]));
+            }
+            return Err(WorkspaceError::RestoreFailed {
+                path,
+                detail: "file appeared during restore".to_string(),
+                rolled_back: false,
+                safety_commit: safety_commit.to_string(),
+            });
         }
         let Some((path, err)) = failure else {
             return Ok(());
@@ -626,6 +686,7 @@ impl ShadowRepo {
             path,
             detail: err.to_string(),
             rolled_back,
+            safety_commit: safety_commit.to_string(),
         })
     }
 
@@ -984,6 +1045,32 @@ fn matches_any_glob(globs: &[String], rel: &str) -> bool {
     globs.iter().any(|g| matches_protected_glob(g, rel))
 }
 
+fn is_covered_by_skipped(skipped: &HashSet<String>, folded_path: &str) -> bool {
+    if skipped.contains(folded_path) {
+        return true;
+    }
+    for item in skipped {
+        let prefix = item.trim_end_matches('/');
+        if !prefix.is_empty()
+            && (folded_path == prefix
+                || (folded_path.starts_with(prefix)
+                    && folded_path.as_bytes().get(prefix.len()) == Some(&b'/')))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_gitignore_name(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case(".gitignore")
+    } else {
+        name == ".gitignore"
+    }
+}
+
 fn is_ignore_file_name(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
     if cfg!(windows) {
@@ -1031,7 +1118,11 @@ fn put_file(staged: &Path, dest: &Path) -> std::io::Result<()> {
     fs::copy(staged, dest).map(|_| ())
 }
 
-fn put_file_create_new(staged: &Path, dest: &Path) -> std::io::Result<()> {
+fn put_file_create_new(
+    staged: &Path,
+    dest: &Path,
+    after_create: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1039,19 +1130,33 @@ fn put_file_create_new(staged: &Path, dest: &Path) -> std::io::Result<()> {
     let staged_meta = fs::symlink_metadata(staged)?;
     #[cfg(unix)]
     if is_link(&staged_meta) {
-        return std::os::unix::fs::symlink(fs::read_link(staged)?, dest);
+        std::os::unix::fs::symlink(fs::read_link(staged)?, dest)?;
+        if let Err(err) = after_create() {
+            let _ = remove_file(dest);
+            return Err(err);
+        }
+        return Ok(());
     }
     if fs::symlink_metadata(dest).is_ok_and(|meta| meta.is_dir()) {
         fs::remove_dir(dest)?;
     }
+    // Open `staged` before creating `dest` so a missing/locked staged file never
+    // leaves an empty file behind.
+    let mut src = fs::File::open(staged)?;
     let mut dst = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(dest)?;
-    let mut src = fs::File::open(staged)?;
-    std::io::copy(&mut src, &mut dst)?;
-    #[cfg(unix)]
-    let _ = fs::set_permissions(dest, staged_meta.permissions());
+    let write_res = std::io::copy(&mut src, &mut dst).and_then(|_| {
+        drop(dst);
+        #[cfg(unix)]
+        let _ = fs::set_permissions(dest, staged_meta.permissions());
+        after_create()
+    });
+    if let Err(err) = write_res {
+        let _ = remove_file(dest);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -1148,5 +1253,165 @@ mod tests {
         );
         assert_eq!(fs::read(root.join("a.txt")).expect("read"), b"v2");
         assert_eq!(fs::read(root.join("new.txt")).expect("read"), b"extra");
+    }
+
+    #[test]
+    fn failed_overwrite_or_create_at_any_position_rolls_back_every_touched_file() {
+        for fail_idx in 0..4usize {
+            let dir = tempfile::TempDir::new().expect("tempdir");
+            let root = dir.path().join("ws");
+            let (new_files, old_files) = (dir.path().join("new"), dir.path().join("old"));
+            for path in [&root, &new_files, &old_files] {
+                fs::create_dir_all(path).expect("mkdir");
+            }
+            let repo = ShadowRepo::open(ShadowOptions {
+                git: find_git(None, &root).expect("git"),
+                workspace_root: root.clone(),
+                shadow_dir: dir.path().join("shadow"),
+                max_file_bytes: 1024,
+            })
+            .expect("open");
+            for name in ["ov1.txt", "ov2.txt"] {
+                fs::write(root.join(name), "original").expect("write");
+                fs::write(old_files.join(name), "original").expect("write");
+                fs::write(new_files.join(name), "target").expect("write");
+            }
+            for name in ["cr1.txt", "cr2.txt"] {
+                fs::write(new_files.join(name), "created").expect("write");
+            }
+            let plan = RestoreReport {
+                restored: ["ov1.txt", "ov2.txt", "cr1.txt", "cr2.txt"]
+                    .map(String::from)
+                    .to_vec(),
+                deleted: Vec::new(),
+                skipped: Vec::new(),
+            };
+            let covered = ["ov1.txt", "ov2.txt"].map(String::from);
+
+            let mut seen = 0usize;
+            let res = repo.apply_with_write_hook(
+                &plan,
+                &covered,
+                &new_files,
+                &old_files,
+                "safety-oid",
+                |path| {
+                    let idx = seen;
+                    seen += 1;
+                    if idx == fail_idx {
+                        // Simulate a partial write before failing (like a mid-copy I/O error).
+                        let _ = fs::write(root.join(path), "corrupted-partial");
+                        Err(std::io::Error::other("injected write failure"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert!(
+                matches!(
+                    res,
+                    Err(WorkspaceError::RestoreFailed {
+                        rolled_back: true,
+                        ..
+                    })
+                ),
+                "fail_idx={fail_idx}: got {res:?}"
+            );
+            for name in ["ov1.txt", "ov2.txt"] {
+                assert_eq!(
+                    fs::read(root.join(name)).expect("read"),
+                    b"original",
+                    "fail_idx={fail_idx}: {name} must be rolled back"
+                );
+            }
+            for name in ["cr1.txt", "cr2.txt"] {
+                assert!(
+                    !root.join(name).exists(),
+                    "fail_idx={fail_idx}: partial {name} must be removed"
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_locked_staged_file_during_overwrite_and_create_rolls_back() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let root = dir.path().join("ws");
+        let (new_files, old_files) = (dir.path().join("new"), dir.path().join("old"));
+        for path in [&root, &new_files, &old_files] {
+            fs::create_dir_all(path).expect("mkdir");
+        }
+        let repo = ShadowRepo::open(ShadowOptions {
+            git: find_git(None, &root).expect("git"),
+            workspace_root: root.clone(),
+            shadow_dir: dir.path().join("shadow"),
+            max_file_bytes: 1024,
+        })
+        .expect("open");
+
+        // Case 1: overwrite with an exclusive byte-range lock on staged file
+        // (Copy opens staged, truncates dest, then fails reading staged).
+        fs::write(root.join("a.txt"), "original").expect("write");
+        fs::write(old_files.join("a.txt"), "original").expect("write");
+        fs::write(new_files.join("a.txt"), "target").expect("write");
+        let locked_ov = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(new_files.join("a.txt"))
+            .expect("open staged");
+        locked_ov.lock().expect("lock staged");
+
+        let plan = RestoreReport {
+            restored: vec!["a.txt".to_string()],
+            deleted: Vec::new(),
+            skipped: Vec::new(),
+        };
+        let covered = vec!["a.txt".to_string()];
+        let res = repo.apply(&plan, &covered, &new_files, &old_files);
+        assert!(
+            matches!(
+                res,
+                Err(WorkspaceError::RestoreFailed {
+                    rolled_back: true,
+                    ..
+                })
+            ),
+            "overwrite: got {res:?}"
+        );
+        assert_eq!(fs::read(root.join("a.txt")).expect("read"), b"original");
+        drop(locked_ov);
+
+        // Case 2: create_new with an exclusive byte-range lock on staged file
+        // (create_new creates dest, then copy fails reading staged -> partial dest must be removed).
+        fs::write(new_files.join("new.txt"), "created").expect("write");
+        let locked_cr = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(new_files.join("new.txt"))
+            .expect("open staged");
+        locked_cr.lock().expect("lock staged");
+
+        let plan = RestoreReport {
+            restored: vec!["new.txt".to_string()],
+            deleted: Vec::new(),
+            skipped: Vec::new(),
+        };
+        let res = repo.apply(&plan, &[], &new_files, &old_files);
+        assert!(
+            matches!(
+                res,
+                Err(WorkspaceError::RestoreFailed {
+                    rolled_back: true,
+                    ..
+                })
+            ),
+            "create: got {res:?}"
+        );
+        assert!(
+            !root.join("new.txt").exists(),
+            "partial file from failed create_new must be removed"
+        );
+        drop(locked_cr);
     }
 }
