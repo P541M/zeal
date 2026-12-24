@@ -1,6 +1,7 @@
 //! Native file, ripgrep search, and ConPTY/PTY shell tools for Zeal's native agent.
 
 pub mod fs_tools;
+pub mod lsp;
 pub mod search;
 pub mod shell;
 pub mod symbols;
