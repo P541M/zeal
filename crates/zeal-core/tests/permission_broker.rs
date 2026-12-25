@@ -1276,6 +1276,9 @@ fn a_path_question_names_each_path_once() {
     let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
     let args = json!({ "path": "../once.txt" });
     let (_, paths, _) = PermissionBroker::classify_native_tool("mcp__fs__run", &args, ws.path());
+    // The same file in another spelling, as with a short folder name of Windows.
+    let mut paths = paths;
+    paths.push(ws.path().join("sub/../../once.txt"));
     let mut request = native_mcp_request("s", "mcp__fs__run", paths, None);
     request.raw_args_json = args.to_string();
     let verdict = broker.evaluate(AutonomyMode::Yolo, ws.path(), &request);

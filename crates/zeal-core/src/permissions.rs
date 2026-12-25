@@ -641,8 +641,9 @@ impl PermissionBroker {
             };
         };
         let mut outside = Vec::new();
-        let named = named.iter().filter(|p| !req.target_paths.contains(p));
-        for raw_path in req.target_paths.iter().chain(named) {
+        // The same file can be named twice, also in different spellings.
+        let mut seen = Vec::new();
+        for raw_path in req.target_paths.iter().chain(&named) {
             let candidate = if raw_path.is_absolute() {
                 raw_path.clone()
             } else {
@@ -650,10 +651,15 @@ impl PermissionBroker {
             };
             // Looking up a network path would already contact that host.
             if is_network_path(&candidate) && !path_starts_with(&candidate, canonical_ws) {
-                outside.push(raw_path);
+                if !outside.contains(&raw_path) {
+                    outside.push(raw_path);
+                }
                 continue;
             }
             let canonical_target = canonicalize_with_ancestors(&candidate);
+            if seen.contains(&canonical_target) {
+                continue;
+            }
 
             if self.is_hard_protected_secret(
                 &canonical_target,
@@ -687,6 +693,7 @@ impl PermissionBroker {
             if !path_starts_with(&canonical_target, canonical_ws) {
                 outside.push(raw_path);
             }
+            seen.push(canonical_target);
         }
 
         if !outside.is_empty() {
