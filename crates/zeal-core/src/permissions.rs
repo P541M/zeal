@@ -953,7 +953,6 @@ fn plain_file_url_path(url: &str) -> Option<String> {
         url.get(..8)
             .is_some_and(|start| start.eq_ignore_ascii_case("file:///"))
     })?;
-    let path = path.replace("%20", " ");
     let is_plain = path.len() <= MAX_NAMED_PATH_LEN
         && !path.starts_with('/')
         && !path.contains(['?', '#', '%', '\\', '|'])
@@ -963,7 +962,11 @@ fn plain_file_url_path(url: &str) -> Option<String> {
         return None;
     }
     let has_drive = cfg!(windows) && path.as_bytes().get(1) == Some(&b':');
-    Some(if has_drive { path } else { format!("/{path}") })
+    Some(if has_drive {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    })
 }
 
 /// Whether `path` names a share or device of Windows instead of a local drive.

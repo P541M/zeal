@@ -1172,12 +1172,7 @@ fn any_mcp_argument_that_names_a_guarded_path_asks() {
         }
     };
     let env = ws.path().join(".env").display().to_string();
-    let env_url = format!(
-        "file:///{}",
-        env.replace('\\', "/")
-            .replace(' ', "%20")
-            .trim_start_matches('/')
-    );
+    let env_url = format!("file:///{}", env.replace('\\', "/").trim_start_matches('/'));
     let outside = state.path().parent().expect("parent").join("other.txt");
 
     for args in [
@@ -1230,6 +1225,7 @@ fn any_mcp_argument_that_names_a_guarded_path_asks() {
         "file://host/share",
         "file:////host/share",
         "file:///src/a.rs?x",
+        "file:///src/my%20notes.txt",
         "file:///src/a.rs#x",
         "file:///src/%2e%2e/a.rs",
         "file:///src/a%2fb/../a.rs",
@@ -1247,7 +1243,7 @@ fn any_mcp_argument_that_names_a_guarded_path_asks() {
             "{url}"
         );
     }
-    let plain = env_url.replace(".env", "my%20notes.txt");
+    let plain = env_url.replace(".env", "my notes.txt");
     assert_eq!(rule(json!({ "uri": plain })), "allow");
 
     // Ordinary arguments don't get in the way.
