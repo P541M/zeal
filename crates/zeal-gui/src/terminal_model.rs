@@ -2,21 +2,25 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::num::NonZeroU16;
 
 /// Default scrollback buffer depth retained by [`TerminalScreen`].
 pub const DEFAULT_SCROLLBACK_LEN: usize = 1000;
 
 /// Small internal scrollback depth kept in `vt100::Parser` solely to detect
 /// rows scrolled off the top of the active grid. `TerminalScreen` stores the
-/// full [`DEFAULT_SCROLLBACK_LEN`] history itself to avoid `vt100` 0.15's
-/// subtraction overflow when `scrollback_offset > rows`.
+/// full [`DEFAULT_SCROLLBACK_LEN`] history itself to avoid
+/// problems in `vt100` when `scrollback_offset > rows`.
 const VT_PROBE_SCROLLBACK: usize = 32;
 
-/// Minimum dimensions passed to `vt100::Parser` to avoid `vt100` 0.15's
+/// Minimum dimensions passed to `vt100::Parser` to avoid a
 /// `col_wrap` underflow when `rows == 1` or when a wide character wraps on
 /// `cols == 1`.
-const MIN_VT_ROWS: u16 = 2;
-const MIN_VT_COLS: u16 = 2;
+const MIN_VT_DIM: NonZeroU16 = NonZeroU16::MIN.saturating_add(1);
+
+fn vt_dim(shown: u16) -> NonZeroU16 {
+    NonZeroU16::new(shown).map_or(MIN_VT_DIM, |dim| dim.max(MIN_VT_DIM))
+}
 
 /// Terminal cell foreground/background color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,8 +135,8 @@ impl TerminalScreen {
     pub fn new(rows: u16, cols: u16) -> Self {
         let display_rows = rows.max(1);
         let display_cols = cols.max(1);
-        let vt_rows = display_rows.max(MIN_VT_ROWS);
-        let vt_cols = display_cols.max(MIN_VT_COLS);
+        let vt_rows = vt_dim(display_rows);
+        let vt_cols = vt_dim(display_cols);
         Self {
             parser: vt100::Parser::new(vt_rows, vt_cols, VT_PROBE_SCROLLBACK),
             display_rows,
@@ -152,7 +156,7 @@ impl TerminalScreen {
         if bytes.is_empty() {
             return;
         }
-        let chunk_limit = usize::from(self.parser.screen().size().1).max(1);
+        let chunk_limit = usize::from(self.parser.screen().size().1.get());
         for line_chunk in bytes.split_inclusive(|&b| b == b'\n') {
             for sub in line_chunk.chunks(chunk_limit) {
                 self.process_chunk_and_capture_scrollback(sub);
@@ -169,7 +173,7 @@ impl TerminalScreen {
         // Probe whether vt100 already has at least 1 scrollback line.
         // Setting scrollback_offset = 1 before `process` lets vt100 increment
         // scrollback_offset by 1 for every row scrolled off the top.
-        self.parser.set_scrollback(1);
+        self.parser.screen_mut().set_scrollback(1);
         let had_scrollback = self.parser.screen().scrollback() == 1;
 
         self.parser.process(chunk);
@@ -177,16 +181,16 @@ impl TerminalScreen {
         let scrolled = if had_scrollback {
             self.parser.screen().scrollback().saturating_sub(1)
         } else {
-            self.parser.set_scrollback(usize::MAX);
+            self.parser.screen_mut().set_scrollback(usize::MAX);
             self.parser.screen().scrollback()
         };
 
         if scrolled > 0 && !self.parser.screen().alternate_screen() {
             let (vt_rows, vt_cols) = self.parser.screen().size();
-            let capture = scrolled.min(usize::from(vt_rows));
-            self.parser.set_scrollback(capture);
+            let capture = scrolled.min(usize::from(vt_rows.get()));
+            self.parser.screen_mut().set_scrollback(capture);
             let screen = self.parser.screen();
-            let row_texts: Vec<String> = screen.rows(0, vt_cols).take(capture).collect();
+            let row_texts: Vec<String> = screen.rows(0, vt_cols.get()).take(capture).collect();
             for (idx, text) in row_texts.into_iter().enumerate() {
                 let row_idx = idx as u16;
                 let cells = extract_row_cells(screen, row_idx, self.display_cols);
@@ -203,17 +207,17 @@ impl TerminalScreen {
             }
         }
 
-        self.parser.set_scrollback(0);
+        self.parser.screen_mut().set_scrollback(0);
     }
 
     /// Resizes the terminal grid. Zero dimensions are clamped to `1`.
     pub fn resize(&mut self, rows: u16, cols: u16) {
         self.display_rows = rows.max(1);
         self.display_cols = cols.max(1);
-        let vt_rows = self.display_rows.max(MIN_VT_ROWS);
-        let vt_cols = self.display_cols.max(MIN_VT_COLS);
-        self.parser.set_scrollback(0);
-        self.parser.set_size(vt_rows, vt_cols);
+        let vt_rows = vt_dim(self.display_rows);
+        let vt_cols = vt_dim(self.display_cols);
+        self.parser.screen_mut().set_scrollback(0);
+        self.parser.screen_mut().set_size(vt_rows, vt_cols);
     }
 
     /// Returns the active `(rows, cols)` dimensions of the terminal grid.
@@ -643,6 +647,28 @@ mod tests {
         assert_eq!(screen.size(), (10, 1));
         screen.resize(40, 120);
         assert_eq!(screen.size(), (40, 120));
+    }
+
+    #[test]
+    fn output_after_shrinking_and_huge_counts_are_safe() {
+        // The new edge cuts a wide character, and the saved cursor lies below the screen.
+        let mut screen = TerminalScreen::new(24, 80);
+        screen.process_bytes("\x1b[1;40H\u{6f22}\x1b[24;80H\x1b7".as_bytes());
+        screen.resize(10, 40);
+        screen.process_bytes(b"\x1b[1;40H\x1b[K\x1b[1;40Hx\x1b8y\r\nz");
+        assert_eq!(screen.size(), (10, 40));
+
+        // The same with the cursor that the alternate screen saves.
+        let mut screen = TerminalScreen::new(24, 80);
+        screen.process_bytes(b"\x1b[24;80H\x1b[?1049h");
+        screen.resize(5, 10);
+        screen.process_bytes(b"\x1b[?1049lx\r\ny");
+
+        let start = std::time::Instant::now();
+        for count in ["@", "L", "M", "P", "S", "T", "X"] {
+            screen.process_bytes(format!("\x1b[65535{count}x").as_bytes());
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
