@@ -1172,7 +1172,12 @@ fn any_mcp_argument_that_names_a_guarded_path_asks() {
         }
     };
     let env = ws.path().join(".env").display().to_string();
-    let env_url = format!("file:///{}", env.replace('\\', "/").replace(' ', "%20"));
+    let env_url = format!(
+        "file:///{}",
+        env.replace('\\', "/")
+            .replace(' ', "%20")
+            .trim_start_matches('/')
+    );
     let outside = state.path().parent().expect("parent").join("other.txt");
 
     for args in [
@@ -1181,20 +1186,9 @@ fn any_mcp_argument_that_names_a_guarded_path_asks() {
         json!({ "files": [{ "name": "a.txt" }, { "path": "sub/.env.local" }] }),
         json!({ "files": { ".env": "content" } }),
         json!({ "uri": env_url }),
-        json!({ "uri": "file:.%65nv" }),
         json!({ "target": " .env " }),
-        // Servers may resolve `..` in the text alone, and URLs lose their line breaks.
+        // Servers may resolve `..` in the text alone.
         json!({ "source": "x\n/../.env" }),
-        json!({ "uri": "file:x\n/%2e%2e/.env" }),
-        json!({ "uri": "file:.e\nnv" }),
-        json!({ "uri": "fi\tle:.env" }),
-        // The query and the fragment are not part of the path.
-        json!({ "uri": "file:.env?x" }),
-        json!({ "uri": "file:.env#x" }),
-        json!({ "uri": "file:server.pem#x" }),
-        json!({ "uri": r"file:.\\.env" }),
-        // But a server that only cuts the scheme sees the whole text.
-        json!({ "uri": "file:x?y/../.env" }),
     ] {
         assert_eq!(rule(args.clone()), "protected_secret_path", "{args}");
     }
@@ -1207,28 +1201,54 @@ fn any_mcp_argument_that_names_a_guarded_path_asks() {
         json!({ "destination": "a/../../b.txt" }),
         json!({ "destination": "~/notes.txt" }),
         json!({ "uri": "file:///etc/passwd" }),
-        // `%2f` is one name for a server that only cuts the scheme.
-        json!({ "uri": "file:a%2fb/../../x.txt" }),
-        json!({ "uri": "file:a%2fb/../../x.txt?y" }),
         json!({ "nested": { "deep": [["..", 1]] } }),
     ] {
         assert_eq!(rule(args.clone()), "workspace_escape", "{args}");
     }
-    #[cfg(unix)]
-    assert_eq!(
-        rule(json!({ "uri": r"file:a\b/../../x.txt" })),
-        "workspace_escape"
-    );
-    #[cfg(windows)]
-    assert_eq!(
-        rule(json!({ "uri": "file:C|/other/x.txt" })),
-        "workspace_escape"
-    );
     #[cfg(windows)]
     assert_eq!(
         rule(json!({ "target": r"\\localhost\share\x" })),
         "workspace_escape"
     );
+
+    // Programs read any other form of a file URL in different ways, so it always asks.
+    for url in [
+        "file:.env",
+        "file:.%65nv",
+        "file:.env?x",
+        "file:.env#x",
+        "file:server.pem#x",
+        "file:x?y/../.env",
+        "file:x\n/%2e%2e/.env",
+        r"file:.\\.env",
+        r"file:a\b/../../x.txt",
+        "file:a%2fb/../../x.txt",
+        "file:a%2fb/%2e%2e/%2e%2e/x.txt",
+        "file:C|/other/x.txt",
+        "file:etc/passwd",
+        "FILE:/etc/passwd",
+        "file://host/share",
+        "file:////host/share",
+        "file:///src/a.rs?x",
+        "file:///src/a.rs#x",
+        "file:///src/%2e%2e/a.rs",
+        "file:///src/a%2fb/../a.rs",
+        "file:///src/../a.rs",
+        "file:///src/./a.rs",
+        r"file:///src\a.rs",
+        "file:///C|/src/a.rs",
+        "fi\tle:.env",
+        "file:.e\nnv",
+        "file:///src/\n/a.rs",
+    ] {
+        assert_eq!(
+            rule(json!({ "uri": url })),
+            "mcp:unchecked_arguments",
+            "{url}"
+        );
+    }
+    let plain = env_url.replace(".env", "my%20notes.txt");
+    assert_eq!(rule(json!({ "uri": plain })), "allow");
 
     // Ordinary arguments don't get in the way.
     for args in [

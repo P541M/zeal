@@ -44,7 +44,7 @@
 | Supervised | Asks; "Allow session" counts |
 | Auto-Workspace and YOLO | Asks, unless allowed for the session or listed in the user's `mcp_allowlist`. That list never applies to `project-` servers |
 
-- Hints such as `readOnlyHint` are untrusted: they can only make a rule stricter (§5). Every text argument is checked as a path, whatever its name; if there are too many or a very long one, the call asks. An argument called `command` does not turn the call into a shell command, so the shell allowlist never applies.
+- Hints such as `readOnlyHint` are untrusted: they can only make a rule stricter (§5). Every text argument is checked as a path, whatever its name; if there are too many, a very long one, or a `file:` URL that is not plain, the call asks. An argument called `command` does not turn the call into a shell command, so the shell allowlist never applies.
 - Hooks see these calls like any other. Calls run one after another. Every call marks the context as tainted before it runs.
 - **Results** are text only (32,000 characters, then a visible cut); other content becomes a one-line note. The values of the server's secrets are removed, then `redact_secrets` runs. The same applies to errors and `stderr`, which goes only to status messages.
 - **External backends** do not get MCP tools from Zeal. They use their own configuration, as today.

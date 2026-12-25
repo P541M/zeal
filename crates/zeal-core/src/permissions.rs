@@ -635,10 +635,7 @@ impl PermissionBroker {
         // Only the server knows which arguments are paths, so every text is checked as one.
         let Some(named) = named_paths(&req.raw_args_json, canonical_ws) else {
             return BrokerVerdict::Ask {
-                summary: format!(
-                    "{} with arguments that are too large to check",
-                    req.tool_name
-                ),
+                summary: format!("{} with an argument that can't be checked", req.tool_name),
                 detail: redact_secrets(&req.raw_args_json),
                 rule_matched: "mcp:unchecked_arguments".to_string(),
             };
@@ -928,63 +925,45 @@ fn push_named_path(text: &str, workspace_root: &Path, paths: &mut Vec<PathBuf>) 
     let is_file_url = url
         .get(..5)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
+    if is_file_url {
+        let Some(path) = plain_file_url_path(text) else {
+            return false;
+        };
+        push_resolved_path(paths, &path, workspace_root);
+        return paths.len() <= MAX_NAMED_PATHS;
+    }
     // Text of several lines is content, not a path. It is a path after all if `..` removes
     // the line break, as in `x\n/../.env`.
-    let is_content = !is_file_url
-        && text.contains('\n')
-        && !text.split(['/', '\\']).any(|part| part.trim() == "..");
+    let is_content =
+        text.contains('\n') && !text.split(['/', '\\']).any(|part| part.trim() == "..");
     if text.is_empty() || is_content {
         return true;
     }
     if text.len() > MAX_NAMED_PATH_LEN {
         return false;
     }
-    if is_file_url {
-        // A server may parse the URL, or only cut the scheme. That changes where query,
-        // fragment, `%2f`, and `\` belong, so each reading is checked.
-        let whole = &url[5..];
-        let end = whole.find(['?', '#']).unwrap_or(whole.len());
-        for rest in [&whole[..end], whole] {
-            for rest in [percent_decode(rest), rest.to_string()] {
-                push_resolved_path(paths, &file_url_path(&rest), workspace_root);
-                let slashes = rest.replace('\\', "/");
-                push_resolved_path(paths, &file_url_path(&slashes), workspace_root);
-            }
-        }
-    } else {
-        push_resolved_path(paths, text, workspace_root);
-    }
+    push_resolved_path(paths, text, workspace_root);
     paths.len() <= MAX_NAMED_PATHS
 }
 
-/// Path of a `file:` URL, given what follows the scheme.
-fn file_url_path(rest: &str) -> String {
-    let path = rest.trim_start_matches('/');
-    let bytes = path.as_bytes();
-    // `C|` is an old way to write `C:`.
-    let has_drive =
-        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && matches!(bytes[1], b':' | b'|');
-    match rest.len() - path.len() {
-        _ if cfg!(windows) && has_drive => path.replacen('|', ":", 1),
-        // No slash: relative. Two: a host follows.
-        0 | 2 => rest.to_string(),
-        _ => format!("/{path}"),
+/// Path of a `file:///` URL that every program reads in the same way. `None` for all others:
+/// some servers parse a URL and some only cut the scheme, which can lead to another file.
+fn plain_file_url_path(url: &str) -> Option<String> {
+    let path = url.get(8..).filter(|_| {
+        url.get(..8)
+            .is_some_and(|start| start.eq_ignore_ascii_case("file:///"))
+    })?;
+    let path = path.replace("%20", " ");
+    let is_plain = path.len() <= MAX_NAMED_PATH_LEN
+        && !path.starts_with('/')
+        && !path.contains(['?', '#', '%', '\\', '|'])
+        && !path.contains(char::is_control)
+        && !path.split('/').any(|part| part == "." || part == "..");
+    if !is_plain {
+        return None;
     }
-}
-
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        let hex = (bytes[at] == b'%')
-            .then(|| text.get(at + 1..at + 3))
-            .flatten()
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        out.push(hex.unwrap_or(bytes[at]));
-        at += if hex.is_some() { 3 } else { 1 };
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    let has_drive = cfg!(windows) && path.as_bytes().get(1) == Some(&b':');
+    Some(if has_drive { path } else { format!("/{path}") })
 }
 
 /// Whether `path` names a share or device of Windows instead of a local drive.
