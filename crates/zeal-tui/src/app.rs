@@ -1113,6 +1113,9 @@ impl TuiApp {
                 ));
                 self.diff_review.set_review(review);
             }
+            ServerEvent::SessionSearchResults { .. }
+            | ServerEvent::MentionSuggestions { .. }
+            | ServerEvent::WorkspaceInfo { .. } => {}
         }
     }
 

@@ -9,7 +9,7 @@ pub use redact::{StreamRedactor, redact_secrets};
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// Kind of client connecting to `zeal-daemon`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +134,37 @@ pub struct SessionSummary {
     #[serde(default)]
     pub acp_agent: Option<String>,
     pub created_at: i64,
+}
+
+/// Full-text search match returned by `SearchSessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSearchMatch {
+    pub session_id: String,
+    pub title: String,
+    pub workspace_root: String,
+    pub snippet: String,
+    pub created_at: i64,
+}
+
+/// Category of an autocomplete suggestion returned by `ResolveMentionQuery`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MentionSuggestionKind {
+    File,
+    Folder,
+    Symbol,
+    Git,
+    Plugin,
+    Builtin,
+}
+
+/// One autocomplete item returned by `ResolveMentionQuery`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MentionSuggestion {
+    pub kind: MentionSuggestionKind,
+    pub label: String,
+    pub detail: String,
+    pub insert_text: String,
 }
 
 /// Identifies a workspace in trust commands, either through one of its sessions
@@ -800,6 +831,23 @@ pub enum ClientCommand {
         session_id: String,
         review_id: String,
     },
+    /// Searches persisted sessions by title and secret-redacted message text via FTS5.
+    SearchSessions {
+        query: String,
+        #[serde(default)]
+        limit: u32,
+    },
+    /// Resolves fuzzy `@` mention suggestions for `session_id`'s workspace.
+    ResolveMentionQuery {
+        session_id: String,
+        query: String,
+        #[serde(default)]
+        limit: u32,
+    },
+    /// Queries hostname and Git branch metadata for a workspace directory.
+    GetWorkspaceInfo {
+        workspace_root: String,
+    },
 }
 
 impl ClientCommand {
@@ -1055,6 +1103,20 @@ pub enum ServerEvent {
     CrossReviewCompleted {
         review: CrossReviewSummary,
     },
+    SessionSearchResults {
+        query: String,
+        matches: Vec<SessionSearchMatch>,
+    },
+    MentionSuggestions {
+        query: String,
+        items: Vec<MentionSuggestion>,
+    },
+    WorkspaceInfo {
+        workspace_root: String,
+        hostname: String,
+        git_branch: Option<String>,
+        is_git_repo: bool,
+    },
 }
 
 #[cfg(test)]
@@ -1063,7 +1125,7 @@ mod tests {
 
     #[test]
     fn protocol_version_is_nonzero() {
-        assert_eq!(PROTOCOL_VERSION, 9);
+        assert_eq!(PROTOCOL_VERSION, 10);
     }
 
     #[test]

@@ -2473,6 +2473,12 @@ impl CoreEngine {
                 self.handle_address_review_findings(session_id, review_id)
                     .await
             }
+
+            ClientCommand::SearchSessions { .. }
+            | ClientCommand::ResolveMentionQuery { .. }
+            | ClientCommand::GetWorkspaceInfo { .. } => Ok(CommandOutcome::Rejected {
+                reason: "not yet implemented".to_string(),
+            }),
         }
     }
 
