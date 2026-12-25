@@ -20,6 +20,8 @@ tracing.workspace = true
 uuid.workspace = true
 zeal-agents.workspace = true
 zeal-llm.workspace = true
+zeal-mcp.workspace = true
+zeal-plugins.workspace = true
 zeal-protocol.workspace = true
 zeal-tools.workspace = true
 zeal-workspace.workspace = true
@@ -34,7 +36,7 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [lints]
 workspace = true

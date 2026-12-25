@@ -36,8 +36,9 @@ fn redact_private_key_blocks(input: &str) -> String {
             result.push_str("[REDACTED]");
             rest = "";
         } else {
-            result.push_str("-----BEGIN ");
-            rest = &rest[start + "-----BEGIN ".len()..];
+            // No private key follows, so no later marker needs a look either.
+            result.push_str(after_begin);
+            rest = "";
         }
     }
 

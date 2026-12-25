@@ -388,6 +388,12 @@ async fn native_agent_loads_skill_on_demand_and_enforces_max_steps() {
     ]);
 
     let store = Arc::new(EventStore::open(&state.path().join("zeal.db")).expect("db"));
+    // Skills of a repository are loaded only once the user trusts it.
+    let root = ws.path().to_string_lossy().into_owned();
+    let review = zeal_core::WorkspaceTrust::evaluate(&store, &root);
+    assert!(review.state.is_restricted());
+    let sha = review.bundle_sha256.expect("hash");
+    zeal_core::WorkspaceTrust::grant(&store, &root, &sha).expect("trust");
     let mut reg = BackendRegistry::new();
     reg.register(Arc::new(NativeAgentBackend::with_provider_override(
         Arc::clone(&store),
@@ -776,6 +782,8 @@ async fn native_agent_merges_consecutive_user_messages_and_aborts_sequential_bat
             protected_globs: Vec::new(),
             turn_seq: u2.seq,
             allow_auto_compact: true,
+            external_tools: None,
+            attachments: Vec::new(),
         },
         ev_tx,
         on_perm,

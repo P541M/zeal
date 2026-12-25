@@ -7,6 +7,8 @@ members = [
     "crates/zeal-tools",
     "crates/zeal-workspace",
     "crates/zeal-agents",
+    "crates/zeal-mcp",
+    "crates/zeal-plugins",
     "crates/zeal-core",
     "crates/zeal-daemon",
     "crates/zeal-tui",
@@ -27,6 +29,8 @@ zeal-llm = { path = "crates/zeal-llm" }
 zeal-tools = { path = "crates/zeal-tools" }
 zeal-workspace = { path = "crates/zeal-workspace" }
 zeal-agents = { path = "crates/zeal-agents" }
+zeal-mcp = { path = "crates/zeal-mcp" }
+zeal-plugins = { path = "crates/zeal-plugins" }
 zeal-core = { path = "crates/zeal-core" }
 zeal-daemon = { path = "crates/zeal-daemon" }
 zeal-tui = { path = "crates/zeal-tui" }

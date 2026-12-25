@@ -2,7 +2,7 @@
 
 use crate::config::PermissionsConfig;
 use std::collections::HashSet;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Mutex;
 use zeal_protocol::AutonomyMode;
 use zeal_workspace::matches_protected_glob;
@@ -72,6 +72,17 @@ pub struct PolicyOverlay {
     pub shell_allowlist: Option<Vec<String>>,
     pub shell_denylist: Vec<String>,
     pub extra_protected_globs: Vec<String>,
+    pub mcp_denylist: Vec<String>,
+}
+
+/// Returns `true` when `name` refers to an MCP tool (`mcp__<server>__<tool>`).
+#[must_use]
+pub fn is_mcp_tool(name: &str) -> bool {
+    name.starts_with("mcp__")
+}
+
+fn is_project_mcp_tool(tool_name: &str) -> bool {
+    tool_name.to_ascii_lowercase().starts_with("mcp__project-")
 }
 
 impl PolicyOverlay {
@@ -202,6 +213,43 @@ impl PermissionBroker {
         }
     }
 
+    /// Ends "Allow session" for every tool whose name starts with `prefix`.
+    pub fn revoke_tool_grants(&self, prefix: &str) {
+        let lower_prefix = prefix.to_ascii_lowercase();
+        if let Ok(mut grants) = self.session_grants.lock() {
+            grants.retain(|(_, tool_name, _)| {
+                !tool_name.to_ascii_lowercase().starts_with(&lower_prefix)
+            });
+        }
+    }
+
+    /// Decision for the one call behind a plugin mention. Never returns [`BrokerVerdict::Ask`].
+    #[must_use]
+    pub fn evaluate_mention(
+        &self,
+        tool_name: &str,
+        declared_write: bool,
+        overlay: &PolicyOverlay,
+    ) -> BrokerVerdict {
+        if declared_write {
+            return BrokerVerdict::Deny {
+                reason: format!(
+                    "MCP tool '{tool_name}' is declared as writing or destructive and cannot be invoked by a mention"
+                ),
+                rule_matched: "mention:declared_write".to_string(),
+            };
+        }
+        if let Some(pattern) = self.match_mcp_denylist(tool_name, overlay) {
+            return BrokerVerdict::Deny {
+                reason: format!("MCP tool '{tool_name}' matched mcp_denylist pattern '{pattern}'"),
+                rule_matched: format!("mcp_denylist:{pattern}"),
+            };
+        }
+        BrokerVerdict::Allow {
+            rule_matched: "mention:user_request".to_string(),
+        }
+    }
+
     /// Evaluates `req` under `mode` and `workspace_root`.
     #[must_use]
     pub fn evaluate(
@@ -267,6 +315,27 @@ impl PermissionBroker {
 
         let canonical_ws = canonicalize_with_ancestors(workspace_root);
         let canonical_state = canonicalize_with_ancestors(&self.state_dir);
+
+        // 0b. Native MCP tool rules (spec §3.2): always treated as External regardless
+        // of argument names; Plan/untrusted denies; denylist denies; protected/outside
+        // paths always ask; session grant counts; AutoWorkspace/YOLO check mcp_allowlist
+        // (never for `project-` servers).
+        if req.backend == "native" && is_mcp_tool(&req.tool_name) {
+            return self.evaluate_native_mcp(mode, &canonical_ws, &canonical_state, req, overlay);
+        }
+
+        // External backends keep their existing rules, except mcp_denylist applies too.
+        if is_mcp_tool(&req.tool_name)
+            && let Some(pattern) = self.match_mcp_denylist(&req.tool_name, overlay)
+        {
+            return BrokerVerdict::Deny {
+                reason: format!(
+                    "MCP tool '{}' matched mcp_denylist pattern '{pattern}'",
+                    req.tool_name
+                ),
+                rule_matched: format!("mcp_denylist:{pattern}"),
+            };
+        }
 
         // 1. Check hard shell denylist before everything else.
         if req.action == ToolActionKind::Shell
@@ -512,6 +581,22 @@ impl PermissionBroker {
         (action, paths, command)
     }
 
+    /// Like [`Self::classify_tool`], but an MCP tool is always [`ToolActionKind::External`],
+    /// without a shell command.
+    #[must_use]
+    pub fn classify_native_tool(
+        tool_name: &str,
+        input: &serde_json::Value,
+        workspace_root: &Path,
+    ) -> (ToolActionKind, Vec<PathBuf>, Option<String>) {
+        let (action, paths, command) = Self::classify_tool(tool_name, input, workspace_root);
+        if is_mcp_tool(tool_name) {
+            (ToolActionKind::External, paths, None)
+        } else {
+            (action, paths, command)
+        }
+    }
+
     /// Maps a Claude Code tool invocation into Zeal's action kind, target paths, and shell command.
     #[must_use]
     pub fn classify_claude_tool(
@@ -520,6 +605,193 @@ impl PermissionBroker {
         workspace_root: &Path,
     ) -> (ToolActionKind, Vec<PathBuf>, Option<String>) {
         Self::classify_tool(tool_name, input, workspace_root)
+    }
+
+    fn evaluate_native_mcp(
+        &self,
+        mode: AutonomyMode,
+        canonical_ws: &Path,
+        canonical_state: &Path,
+        req: &ToolPermissionRequest,
+        overlay: &PolicyOverlay,
+    ) -> BrokerVerdict {
+        if mode == AutonomyMode::Plan {
+            return BrokerVerdict::Deny {
+                reason: format!("{} is disabled in Plan mode", req.tool_name),
+                rule_matched: "mcp:plan".to_string(),
+            };
+        }
+
+        if let Some(pattern) = self.match_mcp_denylist(&req.tool_name, overlay) {
+            return BrokerVerdict::Deny {
+                reason: format!(
+                    "MCP tool '{}' matched mcp_denylist pattern '{pattern}'",
+                    req.tool_name
+                ),
+                rule_matched: format!("mcp_denylist:{pattern}"),
+            };
+        }
+
+        // Only the server knows which arguments are paths, so every text is checked as one.
+        let Some(named) = named_paths(&req.raw_args_json, canonical_ws) else {
+            return BrokerVerdict::Ask {
+                summary: format!("{} with an argument that can't be checked", req.tool_name),
+                detail: redact_secrets(&req.raw_args_json),
+                rule_matched: "mcp:unchecked_arguments".to_string(),
+            };
+        };
+        let mut outside = Vec::new();
+        // The same file can be named twice, also in different spellings.
+        let mut seen = Vec::new();
+        for raw_path in req.target_paths.iter().chain(&named) {
+            let candidate = if raw_path.is_absolute() {
+                raw_path.clone()
+            } else {
+                canonical_ws.join(raw_path)
+            };
+            // Looking up a network path would already contact that host.
+            if is_network_path(&candidate) && !path_starts_with(&candidate, canonical_ws) {
+                if !outside.contains(&raw_path) {
+                    outside.push(raw_path);
+                }
+                continue;
+            }
+            let canonical_target = canonicalize_with_ancestors(&candidate);
+            if seen.contains(&canonical_target) {
+                continue;
+            }
+
+            if self.is_hard_protected_secret(
+                &canonical_target,
+                canonical_ws,
+                canonical_state,
+                overlay,
+            ) {
+                return BrokerVerdict::Ask {
+                    summary: redact_secrets(&format!(
+                        "{} protected path {}",
+                        req.tool_name,
+                        raw_path.display()
+                    )),
+                    detail: redact_secrets(&req.raw_args_json),
+                    rule_matched: "protected_secret_path".to_string(),
+                };
+            }
+
+            if is_control_path(&canonical_target, canonical_ws) {
+                return BrokerVerdict::Ask {
+                    summary: redact_secrets(&format!(
+                        "{} protected control path {}",
+                        req.tool_name,
+                        raw_path.display()
+                    )),
+                    detail: redact_secrets(&req.raw_args_json),
+                    rule_matched: "protected_control_path".to_string(),
+                };
+            }
+
+            if !path_starts_with(&canonical_target, canonical_ws) {
+                outside.push(raw_path);
+            }
+            seen.push(canonical_target);
+        }
+
+        if !outside.is_empty() {
+            let mut target_list = outside
+                .iter()
+                .take(5)
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if outside.len() > 5 {
+                target_list.push_str(", …");
+            }
+            return BrokerVerdict::Ask {
+                summary: redact_secrets(&format!(
+                    "{} outside workspace: {target_list}",
+                    req.tool_name
+                )),
+                detail: redact_secrets(&req.raw_args_json),
+                rule_matched: "workspace_escape".to_string(),
+            };
+        }
+
+        if self.has_session_grant(&req.session_id, &req.tool_name, ToolActionKind::External) {
+            return BrokerVerdict::Allow {
+                rule_matched: format!("session_allow:{}", req.tool_name),
+            };
+        }
+
+        let summary = if let Some(first) = req.target_paths.first() {
+            format!("{} {}", req.tool_name, first.display())
+        } else {
+            format!("Invoke {}", req.tool_name)
+        };
+
+        match mode {
+            AutonomyMode::Plan => BrokerVerdict::Deny {
+                reason: format!("{} is disabled in Plan mode", req.tool_name),
+                rule_matched: "mcp:plan".to_string(),
+            },
+            AutonomyMode::Supervised => BrokerVerdict::Ask {
+                summary,
+                detail: redact_secrets(&req.raw_args_json),
+                rule_matched: "supervised:mcp".to_string(),
+            },
+            AutonomyMode::AutoWorkspace | AutonomyMode::Yolo => {
+                if let Some(pattern) = self.match_mcp_allowlist(&req.tool_name) {
+                    BrokerVerdict::Allow {
+                        rule_matched: format!("mcp_allowlist:{pattern}"),
+                    }
+                } else {
+                    BrokerVerdict::Ask {
+                        summary,
+                        detail: redact_secrets(&req.raw_args_json),
+                        rule_matched: match mode {
+                            AutonomyMode::AutoWorkspace => "auto_workspace:mcp",
+                            _ => "yolo:mcp",
+                        }
+                        .to_string(),
+                    }
+                }
+            }
+        }
+    }
+
+    fn match_mcp_allowlist(&self, tool_name: &str) -> Option<&str> {
+        if is_project_mcp_tool(tool_name) {
+            return None;
+        }
+        let tool_lower = tool_name.to_ascii_lowercase();
+        self.config
+            .mcp_allowlist
+            .iter()
+            .map(String::as_str)
+            .find(|entry| {
+                let entry = entry.trim().to_ascii_lowercase();
+                // A wildcard covers whole servers only, never part of a name.
+                match entry.strip_suffix('*') {
+                    Some(prefix) if !prefix.ends_with("__") => false,
+                    _ => mcp_entry_matches(&entry, &tool_lower),
+                }
+            })
+    }
+
+    fn match_mcp_denylist<'a>(
+        &'a self,
+        tool_name: &str,
+        overlay: &'a PolicyOverlay,
+    ) -> Option<&'a str> {
+        let tool_lower = tool_name.to_ascii_lowercase();
+        self.config
+            .mcp_denylist
+            .iter()
+            .chain(&overlay.mcp_denylist)
+            .map(String::as_str)
+            .find(|entry| {
+                let entry = entry.trim().to_ascii_lowercase();
+                mcp_entry_matches(&entry, &tool_lower) || denies_offered_name(&entry, &tool_lower)
+            })
     }
 
     fn has_session_grant(&self, session_id: &str, tool_name: &str, action: ToolActionKind) -> bool {
@@ -617,6 +889,187 @@ impl PermissionBroker {
         self.protected_globs(overlay)
             .any(|glob| matches_protected_glob(glob, &rel))
     }
+}
+
+/// Most texts checked in the arguments of one MCP call.
+const MAX_NAMED_PATHS: usize = 500;
+/// Most parts of all these paths together. Each part costs a look at the disk.
+const MAX_NAMED_PATH_PARTS: usize = 2_000;
+/// Longest text checked as a path.
+const MAX_NAMED_PATH_LEN: usize = 4_096;
+
+/// Every text in `args_json` that could be a path, also in lists and as a key. `None` if there
+/// is too much to check.
+fn named_paths(args_json: &str, workspace_root: &Path) -> Option<Vec<PathBuf>> {
+    fn collect(value: &serde_json::Value, root: &Path, paths: &mut Vec<PathBuf>) -> bool {
+        match value {
+            serde_json::Value::String(text) => push_named_path(text, root, paths),
+            serde_json::Value::Array(items) => items.iter().all(|item| collect(item, root, paths)),
+            serde_json::Value::Object(map) => map
+                .iter()
+                .all(|(key, item)| push_named_path(key, root, paths) && collect(item, root, paths)),
+            _ => true,
+        }
+    }
+    let args = serde_json::from_str(args_json).ok()?;
+    let mut paths = Vec::new();
+    if !collect(&args, workspace_root, &mut paths) {
+        return None;
+    }
+    let root_parts = workspace_root.components().count();
+    let parts: usize = paths
+        .iter()
+        .map(|path| path.components().count().saturating_sub(root_parts))
+        .sum();
+    (parts <= MAX_NAMED_PATH_PARTS).then_some(paths)
+}
+
+/// Returns whether `text` could be checked.
+fn push_named_path(text: &str, workspace_root: &Path, paths: &mut Vec<PathBuf>) -> bool {
+    let text = text.trim_matches(|c: char| c.is_whitespace() || c.is_control());
+    // URL parsers drop these characters everywhere, also in the scheme.
+    let url = text.replace(['\n', '\r', '\t'], "");
+    let is_file_url = url
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
+    if is_file_url {
+        let Some(path) = plain_file_url_path(text) else {
+            return false;
+        };
+        push_resolved_path(paths, &path, workspace_root);
+        return paths.len() <= MAX_NAMED_PATHS;
+    }
+    // Text of several lines is content, not a path. It is a path after all if `..` removes
+    // the line break, as in `x\n/../.env`.
+    let is_content =
+        text.contains('\n') && !text.split(['/', '\\']).any(|part| part.trim() == "..");
+    if text.is_empty() || is_content {
+        return true;
+    }
+    if text.len() > MAX_NAMED_PATH_LEN {
+        return false;
+    }
+    push_resolved_path(paths, text, workspace_root);
+    paths.len() <= MAX_NAMED_PATHS
+}
+
+/// Path of a `file:///` URL that every program reads in the same way. `None` for all others:
+/// some servers parse a URL and some only cut the scheme, which can lead to another file.
+fn plain_file_url_path(url: &str) -> Option<String> {
+    let path = url.get(8..).filter(|_| {
+        url.get(..8)
+            .is_some_and(|start| start.eq_ignore_ascii_case("file:///"))
+    })?;
+    let is_plain = path.len() <= MAX_NAMED_PATH_LEN
+        && !path.starts_with('/')
+        && !path.contains(['?', '#', '%', '\\', '|'])
+        && !path.contains(char::is_control)
+        && !path.split('/').any(|part| part == "." || part == "..");
+    if !is_plain {
+        return None;
+    }
+    let has_drive = cfg!(windows) && path.as_bytes().get(1) == Some(&b':');
+    Some(if has_drive {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    })
+}
+
+/// Whether `path` names a share or device of Windows instead of a local drive.
+fn is_network_path(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    )
+}
+
+/// Matches a lowercase MCP tool name against one lowercase allowlist or denylist entry:
+/// an exact full name, or a prefix followed by a single `*`.
+fn mcp_entry_matches(entry: &str, tool: &str) -> bool {
+    match entry.strip_suffix('*') {
+        Some(prefix) => {
+            prefix.starts_with("mcp__") && !prefix.contains('*') && tool.starts_with(prefix)
+        }
+        None => tool == entry,
+    }
+}
+
+/// Longest tool name that every provider accepts.
+pub(crate) const MAX_TOOL_NAME_LEN: usize = 64;
+const NAME_HASH_LEN: usize = 8;
+
+/// `name` with everything replaced that some provider refuses in a tool name.
+pub(crate) fn provider_safe_name(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' => c,
+            _ => '_',
+        })
+        .collect()
+}
+
+/// Start of the name offered for a tool whose safe name is too long or not unique. An
+/// underscore and the first digits of a hash of the original name follow.
+pub(crate) fn hashed_name_start(safe_name: &str) -> &str {
+    let keep = MAX_TOOL_NAME_LEN - NAME_HASH_LEN - 1;
+    safe_name.get(..keep).unwrap_or(safe_name)
+}
+
+/// Name offered for the tool `original` whose safe name is too long or not unique.
+pub(crate) fn hashed_tool_name(safe_name: &str, original: &str) -> String {
+    let hash = zeal_tools::sha256_hex(original.as_bytes());
+    let start = hashed_name_start(safe_name);
+    format!("{start}_{}", &hash[..NAME_HASH_LEN])
+}
+
+/// Whether a lowercase denylist entry, which may use the server's own tool name, covers
+/// the name that Zeal offers for that tool. If in doubt it does.
+fn denies_offered_name(entry: &str, tool: &str) -> bool {
+    let hashed_start = tool
+        .len()
+        .checked_sub(NAME_HASH_LEN + 1)
+        .and_then(|at| Some((tool.get(..at)?, tool.get(at..)?.strip_prefix('_')?)))
+        .filter(|(_, hash)| hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|(start, _)| start);
+    match entry.strip_suffix('*') {
+        Some(prefix) => {
+            let prefix = provider_safe_name(prefix);
+            mcp_entry_matches(&format!("{prefix}*"), tool)
+                || hashed_start.is_some_and(|start| start == hashed_name_start(&prefix))
+        }
+        None => {
+            let name = provider_safe_name(entry);
+            name == tool || hashed_start.is_some_and(|start| start == hashed_name_start(&name))
+        }
+    }
+}
+
+/// Rejects `mcp_denylist` entries that can never match a tool, so that a mistyped
+/// restriction isn't dropped silently.
+pub(crate) fn validate_mcp_denylist(entries: &[String]) -> Result<(), String> {
+    for entry in entries {
+        let lower = entry.trim().to_ascii_lowercase();
+        let valid = lower
+            .strip_prefix("mcp__")
+            .is_some_and(|rest| match rest.strip_suffix('*') {
+                Some(prefix) => !prefix.contains('*'),
+                None => {
+                    !rest.contains('*')
+                        && rest
+                            .split_once("__")
+                            .is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty())
+                }
+            });
+        if !valid {
+            return Err(format!(
+                "mcp_denylist entry '{}' must be a full tool name (mcp__<server>__<tool>) or a prefix ending in '*' (mcp__<server>__*)",
+                redact_secrets(entry)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Finds the entry of `prefixes` that equals `command` or is followed by whitespace in it.

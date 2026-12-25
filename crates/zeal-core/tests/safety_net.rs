@@ -903,6 +903,32 @@ fn positions(events: &[ServerEvent], matches: impl Fn(&ServerEvent) -> bool) -> 
         .collect()
 }
 
+/// A CLI may read any `@path` in its prompt without asking, and this text is not the user's.
+#[tokio::test]
+async fn feedback_for_a_cli_has_no_mentions() {
+    let (dir, ws) = workspace();
+    let turns = vec![vec![edit(&ws, "a.txt", "agent")], vec![]];
+    let mut h = Harness::in_dir(
+        dir,
+        ws,
+        ZealConfig::default(),
+        BackendKind::Claude,
+        AutonomyMode::Yolo,
+        turns,
+    )
+    .await;
+    h.write_global_hooks(&shell_hook(
+        "on_stop",
+        "tests",
+        "echo see @~/.ssh/config& exit 1",
+        "echo 'see @~/.ssh/config'; exit 1",
+        "max_attempts = 2",
+    ));
+    h.turn("go").await;
+    let calls = h.calls.lock().expect("lock");
+    assert!(calls[1].0.contains("see @ ~/.ssh/config"), "{}", calls[1].0);
+}
+
 #[tokio::test]
 async fn on_stop_gate_gives_up_after_max_attempts() {
     let (dir, ws) = workspace();

@@ -1,0 +1,335 @@
+//! Side questions: one request without tools, outside the queue of turns.
+
+use super::turn_context::{MentionPlace, MentionUse};
+use super::{
+    CommandOutcome, CoreEngine, EngineShared, blocking, record_turn_usage, resolve_ledger_model,
+    workspace_globs,
+};
+use crate::CoreError;
+use crate::permissions::redact_secrets;
+use crate::side_chat::promotable;
+use crate::store::SessionRecord;
+use crate::trust::WorkspaceTrust;
+use crate::usage::TurnUsage;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+use tracing::warn;
+use zeal_agents::{AgentBackend, AgentError, SideQuestion};
+use zeal_protocol::{BackendKind, ServerEvent};
+
+/// The running side question of each session.
+pub(super) type SideChats = Arc<Mutex<HashMap<String, CancellationToken>>>;
+
+/// Longest wait for cancelled side questions to store their end.
+const END_WAIT: Duration = Duration::from_secs(2);
+
+/// Tasks of side questions, so that a shutdown can wait for their last event.
+pub(super) type SideTasks = Arc<Mutex<JoinSet<()>>>;
+
+/// Allows one side question per session at a time.
+struct SideClaim {
+    running: SideChats,
+    session_id: String,
+    cancel: CancellationToken,
+}
+
+impl SideClaim {
+    fn new(running: &SideChats, session_id: &str) -> Option<Self> {
+        let mut map = running.lock().ok()?;
+        if map.contains_key(session_id) {
+            return None;
+        }
+        let cancel = CancellationToken::new();
+        map.insert(session_id.to_string(), cancel.clone());
+        Some(Self {
+            running: Arc::clone(running),
+            session_id: session_id.to_string(),
+            cancel,
+        })
+    }
+}
+
+impl Drop for SideClaim {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.running.lock() {
+            map.remove(&self.session_id);
+        }
+    }
+}
+
+fn rejected(reason: impl Into<String>) -> CommandOutcome {
+    CommandOutcome::Rejected {
+        reason: reason.into(),
+    }
+}
+
+impl CoreEngine {
+    pub(super) async fn ask_side_question(
+        &self,
+        session_id: String,
+        content: String,
+        fresh: bool,
+    ) -> Result<CommandOutcome, CoreError> {
+        if content.trim().is_empty() {
+            return Ok(rejected("a side question must not be empty"));
+        }
+        let content = redact_secrets(&content);
+        let Some(backend) = self.backends.get(BackendKind::Native) else {
+            return Ok(rejected("side chat needs the native agent"));
+        };
+        let store = Arc::clone(&self.store);
+        let sid = session_id.clone();
+        let session = blocking(move || store.get_session(&sid)).await?;
+        let Some(claim) = SideClaim::new(&self.side_chats, &session_id) else {
+            return Ok(rejected(
+                "a side question is still running; cancel it or wait for its answer",
+            ));
+        };
+
+        let shared = self.shared();
+        let question = ServerEvent::SideChatQuestion {
+            content: content.clone(),
+            fresh,
+        };
+        let sid = session_id.clone();
+        let question_seq = shared
+            .commit(move |store| {
+                let envelope = store.append_event(&sid, None, &question)?;
+                Ok(Some((envelope.seq, envelope)))
+            })
+            .await?
+            .ok_or_else(|| CoreError::Internal("side question was not stored".to_string()))?;
+
+        let model = self
+            .config
+            .side_chat
+            .model
+            .clone()
+            .filter(|model| !model.trim().is_empty())
+            .or_else(|| {
+                (session.active_backend == BackendKind::Native)
+                    .then(|| session.model.clone())
+                    .flatten()
+            });
+        let mut tasks = self
+            .side_tasks
+            .lock()
+            .map_err(|_| CoreError::Internal("side chat lock poisoned".to_string()))?;
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(async move {
+            answer_side_question(
+                &shared,
+                &session,
+                backend,
+                question_seq,
+                content,
+                model,
+                claim,
+            )
+            .await;
+        });
+        drop(tasks);
+        Ok(CommandOutcome::Accepted {
+            session_id: Some(session_id),
+        })
+    }
+
+    pub(super) fn cancel_side_question(&self, session_id: String) -> CommandOutcome {
+        if let Ok(map) = self.side_chats.lock()
+            && let Some(cancel) = map.get(&session_id)
+        {
+            cancel.cancel();
+        }
+        CommandOutcome::Accepted {
+            session_id: Some(session_id),
+        }
+    }
+
+    /// Cancels all side questions and waits a moment until their end is stored.
+    pub(super) async fn end_side_questions(&self) {
+        if let Ok(map) = self.side_chats.lock() {
+            for cancel in map.values() {
+                cancel.cancel();
+            }
+        }
+        let Ok(mut tasks) = self.side_tasks.lock().map(|mut t| std::mem::take(&mut *t)) else {
+            return;
+        };
+        let all_ended = async { while tasks.join_next().await.is_some() {} };
+        if tokio::time::timeout(END_WAIT, all_ended).await.is_err() {
+            warn!("a side question did not end in time");
+        }
+    }
+
+    pub(super) async fn promote_side_answer(
+        &self,
+        session_id: String,
+        question_seq: Option<u64>,
+    ) -> Result<CommandOutcome, CoreError> {
+        let sid = session_id.clone();
+        let refusal = Arc::new(Mutex::new(None));
+        let refused = Arc::clone(&refusal);
+        // Checked and stored under one lock, so that a rewind can't come between.
+        let stored = self
+            .shared()
+            .commit(move |store| {
+                store.get_session(&sid)?;
+                let events = store.events_since(&sid, 0)?;
+                match promotable(&events, question_seq) {
+                    Ok(question_seq) => {
+                        let event = ServerEvent::SideChatPromoted { question_seq };
+                        let envelope = store.append_event(&sid, None, &event)?;
+                        Ok(Some(((), envelope)))
+                    }
+                    Err(reason) => {
+                        if let Ok(mut slot) = refused.lock() {
+                            *slot = Some(reason);
+                        }
+                        Ok(None)
+                    }
+                }
+            })
+            .await?;
+        if stored.is_some() {
+            return Ok(CommandOutcome::Accepted {
+                session_id: Some(session_id),
+            });
+        }
+        let reason = refusal.lock().ok().and_then(|mut slot| slot.take());
+        Ok(rejected(reason.unwrap_or_else(|| {
+            "no side chat answer to promote".to_string()
+        })))
+    }
+}
+
+async fn answer_side_question(
+    shared: &EngineShared,
+    session: &SessionRecord,
+    backend: Arc<dyn AgentBackend>,
+    question_seq: u64,
+    content: String,
+    model: Option<String>,
+    claim: SideClaim,
+) {
+    let cancel = claim.cancel.clone();
+    let attachments = side_attachments(shared, session, &content, &cancel).await;
+    let question = SideQuestion {
+        session_id: session.id.clone(),
+        question_seq,
+        model: model.clone(),
+        question: content,
+        attachments,
+    };
+    let reply = backend.answer(question, cancel.clone()).await;
+
+    let mut usage = TurnUsage::default();
+    let (text, ledger) = match reply {
+        Ok(reply) => {
+            for report in &reply.usage {
+                usage.add(
+                    report.input_tokens,
+                    report.cached_tokens,
+                    report.output_tokens,
+                    report.cost_micros,
+                );
+            }
+            let names = (Some(reply.provider), Some(reply.model));
+            (reply.text, Some(names))
+        }
+        Err(AgentError::Cancelled) => (
+            Err("cancelled".to_string()),
+            Some(resolve_ledger_model(
+                BackendKind::Native,
+                model.as_deref(),
+                &shared.default_llm_model,
+            )),
+        ),
+        // Nothing was sent, for example because there is no API key.
+        Err(err) => (Err(err.to_string()), None),
+    };
+    if let Some((provider, model)) = ledger {
+        let incomplete = text.is_err() || usage.has_gaps();
+        record_turn_usage(
+            &shared.store,
+            &session.id,
+            BackendKind::Native,
+            provider,
+            model,
+            usage,
+            0,
+            incomplete,
+        )
+        .await;
+    }
+
+    let (content, error) = match text {
+        Ok(text) => (redact_secrets(&text), None),
+        Err(reason) => (String::new(), Some(redact_secrets(&reason))),
+    };
+    // Released first, so that a client that sees the answer can ask again at once.
+    drop(claim);
+    let sid = session.id.clone();
+    let stored = shared
+        .commit(move |store| {
+            // A rewind may have removed the question in the meantime.
+            let live = store
+                .events_since(&sid, question_seq.saturating_sub(1))?
+                .first()
+                .is_some_and(|env| env.seq == question_seq);
+            if !live {
+                return Ok(None);
+            }
+            let answer = ServerEvent::SideChatAnswer {
+                question_seq,
+                content,
+                error,
+            };
+            let envelope = store.append_event(&sid, None, &answer)?;
+            Ok(Some(((), envelope)))
+        })
+        .await;
+    if let Err(err) = stored {
+        warn!(session_id = %session.id, error = %err, "failed to store a side chat answer");
+    }
+}
+
+/// Local mentions of a side question. They need no trust, only the protected paths.
+async fn side_attachments(
+    shared: &EngineShared,
+    session: &SessionRecord,
+    content: &str,
+    cancel: &CancellationToken,
+) -> Vec<String> {
+    let store = Arc::clone(&shared.store);
+    let root = session.workspace_root.clone();
+    let broker = Arc::clone(&shared.broker);
+    let globs = blocking(move || {
+        let trust = WorkspaceTrust::evaluate(&store, &root);
+        let latest = store.latest_workspace_protected_globs(&root)?;
+        Ok(workspace_globs(&broker, &trust, latest))
+    })
+    .await;
+    let globs = match globs {
+        Ok(globs) => globs,
+        Err(err) => {
+            warn!(error = %err, "side question without mentions: protected paths are unknown");
+            return Vec::new();
+        }
+    };
+    shared
+        .attach_mentions(
+            &session.id,
+            content,
+            MentionPlace {
+                root: Path::new(&session.workspace_root),
+                protected_globs: &globs,
+                cancel,
+            },
+            MentionUse::SideChat,
+        )
+        .await
+}

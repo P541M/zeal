@@ -4,9 +4,9 @@
 use crate::code_intel::{SymbolIndexes, is_excluded};
 use crate::config::{ContextConfig, LlmConfig, MemoryConfig, RepoMapConfig};
 use crate::context::{self, Budget, Conversation, FRAME_RULES, Trust, frame};
-use crate::instructions::ProjectContext;
+use crate::instructions::{ProjectContext, SkillSources};
 use crate::memory::NewMemory;
-use crate::permissions::redact_secrets;
+use crate::permissions::{is_mcp_tool, redact_secrets};
 use crate::pins;
 use crate::store::EventStore;
 use futures_util::future::join_all;
@@ -22,7 +22,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeal_agents::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
-    BackendTurnRequest, ChildPidCallback, PermissionCallback, ToolResultCallback,
+    BackendTurnRequest, ChildPidCallback, ExternalToolSet, PermissionCallback, SideQuestion,
+    SideReply, ToolResultCallback,
 };
 use zeal_llm::{
     AnthropicProvider, ContentBlock, GeminiProvider, LlmError, LlmMessage, LlmProvider, LlmRequest,
@@ -92,6 +93,8 @@ pub struct NativeAgentBackend {
     config_dir: PathBuf,
     secrets: Option<Arc<dyn SecretStore>>,
     provider_override: Option<Arc<dyn LlmProvider>>,
+    /// Skill directories of enabled plugins, with the plugin ID.
+    plugin_skills: Vec<(String, PathBuf)>,
 }
 
 impl NativeAgentBackend {
@@ -113,6 +116,7 @@ impl NativeAgentBackend {
             config_dir,
             secrets: Some(secrets),
             provider_override: None,
+            plugin_skills: Vec::new(),
         }
     }
 
@@ -135,6 +139,7 @@ impl NativeAgentBackend {
             config_dir,
             secrets: None,
             provider_override: Some(provider),
+            plugin_skills: Vec::new(),
         }
     }
 
@@ -150,6 +155,20 @@ impl NativeAgentBackend {
     pub fn with_context(mut self, context: ContextConfig, memory: MemoryConfig) -> Self {
         self.context = context;
         self.memory = memory;
+        self
+    }
+
+    /// Adds the skill directories of enabled plugins, with the plugin ID.
+    #[must_use]
+    pub fn with_plugin_skills(mut self, dirs: Vec<(String, PathBuf)>) -> Self {
+        self.plugin_skills = dirs;
+        self
+    }
+
+    /// Shares a workspace symbol index cache with the core engine.
+    #[must_use]
+    pub(crate) fn with_symbol_indexes(mut self, symbol_indexes: Arc<SymbolIndexes>) -> Self {
+        self.symbol_indexes = symbol_indexes;
         self
     }
 
@@ -211,6 +230,30 @@ impl Drop for CancelOnDrop {
 impl AgentBackend for NativeAgentBackend {
     fn kind(&self) -> BackendKind {
         BackendKind::Native
+    }
+
+    fn answer<'a>(
+        &'a self,
+        question: SideQuestion,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<SideReply, AgentError>> + Send + 'a>> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+            let (provider, _provider_kind, model) =
+                self.resolve_provider(question.model.as_deref())?;
+            let store = Arc::clone(&self.store);
+            let sid = question.session_id.clone();
+            let events = tokio::task::spawn_blocking(move || store.events_since(&sid, 0))
+                .await
+                .map_err(|err| AgentError::Protocol(format!("failed to load history: {err}")))?
+                .map_err(|err| AgentError::Protocol(format!("failed to load history: {err}")))?;
+            if cancel.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+            crate::side_chat::answer(provider, &model, &events, &question, cancel).await
+        })
     }
 
     fn compact<'a>(
@@ -291,8 +334,13 @@ impl AgentBackend for NativeAgentBackend {
             let (provider, provider_kind, model) = self.resolve_provider(req.model.as_deref())?;
             let budget = Budget::new(&self.context, provider_kind, &model, self.config.max_tokens);
 
-            let project_ctx =
-                ProjectContext::discover(&req.workspace_root, &self.config_dir).unwrap_or_default();
+            let project_ctx = ProjectContext::discover_with(&SkillSources {
+                workspace_root: &req.workspace_root,
+                config_dir: &self.config_dir,
+                plugin_dirs: &self.plugin_skills,
+                project_allowed: req.project_config_trusted,
+            })
+            .unwrap_or_default();
             let mut system_prompt = project_ctx.render_system_prompt(&req.workspace_root);
             if self.repo_map.enabled {
                 let map = self.symbol_indexes.repo_map(
@@ -355,8 +403,23 @@ impl AgentBackend for NativeAgentBackend {
                 turn_context_blocks.push(ContentBlock::Text { text: pins_block });
             }
             turn_context_blocks.extend(render_memories(&injected_memories));
+            turn_context_blocks.extend(
+                req.attachments
+                    .iter()
+                    .map(|text| ContentBlock::Text { text: text.clone() }),
+            );
 
-            let tools = native_tool_definitions_for(self.memory.enabled);
+            let mut tools = native_tool_definitions_for(self.memory.enabled);
+            for external in req.external_tools.iter().flat_map(|set| set.definitions()) {
+                // A built-in tool keeps its name.
+                if tools.iter().all(|tool| tool.name != external.name) {
+                    tools.push(ToolDefinition {
+                        name: external.name.clone(),
+                        description: external.description.clone(),
+                        input_schema: external.input_schema.clone(),
+                    });
+                }
+            }
 
             let mut conversation = context::build_conversation(&events, req.turn_seq, &req.prompt);
             inject_turn_context(&mut conversation, &turn_context_blocks);
@@ -583,6 +646,7 @@ impl AgentBackend for NativeAgentBackend {
                             &taint_emitted,
                             &self.symbol_indexes,
                             &req.protected_globs,
+                            req.external_tools.as_ref(),
                             &event_tx,
                             &on_permission,
                             &on_spawn,
@@ -617,6 +681,7 @@ impl AgentBackend for NativeAgentBackend {
                             &taint_emitted,
                             &self.symbol_indexes,
                             &req.protected_globs,
+                            req.external_tools.as_ref(),
                             &event_tx,
                             &on_permission,
                             &on_spawn,
@@ -915,6 +980,7 @@ async fn execute_single_tool(
     taint_emitted: &std::sync::atomic::AtomicBool,
     symbol_indexes: &SymbolIndexes,
     protected_globs: &[String],
+    external_tools: Option<&ExternalToolSet>,
     event_tx: &mpsc::Sender<BackendEvent>,
     on_permission: &PermissionCallback,
     on_spawn: &Option<ChildPidCallback>,
@@ -923,6 +989,17 @@ async fn execute_single_tool(
 ) -> Result<(ContentBlock, bool), AgentError> {
     if cancel.is_cancelled() {
         return Err(AgentError::Cancelled);
+    }
+    // Nothing to decide about a tool that this turn doesn't have.
+    if is_mcp_tool(&tool_name) && external_tool(external_tools, &tool_name).is_none() {
+        return Ok((
+            ContentBlock::ToolResult {
+                tool_use_id: call_id,
+                content: format!("tool '{tool_name}' is not available in this turn"),
+                is_error: true,
+            },
+            false,
+        ));
     }
     let query = BackendPermissionQuery {
         request_id: call_id.clone(),
@@ -989,6 +1066,7 @@ async fn execute_single_tool(
         tainted || call_tainted,
         symbol_indexes,
         protected_globs,
+        external_tools,
         event_tx,
         on_spawn,
         cancel,
@@ -1048,6 +1126,7 @@ async fn run_tool_dispatch(
     tainted: bool,
     symbol_indexes: &SymbolIndexes,
     protected_globs: &[String],
+    external_tools: Option<&ExternalToolSet>,
     event_tx: &mpsc::Sender<BackendEvent>,
     on_spawn: &Option<ChildPidCallback>,
     cancel: &CancellationToken,
@@ -1224,12 +1303,10 @@ async fn run_tool_dispatch(
                     false,
                 );
             };
-            spawn_tool_blocking(move || match project_ctx.load_skill_body(&name) {
-                Ok(Some(body)) => (body, false),
-                Ok(None) => (format!("skill '{name}' not found"), true),
-                Err(e) => (e.to_string(), true),
-            })
-            .await
+            match project_ctx.load_skill_body(&name) {
+                Some(body) => (body.to_string(), false),
+                None => (format!("skill '{name}' not found"), true),
+            }
         }
         "run_shell" => match serde_json::from_value::<RunShellArgs>(input_owned) {
             Ok(args) => {
@@ -1292,9 +1369,23 @@ async fn run_tool_dispatch(
             })
             .await
         }
-        other => (format!("unknown native tool: '{other}'"), true),
+        other => match external_tool(external_tools, other) {
+            Some(tools) => {
+                let result = tools.call(other, input_owned, cancel.clone()).await;
+                (result.content, result.is_error)
+            }
+            None => (format!("unknown native tool: '{other}'"), true),
+        },
     };
     (output, is_error, false)
+}
+
+/// The set of this turn if it has a tool called `name`.
+fn external_tool<'a>(
+    external_tools: Option<&'a ExternalToolSet>,
+    name: &str,
+) -> Option<&'a ExternalToolSet> {
+    external_tools.filter(|set| set.definitions().iter().any(|tool| tool.name == name))
 }
 
 async fn spawn_tool_blocking<F>(f: F) -> (String, bool)

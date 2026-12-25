@@ -12,7 +12,7 @@ use tracing::warn;
 use zeal_tools::ToolError;
 use zeal_tools::lsp::{ServerSpec, WorkspaceServers};
 use zeal_tools::symbols::{Symbol, SymbolIndex, SymbolSearchArgs};
-use zeal_workspace::matches_protected_glob;
+use zeal_workspace::{is_builtin_secret, matches_protected_glob};
 
 const MAX_CACHED_WORKSPACES: usize = 8;
 const MAX_REPO_MAP_CHARS: usize = 20_000;
@@ -24,10 +24,23 @@ const SYMBOL_SEARCH_DEADLINE: Duration = Duration::from_secs(10);
 /// or matches one of `globs`.
 pub(crate) fn is_excluded(rel: &str, globs: &[String]) -> bool {
     let normalized = rel.replace('\\', "/");
-    for seg in normalized.split('/') {
+    let mut cleaned_segments: Vec<String> = Vec::new();
+    for (idx, seg) in normalized.split('/').enumerate() {
         if seg.is_empty() {
             continue;
         }
+        #[cfg(windows)]
+        let is_drive_prefix = idx == 0
+            && seg.len() == 2
+            && seg.as_bytes()[0].is_ascii_alphabetic()
+            && seg.as_bytes()[1] == b':';
+        #[cfg(windows)]
+        if !is_drive_prefix && seg.contains(':') {
+            return true;
+        }
+        #[cfg(not(windows))]
+        let _ = idx;
+
         let lower = seg.to_ascii_lowercase();
         #[cfg(windows)]
         let lower = lower.trim_end_matches(['.', ' ']).to_string();
@@ -40,12 +53,14 @@ pub(crate) fn is_excluded(rel: &str, globs: &[String]) -> bool {
         {
             return true;
         }
+        cleaned_segments.push(lower);
     }
 
-    let rel_lower = normalized.to_ascii_lowercase();
-    globs
-        .iter()
-        .any(|glob| matches_protected_glob(glob, &rel_lower))
+    let rel_lower = cleaned_segments.join("/");
+    is_builtin_secret(&rel_lower)
+        || globs
+            .iter()
+            .any(|glob| matches_protected_glob(glob, &rel_lower))
 }
 
 /// Locks `index`, but gives up at `deadline` if another session keeps it busy.
@@ -195,6 +210,57 @@ impl SymbolIndexes {
             warn!(%err, "symbol_search task failed");
             Err(ToolError::Search(format!(
                 "symbol_search task failed: {err}"
+            )))
+        })
+    }
+
+    /// Refreshes the workspace index and returns up to `max_results` definitions
+    /// whose name matches `name` exactly, ordered by path then line number.
+    pub(crate) async fn exact_symbols(
+        &self,
+        root: &Path,
+        globs: &[String],
+        name: &str,
+        max_results: usize,
+    ) -> Result<Vec<Symbol>, ToolError> {
+        let Some(index) = self.get_or_create(root) else {
+            return Err(ToolError::Search(
+                "symbol index cache lock poisoned".to_string(),
+            ));
+        };
+        let globs = globs.to_vec();
+        let target = name.trim().to_string();
+        if target.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + SYMBOL_SEARCH_DEADLINE;
+            let Some(mut guard) = lock_until(&index, deadline) else {
+                return Err(ToolError::Search(
+                    "the symbol index is busy, try again".to_string(),
+                ));
+            };
+            let _ = guard.refresh(&|rel| is_excluded(rel, &globs), deadline);
+            let mut found = guard.search(
+                &SymbolSearchArgs {
+                    query: target.clone(),
+                    kind: None,
+                    path: None,
+                    max_results: Some(200),
+                },
+                SystemTime::now(),
+            )?;
+            found.retain(|sym| sym.name == target);
+            found.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
+            found.truncate(max_results);
+            Ok(found)
+        })
+        .await
+        .unwrap_or_else(|err| {
+            warn!(%err, "exact_symbols task failed");
+            Err(ToolError::Search(format!(
+                "exact_symbols task failed: {err}"
             )))
         })
     }

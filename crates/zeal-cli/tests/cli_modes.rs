@@ -541,3 +541,36 @@ async fn cli_run_native_backend_against_mock_http_sse_server() {
     assert_eq!(text, "Hello from native!");
     assert!(saw_completed, "expected TurnCompleted in NDJSON");
 }
+
+/// Only refused input: a value that is accepted would reach the real keychain.
+#[test]
+fn set_secret_rejects_an_empty_value_and_never_prints_it() {
+    let dir = TempDir::new().expect("tempdir");
+    let run = |name: &str, input: &str| {
+        let mut child = Command::new(zeal_bin())
+            .args(["auth", "set-secret", name])
+            .env("ZEAL_CONFIG_DIR", dir.path().join("config"))
+            .env("ZEAL_STATE_DIR", dir.path().join("state"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start");
+        std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), input.as_bytes())
+            .expect("write");
+        let output = child.wait_with_output().expect("output");
+        let text = [output.stdout, output.stderr].concat();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    };
+    let (ok, text) = run("github", " \n");
+    assert!(!ok);
+    assert!(text.contains("must not be empty"), "{text}");
+
+    let (ok, text) = run("not a valid name!", "typed-value-4711\n");
+    assert!(!ok);
+    assert!(text.contains("name"), "{text}");
+    assert!(!text.contains("typed-value-4711"), "{text}");
+}

@@ -1924,6 +1924,8 @@ async fn manual_compact_emits_compacted_event_and_usage() {
                 protected_globs: Vec::new(),
                 turn_seq: last_seq + 1,
                 allow_auto_compact: false,
+                external_tools: None,
+                attachments: Vec::new(),
             },
             tx,
             CancellationToken::new(),

@@ -214,6 +214,11 @@ enum AuthAction {
         #[arg(value_enum)]
         provider: ProviderArg,
     },
+    /// Store a secret for MCP servers and plugins in the OS Keychain (reads piped stdin or
+    /// prompts). Configuration refers to it as `secret:<name>`.
+    SetSecret { name: String },
+    /// Remove a stored secret for MCP servers and plugins from the OS Keychain.
+    ClearSecret { name: String },
 }
 
 fn init_tracing(level: &str) {
@@ -245,6 +250,7 @@ fn build_engine(paths: &ZealPaths, config: ZealConfig) -> Result<Arc<CoreEngine>
     }
     codex_config.extra_args = config.codex.extra_args.clone();
     let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::new());
+    let engine_secrets = Arc::clone(&secrets);
     let registry = BackendRegistry::default_all(
         Arc::clone(&store),
         &config,
@@ -262,7 +268,8 @@ fn build_engine(paths: &ZealPaths, config: ZealConfig) -> Result<Arc<CoreEngine>
     )
     .with_safety_net()
     .with_code_intel()
-    .with_global_hooks(paths.config_dir.clone());
+    .with_global_hooks(paths.config_dir.clone())
+    .with_extensions(paths.config_dir.clone(), engine_secrets);
     Ok(Arc::new(engine))
 }
 
@@ -304,6 +311,35 @@ fn read_hidden_line() -> Result<String> {
     }
 }
 
+/// Reads a secret from piped stdin, or from a hidden prompt in a terminal.
+fn read_secret(what: &str, name: &str) -> Result<SecretString> {
+    let raw = if std::io::stdin().is_terminal() {
+        eprint!("Enter {what} for {name} (hidden): ");
+        std::io::stderr().flush()?;
+        let entered = read_hidden_line()?;
+        eprintln!();
+        entered
+    } else {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .with_context(|| format!("failed to read {what} from stdin"))?;
+        buf
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("{what} must not be empty");
+    }
+    Ok(SecretString::new(trimmed.to_string()))
+}
+
+fn check_secret_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("a secret name must not be empty or contain spaces");
+    }
+    Ok(())
+}
+
 fn run_auth(action: AuthAction) -> Result<()> {
     let store = KeyringSecretStore::new();
     match action {
@@ -329,24 +365,7 @@ fn run_auth(action: AuthAction) -> Result<()> {
         }
         AuthAction::SetKey { provider } => {
             let kind: LlmProviderKind = provider.into();
-            let raw = if std::io::stdin().is_terminal() {
-                eprint!("Enter API key for {} (hidden): ", kind.as_str());
-                std::io::stderr().flush()?;
-                let entered = read_hidden_line()?;
-                eprintln!();
-                entered
-            } else {
-                let mut buf = String::new();
-                std::io::stdin()
-                    .read_to_string(&mut buf)
-                    .context("failed to read API key from stdin")?;
-                buf
-            };
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                bail!("API key must not be empty");
-            }
-            let secret = SecretString::new(trimmed.to_string());
+            let secret = read_secret("API key", kind.as_str())?;
             store
                 .set_api_key(kind, &secret)
                 .context("failed to store API key in OS Keychain")?;
@@ -361,17 +380,39 @@ fn run_auth(action: AuthAction) -> Result<()> {
             println!("{}: cleared from OS Keychain", kind.as_str());
             Ok(())
         }
+        AuthAction::SetSecret { name } => {
+            check_secret_name(&name)?;
+            let secret = read_secret("secret", &name)?;
+            store
+                .set_named(&name, &secret)
+                .context("failed to store the secret in OS Keychain")?;
+            println!("{name}: saved to OS Keychain");
+            Ok(())
+        }
+        AuthAction::ClearSecret { name } => {
+            check_secret_name(&name)?;
+            store
+                .delete_named(&name)
+                .context("failed to delete the secret from OS Keychain")?;
+            println!("{name}: cleared from OS Keychain");
+            Ok(())
+        }
     }
 }
+
+/// The engine of `--no-daemon`, kept so that its MCP servers are stopped at the end.
+type LocalEngine = std::sync::OnceLock<Arc<CoreEngine>>;
 
 async fn connect_client(
     paths: &ZealPaths,
     config: ZealConfig,
     no_daemon: bool,
     client_kind: ClientKind,
+    local: &LocalEngine,
 ) -> Result<ClientConnection> {
     if no_daemon {
         let engine = build_engine(paths, config)?;
+        let _ = local.set(Arc::clone(&engine));
         let client = InProcessClient::connect(engine).await?;
         Ok(ClientConnection::InProcess(client))
     } else {
@@ -1310,6 +1351,20 @@ async fn main() -> Result<()> {
     let config = ZealConfig::load_or_default(&paths.config_file)?;
     init_tracing(&config.logging.level);
 
+    let local = LocalEngine::new();
+    let result = run_command(cli, paths, config, &local).await;
+    if let Some(engine) = local.get() {
+        engine.shutdown().await;
+    }
+    result
+}
+
+async fn run_command(
+    cli: Cli,
+    paths: ZealPaths,
+    config: ZealConfig,
+    local: &LocalEngine,
+) -> Result<()> {
     let backend = cli.backend.map(Into::into);
     let autonomy_mode = cli.mode.map(Into::into);
 
@@ -1318,7 +1373,8 @@ async fn main() -> Result<()> {
         Some(Commands::Run { json, prompt }) => {
             let combined_prompt = read_prompt(prompt)?;
             let workspace_root = current_workspace_root()?;
-            let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Cli).await?;
+            let conn =
+                connect_client(&paths, config, cli.no_daemon, ClientKind::Cli, local).await?;
             run_headless(
                 conn,
                 SessionTarget {
@@ -1336,7 +1392,8 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Send { message }) => {
             let workspace_root = current_workspace_root()?;
-            let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Cli).await?;
+            let conn =
+                connect_client(&paths, config, cli.no_daemon, ClientKind::Cli, local).await?;
             run_send(
                 conn,
                 SessionTarget {
@@ -1356,12 +1413,14 @@ async fn main() -> Result<()> {
                 // Only the daemon can tell whether an agent started this process (D18).
                 bail!("`zeal trust grant` needs the daemon; run it without --no-daemon");
             }
-            let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Cli).await?;
+            let conn =
+                connect_client(&paths, config, cli.no_daemon, ClientKind::Cli, local).await?;
             run_trust(conn, action).await
         }
         Some(Commands::Auth { action }) => run_auth(action),
         Some(Commands::AcpServe) => {
-            let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Cli).await?;
+            let conn =
+                connect_client(&paths, config, cli.no_daemon, ClientKind::Cli, local).await?;
             let handler =
                 ZealAcpHandler::spawn(conn, backend, cli.model, cli.acp_agent, autonomy_mode);
             let stdin = tokio::io::BufReader::new(tokio::io::stdin());
@@ -1372,16 +1431,19 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Commands::Worktree { action }) => {
-            let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Cli).await?;
+            let conn =
+                connect_client(&paths, config, cli.no_daemon, ClientKind::Cli, local).await?;
             run_worktree_cmd(conn, cli.session, action).await
         }
         Some(Commands::Usage { days }) => {
-            let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Cli).await?;
+            let conn =
+                connect_client(&paths, config, cli.no_daemon, ClientKind::Cli, local).await?;
             run_usage(conn, cli.session, days).await
         }
         None => {
             let workspace_root = current_workspace_root()?;
-            let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Tui).await?;
+            let conn =
+                connect_client(&paths, config, cli.no_daemon, ClientKind::Tui, local).await?;
             run_tui(
                 conn,
                 TuiLaunchOptions {

@@ -2904,6 +2904,8 @@ dependencies = [
  "windows-sys 0.59.0",
  "zeal-agents",
  "zeal-llm",
+ "zeal-mcp",
+ "zeal-plugins",
  "zeal-protocol",
  "zeal-tools",
  "zeal-workspace",
@@ -2914,6 +2916,7 @@ name = "zeal-daemon"
 version = "0.1.0"
 dependencies = [
  "rand 0.8.8",
+ "serde_json",
  "subtle",
  "tempfile",
  "thiserror 2.0.24",
@@ -2923,6 +2926,8 @@ dependencies = [
  "uuid",
  "windows-sys 0.59.0",
  "zeal-core",
+ "zeal-llm",
+ "zeal-mcp",
  "zeal-protocol",
 ]
 
@@ -2940,6 +2945,39 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "zeal-protocol",
+]
+
+[[package]]
+name = "zeal-mcp"
+version = "0.1.0"
+dependencies = [
+ "eventsource-stream",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "url",
+ "zeal-process",
+ "zeal-protocol",
+]
+
+[[package]]
+name = "zeal-plugins"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "toml",
+ "zeal-mcp",
  "zeal-protocol",
 ]
 

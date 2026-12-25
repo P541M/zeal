@@ -9,7 +9,7 @@ pub use redact::{StreamRedactor, redact_secrets};
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Kind of client connecting to `zeal-daemon`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,6 +364,81 @@ pub struct UsageRow {
     pub cost_micros: Option<u64>,
 }
 
+/// Summary of one context attachment resolved for a prompt or side question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachedItem {
+    pub label: String,
+    pub bytes: u64,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
+/// Scope where an MCP server, plugin, or skill is defined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionScope {
+    Global,
+    Plugin,
+    Project,
+}
+
+/// Runtime lifecycle state of a configured MCP server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpServerState {
+    Stopped,
+    Starting,
+    Ready,
+    Failed,
+    Untrusted,
+    Disabled,
+}
+
+/// Non-secret metadata describing a configured MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerInfo {
+    pub name: String,
+    pub scope: ExtensionScope,
+    /// Program name or host only; never arguments or credentials.
+    pub target: String,
+    pub state: McpServerState,
+    pub tools: Vec<String>,
+    pub variables: Vec<String>,
+    pub detail: Option<String>,
+}
+
+/// Metadata describing a built-in or user-installed plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginInfo {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub mentions: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Activation state of a discovered `SKILL.md` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillState {
+    Active,
+    Shadowed,
+    Untrusted,
+    Invalid,
+}
+
+/// Metadata describing a discovered skill.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillInfo {
+    pub name: String,
+    pub description: String,
+    pub scope: ExtensionScope,
+    pub path: String,
+    pub bytes: u64,
+    pub state: SkillState,
+    pub detail: Option<String>,
+}
+
 /// Commands sent from a client (TUI, GUI, CLI, or test harness) to `zeal-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -496,6 +571,37 @@ pub enum ClientCommand {
         session_id: Option<String>,
         days: u32,
     },
+    /// Like `SendMessage`, but resolves `@` mentions typed by a human UI caller.
+    SendPrompt {
+        session_id: String,
+        content: String,
+    },
+    /// Sends a one-shot side chat question without touching the main context.
+    SendSideChatMessage {
+        session_id: String,
+        content: String,
+        #[serde(default)]
+        fresh: bool,
+    },
+    /// Promotes a side chat exchange into the next main turn as data.
+    PromoteSideChatToMain {
+        session_id: String,
+        #[serde(default)]
+        question_seq: Option<u64>,
+    },
+    /// Cancels an in-flight side chat question for `session_id`.
+    CancelSideChat {
+        session_id: String,
+    },
+    /// Lists MCP servers, plugins, and skills visible to `session_id`.
+    ListExtensions {
+        session_id: String,
+    },
+    /// Restarts a configured MCP server for `session_id`'s workspace.
+    RestartMcpServer {
+        session_id: String,
+        server: String,
+    },
 }
 
 impl ClientCommand {
@@ -520,6 +626,10 @@ impl ClientCommand {
                 | Self::SaveMemory { .. }
                 | Self::ApproveMemory { .. }
                 | Self::DeleteMemory { .. }
+                | Self::SendPrompt { .. }
+                | Self::SendSideChatMessage { .. }
+                | Self::PromoteSideChatToMain { .. }
+                | Self::RestartMcpServer { .. }
         )
     }
 }
@@ -696,6 +806,30 @@ pub enum ServerEvent {
         days: u32,
         rows: Vec<UsageRow>,
     },
+    ContextAttached {
+        items: Vec<AttachedItem>,
+    },
+    ExtensionNotice {
+        source: String,
+        message: String,
+    },
+    SideChatQuestion {
+        content: String,
+        fresh: bool,
+    },
+    SideChatAnswer {
+        question_seq: u64,
+        content: String,
+        error: Option<String>,
+    },
+    SideChatPromoted {
+        question_seq: u64,
+    },
+    ExtensionList {
+        servers: Vec<McpServerInfo>,
+        plugins: Vec<PluginInfo>,
+        skills: Vec<SkillInfo>,
+    },
 }
 
 #[cfg(test)]
@@ -704,7 +838,7 @@ mod tests {
 
     #[test]
     fn protocol_version_is_nonzero() {
-        assert_eq!(PROTOCOL_VERSION, 6);
+        assert_eq!(PROTOCOL_VERSION, 7);
     }
 
     #[test]

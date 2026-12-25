@@ -6,13 +6,16 @@ pub(crate) mod code_intel;
 pub mod config;
 pub mod context;
 pub mod engine;
+pub mod extensions;
 pub mod hooks;
 pub mod instructions;
 pub mod memory;
+pub mod mentions;
 pub mod native_agent;
 pub mod paths;
 pub mod permissions;
 pub mod pins;
+pub mod side_chat;
 pub mod store;
 pub mod transport;
 pub mod trust;
@@ -24,8 +27,8 @@ use thiserror::Error;
 pub use acl::{restrict_path_to_owner, write_owner_only_file};
 pub use config::{
     AcpAgentEntry, AcpSettings, CheckpointConfig, CodexSettings, ContextConfig, DaemonConfig,
-    LlmConfig, LoggingConfig, LspConfig, LspServerConfig, MemoryConfig, PermissionsConfig,
-    RepoMapConfig, ZealConfig,
+    LlmConfig, LoggingConfig, LspConfig, LspServerConfig, McpConfig, MemoryConfig,
+    PermissionsConfig, PluginSettings, RepoMapConfig, SideChatConfig, ZealConfig,
 };
 pub use engine::{BackendRegistry, CommandOutcome, CoreEngine};
 pub use hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
@@ -48,11 +51,11 @@ pub use zeal_protocol::PROTOCOL_VERSION;
 #[derive(Debug, Error)]
 pub enum CoreError {
     /// Failed to parse a TOML configuration file.
-    #[error("failed to parse config file '{}': {source}", path.display())]
+    #[error("failed to parse config file '{}': {reason}", path.display())]
     ConfigParse {
         path: PathBuf,
-        #[source]
-        source: Box<toml::de::Error>,
+        /// Line and cause, without text from the file, which can hold a token.
+        reason: String,
     },
 
     /// Filesystem or other I/O error.

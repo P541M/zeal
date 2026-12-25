@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use zeal_mcp::{McpServerConfig, Origin, ValueRef};
 use zeal_protocol::AutonomyMode;
 
 /// Default daemon idle shutdown timeout in seconds (5 minutes).
@@ -57,6 +58,11 @@ pub struct PermissionsConfig {
     /// Additional protected path globs (filename or relative path suffix patterns)
     /// that must never be auto-approved.
     pub extra_protected_globs: Vec<String>,
+    /// MCP tool patterns auto-allowed in `AutoWorkspace` and `Yolo` modes (never applies
+    /// to `project-` servers).
+    pub mcp_allowlist: Vec<String>,
+    /// MCP tool patterns always denied across all modes and mentions.
+    pub mcp_denylist: Vec<String>,
 }
 
 impl Default for PermissionsConfig {
@@ -78,6 +84,8 @@ impl Default for PermissionsConfig {
                 "git reset --hard".to_string(),
             ],
             extra_protected_globs: Vec::new(),
+            mcp_allowlist: Vec::new(),
+            mcp_denylist: Vec::new(),
         }
     }
 }
@@ -316,6 +324,31 @@ pub(crate) fn validate_lsp_server(name: &str, cfg: &LspServerConfig) -> Result<(
     Ok(())
 }
 
+/// Global MCP server configuration (`[mcp]`, global config only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    /// Named global MCP server definitions under `[mcp.servers.<name>]`.
+    pub servers: BTreeMap<String, McpServerConfig>,
+}
+
+/// Per-plugin override settings under `[plugins.<id>]` (global config only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginSettings {
+    pub enabled: bool,
+    pub url: Option<String>,
+    pub bearer_from: Option<ValueRef>,
+}
+
+/// Side chat configuration (`[side_chat]`, global config only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SideChatConfig {
+    /// Optional model override for side chat questions.
+    pub model: Option<String>,
+}
+
 /// Top-level Zeal configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -331,6 +364,9 @@ pub struct ZealConfig {
     pub lsp: LspConfig,
     pub context: ContextConfig,
     pub memory: MemoryConfig,
+    pub mcp: McpConfig,
+    pub plugins: BTreeMap<String, PluginSettings>,
+    pub side_chat: SideChatConfig,
 }
 
 impl ZealConfig {
@@ -348,12 +384,28 @@ impl ZealConfig {
             }
         };
 
-        let cfg: Self = toml::from_str(&raw).map_err(|source| CoreError::ConfigParse {
+        let cfg: Self = toml::from_str(&raw).map_err(|err| CoreError::ConfigParse {
             path: path.to_path_buf(),
-            source: Box::new(source),
+            reason: zeal_mcp::config::describe_toml_error(&raw, err.message(), err.span()),
         })?;
         for (name, server) in &cfg.lsp.servers {
             if let Err(reason) = validate_lsp_server(name, server) {
+                return Err(CoreError::InvalidData(format!(
+                    "{}: {reason}",
+                    path.display()
+                )));
+            }
+        }
+        if let Err(reason) =
+            crate::permissions::validate_mcp_denylist(&cfg.permissions.mcp_denylist)
+        {
+            return Err(CoreError::InvalidData(format!(
+                "{}: [permissions] {reason}",
+                path.display()
+            )));
+        }
+        for (name, server) in &cfg.mcp.servers {
+            if let Err(reason) = zeal_mcp::config::validate(name, server, Origin::Global) {
                 return Err(CoreError::InvalidData(format!(
                     "{}: {reason}",
                     path.display()
