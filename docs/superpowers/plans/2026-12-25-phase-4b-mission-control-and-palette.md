@@ -189,27 +189,27 @@ git commit -m "feat(gui): add Left/Right Mission Control panel state models for 
   - `pub struct TerminalCell { pub ch: String, pub fg: TermColor, pub bg: TermColor, pub bold: bool }`
   - `pub struct TerminalScreen`: `new(rows: u16, cols: u16)`, `process_bytes(&mut self, bytes: &[u8])`, `resize(&mut self, rows: u16, cols: u16)`, `visible_lines(&self) -> Vec<String>`, `cursor_position(&self) -> (u16, u16)`, `exited(&self) -> Option<i32>`
 
-- [ ] **Step 1: Write failing VT100 terminal screen tests**
+- [x] **Step 1: Write failing VT100 terminal screen tests**
 
 In `crates/zeal-gui/src/terminal_model.rs`, write tests:
 - `vt100_screen_renders_ansi_colors_cursor_moves_and_split_utf8`: feeds ANSI colored output, `\r\n`, split escape sequences (`"\x1b["` followed by `"32mOK\x1b[0m"`), and multi-byte UTF-8 across chunks; asserts `visible_lines()` contains `"OK"` with accurate cursor position.
 - `vt100_screen_resizes_safely_without_panic`: tests resizing down to `(5, 20)` and back up to `(40, 120)`.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-gui terminal_model`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `crates/zeal-gui/src/terminal_model.rs`**
+- [x] **Step 3: Implement `crates/zeal-gui/src/terminal_model.rs`**
 
 - Wrap `vt100::Parser::new(rows, cols, 1000)` cleanly, wiring `ServerEvent::TerminalOutput` and `ServerEvent::TerminalExited` into `GuiState`.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add Cargo.toml Cargo.lock crates/zeal-gui
