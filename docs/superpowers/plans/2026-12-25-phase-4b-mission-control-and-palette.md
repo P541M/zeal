@@ -274,20 +274,20 @@ git commit -m "feat(gui): add keyboard-first Ctrl/Cmd+K Command Palette fuzzy ma
 - Produces:
   - Full 3-pane GPUI layout: collapsible `LeftPane` + centered `Chat`/`Launchpad` + collapsible tabbed `RightPane` (`Side Chat`, `Diffs`, `Files`, `Checkpoints`, `Terminal`) + `CommandPaletteModal` overlay (`Ctrl/Cmd+K`) + Focus Mode (`both panes collapsed`).
 
-- [ ] **Step 1: Write failing Focus Mode & palette action dispatch tests**
+- [x] **Step 1: Write failing Focus Mode & palette action dispatch tests**
 
 In `crates/zeal-gui/tests/mission_control_state.rs`, add `focus_mode_and_palette_actions_toggle_panes_and_tabs` verifying toggling Focus Mode collapses both panes and palette actions switch Right Pane tabs and emit corresponding `ClientCommand`s.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-gui --test mission_control_state`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `left_pane.rs`, `right_pane.rs`, `palette_modal.rs` and wire into root GPUI view**
+- [x] **Step 3: Implement `left_pane.rs`, `right_pane.rs`, `palette_modal.rs` and wire into root GPUI view**
 
 - Wire `Ctrl+K` / `Cmd+K` to open Command Palette, `[◧]` / `[◨]` titlebar buttons to toggle panes, and every Right Pane action (`Promote to Main`, `Merge Selected Hunks`, `Cross-Review`, `Address Findings`, `Attach @file:L1-L2`, `Rewind`, Terminal keypresses & resize) through `GuiBridge::send`.
 
-- [ ] **Step 4: Run full workspace verification**
+- [x] **Step 4: Run full workspace verification**
 
 Run:
 ```powershell
@@ -297,7 +297,7 @@ cargo test --workspace
 ```
 Expected: All tests pass, 0 clippy warnings, formatting clean.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-gui
@@ -308,7 +308,7 @@ git commit -m "feat(gui): render 3-pane Mission Control, embedded terminal, Focu
 
 ## Phase 4B Exit Checklist
 
-- [ ] Slide-in Left Pane displays workspaces, threads, active tasks/subagents, and live Provider/ACP health & cooldown badges.
-- [ ] Slide-in Right Pane tabs work end-to-end over `zeal-protocol`: Side Chat, Diffs & Worktrees (with inline cross-review findings + selective hunk merge), Files (protected-path-safe + `@file:L1-L2`), Checkpoints (rewind/undo), and Embedded PTY Terminal (`vt100` + privileged daemon PTY).
-- [ ] Collapsing both panes enters Focus Mode; `Ctrl/Cmd+K` opens the fuzzy Command Palette.
-- [ ] All workspace checks (`fmt`, `clippy -D warnings`, `test`) pass cleanly on Windows CI.
+- [x] Slide-in Left Pane displays workspaces, threads, active tasks/subagents, and live Provider/ACP health & cooldown badges.
+- [x] Slide-in Right Pane tabs work end-to-end over `zeal-protocol`: Side Chat, Diffs & Worktrees (with inline cross-review findings + selective hunk merge), Files (protected-path-safe + `@file:L1-L2`), Checkpoints (rewind/undo), and Embedded PTY Terminal (`vt100` + privileged daemon PTY).
+- [x] Collapsing both panes enters Focus Mode; `Ctrl/Cmd+K` opens the fuzzy Command Palette.
+- [x] All workspace checks (`fmt`, `clippy -D warnings`, `test`) pass cleanly on Windows CI.
