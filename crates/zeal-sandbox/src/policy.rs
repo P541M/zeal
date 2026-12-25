@@ -232,15 +232,63 @@ pub fn build_env_os(
     env
 }
 
-/// Splits the denied paths into those that contain the workspace and the others. The first
-/// kind is hidden before the workspace is made visible again, the second kind after it.
-fn split_denied_paths(policy: &SandboxPolicy) -> (Vec<&Path>, Vec<&Path>) {
-    policy
-        .denied_read_paths
-        .iter()
-        .map(PathBuf::as_path)
-        .filter(|path| !path.as_os_str().is_empty())
-        .partition(|path| policy.workspace_root.starts_with(path))
+/// What a sandboxed process may do below a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Denied,
+    ReadOnly,
+    Writable,
+}
+
+struct PathRule<'a> {
+    path: &'a Path,
+    access: Access,
+}
+
+/// Rules for the paths of `policy`, in the order in which they must be applied: a deeper
+/// path comes later and wins, so a path can be opened again inside a denied one, and hidden
+/// inside a writable one. For the same path, the workspace and the temporary directory win
+/// over a denied path.
+///
+/// Other writable roots never open a denied path again: they come from the user's settings
+/// or are shared between sessions.
+fn path_rules(policy: &SandboxPolicy) -> Vec<PathRule<'_>> {
+    fn present(paths: &[PathBuf]) -> impl Iterator<Item = &Path> {
+        paths
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|path| !path.as_os_str().is_empty())
+    }
+    let rule = |path, access| PathRule { path, access };
+    let extra: &[PathBuf] = if policy.mode == SandboxMode::WorkspaceWrite {
+        &policy.extra_writable_roots
+    } else {
+        &[]
+    };
+    let workspace = if policy.mode == SandboxMode::WorkspaceWrite {
+        Access::Writable
+    } else {
+        Access::ReadOnly
+    };
+
+    let mut rules: Vec<PathRule<'_>> = present(&policy.denied_read_paths)
+        .map(|path| rule(path, Access::Denied))
+        .collect();
+    rules.extend(
+        present(&policy.always_writable_roots)
+            .chain(present(extra))
+            .filter(|root| !present(&policy.denied_read_paths).any(|path| root.starts_with(path)))
+            .map(|path| rule(path, Access::Writable)),
+    );
+    rules.extend(
+        present(std::slice::from_ref(&policy.workspace_root)).map(|path| rule(path, workspace)),
+    );
+    rules.extend(
+        present(std::slice::from_ref(&policy.temp_dir)).map(|path| rule(path, Access::Writable)),
+    );
+    // Stable, so the order above decides between rules for equally deep paths.
+    rules.sort_by_key(|rule| rule.path.components().count());
+    rules
 }
 
 /// Generates a macOS Seatbelt (`sandbox-exec -p`) profile scoping writes to the
@@ -248,76 +296,80 @@ fn split_denied_paths(policy: &SandboxPolicy) -> (Vec<&Path>, Vec<&Path>) {
 /// secret read paths, and optionally denying network access.
 #[must_use]
 pub fn build_seatbelt_profile(policy: &SandboxPolicy) -> String {
+    let subpath = |verb: &str, operation: &str, path: &Path| {
+        format!(
+            "({verb} {operation} (subpath \"{}\"))",
+            escape_seatbelt_path(path)
+        )
+    };
+    let literal = |verb: &str, operation: &str, path: &Path| {
+        format!(
+            "({verb} {operation} (literal \"{}\"))",
+            escape_seatbelt_path(path)
+        )
+    };
+
+    // The last matching rule applies.
     let mut lines = vec![
         "(version 1)".to_string(),
         "(allow default)".to_string(),
         "(deny file-write*)".to_string(),
+        "(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/ptmx\"))"
+            .to_string(),
     ];
 
-    let mut write_rules = Vec::new();
-    if policy.mode == SandboxMode::WorkspaceWrite && !policy.workspace_root.as_os_str().is_empty() {
-        write_rules.push(format!(
-            "(subpath \"{}\")",
-            escape_seatbelt_path(&policy.workspace_root)
-        ));
-    }
-    if !policy.temp_dir.as_os_str().is_empty() {
-        write_rules.push(format!(
-            "(subpath \"{}\")",
-            escape_seatbelt_path(&policy.temp_dir)
-        ));
-    }
-    for root in &policy.always_writable_roots {
-        if !root.as_os_str().is_empty() {
-            write_rules.push(format!("(subpath \"{}\")", escape_seatbelt_path(root)));
+    let rules = path_rules(policy);
+    for (index, rule) in rules.iter().enumerate() {
+        let around = |access| {
+            rules[..index]
+                .iter()
+                .any(|outer| outer.access == access && rule.path.starts_with(outer.path))
+        };
+        if rule.access == Access::Denied {
+            lines.push(subpath("deny", "file-read*", rule.path));
+            lines.push(subpath("deny", "file-write*", rule.path));
+            continue;
         }
-    }
-    if policy.mode == SandboxMode::WorkspaceWrite {
-        for extra in &policy.extra_writable_roots {
-            if !extra.as_os_str().is_empty() {
-                write_rules.push(format!("(subpath \"{}\")", escape_seatbelt_path(extra)));
+        if around(Access::Denied) {
+            lines.push(subpath("allow", "file-read*", rule.path));
+            // Finding the path needs the attributes of the folders above it, not their content.
+            for parent in rule.path.ancestors().skip(1) {
+                if rules[..index]
+                    .iter()
+                    .any(|outer| outer.access == Access::Denied && parent.starts_with(outer.path))
+                {
+                    lines.push(literal("allow", "file-read-metadata", parent));
+                }
             }
         }
+        if rule.access == Access::Writable {
+            lines.push(subpath("allow", "file-write*", rule.path));
+        } else if around(Access::Writable) {
+            lines.push(subpath("deny", "file-write*", rule.path));
+        }
     }
-    write_rules.push("(literal \"/dev/null\")".to_string());
-    write_rules.push("(literal \"/dev/tty\")".to_string());
-    write_rules.push("(literal \"/dev/ptmx\")".to_string());
-    lines.push(format!("(allow file-write* {})", write_rules.join(" ")));
 
-    // The last matching rule applies.
-    let deny_read = |path: &Path| {
-        format!(
-            "(deny file-read* (subpath \"{}\"))",
-            escape_seatbelt_path(path)
-        )
-    };
-    let deny_write = |path: &Path| {
-        format!(
-            "(deny file-write* (subpath \"{}\"))",
-            escape_seatbelt_path(path)
-        )
-    };
-    let (around_workspace, others) = split_denied_paths(policy);
-    if !around_workspace.is_empty() {
-        lines.extend(around_workspace.iter().map(|path| deny_read(path)));
-        lines.push(format!(
-            "(allow file-read* (subpath \"{}\"))",
-            escape_seatbelt_path(&policy.workspace_root)
-        ));
-        // Finding the workspace needs the attributes of the folders above it, not their content.
-        for parent in policy.workspace_root.ancestors().skip(1) {
-            if around_workspace.iter().any(|path| parent.starts_with(path)) {
-                lines.push(format!(
-                    "(allow file-read-metadata (literal \"{}\"))",
-                    escape_seatbelt_path(parent)
-                ));
-            }
+    // These rules name paths, so a folder must not be moved away or replaced by a link while
+    // rules depend on its place. A file may be, because programs save files by replacing them.
+    let mut pinned: Vec<&Path> = Vec::new();
+    for rule in &rules {
+        if rule.access == Access::Writable && !rule.path.is_file() {
+            pinned.push(rule.path);
         }
+        let inside_writable = |path: &Path| {
+            rules
+                .iter()
+                .any(|outer| outer.access == Access::Writable && path.starts_with(outer.path))
+        };
+        pinned.extend(rule.path.ancestors().skip(1).filter(|p| inside_writable(p)));
     }
-    for path in others {
-        lines.push(deny_read(path));
-        lines.push(deny_write(path));
-    }
+    pinned.sort_unstable();
+    pinned.dedup();
+    lines.extend(
+        pinned
+            .into_iter()
+            .map(|path| literal("deny", "file-write-unlink", path)),
+    );
 
     if !policy.allow_network {
         lines.push("(deny network*)".to_string());
@@ -337,61 +389,28 @@ fn escape_seatbelt_path(path: &Path) -> String {
 /// the network namespace.
 #[must_use]
 pub fn build_bwrap_args(policy: &SandboxPolicy, program: &str, args: &[String]) -> Vec<String> {
-    let mut out = vec![
-        "--die-with-parent".to_string(),
-        "--ro-bind".to_string(),
-        "/".to_string(),
-        "/".to_string(),
-        "--dev".to_string(),
-        "/dev".to_string(),
-        "--proc".to_string(),
-        "/proc".to_string(),
-    ];
+    let mut out: Vec<String> = [
+        "--die-with-parent",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+    ]
+    .map(str::to_string)
+    .into();
 
-    let (around_workspace, others) = split_denied_paths(policy);
-    let hide = |path: &Path| ["--tmpfs".to_string(), path.to_string_lossy().into_owned()];
-    out.extend(around_workspace.into_iter().flat_map(hide));
-
-    if !policy.workspace_root.as_os_str().is_empty() {
-        let ws = policy.workspace_root.to_string_lossy().into_owned();
-        let flag = if policy.mode == SandboxMode::WorkspaceWrite {
-            "--bind"
-        } else {
-            "--ro-bind"
-        };
-        out.push(flag.to_string());
-        out.push(ws.clone());
-        out.push(ws);
-    }
-
-    if !policy.temp_dir.as_os_str().is_empty() {
-        let tmp = policy.temp_dir.to_string_lossy().into_owned();
-        out.push("--bind".to_string());
-        out.push(tmp.clone());
-        out.push(tmp);
-    }
-
-    for root in &policy.always_writable_roots {
-        if !root.as_os_str().is_empty() {
-            let p = root.to_string_lossy().into_owned();
-            out.push("--bind".to_string());
-            out.push(p.clone());
-            out.push(p);
+    // Later mounts cover earlier ones.
+    for rule in path_rules(policy) {
+        let path = rule.path.to_string_lossy().into_owned();
+        match rule.access {
+            Access::Denied => out.extend(["--tmpfs".to_string(), path]),
+            Access::ReadOnly => out.extend(["--ro-bind".to_string(), path.clone(), path]),
+            Access::Writable => out.extend(["--bind".to_string(), path.clone(), path]),
         }
     }
-
-    if policy.mode == SandboxMode::WorkspaceWrite {
-        for extra in &policy.extra_writable_roots {
-            if !extra.as_os_str().is_empty() {
-                let p = extra.to_string_lossy().into_owned();
-                out.push("--bind".to_string());
-                out.push(p.clone());
-                out.push(p);
-            }
-        }
-    }
-
-    out.extend(others.into_iter().flat_map(hide));
 
     if !policy.allow_network {
         out.push("--unshare-net".to_string());

@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,7 +26,7 @@ use zeal_protocol::{
     AutonomyMode, BackendKind, ClientCommand, SandboxMode, ServerEvent, TaskIsolation, TaskStatus,
     TaskSummary,
 };
-use zeal_sandbox::SandboxPolicy;
+use zeal_sandbox::{SandboxPolicy, SandboxRunner};
 
 fn base_file_content(label: &str) -> String {
     let mut lines = Vec::with_capacity(20);
@@ -72,6 +72,8 @@ fn init_git_repo(dir: &Path) {
         assert!(status.success(), "git {args:?} failed");
     };
     run(&["init", "-b", "main"]);
+    // A watcher per repository, which some systems start by default, can block Git.
+    run(&["config", "core.fsmonitor", "false"]);
     run(&["config", "user.email", "test@zeal.local"]);
     run(&["config", "user.name", "Zeal Test"]);
     for (name, label) in [
@@ -170,8 +172,8 @@ impl AgentBackend for ScenarioBackend {
             } else {
                 panic!("unexpected prompt: {}", req.prompt);
             };
-            std::fs::write(req.workspace_root.join(file), edited_two_hunks(label))
-                .expect("write edited file in worktree");
+            let policy = req.sandbox_policy.as_ref().expect("sandbox policy");
+            edit_in_sandbox(&req.workspace_root, file, &edited_two_hunks(label), policy).await;
 
             let _ = event_tx
                 .send(BackendEvent::TokenDelta(format!("updated {file}")))
@@ -180,6 +182,33 @@ impl AgentBackend for ScenarioBackend {
             Ok(())
         })
     }
+}
+
+/// Edits `file` in a child process inside the sandbox, as an external agent would.
+async fn edit_in_sandbox(root: &Path, file: &str, content: &str, policy: &SandboxPolicy) {
+    SandboxRunner::create_private_temp_dir(&policy.temp_dir).expect("temp dir");
+    let source = policy.temp_dir.join("edited.txt");
+    std::fs::write(&source, content).expect("write source");
+    let mut cmd = if cfg!(windows) {
+        let mut cmd = tokio::process::Command::new("cmd");
+        // The child finds its input through the redirected variable.
+        cmd.args(["/C", "copy", "/Y", "%TEMP%\\edited.txt", file]);
+        cmd
+    } else {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "cp \"$TMPDIR/edited.txt\" \"$0\"", file]);
+        cmd
+    };
+    cmd.current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = SandboxRunner::spawn(&mut cmd, policy).expect("spawn in sandbox");
+    let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+        .await
+        .expect("edit timed out")
+        .expect("wait for edit");
+    assert!(status.success(), "edit failed: {status}");
 }
 
 async fn wait_for_tasks(
@@ -335,6 +364,10 @@ async fn phase_3_exit_scenario_queue_fallback_cross_review_and_selected_hunk_mer
             "reviewer must be a different provider than author for task {}",
             task.prompt
         );
+        if task.prompt.contains("TASK_ALPHA") {
+            // The agent that took over wrote the change, not the one that was asked first.
+            assert_eq!(review.author_backend, BackendKind::Codex);
+        }
 
         let diff_outcome = engine
             .handle_command(
@@ -386,8 +419,8 @@ async fn phase_3_exit_scenario_queue_fallback_cross_review_and_selected_hunk_mer
     }
 
     // 4. Every backend run (4 author/fallback attempts + 3 reviews = 7) must have a
-    //    non-Off SandboxPolicy with temp_dir outside denied_read_paths and backend-specific
-    //    always_writable_roots.
+    //    non-Off SandboxPolicy that hides the directories of other sessions, with
+    //    backend-specific always_writable_roots.
     let recorded = runs.lock().expect("runs lock").clone();
     assert_eq!(
         recorded.len(),
@@ -407,15 +440,9 @@ async fn phase_3_exit_scenario_queue_fallback_cross_review_and_selected_hunk_mer
             run.backend,
             run.is_review
         );
-        assert!(
-            !policy
-                .denied_read_paths
-                .iter()
-                .any(|d| policy.temp_dir.starts_with(d)),
-            "temp_dir '{}' is inside denied_read_paths {:?}",
-            policy.temp_dir.display(),
-            policy.denied_read_paths
-        );
+        let temp_root = tmp.path().join("zeal-sandbox-tmp");
+        assert_eq!(policy.temp_dir.parent(), Some(temp_root.as_path()));
+        assert!(policy.denied_read_paths.contains(&temp_root));
         assert_eq!(policy.workspace_root, run.workspace_root);
         match run.backend {
             BackendKind::Claude => {

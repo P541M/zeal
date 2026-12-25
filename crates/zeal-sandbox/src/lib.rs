@@ -223,7 +223,8 @@ impl SandboxRunner {
     ) -> Result<SandboxedChild, SandboxError> {
         Self::validate_policy(policy)?;
 
-        if policy.mode != SandboxMode::Off {
+        // `build_env` points the process there in every mode.
+        if !policy.temp_dir.as_os_str().is_empty() {
             Self::create_private_temp_dir(&policy.temp_dir)?;
         }
 

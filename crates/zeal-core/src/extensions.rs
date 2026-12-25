@@ -5,7 +5,7 @@ use crate::permissions::{
     BrokerVerdict, MAX_TOOL_NAME_LEN, PermissionBroker, ToolActionKind, ToolPermissionRequest,
     hashed_tool_name, provider_safe_name,
 };
-use crate::sandbox::build_mcp_sandbox_policy;
+use crate::sandbox::{build_mcp_sandbox_policy, prepare_mcp_server_dir};
 use crate::trust::WorkspaceTrust;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -83,10 +83,7 @@ impl Extensions {
         hooks: ManagerHooks,
         limits: Limits,
     ) -> Self {
-        let server_dir = state_dir.join("mcp");
-        if let Err(err) = std::fs::create_dir_all(&server_dir) {
-            tracing::warn!(error = %err, "failed to create the working directory of MCP servers");
-        }
+        let server_dir = prepare_mcp_server_dir(state_dir);
         let turn_wait = TURN_WAIT.min(limits.start_timeout);
         Self {
             catalog,
@@ -126,11 +123,8 @@ impl Extensions {
             .chain(project)
             .filter(|(name, _, _)| !trust.policy.mcp.disabled.contains(name))
             .map(|(name, config, origin)| {
-                // Queued tasks currently run without `Extensions` (no MCP tools or plugins),
-                // so these servers only serve interactive turns. If unattended work ever
-                // shares `McpManager`, pass `unattended = true` so `Off` becomes `WorkspaceWrite`.
                 let sandbox_policy = (!config.command.is_empty()).then(|| {
-                    build_mcp_sandbox_policy(&self.sandbox, &root, &self.state_dir, &name, false)
+                    build_mcp_sandbox_policy(&self.sandbox, &root, &self.state_dir, &name, origin)
                 });
                 ServerSpec {
                     name,

@@ -194,6 +194,67 @@ fn a_denied_path_around_the_workspace_stays_hidden() {
 }
 
 #[test]
+fn a_session_reaches_only_its_own_folder_below_a_denied_one() {
+    let mut policy = SandboxPolicy::for_workspace(
+        SandboxMode::WorkspaceWrite,
+        PathBuf::from("/work/repo"),
+        PathBuf::from("/data/zeal-tmp/one"),
+    );
+    policy.denied_read_paths = vec![
+        PathBuf::from("/data/zeal-tmp"),
+        PathBuf::from("/data/state"),
+    ];
+    // A root around a denied path does not open it, and neither does one inside.
+    policy.extra_writable_roots =
+        vec![PathBuf::from("/data"), PathBuf::from("/data/state/plugins")];
+
+    let bwrap = SandboxRunner::build_bwrap_args(&policy, "/bin/sh", &[]);
+    let at = |args: &[&str]| {
+        bwrap
+            .windows(args.len())
+            .position(|w| w == args)
+            .unwrap_or_else(|| panic!("{args:?} missing in {bwrap:?}"))
+    };
+    let data = at(&["--bind", "/data", "/data"]);
+    let temp_root = at(&["--tmpfs", "/data/zeal-tmp"]);
+    assert!(data < temp_root);
+    assert!(data < at(&["--tmpfs", "/data/state"]));
+    assert!(temp_root < at(&["--bind", "/data/zeal-tmp/one", "/data/zeal-tmp/one"]));
+    assert!(!bwrap.iter().any(|arg| arg == "/data/state/plugins"));
+
+    let seatbelt = SandboxRunner::build_seatbelt_profile(&policy);
+    let at = |rule: &str| {
+        seatbelt
+            .find(rule)
+            .unwrap_or_else(|| panic!("{rule} missing in {seatbelt}"))
+    };
+    let data = at(r#"(allow file-write* (subpath "/data"))"#);
+    let temp_root = at(r#"(deny file-read* (subpath "/data/zeal-tmp"))"#);
+    assert!(data < temp_root);
+    assert!(data < at(r#"(deny file-write* (subpath "/data/state"))"#));
+    assert!(temp_root < at(r#"(allow file-read* (subpath "/data/zeal-tmp/one"))"#));
+    assert!(temp_root < at(r#"(allow file-write* (subpath "/data/zeal-tmp/one"))"#));
+    assert!(!seatbelt.contains("/data/state/plugins"));
+}
+
+#[test]
+fn seatbelt_folders_that_rules_depend_on_cannot_be_moved() {
+    let mut policy = SandboxPolicy::for_workspace(
+        SandboxMode::WorkspaceWrite,
+        PathBuf::from("/work/repo"),
+        PathBuf::from("/tmp/one"),
+    );
+    policy.denied_read_paths = vec![PathBuf::from("/work/repo/a/secret")];
+    let seatbelt = SandboxRunner::build_seatbelt_profile(&policy);
+    let last_allow = seatbelt.rfind("(allow file-write*").expect("allow");
+    for path in ["/work/repo", "/work/repo/a", "/tmp/one"] {
+        let rule = format!(r#"(deny file-write-unlink (literal "{path}"))"#);
+        let at = seatbelt.find(&rule).unwrap_or_else(|| panic!("{rule}"));
+        assert!(last_allow < at);
+    }
+}
+
+#[test]
 fn seatbelt_and_bwrap_generators_scope_writes_and_deny_secret_paths() {
     let ws = PathBuf::from("/work/repo");
     let tmp = PathBuf::from("/work/tmp");

@@ -850,6 +850,9 @@ async fn sandboxed_server_runs_answers_calls_and_preserves_env() {
     );
     policy.max_memory_bytes = Some(512 * 1024 * 1024);
     policy.max_processes = Some(16);
+    policy
+        .extra_writable_roots
+        .push(log_dir.path().to_path_buf());
 
     let log = log_dir.path().join("sandboxed.jsonl");
     let spec = ServerSpec {
@@ -938,11 +941,14 @@ async fn sandboxed_server_kills_process_tree_in_workspace_write_and_off_modes() 
         let policy = if mode == SandboxMode::Off {
             SandboxPolicy::off()
         } else {
-            SandboxPolicy::for_workspace(
-                SandboxMode::WorkspaceWrite,
-                ws.path().to_path_buf(),
-                sbx_tmp.path().join("child-tmp"),
-            )
+            SandboxPolicy {
+                extra_writable_roots: vec![log_dir.path().to_path_buf()],
+                ..SandboxPolicy::for_workspace(
+                    SandboxMode::WorkspaceWrite,
+                    ws.path().to_path_buf(),
+                    sbx_tmp.path().join("child-tmp"),
+                )
+            }
         };
 
         let log = log_dir.path().join("child.jsonl");

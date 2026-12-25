@@ -1,15 +1,25 @@
 //! Shared OS sandbox policy construction and temp-directory management (D20).
 
 use crate::config::SandboxSettings;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::warn;
+use zeal_mcp::Origin;
 use zeal_protocol::{BackendKind, SandboxMode};
 use zeal_sandbox::{SandboxPolicy, SandboxRunner};
 
 /// Where common toolchains keep their downloads, below the home directory.
 pub(crate) const TOOLCHAIN_CACHE_PATHS: &[&str] =
     &[".cache", ".npm", ".cargo/registry", ".cargo/git"];
+
+/// Variables that move such a cache to another directory.
+const TOOLCHAIN_CACHE_VARS: &[&str] = &[
+    "XDG_CACHE_HOME",
+    "npm_config_cache",
+    "NPM_CONFIG_CACHE",
+    "UV_CACHE_DIR",
+];
 
 /// Secret folders below the home directory that sandboxed processes cannot read.
 const SECRET_HOME_PATHS: &[&str] = &[".ssh", ".aws", ".gnupg"];
@@ -19,7 +29,7 @@ pub(crate) const SANDBOX_TEMP_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 6
 
 /// Where an external agent keeps its own state, below the home directory. Without write
 /// access to it the agent does not start. It also holds settings that run commands, so no
-/// other agent gets access.
+/// other agent gets access. ACP agents are one backend, so they share theirs.
 #[must_use]
 pub(crate) fn agent_state_paths(backend: BackendKind) -> &'static [&'static str] {
     match backend {
@@ -30,14 +40,56 @@ pub(crate) fn agent_state_paths(backend: BackendKind) -> &'static [&'static str]
     }
 }
 
-/// Outside the state directory, which sandboxed processes cannot read.
-#[must_use]
-pub(crate) fn sandbox_temp_root(state_dir: &Path) -> PathBuf {
+/// Variable that moves the state of an external agent to another directory.
+fn agent_state_var(backend: BackendKind) -> Option<&'static str> {
+    match backend {
+        BackendKind::Claude => Some("CLAUDE_CONFIG_DIR"),
+        BackendKind::Codex => Some("CODEX_HOME"),
+        _ => None,
+    }
+}
+
+/// The directory that a variable names, if it is one: a relative path would mean something
+/// else to every process.
+fn directory_from(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.map(PathBuf::from).filter(|path| path.is_absolute())
+}
+
+/// Next to the state directory, which sandboxed processes cannot read.
+fn beside_state_dir(state_dir: &Path, name: &str) -> PathBuf {
     state_dir
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .map_or_else(std::env::temp_dir, Path::to_path_buf)
-        .join("zeal-sandbox-tmp")
+        .join(name)
+}
+
+#[must_use]
+pub(crate) fn sandbox_temp_root(state_dir: &Path) -> PathBuf {
+    beside_state_dir(state_dir, "zeal-sandbox-tmp")
+}
+
+/// Working directory of the user's own and plugin MCP servers. Some keep files in it.
+#[must_use]
+pub(crate) fn mcp_server_dir(state_dir: &Path) -> PathBuf {
+    beside_state_dir(state_dir, "zeal-mcp")
+}
+
+/// Creates [`mcp_server_dir`]. Takes over the directory of earlier versions, which was inside
+/// the state directory, so servers keep their files.
+pub(crate) fn prepare_mcp_server_dir(state_dir: &Path) -> PathBuf {
+    let dir = mcp_server_dir(state_dir);
+    let old = state_dir.join("mcp");
+    if !dir.exists()
+        && old.is_dir()
+        && let Err(err) = std::fs::rename(&old, &dir)
+    {
+        warn!(error = %err, "failed to move the working directory of MCP servers");
+    }
+    if let Err(err) = SandboxRunner::create_private_temp_dir(&dir) {
+        warn!(error = %err, "failed to create the working directory of MCP servers");
+    }
+    dir
 }
 
 /// Deletes the temporary directories of sessions that were not used for `max_age`.
@@ -63,7 +115,7 @@ pub(crate) fn remove_old_sandbox_temp_dirs(root: &Path, max_age: Duration) {
 /// Caller role determining how `[sandbox].mode` is resolved into a concrete [`SandboxMode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SandboxRole {
-    /// Interactive session turn; respects `settings.mode` directly.
+    /// Interactive session turn, and the MCP servers of such turns; respects `settings.mode` directly.
     Turn,
     /// Delegated subagent; never `Off`, and `ReadOnly` when `read_only` and supported.
     Child { read_only: bool },
@@ -71,9 +123,6 @@ pub(crate) enum SandboxRole {
     Queue,
     /// Cross-agent reviewer; `ReadOnly` where supported, otherwise `WorkspaceWrite`.
     Review,
-    /// `stdio` MCP server; respects `settings.mode` for interactive turns, and
-    /// upgrades `Off` to `WorkspaceWrite` for unattended work (D20).
-    Mcp { unattended: bool },
 }
 
 fn resolve_mode(
@@ -109,17 +158,6 @@ fn resolve_mode(
                 SandboxMode::WorkspaceWrite
             }
         }
-        SandboxRole::Mcp { unattended } => {
-            if !unattended {
-                settings_mode
-            } else if settings_mode == SandboxMode::Off
-                || (settings_mode == SandboxMode::ReadOnly && !fs_write_isolation)
-            {
-                SandboxMode::WorkspaceWrite
-            } else {
-                settings_mode
-            }
-        }
     }
 }
 
@@ -135,9 +173,25 @@ fn sanitize_temp_label(label: &str, fallback: &str) -> String {
     }
 }
 
+/// A cache that does not exist yet could not be made writable, and the first download of a
+/// package manager would fail.
+fn create_missing_caches(caches: &[PathBuf]) {
+    for dir in caches {
+        // Caches of a toolchain that is not installed are not needed.
+        if dir.parent().is_some_and(Path::is_dir)
+            && !dir.exists()
+            && let Err(err) = std::fs::create_dir(dir)
+        {
+            warn!(error = %err, "failed to create a package cache");
+        }
+    }
+}
+
 /// Builds a [`SandboxPolicy`] with shared defaults:
-/// - `temp_dir` lives under `sandbox_temp_root(state_dir)` (outside `denied_read_paths`)
-/// - `denied_read_paths` blocks `state_dir`, `~/.ssh`, `~/.aws`, and `~/.gnupg`
+/// - `temp_dir` lives under `sandbox_temp_root(state_dir)`, and is the only part of it that
+///   the process can reach
+/// - `denied_read_paths` blocks `state_dir`, `~/.ssh`, `~/.aws`, `~/.gnupg`, and the
+///   temporary directories of all other sessions, which can hold access tokens
 /// - `extra_writable_roots` gets user-configured roots + toolchain caches
 /// - `always_writable_roots` gets ONLY the active external agent's own state paths
 #[must_use]
@@ -149,7 +203,8 @@ pub(crate) fn build_sandbox_policy_with_mode(
     state_dir: &Path,
     temp_label: &str,
 ) -> SandboxPolicy {
-    let mut denied_read_paths = vec![state_dir.to_path_buf()];
+    let temp_root = sandbox_temp_root(state_dir);
+    let mut denied_read_paths = vec![state_dir.to_path_buf(), temp_root.clone()];
     let mut extra_writable_roots = settings.extra_writable_roots.clone();
     let mut always_writable_roots = Vec::new();
 
@@ -163,7 +218,20 @@ pub(crate) fn build_sandbox_policy_with_mode(
         }
     }
 
-    let temp_dir = sandbox_temp_root(state_dir).join(sanitize_temp_label(temp_label, "session"));
+    let cache_dirs = TOOLCHAIN_CACHE_VARS
+        .iter()
+        .filter_map(|name| directory_from(std::env::var_os(name)));
+    extra_writable_roots.extend(cache_dirs);
+    always_writable_roots.extend(
+        backend
+            .and_then(agent_state_var)
+            .and_then(|name| directory_from(std::env::var_os(name))),
+    );
+    if mode == SandboxMode::WorkspaceWrite && SandboxRunner::capabilities().fs_write_isolation {
+        create_missing_caches(&extra_writable_roots[settings.extra_writable_roots.len()..]);
+    }
+
+    let temp_dir = temp_root.join(sanitize_temp_label(temp_label, "session"));
 
     SandboxPolicy {
         mode,
@@ -270,25 +338,59 @@ pub(crate) fn build_review_sandbox_policy(
     )
 }
 
-/// Builds a [`SandboxPolicy`] for a `stdio` MCP server (D20).
+/// Builds a [`SandboxPolicy`] for a `stdio` MCP server (D20) of interactive turns. Queued
+/// tasks have no MCP servers; if they get them, `Off` must not apply there.
 ///
-/// Grants the workspace, a private temp directory, and toolchain caches (`npx`,
-/// `uvx`), without granting any external agent's state directory.
+/// Grants the workspace, a private temporary directory, and toolchain caches (`npx`, `uvx`),
+/// but no external agent's state. The user's own and plugin servers also get
+/// `mcp_server_dir`. Servers of a repository do not, because they could leave programs there
+/// that the user's servers run. The shared caches still allow that.
 #[must_use]
 pub(crate) fn build_mcp_sandbox_policy(
     settings: &SandboxSettings,
     workspace_root: &Path,
     state_dir: &Path,
     server_name: &str,
-    unattended: bool,
+    origin: Origin,
 ) -> SandboxPolicy {
-    let mode = resolve_mode(
+    // Two servers must not get the same directory: the readable part drops characters, and
+    // servers of the same name can run for several workspaces.
+    let mut hash = Sha256::new();
+    hash.update(workspace_root.as_os_str().as_encoded_bytes());
+    hash.update([0]);
+    hash.update(server_name.as_bytes());
+    let id: String = hash
+        .finalize()
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let label = format!("mcp-{}-{id}", sanitize_temp_label(server_name, "server"));
+    let mut policy = build_sandbox_policy_with_mode(
+        settings,
         settings.mode,
-        SandboxRole::Mcp { unattended },
-        SandboxRunner::capabilities().fs_write_isolation,
+        None,
+        workspace_root,
+        state_dir,
+        &label,
     );
-    let label = format!("mcp-{}", sanitize_temp_label(server_name, "server"));
-    build_sandbox_policy_with_mode(settings, mode, None, workspace_root, state_dir, &label)
+    match origin {
+        Origin::Global | Origin::Plugin => {
+            policy.always_writable_roots.push(mcp_server_dir(state_dir));
+        }
+        Origin::Project => {}
+    }
+    policy
+}
+
+/// Policy for the `verification_gate` of a queued task: that of the task, without access to
+/// the state of the agent, which the gate does not start.
+#[must_use]
+pub(crate) fn gate_sandbox_policy(task: &SandboxPolicy) -> SandboxPolicy {
+    SandboxPolicy {
+        always_writable_roots: Vec::new(),
+        ..task.clone()
+    }
 }
 
 #[cfg(test)]
@@ -298,16 +400,12 @@ mod tests {
     fn assert_common_invariants(policy: &SandboxPolicy, backend: BackendKind, state_dir: &Path) {
         let home = dirs::home_dir().expect("home");
 
-        // 1. temp_dir is NOT inside any denied_read_path.
-        assert!(
-            !policy
-                .denied_read_paths
-                .iter()
-                .any(|denied| policy.temp_dir.starts_with(denied)),
-            "temp_dir '{}' must not be inside denied_read_paths {:?}",
-            policy.temp_dir.display(),
-            policy.denied_read_paths
-        );
+        // 1. The directories of other sessions are denied, and temp_dir is not itself denied.
+        let temp_root = sandbox_temp_root(state_dir);
+        assert!(!temp_root.starts_with(state_dir));
+        assert!(policy.denied_read_paths.contains(&temp_root));
+        assert_eq!(policy.temp_dir.parent(), Some(temp_root.as_path()));
+        assert!(!policy.denied_read_paths.contains(&policy.temp_dir));
 
         // 2. state_dir and secret folders are denied.
         assert!(policy.denied_read_paths.contains(&state_dir.to_path_buf()));
@@ -503,35 +601,99 @@ mod tests {
     }
 
     #[test]
-    fn mcp_policy_grants_toolchain_caches_without_agent_state_and_upgrades_unattended() {
+    fn mcp_servers_can_use_their_directory_and_caches_but_no_agent_state() {
         let home = dirs::home_dir().expect("home");
-        let off_settings = SandboxSettings {
-            mode: SandboxMode::Off,
-            ..SandboxSettings::default()
-        };
+        let settings = SandboxSettings::default();
         let state_dir = Path::new("state/zeal");
         let ws = Path::new("ws");
+        let policy = build_mcp_sandbox_policy(&settings, ws, state_dir, "docs", Origin::Global);
 
-        let interactive = build_mcp_sandbox_policy(&off_settings, ws, state_dir, "docs", false);
-        assert_eq!(interactive.mode, SandboxMode::Off);
-        assert!(interactive.always_writable_roots.is_empty());
+        assert_eq!(policy.mode, settings.mode);
+        let server_dir = mcp_server_dir(state_dir);
+        assert_eq!(
+            policy.always_writable_roots,
+            std::slice::from_ref(&server_dir)
+        );
         assert!(
-            !interactive
+            !policy
                 .denied_read_paths
                 .iter()
-                .any(|d| interactive.temp_dir.starts_with(d))
+                .any(|p| server_dir.starts_with(p))
         );
-        for rel in TOOLCHAIN_CACHE_PATHS {
-            assert!(interactive.extra_writable_roots.contains(&home.join(rel)));
-        }
-        for rel in [".claude", ".codex", ".gemini"] {
-            let p = home.join(rel);
-            assert!(!interactive.extra_writable_roots.contains(&p));
-            assert!(!interactive.always_writable_roots.contains(&p));
-        }
+        let project =
+            build_mcp_sandbox_policy(&settings, ws, state_dir, "project-docs", Origin::Project);
+        assert!(project.always_writable_roots.is_empty());
 
-        let unattended = build_mcp_sandbox_policy(&off_settings, ws, state_dir, "docs", true);
-        assert_eq!(unattended.mode, SandboxMode::WorkspaceWrite);
-        assert!(unattended.always_writable_roots.is_empty());
+        for rel in TOOLCHAIN_CACHE_PATHS {
+            assert!(policy.extra_writable_roots.contains(&home.join(rel)));
+        }
+        for backend in [BackendKind::Claude, BackendKind::Codex, BackendKind::Acp] {
+            for rel in agent_state_paths(backend) {
+                assert!(!policy.extra_writable_roots.contains(&home.join(rel)));
+            }
+        }
+    }
+
+    #[test]
+    fn every_mcp_server_has_its_own_temporary_directory() {
+        let settings = SandboxSettings::default();
+        let temp_dir = |ws: &str, name: &str| {
+            let state = Path::new("state/zeal");
+            build_mcp_sandbox_policy(&settings, Path::new(ws), state, name, Origin::Global).temp_dir
+        };
+        let docs = temp_dir("ws", "docs");
+        assert_eq!(docs, temp_dir("ws", "docs"));
+        assert_ne!(docs, temp_dir("other", "docs"));
+        assert_ne!(docs, temp_dir("ws", "do.cs"));
+    }
+
+    #[test]
+    fn mcp_servers_keep_the_files_of_earlier_versions() {
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let state = root.path().join("state");
+        std::fs::create_dir_all(state.join("mcp")).expect("old directory");
+        std::fs::write(state.join("mcp/notes.db"), "x").expect("file");
+
+        let dir = prepare_mcp_server_dir(&state);
+        assert_eq!(dir, root.path().join("zeal-mcp"));
+        assert!(dir.join("notes.db").is_file());
+        assert!(!state.join("mcp").exists());
+        // Nothing to take over the next time.
+        assert_eq!(prepare_mcp_server_dir(&state), dir);
+    }
+
+    #[test]
+    fn only_caches_of_installed_toolchains_are_created() {
+        let home = tempfile::TempDir::new().expect("tempdir");
+        let npm = home.path().join(".npm");
+        let cargo = home.path().join(".cargo/git");
+        create_missing_caches(&[npm.clone(), cargo.clone()]);
+        assert!(npm.is_dir());
+        assert!(!home.path().join(".cargo").exists());
+    }
+
+    #[test]
+    fn only_absolute_paths_are_taken_from_variables() {
+        let here = std::env::temp_dir();
+        assert_eq!(directory_from(Some(here.clone().into())), Some(here));
+        assert_eq!(directory_from(Some("cache".into())), None);
+        assert_eq!(directory_from(Some("".into())), None);
+        assert_eq!(directory_from(None), None);
+    }
+
+    #[test]
+    fn a_verification_gate_cannot_change_the_state_of_the_agent() {
+        let settings = SandboxSettings::default();
+        let task = build_queue_sandbox_policy(
+            &settings,
+            BackendKind::Claude,
+            Path::new("ws"),
+            Path::new("state/zeal"),
+            "task-1",
+        );
+        assert!(!task.always_writable_roots.is_empty());
+        let gate = gate_sandbox_policy(&task);
+        assert!(gate.always_writable_roots.is_empty());
+        assert_eq!((gate.mode, gate.temp_dir), (task.mode, task.temp_dir));
     }
 }

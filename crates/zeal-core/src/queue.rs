@@ -7,13 +7,13 @@ use crate::bridge::{AgentCapability, CapabilityRegistry, DEFAULT_MAX_DELEGATION_
 use crate::config::{AcpSettings, QueueConfig, SandboxSettings};
 use crate::engine::{BackendRegistry, PendingPermission, resolve_acp_agent_config};
 use crate::handoff::{HandoffRecord, build_handoff_bundle};
-use crate::hooks::{Hook, HookContext, HookSource, run_hook};
+use crate::hooks::{Hook, HookContext, HookSource, run_hook_in};
 use crate::orchestrator::Orchestrator;
 use crate::permissions::{
     BrokerVerdict, PermissionBroker, PolicyOverlay, ToolPermissionRequest, redact_secrets,
 };
 use crate::routing::RateLimitTracker;
-use crate::sandbox::build_queue_sandbox_policy;
+use crate::sandbox::{build_queue_sandbox_policy, gate_sandbox_policy};
 use crate::store::{EventStore, TaskRecord, WorktreeRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
 use std::collections::{HashMap, HashSet};
@@ -713,6 +713,7 @@ impl TaskQueueScheduler {
                 &self.deps.state_dir,
                 &task.id,
             );
+            let gate_policy = gate_sandbox_policy(&sandbox_policy);
             let bridge_endpoint =
                 self.deps
                     .bridge_url
@@ -968,13 +969,14 @@ impl TaskQueueScheduler {
                         }
                     })
                 };
-                let outcome = run_hook(
+                let outcome = run_hook_in(
                     &hook,
                     HookContext {
                         session_id: &session_id,
                         workspace_root: &work_dir,
                         tool: None,
                     },
+                    &gate_policy,
                     Some(&gate_on_spawn),
                     cancel,
                 )
