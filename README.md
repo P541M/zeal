@@ -25,7 +25,7 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, hea
 - [Phase 2A Design](docs/superpowers/specs/2026-12-23-phase-2a-design.md) & [Phase 2A Implementation Plan](docs/superpowers/plans/2026-12-23-phase-2a.md) — Completed design and task-by-task plan for Phase 2A.
 - [Phase 2B-1 Design](docs/superpowers/specs/2026-12-23-phase-2b1-design.md) & [Phase 2B-1 Implementation Plan](docs/superpowers/plans/2026-12-23-phase-2b1.md) — Design and task-by-task plan for Phase 2B-1 (Code Intelligence).
 - [Phase 3A Design](docs/superpowers/specs/2026-12-23-phase-3a-design.md) & [Phase 3A Implementation Plan](docs/superpowers/plans/2026-12-23-phase-3a-acp-and-worktrees.md) — Completed design and task-by-task plan for Phase 3A.
-- [Phase 3B Design](docs/superpowers/specs/2026-12-23-phase-3b-design.md) & [Phase 3B Implementation Plan](docs/superpowers/plans/2026-12-23-phase-3b-sandbox-handoff-ratelimit.md) — Baseline OS `SandboxRunner` (D20), mid-session backend handoff & reactive rate-limit fallback.
+- [Phase 3B Design](docs/superpowers/specs/2026-12-23-phase-3b-design.md) & [Phase 3B Implementation Plan](docs/superpowers/plans/2026-12-23-phase-3b-sandbox-handoff-ratelimit.md) — Completed design and task-by-task plan for Phase 3B.
 - [Phase 3C Design](docs/superpowers/specs/2026-12-23-phase-3c-design.md) & [Phase 3C Implementation Plan](docs/superpowers/plans/2026-12-23-phase-3c-orchestration-and-queue.md) — Internal MCP Bridge (D18 capability tokens), hierarchical delegation, background task queue & cross-agent review.
 
 ## Roadmap
@@ -41,7 +41,7 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, hea
 | **Phase 2B-3** | MCP servers, plugins, `@` mentions, skill discovery, Side Chat | Complete |
 | **Phase 3A** | Generic ACP adapter (`agy acp`, Gemini CLI, OpenCode), `zeal acp-serve`, smart Git worktrees & hunk diff review | Complete |
 | **Phase 3B** | Baseline OS `SandboxRunner` (D20), mid-session backend handoff, rate-limit tracking | Complete |
-| **Phase 3C** | Internal MCP Bridge (D18), hierarchical delegation, background task queue, cross-agent review | Planned |
+| **Phase 3C** | Internal MCP Bridge (D18), hierarchical delegation, background task queue, cross-agent review | In progress |
 | **Phase 4** | Pure Rust `gpui` desktop app (3-pane Mission Control, Settings, Profile heatmap) with full TUI parity | Planned |
 | **Phase 5** | CDP browser automation (`zeal-browser`), advanced sandbox network policies, packaging & release | Planned |
 

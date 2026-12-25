@@ -1,9 +1,9 @@
 # Phase 3C Design — Internal MCP Bridge, Hierarchical Delegation, Background Task Queue & Cross-Agent Review
 
-**Date:** 2026-12-23
-**Status:** Ready for Implementation (after Phases 2B, 3A, and 3B)
+**Date:** 2026-12-25 (refreshed against `main` `70dd4cd` after Phases 2B & 3B)
+**Status:** Ready for Implementation
 **Architecture Spec:** `docs/ARCHITECTURE_SPEC.md` (§7.2 #1/#2/#4, §7.3, §8.2 `pre_merge`, §11.2, §12 Phase 3, D11, D13, D15, D18, D20)
-**Depends On:** Phase 2B (for `zeal-mcp`, repo-map, LSP, FTS5 memory, plugins), Phase 3A (smart worktrees & hunk diff review), and Phase 3B (`SandboxRunner`, handoff, rate-limit fallback).
+**Depends On:** Phases 2B-1/2B-2/2B-3 (`code_intel.rs`, `memory.rs`, `extensions.rs`, `zeal-mcp`, `zeal-plugins`), Phase 3A (`WorktreeManager`, `HunkDiffEngine`), and Phase 3B (`zeal-sandbox`, `handoff.rs`, `routing.rs`) — all merged on `main`.
 
 ---
 
@@ -38,8 +38,8 @@ Phase 3C completes Zeal's multi-subscription orchestration engine, bringing toge
 
 ## 3. Component Design
 
-### 3.1 `zeal-protocol` (v7)
-- Bump `PROTOCOL_VERSION = 7`.
+### 3.1 `zeal-protocol` (v9)
+- Bump `PROTOCOL_VERSION = 9` (from v8 on `main`).
 - Add `HookStage::PreMerge`.
 - Add `TaskIsolation { Worktree, Local }`, `TaskStatus { Queued, Running, Parked, Done, Failed, Cancelled }`, `TaskSummary { id, workspace_root, prompt, backend, acp_agent, isolation, autonomy_mode, status, session_id, worktree_id, error, created_at, finished_at }`.
 - Add `ReviewSeverity { Info, Warning, Critical }`, `ReviewFinding { file, line, severity, comment }`, `CrossReviewSummary { id, session_id, worktree_id, author_backend, reviewer_backend, status, findings, created_at }`.
@@ -53,19 +53,19 @@ Phase 3C completes Zeal's multi-subscription orchestration engine, bringing toge
 - Exposed MCP tools: `zeal_spawn_agent`, `zeal_message_agent`, `zeal_repo_map`, `zeal_lsp_diagnostics`, `zeal_memory_search`, `zeal_memory_save` (enforces `scope = workspace` and tags provenance!).
 
 ### 3.3 Hierarchical Delegation (`crates/zeal-core/src/orchestrator.rs`)
-- Persists child agent rows in SQLite `agents` table (§11.2, `SCHEMA_VERSION = 4`).
+- Persists child agent rows in SQLite `agents` table (§11.2, `SCHEMA_VERSION = 5`, migrating from v4 on `main`).
 - Read-only child (`AutonomyMode::Plan`) shares parent workspace; writing child (`Supervised` / `AutoWorkspace`) creates an isolated worktree via `WorktreeManager` (Phase 3A) and runs under `SandboxRunner` (Phase 3B).
 - Returns structured summary + `worktree_id` + `diff --stat` to parent agent.
 
 ### 3.4 Background Task Queue (`crates/zeal-core/src/queue.rs`)
-- Persists tasks in SQLite `tasks` table (§11.2, `SCHEMA_VERSION = 4`).
+- Persists tasks in SQLite `tasks` table (§11.2, `SCHEMA_VERSION = 5`).
 - `TaskQueueScheduler` enforces `[queue]` `max_concurrent` (default 2) and `max_per_backend` (default 1).
 - Resolves `backend = None` (`auto`) via `RateLimitTracker::resolve_available` (Phase 3B); if a running task hits `RateLimitHit`, automatically creates a Phase 3B handoff and retries on the next fallback backend!
 - If a queued task triggers `PermissionRequested` (`Ask`), transitions task to `TaskStatus::Parked`, fires a native OS notification (`notify-rust`, suppressible in tests/config), releases the worker slot for other queued tasks, and resumes automatically once the user approves/denies!
 - Runs every unattended task inside `SandboxRunner` (D20) and `Worktree` isolation by default; completed tasks land in `Ctrl+D` review queue (never auto-merged).
 
 ### 3.5 Cross-Agent Review (`crates/zeal-core/src/review.rs`)
-- Persists reviews in SQLite `cross_reviews` table (§11.2, `SCHEMA_VERSION = 4`).
+- Persists reviews in SQLite `cross_reviews` table (§11.2, `SCHEMA_VERSION = 5`).
 - Runs reviewer on a *different* backend in strict `AutonomyMode::Plan` (read-only attenuated capability token) with the worktree unified diff and a strict JSON-schema prompt returning `Vec<ReviewFinding>` (with graceful fallback to a single summary finding if an external CLI outputs freeform Markdown).
 - Wires `HookStage::PreMerge` and optional automatic `pre_merge` cross-review gate into `ApplyWorktreeHunks`.
 - TUI `Ctrl+D` hunk review renders inline review badges/comments on matching `(file, line)` hunks and adds `f` ("Address findings") dispatching `AddressReviewFindings` to the author session/worktree.

@@ -4,7 +4,7 @@
 
 **Goal:** Implement the capability-scoped Internal MCP Bridge (D18), parent-to-child hierarchical delegation across any backend, the unattended background task queue with parked-on-permission + rate-limit fallback + native notifications, and cross-agent diff review with inline TUI findings.
 
-**Architecture:** `zeal-protocol` (v7) adds `HookStage::PreMerge`, `TaskSummary`, `SubagentSummary`, `CrossReviewSummary`, and delegation/queue/review commands & events. `zeal-core` adds `bridge.rs` (256-bit bearer-token `CapabilityRegistry` with monotonic privilege attenuation + local MCP HTTP/stdio bridge wiring Phase 2B repo-map/LSP/memory/plugins), `orchestrator.rs` (hierarchical delegation into shared workspaces for readers and Phase 3A worktrees + Phase 3B `SandboxRunner` for writers), `queue.rs` (SQLite-persisted `TaskQueueScheduler` with concurrency limits, parked-on-permission, `notify-rust`, and reactive fallback), and `review.rs` (read-only cross-provider diff review + `pre_merge` gate). `zeal-tui` and `zeal-cli` add the `Ctrl+Q` queue drawer, inline review comments in `Ctrl+D`, and `zeal queue` / `zeal review` CLI commands.
+**Architecture:** `zeal-protocol` (v9, bumped from v8) adds `HookStage::PreMerge`, `TaskSummary`, `SubagentSummary`, `CrossReviewSummary`, and delegation/queue/review commands & events. `zeal-core` adds `bridge.rs` (256-bit bearer-token `CapabilityRegistry` with monotonic privilege attenuation + local MCP HTTP/stdio bridge wiring live Phase 2B `code_intel.rs`, `memory.rs`, and `extensions.rs`), `orchestrator.rs` (hierarchical delegation into shared workspaces for readers and Phase 3A `WorktreeManager` + Phase 3B `SandboxPolicy` for writers), `queue.rs` (SQLite-persisted `TaskQueueScheduler` at `SCHEMA_VERSION = 5` with concurrency limits, parked-on-permission, `notify-rust`, and `RateLimitTracker` fallback), and `review.rs` (read-only cross-provider diff review + `pre_merge` gate). `zeal-tui` and `zeal-cli` add the `Ctrl+Q` queue drawer, inline review comments in `Ctrl+D`, and `zeal queue` / `zeal review` CLI commands.
 
 **Tech Stack:** Rust 2024, `tokio`, `tokio-util`, `serde`, `serde_json`, `rand`, `subtle`, `notify-rust`, `thiserror`, `tracing`, `rusqlite` (`bundled`), `ratatui`, `crossterm`, `clap`, `anyhow`, `tempfile` (dev).
 
@@ -32,7 +32,7 @@
 
 ---
 
-### Task 1: Protocol v7 Extensions for Delegation, Task Queue & Cross-Review (`zeal-protocol`)
+### Task 1: Protocol v9 Extensions for Delegation, Task Queue & Cross-Review (`zeal-protocol`)
 
 **Files:**
 - Modify: `crates/zeal-protocol/src/lib.rs`
@@ -40,9 +40,9 @@
 - Test: `crates/zeal-protocol/tests/protocol_roundtrip.rs`
 
 **Interfaces:**
-- Consumes: `zeal-protocol` (v6 from Phase 3B)
+- Consumes: `zeal-protocol` (v8 on `main`)
 - Produces:
-  - `pub const PROTOCOL_VERSION: u32 = 7;`
+  - `pub const PROTOCOL_VERSION: u32 = 9;`
   - `HookStage::PreMerge` (`as_str() -> "pre_merge"`)
   - `pub enum TaskIsolation { Worktree, Local }` (`Default` = `Worktree`)
   - `pub enum TaskStatus { Queued, Running, Parked, Done, Failed, Cancelled }`
@@ -55,7 +55,7 @@
   - `ClientCommand::is_privileged`: `EnqueueTask` with `AutonomyMode::AutoWorkspace | Yolo` or `CancelTask`? Keep `EnqueueTask` checking `allow_privileged` if requesting elevated autonomy; `ApprovePermission`/`DenyPermission`/`SetAutonomyMode`/`ApplyWorktreeHunks`/`RemoveWorktree`/`TrustWorkspace`/`UpdateSettings` remain privileged.
   - New `ServerEvent` variants: `SubagentUpdated { agent: SubagentSummary }`, `TaskQueueUpdated { tasks: Vec<TaskSummary> }`, `CrossReviewCompleted { review: CrossReviewSummary }`
 
-- [ ] **Step 1: Write failing protocol v7 roundtrip tests**
+- [ ] **Step 1: Write failing protocol v9 roundtrip tests**
 
 In `crates/zeal-protocol/tests/protocol_roundtrip.rs`, add `roundtrip_phase_3c_orchestration_queue_and_review_types`.
 
@@ -64,7 +64,7 @@ In `crates/zeal-protocol/tests/protocol_roundtrip.rs`, add `roundtrip_phase_3c_o
 Run: `cargo test -p zeal-protocol`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement protocol v7 types and update workspace match sites**
+- [ ] **Step 3: Implement protocol v9 types and update workspace match sites**
 
 Update `crates/zeal-protocol/src/lib.rs` and minimal exhaustive matches in `zeal-core`, `zeal-tui`, and `zeal-cli`.
 
@@ -77,7 +77,7 @@ Expected: PASS.
 
 ```powershell
 git add crates/zeal-protocol crates/zeal-core crates/zeal-tui crates/zeal-cli
-git commit -m "feat(protocol): bump protocol to v7 with delegation, task queue, and cross-review events"
+git commit -m "feat(protocol): bump protocol to v9 with delegation, task queue, and cross-review events"
 ```
 
 ---
@@ -90,7 +90,7 @@ git commit -m "feat(protocol): bump protocol to v7 with delegation, task queue, 
 - Test: `crates/zeal-core/tests/internal_mcp_bridge.rs`
 
 **Interfaces:**
-- Consumes: `zeal-protocol`, `subtle`, `rand`
+- Consumes: `zeal-protocol`, `crate::code_intel`, `crate::memory` (`normalize_memory`, `MemoryScope::Workspace`), `crate::extensions::Extensions`, `subtle`, `rand`
 - Produces:
   - `pub struct AgentCapability { pub agent_id: String, pub session_id: String, pub workspace_root: PathBuf, pub worktree_path: Option<PathBuf>, pub autonomy_mode: AutonomyMode, pub depth: u8, pub max_depth: u8, pub enabled_plugins: HashSet<String> }`
   - `pub struct BridgeToken(String)` (redacted `Debug`, 256-bit `OsRng` hex)
@@ -132,7 +132,7 @@ git commit -m "feat(core): add capability-scoped Internal MCP Bridge with monoto
 
 **Files:**
 - Create: `crates/zeal-core/src/orchestrator.rs`
-- Modify: `crates/zeal-core/src/store.rs` (migrate `SCHEMA_VERSION = 4`: add `agents`, `tasks`, and `cross_reviews` tables matching §11.2)
+- Modify: `crates/zeal-core/src/store.rs` (migrate `SCHEMA_VERSION = 5` from v4: add `agents`, `tasks`, and `cross_reviews` tables matching §11.2)
 - Modify: `crates/zeal-agents/src/lib.rs`, `claude.rs`, `codex.rs`, `acp.rs` (accept optional `bridge_endpoint: Option<BridgeEndpointConfig>` on `BackendTurnRequest` to inject MCP bridge into spawned external CLIs)
 - Modify: `crates/zeal-core/src/native_agent.rs` (add `spawn_agent` tool to Native agent's toolset!)
 - Modify: `crates/zeal-core/src/engine.rs` (wire `Orchestrator`, handle `ClientCommand::SpawnAgent`, propagate parent cancel -> child cancel + token revoke)
@@ -157,7 +157,7 @@ In `crates/zeal-core/tests/hierarchical_delegation.rs`, write tests:
 Run: `cargo test -p zeal-core --test hierarchical_delegation`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `orchestrator.rs`, DB migration v4, and bridge injection**
+- [ ] **Step 3: Implement `orchestrator.rs`, DB migration v5, and bridge injection**
 
 - Always use `parent_cancel.child_token()` for child runs and revoke the child's `BridgeToken` in an RAII drop guard on exit.
 
@@ -280,7 +280,7 @@ git commit -m "feat(core): add Cross-Agent Review, inline finding parser, and pr
 - Test: unit tests in `crates/zeal-tui/src/queue_view.rs` & `diff_view.rs` + end-to-end Phase 3 scenario test in `crates/zeal-cli/tests/orchestration_cli.rs`
 
 **Interfaces:**
-- Consumes: `zeal-protocol` (v7), `zeal-core`, `zeal-daemon`
+- Consumes: `zeal-protocol` (v9), `zeal-core`, `zeal-daemon`
 - Produces:
   - `zeal-tui`: `Ctrl+Q` Task Queue & Subagents drawer (view statuses `queued`/`running`/`parked`/`done`/`failed`, `c` cancel task, `Enter` attach to task session/diff); inline `ReviewFinding` annotations in `Ctrl+D` diff view (`r` cross-review, `f` address findings)
   - `zeal-cli`:
