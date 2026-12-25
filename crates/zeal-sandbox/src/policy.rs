@@ -3,6 +3,7 @@
 
 use crate::SandboxError;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use zeal_protocol::SandboxMode;
 
@@ -193,6 +194,39 @@ pub fn build_env(policy: &SandboxPolicy, base_env: Vec<(String, String)>) -> Vec
         env.push(("TEMP".to_string(), tmp.clone()));
         env.push(("TMP".to_string(), tmp.clone()));
         env.push(("TMPDIR".to_string(), tmp));
+    }
+
+    env
+}
+
+/// Scrubs all `ZEAL_*` control environment variables (case-insensitively) from
+/// `OsString` pairs without losing non-UTF-8 values, and redirects
+/// `TEMP`/`TMP`/`TMPDIR` to `policy.temp_dir` when sandboxing is enabled.
+#[must_use]
+pub fn build_env_os(
+    policy: &SandboxPolicy,
+    base_env: Vec<(OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    let isolate_tmp = policy.mode != SandboxMode::Off && !policy.temp_dir.as_os_str().is_empty();
+    let mut env: Vec<(OsString, OsString)> = base_env
+        .into_iter()
+        .filter(|(k, _)| {
+            let upper = k.to_string_lossy().to_ascii_uppercase();
+            if upper.starts_with("ZEAL_") {
+                return false;
+            }
+            if isolate_tmp && matches!(upper.as_str(), "TEMP" | "TMP" | "TMPDIR") {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    if isolate_tmp {
+        let tmp = OsString::from(clean_temp_path(&policy.temp_dir));
+        env.push((OsString::from("TEMP"), tmp.clone()));
+        env.push((OsString::from("TMP"), tmp.clone()));
+        env.push((OsString::from("TMPDIR"), tmp));
     }
 
     env
@@ -398,6 +432,64 @@ mod tests {
         }
         for mode in [SandboxMode::Off, SandboxMode::WorkspaceWrite] {
             assert!(check_enforceable(&policy(mode, true), system(false)).is_ok());
+        }
+    }
+
+    #[test]
+    fn build_env_os_preserves_non_utf8_and_respects_mode_off() {
+        #[cfg(windows)]
+        let raw_val = {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[0xD800, b'x' as u16])
+        };
+        #[cfg(unix)]
+        let raw_val = {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(vec![0xff, b'x'])
+        };
+
+        let base = vec![
+            (OsString::from("RAW_NON_UTF8"), raw_val.clone()),
+            (OsString::from("ZEAL_TOKEN"), OsString::from("secret")),
+            (OsString::from("TEMP"), OsString::from("/orig/tmp")),
+        ];
+
+        // Mode Off does not redirect TEMP even if temp_dir is set, but still scrubs ZEAL_*.
+        let off = SandboxPolicy::for_workspace(
+            SandboxMode::Off,
+            PathBuf::from("ws"),
+            PathBuf::from("unused-tmp"),
+        );
+        let off_env = build_env_os(&off, base.clone());
+        assert!(off_env.iter().all(|(k, _)| {
+            !k.to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("ZEAL_")
+        }));
+        assert!(
+            off_env
+                .iter()
+                .any(|(k, v)| k == "RAW_NON_UTF8" && *v == raw_val)
+        );
+        assert!(off_env.iter().any(|(k, v)| k == "TEMP" && v == "/orig/tmp"));
+
+        // Mode WorkspaceWrite preserves non-UTF-8 and redirects TEMP/TMP/TMPDIR.
+        let active = SandboxPolicy::for_workspace(
+            SandboxMode::WorkspaceWrite,
+            PathBuf::from("ws"),
+            PathBuf::from("/sbx/tmp"),
+        );
+        let active_env = build_env_os(&active, base);
+        assert!(
+            active_env
+                .iter()
+                .any(|(k, v)| k == "RAW_NON_UTF8" && *v == raw_val)
+        );
+        for var in ["TEMP", "TMP", "TMPDIR"] {
+            assert!(
+                active_env.iter().any(|(k, v)| k == var && v == "/sbx/tmp"),
+                "expected {var}=/sbx/tmp in {active_env:?}"
+            );
         }
     }
 }

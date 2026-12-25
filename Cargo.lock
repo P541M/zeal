@@ -7965,6 +7965,7 @@ dependencies = [
  "url",
  "zeal-process",
  "zeal-protocol",
+ "zeal-sandbox",
 ]
 
 [[package]]

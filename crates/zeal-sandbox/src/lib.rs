@@ -11,13 +11,14 @@ mod unix;
 mod windows;
 
 pub use policy::{
-    SandboxCapabilities, SandboxPolicy, build_bwrap_args, build_env, build_seatbelt_profile,
-    clean_temp_path, validate_policy,
+    SandboxCapabilities, SandboxPolicy, build_bwrap_args, build_env, build_env_os,
+    build_seatbelt_profile, clean_temp_path, validate_policy,
 };
 #[cfg(windows)]
 pub use windows::{JobObjectGuard, attach_pid_to_sandbox_job, create_restricted_token};
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io;
 use std::process::ExitStatus;
 use thiserror::Error;
@@ -137,6 +138,16 @@ impl SandboxRunner {
         policy::build_env(policy, base_env)
     }
 
+    /// Scrubs `ZEAL_*` env vars from `OsString` pairs without losing non-UTF-8
+    /// values and redirects `TEMP`/`TMP`/`TMPDIR` when sandboxing is enabled.
+    #[must_use]
+    pub fn build_env_os(
+        policy: &SandboxPolicy,
+        base_env: Vec<(OsString, OsString)>,
+    ) -> Vec<(OsString, OsString)> {
+        policy::build_env_os(policy, base_env)
+    }
+
     /// Generates a macOS Seatbelt profile for `policy` (testable on every OS).
     #[must_use]
     pub fn build_seatbelt_profile(policy: &SandboxPolicy) -> String {
@@ -217,6 +228,48 @@ impl SandboxRunner {
         }
 
         let effective_env = Self::build_env(policy, merge_command_env(cmd));
+        let is_batch_file = std::path::Path::new(cmd.as_std().get_program())
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+
+        cmd.env_clear();
+        cmd.envs(effective_env);
+        if cfg!(windows) && is_batch_file {
+            cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+        }
+
+        #[cfg(windows)]
+        {
+            windows::spawn_platform(cmd, policy)
+        }
+        #[cfg(unix)]
+        {
+            unix::spawn_platform(cmd, policy)
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            Err(SandboxError::SetupFailed(
+                "unsupported operating system for SandboxRunner".to_string(),
+            ))
+        }
+    }
+
+    /// Like [`Self::spawn`], but uses the caller's exact `OsString` environment
+    /// instead of inheriting ambient `std::env::vars()`. Preserves non-UTF-8
+    /// values and caller-scrubbed environments while still stripping `ZEAL_*`
+    /// and isolating `TEMP`/`TMP`/`TMPDIR` when `policy.mode != SandboxMode::Off`.
+    pub fn spawn_with_env_os(
+        cmd: &mut Command,
+        env: Vec<(OsString, OsString)>,
+        policy: &SandboxPolicy,
+    ) -> Result<SandboxedChild, SandboxError> {
+        Self::validate_policy(policy)?;
+
+        if policy.mode != SandboxMode::Off {
+            Self::create_private_temp_dir(&policy.temp_dir)?;
+        }
+
+        let effective_env = Self::build_env_os(policy, env);
         let is_batch_file = std::path::Path::new(cmd.as_std().get_program())
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));

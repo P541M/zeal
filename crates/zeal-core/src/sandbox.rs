@@ -71,6 +71,9 @@ pub(crate) enum SandboxRole {
     Queue,
     /// Cross-agent reviewer; `ReadOnly` where supported, otherwise `WorkspaceWrite`.
     Review,
+    /// `stdio` MCP server; respects `settings.mode` for interactive turns, and
+    /// upgrades `Off` to `WorkspaceWrite` for unattended work (D20).
+    Mcp { unattended: bool },
 }
 
 fn resolve_mode(
@@ -104,6 +107,17 @@ fn resolve_mode(
                 SandboxMode::ReadOnly
             } else {
                 SandboxMode::WorkspaceWrite
+            }
+        }
+        SandboxRole::Mcp { unattended } => {
+            if !unattended {
+                settings_mode
+            } else if settings_mode == SandboxMode::Off
+                || (settings_mode == SandboxMode::ReadOnly && !fs_write_isolation)
+            {
+                SandboxMode::WorkspaceWrite
+            } else {
+                settings_mode
             }
         }
     }
@@ -254,6 +268,27 @@ pub(crate) fn build_review_sandbox_policy(
         state_dir,
         reviewer_agent_id,
     )
+}
+
+/// Builds a [`SandboxPolicy`] for a `stdio` MCP server (D20).
+///
+/// Grants the workspace, a private temp directory, and toolchain caches (`npx`,
+/// `uvx`), without granting any external agent's state directory.
+#[must_use]
+pub(crate) fn build_mcp_sandbox_policy(
+    settings: &SandboxSettings,
+    workspace_root: &Path,
+    state_dir: &Path,
+    server_name: &str,
+    unattended: bool,
+) -> SandboxPolicy {
+    let mode = resolve_mode(
+        settings.mode,
+        SandboxRole::Mcp { unattended },
+        SandboxRunner::capabilities().fs_write_isolation,
+    );
+    let label = format!("mcp-{}", sanitize_temp_label(server_name, "server"));
+    build_sandbox_policy_with_mode(settings, mode, None, workspace_root, state_dir, &label)
 }
 
 #[cfg(test)]
@@ -465,5 +500,38 @@ mod tests {
         assert!(session.join("notes.txt").is_file());
         remove_old_sandbox_temp_dirs(root.path(), Duration::ZERO);
         assert!(!session.exists());
+    }
+
+    #[test]
+    fn mcp_policy_grants_toolchain_caches_without_agent_state_and_upgrades_unattended() {
+        let home = dirs::home_dir().expect("home");
+        let off_settings = SandboxSettings {
+            mode: SandboxMode::Off,
+            ..SandboxSettings::default()
+        };
+        let state_dir = Path::new("state/zeal");
+        let ws = Path::new("ws");
+
+        let interactive = build_mcp_sandbox_policy(&off_settings, ws, state_dir, "docs", false);
+        assert_eq!(interactive.mode, SandboxMode::Off);
+        assert!(interactive.always_writable_roots.is_empty());
+        assert!(
+            !interactive
+                .denied_read_paths
+                .iter()
+                .any(|d| interactive.temp_dir.starts_with(d))
+        );
+        for rel in TOOLCHAIN_CACHE_PATHS {
+            assert!(interactive.extra_writable_roots.contains(&home.join(rel)));
+        }
+        for rel in [".claude", ".codex", ".gemini"] {
+            let p = home.join(rel);
+            assert!(!interactive.extra_writable_roots.contains(&p));
+            assert!(!interactive.always_writable_roots.contains(&p));
+        }
+
+        let unattended = build_mcp_sandbox_policy(&off_settings, ws, state_dir, "docs", true);
+        assert_eq!(unattended.mode, SandboxMode::WorkspaceWrite);
+        assert!(unattended.always_writable_roots.is_empty());
     }
 }
