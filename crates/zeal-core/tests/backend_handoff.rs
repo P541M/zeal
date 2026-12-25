@@ -102,6 +102,8 @@ fn init_git_repo(path: &Path) {
         assert!(status.success(), "git {args:?} failed");
     };
     run(&["init"]);
+    // A watcher per repository, which some systems start by default, can block Git.
+    run(&["config", "core.fsmonitor", "false"]);
     run(&["config", "user.email", "test@zeal.local"]);
     run(&["config", "user.name", "Zeal Test"]);
     std::fs::write(path.join("notes.txt"), "hello world\n").expect("seed notes.txt");
