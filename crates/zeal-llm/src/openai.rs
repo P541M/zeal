@@ -95,12 +95,12 @@ impl LlmProvider for OpenAiProvider {
                         .pointer("/prompt_tokens_details/cached_tokens")
                         .and_then(Value::as_u64);
                     let output_tokens = u.get("completion_tokens").and_then(Value::as_u64);
-                    let cost_micros = estimate_cost_micros(
-                        &req.model,
-                        input_tokens.unwrap_or(0),
-                        cached_tokens.unwrap_or(0),
-                        output_tokens.unwrap_or(0),
-                    );
+                    let cost_micros = match (input_tokens, output_tokens) {
+                        (Some(inp), Some(out)) => {
+                            estimate_cost_micros(&req.model, inp, cached_tokens.unwrap_or(0), out)
+                        }
+                        _ => None,
+                    };
                     usage = Some(TokenUsage {
                         input_tokens,
                         cached_tokens,

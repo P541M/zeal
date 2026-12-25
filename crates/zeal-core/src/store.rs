@@ -14,8 +14,10 @@ use zeal_protocol::{
 };
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
-/// Phase 0: 0, Phase 2A: 1, Phase 3A: 2, Phase 3B: 3.
-const SCHEMA_VERSION: i64 = 3;
+/// Databases written before Phase 2A report version 0; Phase 2A reports version 1;
+/// Phase 3A reports version 2; Phase 2B-2 reports version 3;
+/// Phase 3B reports version 4.
+const SCHEMA_VERSION: i64 = 4;
 
 /// Persisted metadata for a Zeal session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,7 +283,57 @@ impl EventStore {
                 created_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_handoffs_session
-                ON handoffs(session_id, created_at);",
+                ON handoffs(session_id, created_at);
+
+            CREATE TABLE IF NOT EXISTS memories (
+                rowid INTEGER PRIMARY KEY,
+                id TEXT NOT NULL UNIQUE,
+                scope TEXT NOT NULL CHECK (scope IN ('global', 'workspace')),
+                workspace_key TEXT,
+                content TEXT NOT NULL,
+                provenance TEXT NOT NULL,
+                approved_at INTEGER,
+                source_session_id TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                CHECK ((scope = 'global') = (workspace_key IS NULL))
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                content,
+                content='memories',
+                content_rowid='rowid',
+                tokenize='unicode61'
+            );
+            CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+                INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
+            END;
+            CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+                INSERT INTO memories_fts(memories_fts, rowid, content)
+                VALUES ('delete', old.rowid, old.content);
+            END;
+            CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+                INSERT INTO memories_fts(memories_fts, rowid, content)
+                VALUES ('delete', old.rowid, old.content);
+                INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
+            END;
+
+            CREATE TABLE IF NOT EXISTS usage_ledger (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id),
+                workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+                agent_backend TEXT NOT NULL,
+                provider TEXT,
+                model TEXT,
+                input_tokens INTEGER,
+                cached_tokens INTEGER,
+                output_tokens INTEGER,
+                cost_micros INTEGER,
+                turn_count INTEGER NOT NULL,
+                incomplete INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_usage_ledger_created
+                ON usage_ledger(created_at);",
         )?;
 
         ensure_column(&tx, "sessions", "model", "TEXT")?;
@@ -623,7 +675,8 @@ impl EventStore {
             if reset_external {
                 conn.execute(
                     "UPDATE sessions
-                     SET active_backend = ?1, model = ?2, acp_agent = ?3, external_session_id = NULL
+                     SET active_backend = ?1, model = ?2, acp_agent = ?3, external_session_id = NULL,
+                         handoff_seed_md = NULL
                      WHERE id = ?4",
                     params![backend.as_str(), model, acp_agent, session_id],
                 )?;
@@ -714,12 +767,40 @@ impl EventStore {
         self.get_worktree(worktree_id)
     }
 
-    /// Persists a redacted mid-session backend handoff bundle.
-    pub fn record_handoff(&self, record: &HandoffRecord) -> Result<(), CoreError> {
+    /// Hands a session to another backend: starts it without an external session, stores the
+    /// redacted summary, and keeps it for the first turn of an agent that has no history.
+    pub fn switch_backend(
+        &self,
+        record: &HandoffRecord,
+        model: Option<&str>,
+        acp_agent: Option<&str>,
+    ) -> Result<[EventEnvelope; 2], CoreError> {
+        let session = self.get_session(&record.session_id)?;
         let reason = redact_secrets(&record.reason);
         let summary_md = redact_secrets(&record.summary_md);
-        let conn = self.lock_conn()?;
-        conn.execute(
+        // The native agent has the whole history, and the summary would be old by the time
+        // another agent takes over.
+        let seed = matches!(
+            record.to_backend,
+            BackendKind::Claude | BackendKind::Codex | BackendKind::Acp
+        )
+        .then_some(&summary_md);
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE sessions
+             SET active_backend = ?1, model = ?2, acp_agent = ?3, external_session_id = NULL,
+                 handoff_seed_md = ?4
+             WHERE id = ?5",
+            params![
+                record.to_backend.as_str(),
+                model,
+                acp_agent,
+                seed,
+                record.session_id
+            ],
+        )?;
+        tx.execute(
             "INSERT INTO handoffs (id, session_id, from_backend, to_backend, reason, summary_md, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
@@ -732,7 +813,33 @@ impl EventStore {
                 record.created_at,
             ],
         )?;
-        Ok(())
+        let updated = insert_event(
+            &tx,
+            &record.session_id,
+            None,
+            &ServerEvent::SessionUpdated {
+                session_id: record.session_id.clone(),
+                autonomy_mode: session.autonomy_mode,
+                active_backend: record.to_backend,
+                model: model.map(str::to_string),
+                acp_agent: acp_agent.map(str::to_string),
+            },
+        )?;
+        let created = insert_event(
+            &tx,
+            &record.session_id,
+            None,
+            &ServerEvent::HandoffCreated {
+                handoff_id: record.id.clone(),
+                session_id: record.session_id.clone(),
+                from_backend: record.from_backend,
+                to_backend: record.to_backend,
+                reason,
+                summary_md,
+            },
+        )?;
+        tx.commit()?;
+        Ok([updated, created])
     }
 
     /// Lists all persisted handoffs for `session_id` in chronological order.
@@ -769,47 +876,6 @@ impl EventStore {
             });
         }
         Ok(results)
-    }
-
-    /// Stores (or clears) the one-shot handoff bundle seed for the next turn.
-    pub fn set_handoff_seed(
-        &self,
-        session_id: &str,
-        seed_md: Option<&str>,
-    ) -> Result<(), CoreError> {
-        let redacted = seed_md.map(redact_secrets);
-        let conn = self.lock_conn()?;
-        let updated = conn.execute(
-            "UPDATE sessions SET handoff_seed_md = ?1 WHERE id = ?2",
-            params![redacted, session_id],
-        )?;
-        if updated == 0 {
-            return Err(CoreError::SessionNotFound(session_id.to_string()));
-        }
-        Ok(())
-    }
-
-    /// Atomically reads and clears `sessions.handoff_seed_md` so the handoff
-    /// bundle is injected into at most one turn.
-    pub fn take_handoff_seed(&self, session_id: &str) -> Result<Option<String>, CoreError> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let seed: Option<String> = tx
-            .query_row(
-                "SELECT handoff_seed_md FROM sessions WHERE id = ?1",
-                params![session_id],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten();
-        if seed.is_some() {
-            tx.execute(
-                "UPDATE sessions SET handoff_seed_md = NULL, rewind_seed_pending = 0 WHERE id = ?1",
-                params![session_id],
-            )?;
-        }
-        tx.commit()?;
-        Ok(seed)
     }
 
     /// Clears `sessions.handoff_seed_md` (and `rewind_seed_pending`) once a
@@ -1127,6 +1193,34 @@ impl EventStore {
             }
         }
 
+        // Side chat goes on while the files are restored. A question asked since the safety
+        // checkpoint has seen the conversation that this rewind hides, and an answer or a
+        // promotion stays only with its question.
+        let late_side_chat: Vec<(i64, String, Option<i64>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT seq, event_type, json_extract(payload_json, '$.question_seq')
+                 FROM events
+                 WHERE session_id = ?1
+                   AND superseded_by_checkpoint_id IS NULL
+                   AND seq >= ?2
+                   AND event_type IN
+                       ('side_chat_question', 'side_chat_answer', 'side_chat_promoted')
+                 ORDER BY seq ASC",
+            )?;
+            let rows = stmt.query_map(
+                params![target.session_id, seq_to_i64(safety.event_seq)?],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for (seq, event_type, question_seq) in late_side_chat {
+            if event_type == "side_chat_question"
+                || question_seq.is_some_and(|question| hid_seqs.contains(&question))
+            {
+                hid_seqs.push(seq);
+            }
+        }
+
         hid_seqs.sort_unstable();
         hid_seqs.dedup();
         revealed_seqs.sort_unstable();
@@ -1189,17 +1283,18 @@ impl EventStore {
 
     /// Returns the configuration hash trusted for the canonical workspace `key`.
     pub fn trusted_bundle(&self, key: &str) -> Result<Option<String>, CoreError> {
-        let conn = self.lock_conn()?;
-        let sha = conn
-            .query_row(
-                "SELECT trusted_config_sha256 FROM workspaces
-                 WHERE canonical_key = ?1 AND trusted = 1
-                 ORDER BY trusted_at DESC LIMIT 1",
-                params![key],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?;
-        Ok(sha.flatten())
+        self.with_conn(|conn| {
+            let sha = conn
+                .query_row(
+                    "SELECT trusted_config_sha256 FROM workspaces
+                     WHERE canonical_key = ?1 AND trusted = 1
+                     ORDER BY trusted_at DESC LIMIT 1",
+                    params![key],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?;
+            Ok(sha.flatten())
+        })
     }
 
     /// Pins (`Some`) or clears (`None`) the trusted configuration hash of every
@@ -1326,6 +1421,14 @@ impl EventStore {
             });
         }
         Ok(records)
+    }
+
+    pub(crate) fn with_conn<T>(
+        &self,
+        op: impl FnOnce(&mut Connection) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        let mut conn = self.lock_conn()?;
+        op(&mut conn)
     }
 
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, CoreError> {
@@ -1638,5 +1741,18 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::WorktreeMerged { .. } => "worktree_merged",
         ServerEvent::HandoffCreated { .. } => "handoff_created",
         ServerEvent::ProviderHealthUpdated { .. } => "provider_health_updated",
+        ServerEvent::ContextCompacted { .. } => "context_compacted",
+        ServerEvent::ContextCompactionFailed { .. } => "context_compaction_failed",
+        ServerEvent::ContextTainted { .. } => "context_tainted",
+        ServerEvent::PinnedContext { .. } => "pinned_context",
+        ServerEvent::MemoryList { .. } => "memory_list",
+        ServerEvent::MemoryChanged { .. } => "memory_changed",
+        ServerEvent::UsageReport { .. } => "usage_report",
+        ServerEvent::ContextAttached { .. } => "context_attached",
+        ServerEvent::ExtensionNotice { .. } => "extension_notice",
+        ServerEvent::SideChatQuestion { .. } => "side_chat_question",
+        ServerEvent::SideChatAnswer { .. } => "side_chat_answer",
+        ServerEvent::SideChatPromoted { .. } => "side_chat_promoted",
+        ServerEvent::ExtensionList { .. } => "extension_list",
     }
 }

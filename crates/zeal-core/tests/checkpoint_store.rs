@@ -195,6 +195,70 @@ fn restoring_the_safety_checkpoint_undoes_the_rewind() {
 }
 
 #[test]
+fn side_chat_during_a_rewind_goes_with_its_question() {
+    let dir = TempDir::new().expect("tempdir");
+    let (store, sid) = open_store(&dir);
+    let add = |event: ServerEvent| store.append_event(&sid, None, &event).expect("event").seq;
+    let question = |content: &str| ServerEvent::SideChatQuestion {
+        content: content.to_string(),
+        fresh: false,
+    };
+    let answer = |question_seq: u64, content: &str| ServerEvent::SideChatAnswer {
+        question_seq,
+        content: content.to_string(),
+        error: None,
+    };
+    let kept = add(question("kept"));
+    let msg = add(user("go"));
+    let target = checkpoint(&store, &sid, CheckpointKind::Turn, msg);
+    let rewound = add(question("rewound"));
+    let safety = checkpoint(&store, &sid, CheckpointKind::Safety, 0);
+    // Side chat goes on while the files are restored.
+    add(answer(rewound, "rewound answer"));
+    add(answer(kept, "kept answer"));
+    add(ServerEvent::SideChatPromoted { question_seq: kept });
+    let late = add(question("asked about rewound text"));
+    add(answer(late, "late answer"));
+    store
+        .rewind_session(&target, &safety, &restored())
+        .expect("rewind");
+
+    let side = || -> Vec<ServerEvent> {
+        let events = store.events_since(&sid, 0).expect("events").into_iter();
+        events
+            .map(|env| env.event)
+            .filter(|event| {
+                matches!(
+                    event,
+                    ServerEvent::SideChatQuestion { .. }
+                        | ServerEvent::SideChatAnswer { .. }
+                        | ServerEvent::SideChatPromoted { .. }
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        side(),
+        [
+            question("kept"),
+            answer(kept, "kept answer"),
+            ServerEvent::SideChatPromoted { question_seq: kept },
+        ]
+    );
+
+    let second_safety = checkpoint(&store, &sid, CheckpointKind::Safety, 0);
+    store
+        .rewind_session(&safety, &second_safety, &restored())
+        .expect("undo");
+    let undone = side();
+    assert!(undone.contains(&question("rewound")), "{undone:?}");
+    assert!(
+        undone.contains(&answer(rewound, "rewound answer")),
+        "{undone:?}"
+    );
+}
+
+#[test]
 fn new_external_session_clears_the_pending_seed() {
     let dir = TempDir::new().expect("tempdir");
     let (store, sid) = open_store(&dir);

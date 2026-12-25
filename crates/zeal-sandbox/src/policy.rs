@@ -111,6 +111,29 @@ pub fn validate_policy(policy: &SandboxPolicy) -> Result<(), SandboxError> {
     Ok(())
 }
 
+/// Refuses limits that would silently not apply. The default mode is let through
+/// without write isolation, because no system but Unix has it yet.
+pub fn check_enforceable(
+    policy: &SandboxPolicy,
+    capabilities: SandboxCapabilities,
+) -> Result<(), SandboxError> {
+    // The wrapper that isolates writes is also the one that cuts the network.
+    if policy.mode == SandboxMode::Off || capabilities.fs_write_isolation {
+        return Ok(());
+    }
+    if policy.mode == SandboxMode::ReadOnly {
+        return Err(SandboxError::SetupFailed(
+            "sandbox mode 'read_only' cannot be enforced on this system".to_string(),
+        ));
+    }
+    if !policy.allow_network {
+        return Err(SandboxError::SetupFailed(
+            "sandbox setting 'allow_network = false' cannot be enforced on this system".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_path_chars(field: &str, path: &Path) -> Result<(), SandboxError> {
     let text = path.to_string_lossy();
     if text.contains('\0') || text.contains('\n') || text.contains('\r') {
@@ -285,4 +308,37 @@ pub fn build_bwrap_args(policy: &SandboxPolicy, program: &str, args: &[String]) 
     out.push(program.to_string());
     out.extend(args.iter().cloned());
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_that_would_not_apply_are_refused() {
+        let policy = |mode, allow_network| SandboxPolicy {
+            allow_network,
+            ..SandboxPolicy::for_workspace(mode, PathBuf::from("ws"), PathBuf::from("tmp"))
+        };
+        let system = |fs_write_isolation| SandboxCapabilities {
+            process_tree_kill: true,
+            resource_quotas: true,
+            restricted_token: false,
+            fs_write_isolation,
+        };
+        for (mode, allow_network) in [
+            (SandboxMode::ReadOnly, true),
+            (SandboxMode::WorkspaceWrite, false),
+        ] {
+            let policy = policy(mode, allow_network);
+            assert!(check_enforceable(&policy, system(true)).is_ok());
+            assert!(matches!(
+                check_enforceable(&policy, system(false)),
+                Err(SandboxError::SetupFailed(_))
+            ));
+        }
+        for mode in [SandboxMode::Off, SandboxMode::WorkspaceWrite] {
+            assert!(check_enforceable(&policy(mode, true), system(false)).is_ok());
+        }
+    }
 }

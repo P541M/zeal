@@ -1,15 +1,16 @@
 //! Workspace Trust: hash-pinned activation of repo-local configuration (D19).
 
 use crate::CoreError;
-use crate::config::AcpAgentEntry;
+use crate::config::{AcpAgentEntry, LspServerConfig, validate_lsp_server};
 use crate::hooks::{HookSet, HookSource};
 use crate::permissions::{PolicyOverlay, redact_secrets, strip_windows_verbatim_prefix};
 use crate::store::EventStore;
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, Metadata};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use zeal_mcp::{McpServerConfig, Origin, ValueRef};
 use zeal_protocol::{AutonomyMode, ProjectConfigFile, ServerEvent, WorkspaceTrustState};
 use zeal_tools::sha256_hex;
 
@@ -28,14 +29,84 @@ const MAX_WALK_DEPTH: usize = 16;
 /// Maximum total directory entries visited across the entire bundle walk.
 const MAX_VISITED_ENTRIES: usize = 20_000;
 
+/// Holds secrets: a change needs a new review, but the content is not shown.
+const SECRET_AGENT_FILE: &str = ".gemini/.env";
+
+/// Files that the ACP agents Antigravity, Gemini CLI, and OpenCode read from a
+/// repository: they configure servers, hooks, and plugins, which run programs.
+const ACP_AGENT_FILES: &[(&str, &[&str])] = &[
+    (".agent", &["hooks.json", "mcp_config.json"]),
+    (".agents", &["hooks.json", "mcp_config.json"]),
+    (".gemini", &["settings.json", ".env"]),
+    (
+        ".opencode",
+        &["opencode.json", "opencode.jsonc", "package.json"],
+    ),
+];
+
+/// Directories of these agents and which of their files are covered. OpenCode accepts
+/// the singular and the plural form, and Antigravity still reads the older `.agent`.
+const ACP_AGENT_DIRS: &[(&str, FileMatch, &[&str])] = &[
+    (".agent", FileMatch::Any, &["plugins"]),
+    (".agent", FileMatch::MarkdownExt, &["rules", "workflows"]),
+    (".agent", FileMatch::SkillMd, &["skills"]),
+    (".agents", FileMatch::Any, &["plugins"]),
+    (".agents", FileMatch::MarkdownExt, &["rules", "workflows"]),
+    (".agents", FileMatch::SkillMd, &["skills"]),
+    (
+        ".gemini",
+        FileMatch::Any,
+        &["agents", "commands", "extensions", "hooks", "policies"],
+    ),
+    (".gemini", FileMatch::SkillMd, &["skills"]),
+    (
+        ".opencode",
+        FileMatch::Any,
+        &[
+            "agent", "agents", "command", "commands", "mode", "modes", "plugin", "plugins", "tool",
+            "tools",
+        ],
+    ),
+    (".opencode", FileMatch::SkillMd, &["skill", "skills"]),
+];
+
+/// Files that agents look for in the workspace and in every directory above it.
+///
+/// `bunfig.toml` can name scripts that the runtime of OpenCode loads when it starts.
+const FILES_IN_ALL_PARENTS: &[&str] = &[
+    ".mcp.json",
+    "opencode.json",
+    "opencode.jsonc",
+    "bunfig.toml",
+];
+
 /// Prefix of the bundle hash input, so the format can change without collisions.
-const BUNDLE_DOMAIN: &str = "zeal-trust-v2";
+const BUNDLE_DOMAIN: &str = "zeal-trust-v4";
+
+/// Language server settings a trusted project's `.zeal/config.toml` may contribute.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectLsp {
+    pub enabled: Option<bool>,
+    pub run_project_code: Option<bool>,
+    pub servers: BTreeMap<String, LspServerConfig>,
+}
+
+/// MCP server settings a trusted project's `.zeal/config.toml` may contribute.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectMcp {
+    pub servers: BTreeMap<String, McpServerConfig>,
+    pub disabled: Vec<String>,
+}
 
 /// Configuration a trusted repository contributes to a turn.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectPolicy {
     pub overlay: PolicyOverlay,
     pub hooks: HookSet,
+    pub lsp: ProjectLsp,
+    pub mcp: ProjectMcp,
     /// Custom ACP binaries declared in `.zeal/config.toml` (only populated when trusted).
     pub acp_agents: HashMap<String, AcpAgentEntry>,
 }
@@ -54,6 +125,8 @@ pub struct WorkspaceTrust {
     pub policy: ProjectPolicy,
     pub files: Vec<ProjectConfigFile>,
     pub notices: Vec<String>,
+    /// MCP settings as written, trusted or not. Only for display; use `policy.mcp`.
+    pub declared_mcp: ProjectMcp,
     key: Option<String>,
 }
 
@@ -84,6 +157,7 @@ impl WorkspaceTrust {
             policy: ProjectPolicy::default(),
             files: Vec::new(),
             notices: Vec::new(),
+            declared_mcp: ProjectMcp::default(),
             key: None,
         };
         let bundle = match read_bundle(root, home, ancestor_stop) {
@@ -109,6 +183,7 @@ impl WorkspaceTrust {
                 return trust;
             }
         };
+        trust.declared_mcp = policy.mcp.clone();
         trust.notices = notices.into_iter().map(|n| redact_secrets(&n)).collect();
 
         match store.trusted_bundle(&key) {
@@ -210,6 +285,8 @@ impl WorkspaceTrust {
         self.policy = ProjectPolicy {
             overlay: PolicyOverlay::read_only(),
             hooks: HookSet::default(),
+            lsp: ProjectLsp::default(),
+            mcp: ProjectMcp::default(),
             acp_agents: HashMap::new(),
         };
     }
@@ -375,8 +452,16 @@ fn read_bundle_with_limit(
             collector.push(label, content)?;
         }
     }
+    walk_contained_dir(
+        &mut collector,
+        &real_root,
+        &Path::new(".zeal").join("skills"),
+        ".zeal/skills",
+        repo_root,
+        FileMatch::SkillMd,
+    )?;
 
-    // Workspace and enclosing Git repository ancestors for Claude Code and Codex.
+    // Workspace and enclosing Git repository ancestors for the external agents.
     for (depth, dir) in ancestors.iter().take(max_repo_depth + 1) {
         if real_home.as_deref() == Some(dir.as_path()) {
             continue;
@@ -435,21 +520,46 @@ fn read_bundle_with_limit(
             repo_root,
             FileMatch::Any,
         )?;
+
+        for (container, names) in ACP_AGENT_FILES {
+            check_container_dir(dir, container, &format!("{prefix}{container}"), repo_root)?;
+            for name in *names {
+                let rel = Path::new(container).join(name);
+                let label = format!("{prefix}{container}/{name}");
+                if let Some(content) = read_contained_file(dir, &rel, &label, repo_root)? {
+                    collector.push(label, content)?;
+                }
+            }
+        }
+        for (container, matcher, names) in ACP_AGENT_DIRS {
+            for name in *names {
+                walk_contained_dir(
+                    &mut collector,
+                    dir,
+                    &Path::new(container).join(name),
+                    &format!("{prefix}{container}/{name}"),
+                    repo_root,
+                    *matcher,
+                )?;
+            }
+        }
     }
 
-    // `.mcp.json` in the workspace and every parent up to the filesystem root.
+    // Single files in the workspace and every parent up to the filesystem root.
     // Inside the enclosing Git repository, links may point anywhere in `repo_root`;
     // above the Git root, a link must stay in its own directory.
     for (depth, dir) in &ancestors {
         let prefix = "../".repeat(*depth);
-        let label = format!("{prefix}.mcp.json");
         let boundary = if *depth <= max_repo_depth {
             repo_root
         } else {
             dir.as_path()
         };
-        if let Some(content) = read_contained_file(dir, Path::new(".mcp.json"), &label, boundary)? {
-            collector.push(label, content)?;
+        for name in FILES_IN_ALL_PARENTS {
+            let label = format!("{prefix}{name}");
+            if let Some(content) = read_contained_file(dir, Path::new(name), &label, boundary)? {
+                collector.push(label, content)?;
+            }
         }
     }
 
@@ -668,7 +778,11 @@ impl Bundle {
             .iter()
             .map(|(path, content)| ProjectConfigFile {
                 path: path.clone(),
-                content: content.clone(),
+                content: if path.trim_start_matches("../") == SECRET_AGENT_FILE {
+                    "(not shown: this file can hold secrets)".to_string()
+                } else {
+                    content.clone()
+                },
             })
             .collect()
     }
@@ -682,18 +796,88 @@ impl Bundle {
 
     fn parse(&self) -> Result<(ProjectPolicy, Vec<String>), String> {
         let mut notices = Vec::new();
-        let (overlay, acp_agents) = match self.get(".zeal/config.toml") {
+        let (overlay, lsp, mcp, acp_agents) = match self.get(".zeal/config.toml") {
             Some(text) => {
-                let raw: RawProjectConfig =
-                    toml::from_str(text).map_err(|err| format!(".zeal/config.toml: {err}"))?;
+                let raw: RawProjectConfig = toml::from_str(text).map_err(|err| {
+                    let reason =
+                        zeal_mcp::config::describe_toml_error(text, err.message(), err.span());
+                    format!(".zeal/config.toml: {reason}")
+                })?;
                 for key in raw.other.keys() {
                     notices.push(format!(
-                        ".zeal/config.toml: [{key}] is ignored; projects can only tighten [permissions]"
+                        ".zeal/config.toml: [{key}] is ignored; projects can only configure [permissions], [lsp], [mcp], and [acp]"
                     ));
                 }
-                (raw.permissions.into_overlay(), raw.acp.agents)
+                for (name, server) in &raw.lsp.servers {
+                    validate_lsp_server(name, server)
+                        .map_err(|err| format!(".zeal/config.toml: {err}"))?;
+                    let cmd_display = if server.command.is_empty() && name == "rust" {
+                        "rust-analyzer".to_string()
+                    } else {
+                        server.command.join(" ")
+                    };
+                    notices.push(format!(
+                        ".zeal/config.toml: [lsp] starts '{cmd_display}' as the '{name}' language server"
+                    ));
+                }
+                if raw.lsp.run_project_code == Some(true) {
+                    notices.push(
+                        ".zeal/config.toml: [lsp] lets language servers run this repository's build scripts and macros without asking"
+                            .to_string(),
+                    );
+                }
+                crate::permissions::validate_mcp_denylist(&raw.permissions.mcp_denylist)
+                    .map_err(|err| format!(".zeal/config.toml: [permissions] {err}"))?;
+                let mut has_mcp_command = false;
+                for (name, server) in &raw.mcp.servers {
+                    zeal_mcp::config::validate(name, server, Origin::Project)
+                        .map_err(|err| format!(".zeal/config.toml: {err}"))?;
+                    if !server.command.is_empty() {
+                        has_mcp_command = true;
+                        let cmd_display = server.command.join(" ");
+                        notices.push(format!(
+                            ".zeal/config.toml: [mcp] starts '{cmd_display}' as MCP server '{name}'"
+                        ));
+                    } else if let Some(raw_url) = server.url.as_deref() {
+                        let host = zeal_mcp::config::url_host(raw_url);
+                        notices.push(format!(
+                            ".zeal/config.toml: [mcp] connects to {host} as MCP server '{name}'"
+                        ));
+                    }
+                    let mut passed_vars: BTreeSet<&str> = BTreeSet::new();
+                    for vref in server
+                        .env_from
+                        .values()
+                        .chain(server.headers_from.values())
+                        .chain(server.bearer_from.iter())
+                    {
+                        if let ValueRef::Env(var) = vref {
+                            passed_vars.insert(var.as_str());
+                        }
+                    }
+                    for var in passed_vars {
+                        notices.push(format!(".zeal/config.toml: [mcp] passes {var} to it"));
+                    }
+                }
+                if has_mcp_command {
+                    notices.push(
+                        ".zeal/config.toml: [mcp] programs and scripts that these commands run are not part of this review"
+                            .to_string(),
+                    );
+                }
+                (
+                    raw.permissions.into_overlay(),
+                    raw.lsp,
+                    raw.mcp,
+                    raw.acp.agents,
+                )
             }
-            None => (PolicyOverlay::default(), HashMap::new()),
+            None => (
+                PolicyOverlay::default(),
+                ProjectLsp::default(),
+                ProjectMcp::default(),
+                HashMap::new(),
+            ),
         };
         let hooks = match self.get(".zeal/hooks.toml") {
             Some(text) => HookSet::parse(text, HookSource::Project)
@@ -704,6 +888,8 @@ impl Bundle {
             ProjectPolicy {
                 overlay,
                 hooks,
+                lsp,
+                mcp,
                 acp_agents,
             },
             notices,
@@ -721,6 +907,8 @@ struct RawProjectAcp {
 #[serde(default)]
 struct RawProjectConfig {
     permissions: RawProjectPermissions,
+    lsp: ProjectLsp,
+    mcp: ProjectMcp,
     acp: RawProjectAcp,
     #[serde(flatten)]
     other: toml::Table,
@@ -734,6 +922,7 @@ struct RawProjectPermissions {
     shell_allowlist: Option<Vec<String>>,
     shell_denylist: Vec<String>,
     extra_protected_globs: Vec<String>,
+    mcp_denylist: Vec<String>,
 }
 
 /// Accepts `"plan"` as well as the `{ type = "plan" }` form of the global config.
@@ -766,6 +955,7 @@ impl RawProjectPermissions {
             shell_allowlist: self.shell_allowlist,
             shell_denylist: self.shell_denylist,
             extra_protected_globs: self.extra_protected_globs,
+            mcp_denylist: self.mcp_denylist,
         }
     }
 }

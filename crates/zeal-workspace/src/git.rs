@@ -1,6 +1,7 @@
 //! Isolated invocations of the system `git` executable.
 
 use crate::WorkspaceError;
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,6 +18,8 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitBinary {
     path: PathBuf,
+    /// Overrides `core.worktree` of the repository.
+    work_tree: Option<PathBuf>,
 }
 
 impl GitBinary {
@@ -26,14 +29,122 @@ impl GitBinary {
         &self.path
     }
 
-    /// Runs a git command against a normal repository directory with `GIT_*` / `ZEAL_*`
-    /// variables scrubbed, repository hooks disabled, and interactive prompts off.
+    /// Runs git in a repository of the user, whose settings are not trusted: programs
+    /// that they name, such as hooks and filters, never run.
     pub(crate) fn run_in_repo<I, S>(&self, cwd: &Path, args: I) -> Result<Vec<u8>, WorkspaceError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        self.run_in_repo_and(cwd, None, args)
+    }
+
+    /// The same git, which uses only the repository in `work_tree`, and that folder whatever
+    /// `core.worktree` in the repository says.
+    pub(crate) fn with_work_tree(&self, work_tree: PathBuf) -> Self {
+        Self {
+            work_tree: Some(work_tree),
+            ..self.clone()
+        }
+    }
+
+    /// Runs git in a repository of the user, returning `Ok(None)` if git exits
+    /// with a non-zero status (used for read-only lookups such as `rev-parse`
+    /// or `config --get`).
+    pub(crate) fn run_in_repo_optional<I, S>(
+        &self,
+        cwd: &Path,
+        args: I,
+    ) -> Result<Option<Vec<u8>>, WorkspaceError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().into()).collect();
+        let output = self.run_isolated_raw(cwd, &args, &BTreeMap::new(), None)?;
+        if output.status.success() {
+            Ok(Some(output.stdout))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Like [`Self::run_in_repo`], but reads at most `max_stdout` bytes and then stops git.
+    /// The flag tells whether the output was cut.
+    pub(crate) fn run_in_repo_limited(
+        &self,
+        cwd: &Path,
+        args: &[OsString],
+        max_stdout: usize,
+    ) -> Result<(Vec<u8>, bool), WorkspaceError> {
+        let overrides = self.program_overrides(cwd)?;
+        let output = self.run_isolated_raw(cwd, args, &overrides, Some(max_stdout))?;
+        let cut = output.cut;
+        Ok((checked_stdout(args, output)?, cut))
+    }
+
+    /// Like [`Self::run_in_repo`], for a command that also works in `other`, a worktree
+    /// that can have settings of its own.
+    pub(crate) fn run_in_repo_and<I, S>(
+        &self,
+        cwd: &Path,
+        other: Option<&Path>,
+        args: I,
+    ) -> Result<Vec<u8>, WorkspaceError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().into()).collect();
+        let can_run_programs = args
+            .first()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                matches!(
+                    name,
+                    "branch" | "diff" | "diff-tree" | "ls-files" | "reset" | "status" | "worktree"
+                )
+            });
+        let mut overrides = BTreeMap::new();
+        if can_run_programs {
+            for dir in std::iter::once(cwd).chain(other) {
+                overrides.extend(self.program_overrides(dir)?);
+            }
+        }
+        self.run_isolated(cwd, &args, &overrides)
+    }
+
+    /// Settings that switch off the hooks and filters which the settings for `dir` name.
+    fn program_overrides(
+        &self,
+        dir: &Path,
+    ) -> Result<BTreeMap<String, &'static str>, WorkspaceError> {
+        let args = ["config", "--list", "--show-scope", "--name-only", "-z"].map(OsString::from);
+        let out = self.run_isolated(dir, &args, &BTreeMap::new())?;
+        // A name that cannot be switched off exactly must not be overlooked.
+        let text = String::from_utf8(out).map_err(|_| WorkspaceError::Git {
+            command: "config".to_string(),
+            detail: "the repository has a setting that is not valid UTF-8".to_string(),
+        })?;
+        Ok(overrides_for(&text))
+    }
+
+    fn run_isolated(
+        &self,
+        cwd: &Path,
+        args: &[OsString],
+        overrides: &BTreeMap<String, &str>,
+    ) -> Result<Vec<u8>, WorkspaceError> {
+        checked_stdout(args, self.run_isolated_raw(cwd, args, overrides, None)?)
+    }
+
+    fn run_isolated_raw(
+        &self,
+        cwd: &Path,
+        args: &[OsString],
+        overrides: &BTreeMap<String, &str>,
+        max_stdout: Option<usize>,
+    ) -> Result<CmdOutput, WorkspaceError> {
         let name = args
             .first()
             .map(|a| a.to_string_lossy().into_owned())
@@ -48,7 +159,28 @@ impl GitBinary {
         cmd.env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
+            // In a partial clone, git fetches missing objects from an address in the
+            // settings, which can name a program. No protocol has the name "none".
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "none")
+            // A path that starts with a colon would be a pattern otherwise.
+            .env("GIT_LITERAL_PATHSPECS", "1")
             .env("LC_ALL", "C");
+        if let Some(work_tree) = &self.work_tree {
+            cmd.env("GIT_WORK_TREE", work_tree);
+            // When the repository there is broken, git would go on with one further up.
+            if let Some(parent) = work_tree.parent() {
+                let ceiling =
+                    std::env::join_paths([parent]).map_err(|err| fail(err.to_string()))?;
+                cmd.env("GIT_CEILING_DIRECTORIES", ceiling);
+            }
+        }
+        // Passed as variables because a name with `=` is ambiguous after `-c`.
+        cmd.env("GIT_CONFIG_COUNT", overrides.len().to_string());
+        for (index, (key, value)) in overrides.iter().enumerate() {
+            cmd.env(format!("GIT_CONFIG_KEY_{index}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{index}"), value);
+        }
         let hooks_null = if cfg!(windows) { "NUL" } else { "/dev/null" };
         for setting in [
             "core.longpaths=true",
@@ -58,7 +190,7 @@ impl GitBinary {
         ] {
             cmd.arg("-c").arg(setting);
         }
-        cmd.args(&args)
+        cmd.args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -70,22 +202,56 @@ impl GitBinary {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let output = run_with_timeout(&mut cmd, None, GIT_TIMEOUT).map_err(&fail)?;
-        if !output.status.success() {
-            let text = format_git_stderr(&output.stderr);
-            return Err(fail(format!("{}: {text}", output.status)));
-        }
-        Ok(output.stdout)
+        run_with_timeout(&mut cmd, None, GIT_TIMEOUT, max_stdout).map_err(fail)
     }
+}
 
-    /// Returns `git diff --stat HEAD` (falling back to `git diff --stat` when
-    /// the repository has no commits yet).
-    pub fn diff_stat(&self, cwd: &Path) -> Result<String, WorkspaceError> {
-        let out = self
-            .run_in_repo(cwd, ["diff", "--stat", "HEAD"])
-            .or_else(|_| self.run_in_repo(cwd, ["diff", "--stat"]))?;
-        Ok(String::from_utf8_lossy(&out).trim().to_string())
+/// The output of a command that succeeded, or was stopped because its output was long enough.
+fn checked_stdout(args: &[OsString], output: CmdOutput) -> Result<Vec<u8>, WorkspaceError> {
+    if output.cut || output.status.success() {
+        return Ok(output.stdout);
     }
+    let text = format_git_stderr(&output.stderr);
+    Err(WorkspaceError::Git {
+        command: args
+            .first()
+            .map(|a| a.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        detail: format!("{}: {text}", output.status),
+    })
+}
+
+/// Overrides for the output of `git config --list --show-scope --name-only -z`.
+///
+/// This includes those of the user: a filter such as Git LFS reads further settings from
+/// the repository, which can name programs. Filtered files therefore appear as stored.
+fn overrides_for(listing: &str) -> BTreeMap<String, &'static str> {
+    let mut fields = listing.split('\0');
+    let mut overrides = BTreeMap::new();
+    while let (Some(_scope), Some(key)) = (fields.next(), fields.next()) {
+        // `section.name.variable`; the name can contain dots.
+        let Some((section, rest)) = key.split_once('.') else {
+            continue;
+        };
+        let Some((name, _)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        let values: &[(&str, &'static str)] = match section {
+            "hook" => &[("enabled", "false")],
+            "filter" => &[
+                ("clean", ""),
+                ("smudge", ""),
+                ("process", ""),
+                ("required", "false"),
+            ],
+            "diff" => &[("textconv", ""), ("command", "")],
+            _ => &[],
+        };
+        for (variable, value) in values {
+            overrides.insert(format!("{section}.{name}.{variable}"), *value);
+        }
+    }
+    overrides
 }
 
 /// Locates `git`, either at the absolute path `configured` or on `PATH`.
@@ -149,10 +315,13 @@ fn find_git_with_timeout(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let output =
-        run_with_timeout(&mut cmd, None, timeout).map_err(WorkspaceError::GitUnavailable)?;
+        run_with_timeout(&mut cmd, None, timeout, None).map_err(WorkspaceError::GitUnavailable)?;
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     match parse_version(&text) {
-        Some(version) if version >= MIN_GIT_VERSION => Ok(GitBinary { path }),
+        Some(version) if version >= MIN_GIT_VERSION => Ok(GitBinary {
+            path,
+            work_tree: None,
+        }),
         Some((major, minor)) => Err(WorkspaceError::GitUnavailable(format!(
             "git {major}.{minor} is too old; {}.{} or newer is required",
             MIN_GIT_VERSION.0, MIN_GIT_VERSION.1
@@ -168,15 +337,18 @@ struct CmdOutput {
     status: std::process::ExitStatus,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    /// Whether output was left out because of the limit.
+    cut: bool,
 }
 
 fn run_with_timeout(
     cmd: &mut Command,
     stdin: Option<Vec<u8>>,
     timeout: Duration,
+    max_stdout: Option<usize>,
 ) -> Result<CmdOutput, String> {
     let mut child = cmd.spawn().map_err(|err| err.to_string())?;
-    let (Some(mut child_in), Some(mut child_out), Some(mut child_err)) =
+    let (Some(mut child_in), Some(child_out), Some(mut child_err)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {
         return Err("missing standard streams".to_string());
@@ -196,11 +368,13 @@ fn run_with_timeout(
     let (out_tx, out_rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let result = child_out.read_to_end(&mut buf).map(|_| buf);
+        // One byte more than allowed shows that there is more.
+        let limit = max_stdout.map_or(u64::MAX, |max| (max as u64).saturating_add(1));
+        let result = child_out.take(limit).read_to_end(&mut buf).map(|_| buf);
         let _ = out_tx.send(result);
     });
 
-    let stdout = match out_rx.recv_timeout(timeout) {
+    let mut stdout = match out_rx.recv_timeout(timeout) {
         Ok(result) => result.map_err(|err| err.to_string())?,
         Err(_) => {
             let _ = child.kill();
@@ -208,6 +382,11 @@ fn run_with_timeout(
             return Err(format!("timed out after {}s", timeout.as_secs()));
         }
     };
+    let cut = max_stdout.is_some_and(|max| stdout.len() > max);
+    if cut {
+        stdout.truncate(max_stdout.unwrap_or_default());
+        let _ = child.kill();
+    }
     let status = child.wait().map_err(|err| err.to_string())?;
     let stderr = err_rx
         .recv_timeout(Duration::from_secs(5))
@@ -216,6 +395,7 @@ fn run_with_timeout(
         status,
         stdout,
         stderr,
+        cut,
     })
 }
 
@@ -291,12 +471,13 @@ impl ShadowGit {
     ) -> Result<Vec<u8>, WorkspaceError> {
         let mut cmd = self.base_command(index, work_tree, work_tree, excludes_file, cfg!(windows));
         cmd.args(["check-ignore", "--no-index", "-z", "--stdin"]);
-        let output = run_with_timeout(&mut cmd, Some(stdin), GIT_TIMEOUT).map_err(|detail| {
-            WorkspaceError::Git {
-                command: "check-ignore".to_string(),
-                detail,
-            }
-        })?;
+        let output =
+            run_with_timeout(&mut cmd, Some(stdin), GIT_TIMEOUT, None).map_err(|detail| {
+                WorkspaceError::Git {
+                    command: "check-ignore".to_string(),
+                    detail,
+                }
+            })?;
         // Exit code 0 = at least one ignored; 1 = none ignored; anything else = error.
         if output.status.success() || output.status.code() == Some(1) {
             return Ok(output.stdout);
@@ -338,7 +519,7 @@ impl ShadowGit {
         );
         cmd.args(&args);
 
-        let output = run_with_timeout(&mut cmd, stdin, GIT_TIMEOUT).map_err(&fail)?;
+        let output = run_with_timeout(&mut cmd, stdin, GIT_TIMEOUT, None).map_err(fail)?;
         if !output.status.success() {
             let text = format_git_stderr(&output.stderr);
             return Err(fail(format!("{}: {text}", output.status)));
@@ -579,6 +760,31 @@ mod tests {
             Some((2, 39))
         );
         assert_eq!(parse_version("nonsense"), None);
+    }
+
+    #[test]
+    fn hooks_and_filters_of_all_scopes_are_switched_off() {
+        let listing = "global\0filter.lfs.process\0global\0hook.mine.command\0\
+                       local\0filter.a.b=c.clean\0worktree\0hook.x.y.event\0\
+                       local\0hook.jobs\0local\0core.bare\0";
+        let overrides = overrides_for(listing);
+        let keys: Vec<&str> = overrides.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "filter.a.b=c.clean",
+                "filter.a.b=c.process",
+                "filter.a.b=c.required",
+                "filter.a.b=c.smudge",
+                "filter.lfs.clean",
+                "filter.lfs.process",
+                "filter.lfs.required",
+                "filter.lfs.smudge",
+                "hook.mine.enabled",
+                "hook.x.y.enabled",
+            ]
+        );
+        assert_eq!(overrides["hook.x.y.enabled"], "false");
     }
 
     #[test]

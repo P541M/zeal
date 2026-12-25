@@ -569,6 +569,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
+name = "foldhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
 name = "form_urlencoded"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -741,7 +747,7 @@ checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 dependencies = [
  "allocator-api2",
  "equivalent",
- "foldhash",
+ "foldhash 0.1.5",
 ]
 
 [[package]]
@@ -1516,6 +1522,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "regex-automata"
 version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1767,6 +1785,8 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",
@@ -1918,6 +1938,12 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "streaming-iterator"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b2231b7c3057d5e4ad0156fb3dc807d900806020c5ffa3ee6ff2c8c76fb8520"
 
 [[package]]
 name = "strsim"
@@ -2267,6 +2293,56 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-log",
+]
+
+[[package]]
+name = "tree-sitter"
+version = "0.25.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78f873475d258561b06f1c595d93308a7ed124d9977cb26b148c2084a4a3cc87"
+dependencies = [
+ "cc",
+ "regex",
+ "regex-syntax",
+ "serde_json",
+ "streaming-iterator",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-language"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009994f150cc0cd50ff54917d5bc8bffe8cad10ca10d81c34da2ec421ae61782"
+
+[[package]]
+name = "tree-sitter-python"
+version = "0.23.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d065aaa27f3aaceaf60c1f0e0ac09e1cb9eb8ed28e7bcdaa52129cffc7f4b04"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-rust"
+version = "0.24.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "439e577dbe07423ec2582ac62c7531120dbfccfa6e5f92406f93dd271a120e45"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-typescript"
+version = "0.23.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c5f76ed8d947a75cc446d5fccd8b602ebf0cde64ccf2ffa434d873d7a575eff"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
 ]
 
 [[package]]
@@ -2774,6 +2850,7 @@ dependencies = [
 name = "zeal-agents"
 version = "0.1.0"
 dependencies = [
+ "dirs",
  "serde",
  "serde_json",
  "tempfile",
@@ -2782,6 +2859,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
+ "zeal-process",
  "zeal-protocol",
  "zeal-sandbox",
 ]
@@ -2828,6 +2906,8 @@ dependencies = [
  "windows-sys 0.59.0",
  "zeal-agents",
  "zeal-llm",
+ "zeal-mcp",
+ "zeal-plugins",
  "zeal-protocol",
  "zeal-sandbox",
  "zeal-tools",
@@ -2839,6 +2919,7 @@ name = "zeal-daemon"
 version = "0.1.0"
 dependencies = [
  "rand 0.8.8",
+ "serde_json",
  "subtle",
  "tempfile",
  "thiserror 2.0.24",
@@ -2848,6 +2929,8 @@ dependencies = [
  "uuid",
  "windows-sys 0.59.0",
  "zeal-core",
+ "zeal-llm",
+ "zeal-mcp",
  "zeal-protocol",
 ]
 
@@ -2869,6 +2952,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeal-mcp"
+version = "0.1.0"
+dependencies = [
+ "eventsource-stream",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "url",
+ "zeal-process",
+ "zeal-protocol",
+]
+
+[[package]]
+name = "zeal-plugins"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "toml",
+ "zeal-mcp",
+ "zeal-protocol",
+]
+
+[[package]]
+name = "zeal-process"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tokio",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "zeal-protocol"
 version = "0.1.0"
 dependencies = [
@@ -2887,7 +3012,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
- "tracing",
  "windows-sys 0.59.0",
  "zeal-protocol",
 ]
@@ -2909,7 +3033,14 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
+ "toml",
  "tracing",
+ "tree-sitter",
+ "tree-sitter-python",
+ "tree-sitter-rust",
+ "tree-sitter-typescript",
+ "url",
+ "zeal-process",
  "zeal-protocol",
  "zeal-sandbox",
 ]

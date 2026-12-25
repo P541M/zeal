@@ -1,22 +1,35 @@
+mod side;
+mod turn_context;
+
+use self::side::{SideChats, SideTasks};
+use self::turn_context::{MentionPlace, MentionUse, prompt_with_blocks, without_mentions};
 use crate::CoreError;
 use crate::checkpoints::{CheckpointService, TurnGuard};
-use crate::config::{SandboxSettings, ZealConfig};
+use crate::code_intel::{SymbolIndexes, is_excluded, workspace_servers};
+use crate::config::{LspConfig, SandboxSettings, ZealConfig};
+use crate::extensions::{Extensions, load_plugins, plugin_skill_dirs};
 use crate::handoff::{HandoffRecord, build_handoff_bundle};
 use crate::hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
+use crate::instructions::{SkillSources, list_skills};
+use crate::memory::NewMemory;
 use crate::native_agent::NativeAgentBackend;
 use crate::permissions::{
     BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest, redact_secrets,
 };
+use crate::pins;
 use crate::routing::{RateLimitTracker, TRACKED_PROVIDERS};
+use crate::side_chat::promoted_blocks;
 use crate::store::{
     CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,
     WorktreeRecord, now_unix_secs,
 };
 use crate::trust::{ProjectPolicy, WorkspaceTrust};
+use crate::usage::{LedgerEntry, TurnUsage};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -27,17 +40,20 @@ use zeal_agents::{
     ClaudeCodeConfig, CodexBackend, CodexConfig, EchoBackend, PermissionCallback,
     ToolResultCallback, builtin_acp_presets,
 };
-use zeal_llm::SecretStore;
+use zeal_llm::{SecretStore, parse_provider_and_model};
+use zeal_mcp::{Limits, ManagerHooks};
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckpointKind, ClientCommand, DiffHunk, DiffLine, DiffLineKind,
-    EventEnvelope, FileDiff, FileDiffStatus, HookStage, PermissionDecision, PermissionScope,
-    ServerEvent, SessionSummary, WorkspaceRef, WorkspaceTrustState, WorktreeStatus,
+    EventEnvelope, FileDiff, FileDiffStatus, HookStage, MemoryChange, MemoryProvenance,
+    PermissionDecision, PermissionScope, ServerEvent, SessionSummary, WorkspaceRef,
+    WorkspaceTrustState, WorktreeStatus,
 };
 use zeal_sandbox::SandboxPolicy;
+use zeal_tools::lsp::{LspManager, LspStatus, ProcessHooks};
 use zeal_workspace::{
     RestoreTarget, Snapshot, WorkspaceDiffLineKind, WorkspaceError, WorkspaceFileDiff,
     WorkspaceFileDiffStatus, WorktreeManager, apply_selected_hunks, compute_worktree_diff,
-    find_git,
+    diff_stat, find_git,
 };
 
 /// Default capacity of the live event broadcast channel.
@@ -53,6 +69,7 @@ const MAX_SEED_CHARS: usize = 24_000;
 #[derive(Default)]
 pub struct BackendRegistry {
     backends: HashMap<BackendKind, Arc<dyn AgentBackend>>,
+    symbol_indexes: Arc<SymbolIndexes>,
 }
 
 impl BackendRegistry {
@@ -61,6 +78,7 @@ impl BackendRegistry {
     pub fn new() -> Self {
         Self {
             backends: HashMap::new(),
+            symbol_indexes: Arc::new(SymbolIndexes::default()),
         }
     }
 
@@ -76,16 +94,24 @@ impl BackendRegistry {
         secrets: Arc<dyn SecretStore>,
     ) -> Self {
         let mut reg = Self::new();
-        reg.register(Arc::new(NativeAgentBackend::new(
-            store,
-            config.llm.clone(),
-            config_dir,
-            secrets,
-        )));
+        let plugin_skills = plugin_skill_dirs(&load_plugins(config, &config_dir));
+        reg.register(Arc::new(
+            NativeAgentBackend::new(store, config.llm.clone(), config_dir, secrets)
+                .with_repo_map(config.repo_map.clone())
+                .with_context(config.context.clone(), config.memory.clone())
+                .with_symbol_indexes(Arc::clone(&reg.symbol_indexes))
+                .with_plugin_skills(plugin_skills),
+        ));
         reg.register(Arc::new(ClaudeCodeBackend::new(claude_config)));
         reg.register(Arc::new(CodexBackend::new(codex_config)));
         reg.register(Arc::new(EchoBackend::new()));
         reg
+    }
+
+    /// Returns the shared workspace symbol index cache.
+    #[must_use]
+    pub(crate) fn symbol_indexes(&self) -> Arc<SymbolIndexes> {
+        Arc::clone(&self.symbol_indexes)
     }
 
     /// Creates a registry pre-populated with [`ClaudeCodeBackend`] and [`EchoBackend`].
@@ -151,9 +177,40 @@ struct EngineShared {
     state_dir: PathBuf,
     sandbox: SandboxSettings,
     rate_limits: Arc<RateLimitTracker>,
+    lsp: Option<Arc<LspManager>>,
+    lsp_config: Arc<LspConfig>,
+    extensions: Option<Arc<Extensions>>,
+    symbols: Arc<SymbolIndexes>,
+    git_binary: Option<PathBuf>,
+    default_llm_model: String,
 }
 
 impl EngineShared {
+    /// Records the cooldown of `backend` and tells the clients.
+    async fn report_rate_limit(
+        &self,
+        session_id: &str,
+        backend: BackendKind,
+        reset_at_unix: Option<i64>,
+        message: &str,
+    ) {
+        self.emit(
+            session_id,
+            ServerEvent::RateLimitHit {
+                backend,
+                reset_at_unix,
+                message: redact_secrets(message),
+            },
+        )
+        .await;
+        let now = now_unix_secs();
+        self.rate_limits
+            .record_rate_limit(backend, reset_at_unix, now);
+        let providers = self.rate_limits.snapshot(TRACKED_PROVIDERS, now);
+        self.emit(session_id, ServerEvent::ProviderHealthUpdated { providers })
+            .await;
+    }
+
     /// Runs a store operation that appends an event, then broadcasts that event.
     /// `None` means the operation decided not to record anything.
     async fn commit<T, F>(&self, op: F) -> Result<Option<T>, CoreError>
@@ -270,16 +327,7 @@ impl EngineShared {
         let _guard = guard
             .ok_or("a turn is running or queued in this workspace; cancel it before rewinding")?;
         let target = target.ok_or("unknown checkpoint for this session")?;
-        let mut protected_globs: Vec<String> = self
-            .broker
-            .protected_globs(&trust.policy.overlay)
-            .cloned()
-            .collect();
-        if trust.state.is_restricted() {
-            protected_globs.extend(latest_globs);
-        }
-        protected_globs.sort();
-        protected_globs.dedup();
+        let protected_globs = workspace_globs(&self.broker, &trust, latest_globs);
 
         let (safety_snapshot, safety) = self
             .take_checkpoint(
@@ -297,15 +345,34 @@ impl EngineShared {
             .map_err(|reason| format!("nothing was changed: no safety checkpoint: {reason}"))?;
         let safety = safety.ok_or("safety checkpoint was not recorded")?;
 
+        // The restored files may contain settings that a running server would act on, and a
+        // server may keep files open.
+        let mcp_pause = match &self.extensions {
+            Some(extensions) => {
+                let pause = extensions.pause(Path::new(&session.workspace_root)).await;
+                if !pause.all_stopped() {
+                    return Err(
+                        "nothing was changed: an MCP server of this workspace did not stop; try again"
+                            .to_string(),
+                    );
+                }
+                Some(pause)
+            }
+            None => None,
+        };
+        let lsp_pause = match &self.lsp {
+            Some(lsp) => Some(lsp.pause(Path::new(&session.workspace_root)).await),
+            None => None,
+        };
+        let pause = (mcp_pause, lsp_pause);
         let files = Arc::clone(service);
         let root = session.workspace_root.clone();
         let commit = target.shadow_commit_oid.clone();
         let target_skipped = target.skipped_paths.clone();
         let target_globs = target.protected_globs.clone();
-        let restored = tokio::task::spawn_blocking(move || {
-            files
-                .repo(&root)?
-                .restore(
+        let (restored, pause) = tokio::task::spawn_blocking(move || {
+            let restored = files.repo(&root).and_then(|repo| {
+                repo.restore(
                     &safety_snapshot,
                     &RestoreTarget {
                         commit_oid: &commit,
@@ -314,7 +381,8 @@ impl EngineShared {
                     },
                     &protected_globs,
                 )
-                .map(|report| (report, protected_globs))
+            });
+            (restored.map(|report| (report, protected_globs)), pause)
         })
         .await
         .map_err(|err| format!("rewind task failed: {err}"))?;
@@ -355,6 +423,7 @@ impl EngineShared {
             let files = Arc::clone(service);
             let root = session.workspace_root;
             let undone = tokio::task::spawn_blocking(move || {
+                let _pause = pause;
                 let repo = files.repo(&root)?;
                 let current = repo.snapshot("zeal rewind rollback", &protected_globs)?;
                 repo.restore(
@@ -503,6 +572,106 @@ impl EngineShared {
         None
     }
 
+    /// Returns `true` when language servers are active for this turn.
+    fn lsp_active(&self, scope: &TurnScope) -> Option<&Arc<LspManager>> {
+        if scope.backend_name != BackendKind::Native.as_str() {
+            return None;
+        }
+        if scope.policy.overlay.clamp(scope.autonomy_mode) == AutonomyMode::Plan {
+            return None;
+        }
+        self.lsp.as_ref()
+    }
+
+    /// Runs before an allowed tool executes: stops a static-profile server if
+    /// an edit targets a blocker file, or pre-opens the file.
+    async fn lsp_before_tool(&self, scope: &TurnScope, action: ToolActionKind, paths: &[PathBuf]) {
+        if action != ToolActionKind::Edit {
+            return;
+        }
+        let Some(lsp) = self.lsp_active(scope) else {
+            return;
+        };
+        for path in paths {
+            lsp.before_edit(&scope.workspace_root, path).await;
+        }
+    }
+
+    /// Runs after a successful tool call: opens read files or collects bounded
+    /// diagnostics for edited files.
+    async fn lsp_after_tool(
+        &self,
+        scope: &TurnScope,
+        action: ToolActionKind,
+        paths: &[PathBuf],
+    ) -> Option<String> {
+        let lsp = self.lsp_active(scope)?;
+        match action {
+            ToolActionKind::Read => {
+                for path in paths {
+                    lsp.open(&scope.workspace_root, path);
+                }
+                None
+            }
+            ToolActionKind::Edit => {
+                let wait = Duration::from_millis(self.lsp_config.wait_ms.min(5_000));
+                let mut notes = Vec::new();
+                for path in paths {
+                    let report = tokio::select! {
+                        biased;
+                        () = scope.cancel.cancelled() => return None,
+                        rep = lsp.after_edit(&scope.workspace_root, path, wait) => rep,
+                    };
+                    let Some(report) = report else {
+                        continue;
+                    };
+                    let rendered = redact_secrets(&report.render(&scope.workspace_root));
+                    if matches!(report.status, LspStatus::Unavailable(_)) {
+                        let mut seen = scope.lsp_notes.lock().await;
+                        if seen.insert(rendered.clone()) {
+                            notes.push(rendered);
+                        }
+                    } else {
+                        notes.push(rendered);
+                    }
+                }
+                (!notes.is_empty()).then(|| notes.join("\n"))
+            }
+            _ => None,
+        }
+    }
+
+    /// Waits up to `final_wait_ms` for unreported language server errors at the
+    /// end of a turn that edited files.
+    async fn lsp_final_feedback(&self, scope: &TurnScope) -> Option<String> {
+        if !scope.edited_files.load(Ordering::Relaxed) {
+            return None;
+        }
+        let lsp = self.lsp_active(scope)?;
+        let wait = Duration::from_millis(self.lsp_config.final_wait_ms.min(30_000));
+        let reports = tokio::select! {
+            biased;
+            () = scope.cancel.cancelled() => return None,
+            reps = lsp.unreported_errors(&scope.workspace_root, wait) => reps,
+        };
+        let compared = reports.iter().all(|report| report.compared);
+        let rendered: Vec<String> = reports
+            .into_iter()
+            .filter(|r| !r.new.is_empty())
+            .map(|r| redact_secrets(&r.render(&scope.workspace_root)))
+            .collect();
+        if rendered.is_empty() {
+            return None;
+        }
+        // Without an earlier state, the agent must not "fix" errors of the user.
+        let request = if compared {
+            "The language server reports errors that your last edits introduced. Fix them, then finish."
+        } else {
+            "The language server reports errors. It has no earlier state of some of these files, so errors may have existed before your edits. Fix only those that your edits caused, then finish."
+        };
+        Some(format!("{request}\n\n{}", rendered.join("\n\n")))
+    }
+
     /// Persists and broadcasts `event`. A storage failure is logged, not returned,
     /// because a turn must still finish and release its resources.
     async fn emit(&self, session_id: &str, event: ServerEvent) {
@@ -512,6 +681,24 @@ impl EngineShared {
             warn!(session_id, error = %err, "failed to persist event");
         }
     }
+}
+
+/// Globs of the user and of the project. A restricted project keeps those it had before.
+fn workspace_globs(
+    broker: &PermissionBroker,
+    trust: &WorkspaceTrust,
+    latest_globs: Vec<String>,
+) -> Vec<String> {
+    let mut globs: Vec<String> = broker
+        .protected_globs(&trust.policy.overlay)
+        .cloned()
+        .collect();
+    if trust.state.is_restricted() {
+        globs.extend(latest_globs);
+    }
+    globs.sort();
+    globs.dedup();
+    globs
 }
 
 /// Runs a blocking store or filesystem operation off the async runtime.
@@ -576,6 +763,10 @@ struct TurnScope {
     /// Set once the agent uses a tool that can change something. Turns that only read
     /// or talk are not verified.
     used_tools: AtomicBool,
+    /// Set once a successful edit tool runs during this turn.
+    edited_files: AtomicBool,
+    /// Deduplicates `Unavailable` language server notes within a single turn.
+    lsp_notes: Mutex<HashSet<String>>,
     /// Latest failure of each `post_edit` hook, keyed by `(source, hook name, file)`.
     post_edit_failures: Mutex<BTreeMap<(HookSource, String, String), String>>,
     /// Registers a child process so it cannot use privileged commands (D18).
@@ -585,9 +776,29 @@ struct TurnScope {
     /// is held while snapshotting, so the late fallback for commands an external
     /// CLI runs without asking can never record a state from after a command.
     prompted_commands: Mutex<HashSet<String>>,
+    /// Aggregated token/cost usage across all backend steps and gate retries in this turn.
+    usage: std::sync::Mutex<TurnUsage>,
 }
 
 impl TurnScope {
+    fn is_native(&self) -> bool {
+        self.backend_name == BackendKind::Native.as_str()
+    }
+
+    /// Kind, paths, and shell command of a tool call by the agent of this turn. Only Zeal
+    /// itself runs the MCP tools of the native agent.
+    fn classify(
+        &self,
+        tool_name: &str,
+        input: &serde_json::Value,
+    ) -> (ToolActionKind, Vec<PathBuf>, Option<String>) {
+        if self.is_native() {
+            PermissionBroker::classify_native_tool(tool_name, input, &self.workspace_root)
+        } else {
+            PermissionBroker::classify_tool(tool_name, input, &self.workspace_root)
+        }
+    }
+
     fn hooks_for<'a>(
         &'a self,
         stage: HookStage,
@@ -615,14 +826,35 @@ struct QueuedTurn {
     content: String,
     backend: Arc<dyn AgentBackend>,
     user_seq: u64,
-    /// Keeps the workspace from being rewound until the turn ends.
-    workspace_guard: Option<TurnGuard>,
+    /// Set only for text that a person typed in an interactive client.
+    resolve_mentions: bool,
+    work_guard: WorkGuard,
+}
+
+type PidCallback = Arc<dyn Fn(u32) + Send + Sync>;
+
+enum QueuedWork {
+    Turn(QueuedTurn),
+    Compact {
+        backend: Arc<dyn AgentBackend>,
+        bound_seq: u64,
+        work_guard: WorkGuard,
+    },
+}
+
+/// Held by queued and running work, and released just before the session reports `idle`.
+struct WorkGuard {
+    /// Keeps the workspace from being rewound.
+    _workspace: Option<TurnGuard>,
+    /// Keeps the session from being handed to another backend.
+    _busy: Arc<()>,
 }
 
 struct SessionTurnState {
-    queue_tx: mpsc::UnboundedSender<QueuedTurn>,
+    queue_tx: mpsc::UnboundedSender<QueuedWork>,
     active_cancel: Option<CancellationToken>,
-    in_flight_turns: usize,
+    /// Cloned into every queued or running piece of work, so it is shared while there is any.
+    busy: Arc<()>,
 }
 
 struct PendingPermission {
@@ -715,11 +947,20 @@ pub struct CoreEngine {
     /// Serializes SQLite writes + broadcast emission so broadcast consumers
     /// observe events in strictly monotonic `seq` order.
     write_lock: Arc<Mutex<()>>,
+    /// Orders message persistence and compaction sequence bounds with queue insertion.
+    enqueue_lock: Arc<Mutex<()>>,
     tx: broadcast::Sender<EventEnvelope>,
     config: ZealConfig,
     state_dir: PathBuf,
     checkpoints: Option<Arc<CheckpointService>>,
     hooks_dir: Option<PathBuf>,
+    lsp: Option<Arc<LspManager>>,
+    lsp_config: Arc<LspConfig>,
+    extensions: Option<Arc<Extensions>>,
+    /// Directory with the user's own plugins and skills.
+    config_dir: Option<PathBuf>,
+    side_chats: SideChats,
+    side_tasks: SideTasks,
     broker: Arc<PermissionBroker>,
     backends: Arc<BackendRegistry>,
     default_backend: BackendKind,
@@ -780,14 +1021,22 @@ impl CoreEngine {
             state_dir.clone(),
         ));
         let rate_limits = Arc::new(RateLimitTracker::new(config.routing.clone()));
+        let lsp_config = Arc::new(config.lsp.clone());
         Self {
             store,
             write_lock: Arc::new(Mutex::new(())),
+            enqueue_lock: Arc::new(Mutex::new(())),
             tx,
             config,
             state_dir,
             checkpoints: None,
             hooks_dir: None,
+            lsp: None,
+            lsp_config,
+            extensions: None,
+            config_dir: None,
+            side_chats: SideChats::default(),
+            side_tasks: SideTasks::default(),
             broker,
             backends: Arc::new(backends),
             default_backend,
@@ -821,7 +1070,90 @@ impl CoreEngine {
                 self.state_dir.clone(),
             )));
         }
+        let temp_root = sandbox_temp_root(&self.state_dir);
+        std::thread::spawn(move || {
+            remove_old_sandbox_temp_dirs(&temp_root, SANDBOX_TEMP_MAX_AGE);
+        });
         self
+    }
+
+    /// Enables language servers as configured by `[lsp]`. The `zeal` binary always calls this.
+    #[must_use]
+    pub fn with_code_intel(mut self) -> Self {
+        let (on_spawn, on_exit) = self.process_callbacks();
+        let hooks = ProcessHooks { on_spawn, on_exit };
+        // At most a day; a huge value would overflow the timer.
+        let idle_stop = Duration::from_secs(self.config.lsp.idle_stop_secs.min(86_400));
+        self.lsp = Some(Arc::new(LspManager::new(
+            hooks,
+            idle_stop,
+            Arc::new(is_excluded),
+        )));
+        self
+    }
+
+    /// Enables the MCP servers and plugins in the user's configuration and in trusted
+    /// repositories. The `zeal` binary always calls this. Engines built without it start no
+    /// servers and resolve only local mentions.
+    #[must_use]
+    pub fn with_extensions(self, config_dir: PathBuf, secrets: Arc<dyn SecretStore>) -> Self {
+        self.with_extension_limits(config_dir, secrets, Limits::default())
+    }
+
+    /// Like [`Self::with_extensions`], with other time limits.
+    #[must_use]
+    pub fn with_extension_limits(
+        mut self,
+        config_dir: PathBuf,
+        secrets: Arc<dyn SecretStore>,
+        limits: Limits,
+    ) -> Self {
+        let (on_spawn, on_exit) = self.process_callbacks();
+        let broker = Arc::clone(&self.broker);
+        let hooks = ManagerHooks {
+            on_spawn,
+            on_exit,
+            // The user approved a tool that may now do something else.
+            tools_changed: Arc::new(move |server| {
+                broker.revoke_tool_grants(&format!("mcp__{server}__"));
+            }),
+        };
+        self.extensions = Some(Arc::new(Extensions::new(
+            &self.config,
+            Arc::new(load_plugins(&self.config, &config_dir)),
+            &self.state_dir,
+            secrets,
+            hooks,
+            limits,
+        )));
+        self.config_dir = Some(config_dir);
+        self
+    }
+
+    /// Callbacks for long-lived child processes. They use the hooks installed at the time
+    /// of the call.
+    fn process_callbacks(&self) -> (PidCallback, PidCallback) {
+        let forward = |slot: &Arc<std::sync::Mutex<Option<ChildPidCallback>>>| -> PidCallback {
+            let slot = Arc::clone(slot);
+            Arc::new(move |pid| {
+                let hook = slot.lock().ok().and_then(|slot| slot.clone());
+                if let Some(hook) = hook {
+                    hook(pid);
+                }
+            })
+        };
+        (
+            forward(&self.child_pid_hook),
+            forward(&self.child_pid_exit_hook),
+        )
+    }
+
+    /// Cancels side questions and stops all MCP servers. Call this before the process ends.
+    pub async fn shutdown(&self) {
+        self.end_side_questions().await;
+        if let Some(extensions) = &self.extensions {
+            extensions.shutdown().await;
+        }
     }
 
     /// Installs a callback invoked immediately whenever a backend spawns a child
@@ -941,6 +1273,7 @@ impl CoreEngine {
             });
         }
 
+        let resolve_mentions = matches!(cmd, ClientCommand::SendPrompt { .. });
         match cmd {
             ClientCommand::CreateSession {
                 workspace_root,
@@ -1006,11 +1339,11 @@ impl CoreEngine {
             ClientCommand::SendMessage {
                 session_id,
                 content,
+            }
+            | ClientCommand::SendPrompt {
+                session_id,
+                content,
             } => {
-                // Hold `write_lock` across session read, backend resolution,
-                // UserMessage persistence, and queue enqueueing so `SwitchBackend`
-                // (which acquires `write_lock -> session_turns`) can never race.
-                let _wl_guard = self.write_lock.lock().await;
                 let store = Arc::clone(&self.store);
                 let sid_check = session_id.clone();
                 let session = tokio::task::spawn_blocking(move || store.get_session(&sid_check))
@@ -1060,46 +1393,48 @@ impl CoreEngine {
                     None => None,
                 };
 
-                // Persist UserMessage synchronously before enqueuing the turn (under _wl_guard).
-                let store_msg = Arc::clone(&self.store);
-                let sid_msg = session_id.clone();
-                let content_msg = content.clone();
-                let user_event = blocking(move || {
-                    store_msg.append_event(
-                        &sid_msg,
-                        None,
-                        &ServerEvent::UserMessage {
-                            content: content_msg,
-                        },
-                    )
-                })
-                .await?;
-                let _ = self.tx.send(user_event.clone());
-
-                let queue_tx = self.ensure_session_worker(&session_id).await;
+                // Hold enqueue_lock only while persisting the message and pushing onto the queue.
+                let _enqueue_guard = self.enqueue_lock.lock().await;
+                // The backend was chosen before the lock was taken.
+                let store = Arc::clone(&self.store);
+                let sid = session_id.clone();
+                let current = blocking(move || store.get_session(&sid)).await?;
+                if current.active_backend != session.active_backend
+                    || current.acp_agent != session.acp_agent
                 {
-                    let mut turns = self.session_turns.lock().await;
-                    if let Some(state) = turns.get_mut(&session_id) {
-                        state.in_flight_turns = state.in_flight_turns.saturating_add(1);
-                    }
+                    return Ok(CommandOutcome::Rejected {
+                        reason: "the session was switched to another agent; send the message again"
+                            .to_string(),
+                    });
                 }
-                if queue_tx
-                    .send(QueuedTurn {
+                let user_event = persist_and_broadcast(
+                    &self.store,
+                    &self.write_lock,
+                    &self.tx,
+                    &session_id,
+                    ServerEvent::UserMessage {
+                        content: content.clone(),
+                    },
+                )
+                .await?;
+
+                let (queue_tx, busy) = self.ensure_session_worker(&session_id).await;
+                let work_guard = WorkGuard {
+                    _workspace: workspace_guard,
+                    _busy: busy,
+                };
+                queue_tx
+                    .send(QueuedWork::Turn(QueuedTurn {
                         content,
                         backend,
                         user_seq: user_event.seq,
-                        workspace_guard,
-                    })
-                    .is_err()
-                {
-                    let mut turns = self.session_turns.lock().await;
-                    if let Some(state) = turns.get_mut(&session_id) {
-                        state.in_flight_turns = state.in_flight_turns.saturating_sub(1);
-                    }
-                    return Err(CoreError::Internal(
-                        "session turn worker closed unexpectedly".to_string(),
-                    ));
-                }
+                        resolve_mentions,
+                        work_guard,
+                    }))
+                    .map_err(|_| {
+                        CoreError::Internal("session turn worker closed unexpectedly".to_string())
+                    })?;
+                drop(_enqueue_guard);
 
                 Ok(CommandOutcome::Accepted {
                     session_id: Some(session_id),
@@ -1392,30 +1727,43 @@ impl CoreEngine {
                 let git_bin = self.config.checkpoints.git_binary.clone();
                 let checkpoints = self.checkpoints.clone();
                 let write_lock = Arc::clone(&self.write_lock);
-                let _wl_guard = write_lock.lock().await;
-                blocking(move || {
-                    let rec = match store.get_worktree(&worktree_id) {
+                let claims = Arc::clone(&store);
+                let id = worktree_id.clone();
+                let claimed = blocking(move || {
+                    let rec = match claims.get_worktree(&id) {
                         Ok(r) => r,
-                        Err(err) => {
-                            return Ok(CommandOutcome::Rejected {
-                                reason: err.to_string(),
-                            });
-                        }
+                        Err(err) => return Ok(Err(err.to_string())),
                     };
-                    let session = store.get_session(&rec.session_id)?;
+                    let session = claims.get_session(&rec.session_id)?;
                     // Coordinate with active turns and rewinds in the target workspace.
-                    let _turn_guard = match checkpoints.as_ref() {
+                    let turn_guard = match checkpoints.as_ref() {
                         Some(service) => match service.try_begin_turn(&session.workspace_root) {
-                            Some(g) => Some(g),
+                            Some(guard) => Some(guard),
                             None => {
-                                return Ok(CommandOutcome::Rejected {
-                                    reason: "workspace is busy with a turn or rewind; try again"
+                                return Ok(Err(
+                                    "workspace is busy with a turn or rewind; try again"
                                         .to_string(),
-                                });
+                                ));
                             }
                         },
                         None => None,
                     };
+                    Ok(Ok((rec, session, turn_guard)))
+                })
+                .await?;
+                let (rec, session, turn_guard) = match claimed {
+                    Ok(claimed) => claimed,
+                    Err(reason) => return Ok(CommandOutcome::Rejected { reason }),
+                };
+                // The merged files may contain settings that a running server would
+                // act on.
+                let pause = match &self.lsp {
+                    Some(lsp) => Some(lsp.pause(Path::new(&session.workspace_root)).await),
+                    None => None,
+                };
+                let _wl_guard = write_lock.lock().await;
+                blocking(move || {
+                    let _guards = (pause, turn_guard);
                     let target_root = Path::new(&session.workspace_root);
                     let wt_path = Path::new(&rec.path);
                     let git = match find_git(git_bin.as_deref(), wt_path) {
@@ -1516,129 +1864,14 @@ impl CoreEngine {
                 target_acp_agent,
                 reason,
             } => {
-                // Fast reject if a turn is currently running or queued.
-                {
-                    let turns = self.session_turns.lock().await;
-                    if let Some(state) = turns.get(&session_id)
-                        && (state.active_cancel.is_some() || state.in_flight_turns > 0)
-                    {
-                        return Ok(CommandOutcome::Rejected {
-                            reason: "cannot switch backend while a turn is active; cancel the turn first"
-                                .to_string(),
-                        });
-                    }
-                }
-
-                // Read session, non-superseded events, and optional `git diff --stat`.
-                let store_read = Arc::clone(&self.store);
-                let sid_read = session_id.clone();
-                let git_bin = self.config.checkpoints.git_binary.clone();
-                let resolved_reason = redact_secrets(
-                    reason
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("manual handoff"),
-                );
-                let handoff_reason = resolved_reason.clone();
-                let (from_backend, summary_md) = blocking(move || {
-                    let session = store_read.get_session(&sid_read)?;
-                    let active_events = store_read.events_since(&sid_read, 0)?;
-                    let ws_path = Path::new(&session.workspace_root);
-                    let git_diff_stat = find_git(git_bin.as_deref(), ws_path)
-                        .and_then(|git| git.diff_stat(ws_path))
-                        .ok();
-                    let summary = build_handoff_bundle(
-                        &session,
-                        &active_events,
-                        git_diff_stat.as_deref(),
-                        &resolved_reason,
-                    );
-                    Ok((session.active_backend, summary))
-                })
-                .await?;
-
-                // Acquire write_lock then session_turns so no turn can start while we swap.
-                let _wl_guard = self.write_lock.lock().await;
-                let _turns_guard = self.session_turns.lock().await;
-                if let Some(state) = _turns_guard.get(&session_id)
-                    && (state.active_cancel.is_some() || state.in_flight_turns > 0)
-                {
-                    return Ok(CommandOutcome::Rejected {
-                        reason:
-                            "cannot switch backend while a turn is active; cancel the turn first"
-                                .to_string(),
-                    });
-                }
-
-                let handoff_id = Uuid::new_v4().to_string();
-                let store_write = Arc::clone(&self.store);
-                let sid_write = session_id.clone();
-                let summary_for_db = summary_md.clone();
-                let reason_for_db = handoff_reason.clone();
-                let handoff_id_db = handoff_id.clone();
-                let result = blocking(move || {
-                    let current = store_write.get_session(&sid_write)?;
-                    if current.active_backend != from_backend {
-                        return Ok(None);
-                    }
-                    let updated = store_write.update_session_backend_with_acp(
-                        &sid_write,
-                        target_backend,
-                        target_model.as_deref(),
-                        target_acp_agent.as_deref(),
-                    )?;
-                    // Always reset external_session_id on handoff so the target never resumes stale state.
-                    store_write.update_external_session_id(&sid_write, None)?;
-                    let record = HandoffRecord {
-                        id: handoff_id_db.clone(),
-                        session_id: sid_write.clone(),
-                        from_backend,
-                        to_backend: target_backend,
-                        reason: reason_for_db.clone(),
-                        summary_md: summary_for_db.clone(),
-                        created_at: now_unix_secs(),
-                    };
-                    store_write.record_handoff(&record)?;
-                    store_write.set_handoff_seed(&sid_write, Some(&summary_for_db))?;
-                    let session_env = store_write.append_event(
-                        &sid_write,
-                        None,
-                        &ServerEvent::SessionUpdated {
-                            session_id: sid_write.clone(),
-                            autonomy_mode: updated.autonomy_mode,
-                            active_backend: updated.active_backend,
-                            model: updated.model,
-                            acp_agent: updated.acp_agent,
-                        },
-                    )?;
-                    let handoff_env = store_write.append_event(
-                        &sid_write,
-                        None,
-                        &ServerEvent::HandoffCreated {
-                            handoff_id: handoff_id_db,
-                            session_id: sid_write.clone(),
-                            from_backend,
-                            to_backend: target_backend,
-                            reason: reason_for_db,
-                            summary_md: summary_for_db,
-                        },
-                    )?;
-                    Ok(Some((session_env, handoff_env)))
-                })
-                .await?;
-
-                let Some((session_env, handoff_env)) = result else {
-                    return Ok(CommandOutcome::Rejected {
-                        reason: "session backend changed concurrently; retry handoff".to_string(),
-                    });
-                };
-
-                let _ = self.tx.send(session_env);
-                let _ = self.tx.send(handoff_env);
-                Ok(CommandOutcome::Accepted {
-                    session_id: Some(session_id),
-                })
+                self.switch_backend(
+                    session_id,
+                    target_backend,
+                    target_model,
+                    target_acp_agent,
+                    reason,
+                )
+                .await
             }
 
             ClientCommand::CheckProviderHealth => {
@@ -1668,7 +1901,22 @@ impl CoreEngine {
             }
 
             ClientCommand::RevokeWorkspaceTrust { workspace } => {
-                self.with_workspace(workspace, WorkspaceTrust::revoke).await
+                let outcome = self
+                    .with_workspace(workspace, WorkspaceTrust::revoke)
+                    .await?;
+                if let CommandOutcome::Direct(ServerEvent::WorkspaceTrustStatus {
+                    ref workspace_root,
+                    ..
+                }) = outcome
+                {
+                    if let Some(extensions) = &self.extensions {
+                        extensions.withdraw_project(Path::new(workspace_root)).await;
+                    }
+                    if let Some(lsp) = &self.lsp {
+                        lsp.stop_workspace(Path::new(workspace_root)).await;
+                    }
+                }
+                Ok(outcome)
             }
 
             ClientCommand::ListCheckpoints { session_id } => {
@@ -1711,7 +1959,393 @@ impl CoreEngine {
                     },
                 )
             }
+
+            ClientCommand::CompactSession { session_id } => {
+                let store = Arc::clone(&self.store);
+                let sid_check = session_id.clone();
+                let session = match blocking(move || store.get_session(&sid_check)).await {
+                    Ok(session) => session,
+                    Err(err) => {
+                        return Ok(CommandOutcome::Rejected {
+                            reason: redact_secrets(&err.to_string()),
+                        });
+                    }
+                };
+                if session.active_backend != BackendKind::Native {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: format!(
+                            "{} manages its own context",
+                            session.active_backend.as_str()
+                        ),
+                    });
+                }
+                let Some(backend) = self.backends.get(BackendKind::Native) else {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: "backend 'native' is not registered".to_string(),
+                    });
+                };
+
+                let workspace_guard = match &self.checkpoints {
+                    Some(service) => {
+                        let service = Arc::clone(service);
+                        let root = session.workspace_root.clone();
+                        let guard = blocking(move || Ok(service.try_begin_turn(&root))).await?;
+                        if guard.is_none() {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: "this workspace is being rewound; try again".to_string(),
+                            });
+                        }
+                        guard
+                    }
+                    None => None,
+                };
+
+                let _enqueue_guard = self.enqueue_lock.lock().await;
+                let store = Arc::clone(&self.store);
+                let sid_seq = session_id.clone();
+                let bound_seq = match blocking(move || {
+                    store.with_conn(|conn| {
+                        let last_seq: i64 = conn.query_row(
+                            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ?1",
+                            [&sid_seq],
+                            |row| row.get(0),
+                        )?;
+                        Ok(u64::try_from(last_seq).unwrap_or(0).saturating_add(1))
+                    })
+                })
+                .await
+                {
+                    Ok(seq) => seq,
+                    Err(err) => {
+                        return Ok(CommandOutcome::Rejected {
+                            reason: redact_secrets(&err.to_string()),
+                        });
+                    }
+                };
+
+                let (queue_tx, busy) = self.ensure_session_worker(&session_id).await;
+                let work_guard = WorkGuard {
+                    _workspace: workspace_guard,
+                    _busy: busy,
+                };
+                queue_tx
+                    .send(QueuedWork::Compact {
+                        backend,
+                        bound_seq,
+                        work_guard,
+                    })
+                    .map_err(|_| {
+                        CoreError::Internal("session turn worker closed unexpectedly".to_string())
+                    })?;
+                drop(_enqueue_guard);
+
+                Ok(CommandOutcome::Accepted {
+                    session_id: Some(session_id),
+                })
+            }
+
+            ClientCommand::PinContext { session_id, source } => {
+                let store = Arc::clone(&self.store);
+                let broker = Arc::clone(&self.broker);
+                blocking(move || {
+                    let session = match store.get_session(&session_id) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: redact_secrets(&err.to_string()),
+                            });
+                        }
+                    };
+                    let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
+                    let latest_globs =
+                        match store.latest_workspace_protected_globs(&session.workspace_root) {
+                            Ok(globs) => globs,
+                            Err(err) => {
+                                return Ok(CommandOutcome::Rejected {
+                                    reason: redact_secrets(&err.to_string()),
+                                });
+                            }
+                        };
+                    let protected_globs = workspace_globs(&broker, &trust, latest_globs);
+
+                    let checked = match pins::check_pin(
+                        Path::new(&session.workspace_root),
+                        source,
+                        &protected_globs,
+                    ) {
+                        Ok(s) => s,
+                        Err(reason) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: redact_secrets(&reason),
+                            });
+                        }
+                    };
+                    match store.add_pin(&session_id, checked) {
+                        Ok(pins) => Ok(CommandOutcome::Direct(ServerEvent::PinnedContext {
+                            session_id,
+                            pins,
+                        })),
+                        Err(err) => Ok(CommandOutcome::Rejected {
+                            reason: redact_secrets(&err.to_string()),
+                        }),
+                    }
+                })
+                .await
+            }
+
+            ClientCommand::UnpinContext { session_id, pin_id } => {
+                let store = Arc::clone(&self.store);
+                blocking(move || match store.remove_pin(&session_id, &pin_id) {
+                    Ok(pins) => Ok(CommandOutcome::Direct(ServerEvent::PinnedContext {
+                        session_id,
+                        pins,
+                    })),
+                    Err(err) => Ok(CommandOutcome::Rejected {
+                        reason: redact_secrets(&err.to_string()),
+                    }),
+                })
+                .await
+            }
+
+            ClientCommand::ListPins { session_id } => {
+                let store = Arc::clone(&self.store);
+                blocking(move || match store.pins(&session_id) {
+                    Ok(pins) => Ok(CommandOutcome::Direct(ServerEvent::PinnedContext {
+                        session_id,
+                        pins,
+                    })),
+                    Err(err) => Ok(CommandOutcome::Rejected {
+                        reason: redact_secrets(&err.to_string()),
+                    }),
+                })
+                .await
+            }
+
+            ClientCommand::SaveMemory {
+                session_id,
+                scope,
+                content,
+            } => {
+                let store = Arc::clone(&self.store);
+                blocking(move || {
+                    let session = match store.get_session(&session_id) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: redact_secrets(&err.to_string()),
+                            });
+                        }
+                    };
+                    let new = NewMemory {
+                        scope,
+                        workspace_root: &session.workspace_root,
+                        content: &content,
+                        provenance: MemoryProvenance::User,
+                        approved_by_user: true,
+                        source_session_id: Some(&session_id),
+                    };
+                    match store.save_memory(&new) {
+                        Ok(memory) => Ok(CommandOutcome::Direct(ServerEvent::MemoryChanged {
+                            change: MemoryChange::Saved,
+                            memory,
+                        })),
+                        Err(err) => Ok(CommandOutcome::Rejected {
+                            reason: redact_secrets(&err.to_string()),
+                        }),
+                    }
+                })
+                .await
+            }
+
+            ClientCommand::ApproveMemory {
+                session_id,
+                memory_id,
+            } => {
+                let store = Arc::clone(&self.store);
+                blocking(move || {
+                    let session = match store.get_session(&session_id) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: redact_secrets(&err.to_string()),
+                            });
+                        }
+                    };
+                    match store.approve_memory(&session.workspace_root, &memory_id) {
+                        Ok(memory) => Ok(CommandOutcome::Direct(ServerEvent::MemoryChanged {
+                            change: MemoryChange::Approved,
+                            memory,
+                        })),
+                        Err(err) => Ok(CommandOutcome::Rejected {
+                            reason: redact_secrets(&err.to_string()),
+                        }),
+                    }
+                })
+                .await
+            }
+
+            ClientCommand::DeleteMemory {
+                session_id,
+                memory_id,
+            } => {
+                let store = Arc::clone(&self.store);
+                blocking(move || {
+                    let session = match store.get_session(&session_id) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: redact_secrets(&err.to_string()),
+                            });
+                        }
+                    };
+                    match store.delete_memory(&session.workspace_root, &memory_id) {
+                        Ok(memory) => Ok(CommandOutcome::Direct(ServerEvent::MemoryChanged {
+                            change: MemoryChange::Deleted,
+                            memory,
+                        })),
+                        Err(err) => Ok(CommandOutcome::Rejected {
+                            reason: redact_secrets(&err.to_string()),
+                        }),
+                    }
+                })
+                .await
+            }
+
+            ClientCommand::ListMemories { session_id, query } => {
+                let store = Arc::clone(&self.store);
+                blocking(move || {
+                    let session = match store.get_session(&session_id) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: redact_secrets(&err.to_string()),
+                            });
+                        }
+                    };
+                    match store.find_memories(&session.workspace_root, query.as_deref(), 100) {
+                        Ok(memories) => {
+                            Ok(CommandOutcome::Direct(ServerEvent::MemoryList { memories }))
+                        }
+                        Err(err) => Ok(CommandOutcome::Rejected {
+                            reason: redact_secrets(&err.to_string()),
+                        }),
+                    }
+                })
+                .await
+            }
+
+            ClientCommand::GetUsage { session_id, days } => {
+                let days = days.clamp(1, 3650);
+                let since_unix =
+                    now_unix_secs().saturating_sub(i64::from(days).saturating_mul(86_400));
+                let store = Arc::clone(&self.store);
+                blocking(
+                    move || match store.usage_totals(session_id.as_deref(), since_unix) {
+                        Ok(rows) => Ok(CommandOutcome::Direct(ServerEvent::UsageReport {
+                            days,
+                            rows,
+                        })),
+                        Err(err) => Ok(CommandOutcome::Rejected {
+                            reason: redact_secrets(&err.to_string()),
+                        }),
+                    },
+                )
+                .await
+            }
+
+            ClientCommand::SendSideChatMessage {
+                session_id,
+                content,
+                fresh,
+            } => self.ask_side_question(session_id, content, fresh).await,
+
+            ClientCommand::CancelSideChat { session_id } => {
+                Ok(self.cancel_side_question(session_id))
+            }
+
+            ClientCommand::PromoteSideChatToMain {
+                session_id,
+                question_seq,
+            } => self.promote_side_answer(session_id, question_seq).await,
+
+            ClientCommand::ListExtensions { session_id } => self.list_extensions(session_id).await,
+
+            ClientCommand::RestartMcpServer { session_id, server } => {
+                self.restart_server(session_id, server).await
+            }
         }
+    }
+
+    async fn list_extensions(&self, session_id: String) -> Result<CommandOutcome, CoreError> {
+        let store = Arc::clone(&self.store);
+        let extensions = self.extensions.clone();
+        let config_dir = self.config_dir.clone();
+        blocking(move || {
+            let session = store.get_session(&session_id)?;
+            let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
+            let (mut servers, mut plugins, mut skills) = (Vec::new(), Vec::new(), Vec::new());
+            if let (Some(extensions), Some(config_dir)) = (extensions, config_dir) {
+                (servers, plugins) = extensions.list(&trust);
+                skills = list_skills(&SkillSources {
+                    workspace_root: Path::new(&session.workspace_root),
+                    config_dir: &config_dir,
+                    plugin_dirs: &extensions.skill_dirs(),
+                    project_allowed: !trust.state.is_restricted(),
+                });
+            }
+            Ok(CommandOutcome::Direct(ServerEvent::ExtensionList {
+                servers,
+                plugins,
+                skills,
+            }))
+        })
+        .await
+    }
+
+    /// Starts the restart and returns. A start can take a minute, and the connection of the
+    /// client must not wait for it. The result arrives as an `ExtensionNotice`.
+    async fn restart_server(
+        &self,
+        session_id: String,
+        server: String,
+    ) -> Result<CommandOutcome, CoreError> {
+        let store = Arc::clone(&self.store);
+        let sid = session_id.clone();
+        let trust = blocking(move || {
+            let session = store.get_session(&sid)?;
+            Ok(WorkspaceTrust::evaluate(&store, &session.workspace_root))
+        })
+        .await?;
+        let extensions = match &self.extensions {
+            Some(extensions) if extensions.offers(&trust, &server) => Arc::clone(extensions),
+            _ => {
+                return Ok(CommandOutcome::Rejected {
+                    reason: format!("no MCP server '{server}' is available in this workspace"),
+                });
+            }
+        };
+        let shared = self.shared();
+        let sid = session_id.clone();
+        tokio::spawn(async move {
+            let message = match extensions.restart(&trust, &server).await {
+                Ok(()) => "restarted".to_string(),
+                Err(reason) => reason,
+            };
+            // Trust may have ended while the server was starting.
+            shared.withdraw_if_trust_ended(&trust).await;
+            shared
+                .emit(
+                    &sid,
+                    ServerEvent::ExtensionNotice {
+                        source: server,
+                        message,
+                    },
+                )
+                .await;
+        });
+        Ok(CommandOutcome::Accepted {
+            session_id: Some(session_id),
+        })
     }
 
     /// Runs a trust operation on the workspace root named by `workspace` and
@@ -1740,6 +2374,112 @@ impl CoreEngine {
         .await
     }
 
+    /// Hands an idle session to another agent, with a summary of the conversation so far.
+    async fn switch_backend(
+        &self,
+        session_id: String,
+        to_backend: BackendKind,
+        model: Option<String>,
+        acp_agent: Option<String>,
+        reason: Option<String>,
+    ) -> Result<CommandOutcome, CoreError> {
+        let rejected = |reason: String| {
+            Ok(CommandOutcome::Rejected {
+                reason: redact_secrets(&reason),
+            })
+        };
+        // Git can take a while, so it runs before any lock is taken.
+        let store = Arc::clone(&self.store);
+        let sid = session_id.clone();
+        let git_binary = self.config.checkpoints.git_binary.clone();
+        let (workspace_root, trust, changes) = blocking(move || {
+            let root = store.get_session(&sid)?.workspace_root;
+            let trust = WorkspaceTrust::evaluate(&store, &root);
+            let path = Path::new(&root);
+            let changes = find_git(git_binary.as_deref(), path)
+                .and_then(|git| diff_stat(&git, path))
+                .ok();
+            Ok((root, trust, changes))
+        })
+        .await?;
+
+        if to_backend == BackendKind::Acp {
+            let name = acp_agent
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(self.config.acp.default_agent.as_str());
+            if let Err(reason) = self.resolve_acp_agent(name, &trust) {
+                return rejected(reason);
+            }
+        } else if self.backends.get(to_backend).is_none() {
+            return rejected(format!(
+                "backend '{}' is not registered",
+                to_backend.as_str()
+            ));
+        }
+
+        // No message can be queued, and no rewind can start, until the switch is stored.
+        let _enqueue_guard = self.enqueue_lock.lock().await;
+        let _workspace = match &self.checkpoints {
+            Some(service) => match service.try_begin_turn(&workspace_root) {
+                Some(guard) => Some(guard),
+                None => {
+                    return rejected("this workspace is being rewound; try again".to_string());
+                }
+            },
+            None => None,
+        };
+        let busy = self
+            .session_turns
+            .lock()
+            .await
+            .get(&session_id)
+            .is_some_and(|state| Arc::strong_count(&state.busy) > 1);
+        if busy {
+            return rejected(
+                "cannot switch backend while a turn is active; cancel the turn first".to_string(),
+            );
+        }
+
+        let _write_guard = self.write_lock.lock().await;
+        let store = Arc::clone(&self.store);
+        let sid = session_id.clone();
+        let events = blocking(move || {
+            let session = store.get_session(&sid)?;
+            let reason = reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or("manual handoff");
+            let summary_md = build_handoff_bundle(
+                &session,
+                &store.events_since(&sid, 0)?,
+                changes.as_deref(),
+                reason,
+            );
+            store.switch_backend(
+                &HandoffRecord {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid,
+                    from_backend: session.active_backend,
+                    to_backend,
+                    reason: redact_secrets(reason),
+                    summary_md,
+                    created_at: now_unix_secs(),
+                },
+                model.as_deref(),
+                acp_agent.as_deref(),
+            )
+        })
+        .await?;
+        for event in events {
+            let _ = self.tx.send(event);
+        }
+        Ok(CommandOutcome::Accepted {
+            session_id: Some(session_id),
+        })
+    }
+
     fn shared(&self) -> EngineShared {
         EngineShared {
             store: Arc::clone(&self.store),
@@ -1754,52 +2494,339 @@ impl CoreEngine {
             state_dir: self.state_dir.clone(),
             sandbox: self.config.sandbox.clone(),
             rate_limits: Arc::clone(&self.rate_limits),
+            lsp: self.lsp.clone(),
+            lsp_config: Arc::clone(&self.lsp_config),
+            extensions: self.extensions.clone(),
+            symbols: self.backends.symbol_indexes(),
+            git_binary: self.config.checkpoints.git_binary.clone(),
+            default_llm_model: self.config.llm.default_model.clone(),
         }
     }
 
-    async fn ensure_session_worker(&self, session_id: &str) -> mpsc::UnboundedSender<QueuedTurn> {
+    /// Returns the queue of the session, and the marker that a [`WorkGuard`] holds.
+    async fn ensure_session_worker(
+        &self,
+        session_id: &str,
+    ) -> (mpsc::UnboundedSender<QueuedWork>, Arc<()>) {
         let mut turns = self.session_turns.lock().await;
         if let Some(existing) = turns.get(session_id) {
-            return existing.queue_tx.clone();
+            return (existing.queue_tx.clone(), Arc::clone(&existing.busy));
         }
 
-        let (queue_tx, mut queue_rx) = mpsc::unbounded_channel::<QueuedTurn>();
+        let (queue_tx, mut queue_rx) = mpsc::unbounded_channel::<QueuedWork>();
+        let busy = Arc::new(());
         turns.insert(
             session_id.to_string(),
             SessionTurnState {
                 queue_tx: queue_tx.clone(),
                 active_cancel: None,
-                in_flight_turns: 0,
+                busy: Arc::clone(&busy),
             },
         );
         drop(turns);
 
         let shared = self.shared();
-        let session_turns = Arc::clone(&self.session_turns);
+        let session_turns = Arc::downgrade(&self.session_turns);
         let sid_worker = session_id.to_string();
 
         tokio::spawn(async move {
             while let Some(queued) = queue_rx.recv().await {
                 let cancel = CancellationToken::new();
-                {
-                    let mut turns = session_turns.lock().await;
+                if let Some(turns_arc) = session_turns.upgrade() {
+                    let mut turns = turns_arc.lock().await;
                     if let Some(state) = turns.get_mut(&sid_worker) {
                         state.active_cancel = Some(cancel.clone());
                     }
                 }
 
-                run_single_turn(&shared, &sid_worker, queued, cancel).await;
+                match queued {
+                    QueuedWork::Turn(turn) => {
+                        run_single_turn(&shared, &sid_worker, turn, cancel).await;
+                    }
+                    QueuedWork::Compact {
+                        backend,
+                        bound_seq,
+                        work_guard,
+                    } => {
+                        run_compaction(
+                            &shared,
+                            &sid_worker,
+                            backend,
+                            bound_seq,
+                            work_guard,
+                            cancel,
+                        )
+                        .await;
+                    }
+                }
 
-                let mut turns = session_turns.lock().await;
-                if let Some(state) = turns.get_mut(&sid_worker) {
-                    state.active_cancel = None;
-                    state.in_flight_turns = state.in_flight_turns.saturating_sub(1);
+                if let Some(turns_arc) = session_turns.upgrade() {
+                    let mut turns = turns_arc.lock().await;
+                    if let Some(state) = turns.get_mut(&sid_worker) {
+                        state.active_cancel = None;
+                    }
                 }
             }
         });
 
-        queue_tx
+        (queue_tx, busy)
     }
+}
+
+fn resolve_ledger_model(
+    backend: BackendKind,
+    session_model: Option<&str>,
+    default_llm_model: &str,
+) -> (Option<String>, Option<String>) {
+    if backend == BackendKind::Native {
+        let raw = session_model
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(default_llm_model);
+        let (kind, model) = parse_provider_and_model(raw);
+        (Some(kind.as_str().to_string()), Some(model))
+    } else {
+        let model = session_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        (None, model)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_turn_usage(
+    store: &Arc<EventStore>,
+    session_id: &str,
+    backend: BackendKind,
+    provider: Option<String>,
+    model: Option<String>,
+    usage: TurnUsage,
+    turn_count: u32,
+    incomplete: bool,
+) {
+    let store = Arc::clone(store);
+    let sid = session_id.to_string();
+    let res = blocking(move || {
+        store.record_usage(&LedgerEntry {
+            session_id: &sid,
+            backend,
+            provider: provider.as_deref(),
+            model: model.as_deref(),
+            usage: &usage,
+            turn_count,
+            incomplete,
+        })
+    })
+    .await;
+    if let Err(err) = res {
+        warn!(session_id, error = %err, "failed to record usage ledger entry");
+    }
+}
+
+async fn run_compaction(
+    shared: &EngineShared,
+    sid: &str,
+    backend: Arc<dyn AgentBackend>,
+    bound_seq: u64,
+    work_guard: WorkGuard,
+    cancel: CancellationToken,
+) {
+    let store = Arc::clone(&shared.store);
+    let sid_owned = sid.to_string();
+    let session = match blocking(move || store.get_session(&sid_owned)).await {
+        Ok(session) => session,
+        Err(err) => {
+            if !cancel.is_cancelled() {
+                shared
+                    .emit(
+                        sid,
+                        ServerEvent::ContextCompactionFailed {
+                            reason: redact_secrets(&err.to_string()),
+                        },
+                    )
+                    .await;
+            }
+            drop(work_guard);
+            shared
+                .emit(
+                    sid,
+                    ServerEvent::AgentStateChanged {
+                        state: "idle".to_string(),
+                    },
+                )
+                .await;
+            return;
+        }
+    };
+
+    shared
+        .emit(
+            sid,
+            ServerEvent::AgentStateChanged {
+                state: "compacting".to_string(),
+            },
+        )
+        .await;
+
+    let (ev_tx, mut ev_rx) = mpsc::channel::<BackendEvent>(TURN_EVENT_CAPACITY);
+    let forward = shared.clone();
+    let forward_sid = sid.to_string();
+    let forward_backend = backend.kind();
+    let forward_cancel = cancel.clone();
+    let forward_task = tokio::spawn(async move {
+        let mut usage = TurnUsage::default();
+        let mut reported = false;
+        let mut failed_emitted = false;
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                BackendEvent::UsageUpdated {
+                    input_tokens,
+                    cached_tokens,
+                    output_tokens,
+                    cost_micros,
+                } => {
+                    usage.add(input_tokens, cached_tokens, output_tokens, cost_micros);
+                    reported = true;
+                    let has_values = [input_tokens, cached_tokens, output_tokens, cost_micros]
+                        .iter()
+                        .any(Option::is_some);
+                    if has_values {
+                        forward
+                            .emit(
+                                &forward_sid,
+                                ServerEvent::UsageUpdated {
+                                    input_tokens,
+                                    cached_tokens,
+                                    output_tokens,
+                                    cost_micros,
+                                },
+                            )
+                            .await;
+                    }
+                }
+                BackendEvent::ContextCompacted {
+                    summary,
+                    through_seq,
+                    tokens_before,
+                    tokens_after,
+                    automatic,
+                } => {
+                    if !forward_cancel.is_cancelled() {
+                        forward
+                            .emit(
+                                &forward_sid,
+                                ServerEvent::ContextCompacted {
+                                    summary: redact_secrets(&summary),
+                                    through_seq,
+                                    tokens_before,
+                                    tokens_after,
+                                    automatic,
+                                },
+                            )
+                            .await;
+                    }
+                }
+                BackendEvent::ContextCompactionFailed { reason } => {
+                    if !forward_cancel.is_cancelled() {
+                        failed_emitted = true;
+                        forward
+                            .emit(
+                                &forward_sid,
+                                ServerEvent::ContextCompactionFailed {
+                                    reason: redact_secrets(&reason),
+                                },
+                            )
+                            .await;
+                    }
+                }
+                BackendEvent::RateLimitHit {
+                    reset_at_unix,
+                    message,
+                } => {
+                    forward
+                        .report_rate_limit(&forward_sid, forward_backend, reset_at_unix, &message)
+                        .await;
+                }
+                _ => {}
+            }
+        }
+        (usage, reported, failed_emitted)
+    });
+
+    let request = BackendTurnRequest {
+        session_id: sid.to_string(),
+        workspace_root: PathBuf::from(&session.workspace_root),
+        prompt: String::new(),
+        external_session_id: session.external_session_id,
+        model: session.model.clone(),
+        effort: None,
+        project_config_trusted: false,
+        after_tool: None,
+        protected_globs: Vec::new(),
+        turn_seq: bound_seq,
+        allow_auto_compact: false,
+        external_tools: None,
+        attachments: Vec::new(),
+        // Only the model provider is called.
+        sandbox_policy: None,
+    };
+
+    let result = backend.compact(request, ev_tx, cancel.clone()).await;
+    let (usage, reported, failed_emitted) = forward_task
+        .await
+        .unwrap_or_else(|_| (TurnUsage::default(), false, false));
+
+    let cancelled = matches!(result, Err(AgentError::Cancelled)) || cancel.is_cancelled();
+    let failed = if cancelled {
+        false
+    } else {
+        match result {
+            Ok(()) => failed_emitted,
+            Err(err) => {
+                if !failed_emitted {
+                    shared
+                        .emit(
+                            sid,
+                            ServerEvent::ContextCompactionFailed {
+                                reason: redact_secrets(&err.to_string()),
+                            },
+                        )
+                        .await;
+                }
+                true
+            }
+        }
+    };
+
+    if reported {
+        let (provider, model) = resolve_ledger_model(
+            backend.kind(),
+            session.model.as_deref(),
+            &shared.default_llm_model,
+        );
+        let incomplete = cancelled || failed || usage.has_gaps();
+        record_turn_usage(
+            &shared.store,
+            sid,
+            backend.kind(),
+            provider,
+            model,
+            usage,
+            0,
+            incomplete,
+        )
+        .await;
+    }
+
+    drop(work_guard);
+    shared
+        .emit(
+            sid,
+            ServerEvent::AgentStateChanged {
+                state: "idle".to_string(),
+            },
+        )
+        .await;
 }
 
 async fn run_single_turn(
@@ -1811,21 +2838,47 @@ async fn run_single_turn(
     let store = Arc::clone(&shared.store);
     let sid = sid_task.to_string();
     let hooks_dir = shared.hooks_dir.clone();
+    let backend_kind = queued.backend.kind();
     let loaded = blocking(move || {
-        let session = store.get_session(&sid)?;
+        let session = match store.get_session(&sid) {
+            Ok(session) => session,
+            Err(err) => return Ok(Err((None, err))),
+        };
         let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
-        let latest_globs = store.latest_workspace_protected_globs(&session.workspace_root)?;
+        let latest_globs = match store.latest_workspace_protected_globs(&session.workspace_root) {
+            Ok(globs) => globs,
+            Err(err) => return Ok(Err((Some(session), err))),
+        };
         let mut hooks = match hooks_dir {
-            Some(dir) => HookSet::load_global(&dir).map_err(CoreError::InvalidData)?,
+            Some(dir) => match HookSet::load_global(&dir) {
+                Ok(h) => h,
+                Err(err) => return Ok(Err((Some(session), CoreError::InvalidData(err)))),
+            },
             None => HookSet::default(),
         };
         hooks.extend(trust.policy.hooks.clone());
-        Ok((session, trust, latest_globs, hooks))
+        Ok(Ok((session, trust, latest_globs, hooks)))
     })
     .await;
     let (latest, trust, latest_globs, hooks) = match loaded {
-        Ok(loaded) => loaded,
-        Err(err) => {
+        Ok(Ok(loaded)) => loaded,
+        Ok(Err((maybe_session, err))) => {
+            let (provider, model) = resolve_ledger_model(
+                backend_kind,
+                maybe_session.as_ref().and_then(|s| s.model.as_deref()),
+                &shared.default_llm_model,
+            );
+            record_turn_usage(
+                &shared.store,
+                sid_task,
+                backend_kind,
+                provider,
+                model,
+                TurnUsage::default(),
+                1,
+                true,
+            )
+            .await;
             shared
                 .emit(
                     sid_task,
@@ -1834,7 +2887,40 @@ async fn run_single_turn(
                     },
                 )
                 .await;
-            drop(queued.workspace_guard);
+            drop(queued.work_guard);
+            shared
+                .emit(
+                    sid_task,
+                    ServerEvent::AgentStateChanged {
+                        state: "idle".to_string(),
+                    },
+                )
+                .await;
+            return;
+        }
+        Err(err) => {
+            let (provider, model) =
+                resolve_ledger_model(backend_kind, None, &shared.default_llm_model);
+            record_turn_usage(
+                &shared.store,
+                sid_task,
+                backend_kind,
+                provider,
+                model,
+                TurnUsage::default(),
+                1,
+                true,
+            )
+            .await;
+            shared
+                .emit(
+                    sid_task,
+                    ServerEvent::Error {
+                        message: redact_secrets(&err.to_string()),
+                    },
+                )
+                .await;
+            drop(queued.work_guard);
             shared
                 .emit(
                     sid_task,
@@ -1874,31 +2960,44 @@ async fn run_single_turn(
     };
 
     let workspace_root = PathBuf::from(&latest.workspace_root);
-    let mut protected_globs: Vec<String> = shared
-        .broker
-        .protected_globs(&trust.policy.overlay)
-        .cloned()
-        .collect();
-    if trust.state.is_restricted() {
-        protected_globs.extend(latest_globs);
+    let session_model = latest.model.clone();
+    let protected_globs = workspace_globs(&shared.broker, &trust, latest_globs);
+
+    if let Some(lsp) = &shared.lsp {
+        if trust.state.is_restricted() {
+            lsp.configure(&workspace_root, None);
+        } else if backend_kind == BackendKind::Native {
+            lsp.configure(
+                &workspace_root,
+                workspace_servers(&shared.lsp_config, &trust, &protected_globs),
+            );
+        }
     }
-    protected_globs.sort();
-    protected_globs.dedup();
+    // External agents can change project settings without asking, so no server may
+    // load the project during their turn.
+    let lsp_pause = match &shared.lsp {
+        Some(lsp) if backend_kind != BackendKind::Native => Some(lsp.pause(&workspace_root).await),
+        _ => None,
+    };
+
     let scope = Arc::new(TurnScope {
         session_id: sid_task.to_string(),
         workspace_root: workspace_root.clone(),
-        backend_name: latest.active_backend.as_str().to_string(),
+        backend_name: backend_kind.as_str().to_string(),
         autonomy_mode: latest.autonomy_mode,
         protected_globs,
-        policy: trust.policy,
+        policy: trust.policy.clone(),
         initial_bundle_sha256: trust.bundle_sha256.clone(),
         hooks,
         post_edit_failures: Mutex::new(BTreeMap::new()),
         on_spawn,
         used_tools: AtomicBool::new(false),
+        edited_files: AtomicBool::new(false),
+        lsp_notes: Mutex::new(HashSet::new()),
         cancel: cancel.clone(),
         turn_seq: queued.user_seq,
         prompted_commands: Mutex::new(HashSet::new()),
+        usage: std::sync::Mutex::new(TurnUsage::default()),
     });
 
     if let Some(service) = &shared.checkpoints {
@@ -1931,32 +3030,76 @@ async fn run_single_turn(
             let cleanup_tasks = Arc::clone(&cleanup_tasks);
             let cancel = cancel.clone();
             Box::pin(async move {
-                evaluate_and_await_permission(shared, scope, cleanup_tasks, query, cancel).await
+                let tool_name = query.tool_name.clone();
+                let original_input = query.input.clone();
+                let reply = evaluate_and_await_permission(
+                    shared.clone(),
+                    Arc::clone(&scope),
+                    cleanup_tasks,
+                    query,
+                    cancel,
+                )
+                .await;
+                if let BackendPermissionReply::Allow { ref updated_input } = reply {
+                    let effective_input = updated_input.as_ref().unwrap_or(&original_input);
+                    let (action, paths, _) = scope.classify(&tool_name, effective_input);
+                    if action == ToolActionKind::Edit {
+                        shared.lsp_before_tool(&scope, action, &paths).await;
+                    }
+                }
+                reply
             })
         })
     };
 
-    let mut prompt = queued.content;
-    let used_handoff_seed = latest.handoff_seed_md.is_some();
-    if let Some(ref handoff_md) = latest.handoff_seed_md {
-        prompt = format!("<handoff>\n{handoff_md}\n</handoff>\n\n{prompt}");
-    } else if latest.rewind_seed_pending
-        && matches!(
-            latest.active_backend,
-            BackendKind::Claude | BackendKind::Codex | BackendKind::Acp
-        )
-    {
-        // The native agent rebuilds its history from the store, so only external CLIs
-        // lose the conversation when their session is replaced by a rewind.
+    let external_tools = shared.turn_tools(&scope, &trust).await;
+
+    let events = {
         let store = Arc::clone(&shared.store);
         let sid = sid_task.to_string();
-        let before = queued.user_seq;
-        match blocking(move || store.events_since(&sid, 0)).await {
-            Ok(events) => prompt = seed_prompt(&events, before, &prompt),
-            Err(err) => {
-                warn!(error = %err, "failed to load the conversation for a rewound session")
-            }
-        }
+        blocking(move || store.events_since(&sid, 0))
+            .await
+            .unwrap_or_else(|err| {
+                warn!(error = %err, "failed to load the conversation at the start of a turn");
+                Vec::new()
+            })
+    };
+    let mut attachments = promoted_blocks(&events, queued.user_seq);
+    if queued.resolve_mentions {
+        let place = MentionPlace {
+            root: &workspace_root,
+            protected_globs: &scope.protected_globs,
+            cancel: &cancel,
+        };
+        let allowed = MentionUse::Turn {
+            scope: &scope,
+            trust: &trust,
+        };
+        let blocks = shared
+            .attach_mentions(sid_task, &queued.content, place, allowed)
+            .await;
+        attachments.extend(blocks);
+    }
+
+    let mut prompt = queued.content;
+    // The native agent rebuilds its history from the store, so only external CLIs lose the
+    // conversation when their session is replaced by a handoff or a rewind.
+    let is_external = matches!(
+        backend_kind,
+        BackendKind::Claude | BackendKind::Codex | BackendKind::Acp
+    );
+    let handoff_seed = latest.handoff_seed_md.filter(|_| is_external);
+    let used_handoff_seed = handoff_seed.is_some();
+    if let Some(summary) = handoff_seed {
+        // The text ends where Zeal says so, and none of it is a mention that the user typed.
+        let summary = summary.replace("</handoff>", "< /handoff>");
+        let summary = without_mentions(&summary);
+        prompt = format!("<handoff>\n{summary}\n</handoff>\n\n{prompt}");
+    } else if latest.rewind_seed_pending && is_external {
+        prompt = seed_prompt(&events, queued.user_seq, &prompt);
+    }
+    if backend_kind != BackendKind::Native {
+        prompt = prompt_with_blocks(&prompt, &std::mem::take(&mut attachments));
     }
 
     let after_tool = {
@@ -1966,15 +3109,36 @@ async fn run_single_turn(
             let shared = shared.clone();
             let scope = Arc::clone(&scope);
             Box::pin(async move {
-                let (action, _, _) =
-                    PermissionBroker::classify_tool(&tool_name, &input, &scope.workspace_root);
-                if action != ToolActionKind::Edit {
-                    return None;
+                let (action, paths, _) = scope.classify(&tool_name, &input);
+                match action {
+                    ToolActionKind::Read => {
+                        shared.lsp_after_tool(&scope, action, &paths).await;
+                        None
+                    }
+                    ToolActionKind::Edit => {
+                        scope.edited_files.store(true, Ordering::Relaxed);
+                        let hook_note =
+                            shared.run_post_edit_hooks(&scope, &tool_name, &input).await;
+                        let lsp_note = shared.lsp_after_tool(&scope, action, &paths).await;
+                        match (hook_note, lsp_note) {
+                            (Some(h), Some(l)) => Some(format!("{h}\n\n{l}")),
+                            (Some(h), None) => Some(h),
+                            (None, Some(l)) => Some(l),
+                            (None, None) => None,
+                        }
+                    }
+                    _ => None,
                 }
-                shared.run_post_edit_hooks(&scope, &tool_name, &input).await
             })
         }))
     };
+
+    // Servers and mentions can take a while, and skills are read only after this.
+    let project_config_trusted =
+        !trust.state.is_restricted() && shared.trust_still_holds(&trust).await;
+    if !project_config_trusted && external_tools.is_some() {
+        shared.withdraw_if_trust_ended(&trust).await;
+    }
 
     let sandbox_policy = build_turn_sandbox_policy(
         &shared.sandbox,
@@ -1989,12 +3153,35 @@ async fn run_single_turn(
         external_session_id: latest.external_session_id,
         model: latest.model,
         effort: None,
-        project_config_trusted: !trust.state.is_restricted(),
+        project_config_trusted,
         after_tool: Some(after_tool),
         sandbox_policy: Some(sandbox_policy),
+        protected_globs: scope.protected_globs.clone(),
+        turn_seq: scope.turn_seq,
+        allow_auto_compact: true,
+        external_tools: external_tools.filter(|_| project_config_trusted),
+        attachments,
     };
 
-    let end = run_until_verified(shared, &scope, &queued.backend, request, on_permission).await;
+    if matches!(
+        backend_kind,
+        BackendKind::Claude | BackendKind::Codex | BackendKind::Acp
+    ) {
+        shared
+            .emit(
+                sid_task,
+                ServerEvent::ContextTainted {
+                    source: backend_kind.as_str().to_string(),
+                },
+            )
+            .await;
+    }
+
+    let end = if cancel.is_cancelled() {
+        TurnEnd::Cancelled
+    } else {
+        run_until_verified(shared, &scope, &queued.backend, request, on_permission).await
+    };
 
     // Ensure any dropped permission cleanup tasks complete before reporting `idle`.
     let pending_cleanups = cleanup_tasks
@@ -2017,6 +3204,25 @@ async fn run_single_turn(
             exit_hook(pid);
         }
     }
+
+    let (ledger_provider, ledger_model) = resolve_ledger_model(
+        backend_kind,
+        session_model.as_deref(),
+        &shared.default_llm_model,
+    );
+    let turn_usage = scope.usage.lock().map(|u| u.clone()).unwrap_or_default();
+    let incomplete = !matches!(end, TurnEnd::Completed) || turn_usage.has_gaps();
+    record_turn_usage(
+        &shared.store,
+        sid_task,
+        backend_kind,
+        ledger_provider,
+        ledger_model,
+        turn_usage,
+        1,
+        incomplete,
+    )
+    .await;
 
     match end {
         TurnEnd::Completed => {
@@ -2042,8 +3248,9 @@ async fn run_single_turn(
         }
     }
 
+    drop(lsp_pause);
     // Release the workspace first, so a client that sees `idle` can rewind at once.
-    drop(queued.workspace_guard);
+    drop(queued.work_guard);
     shared
         .emit(
             sid_task,
@@ -2060,8 +3267,9 @@ enum TurnEnd {
     Failed(String),
 }
 
-/// Runs the backend, then the `on_stop` hooks. While a hook fails, its output is sent
-/// back to the backend as the next prompt, up to the hook's `max_attempts`.
+/// Runs the backend, then late language server diagnostics (at most once), then
+/// the `on_stop` hooks. While a hook fails, its output is sent back to the backend
+/// as the next prompt, up to the hook's `max_attempts`.
 async fn run_until_verified(
     shared: &EngineShared,
     scope: &Arc<TurnScope>,
@@ -2071,13 +3279,44 @@ async fn run_until_verified(
 ) -> TurnEnd {
     // One counter for all hooks, so alternating failures cannot loop forever.
     let mut failures = 0;
+    let mut lsp_feedback_sent = false;
     loop {
         let on_permission = Arc::clone(&on_permission);
-        match run_backend(shared, scope, backend, request.clone(), on_permission).await {
+        let run_res = run_backend(shared, scope, backend, request.clone(), on_permission).await;
+        request.allow_auto_compact = false;
+        match run_res {
             Ok(()) => {}
             Err(AgentError::Cancelled) => return TurnEnd::Cancelled,
             Err(err) => return TurnEnd::Failed(err.to_string()),
         }
+
+        if !lsp_feedback_sent {
+            let lsp_feedback = shared.lsp_final_feedback(scope).await;
+            if scope.cancel.is_cancelled() {
+                return TurnEnd::Cancelled;
+            }
+            if let Some(feedback) = lsp_feedback {
+                lsp_feedback_sent = true;
+                shared
+                    .emit(
+                        &scope.session_id,
+                        ServerEvent::VerificationFailed {
+                            hook: "language-server".to_string(),
+                            attempt: 1,
+                            max_attempts: 2,
+                            feedback: feedback.clone(),
+                        },
+                    )
+                    .await;
+                if let Err(err) =
+                    refresh_request_after_gate(shared, scope, &mut request, feedback).await
+                {
+                    return TurnEnd::Failed(err);
+                }
+                continue;
+            }
+        }
+
         let failed = shared.first_failed_gate(scope).await;
         if scope.cancel.is_cancelled() {
             return TurnEnd::Cancelled;
@@ -2104,29 +3343,47 @@ async fn run_until_verified(
             ));
         }
 
-        // Continue the CLI session the previous run created or resumed, and
-        // re-evaluate trust so a CLI cannot run trusted after writing repo config (§4.7).
-        let store = Arc::clone(&shared.store);
-        let session_id = scope.session_id.clone();
-        let workspace_root = scope.workspace_root.to_string_lossy().into_owned();
-        let (ext_id, current_trust) = match blocking(move || {
-            let session = store.get_session(&session_id)?;
-            let trust = WorkspaceTrust::evaluate(&store, &workspace_root);
-            Ok((session.external_session_id, trust))
-        })
-        .await
-        {
-            Ok(pair) => pair,
-            Err(err) => return TurnEnd::Failed(err.to_string()),
-        };
-        request.external_session_id = ext_id;
-        if current_trust.state.is_restricted()
-            || current_trust.bundle_sha256 != scope.initial_bundle_sha256
-        {
-            request.project_config_trusted = false;
+        if let Err(err) = refresh_request_after_gate(shared, scope, &mut request, feedback).await {
+            return TurnEnd::Failed(err);
         }
-        request.prompt = feedback;
     }
+}
+
+/// Continues with `feedback` in the CLI session the previous run created or resumed, and
+/// re-evaluates trust so a CLI cannot run trusted after writing repo config (§4.7).
+async fn refresh_request_after_gate(
+    shared: &EngineShared,
+    scope: &TurnScope,
+    request: &mut BackendTurnRequest,
+    feedback: String,
+) -> Result<(), String> {
+    // The output of a program, not text that the user typed.
+    request.prompt = if scope.is_native() {
+        feedback
+    } else {
+        without_mentions(&feedback).into_owned()
+    };
+    let store = Arc::clone(&shared.store);
+    let session_id = scope.session_id.clone();
+    let workspace_root = scope.workspace_root.to_string_lossy().into_owned();
+    let (ext_id, current_trust) = blocking(move || {
+        let session = store.get_session(&session_id)?;
+        let trust = WorkspaceTrust::evaluate(&store, &workspace_root);
+        Ok((session.external_session_id, trust))
+    })
+    .await
+    .map_err(|err| err.to_string())?;
+    request.external_session_id = ext_id;
+    if current_trust.state.is_restricted()
+        || current_trust.bundle_sha256 != scope.initial_bundle_sha256
+    {
+        request.project_config_trusted = false;
+        request.external_tools = None;
+        if let Some(extensions) = &shared.extensions {
+            extensions.withdraw_project(&scope.workspace_root).await;
+        }
+    }
+    Ok(())
 }
 
 /// Runs the backend once and forwards its events until it has exited.
@@ -2170,11 +3427,8 @@ async fn run_backend(
                     tool_name,
                     input_summary,
                 } => {
-                    let (action, _, _) = PermissionBroker::classify_tool(
-                        &tool_name,
-                        &serde_json::Value::Null,
-                        &forward_scope.workspace_root,
-                    );
+                    let (action, _, _) =
+                        forward_scope.classify(&tool_name, &serde_json::Value::Null);
                     if !matches!(action, ToolActionKind::Read | ToolActionKind::Search) {
                         forward_scope.used_tools.store(true, Ordering::Relaxed);
                     }
@@ -2251,45 +3505,71 @@ async fn run_backend(
                     output_tokens,
                     cost_micros,
                 } => {
-                    forward
-                        .emit(
-                            &forward_sid,
-                            ServerEvent::UsageUpdated {
-                                input_tokens,
-                                cached_tokens,
-                                output_tokens,
-                                cost_micros,
-                            },
-                        )
-                        .await;
+                    if let Ok(mut usage) = forward_scope.usage.lock() {
+                        usage.add(input_tokens, cached_tokens, output_tokens, cost_micros);
+                    }
+                    let has_values = [input_tokens, cached_tokens, output_tokens, cost_micros]
+                        .iter()
+                        .any(Option::is_some);
+                    if has_values {
+                        forward
+                            .emit(
+                                &forward_sid,
+                                ServerEvent::UsageUpdated {
+                                    input_tokens,
+                                    cached_tokens,
+                                    output_tokens,
+                                    cost_micros,
+                                },
+                            )
+                            .await;
+                    }
                 }
                 BackendEvent::RateLimitHit {
                     reset_at_unix,
                     message,
                 } => {
                     forward
+                        .report_rate_limit(&forward_sid, forward_backend, reset_at_unix, &message)
+                        .await;
+                }
+                BackendEvent::ContextCompacted {
+                    summary,
+                    through_seq,
+                    tokens_before,
+                    tokens_after,
+                    automatic,
+                } => {
+                    forward
                         .emit(
                             &forward_sid,
-                            ServerEvent::RateLimitHit {
-                                backend: forward_backend,
-                                reset_at_unix,
-                                message: redact_secrets(&message),
+                            ServerEvent::ContextCompacted {
+                                summary: redact_secrets(&summary),
+                                through_seq,
+                                tokens_before,
+                                tokens_after,
+                                automatic,
                             },
                         )
                         .await;
-                    let now = now_unix_secs();
-                    forward
-                        .rate_limits
-                        .record_rate_limit(forward_backend, reset_at_unix, now);
-                    let mut tracked = TRACKED_PROVIDERS.to_vec();
-                    if !tracked.contains(&forward_backend) {
-                        tracked.push(forward_backend);
-                    }
-                    let providers = forward.rate_limits.snapshot(&tracked, now);
+                }
+                BackendEvent::ContextCompactionFailed { reason } => {
                     forward
                         .emit(
                             &forward_sid,
-                            ServerEvent::ProviderHealthUpdated { providers },
+                            ServerEvent::ContextCompactionFailed {
+                                reason: redact_secrets(&reason),
+                            },
+                        )
+                        .await;
+                }
+                BackendEvent::ContextTainted { source } => {
+                    forward
+                        .emit(
+                            &forward_sid,
+                            ServerEvent::ContextTainted {
+                                source: redact_secrets(&source),
+                            },
                         )
                         .await;
                 }
@@ -2369,6 +3649,7 @@ fn seed_prompt(events: &[EventEnvelope], before_seq: u64, prompt: &str) -> Strin
     // Keep the end: the most recent exchange matters most.
     let excess = transcript.chars().count().saturating_sub(MAX_SEED_CHARS);
     let recent: String = transcript.chars().skip(excess).collect();
+    let recent = without_mentions(&recent);
     let omitted = if excess > 0 {
         "[earlier part omitted]\n"
     } else {
@@ -2436,8 +3717,7 @@ async fn evaluate_and_await_permission(
     } = shared.clone();
     let session_id = scope.session_id.clone();
     let backend_name = scope.backend_name.clone();
-    let (action, target_paths, command) =
-        PermissionBroker::classify_tool(&query.tool_name, &query.input, &scope.workspace_root);
+    let (action, target_paths, command) = scope.classify(&query.tool_name, &query.input);
     let raw_args_json = query.input.to_string();
     let perm_req = ToolPermissionRequest {
         session_id: session_id.clone(),
@@ -2652,6 +3932,53 @@ fn acp_entry_to_config(name: &str, entry: &crate::config::AcpAgentEntry) -> AcpA
     }
 }
 
+/// Where the external agents and common toolchains keep their own state, below the home
+/// directory. Without write access to it the agents do not start.
+const AGENT_STATE_PATHS: &[&str] = &[
+    ".claude",
+    ".claude.json",
+    ".codex",
+    ".gemini",
+    ".config/opencode",
+    ".local/share/opencode",
+    ".cache",
+    ".npm",
+    ".cargo/registry",
+    ".cargo/git",
+];
+
+/// How long the temporary files of a session are kept after their last change.
+const SANDBOX_TEMP_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Outside the state directory, which sandboxed processes cannot read.
+fn sandbox_temp_root(state_dir: &Path) -> PathBuf {
+    state_dir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(std::env::temp_dir, Path::to_path_buf)
+        .join("zeal-sandbox-tmp")
+}
+
+/// Deletes the temporary directories of sessions that were not used for `max_age`.
+fn remove_old_sandbox_temp_dirs(root: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let is_old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|changed| changed.elapsed().is_ok_and(|age| age >= max_age));
+        if is_dir
+            && is_old
+            && let Err(err) = std::fs::remove_dir_all(entry.path())
+        {
+            warn!(error = %err, "failed to delete old temporary files of a session");
+        }
+    }
+}
+
 fn build_turn_sandbox_policy(
     settings: &SandboxSettings,
     workspace_root: &Path,
@@ -2673,17 +4000,16 @@ fn build_turn_sandbox_policy(
     } else {
         safe_sid
     };
-    let temp_root = state_dir
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.join("zeal-sandbox-tmp"))
-        .unwrap_or_else(|| std::env::temp_dir().join("zeal-sandbox-tmp"));
-    let temp_dir = temp_root.join(dir_name);
+    let temp_dir = sandbox_temp_root(state_dir).join(dir_name);
+    let mut extra_writable_roots = settings.extra_writable_roots.clone();
+    if let Some(home) = dirs::home_dir() {
+        extra_writable_roots.extend(AGENT_STATE_PATHS.iter().map(|rel| home.join(rel)));
+    }
     SandboxPolicy {
         mode: settings.mode,
         workspace_root: workspace_root.to_path_buf(),
         temp_dir,
-        extra_writable_roots: Vec::new(),
+        extra_writable_roots,
         denied_read_paths,
         allow_network: settings.allow_network,
         max_memory_bytes: settings
@@ -2744,6 +4070,19 @@ fn to_protocol_file_diff(file: WorkspaceFileDiff) -> FileDiff {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_old_sandbox_temp_dirs_are_removed() {
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let session = root.path().join("session-1");
+        std::fs::create_dir(&session).expect("create");
+        std::fs::write(session.join("notes.txt"), "x").expect("write");
+
+        remove_old_sandbox_temp_dirs(root.path(), Duration::from_secs(3600));
+        assert!(session.join("notes.txt").is_file());
+        remove_old_sandbox_temp_dirs(root.path(), Duration::ZERO);
+        assert!(!session.exists());
+    }
 
     #[test]
     fn one_line_redacts_secrets_crossing_the_truncation_boundary() {

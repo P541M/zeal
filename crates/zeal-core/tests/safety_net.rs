@@ -21,6 +21,10 @@ use zeal_protocol::{
     HookStage, ServerEvent, WorkspaceRef, WorkspaceTrustState,
 };
 
+#[path = "../../zeal-workspace/tests/support/git.rs"]
+mod git_support;
+use git_support::run_git;
+
 type Effect = Box<dyn Fn() + Send + Sync>;
 
 /// One scripted action of the fake agent.
@@ -899,6 +903,32 @@ fn positions(events: &[ServerEvent], matches: impl Fn(&ServerEvent) -> bool) -> 
         .collect()
 }
 
+/// A CLI may read any `@path` in its prompt without asking, and this text is not the user's.
+#[tokio::test]
+async fn feedback_for_a_cli_has_no_mentions() {
+    let (dir, ws) = workspace();
+    let turns = vec![vec![edit(&ws, "a.txt", "agent")], vec![]];
+    let mut h = Harness::in_dir(
+        dir,
+        ws,
+        ZealConfig::default(),
+        BackendKind::Claude,
+        AutonomyMode::Yolo,
+        turns,
+    )
+    .await;
+    h.write_global_hooks(&shell_hook(
+        "on_stop",
+        "tests",
+        "echo see @~/.ssh/config& exit 1",
+        "echo 'see @~/.ssh/config'; exit 1",
+        "max_attempts = 2",
+    ));
+    h.turn("go").await;
+    let calls = h.calls.lock().expect("lock");
+    assert!(calls[1].0.contains("see @ ~/.ssh/config"), "{}", calls[1].0);
+}
+
 #[tokio::test]
 async fn on_stop_gate_gives_up_after_max_attempts() {
     let (dir, ws) = workspace();
@@ -1076,14 +1106,11 @@ async fn glob_dropped_when_trust_changes_keeps_protected_file_out_of_shadow_and_
         .expect("one shadow")
         .expect("entry");
     let repo_git = shadow_entry.path().join("repo.git");
-    let git = zeal_workspace::find_git(None, &h.ws).expect("git");
-    let objects = std::process::Command::new(git.path())
-        .arg("--git-dir")
-        .arg(&repo_git)
-        .args(["rev-list", "--all", "--objects"])
-        .output()
-        .expect("rev-list");
-    let listed = String::from_utf8_lossy(&objects.stdout);
+    let git_dir = repo_git.to_str().expect("utf-8 path");
+    let listed = run_git(
+        &h.ws,
+        &["--git-dir", git_dir, "rev-list", "--all", "--objects"],
+    );
     assert!(
         !listed.contains("private/k.txt"),
         "protected file entered shadow repo: {listed}"
@@ -1450,14 +1477,11 @@ async fn second_session_inherits_previous_workspace_globs_while_restricted() {
         .expect("one shadow")
         .expect("entry");
     let repo_git = shadow_entry.path().join("repo.git");
-    let git = zeal_workspace::find_git(None, &h.ws).expect("git");
-    let objects = std::process::Command::new(git.path())
-        .arg("--git-dir")
-        .arg(&repo_git)
-        .args(["rev-list", "--all", "--objects"])
-        .output()
-        .expect("rev-list");
-    let listed = String::from_utf8_lossy(&objects.stdout);
+    let git_dir = repo_git.to_str().expect("utf-8 path");
+    let listed = run_git(
+        &h.ws,
+        &["--git-dir", git_dir, "rev-list", "--all", "--objects"],
+    );
     assert!(
         !listed.contains("private/k.txt"),
         "protected file entered shadow repo from second session: {listed}"

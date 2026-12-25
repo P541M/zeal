@@ -57,13 +57,14 @@ Phase 3A delivers two high-value, independent foundations of Phase 3:
 - `crates/zeal-workspace/src/diff.rs`:
   - `compute_worktree_diff(base_root_or_oid, worktree_root, git)` collects modified, added, and deleted tracked/untracked non-secret files (filtering out `.git`, `.zeal`, `.env*` via existing `filter::is_builtin_secret`).
   - Uses `similar::TextDiff::from_lines` to generate structured `FileDiff` + stable `DiffHunk` IDs (`<path>#<index>:<content-hash>`).
+  - Git runs with all hooks (also those in settings, in newer versions of git) and all filter drivers, fsmonitor, submodules, and object fetching switched off, because their settings can name programs. This includes filters in the user's own settings: Git LFS, for example, reads further settings from the repository. Filtered files therefore appear as they are stored.
   - `apply_selected_hunks(target_root, worktree_root, diffs, selected_ids)`: validates every hunk's context against current `target_root` before mutating; preserves CRLF/LF; backs up original bytes in memory and restores all touched files if any write fails.
 
 ### 3.3 `zeal-agents` — Generic `AcpBackend` & `AcpServer`
 - `crates/zeal-agents/src/acp.rs`:
   - `AcpAgentPreset`: built-in defaults for `agy` (`agy acp`), `gemini` (`gemini --experimental-acp`), `opencode` (`opencode acp`), plus custom `AcpAgentConfig { name, command, args, env, permission_timeout }`.
-  - Spawns via `ManagedChild` + `apply_scrubbed_env` + Windows npm/PATH resolution (`process.rs` from PR #5), calling `on_spawn(pid)` for D18 `ChildPidRegistry`.
-  - Speaks ACP JSON-RPC 2.0 over stdio: `initialize` → `session/new` (or `session/load` when `external_session_id` is set and supported) → `session/prompt` → streaming `session/update` (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`) → `session/request_permission` (routed fail-closed to `PermissionCallback`, answering with selected `allow_once` / `reject_once` optionId) → `session/cancel` on cancel.
+  - Spawns via `ManagedChild` + `apply_scrubbed_env` + Windows npm/PATH resolution (`process.rs` from PR #5), calling `on_spawn(pid)` for D18 `ChildPidRegistry`. Refuses to start while the project configuration is untrusted, or if a `.env` or `.gemini/.env` file of the workspace or a directory above it (except the user's home) sets variables such as `NODE_OPTIONS`. The check is stricter than the parsers of the agents: a commented-out assignment counts too. The trust review pins `.gemini/.env` without showing its content.
+  - Speaks ACP JSON-RPC 2.0 over stdio: `initialize` → `session/new` (or `session/load` when `external_session_id` is set and supported) → `session/prompt` → streaming `session/update` (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`) → `session/request_permission` (routed fail-closed to `PermissionCallback`, answering with selected `allow_once` / `reject_once` optionId; an agent that offers only `allow_always` gets `cancelled`) → `session/cancel` on cancel.
 - `crates/zeal-agents/src/acp_server.rs`:
   - `run_acp_server<R, W>(reader, writer, handler)` implementing the server side of ACP JSON-RPC 2.0 (`initialize`, `session/new`, `session/prompt`, `session/cancel`, emitting `session/update` notifications and `session/request_permission` requests back to Zed/JetBrains).
 

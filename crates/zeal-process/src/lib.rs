@@ -1,0 +1,574 @@
+//! Subprocess environment scrubbing and process-tree lifetime management.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use tokio::process::{Child, Command};
+
+/// Removes every `ZEAL_*` control environment variable (case-insensitively) so
+/// external CLI subprocesses cannot discover daemon tokens or override state paths.
+#[must_use]
+pub fn scrubbed_child_env(vars: Vec<(String, String)>) -> Vec<(String, String)> {
+    vars.into_iter()
+        .filter(|(k, _)| !k.to_ascii_uppercase().starts_with("ZEAL_"))
+        .collect()
+}
+
+/// Applies [`scrubbed_child_env`] to a `tokio::process::Command` using the current
+/// process environment.
+///
+/// `.cmd` and `.bat` programs also get `NoDefaultCurrentDirectoryInExePath`.
+/// Without it, `cmd.exe` looks up the programs such a file calls, like `node` in
+/// npm's files, in the current directory first, which is the user's repository.
+pub fn apply_scrubbed_env(cmd: &mut Command) {
+    apply_env(cmd, std::env::vars().collect());
+}
+
+fn apply_env(cmd: &mut Command, vars: Vec<(String, String)>) {
+    cmd.env_clear();
+    cmd.envs(scrubbed_child_env(vars));
+    let is_batch_file = std::path::Path::new(cmd.as_std().get_program())
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+    if cfg!(windows) && is_batch_file {
+        cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+    }
+}
+
+/// Finds the program to start for a CLI configured as `binary`.
+///
+/// On Windows, npm installs CLIs as `.cmd` files, but starting a bare name only
+/// finds `.exe` files. A bare name without an extension is therefore looked up as
+/// `.exe`, `.cmd`, or `.bat` on `PATH`. Relative `PATH` entries and directories
+/// inside the workspace are skipped, so a repository cannot supply the program.
+/// If nothing is found this is an error, because the system's own search would
+/// include the skipped directories. Paths, and every name on other systems, are
+/// returned unchanged.
+pub fn resolve_cli(binary: &Path, workspace_root: &Path) -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    return resolve_cli_in(binary, workspace_root, std::env::var_os("PATH").as_deref());
+    #[cfg(not(windows))]
+    return resolve_cli_unix(binary, workspace_root, std::env::var_os("PATH").as_deref());
+}
+
+#[cfg(not(windows))]
+fn resolve_cli_unix(
+    binary: &Path,
+    workspace_root: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> io::Result<PathBuf> {
+    if binary.components().count() != 1 {
+        return Ok(binary.to_path_buf());
+    }
+    let workspace = std::fs::canonicalize(workspace_root).ok();
+    std::env::split_paths(path_var.unwrap_or_default())
+        .filter(|dir| dir.is_absolute())
+        .filter(|dir| match (&workspace, std::fs::canonicalize(dir)) {
+            (Some(workspace), Ok(real)) => !real.starts_with(workspace),
+            (None, Ok(_)) => true,
+            (_, Err(_)) => false,
+        })
+        .map(|dir| dir.join(binary))
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "program not found on PATH outside the workspace",
+            )
+        })
+}
+
+/// Finds the program for `binary`, never inside `workspace_root`, on every platform.
+/// Bare name: absolute `PATH` entries only. Absolute path: used as it is. Relative path: error.
+/// On Windows a bare name without an extension is tried as .exe, .cmd, .bat.
+pub fn resolve_outside_workspace(binary: &Path, workspace_root: &Path) -> io::Result<PathBuf> {
+    resolve_outside_workspace_in(binary, workspace_root, std::env::var_os("PATH").as_deref())
+}
+
+fn resolve_outside_workspace_in(
+    binary: &Path,
+    workspace_root: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> io::Result<PathBuf> {
+    let workspace = std::fs::canonicalize(workspace_root)?;
+    if is_bare_name(binary) {
+        return search_path_outside_workspace(binary, Some(&workspace), path_var);
+    }
+    if binary.is_absolute() {
+        if !binary.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "program path is not a file",
+            ));
+        }
+        if resolves_into(binary, &workspace) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "program resolves inside the workspace",
+            ));
+        }
+        return Ok(binary.to_path_buf());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "relative program path is not allowed",
+    ))
+}
+
+#[cfg(windows)]
+fn resolve_cli_in(
+    binary: &Path,
+    workspace_root: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> io::Result<PathBuf> {
+    if binary.components().count() != 1 {
+        return Ok(binary.to_path_buf());
+    }
+    let workspace = std::fs::canonicalize(workspace_root).ok();
+    search_path_outside_workspace(binary, workspace.as_deref(), path_var)
+}
+
+/// Whether the real location of `file` is below the canonical `workspace`.
+/// Store app aliases on Windows run but have no canonical path; for them the
+/// directory decides.
+fn resolves_into(file: &Path, workspace: &Path) -> bool {
+    std::fs::canonicalize(file)
+        .or_else(|err| file.parent().map_or(Err(err), std::fs::canonicalize))
+        .map_or(true, |real| real.starts_with(workspace))
+}
+
+fn is_bare_name(path: &Path) -> bool {
+    let mut components = path.components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
+}
+
+fn search_path_outside_workspace(
+    binary: &Path,
+    workspace: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    let names: Vec<PathBuf> = if binary.extension().is_some() {
+        vec![binary.to_path_buf()]
+    } else {
+        ["exe", "cmd", "bat"]
+            .map(|ext| binary.with_extension(ext))
+            .to_vec()
+    };
+    #[cfg(not(windows))]
+    let names: Vec<PathBuf> = vec![binary.to_path_buf()];
+
+    for dir in std::env::split_paths(path_var.unwrap_or_default()) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let Ok(real_dir) = std::fs::canonicalize(&dir) else {
+            continue;
+        };
+        if workspace.is_some_and(|ws| real_dir.starts_with(ws)) {
+            continue;
+        }
+        for name in &names {
+            let candidate = dir.join(name);
+            if !candidate.is_file() {
+                continue;
+            }
+            if workspace.is_some_and(|ws| resolves_into(&candidate, ws)) {
+                continue;
+            }
+            return Ok(candidate);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "program not found on PATH outside the workspace",
+    ))
+}
+
+/// RAII wrapper around a spawned [`Child`] that guarantees the entire child
+/// process tree is terminated when dropped.
+pub struct ManagedChild {
+    child: Child,
+    /// Process group to kill. Kept because the PID is gone once the root is reaped,
+    /// while its descendants may still run.
+    #[cfg(unix)]
+    pgid: Option<i32>,
+    #[cfg(windows)]
+    job: Option<JobObjectGuard>,
+}
+
+impl ManagedChild {
+    /// Spawns `cmd` inside a dedicated Windows Job Object (with
+    /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) on Windows or a dedicated process
+    /// group on Unix.
+    pub fn spawn(cmd: &mut Command) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd.spawn()?;
+
+        #[cfg(windows)]
+        let job = match attach_kill_on_close_job(&child) {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                let _ = child.start_kill();
+                return Err(err);
+            }
+        };
+
+        Ok(Self {
+            #[cfg(unix)]
+            pgid: child.id().and_then(|pid| i32::try_from(pid).ok()),
+            child,
+            #[cfg(windows)]
+            job,
+        })
+    }
+
+    /// Returns the OS process ID of the root child process, if still available.
+    #[must_use]
+    pub fn id(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    /// Returns a mutable reference to the inner [`Child`] (e.g., to take stdio pipes).
+    pub fn child_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+
+    /// Terminates the entire child process tree immediately.
+    pub fn kill_tree(&mut self) {
+        #[cfg(windows)]
+        {
+            if let Some(job) = self.job.take() {
+                drop(job);
+            }
+            let _ = self.child.start_kill();
+        }
+        #[cfg(unix)]
+        {
+            if let Some(pgid) = self.pgid.take().filter(|pgid| *pgid > 0) {
+                // SAFETY: sending SIGKILL to the negative process group created via `process_group(0)`.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+            let _ = self.child.start_kill();
+        }
+    }
+
+    /// Waits for the root child process to exit.
+    pub async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        self.child.wait().await
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        self.kill_tree();
+    }
+}
+
+#[cfg(windows)]
+struct JobObjectGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+// SAFETY: Windows Job Object handles are kernel handles safe to close from any thread.
+unsafe impl Send for JobObjectGuard {}
+
+#[cfg(windows)]
+impl Drop for JobObjectGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is an owned Job Object handle returned by `CreateJobObjectW`.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn attach_kill_on_close_job(child: &Child) -> io::Result<JobObjectGuard> {
+    use std::mem::size_of;
+    use std::ptr::null;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    let Some(raw_proc) = child.raw_handle() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "spawned child process has no raw Windows handle",
+        ));
+    };
+
+    // SAFETY: Creating an anonymous job object with default security attributes.
+    let job = unsafe { CreateJobObjectW(null(), null()) };
+    if job.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let guard = JobObjectGuard(job);
+
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        BasicLimitInformation: unsafe { std::mem::zeroed() },
+        IoInfo: unsafe { std::mem::zeroed() },
+        ProcessMemoryLimit: 0,
+        JobMemoryLimit: 0,
+        PeakProcessMemoryUsed: 0,
+        PeakJobMemoryUsed: 0,
+    };
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+    let info_len =
+        u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "JOBOBJECT_EXTENDED_LIMIT_INFORMATION size overflow",
+            )
+        })?;
+
+    // SAFETY: `guard.0` is a valid job handle and `info` is properly initialized and sized.
+    let set_ok = unsafe {
+        SetInformationJobObject(
+            guard.0,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            info_len,
+        )
+    };
+    if set_ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    // SAFETY: `guard.0` is a valid job handle and `raw_proc` is the live handle owned by `child`.
+    let assign_ok = unsafe { AssignProcessToJobObject(guard.0, raw_proc.cast()) };
+    if assign_ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(guard)
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    #[cfg(windows)]
+    use super::resolve_cli_in;
+    use super::resolve_outside_workspace_in;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    struct Dirs {
+        base: PathBuf,
+    }
+
+    impl Dirs {
+        fn new(name: &str) -> Self {
+            let base =
+                std::env::temp_dir().join(format!("zeal-resolve-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(base.join("ws")).expect("create workspace");
+            Self { base }
+        }
+
+        fn file(&self, rel: &str, content: &str) -> PathBuf {
+            let path = self.base.join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+            fs::write(&path, content).expect("write file");
+            path
+        }
+
+        #[cfg(windows)]
+        fn resolve(&self, binary: &str, path_dirs: &[&str]) -> Option<PathBuf> {
+            let path_var: OsString =
+                std::env::join_paths(path_dirs.iter().map(|d| self.base.join(d))).expect("PATH");
+            resolve_cli_in(Path::new(binary), &self.base.join("ws"), Some(&path_var)).ok()
+        }
+    }
+
+    impl Drop for Dirs {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[cfg(windows)]
+    const TOOL_EXT: &str = "tool.exe";
+    #[cfg(not(windows))]
+    const TOOL_EXT: &str = "tool";
+
+    #[test]
+    fn bare_name_is_found_on_absolute_path_entries_only() {
+        let dirs = Dirs::new("outside-bare");
+        let ws = dirs.base.join("ws");
+        let expected = dirs.file(&format!("tools/{TOOL_EXT}"), "");
+        dirs.file(&format!("ws/{TOOL_EXT}"), "");
+
+        let path_var = std::env::join_paths([dirs.base.join("tools")]).expect("PATH");
+        let found = resolve_outside_workspace_in(Path::new("tool"), &ws, Some(&path_var))
+            .expect("found in tools/");
+        assert_eq!(found, expected);
+
+        let only_rel_and_ws = std::env::join_paths([PathBuf::from("."), ws.clone()]).expect("PATH");
+        let err = resolve_outside_workspace_in(Path::new("tool"), &ws, Some(&only_rel_and_ws))
+            .expect_err("must not resolve from relative or workspace PATH entries");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn program_that_resolves_into_the_workspace_is_refused() {
+        let dirs = Dirs::new("outside-link");
+        let ws = dirs.base.join("ws");
+        let in_ws = dirs.file(&format!("ws/bin/{TOOL_EXT}"), "");
+
+        let err = resolve_outside_workspace_in(&in_ws, &ws, None)
+            .expect_err("absolute path inside workspace must be refused");
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
+
+        let link_dir = dirs.base.join("linked_bin");
+        let target_dir = ws.join("bin");
+        #[cfg(windows)]
+        {
+            let status = Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_dir)
+                .arg(&target_dir)
+                .status()
+                .expect("run mklink /J");
+            assert!(status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target_dir, &link_dir).expect("create symlink");
+        }
+
+        let path_var = std::env::join_paths([&link_dir]).expect("PATH");
+        let err = resolve_outside_workspace_in(Path::new("tool"), &ws, Some(&path_var))
+            .expect_err("PATH entry linking into workspace must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn relative_path_is_refused() {
+        let dirs = Dirs::new("outside-rel");
+        let ws = dirs.base.join("ws");
+        dirs.file("bin/tool", "");
+        let err = resolve_outside_workspace_in(Path::new("bin/tool"), &ws, None)
+            .expect_err("relative path must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn npm_cmd_shim_is_found_and_receives_its_arguments() {
+        let dirs = Dirs::new("shim");
+        // npm also installs a POSIX shell script without an extension.
+        dirs.file("npm/fakecli", "#!/bin/sh\n");
+        let shim = dirs.file("npm/fakecli.cmd", "@echo off\r\necho got:%*\r\n");
+        let resolved = dirs.resolve("fakecli", &["npm"]).expect("found");
+        assert_eq!(resolved, shim);
+
+        let output = Command::new(&resolved)
+            .args(["app-server", "a b"])
+            .output()
+            .expect("run the shim");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("app-server"), "{stdout}");
+        assert!(stdout.contains("a b"), "{stdout}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn shim_does_not_run_programs_from_the_workspace() {
+        let dirs = Dirs::new("cwd");
+        // Codex's npm shim starts a bare `node`, which cmd.exe looks up in the
+        // current directory first.
+        let shim = dirs.file("npm/fakecli.cmd", "@echo off\r\nzealprobe\r\n");
+        dirs.file("ws/zealprobe.cmd", "@echo off\r\necho hijacked\r\n");
+        let mut cmd = tokio::process::Command::new(&shim);
+        cmd.current_dir(dirs.base.join("ws"));
+        // The variable may already be set where the tests run.
+        let vars = std::env::vars()
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("NoDefaultCurrentDirectoryInExePath"))
+            .collect();
+        super::apply_env(&mut cmd, vars);
+        let output = cmd.output().await.expect("run the shim");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!stdout.contains("hijacked"), "{stdout}");
+        assert!(!output.status.success());
+    }
+
+    /// Windows cannot resolve the real path of these links, but it can run them.
+    /// Checks the ones installed on this machine, if any.
+    #[cfg(windows)]
+    #[test]
+    fn store_app_aliases_are_found() {
+        let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+            return;
+        };
+        let aliases = PathBuf::from(local).join("Microsoft").join("WindowsApps");
+        let Ok(entries) = fs::read_dir(&aliases) else {
+            return;
+        };
+        let dirs = Dirs::new("alias");
+        let ws = dirs.base.join("ws");
+        for path in entries.flatten().map(|entry| entry.path()) {
+            if !path.is_file() || fs::canonicalize(&path).is_ok() {
+                continue;
+            }
+            let name = Path::new(path.file_name().expect("file name"));
+            let path_var = Some(aliases.as_os_str());
+            assert_eq!(resolve_cli_in(name, &ws, path_var).ok(), Some(path.clone()));
+            assert_eq!(
+                resolve_outside_workspace_in(&path, &ws, None).ok(),
+                Some(path.clone())
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_order_wins_and_exe_precedes_cmd_in_one_directory() {
+        let dirs = Dirs::new("order");
+        let first = dirs.file("a/fakecli.cmd", "");
+        dirs.file("b/fakecli.exe", "");
+        dirs.file("b/fakecli.cmd", "");
+        assert_eq!(dirs.resolve("fakecli", &["a", "b"]), Some(first));
+        assert_eq!(
+            dirs.resolve("fakecli", &["b", "a"]),
+            Some(dirs.base.join("b/fakecli.exe"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn programs_in_the_workspace_or_relative_path_entries_are_never_used() {
+        let dirs = Dirs::new("workspace");
+        dirs.file("ws/bin/fakecli.cmd", "");
+        dirs.file("ws/bin/fakecli.exe", "");
+        for name in ["fakecli", "fakecli.exe"] {
+            assert_eq!(dirs.resolve(name, &["ws", "ws/bin"]), None);
+        }
+        let relative = OsString::from(r".;bin");
+        let workspace = dirs.base.join("ws");
+        assert!(resolve_cli_in(Path::new("fakecli"), &workspace, Some(&relative)).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_paths_are_left_alone_and_extensions_are_respected() {
+        let dirs = Dirs::new("explicit");
+        let shim = dirs.file("npm/fakecli.cmd", "");
+        let path = r"C:\tools\fakecli";
+        assert_eq!(dirs.resolve(path, &["npm"]), Some(PathBuf::from(path)));
+        assert_eq!(dirs.resolve("fakecli.cmd", &["npm"]), Some(shim));
+        assert_eq!(dirs.resolve("fakecli.exe", &["npm"]), None);
+    }
+}

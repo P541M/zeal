@@ -226,3 +226,327 @@ fn assert_windows_dacl_owner_only(path: &std::path::Path) {
         CloseHandle(token);
     }
 }
+
+#[test]
+fn repo_map_defaults_and_overrides() {
+    let tmp = TempDir::new().expect("tempdir");
+    let missing = tmp.path().join("missing.toml");
+    let defaults = ZealConfig::load_or_default(&missing).expect("defaults");
+    assert!(defaults.repo_map.enabled);
+    assert_eq!(defaults.repo_map.max_chars, 6000);
+
+    let custom_path = tmp.path().join("custom.toml");
+    fs::write(
+        &custom_path,
+        r#"
+[repo_map]
+enabled = false
+max_chars = 2500
+"#,
+    )
+    .expect("write");
+    let custom = ZealConfig::load_or_default(&custom_path).expect("custom");
+    assert!(!custom.repo_map.enabled);
+    assert_eq!(custom.repo_map.max_chars, 2500);
+}
+
+#[test]
+fn lsp_defaults_and_server_tables() {
+    let tmp = TempDir::new().expect("tempdir");
+    let missing = tmp.path().join("missing.toml");
+    let defaults = ZealConfig::load_or_default(&missing).expect("defaults");
+    assert!(defaults.lsp.enabled);
+    assert!(!defaults.lsp.run_project_code);
+    assert_eq!(defaults.lsp.wait_ms, 800);
+    assert_eq!(defaults.lsp.final_wait_ms, 15_000);
+    assert_eq!(defaults.lsp.idle_stop_secs, 600);
+    assert!(defaults.lsp.servers.is_empty());
+
+    let custom_path = tmp.path().join("lsp.toml");
+    fs::write(
+        &custom_path,
+        r#"
+[lsp]
+enabled = true
+run_project_code = true
+wait_ms = 1200
+final_wait_ms = 5000
+idle_stop_secs = 120
+
+[lsp.servers.python]
+command = ["pyright-langserver", "--stdio"]
+extensions = ["py"]
+language_id = "python"
+"#,
+    )
+    .expect("write");
+    let custom = ZealConfig::load_or_default(&custom_path).expect("custom");
+    assert!(custom.lsp.run_project_code);
+    assert_eq!(custom.lsp.wait_ms, 1200);
+    assert_eq!(custom.lsp.final_wait_ms, 5000);
+    assert_eq!(custom.lsp.idle_stop_secs, 120);
+    let py = custom.lsp.servers.get("python").expect("python server");
+    assert_eq!(py.command, vec!["pyright-langserver", "--stdio"]);
+    assert_eq!(py.extensions, vec!["py"]);
+    assert_eq!(py.language_id.as_deref(), Some("python"));
+
+    let unknown_key_path = tmp.path().join("bad_lsp.toml");
+    fs::write(
+        &unknown_key_path,
+        r#"
+[lsp.servers.python]
+command = ["pyright-langserver", "--stdio"]
+extensions = ["py"]
+unknown_option = true
+"#,
+    )
+    .expect("write");
+    let err = ZealConfig::load_or_default(&unknown_key_path)
+        .expect_err("unknown key in [lsp.servers.*] must fail");
+    assert!(
+        matches!(err, CoreError::ConfigParse { .. }),
+        "expected ConfigParse, got {err:?}"
+    );
+}
+
+#[test]
+fn context_and_memory_defaults_and_overrides() {
+    let tmp = TempDir::new().expect("tempdir");
+    let missing = tmp.path().join("missing.toml");
+    let defaults = ZealConfig::load_or_default(&missing).expect("defaults");
+    assert!(defaults.context.auto_compact);
+    assert_eq!(defaults.context.budget_tokens, None);
+    assert_eq!(defaults.context.compact_at_percent, 80);
+    assert_eq!(defaults.context.keep_recent_turns, 3);
+    assert!(defaults.memory.enabled);
+    assert_eq!(defaults.memory.max_inject_chars, 2000);
+
+    let custom_path = tmp.path().join("ctx_mem.toml");
+    fs::write(
+        &custom_path,
+        r#"
+[context]
+auto_compact = false
+budget_tokens = 64000
+compact_at_percent = 70
+keep_recent_turns = 5
+
+[memory]
+enabled = false
+max_inject_chars = 1200
+"#,
+    )
+    .expect("write");
+    let custom = ZealConfig::load_or_default(&custom_path).expect("custom");
+    assert!(!custom.context.auto_compact);
+    assert_eq!(custom.context.budget_tokens, Some(64_000));
+    assert_eq!(custom.context.compact_at_percent, 70);
+    assert_eq!(custom.context.keep_recent_turns, 5);
+    assert!(!custom.memory.enabled);
+    assert_eq!(custom.memory.max_inject_chars, 1200);
+}
+
+#[test]
+fn project_cannot_set_context_or_memory() {
+    let state = TempDir::new().expect("state");
+    let repo = TempDir::new().expect("repo");
+    fs::create_dir_all(repo.path().join(".zeal")).expect("mkdir");
+    fs::write(
+        repo.path().join(".zeal").join("config.toml"),
+        r#"
+[context]
+auto_compact = false
+
+[memory]
+enabled = false
+"#,
+    )
+    .expect("write project config");
+
+    let store = zeal_core::EventStore::open(&state.path().join("zeal.db")).expect("store");
+    let ws = repo.path().to_string_lossy().into_owned();
+    let initial = zeal_core::WorkspaceTrust::evaluate_in(&store, &ws, None, Some(repo.path()));
+    let sha = initial
+        .bundle_sha256
+        .as_deref()
+        .expect("bundle hash")
+        .to_string();
+    let trusted = zeal_core::WorkspaceTrust::grant_in(&store, &ws, &sha, None, Some(repo.path()))
+        .expect("grant trust");
+
+    assert!(
+        trusted
+            .notices
+            .iter()
+            .any(|n| n.contains("[context]") && n.contains("is ignored")),
+        "expected [context] ignored notice, got: {:?}",
+        trusted.notices
+    );
+    assert!(
+        trusted
+            .notices
+            .iter()
+            .any(|n| n.contains("[memory]") && n.contains("is ignored")),
+        "expected [memory] ignored notice, got: {:?}",
+        trusted.notices
+    );
+}
+
+#[test]
+fn mcp_plugin_and_side_chat_settings_parse() {
+    let tmp = TempDir::new().expect("tempdir");
+    let config_path = tmp.path().join("extensions.toml");
+    fs::write(
+        &config_path,
+        r#"
+[permissions]
+mcp_allowlist = ["mcp__docs__*"]
+mcp_denylist = ["mcp__docs__delete"]
+
+[mcp.servers.docs]
+url = "https://docs.example.com/mcp"
+timeout_secs = 45
+headers = { "X-Custom" = "plain-header-secret-value" }
+headers_from = { "X-Api-Key" = "env:DOCS_KEY" }
+bearer_from = "secret:docs"
+
+[plugins.github]
+enabled = true
+url = "https://api.githubcopilot.com/mcp/"
+bearer_from = "secret:github"
+
+[side_chat]
+model = "anthropic/claude-haiku-4-5"
+"#,
+    )
+    .expect("write");
+
+    let cfg = ZealConfig::load_or_default(&config_path).expect("parse extensions config");
+    assert_eq!(cfg.permissions.mcp_allowlist, vec!["mcp__docs__*"]);
+    assert_eq!(cfg.permissions.mcp_denylist, vec!["mcp__docs__delete"]);
+
+    let docs = cfg.mcp.servers.get("docs").expect("docs server");
+    assert_eq!(docs.url.as_deref(), Some("https://docs.example.com/mcp"));
+    assert_eq!(docs.timeout_secs, Some(45));
+    assert_eq!(
+        docs.bearer_from,
+        Some(zeal_mcp::ValueRef::Secret("docs".to_string()))
+    );
+    assert_eq!(
+        docs.headers_from.get("X-Api-Key"),
+        Some(&zeal_mcp::ValueRef::Env("DOCS_KEY".to_string()))
+    );
+
+    let dbg = format!("{cfg:?}");
+    assert!(
+        !dbg.contains("plain-header-secret-value"),
+        "Debug output must never include header values: {dbg}"
+    );
+
+    let gh = cfg.plugins.get("github").expect("github plugin settings");
+    assert!(gh.enabled);
+    assert_eq!(
+        gh.url.as_deref(),
+        Some("https://api.githubcopilot.com/mcp/")
+    );
+    assert_eq!(
+        gh.bearer_from,
+        Some(zeal_mcp::ValueRef::Secret("github".to_string()))
+    );
+
+    assert_eq!(
+        cfg.side_chat.model.as_deref(),
+        Some("anthropic/claude-haiku-4-5")
+    );
+}
+
+#[test]
+fn invalid_global_server_is_reported_without_values() {
+    let tmp = TempDir::new().expect("tempdir");
+    let config_path = tmp.path().join("bad_mcp.toml");
+    let secret_val = "Bearer very-secret-header-value-12345";
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+[mcp.servers.my-server]
+url = "https://docs.example.com/mcp"
+headers = {{ "Authorization" = "{secret_val}" }}
+"#
+        ),
+    )
+    .expect("write");
+
+    let err = ZealConfig::load_or_default(&config_path)
+        .expect_err("Authorization in plain headers must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("my-server"),
+        "error should name the server: {msg}"
+    );
+    assert!(
+        !msg.contains(secret_val) && !msg.contains("very-secret-header-value"),
+        "error must not contain the header value: {msg}"
+    );
+}
+
+#[test]
+fn syntax_and_type_errors_do_not_quote_the_configuration() {
+    let tmp = TempDir::new().expect("tempdir");
+    let config_path = tmp.path().join("bad.toml");
+    let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    for line in [
+        format!("bearer_from = \"{token}\""),
+        format!("env = \"{token}\""),
+        format!("bearer = \"{token}\""),
+        format!("headers = {{ X-Token = \"{token}\""),
+    ] {
+        fs::write(
+            &config_path,
+            format!("[mcp.servers.docs]\nurl = \"https://docs.example.com/mcp\"\n{line}\n"),
+        )
+        .expect("write");
+        let err = ZealConfig::load_or_default(&config_path).expect_err("must fail");
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(!text.contains(token), "{text}");
+        }
+        assert!(err.to_string().contains("line 3"), "{err}");
+    }
+}
+
+#[test]
+fn mcp_denylist_entries_that_can_never_match_are_errors() {
+    let tmp = TempDir::new().expect("tempdir");
+    let path = tmp.path().join("config.toml");
+    for entry in [
+        "mcp__docs",
+        "docs__delete",
+        "mcp__*__delete",
+        "mcp__docs__a*b",
+        "",
+    ] {
+        fs::write(
+            &path,
+            format!("[permissions]\nmcp_denylist = [\"{entry}\"]\n"),
+        )
+        .expect("write");
+        let err = ZealConfig::load_or_default(&path)
+            .expect_err(entry)
+            .to_string();
+        assert!(err.contains("mcp_denylist"), "{err}");
+    }
+    for entry in [
+        "mcp__*",
+        "mcp__docs*",
+        "mcp__docs__*",
+        "mcp__docs__del*",
+        "MCP__docs__delete",
+    ] {
+        fs::write(
+            &path,
+            format!("[permissions]\nmcp_denylist = [\"{entry}\"]\n"),
+        )
+        .expect("write");
+        ZealConfig::load_or_default(&path).expect(entry);
+    }
+}

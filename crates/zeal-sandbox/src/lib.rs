@@ -120,9 +120,11 @@ impl SandboxRunner {
     }
 
     /// Validates `policy`, failing closed on empty/nonexistent workspace roots
-    /// or invalid quotas when `mode != SandboxMode::Off`.
+    /// or invalid quotas when `mode != SandboxMode::Off`, and on limits that this
+    /// system cannot enforce.
     pub fn validate_policy(policy: &SandboxPolicy) -> Result<(), SandboxError> {
-        policy::validate_policy(policy)
+        policy::validate_policy(policy)?;
+        policy::check_enforceable(policy, Self::capabilities())
     }
 
     /// Scrubs `ZEAL_*` env vars and redirects `TEMP`/`TMP`/`TMPDIR` to

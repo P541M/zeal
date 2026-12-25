@@ -92,13 +92,17 @@ impl LlmProvider for GeminiProvider {
                 if let Some(meta) = val.get("usageMetadata") {
                     let input_tokens = meta.get("promptTokenCount").and_then(Value::as_u64);
                     let cached_tokens = meta.get("cachedContentTokenCount").and_then(Value::as_u64);
-                    let output_tokens = meta.get("candidatesTokenCount").and_then(Value::as_u64);
-                    let cost_micros = estimate_cost_micros(
-                        &req.model,
-                        input_tokens.unwrap_or(0),
-                        cached_tokens.unwrap_or(0),
-                        output_tokens.unwrap_or(0),
-                    );
+                    let candidates_tokens =
+                        meta.get("candidatesTokenCount").and_then(Value::as_u64);
+                    let thoughts_tokens = meta.get("thoughtsTokenCount").and_then(Value::as_u64);
+                    let output_tokens =
+                        candidates_tokens.map(|n| n.saturating_add(thoughts_tokens.unwrap_or(0)));
+                    let cost_micros = match (input_tokens, output_tokens) {
+                        (Some(inp), Some(out)) => {
+                            estimate_cost_micros(&req.model, inp, cached_tokens.unwrap_or(0), out)
+                        }
+                        _ => None,
+                    };
                     usage = Some(TokenUsage {
                         input_tokens,
                         cached_tokens,

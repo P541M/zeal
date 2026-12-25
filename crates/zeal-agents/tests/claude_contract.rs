@@ -89,7 +89,7 @@ async fn parses_recorded_streaming_turn_and_ignores_unknown_events() {
     assert_eq!(
         events[6],
         BackendEvent::UsageUpdated {
-            input_tokens: Some(100),
+            input_tokens: Some(120),
             cached_tokens: Some(20),
             output_tokens: Some(15),
             cost_micros: Some(12_300),
@@ -312,6 +312,11 @@ fn build_claude_args_never_uses_bypass_and_scrubs_zeal_env() {
         project_config_trusted: true,
         after_tool: None,
         sandbox_policy: None,
+        protected_globs: Vec::new(),
+        turn_seq: 0,
+        allow_auto_compact: true,
+        external_tools: None,
+        attachments: Vec::new(),
     };
 
     let args = backend.build_args(&req);
@@ -397,6 +402,11 @@ fn claude_isolates_untrusted_project_config_and_neutralizes_extra_args() {
         project_config_trusted: false,
         after_tool: None,
         sandbox_policy: None,
+        protected_globs: Vec::new(),
+        turn_seq: 0,
+        allow_auto_compact: true,
+        external_tools: None,
+        attachments: Vec::new(),
     };
     let args = backend.build_args(&untrusted);
     let max_turns_idx = args
@@ -654,7 +664,7 @@ async fn premature_eof_and_error_result_fail_closed() {
 }
 
 #[tokio::test]
-async fn managed_child_spawn_sandboxed_applies_policy_and_fails_closed_on_invalid_root() {
+async fn sandboxed_agent_process_applies_policy_and_fails_closed_on_invalid_root() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let ws = dir.path().join("ws");
     let sbx_tmp = dir.path().join("sbx-tmp");
@@ -667,7 +677,7 @@ async fn managed_child_spawn_sandboxed_applies_policy_and_fails_closed_on_invali
     );
     let mut bad_cmd = tokio::process::Command::new(if cfg!(windows) { "cmd.exe" } else { "sh" });
     assert!(
-        ManagedChild::spawn_sandboxed(&mut bad_cmd, &bad_policy).is_err(),
+        zeal_sandbox::SandboxRunner::spawn(&mut bad_cmd, &bad_policy).is_err(),
         "invalid policy must fail closed"
     );
 
@@ -703,7 +713,7 @@ async fn managed_child_spawn_sandboxed_applies_policy_and_fails_closed_on_invali
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    let mut child = ManagedChild::spawn_sandboxed(&mut cmd, &policy).expect("spawn sandboxed");
+    let mut child = zeal_sandbox::SandboxRunner::spawn(&mut cmd, &policy).expect("spawn sandboxed");
     let mut stdout = child.child_mut().stdout.take().expect("stdout");
     let status = child.wait().await.expect("wait");
     assert!(status.success());
@@ -719,4 +729,68 @@ async fn managed_child_spawn_sandboxed_applies_policy_and_fails_closed_on_invali
         out.contains(expected_tmp),
         "expected TEMP={expected_tmp} in output: {out:?}"
     );
+}
+
+#[test]
+fn claude_usage_without_input_is_unknown() {
+    use zeal_agents::claude::{ParsedClaudeLine, parse_stream_line};
+
+    let missing_input = r#"{"type":"result","subtype":"success","is_error":false,"usage":{"cache_read_input_tokens":20,"cache_creation_input_tokens":10,"output_tokens":15}}"#;
+    let parsed = parse_stream_line(missing_input)
+        .expect("parse ok")
+        .expect("some line");
+    assert_eq!(
+        parsed,
+        ParsedClaudeLine::Events(vec![
+            BackendEvent::UsageUpdated {
+                input_tokens: None,
+                cached_tokens: Some(20),
+                output_tokens: Some(15),
+                cost_micros: None,
+            },
+            BackendEvent::TurnCompleted,
+        ])
+    );
+
+    let with_cache_writes = r#"{"type":"result","subtype":"success","is_error":false,"usage":{"input_tokens":100,"cache_read_input_tokens":20,"cache_creation_input_tokens":10,"output_tokens":15}}"#;
+    let parsed = parse_stream_line(with_cache_writes)
+        .expect("parse ok")
+        .expect("some line");
+    assert_eq!(
+        parsed,
+        ParsedClaudeLine::Events(vec![
+            BackendEvent::UsageUpdated {
+                input_tokens: Some(130),
+                cached_tokens: Some(20),
+                output_tokens: Some(15),
+                cost_micros: None,
+            },
+            BackendEvent::TurnCompleted,
+        ])
+    );
+}
+
+#[test]
+fn claude_reports_only_a_limit_that_stops_the_user() {
+    use zeal_agents::claude::{ParsedClaudeLine, parse_stream_line};
+
+    let line = |info: &str| {
+        let line = format!(r#"{{"type":"rate_limit_event","rate_limit_info":{info}}}"#);
+        parse_stream_line(&line).expect("parse ok").expect("line")
+    };
+    assert_eq!(
+        line(r#"{"status":"rejected","resetsAt":1760000500,"rateLimitType":"five_hour"}"#),
+        ParsedClaudeLine::Events(vec![BackendEvent::RateLimitHit {
+            reset_at_unix: Some(1_760_000_500),
+            message: "Claude usage limit reached".to_string(),
+        }])
+    );
+    for info in [
+        r#"{"status":"allowed","resetsAt":1760000500}"#,
+        r#"{"status":"allowed_warning","utilization":0.9}"#,
+        r#"{"status":"rejected","isUsingOverage":true}"#,
+        "null",
+    ] {
+        assert_eq!(line(info), ParsedClaudeLine::Ignored, "{info}");
+    }
 }

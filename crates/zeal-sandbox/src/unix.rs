@@ -1,5 +1,5 @@
 //! Unix baseline sandbox: process group kill-on-drop, macOS Seatbelt
-//! (`sandbox-exec`), Linux `bubblewrap` (`bwrap`), and `RLIMIT_AS` memory caps.
+//! (`sandbox-exec`), and Linux `bubblewrap` (`bwrap`).
 
 use crate::policy::{SandboxCapabilities, SandboxPolicy, build_bwrap_args, build_seatbelt_profile};
 use crate::{SandboxError, SandboxedChild};
@@ -60,12 +60,17 @@ fn canonicalize_policy_for_runtime(policy: &SandboxPolicy) -> SandboxPolicy {
     resolved.extra_writable_roots = resolved
         .extra_writable_roots
         .iter()
+        // `bwrap` fails on a path that does not exist.
+        .filter(|p| p.exists())
         .map(|p| canon(p))
         .collect();
+    // A path that contains the workspace cannot be hidden without hiding the workspace.
+    let workspace = resolved.workspace_root.clone();
     resolved.denied_read_paths = resolved
         .denied_read_paths
         .iter()
         .map(|p| canon(p))
+        .filter(|p| !workspace.starts_with(p))
         .collect();
     resolved
 }
@@ -167,7 +172,6 @@ fn wrap_unix_command(cmd: &mut Command, policy: &SandboxPolicy) -> Option<Comman
             wrapped.env(k, val);
         }
     }
-    let _ = Path::new("");
     Some(wrapped)
 }
 

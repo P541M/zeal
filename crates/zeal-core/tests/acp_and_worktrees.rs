@@ -1,6 +1,5 @@
 use rusqlite::Connection;
 use std::path::Path;
-use std::process::Command;
 use tempfile::TempDir;
 use zeal_core::{
     BackendRegistry, CommandOutcome, CoreEngine, EventStore, WorkspaceTrust, ZealConfig,
@@ -10,30 +9,17 @@ use zeal_protocol::{
     WorktreeStatus,
 };
 
-fn git_cmd(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "test")
-        .env("GIT_AUTHOR_EMAIL", "test@localhost")
-        .env("GIT_COMMITTER_NAME", "test")
-        .env("GIT_COMMITTER_EMAIL", "test@localhost")
-        .output()
-        .expect("git");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
+#[path = "../../zeal-workspace/tests/support/git.rs"]
+mod git_support;
+use git_support::run_git;
 
 fn init_repo(dir: &Path) {
-    git_cmd(dir, &["init"]);
-    git_cmd(dir, &["config", "core.autocrlf", "false"]);
+    run_git(dir, &["init"]);
+    run_git(dir, &["config", "core.autocrlf", "false"]);
     let lines: Vec<String> = (1..=30).map(|i| format!("line {i}")).collect();
     std::fs::write(dir.join("main.rs"), format!("{}\n", lines.join("\n"))).expect("write");
-    git_cmd(dir, &["add", "-A"]);
-    git_cmd(dir, &["commit", "-m", "initial"]);
+    run_git(dir, &["add", "-A"]);
+    run_git(dir, &["commit", "-m", "initial"]);
 }
 
 fn make_engine(state: &TempDir) -> CoreEngine {
@@ -424,7 +410,7 @@ async fn unprivileged_caller_rejected_on_apply_worktree_hunks_and_remove_worktre
 }
 
 #[test]
-fn sqlite_migrates_v1_database_to_v2_adding_worktrees_and_acp_agent() {
+fn sqlite_migrates_v1_database_to_v3_adding_worktrees_and_acp_agent() {
     let dir = TempDir::new().expect("dir");
     let db_path = dir.path().join("v1.db");
     {
@@ -455,12 +441,12 @@ fn sqlite_migrates_v1_database_to_v2_adding_worktrees_and_acp_agent() {
         .expect("init v1");
     }
 
-    let _store = EventStore::open(&db_path).expect("migrate v1 -> v3");
+    let _store = EventStore::open(&db_path).expect("migrate v1 -> v4");
     let conn = Connection::open(&db_path).expect("reopen");
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("version");
-    assert_eq!(ver, 3);
+    assert_eq!(ver, 4);
 
     let wt_table: i64 = conn
         .query_row(

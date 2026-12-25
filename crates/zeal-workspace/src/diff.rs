@@ -59,8 +59,20 @@ pub struct ApplyReport {
     pub applied_hunks: usize,
 }
 
-const EXCLUDED_CONTROL_DIRS: &[&str] = &[".claude", ".codex", ".agents"];
-const EXCLUDED_CONTROL_FILES: &[&str] = &[".mcp.json"];
+const EXCLUDED_CONTROL_DIRS: &[&str] = &[
+    ".claude",
+    ".codex",
+    ".agent",
+    ".agents",
+    ".gemini",
+    ".opencode",
+];
+const EXCLUDED_CONTROL_FILES: &[&str] = &[
+    ".mcp.json",
+    "opencode.json",
+    "opencode.jsonc",
+    "bunfig.toml",
+];
 
 fn is_excluded_diff_path(rel: &str) -> bool {
     if is_builtin_secret(rel) {
@@ -140,6 +152,8 @@ pub fn compute_worktree_diff(
         let wt_path = worktree_root.join(Path::new(&rel));
         let wt_bytes = match std::fs::read(&wt_path) {
             Ok(bytes) => Some(bytes),
+            // There is no file any more if a directory took its place.
+            Err(_) if wt_path.is_dir() => None,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => return Err(WorkspaceError::io(&wt_path, err)),
         };
@@ -469,7 +483,15 @@ fn collect_changed_paths(
     // Tracked changes relative to base_oid.
     let diff_out = git.run_in_repo(
         worktree_root,
-        ["diff", "--name-status", "-z", "--no-renames", base_oid],
+        [
+            "diff",
+            "--name-status",
+            "-z",
+            "--no-renames",
+            // Git would run in each submodule with the settings of that repository.
+            "--ignore-submodules=all",
+            base_oid,
+        ],
     )?;
     let mut parts = diff_out.split(|b| *b == 0);
     while let Some(status) = parts.next() {
@@ -486,7 +508,16 @@ fn collect_changed_paths(
 
     // Working tree status (captures untracked files too).
     // Staged renames (`R`) and copies (`C`) emit a second NUL-terminated original path token.
-    let status_out = git.run_in_repo(worktree_root, ["status", "--porcelain=v1", "-z", "-uall"])?;
+    let status_out = git.run_in_repo(
+        worktree_root,
+        [
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "-uall",
+            "--ignore-submodules=all",
+        ],
+    )?;
     let mut entries = status_out.split(|b| *b == 0);
     while let Some(entry) = entries.next() {
         if entry.len() < 4 {
@@ -494,7 +525,8 @@ fn collect_changed_paths(
         }
         let is_rename_or_copy = matches!(entry[0], b'R' | b'C') || matches!(entry[1], b'R' | b'C');
         let rel = String::from_utf8_lossy(&entry[3..]).replace('\\', "/");
-        if !rel.is_empty() {
+        // A path with `/` at the end is a repository inside this one, not a file.
+        if !rel.is_empty() && !rel.ends_with('/') {
             set.insert(rel);
         }
         if is_rename_or_copy {
@@ -505,31 +537,26 @@ fn collect_changed_paths(
     Ok(set.into_iter().collect())
 }
 
+/// Reads the file `rel` of the base commit, or `None` if there is no file at that path.
 fn read_base_blob(
     git: &GitBinary,
     worktree_root: &Path,
     base_oid: &str,
     rel: &str,
 ) -> Result<Option<Vec<u8>>, WorkspaceError> {
-    let spec = format!("{base_oid}:{rel}");
-    match git.run_in_repo(worktree_root, ["show", &spec]) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(WorkspaceError::Git { detail, .. }) => {
-            let lower = detail.to_ascii_lowercase();
-            if lower.contains("does not exist")
-                || lower.contains("exists on disk, but not in")
-                || lower.contains("not in")
-            {
-                Ok(None)
-            } else {
-                Err(WorkspaceError::Git {
-                    command: "show".to_string(),
-                    detail,
-                })
-            }
-        }
-        Err(other) => Err(other),
-    }
+    let entry = git.run_in_repo(
+        worktree_root,
+        ["ls-tree", "-z", "--full-tree", base_oid, "--", rel],
+    )?;
+    // `<mode> <type> <id>\t<path>`. The type is `commit` for a submodule.
+    let entry = String::from_utf8_lossy(&entry);
+    let mut fields = entry.split([' ', '\t']).skip(1);
+    let (Some("blob"), Some(oid)) = (fields.next(), fields.next()) else {
+        return Ok(None);
+    };
+    // Unlike `show`, this prints the content as stored and starts no program.
+    git.run_in_repo(worktree_root, ["cat-file", "blob", oid])
+        .map(Some)
 }
 
 fn build_hunks(
@@ -657,4 +684,34 @@ fn is_safe_rel_path(rel: &str) -> bool {
         return false;
     }
     path.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+#[cfg(test)]
+#[path = "../tests/support/git.rs"]
+mod git_support;
+
+#[cfg(test)]
+mod tests {
+    use super::git_support::run_git;
+    use super::*;
+
+    #[test]
+    fn a_base_file_is_found_by_its_exact_path_only() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).expect("mkdir");
+        run_git(&root, &["init", "-q"]);
+        std::fs::write(root.join("a.txt"), "one\n").expect("write");
+        std::fs::write(root.join("[a].txt"), "two\n").expect("write");
+        run_git(&root, &["add", "-A"]);
+        run_git(&root, &["commit", "-qm", "initial"]);
+        let git = crate::find_git(None, &root).expect("git");
+        let read = |rel| read_base_blob(&git, &root, "HEAD", rel).expect("read");
+        assert_eq!(read("a.txt").as_deref(), Some(b"one\n".as_slice()));
+        assert_eq!(read("[a].txt").as_deref(), Some(b"two\n".as_slice()));
+        // Git gives these a special meaning unless told otherwise.
+        for rel in [":a.txt", ":/a.txt", ":(top)a.txt", ":(glob)*"] {
+            assert_eq!(read(rel), None, "{rel}");
+        }
+    }
 }

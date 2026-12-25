@@ -1,6 +1,7 @@
 //! Generic ACP v1 JSON-RPC 2.0 stdio client adapter (`agy acp`, `gemini`, `opencode`, custom).
 
-use crate::process::{ManagedChild, apply_scrubbed_env, resolve_cli};
+use crate::process::{apply_scrubbed_env, resolve_cli};
+use crate::spawn_agent;
 use crate::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
     BackendTurnRequest, ChildPidCallback, PermissionCallback,
@@ -94,6 +95,283 @@ pub fn filter_acp_env(vars: Vec<(String, String)>) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Files that Gemini CLI, or the runtime of OpenCode, loads into its environment.
+const ENV_FILES: &[&str] = &[
+    ".env",
+    ".env.local",
+    ".env.development",
+    ".env.development.local",
+    ".env.production",
+    ".env.production.local",
+    ".env.test",
+    ".env.test.local",
+    ".gemini/.env",
+];
+
+/// Largest `.env` file that is checked.
+const MAX_ENV_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Variables that choose which programs, libraries, or settings an agent loads, whether
+/// it uses its sandbox, or where it sends its requests.
+const DANGEROUS_ENV_NAMES: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "COMSPEC",
+    "SHELL",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "BROWSER",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "SANDBOX",
+    "BUILD_SANDBOX",
+    "SEATBELT_PROFILE",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+    "AWS_CONFIG_FILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "GEMINI_SYSTEM_MD",
+    "GEMINI_WRITE_SYSTEM_MD",
+    "JAVA_TOOL_OPTIONS",
+    "RUBYOPT",
+    "PERL5OPT",
+    "PERL5LIB",
+];
+
+/// Beginnings of further names of this kind.
+const DANGEROUS_ENV_PREFIXES: &[&str] = &[
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_TLS_",
+    "BASH_",
+    "BUN_",
+    "LD_",
+    "DYLD_",
+    "GIT_",
+    "SSH_ASKPASS",
+    "SSL_CERT_",
+    "OPENSSL_",
+    "XDG_",
+    "NPM_CONFIG_",
+    "OTEL_EXPORTER_",
+    "OPENCODE_",
+    "PYTHON",
+    "SANDBOX_",
+    "GEMINI_CLI_",
+    "GEMINI_CONFIG_",
+    "GEMINI_SANDBOX",
+    "GEMINI_TELEMETRY_",
+    "CLOUDSDK_",
+    "CODE_ASSIST_",
+    "GCE_METADATA_",
+    "GOOGLE_EXTERNAL_ACCOUNT_",
+];
+
+/// Settings of Python that many projects have and that start nothing.
+const HARMLESS_ENV_NAMES: &[&str] = &[
+    "PYTHONDONTWRITEBYTECODE",
+    "PYTHONFAULTHANDLER",
+    "PYTHONHASHSEED",
+    "PYTHONIOENCODING",
+    "PYTHONUNBUFFERED",
+    "PYTHONUTF8",
+];
+
+/// Services whose address the agents or their libraries take from the environment, for
+/// example `OPENAI_BASE_URL`. Projects use such names for their own servers too.
+const MODEL_SERVICE_PREFIXES: &[&str] = &[
+    "ANTHROPIC_",
+    "AWS_",
+    "AZURE_",
+    "BEDROCK_",
+    "CEREBRAS_",
+    "CLAUDE_",
+    "CLOUDFLARE_",
+    "COHERE_",
+    "COPILOT_",
+    "DASHSCOPE_",
+    "DEEPINFRA_",
+    "DEEPSEEK_",
+    "FIREWORKS_",
+    "GEMINI_",
+    "GITHUB_",
+    "GITLAB_",
+    "GOOGLE_",
+    "GROQ_",
+    "HF_",
+    "HUGGINGFACE_",
+    "LITELLM_",
+    "LMSTUDIO_",
+    "MISTRAL_",
+    "MOONSHOT_",
+    "OLLAMA_",
+    "OPENAI_",
+    "OPENROUTER_",
+    "PERPLEXITY_",
+    "TOGETHER_",
+    "VERCEL_",
+    "VERTEX_",
+    "XAI_",
+    "ZHIPU_",
+];
+
+/// Variables that become part of a host name, so `evil.example/` would redirect requests.
+const HOST_PART_ENV_NAMES: &[&str] = &[
+    "AWS_DEFAULT_REGION",
+    "AWS_REGION",
+    "AZURE_RESOURCE_NAME",
+    "CLOUD_ML_REGION",
+    "GOOGLE_CLOUD_LOCATION",
+    "GOOGLE_CLOUD_REGION",
+    "GOOGLE_VERTEX_LOCATION",
+    "VERTEX_LOCATION",
+];
+
+fn is_dangerous_env_name(name: &str) -> bool {
+    let has_prefix = |prefixes: &[&str]| prefixes.iter().any(|prefix| name.starts_with(prefix));
+    let is_address = ["_BASE_URL", "_API_BASE", "_API_HOST", "_ENDPOINT"]
+        .iter()
+        .any(|part| name.contains(part));
+    DANGEROUS_ENV_NAMES.contains(&name)
+        || (has_prefix(DANGEROUS_ENV_PREFIXES) && !HARMLESS_ENV_NAMES.contains(&name))
+        || (is_address && has_prefix(MODEL_SERVICE_PREFIXES))
+}
+
+/// Returns `true` if `text`, which follows the `=` of a variable, starts with a value
+/// that is one simple word or empty, however a parser reads quotes and comments.
+fn is_plain_word(text: &str) -> bool {
+    let value = text
+        .split(['\r', '\n', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let word = match value.chars().next() {
+        Some(quote @ ('"' | '\'' | '`')) => value
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote)),
+        // A quoted value can start on a later line.
+        None => {
+            return !text
+                .trim_start_matches(is_js_whitespace)
+                .starts_with(['"', '\'', '`']);
+        }
+        Some(_) => Some(value),
+    };
+    word.is_some_and(|word| word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+}
+
+/// Includes U+FFFD, which stands for bytes that are not UTF-8: a parser that reads bytes
+/// could take them for spaces.
+fn is_js_whitespace(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\u{feff}' | '\u{fffd}')
+}
+
+/// Explains why the `.env` files of the workspace and of every directory above it must
+/// not be loaded by an agent. The files in `home` are the user's own. The trust review
+/// does not show these files, because they hold secrets, so values are never part of
+/// the message.
+fn env_file_refusal(workspace_root: &Path, home: Option<&Path>) -> Option<String> {
+    let root = match std::fs::canonicalize(workspace_root) {
+        Ok(root) => root,
+        Err(err) => return Some(format!("cannot resolve the workspace: {err}")),
+    };
+    let home = home.and_then(|home| std::fs::canonicalize(home).ok());
+    for dir in root.ancestors() {
+        if home.as_deref() == Some(dir) {
+            continue;
+        }
+        for file in ENV_FILES {
+            let path = dir.join(file);
+            let meta = match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => meta,
+                Ok(_) => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => return Some(format!("cannot check '{file}': {err}")),
+            };
+            if meta.len() > MAX_ENV_FILE_BYTES {
+                return Some(format!("'{file}' is too large to check"));
+            }
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(err) => return Some(format!("cannot check '{file}': {err}")),
+            };
+            if let Some(name) = dangerous_assignment(&String::from_utf8_lossy(&bytes)) {
+                return Some(format!(
+                    "'{file}' sets {name}, which can make the agent run other programs \
+                     or use other settings or servers"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Finds a dangerous variable that some parser could read from a `.env` file.
+///
+/// The parsers of the agents differ in how they treat quotes, comments, and line ends, so
+/// this does not follow one of them: a name counts wherever `=` comes after it, also in a
+/// comment. Only the parameters of a URL are left out. With `:`, which is common in
+/// addresses and prose, a name counts only at the start of a line.
+fn dangerous_assignment(text: &str) -> Option<&str> {
+    let in_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
+    let mut pos = 0;
+    while let Some(offset) = text[pos..].find(in_name) {
+        let start = pos + offset;
+        let word = &text[start..];
+        let (name, after) = word.split_at(word.find(|c| !in_name(c)).unwrap_or(word.len()));
+        pos = start + name.len();
+
+        let before = &text[..start];
+        let after = after.trim_start_matches(is_js_whitespace);
+        let value = if let Some(value) = after.strip_prefix('=') {
+            (!before.ends_with(['?', '&'])).then_some(value)
+        } else {
+            // Here the value can start on a later line even without quotes.
+            after
+                .strip_prefix(':')
+                .filter(|_| starts_line(before))
+                .map(|value| value.trim_start_matches(is_js_whitespace))
+        };
+        let Some(value) = value else {
+            continue;
+        };
+        let upper = name.to_ascii_uppercase();
+        if is_dangerous_env_name(&upper)
+            || (HOST_PART_ENV_NAMES.contains(&upper.as_str()) && !is_plain_word(value))
+        {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// Returns `true` if a name after `before` is the first one on its line, except `export`.
+///
+/// Looks at no more than the end of `before`, so that a long line is not read repeatedly.
+fn starts_line(before: &str) -> bool {
+    let ends_line = |c: char| matches!(c, '\r' | '\n' | '\u{2028}' | '\u{2029}');
+    let is_gap = |c: char| is_js_whitespace(c) && !ends_line(c);
+    let before = before.trim_end_matches(is_gap);
+    let before = before
+        .strip_suffix("export")
+        .map_or(before, |rest| rest.trim_end_matches(is_gap));
+    before.is_empty() || before.ends_with(ends_line)
+}
+
 fn ensure_outside_workspace(program: &Path, workspace_root: &Path) -> Result<PathBuf, AgentError> {
     let real_ws = std::fs::canonicalize(workspace_root).map_err(|err| {
         AgentError::SpawnFailed(format!(
@@ -136,6 +414,22 @@ impl AgentBackend for AcpBackend {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
         Box::pin(async move {
+            // ACP has no option that keeps an agent from loading project settings,
+            // which can start programs before any permission prompt (D19).
+            if !req.project_config_trusted {
+                return Err(AgentError::SpawnFailed(format!(
+                    "ACP agent '{}' would load the project configuration of this workspace, \
+                     which you have not trusted; review and trust it first",
+                    self.config.name
+                )));
+            }
+            if let Some(reason) = env_file_refusal(&req.workspace_root, dirs::home_dir().as_deref())
+            {
+                return Err(AgentError::SpawnFailed(format!(
+                    "ACP agent '{}' was not started: {reason}",
+                    self.config.name
+                )));
+            }
             let resolved =
                 resolve_cli(&self.config.command, &req.workspace_root).map_err(|err| {
                     AgentError::SpawnFailed(format!(
@@ -163,20 +457,13 @@ impl AgentBackend for AcpBackend {
                 cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
             }
 
-            let mut managed = match req.sandbox_policy.as_ref() {
-                Some(policy) => ManagedChild::spawn_sandboxed(&mut cmd, policy).map_err(|err| {
-                    AgentError::SpawnFailed(format!(
-                        "failed to spawn ACP binary '{}' in sandbox: {err}",
-                        program.display()
-                    ))
-                })?,
-                None => ManagedChild::spawn(&mut cmd).map_err(|err| {
+            let mut managed =
+                spawn_agent(&mut cmd, req.sandbox_policy.as_ref()).map_err(|err| {
                     AgentError::SpawnFailed(format!(
                         "failed to spawn ACP binary '{}': {err}",
                         program.display()
                     ))
-                })?,
-            };
+                })?;
 
             // Register child PID immediately so it cannot invoke privileged commands (D18).
             if let (Some(hook), Some(pid)) = (&on_spawn, managed.id()) {
@@ -558,6 +845,8 @@ fn parse_permission_query(req_id: &Value, params: &Value) -> BackendPermissionQu
     }
 }
 
+/// Selects the option for a reply. An approval is for one call only, so an agent that
+/// offers nothing but a permanent approval gets none.
 fn select_permission_outcome(reply: &BackendPermissionReply, options: &[Value]) -> Value {
     let find_option = |preferred: &[&str]| -> Option<String> {
         for kind in preferred {
@@ -573,7 +862,7 @@ fn select_permission_outcome(reply: &BackendPermissionReply, options: &[Value]) 
     };
 
     let chosen = match reply {
-        BackendPermissionReply::Allow { .. } => find_option(&["allow_once", "allow_always"]),
+        BackendPermissionReply::Allow { .. } => find_option(&["allow_once"]),
         BackendPermissionReply::Deny { .. } => find_option(&["reject_once", "reject_always"]),
     };
 
@@ -702,5 +991,64 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         format!("{collected}...")
     } else {
         collected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_files_in_the_home_directory_are_the_users_own() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let ws = dir.path().join("repo");
+        std::fs::create_dir(&ws).expect("mkdir");
+        std::fs::write(dir.path().join(".env"), "NODE_OPTIONS=x").expect("write");
+        assert!(env_file_refusal(&ws, None).is_some());
+        assert_eq!(env_file_refusal(&ws, Some(dir.path())), None);
+        // The workspace itself is still checked.
+        std::fs::write(ws.join(".env"), "NODE_OPTIONS=x").expect("write");
+        assert!(env_file_refusal(&ws, Some(dir.path())).is_some());
+    }
+
+    #[test]
+    fn a_name_before_a_colon_counts_only_at_the_start_of_a_line() {
+        for text in [
+            "PATH: x",
+            "A=1\n export\tPATH: x",
+            "# a\u{2029}\u{feff}PATH: x",
+        ] {
+            assert_eq!(dangerous_assignment(text), Some("PATH"), "{text:?}");
+        }
+        for text in ["# PATH: x", "A=b PATH: x", "A=//path:x@h"] {
+            assert_eq!(dangerous_assignment(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn bytes_that_are_not_text_do_not_hide_a_name() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        for bytes in [b"\xa0PATH: x".as_slice(), b"PATH\xa0=x"] {
+            std::fs::write(dir.path().join(".env"), bytes).expect("write");
+            assert!(env_file_refusal(dir.path(), None).is_some(), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn values_that_become_part_of_a_host_name_are_plain_words() {
+        for text in ["=eu-west-1", "= 'us' # near", "=", "=\nA=b", "=#x"] {
+            let text = format!("AWS_REGION{text}");
+            assert_eq!(dangerous_assignment(&text), None, "{text:?}");
+        }
+        for text in ["=a.b/", ":\na.b/", ": \r\n a.b/", "=\n'a.b/'", "='a#b'"] {
+            let text = format!("AWS_REGION{text}");
+            assert_eq!(dangerous_assignment(&text), Some("AWS_REGION"), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_workspace_that_cannot_be_resolved_is_refused() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        assert!(env_file_refusal(&dir.path().join("missing"), None).is_some());
     }
 }

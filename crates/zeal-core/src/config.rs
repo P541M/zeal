@@ -1,8 +1,9 @@
 use crate::CoreError;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use zeal_mcp::{McpServerConfig, Origin, ValueRef};
 use zeal_protocol::{AutonomyMode, BackendKind, SandboxMode};
 
 /// Default daemon idle shutdown timeout in seconds (5 minutes).
@@ -57,6 +58,11 @@ pub struct PermissionsConfig {
     /// Additional protected path globs (filename or relative path suffix patterns)
     /// that must never be auto-approved.
     pub extra_protected_globs: Vec<String>,
+    /// MCP tool patterns auto-allowed in `AutoWorkspace` and `Yolo` modes (never applies
+    /// to `project-` servers).
+    pub mcp_allowlist: Vec<String>,
+    /// MCP tool patterns always denied across all modes and mentions.
+    pub mcp_denylist: Vec<String>,
 }
 
 impl Default for PermissionsConfig {
@@ -78,6 +84,8 @@ impl Default for PermissionsConfig {
                 "git reset --hard".to_string(),
             ],
             extra_protected_globs: Vec::new(),
+            mcp_allowlist: Vec::new(),
+            mcp_denylist: Vec::new(),
         }
     }
 }
@@ -181,11 +189,15 @@ impl Default for CheckpointConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SandboxSettings {
-    /// Enforcement mode for PTY shells and external CLI subprocesses.
+    /// Enforcement mode for PTY shells and external CLI subprocesses. Writes are only
+    /// limited on macOS, and on Linux with `bwrap`; `read_only` is refused elsewhere.
     pub mode: SandboxMode,
-    /// Whether sandboxed subprocesses may access the network (Unix Seatbelt/bwrap).
+    /// Whether sandboxed subprocesses may access the network. `false` is refused where
+    /// it cannot be enforced, like `read_only`.
     pub allow_network: bool,
-    /// Optional per-job memory limit in MiB.
+    /// Further directories that subprocesses may write to, such as toolchain caches.
+    pub extra_writable_roots: Vec<PathBuf>,
+    /// Optional per-job memory limit in MiB (Windows Job Objects).
     pub max_memory_mb: Option<u64>,
     /// Optional per-job active process count limit (Windows Job Objects).
     pub max_processes: Option<u32>,
@@ -196,8 +208,29 @@ impl Default for SandboxSettings {
         Self {
             mode: SandboxMode::WorkspaceWrite,
             allow_network: true,
+            extra_writable_roots: Vec::new(),
             max_memory_mb: None,
-            max_processes: Some(64),
+            // High enough for parallel builds, low enough to stop a fork bomb.
+            max_processes: Some(512),
+        }
+    }
+}
+
+/// Repository map configuration (`[repo_map]`, global config only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RepoMapConfig {
+    /// Include a ranked repository symbol map in the native agent's system prompt.
+    pub enabled: bool,
+    /// Maximum characters for the repository map body (capped at 20,000 when used).
+    pub max_chars: usize,
+}
+
+impl Default for RepoMapConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_chars: 6000,
         }
     }
 }
@@ -226,6 +259,151 @@ impl Default for RoutingConfig {
     }
 }
 
+/// Context window and compaction configuration (`[context]`, global config only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextConfig {
+    /// Automatically compact finished turns before a request exceeds the threshold.
+    pub auto_compact: bool,
+    /// Optional explicit token budget; defaults to the model's context window when unset.
+    pub budget_tokens: Option<u32>,
+    /// Percentage of usable budget at which automatic compaction triggers (clamped to 20..=90).
+    pub compact_at_percent: u8,
+    /// Maximum number of recent finished turns kept verbatim during compaction.
+    pub keep_recent_turns: usize,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            auto_compact: true,
+            budget_tokens: None,
+            compact_at_percent: 80,
+            keep_recent_turns: 3,
+        }
+    }
+}
+
+/// Scoped memory configuration (`[memory]`, global config only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryConfig {
+    /// Enable memory tools and prompt injection in native agent sessions.
+    pub enabled: bool,
+    /// Maximum characters of memories injected at the start of a turn.
+    pub max_inject_chars: usize,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_inject_chars: 2000,
+        }
+    }
+}
+
+/// Configuration for one language server under `[lsp.servers.<name>]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LspServerConfig {
+    /// Program and arguments. Empty is only valid for the built-in `rust` server.
+    pub command: Vec<String>,
+    /// File extensions handled by this server (without leading dot).
+    pub extensions: Vec<String>,
+    /// LSP `languageId` (defaults to the server name when omitted).
+    pub language_id: Option<String>,
+}
+
+/// Language server configuration (`[lsp]`, global config).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LspConfig {
+    /// Master switch for language servers. Projects cannot override `false`.
+    pub enabled: bool,
+    /// Allow language servers to run repository code (build scripts, proc macros,
+    /// `cargo check`, and non-Rust servers).
+    pub run_project_code: bool,
+    /// Milliseconds to wait for diagnostics after an edit (capped at 5,000 when used).
+    pub wait_ms: u64,
+    /// Milliseconds to wait for late diagnostics at the end of a turn (capped at 30,000).
+    pub final_wait_ms: u64,
+    /// Seconds of inactivity before an idle language server is stopped.
+    pub idle_stop_secs: u64,
+    /// Per-language server definitions keyed by server name.
+    pub servers: BTreeMap<String, LspServerConfig>,
+}
+
+impl Default for LspConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            run_project_code: false,
+            wait_ms: 800,
+            final_wait_ms: 15_000,
+            idle_stop_secs: 600,
+            servers: BTreeMap::new(),
+        }
+    }
+}
+
+/// Validates a `[lsp.servers.<name>]` table.
+pub(crate) fn validate_lsp_server(name: &str, cfg: &LspServerConfig) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("[lsp.servers]: server name must not be empty".to_string());
+    }
+    if cfg.command.is_empty() {
+        if name != "rust" {
+            return Err(format!("[lsp.servers.{name}]: command must not be empty"));
+        }
+    } else if cfg.command[0].trim().is_empty() {
+        return Err(format!(
+            "[lsp.servers.{name}]: command program must not be empty"
+        ));
+    }
+    if cfg.extensions.is_empty() {
+        if name != "rust" {
+            return Err(format!(
+                "[lsp.servers.{name}]: extensions must not be empty"
+            ));
+        }
+    } else if cfg
+        .extensions
+        .iter()
+        .any(|ext| ext.trim().trim_start_matches('.').is_empty())
+    {
+        return Err(format!(
+            "[lsp.servers.{name}]: extensions must not contain empty entries"
+        ));
+    }
+    Ok(())
+}
+
+/// Global MCP server configuration (`[mcp]`, global config only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    /// Named global MCP server definitions under `[mcp.servers.<name>]`.
+    pub servers: BTreeMap<String, McpServerConfig>,
+}
+
+/// Per-plugin override settings under `[plugins.<id>]` (global config only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginSettings {
+    pub enabled: bool,
+    pub url: Option<String>,
+    pub bearer_from: Option<ValueRef>,
+}
+
+/// Side chat configuration (`[side_chat]`, global config only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SideChatConfig {
+    /// Optional model override for side chat questions.
+    pub model: Option<String>,
+}
+
 /// Top-level Zeal configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -239,6 +417,13 @@ pub struct ZealConfig {
     pub checkpoints: CheckpointConfig,
     pub sandbox: SandboxSettings,
     pub routing: RoutingConfig,
+    pub repo_map: RepoMapConfig,
+    pub lsp: LspConfig,
+    pub context: ContextConfig,
+    pub memory: MemoryConfig,
+    pub mcp: McpConfig,
+    pub plugins: BTreeMap<String, PluginSettings>,
+    pub side_chat: SideChatConfig,
 }
 
 impl ZealConfig {
@@ -256,9 +441,34 @@ impl ZealConfig {
             }
         };
 
-        toml::from_str(&raw).map_err(|source| CoreError::ConfigParse {
+        let cfg: Self = toml::from_str(&raw).map_err(|err| CoreError::ConfigParse {
             path: path.to_path_buf(),
-            source: Box::new(source),
-        })
+            reason: zeal_mcp::config::describe_toml_error(&raw, err.message(), err.span()),
+        })?;
+        for (name, server) in &cfg.lsp.servers {
+            if let Err(reason) = validate_lsp_server(name, server) {
+                return Err(CoreError::InvalidData(format!(
+                    "{}: {reason}",
+                    path.display()
+                )));
+            }
+        }
+        if let Err(reason) =
+            crate::permissions::validate_mcp_denylist(&cfg.permissions.mcp_denylist)
+        {
+            return Err(CoreError::InvalidData(format!(
+                "{}: [permissions] {reason}",
+                path.display()
+            )));
+        }
+        for (name, server) in &cfg.mcp.servers {
+            if let Err(reason) = zeal_mcp::config::validate(name, server, Origin::Global) {
+                return Err(CoreError::InvalidData(format!(
+                    "{}: {reason}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(cfg)
     }
 }

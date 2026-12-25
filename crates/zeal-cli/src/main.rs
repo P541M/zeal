@@ -13,9 +13,9 @@ use zeal_core::{BackendRegistry, CoreEngine, EventStore, InProcessClient, ZealCo
 use zeal_daemon::{DaemonClient, DaemonServer};
 use zeal_llm::{KeyringSecretStore, SecretStore, SecretString};
 use zeal_protocol::{
-    AutonomyMode, BackendKind, ClientCommand, ClientKind, DiffLineKind, FileDiffStatus,
-    LlmProviderKind, ProviderHealthEntry, ProviderHealthStatus, ServerEvent, WorkspaceRef,
-    WorkspaceTrustState,
+    AutonomyMode, BackendKind, ClientCommand, ClientKind, DiffLineKind, FileDiff, FileDiffStatus,
+    LlmProviderKind, ProviderHealthEntry, ProviderHealthStatus, ServerEvent, UsageRow,
+    WorkspaceRef, WorkspaceTrustState,
 };
 use zeal_sandbox::SandboxRunner;
 use zeal_tui::{ClientConnection, TrustReview, TuiLaunchOptions, escape_untrusted, run_tui};
@@ -155,6 +155,12 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Show token and cost usage totals grouped by backend and model.
+    Usage {
+        /// Number of days to include (clamped to 1..=3650).
+        #[arg(long, default_value_t = 30)]
+        days: u32,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -217,6 +223,11 @@ enum AuthAction {
         #[arg(value_enum)]
         provider: ProviderArg,
     },
+    /// Store a secret for MCP servers and plugins in the OS Keychain (reads piped stdin or
+    /// prompts). Configuration refers to it as `secret:<name>`.
+    SetSecret { name: String },
+    /// Remove a stored secret for MCP servers and plugins from the OS Keychain.
+    ClearSecret { name: String },
 }
 
 fn init_tracing(level: &str) {
@@ -248,6 +259,7 @@ fn build_engine(paths: &ZealPaths, config: ZealConfig) -> Result<Arc<CoreEngine>
     }
     codex_config.extra_args = config.codex.extra_args.clone();
     let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::new());
+    let engine_secrets = Arc::clone(&secrets);
     let registry = BackendRegistry::default_all(
         Arc::clone(&store),
         &config,
@@ -264,7 +276,9 @@ fn build_engine(paths: &ZealPaths, config: ZealConfig) -> Result<Arc<CoreEngine>
         BackendKind::Claude,
     )
     .with_safety_net()
-    .with_global_hooks(paths.config_dir.clone());
+    .with_code_intel()
+    .with_global_hooks(paths.config_dir.clone())
+    .with_extensions(paths.config_dir.clone(), engine_secrets);
     Ok(Arc::new(engine))
 }
 
@@ -306,6 +320,35 @@ fn read_hidden_line() -> Result<String> {
     }
 }
 
+/// Reads a secret from piped stdin, or from a hidden prompt in a terminal.
+fn read_secret(what: &str, name: &str) -> Result<SecretString> {
+    let raw = if std::io::stdin().is_terminal() {
+        eprint!("Enter {what} for {name} (hidden): ");
+        std::io::stderr().flush()?;
+        let entered = read_hidden_line()?;
+        eprintln!();
+        entered
+    } else {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .with_context(|| format!("failed to read {what} from stdin"))?;
+        buf
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("{what} must not be empty");
+    }
+    Ok(SecretString::new(trimmed.to_string()))
+}
+
+fn check_secret_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("a secret name must not be empty or contain spaces");
+    }
+    Ok(())
+}
+
 fn run_auth(action: AuthAction) -> Result<()> {
     let store = KeyringSecretStore::new();
     match action {
@@ -331,24 +374,7 @@ fn run_auth(action: AuthAction) -> Result<()> {
         }
         AuthAction::SetKey { provider } => {
             let kind: LlmProviderKind = provider.into();
-            let raw = if std::io::stdin().is_terminal() {
-                eprint!("Enter API key for {} (hidden): ", kind.as_str());
-                std::io::stderr().flush()?;
-                let entered = read_hidden_line()?;
-                eprintln!();
-                entered
-            } else {
-                let mut buf = String::new();
-                std::io::stdin()
-                    .read_to_string(&mut buf)
-                    .context("failed to read API key from stdin")?;
-                buf
-            };
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                bail!("API key must not be empty");
-            }
-            let secret = SecretString::new(trimmed.to_string());
+            let secret = read_secret("API key", kind.as_str())?;
             store
                 .set_api_key(kind, &secret)
                 .context("failed to store API key in OS Keychain")?;
@@ -363,17 +389,39 @@ fn run_auth(action: AuthAction) -> Result<()> {
             println!("{}: cleared from OS Keychain", kind.as_str());
             Ok(())
         }
+        AuthAction::SetSecret { name } => {
+            check_secret_name(&name)?;
+            let secret = read_secret("secret", &name)?;
+            store
+                .set_named(&name, &secret)
+                .context("failed to store the secret in OS Keychain")?;
+            println!("{name}: saved to OS Keychain");
+            Ok(())
+        }
+        AuthAction::ClearSecret { name } => {
+            check_secret_name(&name)?;
+            store
+                .delete_named(&name)
+                .context("failed to delete the secret from OS Keychain")?;
+            println!("{name}: cleared from OS Keychain");
+            Ok(())
+        }
     }
 }
+
+/// The engine of `--no-daemon`, kept so that its MCP servers are stopped at the end.
+type LocalEngine = std::sync::OnceLock<Arc<CoreEngine>>;
 
 async fn connect_client(
     paths: &ZealPaths,
     config: ZealConfig,
     no_daemon: bool,
     client_kind: ClientKind,
+    local: &LocalEngine,
 ) -> Result<ClientConnection> {
     if no_daemon {
         let engine = build_engine(paths, config)?;
+        let _ = local.set(Arc::clone(&engine));
         let client = InProcessClient::connect(engine).await?;
         Ok(ClientConnection::InProcess(client))
     } else {
@@ -1030,6 +1078,62 @@ impl AcpServerHandler for ZealAcpHandler {
     }
 }
 
+/// Renders a worktree diff. Paths, lines, and hunk IDs come from the repository, so
+/// characters that could control the terminal or hide a change are made visible.
+fn render_diff(files: &[FileDiff]) -> String {
+    let mut out = String::new();
+    for file in files {
+        let tag = match file.status {
+            FileDiffStatus::Added => "A",
+            FileDiffStatus::Modified => "M",
+            FileDiffStatus::Deleted => "D",
+        };
+        out.push_str(&format!("[{tag}] {}\n", escape_untrusted(&file.path)));
+        for hunk in &file.hunks {
+            out.push_str(&format!(
+                "@@ -{},{} +{},{} @@ ({})\n",
+                hunk.old_start,
+                hunk.old_lines,
+                hunk.new_start,
+                hunk.new_lines,
+                escape_untrusted(&hunk.id)
+            ));
+            for line in &hunk.lines {
+                let prefix = match line.kind {
+                    DiffLineKind::Context => " ",
+                    DiffLineKind::Add => "+",
+                    DiffLineKind::Remove => "-",
+                };
+                out.push_str(&format!("{prefix}{}\n", escape_untrusted(&line.content)));
+            }
+        }
+    }
+    out
+}
+
+/// Finds the hunks to merge, or all if `wanted` is empty. IDs are compared as
+/// `render_diff` shows them, so an ID can be copied from the output.
+fn select_hunks(files: &[FileDiff], wanted: &[String]) -> Result<Vec<String>> {
+    let ids: Vec<&String> = files
+        .iter()
+        .flat_map(|file| file.hunks.iter().map(|hunk| &hunk.id))
+        .collect();
+    if wanted.is_empty() {
+        return Ok(ids.into_iter().cloned().collect());
+    }
+    let mut selected = Vec::new();
+    for want in wanted {
+        let shown = escape_untrusted(want);
+        let mut matching = ids.iter().filter(|id| escape_untrusted(id) == shown);
+        match (matching.next(), matching.next()) {
+            (Some(id), None) => selected.push((*id).clone()),
+            (None, _) => bail!("unknown hunk '{shown}'"),
+            (Some(_), Some(_)) => bail!("hunk '{shown}' is ambiguous"),
+        }
+    }
+    Ok(selected)
+}
+
 async fn run_worktree_cmd(
     mut conn: ClientConnection,
     session: Option<String>,
@@ -1044,13 +1148,13 @@ async fn run_worktree_cmd(
                 match conn.recv_event().await? {
                     Some(env) => match env.event {
                         ServerEvent::WorktreeStatusChanged { worktree } => {
-                            println!("id: {}", worktree.id);
-                            println!("branch: {}", worktree.branch);
-                            println!("path: {}", worktree.path);
+                            println!("id: {}", escape_untrusted(&worktree.id));
+                            println!("branch: {}", escape_untrusted(&worktree.branch));
+                            println!("path: {}", escape_untrusted(&worktree.path));
                             return Ok(());
                         }
                         ServerEvent::CommandRejected { reason } => {
-                            bail!("command rejected: {reason}");
+                            bail!("command rejected: {}", escape_untrusted(&reason));
                         }
                         _ => {}
                     },
@@ -1069,13 +1173,17 @@ async fn run_worktree_cmd(
                             for wt in worktrees {
                                 println!(
                                     "{}\t{:?}\t{}\tchanged={}\t{}",
-                                    wt.id, wt.status, wt.branch, wt.changed_files, wt.path
+                                    escape_untrusted(&wt.id),
+                                    wt.status,
+                                    escape_untrusted(&wt.branch),
+                                    wt.changed_files,
+                                    escape_untrusted(&wt.path)
                                 );
                             }
                             return Ok(());
                         }
                         ServerEvent::CommandRejected { reason } => {
-                            bail!("command rejected: {reason}");
+                            bail!("command rejected: {}", escape_untrusted(&reason));
                         }
                         _ => {}
                     },
@@ -1090,36 +1198,11 @@ async fn run_worktree_cmd(
                 match conn.recv_event().await? {
                     Some(env) => match env.event {
                         ServerEvent::DiffUpdated { files, .. } => {
-                            for file in files {
-                                let tag = match file.status {
-                                    FileDiffStatus::Added => "A",
-                                    FileDiffStatus::Modified => "M",
-                                    FileDiffStatus::Deleted => "D",
-                                };
-                                println!("[{tag}] {}", file.path);
-                                for hunk in file.hunks {
-                                    println!(
-                                        "@@ -{},{} +{},{} @@ ({})",
-                                        hunk.old_start,
-                                        hunk.old_lines,
-                                        hunk.new_start,
-                                        hunk.new_lines,
-                                        hunk.id
-                                    );
-                                    for line in hunk.lines {
-                                        let prefix = match line.kind {
-                                            DiffLineKind::Context => " ",
-                                            DiffLineKind::Add => "+",
-                                            DiffLineKind::Remove => "-",
-                                        };
-                                        println!("{prefix}{}", line.content);
-                                    }
-                                }
-                            }
+                            print!("{}", render_diff(&files));
                             return Ok(());
                         }
                         ServerEvent::CommandRejected { reason } => {
-                            bail!("command rejected: {reason}");
+                            bail!("command rejected: {}", escape_untrusted(&reason));
                         }
                         _ => {}
                     },
@@ -1128,30 +1211,23 @@ async fn run_worktree_cmd(
             }
         }
         WorktreeAction::Merge { worktree_id, hunks } => {
-            let selected_hunk_ids = if hunks.is_empty() {
-                conn.send_command(ClientCommand::GetWorktreeDiff {
-                    worktree_id: worktree_id.clone(),
-                })
-                .await?;
-                loop {
-                    match conn.recv_event().await? {
-                        Some(env) => match env.event {
-                            ServerEvent::DiffUpdated { files, .. } => {
-                                break files
-                                    .into_iter()
-                                    .flat_map(|f| f.hunks.into_iter().map(|h| h.id))
-                                    .collect();
-                            }
-                            ServerEvent::CommandRejected { reason } => {
-                                bail!("command rejected: {reason}");
-                            }
-                            _ => {}
-                        },
-                        None => bail!("connection closed before diff arrived"),
-                    }
+            conn.send_command(ClientCommand::GetWorktreeDiff {
+                worktree_id: worktree_id.clone(),
+            })
+            .await?;
+            let selected_hunk_ids = loop {
+                match conn.recv_event().await? {
+                    Some(env) => match env.event {
+                        ServerEvent::DiffUpdated { files, .. } => {
+                            break select_hunks(&files, &hunks)?;
+                        }
+                        ServerEvent::CommandRejected { reason } => {
+                            bail!("command rejected: {}", escape_untrusted(&reason));
+                        }
+                        _ => {}
+                    },
+                    None => bail!("connection closed before diff arrived"),
                 }
-            } else {
-                hunks
             };
             conn.send_command(ClientCommand::ApplyWorktreeHunks {
                 worktree_id,
@@ -1168,12 +1244,12 @@ async fn run_worktree_cmd(
                         } => {
                             println!(
                                 "merged {applied_hunks} hunk(s) across {}",
-                                applied_files.join(", ")
+                                escape_untrusted(&applied_files.join(", "))
                             );
                             return Ok(());
                         }
                         ServerEvent::CommandRejected { reason } => {
-                            bail!("command rejected: {reason}");
+                            bail!("command rejected: {}", escape_untrusted(&reason));
                         }
                         _ => {}
                     },
@@ -1188,11 +1264,15 @@ async fn run_worktree_cmd(
                 match conn.recv_event().await? {
                     Some(env) => match env.event {
                         ServerEvent::WorktreeStatusChanged { worktree } => {
-                            println!("removed {} ({:?})", worktree.id, worktree.status);
+                            println!(
+                                "removed {} ({:?})",
+                                escape_untrusted(&worktree.id),
+                                worktree.status
+                            );
                             return Ok(());
                         }
                         ServerEvent::CommandRejected { reason } => {
-                            bail!("command rejected: {reason}");
+                            bail!("command rejected: {}", escape_untrusted(&reason));
                         }
                         _ => {}
                     },
@@ -1208,6 +1288,7 @@ async fn run_health(
     config: ZealConfig,
     no_daemon: bool,
     json: bool,
+    local: &LocalEngine,
 ) -> Result<()> {
     let sandbox_mode = config.sandbox.mode;
     let capabilities = SandboxRunner::capabilities();
@@ -1216,7 +1297,7 @@ async fn run_health(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
 
-    let mut conn = connect_client(paths, config.clone(), no_daemon, ClientKind::Cli).await?;
+    let mut conn = connect_client(paths, config.clone(), no_daemon, ClientKind::Cli, local).await?;
     conn.send_command(ClientCommand::CheckProviderHealth)
         .await?;
     let runtime_health = loop {
@@ -1396,6 +1477,76 @@ async fn run_health(
     Ok(())
 }
 
+fn format_opt_tokens(value: Option<u64>, incomplete: bool) -> String {
+    match value {
+        None => "-".to_string(),
+        Some(n) if incomplete => format!("{n}+"),
+        Some(n) => n.to_string(),
+    }
+}
+
+fn format_opt_cost(cost_micros: Option<u64>, incomplete: bool) -> String {
+    match cost_micros {
+        None => "-".to_string(),
+        Some(micros) => {
+            let dollars = micros / 1_000_000;
+            let frac = (micros % 1_000_000) / 100;
+            let suffix = if incomplete { "+" } else { "" };
+            format!("${dollars}.{frac:04}{suffix}")
+        }
+    }
+}
+
+fn render_usage_table(rows: &[UsageRow]) -> String {
+    if rows.is_empty() {
+        return "no usage recorded\n".to_string();
+    }
+    let mut out = String::from("backend  model  turns  input  cached  output  cost\n");
+    for row in rows {
+        let incomplete = row.has_gaps;
+        let model = row
+            .model
+            .as_deref()
+            .map(escape_untrusted)
+            .unwrap_or_else(|| "-".to_string());
+        out.push_str(&format!(
+            "{}  {}  {}  {}  {}  {}  {}\n",
+            escape_untrusted(row.backend.as_str()),
+            model,
+            row.turns,
+            format_opt_tokens(row.input_tokens, incomplete),
+            format_opt_tokens(row.cached_tokens, incomplete),
+            format_opt_tokens(row.output_tokens, incomplete),
+            format_opt_cost(row.cost_micros, incomplete),
+        ));
+    }
+    out
+}
+
+async fn run_usage(
+    mut conn: ClientConnection,
+    session_id: Option<String>,
+    days: u32,
+) -> Result<()> {
+    conn.send_command(ClientCommand::GetUsage { session_id, days })
+        .await?;
+    loop {
+        match conn.recv_event().await? {
+            Some(env) => match env.event {
+                ServerEvent::UsageReport { rows, .. } => {
+                    print!("{}", render_usage_table(&rows));
+                    return Ok(());
+                }
+                ServerEvent::CommandRejected { reason } => {
+                    bail!("command rejected: {}", escape_untrusted(&reason));
+                }
+                _ => {}
+            },
+            None => bail!("connection closed before usage report arrived"),
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -1403,6 +1554,20 @@ async fn main() -> Result<()> {
     let config = ZealConfig::load_or_default(&paths.config_file)?;
     init_tracing(&config.logging.level);
 
+    let local = LocalEngine::new();
+    let result = run_command(cli, paths, config, &local).await;
+    if let Some(engine) = local.get() {
+        engine.shutdown().await;
+    }
+    result
+}
+
+async fn run_command(
+    cli: Cli,
+    paths: ZealPaths,
+    config: ZealConfig,
+    local: &LocalEngine,
+) -> Result<()> {
     let backend = cli.backend.map(Into::into);
     let autonomy_mode = cli.mode.map(Into::into);
 
@@ -1411,7 +1576,8 @@ async fn main() -> Result<()> {
         Some(Commands::Run { json, prompt }) => {
             let combined_prompt = read_prompt(prompt)?;
             let workspace_root = current_workspace_root()?;
-            let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Cli).await?;
+            let conn =
+                connect_client(&paths, config, cli.no_daemon, ClientKind::Cli, local).await?;
             run_headless(
                 conn,
                 SessionTarget {
@@ -1429,7 +1595,8 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Send { message }) => {
             let workspace_root = current_workspace_root()?;
-            let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Cli).await?;
+            let conn =
+                connect_client(&paths, config, cli.no_daemon, ClientKind::Cli, local).await?;
             run_send(
                 conn,
                 SessionTarget {
@@ -1449,12 +1616,14 @@ async fn main() -> Result<()> {
                 // Only the daemon can tell whether an agent started this process (D18).
                 bail!("`zeal trust grant` needs the daemon; run it without --no-daemon");
             }
-            let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Cli).await?;
+            let conn =
+                connect_client(&paths, config, cli.no_daemon, ClientKind::Cli, local).await?;
             run_trust(conn, action).await
         }
         Some(Commands::Auth { action }) => run_auth(action),
         Some(Commands::AcpServe) => {
-            let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Cli).await?;
+            let conn =
+                connect_client(&paths, config, cli.no_daemon, ClientKind::Cli, local).await?;
             let handler =
                 ZealAcpHandler::spawn(conn, backend, cli.model, cli.acp_agent, autonomy_mode);
             let stdin = tokio::io::BufReader::new(tokio::io::stdin());
@@ -1465,13 +1634,22 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Commands::Worktree { action }) => {
-            let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Cli).await?;
+            let conn =
+                connect_client(&paths, config, cli.no_daemon, ClientKind::Cli, local).await?;
             run_worktree_cmd(conn, cli.session, action).await
         }
-        Some(Commands::Health { json }) => run_health(&paths, config, cli.no_daemon, json).await,
+        Some(Commands::Health { json }) => {
+            run_health(&paths, config, cli.no_daemon, json, local).await
+        }
+        Some(Commands::Usage { days }) => {
+            let conn =
+                connect_client(&paths, config, cli.no_daemon, ClientKind::Cli, local).await?;
+            run_usage(conn, cli.session, days).await
+        }
         None => {
             let workspace_root = current_workspace_root()?;
-            let conn = connect_client(&paths, config, cli.no_daemon, ClientKind::Tui).await?;
+            let conn =
+                connect_client(&paths, config, cli.no_daemon, ClientKind::Tui, local).await?;
             run_tui(
                 conn,
                 TuiLaunchOptions {
@@ -1486,5 +1664,60 @@ async fn main() -> Result<()> {
             .await?;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeal_protocol::{DiffHunk, DiffLine};
+
+    fn file(path: &str, hunk_id: &str, content: &str) -> FileDiff {
+        FileDiff {
+            path: path.to_string(),
+            status: FileDiffStatus::Modified,
+            hunks: vec![DiffHunk {
+                id: hunk_id.to_string(),
+                old_start: 1,
+                old_lines: 0,
+                new_start: 1,
+                new_lines: 1,
+                lines: vec![DiffLine {
+                    kind: DiffLineKind::Add,
+                    content: content.to_string(),
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn a_diff_cannot_control_the_terminal_or_hide_text() {
+        let files = [file(
+            "a\u{202e}b.txt",
+            "a\u{202e}b.txt#0:1",
+            "x\u{1b}]0;title\u{7}y\u{1b}[2K",
+        )];
+        assert_eq!(
+            render_diff(&files),
+            "[M] a\\u{202e}b.txt\n@@ -1,0 +1,1 @@ (a\\u{202e}b.txt#0:1)\n\
+             +x\\u{1b}]0;title\\u{7}y\\u{1b}[2K\n"
+        );
+    }
+
+    #[test]
+    fn hunks_are_selected_by_the_id_that_was_shown() {
+        let files = [file("a", "\u{202e}a#0", ""), file("b", "b#0", "")];
+        let select = |ids: &[&str]| {
+            let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+            select_hunks(&files, &ids)
+        };
+        assert_eq!(select(&[]).expect("all"), ["\u{202e}a#0", "b#0"]);
+        assert_eq!(select(&["\\u{202e}a#0"]).expect("shown"), ["\u{202e}a#0"]);
+        assert_eq!(select(&["b#0"]).expect("plain"), ["b#0"]);
+        assert!(select(&["c#0"]).is_err());
+
+        // A second file whose real name is what the first one is shown as.
+        let files = [file("a", "\u{202e}a#0", ""), file("b", "\\u{202e}a#0", "")];
+        assert!(select_hunks(&files, &["\\u{202e}a#0".to_string()]).is_err());
     }
 }

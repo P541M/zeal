@@ -122,6 +122,7 @@ impl DaemonServer {
             }
         }
 
+        self.engine.shutdown().await;
         Ok(())
     }
 }

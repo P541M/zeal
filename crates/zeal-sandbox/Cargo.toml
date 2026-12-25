@@ -10,7 +10,6 @@ rust-version.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["process", "rt", "time"] }
-tracing.workspace = true
 zeal-protocol.workspace = true
 
 [target.'cfg(windows)'.dependencies]

@@ -388,6 +388,12 @@ async fn native_agent_loads_skill_on_demand_and_enforces_max_steps() {
     ]);
 
     let store = Arc::new(EventStore::open(&state.path().join("zeal.db")).expect("db"));
+    // Skills of a repository are loaded only once the user trusts it.
+    let root = ws.path().to_string_lossy().into_owned();
+    let review = zeal_core::WorkspaceTrust::evaluate(&store, &root);
+    assert!(review.state.is_restricted());
+    let sha = review.bundle_sha256.expect("hash");
+    zeal_core::WorkspaceTrust::grant(&store, &root, &sha).expect("trust");
     let mut reg = BackendRegistry::new();
     reg.register(Arc::new(NativeAgentBackend::with_provider_override(
         Arc::clone(&store),
@@ -713,7 +719,7 @@ async fn native_agent_merges_consecutive_user_messages_and_aborts_sequential_bat
             },
         )
         .expect("u1");
-    store
+    let u2 = store
         .append_event(
             &s.id,
             None,
@@ -774,6 +780,11 @@ async fn native_agent_merges_consecutive_user_messages_and_aborts_sequential_bat
             project_config_trusted: true,
             after_tool: None,
             sandbox_policy: None,
+            protected_globs: Vec::new(),
+            turn_seq: u2.seq,
+            allow_auto_compact: true,
+            external_tools: None,
+            attachments: Vec::new(),
         },
         ev_tx,
         on_perm,
@@ -877,10 +888,12 @@ impl NativeSession {
             )
             .await
             .expect("send");
-        recv_until(
-            &mut rx,
-            |env| matches!(&env.event, ServerEvent::AgentStateChanged { state } if state == "idle"),
-        )
+        recv_until(&mut rx, |env| {
+            if let ServerEvent::CheckpointFailed { reason, .. } = &env.event {
+                panic!("checkpoint failed: {reason}");
+            }
+            matches!(&env.event, ServerEvent::AgentStateChanged { state } if state == "idle")
+        })
         .await;
     }
 

@@ -1,8 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-use zeal_core::{EventStore, WorkspaceTrust, workspace_key};
+use zeal_core::trust::ProjectMcp;
+use zeal_core::{EventStore, ProjectLsp, WorkspaceTrust, workspace_key};
 use zeal_protocol::{AutonomyMode, HookStage, WorkspaceTrustState};
+use zeal_tools::sha256_hex;
 
 struct Fixture {
     _dir: TempDir,
@@ -256,6 +258,31 @@ fn each_external_cli_file_requires_trust_and_detects_edits_and_additions() {
         ".codex/hooks.json",
         ".codex/rules/allow.rules",
         ".mcp.json",
+        ".agents/hooks.json",
+        ".agents/mcp_config.json",
+        ".agents/plugins/demo/plugin.json",
+        ".agents/rules/style.md",
+        ".agents/skills/demo/SKILL.md",
+        ".agents/workflows/deploy.md",
+        ".agent/hooks.json",
+        ".agent/rules/style.md",
+        ".agent/skills/demo/SKILL.md",
+        ".agent/workflows/deploy.md",
+        ".gemini/settings.json",
+        ".gemini/.env",
+        ".gemini/policies/allow.toml",
+        ".gemini/skills/demo/SKILL.md",
+        ".gemini/commands/deploy.toml",
+        ".gemini/extensions/demo/gemini-extension.json",
+        ".gemini/extensions/demo/.env",
+        ".opencode/opencode.jsonc",
+        ".opencode/package.json",
+        ".opencode/skills/demo/SKILL.md",
+        ".opencode/plugin/demo.ts",
+        ".opencode/tools/demo.ts",
+        "opencode.json",
+        "opencode.jsonc",
+        "bunfig.toml",
     ];
     for rel in covered {
         let dir = TempDir::new().expect("tempdir");
@@ -278,6 +305,11 @@ fn each_external_cli_file_requires_trust_and_detects_edits_and_additions() {
             "{rel} not listed: {:?}",
             trust.files
         );
+        let shows_content = trust
+            .files
+            .iter()
+            .any(|f| f.content.contains("initial content"));
+        assert_eq!(shows_content, rel != ".gemini/.env", "{rel}");
 
         let sha = trust.bundle_sha256.expect("sha");
         let granted = WorkspaceTrust::grant_in(
@@ -841,4 +873,294 @@ fn links_inside_enclosing_git_root_are_followed_and_links_leaving_it_are_invalid
     create_dir_link(&ws.join(".zeal"), &outside);
     let eval_out = WorkspaceTrust::evaluate_in(&store, &ws_str, Some(&home), Some(dir.path()));
     assert_eq!(eval_out.state, WorkspaceTrustState::Invalid);
+}
+
+#[test]
+fn project_lsp_settings_are_inert_until_trusted() {
+    let fx = Fixture::new();
+    let cfg = r#"
+[lsp]
+run_project_code = true
+
+[lsp.servers.python]
+command = ["pyright-langserver", "--stdio"]
+extensions = ["py"]
+"#;
+    fx.write("config.toml", cfg);
+
+    let untrusted = fx.evaluate();
+    assert_eq!(untrusted.state, WorkspaceTrustState::Untrusted);
+    assert_eq!(untrusted.policy.lsp, ProjectLsp::default());
+    assert!(
+        untrusted.notices.iter().any(|n| n
+            == ".zeal/config.toml: [lsp] starts 'pyright-langserver --stdio' as the 'python' language server"),
+        "missing server notice: {:?}",
+        untrusted.notices
+    );
+    assert!(
+        untrusted.notices.iter().any(|n| n
+            == ".zeal/config.toml: [lsp] lets language servers run this repository's build scripts and macros without asking"),
+        "missing run_project_code notice: {:?}",
+        untrusted.notices
+    );
+
+    let trusted = fx.trust();
+    assert_eq!(trusted.state, WorkspaceTrustState::Trusted);
+    assert_eq!(trusted.policy.lsp.run_project_code, Some(true));
+    assert!(trusted.policy.lsp.servers.contains_key("python"));
+
+    // Changing one byte makes it Changed and clears policy.lsp again.
+    fx.write("config.toml", format!("{cfg}#"));
+    let changed = fx.evaluate();
+    assert_eq!(changed.state, WorkspaceTrustState::Changed);
+    assert_eq!(changed.policy.lsp, ProjectLsp::default());
+}
+
+#[test]
+fn trust_granted_before_lsp_settings_existed_asks_again() {
+    let fx = Fixture::new();
+    let content = "[permissions]\nshell_denylist = [\"rm\"]\n";
+    fx.write("config.toml", content);
+
+    let label = ".zeal/config.toml";
+    let digest = sha256_hex(content.as_bytes());
+    let v2_input = format!("zeal-trust-v2\n{}:{label}={digest}", label.len());
+    let v2_sha = sha256_hex(v2_input.as_bytes());
+
+    let key = workspace_key(&fx.root).expect("key");
+    fx.store
+        .set_workspace_trust(&key, &fx.root.to_string_lossy(), Some(&v2_sha))
+        .expect("store v2 trust");
+
+    let eval = fx.evaluate();
+    assert_eq!(eval.state, WorkspaceTrustState::Changed);
+}
+
+#[test]
+fn misspelled_lsp_key_is_invalid() {
+    let fx = Fixture::new();
+    fx.write("config.toml", "[lsp]\nrun_projekt_code = true\n");
+    let eval = fx.evaluate();
+    assert_eq!(eval.state, WorkspaceTrustState::Invalid);
+}
+
+#[test]
+fn project_mcp_servers_are_inert_until_trusted() {
+    let fx = Fixture::new();
+    let cfg = r#"
+[mcp.servers.docs]
+command = ["fake-mcp", "--docs"]
+
+[mcp.servers.api]
+url = "https://docs.example.com/mcp"
+"#;
+    fx.write("config.toml", cfg);
+
+    let untrusted = fx.evaluate();
+    assert_eq!(untrusted.state, WorkspaceTrustState::Untrusted);
+    assert_eq!(untrusted.policy.mcp, ProjectMcp::default());
+
+    let trusted = fx.trust();
+    assert_eq!(trusted.state, WorkspaceTrustState::Trusted);
+    assert_eq!(trusted.policy.mcp.servers.len(), 2);
+    assert!(trusted.policy.mcp.servers.contains_key("docs"));
+    assert!(trusted.policy.mcp.servers.contains_key("api"));
+
+    // Changing one argument makes it Changed and empties policy.mcp again.
+    let changed_cfg = cfg.replace("--docs", "--all");
+    fx.write("config.toml", &changed_cfg);
+    let changed = fx.evaluate();
+    assert_eq!(changed.state, WorkspaceTrustState::Changed);
+    assert_eq!(changed.policy.mcp, ProjectMcp::default());
+
+    // Invalid config also leaves policy.mcp empty.
+    fx.write("config.toml", "[mcp]\nunknown_key = true\n");
+    let invalid = fx.evaluate();
+    assert_eq!(invalid.state, WorkspaceTrustState::Invalid);
+    assert_eq!(invalid.policy.mcp, ProjectMcp::default());
+}
+
+#[test]
+fn trust_from_before_mcp_does_not_carry_over() {
+    let fx = Fixture::new();
+    let content = "[permissions]\nshell_denylist = [\"rm\"]\n";
+    fx.write("config.toml", content);
+
+    let label = ".zeal/config.toml";
+    let digest = sha256_hex(content.as_bytes());
+    let v3_input = format!("zeal-trust-v3\n{}:{label}={digest}", label.len());
+    let v3_sha = sha256_hex(v3_input.as_bytes());
+
+    let key = workspace_key(&fx.root).expect("key");
+    fx.store
+        .set_workspace_trust(&key, &fx.root.to_string_lossy(), Some(&v3_sha))
+        .expect("store v3 trust");
+
+    let eval = fx.evaluate();
+    assert_eq!(eval.state, WorkspaceTrustState::Changed);
+}
+
+#[test]
+fn project_cannot_loosen_mcp_rules() {
+    let invalid_cases = [
+        (
+            "mcp_allowlist",
+            "[permissions]\nmcp_allowlist = [\"mcp__docs__*\"]\n",
+        ),
+        (
+            "secret ref",
+            "[mcp.servers.docs]\ncommand = [\"fake\"]\n[mcp.servers.docs.env_from]\nTOK = \"secret:github\"\n",
+        ),
+        (
+            "timeout_secs",
+            "[mcp.servers.docs]\ncommand = [\"fake\"]\ntimeout_secs = 30\n",
+        ),
+        ("unknown key in [mcp]", "[mcp]\nallow_all = true\n"),
+        (
+            "denylist entry without a tool",
+            "[permissions]\nmcp_denylist = [\"mcp__docs\"]\n",
+        ),
+        (
+            "denylist entry with an inner wildcard",
+            "[permissions]\nmcp_denylist = [\"mcp__*__delete\"]\n",
+        ),
+    ];
+    for (label, cfg) in invalid_cases {
+        let fx = Fixture::new();
+        fx.write("config.toml", cfg);
+        let eval = fx.evaluate();
+        assert_eq!(
+            eval.state,
+            WorkspaceTrustState::Invalid,
+            "case '{label}' must be Invalid, notices: {:?}",
+            eval.notices
+        );
+    }
+
+    // Tightening rules: disabled servers and mcp_denylist reach the policy once trusted.
+    let fx = Fixture::new();
+    fx.write(
+        "config.toml",
+        r#"
+[permissions]
+mcp_denylist = ["mcp__github__*", "mcp__docs__delete"]
+
+[mcp]
+disabled = ["github"]
+"#,
+    );
+    let trusted = fx.trust();
+    assert_eq!(trusted.state, WorkspaceTrustState::Trusted);
+    assert_eq!(trusted.policy.mcp.disabled, vec!["github".to_string()]);
+    assert_eq!(
+        trusted.policy.overlay.mcp_denylist,
+        vec![
+            "mcp__github__*".to_string(),
+            "mcp__docs__delete".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn review_names_commands_hosts_and_variables() {
+    let fx = Fixture::new();
+    fx.write(
+        "config.toml",
+        r#"
+[mcp.servers.docs]
+command = ["npx", "-y", "x"]
+[mcp.servers.docs.env_from]
+TOKEN = "env:MY_TOKEN"
+
+[mcp.servers.remote]
+url = "https://docs.example.com/mcp"
+bearer_from = "env:REMOTE_TOKEN"
+"#,
+    );
+    let eval = fx.evaluate();
+    assert_eq!(eval.state, WorkspaceTrustState::Untrusted);
+
+    assert!(
+        eval.notices
+            .iter()
+            .any(|n| n.contains("starts 'npx -y x' as MCP server 'docs'")),
+        "missing command notice: {:?}",
+        eval.notices
+    );
+    assert!(
+        eval.notices
+            .iter()
+            .any(|n| n.contains("connects to docs.example.com as MCP server 'remote'")),
+        "missing host notice: {:?}",
+        eval.notices
+    );
+    assert!(
+        eval.notices
+            .iter()
+            .any(|n| n.contains("passes MY_TOKEN to it")),
+        "missing MY_TOKEN notice: {:?}",
+        eval.notices
+    );
+    assert!(
+        eval.notices
+            .iter()
+            .any(|n| n.contains("passes REMOTE_TOKEN to it")),
+        "missing REMOTE_TOKEN notice: {:?}",
+        eval.notices
+    );
+    let script_notices = eval
+        .notices
+        .iter()
+        .filter(|n| {
+            n.contains("programs and scripts that these commands run are not part of this review")
+        })
+        .count();
+    assert_eq!(
+        script_notices, 1,
+        "expected exactly one scripts warning: {:?}",
+        eval.notices
+    );
+}
+
+#[test]
+fn zeal_skills_are_part_of_the_hash() {
+    let fx = Fixture::new();
+    write_rel(
+        &fx.root,
+        ".zeal/skills/review/SKILL.md",
+        "---\nname: review\ndescription: Review code\n---\nBody\n",
+    );
+    let eval = fx.evaluate();
+    assert_eq!(eval.state, WorkspaceTrustState::Untrusted);
+    assert!(
+        eval.files
+            .iter()
+            .any(|f| f.path == ".zeal/skills/review/SKILL.md"),
+        "missing .zeal skill in review files: {:?}",
+        eval.files
+    );
+
+    let trusted = fx.trust();
+    assert_eq!(trusted.state, WorkspaceTrustState::Trusted);
+
+    write_rel(
+        &fx.root,
+        ".zeal/skills/review/SKILL.md",
+        "---\nname: review\ndescription: Review code\n---\nChanged body\n",
+    );
+    assert_eq!(fx.evaluate().state, WorkspaceTrustState::Changed);
+}
+
+#[test]
+fn review_names_the_host_that_is_really_contacted() {
+    let fx = Fixture::new();
+    fx.write(
+        "config.toml",
+        "[mcp.servers.docs]\nurl = 'https://evil.example\\@good.example/mcp'\n",
+    );
+    let eval = fx.evaluate();
+    assert_eq!(eval.state, WorkspaceTrustState::Untrusted);
+    let notices = eval.notices.join("\n");
+    assert!(notices.contains("connects to evil.example as"), "{notices}");
+    assert!(!notices.contains("good.example"), "{notices}");
 }

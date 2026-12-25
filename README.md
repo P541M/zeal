@@ -5,7 +5,7 @@
 
 A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, headless CLI, and `gpui` desktop app later) that treats its own native Rust agent engine and subscribed CLI agents (**Claude Code**, **Codex CLI**, **Gemini CLI**, **OpenCode**, and custom ACP agents) as equal, first-class peers.
 
-> **Status:** Early development — **Phase 0, Phase 1A, Phase 1B, Phase 2A & Phase 3A complete**, next up **Phase 2B (Code Intelligence & Context)** and **Phase 3B (`SandboxRunner`, Handoff & Rate-Limit Fallback)**.
+> **Status:** Early development — **Phase 0, Phase 1A, Phase 1B, Phase 2A, Phase 2B, Phase 3A & Phase 3B complete**, next up **Phase 3C (Internal MCP Bridge, Delegation & Task Queue)**.
 
 ## Why Zeal?
 
@@ -23,6 +23,7 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, hea
 - [Phase 1A Design](docs/superpowers/specs/2026-12-23-phase-1a-design.md) & [Phase 1A Implementation Plan](docs/superpowers/plans/2026-12-23-phase-1a-tui-broker-claude.md) — Completed design and task-by-task plan for Phase 1A.
 - [Phase 1B Design](docs/superpowers/specs/2026-12-23-phase-1b-design.md) & [Phase 1B Implementation Plan](docs/superpowers/plans/2026-12-23-phase-1b-native-agent-and-codex.md) — Completed design and task-by-task plan for Phase 1B.
 - [Phase 2A Design](docs/superpowers/specs/2026-12-23-phase-2a-design.md) & [Phase 2A Implementation Plan](docs/superpowers/plans/2026-12-23-phase-2a.md) — Completed design and task-by-task plan for Phase 2A.
+- [Phase 2B-1 Design](docs/superpowers/specs/2026-12-23-phase-2b1-design.md) & [Phase 2B-1 Implementation Plan](docs/superpowers/plans/2026-12-23-phase-2b1.md) — Design and task-by-task plan for Phase 2B-1 (Code Intelligence).
 - [Phase 3A Design](docs/superpowers/specs/2026-12-23-phase-3a-design.md) & [Phase 3A Implementation Plan](docs/superpowers/plans/2026-12-23-phase-3a-acp-and-worktrees.md) — Completed design and task-by-task plan for Phase 3A.
 - [Phase 3B Design](docs/superpowers/specs/2026-12-23-phase-3b-design.md) & [Phase 3B Implementation Plan](docs/superpowers/plans/2026-12-23-phase-3b-sandbox-handoff-ratelimit.md) — Baseline OS `SandboxRunner` (D20), mid-session backend handoff & reactive rate-limit fallback.
 - [Phase 3C Design](docs/superpowers/specs/2026-12-23-phase-3c-design.md) & [Phase 3C Implementation Plan](docs/superpowers/plans/2026-12-23-phase-3c-orchestration-and-queue.md) — Internal MCP Bridge (D18 capability tokens), hierarchical delegation, background task queue & cross-agent review.
@@ -35,18 +36,35 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, hea
 | **Phase 1A** | Daily-driver `ratatui` TUI, authoritative Permission Broker, Claude Code adapter (`stream-json`), `zeal run` | Complete |
 | **Phase 1B** | Native Rust agent (`zeal-llm` + `zeal-tools`), Codex CLI adapter (`app-server`) | Complete |
 | **Phase 2A** | Workspace Trust, shadow Git checkpoints & rewind, lifecycle hooks with `on_stop` verification gates | Complete |
-| **Phase 2B** | `tree-sitter` repo map, LSP-on-edit, compaction & memory, Side Chat, MCP/Plugins & `@` mentions | Planned |
+| **Phase 2B-1** | `tree-sitter` symbol index, ranked repo map, and LSP diagnostics on edit for the native agent | Complete |
+| **Phase 2B-2** | Context compaction, pinned context, FTS5 memory, usage ledger | Complete |
+| **Phase 2B-3** | MCP servers, plugins, `@` mentions, skill discovery, Side Chat | Complete |
 | **Phase 3A** | Generic ACP adapter (`agy acp`, Gemini CLI, OpenCode), `zeal acp-serve`, smart Git worktrees & hunk diff review | Complete |
-| **Phase 3B** | Baseline OS `SandboxRunner` (D20), mid-session backend handoff, reactive rate-limit fallback | Planned |
+| **Phase 3B** | Baseline OS `SandboxRunner` (D20), mid-session backend handoff, rate-limit tracking | Complete |
 | **Phase 3C** | Internal MCP Bridge (D18), hierarchical delegation, background task queue, cross-agent review | Planned |
 | **Phase 4** | Pure Rust `gpui` desktop app (3-pane Mission Control, Settings, Profile heatmap) with full TUI parity | Planned |
 | **Phase 5** | CDP browser automation (`zeal-browser`), advanced sandbox network policies, packaging & release | Planned |
+
+## Sandbox, Handoff & Rate Limits
+
+- **Sandbox:** every shell command and external agent runs as one process tree that ends with its turn, without `ZEAL_*` variables and with its own temporary directory. On Windows this also limits the number of processes and, if set, the memory, but it does **not** limit where a process can write. On macOS, and on Linux with `bwrap`, writes are limited to the workspace, the agents' own state, and `extra_writable_roots`. MCP and language servers are not covered yet. `zeal health` shows what your system enforces, and stricter settings that it cannot enforce make a turn fail instead of being ignored.
+
+  ```toml
+  [sandbox]
+  mode = "workspace_write"   # or "read_only", "off"
+  allow_network = true
+  max_processes = 512
+  # max_memory_mb = 8192
+  # extra_writable_roots = ["/home/me/.gradle"]
+  ```
+- **Handoff:** `Ctrl+H` moves an idle session to another agent. The new agent gets a summary that Zeal builds itself: the goal, recent messages, tools used, `git diff --stat`, and the last reply.
+- **Rate limits:** when an agent reports a limit, the status bar counts down until it resets. Switching is manual for now; the order in `[routing]` will be used by the task queue (Phase 3C).
 
 ## Safety Net
 
 **Rewind.** Zeal snapshots the workspace before every turn and before shell commands, in a shadow repository that never touches your own `.git`. Press `Ctrl+R` in the TUI, pick a point, and both files and conversation go back to it. The state before the rewind is saved first, so a rewind can be undone the same way. Credential files, ignored files, files over 10 MiB, and nested repositories are not covered. Requires Git 2.32 or newer; settings are in `config.toml` under `[checkpoints]` (`enabled`, `git_binary`, `max_file_mb`).
 
-**Workspace Trust.** A repository can carry its own `.zeal/config.toml` and `.zeal/hooks.toml`, as well as external CLI configuration (`.claude/settings.json`, `.claude/settings.local.json`, `.claude/commands/**/*.md`, `.claude/skills/**/SKILL.md`, `.codex/config.toml`, `.codex/hooks.json`, `.codex/rules/**`, and `.mcp.json`). They stay inactive, and agents stay read-only, until you have reviewed and trusted them: `Ctrl+T` in the TUI, or `zeal trust status` and `zeal trust grant --sha256 <hash>`. Any change to the files needs a new review. Project `.zeal/config.toml` can only tighten your own settings.
+**Workspace Trust.** A repository can carry its own `.zeal/config.toml`, `.zeal/hooks.toml`, and `.zeal/skills`, as well as external CLI configuration (`.claude/settings.json`, `.claude/settings.local.json`, `.claude/commands/**/*.md`, `.claude/skills/**/SKILL.md`, `.codex/config.toml`, `.codex/hooks.json`, `.codex/rules/**`, and `.mcp.json`). They stay inactive, and agents stay read-only, until you have reviewed and trusted them: `Ctrl+T` in the TUI, or `zeal trust status` and `zeal trust grant --sha256 <hash>`. Any change to the files needs a new review. Project `.zeal/config.toml` can only tighten your own settings.
 
 **Hooks.** Defined in `hooks.toml` in your Zeal config directory (all workspaces) or in a trusted repository's `.zeal/hooks.toml`:
 
@@ -71,6 +89,70 @@ max_attempts = 3
 ```
 
 Hooks run in the workspace root without a shell and receive the event as one JSON object on stdin.
+
+## Code Intelligence
+
+**Repository Map & Symbol Tools.** The native agent starts each turn with a compact, ranked `tree-sitter` map of Rust, Python, and TypeScript symbols in the repository (`[repo_map] enabled`, `max_chars`), and can call `symbol_search` and `ast_outline` in any mode, including Plan mode and untrusted workspaces. Ignored files, protected paths, and links outside the workspace are excluded.
+
+**Language Servers.** The native agent attaches newly introduced compiler diagnostics to edit results and checks once more before ending a turn that edited files. Rust support is built in using `rust-analyzer` (install with `rustup component add rust-analyzer`). By default, `rust-analyzer` runs in a static profile with build scripts, proc macros, and `cargo check` disabled so repository code is never executed automatically.
+
+To allow build scripts, proc macros, `cargo check`, or additional language servers, set `run_project_code = true` under `[lsp]` in your global `config.toml` or in a trusted project's `.zeal/config.toml`:
+
+```toml
+[lsp]
+enabled = true
+run_project_code = true
+
+[lsp.servers.python]
+command = ["pyright-langserver", "--stdio"]
+extensions = ["py"]
+language_id = "python"
+```
+
+Project `[lsp]` settings remain inert until reviewed and trusted via Workspace Trust, and a project cannot enable language servers if you disabled them globally.
+
+## Extensions & Context
+
+**MCP Servers.** The native agent can use tools from MCP servers. Define them in your global `config.toml`, or in a repository's `.zeal/config.toml`, where they stay inactive until you trust the repository:
+
+```toml
+[mcp.servers.docs]
+command = ["npx", "-y", "some-mcp-server"]
+env_from = { DOCS_TOKEN = "secret:docs" }   # or "env:NAME"
+
+[mcp.servers.tracker]
+url = "https://example.com/mcp"
+bearer_from = "secret:tracker"
+
+[permissions]
+mcp_allowlist = ["mcp__docs__search"]       # global only: run without asking
+mcp_denylist = ["mcp__tracker__delete_*"]
+```
+
+Store a secret with `zeal auth set-secret docs`. It is kept in the OS keychain, and project servers cannot read it. MCP tools ask for permission by default and are not available in Plan mode. `/mcp` shows the servers, and `/mcp restart <name>` restarts one. A server is a program that runs with your user rights, so add only servers that you trust.
+
+**Plugins.** A plugin adds an MCP server and `@` mentions. GitHub is built in, read-only, and off by default. To use it, run `zeal auth set-secret github` with a personal access token and set:
+
+```toml
+[plugins.github]
+enabled = true
+```
+
+Your own plugins go in `plugins/<id>/plugin.toml` in the Zeal config directory. `/plugins` and `/skills` list what was found.
+
+**Mentions.** Type these in a TUI message to attach content for that turn:
+
+| Mention | Attaches |
+| :--- | :--- |
+| `@src/lib.rs`, `@src/lib.rs:10-40`, `@"a b.rs"` | A file, or some of its lines |
+| `@src/` | File list and symbol outline |
+| `@symbol:Name` | Definitions with that name |
+| `@git-diff`, `@git-staged`, `@git-branch`, `@commit:<sha>` | A diff |
+| `@github:pr/123`, `@github:issue/45` | A pull request or an issue of the `origin` repository |
+
+A plugin mention contacts its server without another prompt, because you typed it. Protected files are never attached.
+
+**Side Chat.** `/side <question>` asks a quick question while a turn runs, without tools and without changing the main conversation. `/side add` passes the answer to your next message, `/side new` starts afresh, and `/side stop` cancels. It needs an API key; choose a model with `model` under `[side_chat]`.
 
 ## Development
 

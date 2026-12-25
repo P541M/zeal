@@ -5,7 +5,9 @@ pub mod acp_server;
 pub mod claude;
 pub mod codex;
 pub mod echo;
-pub mod process;
+
+pub use zeal_process as process;
+use zeal_sandbox::{SandboxError, SandboxPolicy, SandboxRunner, SandboxedChild};
 
 pub use acp::{AcpAgentConfig, AcpBackend, builtin_acp_presets};
 pub use acp_server::{AcpServerHandler, AcpServerUpdate, run_acp_server};
@@ -54,6 +56,66 @@ pub enum AgentError {
     Unavailable(String),
 }
 
+/// Definition of one external tool (e.g. from an MCP server) offered for a turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalToolDef {
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+}
+
+/// Result returned by [`ExternalTools::call`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalToolOutput {
+    pub content: String,
+    pub is_error: bool,
+}
+
+/// Tools that the caller provides for one turn. Definitions do not change during the turn.
+pub trait ExternalTools: Send + Sync {
+    fn definitions(&self) -> &[ExternalToolDef];
+
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        input: serde_json::Value,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = ExternalToolOutput> + Send + 'a>>;
+}
+
+/// Cloneable handle to an [`ExternalTools`] implementation with a plain [`std::fmt::Debug`].
+#[derive(Clone)]
+pub struct ExternalToolSet(pub Arc<dyn ExternalTools>);
+
+impl ExternalToolSet {
+    #[must_use]
+    pub fn new(tools: Arc<dyn ExternalTools>) -> Self {
+        Self(tools)
+    }
+
+    #[must_use]
+    pub fn definitions(&self) -> &[ExternalToolDef] {
+        self.0.definitions()
+    }
+
+    pub fn call<'a>(
+        &'a self,
+        name: &'a str,
+        input: serde_json::Value,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = ExternalToolOutput> + Send + 'a>> {
+        self.0.call(name, input, cancel)
+    }
+}
+
+impl std::fmt::Debug for ExternalToolSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalToolSet")
+            .field("tools", &self.0.definitions().len())
+            .finish()
+    }
+}
+
 /// Request passed to [`AgentBackend::run_turn`].
 #[derive(Debug, Clone)]
 pub struct BackendTurnRequest {
@@ -69,10 +131,48 @@ pub struct BackendTurnRequest {
     /// Called after each successful tool call by backends that run tools themselves.
     /// External CLIs ignore it.
     pub after_tool: Option<ToolResultCallback>,
-    /// Optional OS process-tree sandbox policy (D20). When `Some`, backends spawn
-    /// subprocesses and shell tools via `zeal-sandbox::SandboxRunner` and fail closed
-    /// if setup fails.
-    pub sandbox_policy: Option<zeal_sandbox::SandboxPolicy>,
+    /// Limits for the processes of this turn (D20). A turn fails if they cannot be set up.
+    pub sandbox_policy: Option<SandboxPolicy>,
+    /// Protected path globs from global and trusted project policy.
+    /// External CLIs ignore it.
+    pub protected_globs: Vec<String>,
+    /// Sequence number of the `UserMessage` event that started this turn.
+    pub turn_seq: u64,
+    /// Whether the backend may attempt automatic context compaction before running.
+    /// Set to `false` on verification gate retries so compaction runs at most once per turn.
+    pub allow_auto_compact: bool,
+    /// External tools (e.g. MCP tools) offered to the native agent for this turn.
+    pub external_tools: Option<ExternalToolSet>,
+    /// Framed attachment blocks (mentions, promoted side chat) for this turn.
+    pub attachments: Vec<String>,
+}
+
+/// Request passed to [`AgentBackend::answer`] for a one-shot side chat question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SideQuestion {
+    pub session_id: String,
+    pub question_seq: u64,
+    pub model: Option<String>,
+    pub question: String,
+    pub attachments: Vec<String>,
+}
+
+/// Token and cost usage reported by a side chat answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SideUsage {
+    pub input_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cost_micros: Option<u64>,
+}
+
+/// Outcome of a one-shot side chat question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SideReply {
+    pub text: Result<String, String>,
+    pub provider: String,
+    pub model: String,
+    pub usage: Vec<SideUsage>,
 }
 
 type ToolResultFuture = Pin<Box<dyn Future<Output = Option<String>> + Send>>;
@@ -140,6 +240,19 @@ pub enum BackendEvent {
         reset_at_unix: Option<i64>,
         message: String,
     },
+    ContextCompacted {
+        summary: String,
+        through_seq: u64,
+        tokens_before: u64,
+        tokens_after: u64,
+        automatic: bool,
+    },
+    ContextCompactionFailed {
+        reason: String,
+    },
+    ContextTainted {
+        source: String,
+    },
     TurnCompleted,
 }
 
@@ -149,6 +262,18 @@ pub type PermissionCallback = Arc<
         + Send
         + Sync,
 >;
+
+/// Starts an agent under `policy`, or without limits. Either way its whole process tree
+/// ends with the returned handle.
+fn spawn_agent(
+    cmd: &mut tokio::process::Command,
+    policy: Option<&SandboxPolicy>,
+) -> Result<SandboxedChild, SandboxError> {
+    match policy {
+        Some(policy) => SandboxRunner::spawn(cmd, policy),
+        None => SandboxRunner::spawn(cmd, &SandboxPolicy::off()),
+    }
+}
 
 /// Synchronous hook invoked immediately after a backend spawns a child process.
 pub type ChildPidCallback = Arc<dyn Fn(u32) + Send + Sync>;
@@ -167,4 +292,33 @@ pub trait AgentBackend: Send + Sync {
         on_spawn: Option<ChildPidCallback>,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>>;
+
+    /// Shortens the stored conversation. Default: `Unavailable`, "<kind> manages its own context".
+    fn compact<'a>(
+        &'a self,
+        _req: BackendTurnRequest,
+        _event_tx: mpsc::Sender<BackendEvent>,
+        _cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        let kind = self.kind().as_str();
+        Box::pin(async move {
+            Err(AgentError::Unavailable(format!(
+                "{kind} manages its own context"
+            )))
+        })
+    }
+
+    /// Answers one question without tools. Default: `Unavailable`.
+    fn answer<'a>(
+        &'a self,
+        _question: SideQuestion,
+        _cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<SideReply, AgentError>> + Send + 'a>> {
+        let kind = self.kind().as_str();
+        Box::pin(async move {
+            Err(AgentError::Unavailable(format!(
+                "{kind} does not support side chat"
+            )))
+        })
+    }
 }
