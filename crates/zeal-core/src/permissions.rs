@@ -940,11 +940,17 @@ fn push_named_path(text: &str, workspace_root: &Path, paths: &mut Vec<PathBuf>) 
         return false;
     }
     if is_file_url {
-        // A server may parse the URL, or only cut the scheme and keep query and fragment.
-        let rest = &url[5..];
-        let end = rest.find(['?', '#']).unwrap_or(rest.len());
-        push_resolved_path(paths, &file_url_path(&rest[..end]), workspace_root);
-        push_resolved_path(paths, &file_url_path(rest), workspace_root);
+        // A server may parse the URL, or only cut the scheme. That changes where query,
+        // fragment, `%2f`, and `\` belong, so each reading is checked.
+        let whole = &url[5..];
+        let end = whole.find(['?', '#']).unwrap_or(whole.len());
+        for rest in [&whole[..end], whole] {
+            for rest in [percent_decode(rest), rest.to_string()] {
+                push_resolved_path(paths, &file_url_path(&rest), workspace_root);
+                let slashes = rest.replace('\\', "/");
+                push_resolved_path(paths, &file_url_path(&slashes), workspace_root);
+            }
+        }
     } else {
         push_resolved_path(paths, text, workspace_root);
     }
@@ -953,7 +959,6 @@ fn push_named_path(text: &str, workspace_root: &Path, paths: &mut Vec<PathBuf>) 
 
 /// Path of a `file:` URL, given what follows the scheme.
 fn file_url_path(rest: &str) -> String {
-    let rest = percent_decode(rest).replace('\\', "/");
     let path = rest.trim_start_matches('/');
     let bytes = path.as_bytes();
     // `C|` is an old way to write `C:`.
@@ -962,7 +967,7 @@ fn file_url_path(rest: &str) -> String {
     match rest.len() - path.len() {
         _ if cfg!(windows) && has_drive => path.replacen('|', ":", 1),
         // No slash: relative. Two: a host follows.
-        0 | 2 => rest,
+        0 | 2 => rest.to_string(),
         _ => format!("/{path}"),
     }
 }

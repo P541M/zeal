@@ -1207,10 +1207,18 @@ fn any_mcp_argument_that_names_a_guarded_path_asks() {
         json!({ "destination": "a/../../b.txt" }),
         json!({ "destination": "~/notes.txt" }),
         json!({ "uri": "file:///etc/passwd" }),
+        // `%2f` is one name for a server that only cuts the scheme.
+        json!({ "uri": "file:a%2fb/../../x.txt" }),
+        json!({ "uri": "file:a%2fb/../../x.txt?y" }),
         json!({ "nested": { "deep": [["..", 1]] } }),
     ] {
         assert_eq!(rule(args.clone()), "workspace_escape", "{args}");
     }
+    #[cfg(unix)]
+    assert_eq!(
+        rule(json!({ "uri": r"file:a\b/../../x.txt" })),
+        "workspace_escape"
+    );
     #[cfg(windows)]
     assert_eq!(
         rule(json!({ "uri": "file:C|/other/x.txt" })),
