@@ -1049,6 +1049,34 @@ impl EventStore {
             }
         }
 
+        // Side chat goes on while the files are restored. A question asked since the safety
+        // checkpoint has seen the conversation that this rewind hides, and an answer or a
+        // promotion stays only with its question.
+        let late_side_chat: Vec<(i64, String, Option<i64>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT seq, event_type, json_extract(payload_json, '$.question_seq')
+                 FROM events
+                 WHERE session_id = ?1
+                   AND superseded_by_checkpoint_id IS NULL
+                   AND seq >= ?2
+                   AND event_type IN
+                       ('side_chat_question', 'side_chat_answer', 'side_chat_promoted')
+                 ORDER BY seq ASC",
+            )?;
+            let rows = stmt.query_map(
+                params![target.session_id, seq_to_i64(safety.event_seq)?],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for (seq, event_type, question_seq) in late_side_chat {
+            if event_type == "side_chat_question"
+                || question_seq.is_some_and(|question| hid_seqs.contains(&question))
+            {
+                hid_seqs.push(seq);
+            }
+        }
+
         hid_seqs.sort_unstable();
         hid_seqs.dedup();
         revealed_seqs.sort_unstable();

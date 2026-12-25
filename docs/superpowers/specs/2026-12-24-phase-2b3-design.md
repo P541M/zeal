@@ -44,14 +44,14 @@
 | Supervised | Asks; "Allow session" counts |
 | Auto-Workspace and YOLO | Asks, unless allowed for the session or listed in the user's `mcp_allowlist`. That list never applies to `project-` servers |
 
-- Hints such as `readOnlyHint` are untrusted: they can only make a rule stricter (§5). An argument called `command` does not turn the call into a shell command, so the shell allowlist never applies.
+- Hints such as `readOnlyHint` are untrusted: they can only make a rule stricter (§5). Every text argument is checked as a path, whatever its name; if there are too many or a very long one, the call asks. An argument called `command` does not turn the call into a shell command, so the shell allowlist never applies.
 - Hooks see these calls like any other. Calls run one after another. Every call marks the context as tainted before it runs.
 - **Results** are text only (32,000 characters, then a visible cut); other content becomes a one-line note. The values of the server's secrets are removed, then `redact_secrets` runs. The same applies to errors and `stderr`, which goes only to status messages.
 - **External backends** do not get MCP tools from Zeal. They use their own configuration, as today.
 
 ### 3.3 Processes and failures
 - Programs are looked up with `resolve_outside_workspace` and run in a `ManagedChild`, registered as children for D18. Beyond `ZEAL_*`, provider keys and variables with `TOKEN`, `SECRET`, `PASSWORD`, or `_KEY` in the name are removed unless `env_from` names them.
-- **Limits:** start 60 s, call 120 s (global `timeout_secs`, at most 600), shutdown 2 s, message 4 MiB, 10 minutes unused before a stop. A turn waits at most 10 s for servers and then starts without the slow ones, with a notice. HTTP redirects are not followed.
+- **Limits:** start 60 s, call 120 s (global `timeout_secs`, at most 600), shutdown 2 s, message 4 MiB, 10 minutes unused before a stop, not counting the time a turn holds the server's tools. A turn waits at most 10 s for servers and then starts without the slow ones, with a notice. HTTP redirects are not followed.
 
 | Event | Behaviour |
 | :--- | :--- |
@@ -82,11 +82,11 @@
 - Files follow the rules for pins: canonical path inside the workspace, not protected, regular UTF-8 file, checked again when read, redacted. Git runs through the isolated runner, without external diff programs.
 - Content is framed as `<zeal-context kind="mention" trust="data">`. It is read when the turn starts and never searched for further mentions. Tool output, files, and `SendMessage` text are never searched either.
 - **A plugin mention needs no prompt**, in every mode and also in an untrusted workspace, because the user typed it and the user's own manifest fixes tool and arguments. It is refused, not asked, if the denylist or a hook refuses it, or if the server declares the tool as writing or destructive. It is audited as `mention:user_request` and taints the context first.
-- For external backends the content is added after the prompt, so that their `/commands` still work.
+- For external backends the content is added after the prompt, so that their `/commands` still work. A space is put after each `@` in it, because these agents may read an `@path` themselves without asking.
 
 ## 6. Side Chat
 - `/side <question>` sends one request without tools to `[side_chat] model`, else to the native session's model, else to `llm.default_model`. It works in sessions of every backend but needs an API key.
-- It gets the last 24,000 characters of the main conversation as `data`, up to 10 earlier side answers (`/side new` starts afresh), and local mentions. Plugin mentions are refused, so it reaches nothing outside the workspace. It runs beside a main turn, one question at a time per session, 120 s at most, and has its own cancel. The answer arrives whole. If the question was rewound meanwhile, the answer is dropped.
+- It gets the last 24,000 characters of the main conversation as `data`, up to 10 earlier side answers (`/side new` starts afresh), and local mentions. Plugin mentions are refused, so it reaches nothing outside the workspace. It runs beside a main turn, one question at a time per session, 120 s at most, and has its own cancel. The answer arrives whole. If the question was rewound meanwhile, the answer is dropped, and a question asked during a rewind goes with it.
 - Usage goes to the ledger with `turn_count = 0`. The answer is redacted before it is stored.
 - **Promote** (`/side add`) attaches question and answer to the next main message, once, as `data`. Until then neither the main context nor a compaction nor a rewind seed contains any of it.
 

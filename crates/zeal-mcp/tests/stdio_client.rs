@@ -193,6 +193,17 @@ async fn oversized_message_ends_the_call_not_the_process() {
         "error should note call may have run: {err}"
     );
 
+    // Also if the message shows the ID of something else first.
+    let nested = json!({ "nested_id": true });
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        mgr.call(ws.path(), "oversized", "echo", nested, &cancel),
+    )
+    .await
+    .expect("oversized call timeout")
+    .expect_err("oversized call must error");
+    assert!(err.to_string().contains("oversized"), "{err}");
+
     // The server process is still alive and serves the next call.
     let res = tokio::time::timeout(
         Duration::from_secs(5),
@@ -215,6 +226,35 @@ async fn oversized_message_ends_the_call_not_the_process() {
         .count();
     assert_eq!(starts, 1, "process must not have restarted");
 
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_server_that_floods_with_requests_is_stopped() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("logs");
+    let mut limits = test_limits();
+    limits.call_timeout = Duration::from_secs(20);
+    let mgr = McpManager::new(ManagerHooks::default(), empty_resolver(), limits);
+    let log = log_dir.path().join("flood.jsonl");
+    let spec = stdio_spec("flood", "flood", &log, ws.path());
+    let statuses = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.ensure(ws.path(), vec![spec], Duration::from_secs(8)),
+    )
+    .await
+    .expect("ensure");
+    assert_eq!(statuses[0].state, McpServerState::Ready);
+
+    let cancel = CancellationToken::new();
+    let err = tokio::time::timeout(
+        Duration::from_secs(30),
+        mgr.call(ws.path(), "flood", "echo", json!({}), &cancel),
+    )
+    .await
+    .expect("call returns")
+    .expect_err("call fails");
+    assert!(err.to_string().contains("does not read"), "{err}");
     mgr.shutdown().await;
 }
 
@@ -781,6 +821,7 @@ async fn tool_whose_name_changes_on_cleaning_is_dropped() {
     assert_eq!(statuses[0].state, McpServerState::Ready);
     let names: Vec<&str> = statuses[0].tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, vec!["good_tool"]);
+    assert_eq!(statuses[0].left_out, 2);
 
     mgr.shutdown().await;
 }

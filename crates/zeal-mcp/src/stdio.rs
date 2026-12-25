@@ -15,11 +15,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -150,6 +151,10 @@ impl StderrBuffer {
     }
 }
 
+/// Most messages that wait until the server reads its input.
+const MAX_QUEUED_MESSAGES: usize = 64;
+const INPUT_NOT_READ: &str = "server does not read its input (call may have run)";
+
 enum RpcResponseError {
     Rpc(RpcError),
     Transport(McpError),
@@ -162,8 +167,9 @@ pub struct StdioClient {
     next_id: AtomicI64,
     is_stateless: AtomicBool,
     pending: Arc<Mutex<PendingMap>>,
-    tx: mpsc::UnboundedSender<Value>,
+    tx: mpsc::Sender<Value>,
     closed: Arc<AtomicBool>,
+    left_out: AtomicUsize,
     cleaner: Cleaner,
     stderr_tail: Arc<Mutex<StderrBuffer>>,
     /// Closes when stderr has been read to its end.
@@ -226,7 +232,7 @@ impl StdioClient {
             return Err(McpError::Start("stdio pipes unavailable".to_string()));
         };
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+        let (tx, mut rx) = mpsc::channel::<Value>(MAX_QUEUED_MESSAGES);
         let (stop_tx, mut stop_rx) = mpsc::channel::<()>(1);
         let (stopped_tx, stopped_rx) = watch::channel(false);
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
@@ -289,15 +295,18 @@ impl StdioClient {
                     Ok(LineRead::Oversized { prefix }) => {
                         let err_msg =
                             "server sent an oversized message (call may have run)".to_string();
-                        if let Some(id) = extract_id_from_prefix(&prefix) {
-                            if let Ok(mut map) = reader_pending.lock()
-                                && let Some(waiter) = map.remove(&id)
-                            {
-                                let _ = waiter.send(Err(RpcResponseError::Transport(
-                                    McpError::Protocol(err_msg),
-                                )));
-                            }
+                        let waiter = extract_id_from_prefix(&prefix).and_then(|id| {
+                            reader_pending
+                                .lock()
+                                .ok()
+                                .and_then(|mut map| map.remove(&id))
+                        });
+                        if let Some(waiter) = waiter {
+                            let _ = waiter.send(Err(RpcResponseError::Transport(
+                                McpError::Protocol(err_msg),
+                            )));
                         } else {
+                            // The ID is missing or belongs to something inside the message.
                             fail_all_pending(&reader_pending, McpError::Protocol(err_msg));
                         }
                         continue;
@@ -343,15 +352,20 @@ impl StdioClient {
                                 }
                             }
                             IncomingMessage::Request { id, method, .. } => {
-                                if method == "ping" {
-                                    let _ = reader_tx.send(build_result_response(&id, json!({})));
+                                let answer = if method == "ping" {
+                                    build_result_response(&id, json!({}))
                                 } else {
                                     debug!(method = %method, "refusing unsupported MCP server request");
-                                    let _ = reader_tx.send(build_error_response(
+                                    build_error_response(
                                         &id,
                                         ERR_METHOD_NOT_FOUND,
                                         "method not supported",
-                                    ));
+                                    )
+                                };
+                                if let Err(TrySendError::Full(_)) = reader_tx.try_send(answer) {
+                                    stop_reason = Some(INPUT_NOT_READ.to_string());
+                                    let _ = reader_stop_tx.try_send(());
+                                    break;
                                 }
                             }
                             IncomingMessage::Notification { .. } => {}
@@ -410,6 +424,7 @@ impl StdioClient {
             pending,
             tx,
             closed,
+            left_out: AtomicUsize::new(0),
             cleaner,
             stderr_tail,
             stderr_done,
@@ -431,6 +446,12 @@ impl StdioClient {
         Ok((client, tools))
     }
 
+    /// Number of listed tools that can't be offered.
+    #[must_use]
+    pub fn left_out(&self) -> usize {
+        self.left_out.load(Ordering::SeqCst)
+    }
+
     /// Returns whether the stdio transport has closed.
     #[must_use]
     pub fn is_closed(&self) -> bool {
@@ -450,6 +471,11 @@ impl StdioClient {
         let mut rx = self.stopped_rx.clone();
         let _ = tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|&stopped| stopped)).await;
         self.reader_task.abort();
+        // The reader may have had no time to do this.
+        fail_all_pending(
+            &self.pending,
+            McpError::Stopped("server was stopped (call may have run)".to_string()),
+        );
     }
 
     /// Calls `tools/call` with cancellation and timeout support.
@@ -478,7 +504,7 @@ impl StdioClient {
             biased;
             () = cancel.cancelled() => {
                 self.remove_pending(&RpcId::Num(req_id));
-                let _ = self.tx.send(build_notification(
+                let _ = self.tx.try_send(build_notification(
                     "notifications/cancelled",
                     Some(json!({
                         "requestId": req_id,
@@ -611,7 +637,7 @@ impl StdioClient {
                             Ok(Ok(Ok(_))) => {
                                 self.remove_pending(&RpcId::Num(probe_id));
                                 self.is_stateless.store(false, Ordering::SeqCst);
-                                let _ = self.tx.send(build_notification("notifications/initialized", None));
+                                let _ = self.tx.try_send(build_notification("notifications/initialized", None));
                                 return Ok(());
                             }
                             Ok(Ok(Err(RpcResponseError::Transport(err)))) => {
@@ -656,7 +682,7 @@ impl StdioClient {
                         self.is_stateless.store(false, Ordering::SeqCst);
                         let _ = self
                             .tx
-                            .send(build_notification("notifications/initialized", None));
+                            .try_send(build_notification("notifications/initialized", None));
                         return Ok(());
                     }
                     Ok(Ok(Err(RpcResponseError::Rpc(err)))) => {
@@ -736,7 +762,7 @@ impl StdioClient {
             Ok(Ok(Ok(_))) => {
                 let _ = self
                     .tx
-                    .send(build_notification("notifications/initialized", None));
+                    .try_send(build_notification("notifications/initialized", None));
                 Ok(())
             }
             Ok(Ok(Err(RpcResponseError::Rpc(err)))) => {
@@ -789,6 +815,7 @@ impl StdioClient {
 
             let page = parse_tools_page(&val, &self.cleaner, false)?;
             all_tools.extend(page.tools);
+            self.left_out.fetch_add(page.left_out, Ordering::SeqCst);
             match page.next_cursor {
                 Some(next) => cursor = Some(next),
                 None => break,
@@ -813,11 +840,17 @@ impl StdioClient {
             map.insert(RpcId::Num(id), tx);
         }
         let msg = build_request(id, method, params);
-        if self.tx.send(msg).is_err() {
-            self.remove_pending(&RpcId::Num(id));
-            return Err(McpError::Stopped(self.start_closed_error().await));
+        match self.tx.try_send(msg) {
+            Ok(()) => Ok((id, rx)),
+            Err(TrySendError::Full(_)) => {
+                self.remove_pending(&RpcId::Num(id));
+                Err(McpError::Stopped(INPUT_NOT_READ.to_string()))
+            }
+            Err(TrySendError::Closed(_)) => {
+                self.remove_pending(&RpcId::Num(id));
+                Err(McpError::Stopped(self.start_closed_error().await))
+            }
         }
-        Ok((id, rx))
     }
 
     fn remove_pending(&self, id: &RpcId) {

@@ -791,6 +791,44 @@ async fn unused_server_stops() {
 }
 
 #[tokio::test]
+async fn a_server_in_use_does_not_stop_as_idle() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("logs");
+    let (exit_tx, mut exit_rx) = tokio::sync::mpsc::unbounded_channel();
+    let hooks = ManagerHooks {
+        on_spawn: Arc::new(|_| {}),
+        on_exit: Arc::new(move |pid| {
+            let _ = exit_tx.send(pid);
+        }),
+        tools_changed: Arc::new(|_| {}),
+    };
+    let mut limits = test_limits();
+    limits.idle_timeout = Duration::from_millis(100);
+    let mgr = McpManager::new(hooks, empty_resolver(), limits);
+    let log = log_dir.path().join("used.jsonl");
+    let spec = stdio_spec("used", fake_mcp::command("modern", &log), ws.path());
+
+    let in_use = mgr.keep_running(ws.path());
+    let st = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.ensure(ws.path(), vec![spec], Duration::from_secs(8)),
+    )
+    .await
+    .expect("ensure");
+    assert_eq!(st[0].state, McpServerState::Ready);
+    // Several idle periods long.
+    let ended = tokio::time::timeout(Duration::from_millis(600), exit_rx.recv()).await;
+    assert!(ended.is_err(), "stopped while in use");
+
+    drop(in_use);
+    tokio::time::timeout(Duration::from_secs(5), exit_rx.recv())
+        .await
+        .expect("idle exit timeout")
+        .expect("pid");
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
 async fn one_server_starts_without_touching_the_others() {
     let ws = TempDir::new().expect("ws");
     let logs = TempDir::new().expect("logs");

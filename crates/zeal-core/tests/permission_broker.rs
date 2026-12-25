@@ -1154,6 +1154,96 @@ fn mcp_tools_follow_the_mode_table() {
 }
 
 #[test]
+fn any_mcp_argument_that_names_a_guarded_path_asks() {
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let config = PermissionsConfig {
+        mcp_allowlist: vec!["mcp__fs__*".to_string()],
+        ..PermissionsConfig::default()
+    };
+    let broker = PermissionBroker::new(config, state.path().to_path_buf());
+    let rule = |args: serde_json::Value| {
+        let mut request = native_mcp_request("s", "mcp__fs__run", vec![], None);
+        request.raw_args_json = args.to_string();
+        match broker.evaluate(AutonomyMode::Yolo, ws.path(), &request) {
+            BrokerVerdict::Allow { .. } => "allow".to_string(),
+            BrokerVerdict::Ask { rule_matched, .. } => rule_matched,
+            BrokerVerdict::Deny { rule_matched, .. } => format!("deny {rule_matched}"),
+        }
+    };
+    let env = ws.path().join(".env").display().to_string();
+    let env_url = format!("file:///{}", env.replace('\\', "/").replace(' ', "%20"));
+    let outside = state.path().parent().expect("parent").join("other.txt");
+
+    for args in [
+        json!({ "source": env, "destination": "public/a.txt" }),
+        json!({ "filename": ".env" }),
+        json!({ "files": [{ "name": "a.txt" }, { "path": "sub/.env.local" }] }),
+        json!({ "files": { ".env": "content" } }),
+        json!({ "uri": env_url }),
+        json!({ "uri": "file:.%65nv" }),
+        json!({ "target": " .env " }),
+        // Servers may resolve `..` in the text alone, and URLs lose their line breaks.
+        json!({ "source": "x\n/../.env" }),
+        json!({ "uri": "file:x\n/%2e%2e/.env" }),
+        json!({ "uri": "file:.e\nnv" }),
+    ] {
+        assert_eq!(rule(args.clone()), "protected_secret_path", "{args}");
+    }
+    assert_eq!(
+        rule(json!({ "directory": ".git/hooks" })),
+        "protected_control_path"
+    );
+    for args in [
+        json!({ "repo_path": outside }),
+        json!({ "destination": "a/../../b.txt" }),
+        json!({ "destination": "~/notes.txt" }),
+        json!({ "uri": "file:///etc/passwd" }),
+        json!({ "nested": { "deep": [["..", 1]] } }),
+    ] {
+        assert_eq!(rule(args.clone()), "workspace_escape", "{args}");
+    }
+    #[cfg(windows)]
+    assert_eq!(
+        rule(json!({ "target": r"\\localhost\share\x" })),
+        "workspace_escape"
+    );
+
+    // Ordinary arguments don't get in the way.
+    for args in [
+        json!({}),
+        json!({ "owner": "acme", "repo": "acme/widgets", "number": 5, "draft": false }),
+        json!({ "body": "Fixes ../x and /etc/hosts.\nSee https://example.com/a?b=c" }),
+        json!({ "content": "use ../lib;\n../x/y\n// see ../../z\nlet a = [..];" }),
+        json!({ "url": "https://example.com/docs/page.html", "path": "src/lib.rs" }),
+    ] {
+        assert_eq!(rule(args.clone()), "allow", "{args}");
+    }
+
+    // What can't be checked is asked about.
+    let many: Vec<String> = (0..5_000).map(|n| format!("f{n}")).collect();
+    assert_eq!(rule(json!({ "files": many })), "mcp:unchecked_arguments");
+}
+
+#[test]
+fn a_path_question_shows_no_secret() {
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+    let key = format!("sk-ant-api03-{}", "a1B2".repeat(12));
+    let mut request = native_mcp_request("s", "mcp__fs__run", vec![], None);
+    request.raw_args_json = json!({ "x": format!("../{key}") }).to_string();
+    let BrokerVerdict::Ask {
+        summary, detail, ..
+    } = broker.evaluate(AutonomyMode::Yolo, ws.path(), &request)
+    else {
+        panic!("must ask");
+    };
+    assert!(summary.contains("outside workspace"), "{summary}");
+    assert!(!format!("{summary}{detail}").contains(&key), "{summary}");
+}
+
+#[test]
 fn mcp_argument_names_do_not_change_the_class() {
     let ws = TempDir::new().expect("ws");
     let state = TempDir::new().expect("state");

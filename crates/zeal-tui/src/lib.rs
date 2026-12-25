@@ -1203,6 +1203,13 @@ mod tests {
             .join("\n");
         for (seq, event) in [
             (
+                0,
+                ServerEvent::ReplayComplete {
+                    session_id: "s1".to_string(),
+                    last_seq: 0,
+                },
+            ),
+            (
                 1,
                 ServerEvent::SideChatQuestion {
                     content: "why?".to_string(),

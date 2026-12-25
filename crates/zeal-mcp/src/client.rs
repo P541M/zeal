@@ -19,6 +19,19 @@ fn is_sensitive_key(name: &str) -> bool {
         .any(|needle| lower.contains(needle))
 }
 
+/// Whether a value written openly in the configuration is hidden in everything the server
+/// says. `AUTH_PROVIDER = "github"` is no secret, and hiding it would hide ordinary words.
+fn is_plain_secret(name: &str, value: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let certain = ["token", "secret", "password", "cookie"]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    let word = value
+        .chars()
+        .all(|c| c.is_ascii_alphabetic() || matches!(c, '-' | '_'));
+    is_sensitive_key(name) && (certain || !word)
+}
+
 /// Values of query parameters with a sensitive name, as written in the URL and decoded.
 fn sensitive_query_values(raw_url: &str) -> Vec<String> {
     let Ok(url) = Url::parse(raw_url) else {
@@ -58,12 +71,12 @@ impl McpClient {
 
         // Also treat plain env and headers values with sensitive key names as secrets.
         for (k, v) in &spec.config.env {
-            if is_sensitive_key(k) {
+            if is_plain_secret(k, v) {
                 resolved_secrets.push(v.clone());
             }
         }
         for (k, v) in &spec.config.headers {
-            if is_sensitive_key(k) {
+            if is_plain_secret(k, v) {
                 resolved_secrets.push(v.clone());
             }
         }
@@ -136,6 +149,16 @@ impl McpClient {
         matches!(self, Self::Stdio(_))
     }
 
+    /// Number of listed tools that can't be offered, because their name is unusable or an
+    /// annotation is invalid.
+    #[must_use]
+    pub fn left_out(&self) -> usize {
+        match self {
+            Self::Stdio(s) => s.left_out(),
+            Self::Http(h) => h.left_out(),
+        }
+    }
+
     /// Returns true if the underlying transport has closed.
     #[must_use]
     pub fn is_closed(&self) -> bool {
@@ -150,5 +173,22 @@ impl McpClient {
         if let Self::Stdio(s) = self {
             s.stop().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_configuration_values_are_not_secrets() {
+        assert!(!is_plain_secret("AUTH_PROVIDER", "github"));
+        assert!(!is_plain_secret("KEYBOARD_LAYOUT", "us-international"));
+        assert!(!is_plain_secret("LANG", "a1b2c3d4"));
+        assert!(is_plain_secret("API_KEY", "a1b2c3d4"));
+        assert!(is_plain_secret("Authorization", "Basic abc123"));
+        // These names leave no doubt, whatever the value looks like.
+        assert!(is_plain_secret("DB_PASSWORD", "correcthorse"));
+        assert!(is_plain_secret("API_TOKEN", "abcdefgh"));
     }
 }

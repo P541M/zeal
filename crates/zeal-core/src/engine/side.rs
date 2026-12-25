@@ -14,6 +14,8 @@ use crate::usage::TurnUsage;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use zeal_agents::{AgentBackend, AgentError, SideQuestion};
@@ -21,6 +23,12 @@ use zeal_protocol::{BackendKind, ServerEvent};
 
 /// The running side question of each session.
 pub(super) type SideChats = Arc<Mutex<HashMap<String, CancellationToken>>>;
+
+/// Longest wait for cancelled side questions to store their end.
+const END_WAIT: Duration = Duration::from_secs(2);
+
+/// Tasks of side questions, so that a shutdown can wait for their last event.
+pub(super) type SideTasks = Arc<Mutex<JoinSet<()>>>;
 
 /// Allows one side question per session at a time.
 struct SideClaim {
@@ -69,6 +77,7 @@ impl CoreEngine {
         if content.trim().is_empty() {
             return Ok(rejected("a side question must not be empty"));
         }
+        let content = redact_secrets(&content);
         let Some(backend) = self.backends.get(BackendKind::Native) else {
             return Ok(rejected("side chat needs the native agent"));
         };
@@ -106,7 +115,12 @@ impl CoreEngine {
                     .then(|| session.model.clone())
                     .flatten()
             });
-        tokio::spawn(async move {
+        let mut tasks = self
+            .side_tasks
+            .lock()
+            .map_err(|_| CoreError::Internal("side chat lock poisoned".to_string()))?;
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(async move {
             answer_side_question(
                 &shared,
                 &session,
@@ -118,6 +132,7 @@ impl CoreEngine {
             )
             .await;
         });
+        drop(tasks);
         Ok(CommandOutcome::Accepted {
             session_id: Some(session_id),
         })
@@ -134,11 +149,19 @@ impl CoreEngine {
         }
     }
 
-    pub(super) fn cancel_all_side_questions(&self) {
+    /// Cancels all side questions and waits a moment until their end is stored.
+    pub(super) async fn end_side_questions(&self) {
         if let Ok(map) = self.side_chats.lock() {
             for cancel in map.values() {
                 cancel.cancel();
             }
+        }
+        let Ok(mut tasks) = self.side_tasks.lock().map(|mut t| std::mem::take(&mut *t)) else {
+            return;
+        };
+        let all_ended = async { while tasks.join_next().await.is_some() {} };
+        if tokio::time::timeout(END_WAIT, all_ended).await.is_err() {
+            warn!("a side question did not end in time");
         }
     }
 

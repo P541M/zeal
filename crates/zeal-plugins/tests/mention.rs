@@ -208,9 +208,9 @@ fn windows_paths() {
 }
 
 #[test]
-fn deduplicates_and_caps_at_21() {
+fn deduplicates_and_caps() {
     let mut parts = Vec::new();
-    for i in 0..30 {
+    for i in 0..300 {
         parts.push(format!("@src/file_{i}.rs"));
     }
     // Add a duplicate near the front.
@@ -218,11 +218,11 @@ fn deduplicates_and_caps_at_21() {
     let text = parts.join(" ");
 
     let found = find_mentions(&text, &[]);
-    assert_eq!(found.len(), 21);
+    assert_eq!(found.len(), 200);
     assert_eq!(found[0].label, "src/file_0.rs");
     assert_eq!(found[1].label, "src/file_1.rs");
     assert_eq!(found[2].label, "src/file_2.rs");
-    assert_eq!(found[20].label, "src/file_20.rs");
+    assert_eq!(found[199].label, "src/file_199.rs");
 }
 
 #[test]

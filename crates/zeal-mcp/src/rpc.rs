@@ -169,9 +169,17 @@ pub fn extract_id_from_prefix(prefix: &[u8]) -> Option<RpcId> {
     digits.parse::<i64>().ok().map(RpcId::Num)
 }
 
+/// Longest text used as an ID. An answer repeats it, so a long one would cost memory.
+const MAX_ID_BYTES: usize = 256;
+
 /// Parses a JSON value into an [`IncomingMessage`].
 pub fn parse_message(value: Value) -> Option<IncomingMessage> {
     let obj = value.as_object()?;
+    if let Some(Value::String(id)) = obj.get("id")
+        && id.len() > MAX_ID_BYTES
+    {
+        return None;
+    }
     let id = obj
         .get("id")
         .and_then(|v| serde_json::from_value::<RpcId>(v.clone()).ok());
@@ -363,6 +371,8 @@ pub struct ToolsPage {
     pub tools: Vec<ToolInfo>,
     pub param_headers: HashMap<String, Vec<ParamHeaderSpec>>,
     pub next_cursor: Option<String>,
+    /// Tools that can't be offered: an unusable name or an invalid header annotation.
+    pub left_out: usize,
 }
 
 /// Checks `resultType` on `tools/list` or `tools/call`: anything other than `"complete"`
@@ -410,14 +420,17 @@ pub fn parse_tools_page(
 
     let mut tools = Vec::with_capacity(tools_val.len());
     let mut param_headers = HashMap::new();
+    let mut left_out = 0;
 
     for item in tools_val {
         let Some(raw_name) = item.get("name").and_then(Value::as_str) else {
+            left_out += 1;
             continue;
         };
         let cleaned_name = cleaner.clean_tool_name(raw_name);
         // Leave out any tool whose name is empty or changes when cleaned.
         if cleaned_name.is_empty() || cleaned_name != raw_name {
+            left_out += 1;
             continue;
         }
 
@@ -431,6 +444,7 @@ pub fn parse_tools_page(
                 }
                 Err(()) => {
                     // Invalid x-mcp-header annotation -> leave out the tool.
+                    left_out += 1;
                     continue;
                 }
             }
@@ -474,6 +488,7 @@ pub fn parse_tools_page(
         tools,
         param_headers,
         next_cursor,
+        left_out,
     })
 }
 
@@ -621,6 +636,13 @@ mod tests {
             read_bounded_line(&mut reader, 16).await.expect("eof"),
             LineRead::Eof
         );
+    }
+
+    #[test]
+    fn a_request_with_a_huge_id_is_not_answered() {
+        let request = |id: &str| json!({ "jsonrpc": "2.0", "id": id, "method": "ping" });
+        assert!(parse_message(request("abc")).is_some());
+        assert!(parse_message(request(&"x".repeat(1_000))).is_none());
     }
 
     #[test]

@@ -598,6 +598,29 @@ fn serve() {
                     }
                 }
 
+                if scenario == "flood" {
+                    // Asks without end and never reads the answers.
+                    let ping = json!({
+                        "jsonrpc": "2.0",
+                        "id": "p".repeat(200),
+                        "method": "ping"
+                    });
+                    while writeln!(stdout, "{ping}").is_ok() {}
+                    break;
+                }
+
+                if scenario == "oversized" && args.get("nested_id").is_some() {
+                    // The first `id` of the line belongs to the content.
+                    let pad = "x".repeat(32 * 1024);
+                    let _ = writeln!(
+                        stdout,
+                        r#"{{"jsonrpc":"2.0","result":{{"structured":{{"id":4711}},"pad":"{pad}"}},"id":{}}}"#,
+                        msg["id"]
+                    );
+                    let _ = stdout.flush();
+                    continue;
+                }
+
                 if scenario == "oversized"
                     && let Some(bytes) = args.get("bytes").and_then(Value::as_u64)
                 {

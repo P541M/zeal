@@ -9,7 +9,7 @@ pub mod rpc;
 pub mod stdio;
 
 pub use config::{McpServerConfig, Origin, ValueRef, validate};
-pub use manager::{McpManager, McpPause};
+pub use manager::{McpInUse, McpManager, McpPause};
 pub use stdio::build_child_env;
 
 use serde_json::Value;
@@ -139,5 +139,7 @@ pub struct ServerStatus {
     pub name: String,
     pub state: McpServerState,
     pub tools: Vec<ToolInfo>,
+    /// Number of listed tools that can't be offered.
+    pub left_out: usize,
     pub detail: Option<String>,
 }

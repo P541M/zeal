@@ -35,6 +35,8 @@ struct ServerSlot {
 struct ManagerState {
     next_gen: u64,
     paused: HashMap<PathBuf, usize>,
+    /// Workspaces whose servers must not stop as idle, with the number of guards.
+    in_use: HashMap<PathBuf, usize>,
     servers: HashMap<(PathBuf, String), ServerSlot>,
     /// Count of live spawned child processes per `(canonical_root, server_name)`.
     live_procs: HashMap<(PathBuf, String), usize>,
@@ -188,6 +190,27 @@ impl Drop for McpPause {
     }
 }
 
+/// Guard returned by [`McpManager::keep_running`]. While held, no server of the workspace
+/// stops for being idle.
+pub struct McpInUse {
+    inner: Arc<ManagerInner>,
+    canonical_root: PathBuf,
+}
+
+impl Drop for McpInUse {
+    fn drop(&mut self) {
+        let Ok(mut state) = self.inner.state.lock() else {
+            return;
+        };
+        if let Some(count) = state.in_use.get_mut(&self.canonical_root) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.in_use.remove(&self.canonical_root);
+            }
+        }
+    }
+}
+
 /// Manages MCP server connections and process lifetimes per workspace.
 #[derive(Clone)]
 pub struct McpManager {
@@ -204,6 +227,7 @@ impl McpManager {
                 state: Mutex::new(ManagerState {
                     next_gen: 0,
                     paused: HashMap::new(),
+                    in_use: HashMap::new(),
                     servers: HashMap::new(),
                     live_procs: HashMap::new(),
                 }),
@@ -509,6 +533,20 @@ impl McpManager {
         result
     }
 
+    /// Keeps the servers of `root` from stopping as idle until the guard drops. A turn holds
+    /// it, because an approval or a long command can take longer than the idle limit.
+    #[must_use]
+    pub fn keep_running(&self, root: &Path) -> McpInUse {
+        let canonical_root = canonicalize_root(root);
+        if let Ok(mut state) = self.inner.state.lock() {
+            *state.in_use.entry(canonical_root.clone()).or_insert(0) += 1;
+        }
+        McpInUse {
+            inner: Arc::clone(&self.inner),
+            canonical_root,
+        }
+    }
+
     /// Returns the current status snapshot for all servers configured in `root`.
     #[must_use]
     pub fn status(&self, root: &Path) -> Vec<ServerStatus> {
@@ -524,6 +562,7 @@ impl McpManager {
                 name: name.clone(),
                 state: slot.state,
                 tools: slot.tools.clone(),
+                left_out: slot.client.as_ref().map_or(0, |client| client.left_out()),
                 detail: slot.detail.clone(),
             })
             .collect();
@@ -937,6 +976,10 @@ fn spawn_idle_watcher(
                 let Ok(mut state) = inner.state.lock() else {
                     return;
                 };
+                if state.in_use.contains_key(&key.0) {
+                    touch_activity(&last_activity);
+                    continue;
+                }
                 let latest = last_activity
                     .lock()
                     .map(|g| *g)

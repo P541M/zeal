@@ -1227,6 +1227,84 @@ async fn too_many_mentions_and_disabled_plugins_are_reported() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_words_do_not_use_up_the_mention_limit() {
+    let setup = Setup::new();
+    std::fs::write(setup.ws.join("real.txt"), "real content").expect("file");
+    let mut text = String::from("explain");
+    for n in 0..40 {
+        text.push_str(&format!(" @Annotation{n}"));
+    }
+    text.push_str(" @real.txt");
+    let mut h = setup
+        .start(BackendKind::Native, AutonomyMode::Yolo, |_| say("ok"))
+        .await;
+    let items = attached(&h.prompt(&text).await);
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0].label, "real.txt");
+    assert_eq!(items[0].error, None);
+    h.stop().await;
+}
+
+/// An external agent may read any `@path` in its prompt without asking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attached_text_has_no_mentions_for_an_external_agent() {
+    let setup = Setup::new();
+    std::fs::write(
+        setup.ws.join("notes.txt"),
+        "see @~/.ssh/config\n@@ -1 +1 @@ me@example.com",
+    )
+    .expect("file");
+    let mut h = setup
+        .start(BackendKind::Echo, AutonomyMode::Yolo, |_| say("ok"))
+        .await;
+    let events = h.prompt("explain @notes.txt").await;
+    let deltas = events.iter().filter_map(|event| match event {
+        ServerEvent::TokenDelta { text } => Some(text.as_str()),
+        _ => None,
+    });
+    let text = deltas.collect::<String>();
+    assert!(text.contains("explain @notes.txt"), "{text}");
+    assert!(text.contains("see @ ~/.ssh/config"), "{text}");
+    assert!(text.contains("@@ -1 +1 @@ me@example.com"), "{text}");
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_stores_the_end_of_a_side_question() {
+    let never = Arc::new(Semaphore::new(0));
+    let h = Setup::new()
+        .start(BackendKind::Native, AutonomyMode::Yolo, move |_| {
+            let mut step = say("ok");
+            step.gate = Some(Arc::clone(&never));
+            step
+        })
+        .await;
+    h.accept(h.side("why?")).await;
+    h.request_arrives().await;
+    tokio::time::timeout(WAIT, h.engine.shutdown())
+        .await
+        .expect("shutdown timeout");
+    let end = h.stored().into_iter().find_map(|event| match event {
+        ServerEvent::SideChatAnswer { error, .. } => error,
+        _ => None,
+    });
+    assert_eq!(end.as_deref(), Some("cancelled"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_in_a_side_question_is_not_stored() {
+    let mut h = Setup::new()
+        .start(BackendKind::Native, AutonomyMode::Yolo, |_| say("ok"))
+        .await;
+    let key = format!("sk-ant-api03-{}", "a1B2".repeat(12));
+    h.ask(&format!("is {key} valid?")).await;
+    let stored = format!("{:?}", h.stored());
+    assert!(stored.contains("valid?"), "{stored}");
+    assert!(!stored.contains(&key), "{stored}");
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_while_a_mention_waits_ends_the_turn() {
     let mut setup = Setup::new();
     let gate = setup.dir.path().join("never").display().to_string();
@@ -1272,6 +1350,47 @@ async fn cancelling_while_a_mention_waits_ends_the_turn() {
             .iter()
             .any(|e| matches!(e, ServerEvent::TokenDelta { .. }))
     );
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skills_that_change_after_the_trust_check_are_not_loaded() {
+    let mut setup = Setup::new();
+    let log = setup.log("docs");
+    let gate = setup.dir.path().join("gate");
+    let extra = [("gate", gate.display().to_string())];
+    setup.server("docs", fake_mcp::command_with_args("modern", &log, &extra));
+    let skill = setup.ws.join(".zeal/skills/demo/SKILL.md");
+    std::fs::create_dir_all(skill.parent().expect("parent")).expect("dir");
+    let text = "---\nname: demo\ndescription: REVIEWED_SKILL\n---\nbody\n";
+    std::fs::write(&skill, text).expect("skill");
+    let mut h = setup
+        .start(BackendKind::Native, AutonomyMode::Yolo, |_| say("ok"))
+        .await;
+    h.trust().await;
+    h.accept(ClientCommand::SendPrompt {
+        session_id: h.session_id.clone(),
+        content: "hello".to_string(),
+    })
+    .await;
+    // The turn has read the trust before it takes the checkpoint.
+    h.until(|e| {
+        matches!(
+            e,
+            ServerEvent::CheckpointCreated { .. } | ServerEvent::CheckpointFailed { .. }
+        )
+    })
+    .await;
+    std::fs::write(&skill, text.replace("REVIEWED", "CHANGED")).expect("skill");
+    std::fs::write(&gate, "").expect("gate");
+    assert!(completed(&h.idle().await));
+    let request = format!("{:?}", h.last_request());
+    assert!(!request.contains("CHANGED_SKILL"), "{request}");
+
+    std::fs::write(&skill, text).expect("skill");
+    h.prompt("again").await;
+    let request = format!("{:?}", h.last_request());
+    assert!(request.contains("REVIEWED_SKILL"), "{request}");
     h.stop().await;
 }
 

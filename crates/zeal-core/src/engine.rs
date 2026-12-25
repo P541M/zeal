@@ -1,8 +1,8 @@
 mod side;
 mod turn_context;
 
-use self::side::SideChats;
-use self::turn_context::{MentionPlace, MentionUse, prompt_with_blocks};
+use self::side::{SideChats, SideTasks};
+use self::turn_context::{MentionPlace, MentionUse, prompt_with_blocks, without_mentions};
 use crate::CoreError;
 use crate::checkpoints::{CheckpointService, TurnGuard};
 use crate::code_intel::{SymbolIndexes, is_excluded, workspace_servers};
@@ -920,6 +920,7 @@ pub struct CoreEngine {
     /// Directory with the user's own plugins and skills.
     config_dir: Option<PathBuf>,
     side_chats: SideChats,
+    side_tasks: SideTasks,
     broker: Arc<PermissionBroker>,
     backends: Arc<BackendRegistry>,
     default_backend: BackendKind,
@@ -993,6 +994,7 @@ impl CoreEngine {
             extensions: None,
             config_dir: None,
             side_chats: SideChats::default(),
+            side_tasks: SideTasks::default(),
             broker,
             backends: Arc::new(backends),
             default_backend,
@@ -1101,7 +1103,7 @@ impl CoreEngine {
 
     /// Cancels side questions and stops all MCP servers. Call this before the process ends.
     pub async fn shutdown(&self) {
-        self.cancel_all_side_questions();
+        self.end_side_questions().await;
         if let Some(extensions) = &self.extensions {
             extensions.shutdown().await;
         }
@@ -2916,6 +2918,13 @@ async fn run_single_turn(
         }))
     };
 
+    // Servers and mentions can take a while, and skills are read only after this.
+    let project_config_trusted =
+        !trust.state.is_restricted() && shared.trust_still_holds(&trust).await;
+    if !project_config_trusted && external_tools.is_some() {
+        shared.withdraw_if_trust_ended(&trust).await;
+    }
+
     let request = BackendTurnRequest {
         session_id: sid_task.to_string(),
         workspace_root,
@@ -2923,12 +2932,12 @@ async fn run_single_turn(
         external_session_id: latest.external_session_id,
         model: latest.model,
         effort: None,
-        project_config_trusted: !trust.state.is_restricted(),
+        project_config_trusted,
         after_tool: Some(after_tool),
         protected_globs: scope.protected_globs.clone(),
         turn_seq: scope.turn_seq,
         allow_auto_compact: true,
-        external_tools,
+        external_tools: external_tools.filter(|_| project_config_trusted),
         attachments,
     };
 
@@ -3409,6 +3418,7 @@ fn seed_prompt(events: &[EventEnvelope], before_seq: u64, prompt: &str) -> Strin
     // Keep the end: the most recent exchange matters most.
     let excess = transcript.chars().count().saturating_sub(MAX_SEED_CHARS);
     let recent: String = transcript.chars().skip(excess).collect();
+    let recent = without_mentions(&recent);
     let omitted = if excess > 0 {
         "[earlier part omitted]\n"
     } else {

@@ -15,7 +15,7 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -40,6 +40,7 @@ pub struct HttpClient {
     mode: Mutex<HttpMode>,
     param_headers: Mutex<HashMap<String, Vec<ParamHeaderSpec>>>,
     next_id: AtomicI64,
+    left_out: AtomicUsize,
     cleaner: Cleaner,
     max_message_bytes: usize,
 }
@@ -119,6 +120,12 @@ pub fn is_loopback_url(raw_url: &str) -> bool {
 }
 
 impl HttpClient {
+    /// Number of listed tools that can't be offered.
+    #[must_use]
+    pub fn left_out(&self) -> usize {
+        self.left_out.load(Ordering::SeqCst)
+    }
+
     /// Connects to an HTTP MCP server, detects stateless vs. legacy session mode,
     /// and returns the initial tool list.
     pub async fn start(
@@ -161,6 +168,7 @@ impl HttpClient {
             base_headers,
             mode: Mutex::new(HttpMode::Stateless),
             param_headers: Mutex::new(HashMap::new()),
+            left_out: AtomicUsize::new(0),
             next_id: AtomicI64::new(1),
             cleaner,
             max_message_bytes: limits.max_message_bytes,
@@ -321,6 +329,7 @@ impl HttpClient {
             PostOutcome::RpcOk(val) => {
                 let page = parse_tools_page(&val, &self.cleaner, true)?;
                 let mut tools = page.tools;
+                self.left_out.fetch_add(page.left_out, Ordering::SeqCst);
                 let mut all_param_headers = page.param_headers;
                 let mut cursor = page.next_cursor;
 
@@ -343,6 +352,8 @@ impl HttpClient {
                         PostOutcome::RpcOk(page_val) => {
                             let next_page = parse_tools_page(&page_val, &self.cleaner, true)?;
                             tools.extend(next_page.tools);
+                            self.left_out
+                                .fetch_add(next_page.left_out, Ordering::SeqCst);
                             all_param_headers.extend(next_page.param_headers);
                             cursor = next_page.next_cursor;
                         }
@@ -546,6 +557,7 @@ impl HttpClient {
                 PostOutcome::RpcOk(val) => {
                     let page = parse_tools_page(&val, &self.cleaner, false)?;
                     tools.extend(page.tools);
+                    self.left_out.fetch_add(page.left_out, Ordering::SeqCst);
                     match page.next_cursor {
                         Some(n) => cursor = Some(n),
                         None => break,

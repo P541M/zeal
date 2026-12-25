@@ -2,7 +2,7 @@
 
 use crate::config::PermissionsConfig;
 use std::collections::HashSet;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Mutex;
 use zeal_protocol::AutonomyMode;
 use zeal_workspace::matches_protected_glob;
@@ -632,13 +632,29 @@ impl PermissionBroker {
             };
         }
 
-        let mut outside_workspace = false;
-        for raw_path in &req.target_paths {
+        // Only the server knows which arguments are paths, so every text is checked as one.
+        let Some(named) = named_paths(&req.raw_args_json, canonical_ws) else {
+            return BrokerVerdict::Ask {
+                summary: format!(
+                    "{} with arguments that are too large to check",
+                    req.tool_name
+                ),
+                detail: redact_secrets(&req.raw_args_json),
+                rule_matched: "mcp:unchecked_arguments".to_string(),
+            };
+        };
+        let mut outside = Vec::new();
+        for raw_path in req.target_paths.iter().chain(&named) {
             let candidate = if raw_path.is_absolute() {
                 raw_path.clone()
             } else {
                 canonical_ws.join(raw_path)
             };
+            // Looking up a network path would already contact that host.
+            if is_network_path(&candidate) && !path_starts_with(&candidate, canonical_ws) {
+                outside.push(raw_path);
+                continue;
+            }
             let canonical_target = canonicalize_with_ancestors(&candidate);
 
             if self.is_hard_protected_secret(
@@ -648,7 +664,11 @@ impl PermissionBroker {
                 overlay,
             ) {
                 return BrokerVerdict::Ask {
-                    summary: format!("{} protected path {}", req.tool_name, raw_path.display()),
+                    summary: redact_secrets(&format!(
+                        "{} protected path {}",
+                        req.tool_name,
+                        raw_path.display()
+                    )),
                     detail: redact_secrets(&req.raw_args_json),
                     rule_matched: "protected_secret_path".to_string(),
                 };
@@ -656,30 +676,36 @@ impl PermissionBroker {
 
             if is_control_path(&canonical_target, canonical_ws) {
                 return BrokerVerdict::Ask {
-                    summary: format!(
+                    summary: redact_secrets(&format!(
                         "{} protected control path {}",
                         req.tool_name,
                         raw_path.display()
-                    ),
+                    )),
                     detail: redact_secrets(&req.raw_args_json),
                     rule_matched: "protected_control_path".to_string(),
                 };
             }
 
             if !path_starts_with(&canonical_target, canonical_ws) {
-                outside_workspace = true;
+                outside.push(raw_path);
             }
         }
 
-        if outside_workspace {
-            let target_list = req
-                .target_paths
+        if !outside.is_empty() {
+            let mut target_list = outside
                 .iter()
+                .take(5)
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
+            if outside.len() > 5 {
+                target_list.push_str(", …");
+            }
             return BrokerVerdict::Ask {
-                summary: format!("{} outside workspace: {target_list}", req.tool_name),
+                summary: redact_secrets(&format!(
+                    "{} outside workspace: {target_list}",
+                    req.tool_name
+                )),
                 detail: redact_secrets(&req.raw_args_json),
                 rule_matched: "workspace_escape".to_string(),
             };
@@ -858,6 +884,94 @@ impl PermissionBroker {
         self.protected_globs(overlay)
             .any(|glob| matches_protected_glob(glob, &rel))
     }
+}
+
+/// Most texts checked in the arguments of one MCP call.
+const MAX_NAMED_PATHS: usize = 500;
+/// Longest text checked as a path.
+const MAX_NAMED_PATH_LEN: usize = 4_096;
+
+/// Every text in `args_json` that could be a path, also in lists and as a key. `None` if there
+/// is too much to check.
+fn named_paths(args_json: &str, workspace_root: &Path) -> Option<Vec<PathBuf>> {
+    fn collect(value: &serde_json::Value, root: &Path, paths: &mut Vec<PathBuf>) -> bool {
+        match value {
+            serde_json::Value::String(text) => push_named_path(text, root, paths),
+            serde_json::Value::Array(items) => items.iter().all(|item| collect(item, root, paths)),
+            serde_json::Value::Object(map) => map
+                .iter()
+                .all(|(key, item)| push_named_path(key, root, paths) && collect(item, root, paths)),
+            _ => true,
+        }
+    }
+    let args = serde_json::from_str(args_json).ok()?;
+    let mut paths = Vec::new();
+    collect(&args, workspace_root, &mut paths).then_some(paths)
+}
+
+/// Returns whether `text` could be checked.
+fn push_named_path(text: &str, workspace_root: &Path, paths: &mut Vec<PathBuf>) -> bool {
+    let text = text.trim();
+    let is_file_url = text
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
+    // Text of several lines is content, not a path. It is a path after all if `..` removes
+    // the line break, as in `x\n/../.env`.
+    let is_content = !is_file_url
+        && text.contains('\n')
+        && !text.split(['/', '\\']).any(|part| part.trim() == "..");
+    if text.is_empty() || is_content {
+        return true;
+    }
+    if text.len() > MAX_NAMED_PATH_LEN {
+        return false;
+    }
+    if is_file_url {
+        // URL parsers drop these characters.
+        let rest = text[5..].replace(['\n', '\r', '\t'], "");
+        push_resolved_path(paths, &file_url_path(&rest), workspace_root);
+    } else {
+        push_resolved_path(paths, text, workspace_root);
+    }
+    paths.len() <= MAX_NAMED_PATHS
+}
+
+/// Path of a `file:` URL, given what follows the scheme.
+fn file_url_path(rest: &str) -> String {
+    let rest = percent_decode(rest);
+    let path = rest.trim_start_matches('/');
+    let bytes = path.as_bytes();
+    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    match rest.len() - path.len() {
+        _ if cfg!(windows) && has_drive => path.to_string(),
+        // No slash: relative. Two: a host follows.
+        0 | 2 => rest,
+        _ => format!("/{path}"),
+    }
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = (bytes[at] == b'%')
+            .then(|| text.get(at + 1..at + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        out.push(hex.unwrap_or(bytes[at]));
+        at += if hex.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether `path` names a share or device of Windows instead of a local drive.
+fn is_network_path(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    )
 }
 
 /// Matches a lowercase MCP tool name against one lowercase allowlist or denylist entry:

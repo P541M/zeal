@@ -2,9 +2,9 @@
 
 /// Maximum number of mentions returned by [`find_mentions`].
 ///
-/// The prompt limit is 20 mentions; stopping at 21 lets the caller detect and
-/// report when the limit was exceeded without scanning arbitrarily many tokens.
-const MAX_MENTIONS_RETURNED: usize = 21;
+/// Far above the limit of a prompt, because ordinary words such as `@param` look like a
+/// path here and only the caller can tell. It bounds the work for a long text.
+const MAX_MENTIONS_RETURNED: usize = 200;
 
 /// A parsed `@` mention reference from a user prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,8 +38,8 @@ pub struct Found {
 
 /// Finds mentions in text the user typed.
 ///
-/// Pure, keeps the order of first appearance, drops duplicates, and stops at 21
-/// items so the caller can report when the 20-mention limit is exceeded.
+/// Pure, keeps the order of first appearance, drops duplicates, and stops at 200
+/// items. The caller applies the limit of a prompt.
 #[must_use]
 pub fn find_mentions(text: &str, plugin_ids: &[&str]) -> Vec<Found> {
     let mut found = Vec::new();

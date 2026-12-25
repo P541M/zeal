@@ -951,3 +951,25 @@ async fn phase_2b3_types_round_trip() {
         assert_eq!(decoded, Some(env));
     }
 }
+
+/// Tool results of a server can be megabytes of text that someone else wrote.
+#[test]
+fn redaction_takes_linear_time_for_repeated_markers() {
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for marker in [
+            "-----BEGIN ",
+            "-----END ",
+            "bearer ",
+            "sk-",
+            "Bearer sk-ant-",
+        ] {
+            let text = marker.repeat(2_000_000 / marker.len());
+            let _ = zeal_protocol::redact_secrets(&text);
+        }
+        let _ = done.send(());
+    });
+    ended
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("redaction is too slow");
+}

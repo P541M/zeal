@@ -14,8 +14,8 @@ use tokio_util::sync::CancellationToken;
 use zeal_agents::{ExternalToolDef, ExternalToolOutput, ExternalToolSet, ExternalTools};
 use zeal_llm::SecretStore;
 use zeal_mcp::{
-    Limits, ManagerHooks, McpError, McpManager, McpPause, McpServerConfig, Origin, Resolver,
-    ServerSpec, ServerStatus, ToolInfo, ValueRef,
+    Limits, ManagerHooks, McpError, McpInUse, McpManager, McpPause, McpServerConfig, Origin,
+    Resolver, ServerSpec, ServerStatus, ToolInfo, ValueRef,
 };
 use zeal_plugins::{Override, PluginCatalog};
 use zeal_protocol::{
@@ -49,6 +49,7 @@ enum Problem {
     Failed,
     Slow,
     LeftOut,
+    Unusable,
 }
 
 /// One plugin call that is ready to run. The user's manifest fixed the tool and arguments.
@@ -162,6 +163,16 @@ impl Extensions {
             }
         }
 
+        for status in statuses.iter().filter(|status| status.left_out > 0) {
+            problems.push((
+                status.name.clone(),
+                Problem::Unusable,
+                format!(
+                    "{} tools were left out because their name or an annotation is not usable",
+                    status.left_out
+                ),
+            ));
+        }
         let (definitions, routes, left_out) = select_tools(&statuses);
         for (server, count) in left_out {
             problems.push((
@@ -177,6 +188,7 @@ impl Extensions {
         let set = (!definitions.is_empty()).then(|| {
             ExternalToolSet::new(Arc::new(TurnTools {
                 manager: self.manager.clone(),
+                _in_use: self.manager.keep_running(root),
                 root: root.to_path_buf(),
                 definitions,
                 routes,
@@ -600,6 +612,8 @@ fn select_tools(
 /// Tools of one turn. The definitions stay as they are, also if a server restarts.
 struct TurnTools {
     manager: McpManager,
+    /// The servers stay up for the whole turn.
+    _in_use: McpInUse,
     root: PathBuf,
     definitions: Vec<ExternalToolDef>,
     routes: Routes,

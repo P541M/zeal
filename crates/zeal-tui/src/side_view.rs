@@ -56,8 +56,8 @@ impl SideChatView {
         self.entries.clear();
     }
 
-    /// Records a new side chat question and opens the panel.
-    pub fn push_question(&mut self, seq: u64, content: String, fresh: bool) {
+    /// Records a side chat question. Opens the panel for a new one, not for one from the log.
+    pub fn push_question(&mut self, seq: u64, content: String, fresh: bool, replayed: bool) {
         if fresh {
             self.entries.clear();
         }
@@ -67,7 +67,7 @@ impl SideChatView {
             answer: None,
             promoted: false,
         });
-        self.open = true;
+        self.open |= !replayed;
         self.scroll_from_bottom.set(0);
     }
 
@@ -91,7 +91,6 @@ impl SideChatView {
                 answer: Some(result),
                 promoted: false,
             });
-            self.open = true;
         }
     }
 
@@ -113,7 +112,8 @@ impl SideChatView {
             return;
         }
 
-        let waiting = self.entries.iter().any(|e| e.answer.is_none());
+        // Only one question runs at a time. An older one without an answer was interrupted.
+        let waiting = self.entries.last().is_some_and(|e| e.answer.is_none());
         let title = if waiting {
             "Side Chat [thinking…] (/side: hide | /side add | /side stop)"
         } else {

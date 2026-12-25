@@ -951,7 +951,8 @@ impl TuiApp {
                 self.push_system(text);
             }
             ServerEvent::SideChatQuestion { content, fresh } => {
-                self.side_chat.push_question(envelope.seq, content, fresh);
+                self.side_chat
+                    .push_question(envelope.seq, content, fresh, self.replaying);
             }
             ServerEvent::SideChatAnswer {
                 question_seq,
@@ -3051,6 +3052,45 @@ mod tests {
             !closed_render.contains("isolated side answer"),
             "side answer must not appear in transcript:\n{closed_render}"
         );
+    }
+
+    #[test]
+    fn replayed_side_questions_do_not_open_the_panel() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        let ask = |seq: u64, content: &str| EventEnvelope {
+            session_id: "s1".to_string(),
+            seq,
+            event: ServerEvent::SideChatQuestion {
+                content: content.to_string(),
+                fresh: false,
+            },
+        };
+        // The first one never got an answer, for example after a crash.
+        app.apply_event(ask(10, "old question"));
+        app.apply_event(ask(11, "later question"));
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 12,
+            event: ServerEvent::SideChatAnswer {
+                question_seq: 11,
+                content: "later answer".to_string(),
+                error: None,
+            },
+        });
+        app.apply_event(live(ServerEvent::ReplayComplete {
+            session_id: "s1".to_string(),
+            last_seq: 12,
+        }));
+        assert!(!app.is_side_panel_open());
+
+        app.toggle_side_panel();
+        let rendered = render_to_string(&app, 100, 24);
+        assert!(rendered.contains("later answer"), "{rendered}");
+        assert!(!rendered.contains("thinking"), "{rendered}");
+
+        app.apply_event(ask(13, "new question"));
+        let rendered = render_to_string(&app, 100, 24);
+        assert!(rendered.contains("thinking"), "{rendered}");
     }
 
     #[test]
