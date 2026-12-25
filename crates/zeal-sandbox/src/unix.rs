@@ -64,13 +64,10 @@ fn canonicalize_policy_for_runtime(policy: &SandboxPolicy) -> SandboxPolicy {
         .filter(|p| p.exists())
         .map(|p| canon(p))
         .collect();
-    // A path that contains the workspace cannot be hidden without hiding the workspace.
-    let workspace = resolved.workspace_root.clone();
     resolved.denied_read_paths = resolved
         .denied_read_paths
         .iter()
         .map(|p| canon(p))
-        .filter(|p| !workspace.starts_with(p))
         .collect();
     resolved
 }

@@ -68,7 +68,7 @@ zeal gui --no-daemon --backend native
 
 ## Sandbox, Handoff & Rate Limits
 
-- **Sandbox:** every shell command and external agent runs as one process tree that ends with its turn, without `ZEAL_*` variables and with its own temporary directory. On Windows this also limits the number of processes and, if set, the memory, but it does **not** limit where a process can write. On macOS, and on Linux with `bwrap`, writes are limited to the workspace, the agents' own state, and `extra_writable_roots`. MCP and language servers are not covered yet. `zeal health` shows what your system enforces, and stricter settings that it cannot enforce make a turn fail instead of being ignored.
+- **Sandbox:** every shell command and external agent runs as one process tree that ends with its turn, without `ZEAL_*` variables and with its own temporary directory. On Windows this also limits the number of processes and, if set, the memory, but it does **not** limit where a process can write. On macOS, and on Linux with `bwrap`, writes are limited to the workspace, the state of the agent in use, package caches, and `extra_writable_roots`. MCP and language servers are not covered yet. `zeal health` shows what your system enforces, and stricter settings that it cannot enforce make a turn fail instead of being ignored.
 
   ```toml
   [sandbox]

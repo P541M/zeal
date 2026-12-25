@@ -3454,6 +3454,7 @@ async fn run_single_turn(
 
     let sandbox_policy = build_turn_sandbox_policy(
         &shared.sandbox,
+        backend_kind,
         &workspace_root,
         &shared.state_dir,
         sid_task,
@@ -4345,20 +4346,20 @@ fn acp_entry_to_config(name: &str, entry: &crate::config::AcpAgentEntry) -> AcpA
     }
 }
 
-/// Where the external agents and common toolchains keep their own state, below the home
-/// directory. Without write access to it the agents do not start.
-const AGENT_STATE_PATHS: &[&str] = &[
-    ".claude",
-    ".claude.json",
-    ".codex",
-    ".gemini",
-    ".config/opencode",
-    ".local/share/opencode",
-    ".cache",
-    ".npm",
-    ".cargo/registry",
-    ".cargo/git",
-];
+/// Where common toolchains keep their downloads, below the home directory.
+const TOOLCHAIN_CACHE_PATHS: &[&str] = &[".cache", ".npm", ".cargo/registry", ".cargo/git"];
+
+/// Where an external agent keeps its own state, below the home directory. Without write
+/// access to it the agent does not start. It also holds settings that run commands, so no
+/// other agent gets access.
+fn agent_state_paths(backend: BackendKind) -> &'static [&'static str] {
+    match backend {
+        BackendKind::Claude => &[".claude", ".claude.json"],
+        BackendKind::Codex => &[".codex"],
+        BackendKind::Acp => &[".gemini", ".config/opencode", ".local/share/opencode"],
+        _ => &[],
+    }
+}
 
 /// How long the temporary files of a session are kept after their last change.
 const SANDBOX_TEMP_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -4394,6 +4395,7 @@ fn remove_old_sandbox_temp_dirs(root: &Path, max_age: Duration) {
 
 fn build_turn_sandbox_policy(
     settings: &SandboxSettings,
+    backend: BackendKind,
     workspace_root: &Path,
     state_dir: &Path,
     session_id: &str,
@@ -4416,7 +4418,12 @@ fn build_turn_sandbox_policy(
     let temp_dir = sandbox_temp_root(state_dir).join(dir_name);
     let mut extra_writable_roots = settings.extra_writable_roots.clone();
     if let Some(home) = dirs::home_dir() {
-        extra_writable_roots.extend(AGENT_STATE_PATHS.iter().map(|rel| home.join(rel)));
+        extra_writable_roots.extend(
+            TOOLCHAIN_CACHE_PATHS
+                .iter()
+                .chain(agent_state_paths(backend))
+                .map(|rel| home.join(rel)),
+        );
     }
     SandboxPolicy {
         mode: settings.mode,
@@ -4483,6 +4490,32 @@ fn to_protocol_file_diff(file: WorkspaceFileDiff) -> FileDiff {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_can_only_write_to_its_own_state() {
+        let home = dirs::home_dir().expect("home");
+        let roots = |backend| {
+            build_turn_sandbox_policy(
+                &SandboxSettings::default(),
+                backend,
+                Path::new("ws"),
+                Path::new("state/zeal"),
+                "session",
+            )
+            .extra_writable_roots
+        };
+        let all = [".claude", ".codex", ".gemini"].map(|rel| home.join(rel));
+        for (backend, own) in [
+            (BackendKind::Native, None),
+            (BackendKind::Claude, Some(&all[0])),
+            (BackendKind::Codex, Some(&all[1])),
+            (BackendKind::Acp, Some(&all[2])),
+        ] {
+            let roots = roots(backend);
+            let writable: Vec<_> = all.iter().filter(|path| roots.contains(path)).collect();
+            assert_eq!(writable, own.into_iter().collect::<Vec<_>>());
+        }
+    }
 
     #[test]
     fn only_old_sandbox_temp_dirs_are_removed() {

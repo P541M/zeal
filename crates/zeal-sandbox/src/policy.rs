@@ -189,6 +189,17 @@ pub fn build_env(policy: &SandboxPolicy, base_env: Vec<(String, String)>) -> Vec
     env
 }
 
+/// Splits the denied paths into those that contain the workspace and the others. The first
+/// kind is hidden before the workspace is made visible again, the second kind after it.
+fn split_denied_paths(policy: &SandboxPolicy) -> (Vec<&Path>, Vec<&Path>) {
+    policy
+        .denied_read_paths
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|path| !path.as_os_str().is_empty())
+        .partition(|path| policy.workspace_root.starts_with(path))
+}
+
 /// Generates a macOS Seatbelt (`sandbox-exec -p`) profile scoping writes to the
 /// workspace (in `WorkspaceWrite` mode) plus temp/extra roots, denying configured
 /// secret read paths, and optionally denying network access.
@@ -225,14 +236,31 @@ pub fn build_seatbelt_profile(policy: &SandboxPolicy) -> String {
     write_rules.push("(literal \"/dev/ptmx\")".to_string());
     lines.push(format!("(allow file-write* {})", write_rules.join(" ")));
 
-    for denied in &policy.denied_read_paths {
-        if !denied.as_os_str().is_empty() {
-            lines.push(format!(
-                "(deny file-read* (subpath \"{}\"))",
-                escape_seatbelt_path(denied)
-            ));
+    // The last matching rule applies.
+    let deny_read = |path: &Path| {
+        format!(
+            "(deny file-read* (subpath \"{}\"))",
+            escape_seatbelt_path(path)
+        )
+    };
+    let (around_workspace, others) = split_denied_paths(policy);
+    if !around_workspace.is_empty() {
+        lines.extend(around_workspace.iter().map(|path| deny_read(path)));
+        lines.push(format!(
+            "(allow file-read* (subpath \"{}\"))",
+            escape_seatbelt_path(&policy.workspace_root)
+        ));
+        // Finding the workspace needs the attributes of the folders above it, not their content.
+        for parent in policy.workspace_root.ancestors().skip(1) {
+            if around_workspace.iter().any(|path| parent.starts_with(path)) {
+                lines.push(format!(
+                    "(allow file-read-metadata (literal \"{}\"))",
+                    escape_seatbelt_path(parent)
+                ));
+            }
         }
     }
+    lines.extend(others.into_iter().map(deny_read));
 
     if !policy.allow_network {
         lines.push("(deny network*)".to_string());
@@ -262,6 +290,10 @@ pub fn build_bwrap_args(policy: &SandboxPolicy, program: &str, args: &[String]) 
         "--proc".to_string(),
         "/proc".to_string(),
     ];
+
+    let (around_workspace, others) = split_denied_paths(policy);
+    let hide = |path: &Path| ["--tmpfs".to_string(), path.to_string_lossy().into_owned()];
+    out.extend(around_workspace.into_iter().flat_map(hide));
 
     if !policy.workspace_root.as_os_str().is_empty() {
         let ws = policy.workspace_root.to_string_lossy().into_owned();
@@ -293,12 +325,7 @@ pub fn build_bwrap_args(policy: &SandboxPolicy, program: &str, args: &[String]) 
         }
     }
 
-    for denied in &policy.denied_read_paths {
-        if !denied.as_os_str().is_empty() {
-            out.push("--tmpfs".to_string());
-            out.push(denied.to_string_lossy().into_owned());
-        }
-    }
+    out.extend(others.into_iter().flat_map(hide));
 
     if !policy.allow_network {
         out.push("--unshare-net".to_string());

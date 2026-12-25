@@ -145,6 +145,42 @@ fn build_env_scrubs_zeal_vars_and_isolates_temp_dir() {
 }
 
 #[test]
+fn a_denied_path_around_the_workspace_stays_hidden() {
+    let mut policy = SandboxPolicy::for_workspace(
+        SandboxMode::WorkspaceWrite,
+        PathBuf::from("/state/trees/one"),
+        PathBuf::from("/tmp/one"),
+    );
+    policy.denied_read_paths = vec![
+        PathBuf::from("/state/trees/one/secret"),
+        PathBuf::from("/state"),
+    ];
+
+    let bwrap = SandboxRunner::build_bwrap_args(&policy, "/bin/sh", &[]);
+    let at = |args: &[&str]| {
+        bwrap
+            .windows(args.len())
+            .position(|w| w == args)
+            .unwrap_or_else(|| panic!("{args:?} missing in {bwrap:?}"))
+    };
+    let workspace = at(&["--bind", "/state/trees/one", "/state/trees/one"]);
+    assert!(at(&["--tmpfs", "/state"]) < workspace);
+    assert!(workspace < at(&["--tmpfs", "/state/trees/one/secret"]));
+
+    let seatbelt = SandboxRunner::build_seatbelt_profile(&policy);
+    let at = |rule: &str| {
+        seatbelt
+            .find(rule)
+            .unwrap_or_else(|| panic!("{rule} missing in {seatbelt}"))
+    };
+    let workspace = at(r#"(allow file-read* (subpath "/state/trees/one"))"#);
+    assert!(at(r#"(deny file-read* (subpath "/state"))"#) < workspace);
+    assert!(workspace < at(r#"(deny file-read* (subpath "/state/trees/one/secret"))"#));
+    assert!(seatbelt.contains(r#"(allow file-read-metadata (literal "/state"))"#));
+    assert!(!seatbelt.contains(r#"(allow file-read-metadata (literal "/"))"#));
+}
+
+#[test]
 fn seatbelt_and_bwrap_generators_scope_writes_and_deny_secret_paths() {
     let ws = PathBuf::from("/work/repo");
     let tmp = PathBuf::from("/work/tmp");
