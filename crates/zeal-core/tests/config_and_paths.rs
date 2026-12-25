@@ -513,3 +513,40 @@ fn syntax_and_type_errors_do_not_quote_the_configuration() {
         assert!(err.to_string().contains("line 3"), "{err}");
     }
 }
+
+#[test]
+fn mcp_denylist_entries_that_can_never_match_are_errors() {
+    let tmp = TempDir::new().expect("tempdir");
+    let path = tmp.path().join("config.toml");
+    for entry in [
+        "mcp__docs",
+        "docs__delete",
+        "mcp__*__delete",
+        "mcp__docs__a*b",
+        "",
+    ] {
+        fs::write(
+            &path,
+            format!("[permissions]\nmcp_denylist = [\"{entry}\"]\n"),
+        )
+        .expect("write");
+        let err = ZealConfig::load_or_default(&path)
+            .expect_err(entry)
+            .to_string();
+        assert!(err.contains("mcp_denylist"), "{err}");
+    }
+    for entry in [
+        "mcp__*",
+        "mcp__docs*",
+        "mcp__docs__*",
+        "mcp__docs__del*",
+        "MCP__docs__delete",
+    ] {
+        fs::write(
+            &path,
+            format!("[permissions]\nmcp_denylist = [\"{entry}\"]\n"),
+        )
+        .expect("write");
+        ZealConfig::load_or_default(&path).expect(entry);
+    }
+}

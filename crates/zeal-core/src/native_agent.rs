@@ -1256,12 +1256,10 @@ async fn run_tool_dispatch(
                     false,
                 );
             };
-            spawn_tool_blocking(move || match project_ctx.load_skill_body(&name) {
-                Ok(Some(body)) => (body, false),
-                Ok(None) => (format!("skill '{name}' not found"), true),
-                Err(e) => (e.to_string(), true),
-            })
-            .await
+            match project_ctx.load_skill_body(&name) {
+                Some(body) => (body.to_string(), false),
+                None => (format!("skill '{name}' not found"), true),
+            }
         }
         "run_shell" => match serde_json::from_value::<RunShellArgs>(input_owned) {
             Ok(args) => {

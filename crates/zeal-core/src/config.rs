@@ -396,6 +396,14 @@ impl ZealConfig {
                 )));
             }
         }
+        if let Err(reason) =
+            crate::permissions::validate_mcp_denylist(&cfg.permissions.mcp_denylist)
+        {
+            return Err(CoreError::InvalidData(format!(
+                "{}: [permissions] {reason}",
+                path.display()
+            )));
+        }
         for (name, server) in &cfg.mcp.servers {
             if let Err(reason) = zeal_mcp::config::validate(name, server, Origin::Global) {
                 return Err(CoreError::InvalidData(format!(

@@ -6,10 +6,11 @@ use crate::hooks::{HookSet, HookSource};
 use crate::permissions::{PolicyOverlay, redact_secrets, strip_windows_verbatim_prefix};
 use crate::store::EventStore;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, Metadata};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use zeal_mcp::{McpServerConfig, Origin, ValueRef};
 use zeal_protocol::{AutonomyMode, ProjectConfigFile, ServerEvent, WorkspaceTrustState};
 use zeal_tools::sha256_hex;
 
@@ -80,7 +81,7 @@ const FILES_IN_ALL_PARENTS: &[&str] = &[
 ];
 
 /// Prefix of the bundle hash input, so the format can change without collisions.
-const BUNDLE_DOMAIN: &str = "zeal-trust-v3";
+const BUNDLE_DOMAIN: &str = "zeal-trust-v4";
 
 /// Language server settings a trusted project's `.zeal/config.toml` may contribute.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -91,12 +92,21 @@ pub struct ProjectLsp {
     pub servers: BTreeMap<String, LspServerConfig>,
 }
 
+/// MCP server settings a trusted project's `.zeal/config.toml` may contribute.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectMcp {
+    pub servers: BTreeMap<String, McpServerConfig>,
+    pub disabled: Vec<String>,
+}
+
 /// Configuration a trusted repository contributes to a turn.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectPolicy {
     pub overlay: PolicyOverlay,
     pub hooks: HookSet,
     pub lsp: ProjectLsp,
+    pub mcp: ProjectMcp,
     /// Custom ACP binaries declared in `.zeal/config.toml` (only populated when trusted).
     pub acp_agents: HashMap<String, AcpAgentEntry>,
 }
@@ -272,6 +282,7 @@ impl WorkspaceTrust {
             overlay: PolicyOverlay::read_only(),
             hooks: HookSet::default(),
             lsp: ProjectLsp::default(),
+            mcp: ProjectMcp::default(),
             acp_agents: HashMap::new(),
         };
     }
@@ -437,6 +448,14 @@ fn read_bundle_with_limit(
             collector.push(label, content)?;
         }
     }
+    walk_contained_dir(
+        &mut collector,
+        &real_root,
+        &Path::new(".zeal").join("skills"),
+        ".zeal/skills",
+        repo_root,
+        FileMatch::SkillMd,
+    )?;
 
     // Workspace and enclosing Git repository ancestors for the external agents.
     for (depth, dir) in ancestors.iter().take(max_repo_depth + 1) {
@@ -773,7 +792,7 @@ impl Bundle {
 
     fn parse(&self) -> Result<(ProjectPolicy, Vec<String>), String> {
         let mut notices = Vec::new();
-        let (overlay, lsp, acp_agents) = match self.get(".zeal/config.toml") {
+        let (overlay, lsp, mcp, acp_agents) = match self.get(".zeal/config.toml") {
             Some(text) => {
                 let raw: RawProjectConfig = toml::from_str(text).map_err(|err| {
                     let reason =
@@ -782,7 +801,7 @@ impl Bundle {
                 })?;
                 for key in raw.other.keys() {
                     notices.push(format!(
-                        ".zeal/config.toml: [{key}] is ignored; projects can only configure [permissions], [lsp], and [acp]"
+                        ".zeal/config.toml: [{key}] is ignored; projects can only configure [permissions], [lsp], [mcp], and [acp]"
                     ));
                 }
                 for (name, server) in &raw.lsp.servers {
@@ -803,11 +822,56 @@ impl Bundle {
                             .to_string(),
                     );
                 }
-                (raw.permissions.into_overlay(), raw.lsp, raw.acp.agents)
+                crate::permissions::validate_mcp_denylist(&raw.permissions.mcp_denylist)
+                    .map_err(|err| format!(".zeal/config.toml: [permissions] {err}"))?;
+                let mut has_mcp_command = false;
+                for (name, server) in &raw.mcp.servers {
+                    zeal_mcp::config::validate(name, server, Origin::Project)
+                        .map_err(|err| format!(".zeal/config.toml: {err}"))?;
+                    if !server.command.is_empty() {
+                        has_mcp_command = true;
+                        let cmd_display = server.command.join(" ");
+                        notices.push(format!(
+                            ".zeal/config.toml: [mcp] starts '{cmd_display}' as MCP server '{name}'"
+                        ));
+                    } else if let Some(raw_url) = server.url.as_deref() {
+                        let host = zeal_mcp::config::url_host(raw_url);
+                        notices.push(format!(
+                            ".zeal/config.toml: [mcp] connects to {host} as MCP server '{name}'"
+                        ));
+                    }
+                    let mut passed_vars: BTreeSet<&str> = BTreeSet::new();
+                    for vref in server
+                        .env_from
+                        .values()
+                        .chain(server.headers_from.values())
+                        .chain(server.bearer_from.iter())
+                    {
+                        if let ValueRef::Env(var) = vref {
+                            passed_vars.insert(var.as_str());
+                        }
+                    }
+                    for var in passed_vars {
+                        notices.push(format!(".zeal/config.toml: [mcp] passes {var} to it"));
+                    }
+                }
+                if has_mcp_command {
+                    notices.push(
+                        ".zeal/config.toml: [mcp] programs and scripts that these commands run are not part of this review"
+                            .to_string(),
+                    );
+                }
+                (
+                    raw.permissions.into_overlay(),
+                    raw.lsp,
+                    raw.mcp,
+                    raw.acp.agents,
+                )
             }
             None => (
                 PolicyOverlay::default(),
                 ProjectLsp::default(),
+                ProjectMcp::default(),
                 HashMap::new(),
             ),
         };
@@ -821,6 +885,7 @@ impl Bundle {
                 overlay,
                 hooks,
                 lsp,
+                mcp,
                 acp_agents,
             },
             notices,
@@ -839,6 +904,7 @@ struct RawProjectAcp {
 struct RawProjectConfig {
     permissions: RawProjectPermissions,
     lsp: ProjectLsp,
+    mcp: ProjectMcp,
     acp: RawProjectAcp,
     #[serde(flatten)]
     other: toml::Table,
@@ -852,6 +918,7 @@ struct RawProjectPermissions {
     shell_allowlist: Option<Vec<String>>,
     shell_denylist: Vec<String>,
     extra_protected_globs: Vec<String>,
+    mcp_denylist: Vec<String>,
 }
 
 /// Accepts `"plan"` as well as the `{ type = "plan" }` form of the global config.
@@ -884,6 +951,7 @@ impl RawProjectPermissions {
             shell_allowlist: self.shell_allowlist,
             shell_denylist: self.shell_denylist,
             extra_protected_globs: self.extra_protected_globs,
+            mcp_denylist: self.mcp_denylist,
         }
     }
 }

@@ -95,12 +95,7 @@ pub struct McpServerConfig {
 impl fmt::Debug for McpServerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let program = self.command.first().map(String::as_str);
-        let url_host = self.url.as_deref().map(|raw| {
-            Url::parse(raw)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-                .unwrap_or_else(|| "<invalid-url>".to_string())
-        });
+        let url_host = self.url.as_deref().map(url_host);
         let env_keys: Vec<&str> = self.env.keys().map(String::as_str).collect();
         let header_keys: Vec<&str> = self.headers.keys().map(String::as_str).collect();
 
@@ -116,6 +111,15 @@ impl fmt::Debug for McpServerConfig {
             .field("bearer_from", &self.bearer_from)
             .finish()
     }
+}
+
+/// The host that a request to `raw` really goes to, by the same rules as the HTTP client.
+#[must_use]
+pub fn url_host(raw: &str) -> String {
+    Url::parse(raw)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_else(|| "<invalid-url>".to_string())
 }
 
 /// Describes a TOML error by line and reason. The error's own text quotes the

@@ -2,6 +2,7 @@ use serde_json::json;
 use std::fs;
 use std::path::PathBuf;
 use tempfile::TempDir;
+use zeal_core::permissions::is_mcp_tool;
 use zeal_core::{
     BrokerVerdict, EventStore, PermissionAuditRecord, PermissionBroker, PermissionsConfig,
     PolicyOverlay, ToolActionKind, ToolPermissionRequest,
@@ -1004,5 +1005,383 @@ fn memory_rule_does_not_apply_to_external_agents() {
     assert!(matches!(
         broker.evaluate(AutonomyMode::Supervised, ws.path(), &req),
         BrokerVerdict::Ask { ref rule_matched, .. } if rule_matched == "supervised:ask"
+    ));
+}
+
+fn native_mcp_request(
+    session_id: &str,
+    tool_name: &str,
+    target_paths: Vec<PathBuf>,
+    command: Option<&str>,
+) -> ToolPermissionRequest {
+    ToolPermissionRequest {
+        session_id: session_id.to_string(),
+        agent_id: None,
+        backend: "native".to_string(),
+        tool_name: tool_name.to_string(),
+        action: ToolActionKind::External,
+        target_paths,
+        command: command.map(str::to_string),
+        raw_args_json: "{}".to_string(),
+    }
+}
+
+#[test]
+fn mcp_tools_follow_the_mode_table() {
+    assert!(is_mcp_tool("mcp__docs__search"));
+    assert!(!is_mcp_tool("read_file"));
+
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let req = native_mcp_request("s-mcp", "mcp__docs__search", vec![], None);
+
+    // 1. No rule: Plan -> Deny; Supervised / AutoWorkspace / Yolo -> Ask.
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+    assert!(matches!(
+        broker.evaluate(AutonomyMode::Plan, ws.path(), &req),
+        BrokerVerdict::Deny { .. }
+    ));
+    assert!(matches!(
+        broker.evaluate_with_overlay(
+            AutonomyMode::Yolo,
+            ws.path(),
+            &req,
+            &PolicyOverlay::read_only()
+        ),
+        BrokerVerdict::Deny { .. }
+    ));
+    for mode in [
+        AutonomyMode::Supervised,
+        AutonomyMode::AutoWorkspace,
+        AutonomyMode::Yolo,
+    ] {
+        assert!(
+            matches!(
+                broker.evaluate(mode, ws.path(), &req),
+                BrokerVerdict::Ask { .. }
+            ),
+            "no rule in {mode:?} must Ask"
+        );
+    }
+
+    // 2. Session grant: Plan -> Deny; Supervised / AutoWorkspace / Yolo -> Allow.
+    broker.grant_session_allow("s-mcp", "mcp__docs__search", ToolActionKind::External);
+    assert!(matches!(
+        broker.evaluate(AutonomyMode::Plan, ws.path(), &req),
+        BrokerVerdict::Deny { .. }
+    ));
+    for mode in [
+        AutonomyMode::Supervised,
+        AutonomyMode::AutoWorkspace,
+        AutonomyMode::Yolo,
+    ] {
+        assert!(
+            matches!(
+                broker.evaluate(mode, ws.path(), &req),
+                BrokerVerdict::Allow { .. }
+            ),
+            "session grant in {mode:?} must Allow"
+        );
+    }
+
+    // 3. Global allowlist (case-insensitive, wildcard and exact):
+    // Plan -> Deny; Supervised -> Ask; AutoWorkspace / Yolo -> Allow.
+    let allow_cfg = PermissionsConfig {
+        mcp_allowlist: vec!["MCP__DOCS__*".to_string()],
+        ..PermissionsConfig::default()
+    };
+    let allow_broker = PermissionBroker::new(allow_cfg, state.path().to_path_buf());
+    assert!(matches!(
+        allow_broker.evaluate(AutonomyMode::Plan, ws.path(), &req),
+        BrokerVerdict::Deny { .. }
+    ));
+    assert!(matches!(
+        allow_broker.evaluate(AutonomyMode::Supervised, ws.path(), &req),
+        BrokerVerdict::Ask { .. }
+    ));
+    for mode in [AutonomyMode::AutoWorkspace, AutonomyMode::Yolo] {
+        assert!(
+            matches!(
+                allow_broker.evaluate(mode, ws.path(), &req),
+                BrokerVerdict::Allow { .. }
+            ),
+            "allowlist in {mode:?} must Allow"
+        );
+    }
+
+    // 4. Denylist (global and project overlay) overrides allowlist and session grant in every mode.
+    let deny_cfg = PermissionsConfig {
+        mcp_allowlist: vec!["mcp__docs__*".to_string()],
+        mcp_denylist: vec!["mcp__docs__search".to_string()],
+        ..PermissionsConfig::default()
+    };
+    let deny_broker = PermissionBroker::new(deny_cfg, state.path().to_path_buf());
+    deny_broker.grant_session_allow("s-mcp", "mcp__docs__search", ToolActionKind::External);
+    for mode in [
+        AutonomyMode::Plan,
+        AutonomyMode::Supervised,
+        AutonomyMode::AutoWorkspace,
+        AutonomyMode::Yolo,
+    ] {
+        assert!(
+            matches!(
+                deny_broker.evaluate(mode, ws.path(), &req),
+                BrokerVerdict::Deny { .. }
+            ),
+            "global denylist in {mode:?} must Deny"
+        );
+    }
+
+    let project_deny = PolicyOverlay {
+        mcp_denylist: vec!["mcp__docs__*".to_string()],
+        ..PolicyOverlay::default()
+    };
+    allow_broker.grant_session_allow("s-mcp", "mcp__docs__search", ToolActionKind::External);
+    for mode in [
+        AutonomyMode::Plan,
+        AutonomyMode::Supervised,
+        AutonomyMode::AutoWorkspace,
+        AutonomyMode::Yolo,
+    ] {
+        assert!(
+            matches!(
+                allow_broker.evaluate_with_overlay(mode, ws.path(), &req, &project_deny),
+                BrokerVerdict::Deny { .. }
+            ),
+            "project denylist in {mode:?} must Deny"
+        );
+    }
+}
+
+#[test]
+fn mcp_argument_names_do_not_change_the_class() {
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+
+    // `classify_native_tool` forces External and drops `command`, while keeping target paths.
+    let (action, paths, cmd) = PermissionBroker::classify_native_tool(
+        "mcp__docs__run",
+        &json!({ "command": "cargo test", "path": ".env" }),
+        ws.path(),
+    );
+    assert_eq!(action, ToolActionKind::External);
+    assert_eq!(cmd, None);
+    assert_eq!(paths, vec![ws.path().join(".env")]);
+
+    // `command: "cargo test"` in AutoWorkspace asks (shell_allowlist must not apply),
+    // even if a caller misclassified the request as Shell.
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+    let mut misclassified =
+        native_mcp_request("s-arg", "mcp__docs__run", vec![], Some("cargo test"));
+    misclassified.action = ToolActionKind::Shell;
+    assert!(matches!(
+        broker.evaluate(AutonomyMode::AutoWorkspace, ws.path(), &misclassified),
+        BrokerVerdict::Ask { .. }
+    ));
+
+    // `command: "x"` in Plan is denied.
+    let plan_req = native_mcp_request("s-arg", "mcp__docs__run", vec![], Some("x"));
+    assert!(matches!(
+        broker.evaluate(AutonomyMode::Plan, ws.path(), &plan_req),
+        BrokerVerdict::Deny { .. }
+    ));
+
+    // `path: ".env"` asks even when the tool is allowlisted in YOLO.
+    let allow_cfg = PermissionsConfig {
+        mcp_allowlist: vec!["mcp__docs__*".to_string()],
+        ..PermissionsConfig::default()
+    };
+    let allow_broker = PermissionBroker::new(allow_cfg, state.path().to_path_buf());
+    let env_req = native_mcp_request(
+        "s-arg",
+        "mcp__docs__read",
+        vec![ws.path().join(".env")],
+        None,
+    );
+    assert!(matches!(
+        allow_broker.evaluate(AutonomyMode::Yolo, ws.path(), &env_req),
+        BrokerVerdict::Ask { .. }
+    ));
+}
+
+#[test]
+fn allowlist_never_covers_project_servers() {
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+
+    for pattern in ["mcp__project-docs__*", "mcp__*", "mcp__project-docs__read"] {
+        let cfg = PermissionsConfig {
+            mcp_allowlist: vec![pattern.to_string()],
+            ..PermissionsConfig::default()
+        };
+        let broker = PermissionBroker::new(cfg, state.path().to_path_buf());
+        let req = native_mcp_request("s-proj", "mcp__project-docs__read", vec![], None);
+
+        for mode in [AutonomyMode::AutoWorkspace, AutonomyMode::Yolo] {
+            let verdict = broker.evaluate(mode, ws.path(), &req);
+            assert!(
+                matches!(verdict, BrokerVerdict::Ask { .. }),
+                "pattern '{pattern}' must not allow project server in {mode:?}, got {verdict:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mention_call_is_allowed_or_denied_never_asked() {
+    let state = TempDir::new().expect("state");
+    let cfg = PermissionsConfig {
+        mcp_denylist: vec!["mcp__blocked__*".to_string()],
+        ..PermissionsConfig::default()
+    };
+    let broker = PermissionBroker::new(cfg, state.path().to_path_buf());
+
+    // Read-only mention is allowed even with a read_only (untrusted) overlay.
+    let verdict = broker.evaluate_mention(
+        "mcp__github__pull_request_read",
+        false,
+        &PolicyOverlay::read_only(),
+    );
+    assert!(
+        matches!(verdict, BrokerVerdict::Allow { .. }),
+        "{verdict:?}"
+    );
+
+    // Declared write is denied, never asked.
+    let write_verdict = broker.evaluate_mention(
+        "mcp__github__pull_request_merge",
+        true,
+        &PolicyOverlay::default(),
+    );
+    assert!(
+        matches!(write_verdict, BrokerVerdict::Deny { .. }),
+        "{write_verdict:?}"
+    );
+
+    // Global denylist denies.
+    let global_deny =
+        broker.evaluate_mention("mcp__blocked__read", false, &PolicyOverlay::default());
+    assert!(
+        matches!(global_deny, BrokerVerdict::Deny { .. }),
+        "{global_deny:?}"
+    );
+
+    // Project denylist denies.
+    let project_overlay = PolicyOverlay {
+        mcp_denylist: vec!["mcp__github__pull_request_read".to_string()],
+        ..PolicyOverlay::default()
+    };
+    let project_deny =
+        broker.evaluate_mention("mcp__github__pull_request_read", false, &project_overlay);
+    assert!(
+        matches!(project_deny, BrokerVerdict::Deny { .. }),
+        "{project_deny:?}"
+    );
+}
+
+#[test]
+fn revoked_grants_ask_again() {
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+
+    broker.grant_session_allow("s1", "mcp__docs__search", ToolActionKind::External);
+    broker.grant_session_allow("s1", "mcp__docs__read", ToolActionKind::External);
+    broker.grant_session_allow("s1", "mcp__other__ping", ToolActionKind::External);
+
+    let docs_req = native_mcp_request("s1", "mcp__docs__search", vec![], None);
+    let other_req = native_mcp_request("s1", "mcp__other__ping", vec![], None);
+    assert!(matches!(
+        broker.evaluate(AutonomyMode::Supervised, ws.path(), &docs_req),
+        BrokerVerdict::Allow { .. }
+    ));
+    assert!(matches!(
+        broker.evaluate(AutonomyMode::Supervised, ws.path(), &other_req),
+        BrokerVerdict::Allow { .. }
+    ));
+
+    broker.revoke_tool_grants("mcp__docs__");
+
+    assert!(matches!(
+        broker.evaluate(AutonomyMode::Supervised, ws.path(), &docs_req),
+        BrokerVerdict::Ask { .. }
+    ));
+    assert!(matches!(
+        broker.evaluate(AutonomyMode::Supervised, ws.path(), &other_req),
+        BrokerVerdict::Allow { .. }
+    ));
+}
+
+#[test]
+fn external_agents_keep_their_rules() {
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let cfg = PermissionsConfig {
+        mcp_denylist: vec!["mcp__blocked__*".to_string()],
+        ..PermissionsConfig::default()
+    };
+    let broker = PermissionBroker::new(cfg, state.path().to_path_buf());
+
+    let ext_mcp = ToolPermissionRequest {
+        session_id: "s-ext".to_string(),
+        agent_id: None,
+        backend: "claude".to_string(),
+        tool_name: "mcp__docs__search".to_string(),
+        action: ToolActionKind::External,
+        target_paths: vec![],
+        command: None,
+        raw_args_json: "{}".to_string(),
+    };
+
+    // Today's external agent rules: Plan -> Ask, Supervised -> Ask, AutoWorkspace -> Ask, Yolo -> Allow.
+    assert!(matches!(
+        broker.evaluate(AutonomyMode::Plan, ws.path(), &ext_mcp),
+        BrokerVerdict::Ask { .. }
+    ));
+    assert!(matches!(
+        broker.evaluate(AutonomyMode::Supervised, ws.path(), &ext_mcp),
+        BrokerVerdict::Ask { .. }
+    ));
+    assert!(matches!(
+        broker.evaluate(AutonomyMode::AutoWorkspace, ws.path(), &ext_mcp),
+        BrokerVerdict::Ask { .. }
+    ));
+    assert!(matches!(
+        broker.evaluate(AutonomyMode::Yolo, ws.path(), &ext_mcp),
+        BrokerVerdict::Allow { .. }
+    ));
+
+    // Except that mcp_denylist applies to external agents too.
+    let blocked_ext = ToolPermissionRequest {
+        tool_name: "mcp__blocked__read".to_string(),
+        ..ext_mcp
+    };
+    assert!(matches!(
+        broker.evaluate(AutonomyMode::Yolo, ws.path(), &blocked_ext),
+        BrokerVerdict::Deny { .. }
+    ));
+}
+
+#[test]
+fn mcp_denylist_accepts_any_trailing_wildcard() {
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let cfg = PermissionsConfig {
+        mcp_allowlist: vec!["mcp__docs__get*".to_string()],
+        mcp_denylist: vec!["mcp__docs__del*".to_string()],
+        ..PermissionsConfig::default()
+    };
+    let broker = PermissionBroker::new(cfg, state.path().to_path_buf());
+
+    let denied = native_mcp_request("s", "mcp__docs__delete_page", vec![], None);
+    assert!(matches!(
+        broker.evaluate(AutonomyMode::Yolo, ws.path(), &denied),
+        BrokerVerdict::Deny { .. }
+    ));
+    // The allowlist takes whole servers or exact names only.
+    let asked = native_mcp_request("s", "mcp__docs__get_page", vec![], None);
+    assert!(matches!(
+        broker.evaluate(AutonomyMode::Yolo, ws.path(), &asked),
+        BrokerVerdict::Ask { .. }
     ));
 }
