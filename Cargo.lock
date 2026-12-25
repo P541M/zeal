@@ -7869,7 +7869,10 @@ version = "0.1.0"
 dependencies = [
  "dirs 6.0.0",
  "futures-util",
+ "ignore",
+ "libc",
  "notify-rust",
+ "portable-pty",
  "rand 0.8.8",
  "rusqlite",
  "serde",

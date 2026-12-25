@@ -210,6 +210,7 @@ async fn handle_connection(
     // Subscribe to live broadcast before processing any commands so
     // subscribe-before-replay deduplication has zero gap.
     let mut broadcast_rx = engine.subscribe_broadcast();
+    let mut terminal_rx = engine.subscribe_terminal_events();
 
     // Dedicated cancel-safe reader task so `tokio::select!` never drops
     // `read_frame` mid-frame.
@@ -440,6 +441,24 @@ async fn handle_connection(
                     Err(broadcast::error::RecvError::Closed) => {
                         break;
                     }
+                }
+            }
+
+            term_res = terminal_rx.recv(), if allow_privileged => {
+                match term_res {
+                    Ok(envelope) => {
+                        if subscriptions.contains_key(&envelope.session_id)
+                            && write_frame(&mut writer, &envelope).await.is_err()
+                        {
+                            reader_task.abort();
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Dropping old terminal chunks on a slow client never loses
+                        // persisted session events.
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {}
                 }
             }
         }

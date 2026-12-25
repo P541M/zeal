@@ -96,29 +96,29 @@ git commit -m "feat(protocol): bump protocol to v11 with workspace file viewer a
   - `pub struct TerminalManager`: `start(session_id, cwd, cols, rows, on_output, on_exit, on_spawn)`, `write_input(session_id, data)`, `resize(session_id, cols, rows)`, `close(session_id)` (RAII cleanup on drop killing all active PTY process trees!)
   - `CoreEngine` handling of `ListWorkspaceFiles`, `ReadWorkspaceFile`, `StartTerminal`, `RunTerminalInput`, `ResizeTerminal`, `CloseTerminal`
 
-- [ ] **Step 1: Write failing file-guard & interactive PTY tests**
+- [x] **Step 1: Write failing file-guard & interactive PTY tests**
 
 In `crates/zeal-core/tests/workspace_files_and_terminal.rs`, write tests:
 - `workspace_file_browser_lists_non_secret_files_and_blocks_env_and_traversal`: creates `src/main.rs`, `.env.local`, and `../outside.txt`; asserts `ListWorkspaceFiles` omits `.env.local`, `ReadWorkspaceFile("src/main.rs")` succeeds, and `ReadWorkspaceFile(".env.local")` / `ReadWorkspaceFile("../outside.txt")` are rejected!
 - `interactive_terminal_starts_scrubs_zeal_env_runs_command_and_closes_cleanly`: starts a terminal session via `CoreEngine`, writes an echo command + env check via `RunTerminalInput`, asserts `TerminalOutput` receives output and zero `ZEAL_*` vars leak, resizes, and closes cleanly emitting `TerminalExited`.
 - `unprivileged_caller_rejected_on_terminal_commands`: asserts `allow_privileged == false` returns `CommandOutcome::Rejected` for `StartTerminal` and `RunTerminalInput`.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-core --test workspace_files_and_terminal`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `terminal.rs` and wire into `CoreEngine` / `DaemonServer`**
+- [x] **Step 3: Implement `terminal.rs` and wire into `CoreEngine` / `DaemonServer`**
 
 - Invoke `ChildPidCallback` immediately after spawning the PTY child so `zeal-daemon` registers it in `ChildPidRegistry`.
 - `TerminalOutput` / `TerminalExited` are ephemeral live stream events (broadcast without bloating SQLite `events` table on every keystroke!).
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add Cargo.toml Cargo.lock crates/zeal-core crates/zeal-daemon

@@ -19,7 +19,8 @@ use crate::memory::NewMemory;
 use crate::native_agent::NativeAgentBackend;
 use crate::orchestrator::Orchestrator;
 use crate::permissions::{
-    BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest, redact_secrets,
+    BrokerVerdict, PermissionBroker, PolicyOverlay, ToolActionKind, ToolPermissionRequest,
+    canonicalize_with_ancestors, redact_secrets,
 };
 use crate::pins;
 use crate::queue::{EnqueueTaskRequest, NoopNotifier, Notifier, QueueDeps, TaskQueueScheduler};
@@ -29,6 +30,7 @@ use crate::store::{
     CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,
     WorktreeRecord, now_unix_secs,
 };
+use crate::terminal::{StartTerminalOutcome, TERMINAL_BROADCAST_CAPACITY, TerminalManager};
 use crate::trust::{ProjectPolicy, WorkspaceTrust};
 use crate::usage::{LedgerEntry, TurnUsage};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -51,8 +53,8 @@ use zeal_mcp::{Limits, ManagerHooks};
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckpointKind, ClientCommand, DiffHunk, DiffLine, DiffLineKind,
     EventEnvelope, FileDiff, FileDiffStatus, HookStage, MemoryChange, MemoryProvenance,
-    PermissionDecision, PermissionScope, ServerEvent, SessionSummary, WorkspaceRef,
-    WorkspaceTrustState, WorktreeStatus,
+    PermissionDecision, PermissionScope, ServerEvent, SessionSummary, WorkspaceFileEntry,
+    WorkspaceRef, WorkspaceTrustState, WorktreeStatus,
 };
 use zeal_sandbox::SandboxPolicy;
 use zeal_tools::lsp::{LspManager, LspStatus, ProcessHooks};
@@ -1042,6 +1044,8 @@ pub struct CoreEngine {
     bridge_url: Arc<tokio::sync::OnceCell<String>>,
     bridge_cancel: CancellationToken,
     queue: Arc<TaskQueueScheduler>,
+    terminal_tx: broadcast::Sender<EventEnvelope>,
+    terminals: Arc<TerminalManager>,
 }
 
 impl CoreEngine {
@@ -1089,6 +1093,8 @@ impl CoreEngine {
         default_backend: BackendKind,
     ) -> Self {
         let (tx, _rx) = broadcast::channel(BROADCAST_CAPACITY);
+        let (terminal_tx, _terminal_rx) = broadcast::channel(TERMINAL_BROADCAST_CAPACITY);
+        let terminals = Arc::new(TerminalManager::new(terminal_tx.clone()));
         let broker = Arc::new(PermissionBroker::new(
             config.permissions.clone(),
             state_dir.clone(),
@@ -1171,6 +1177,8 @@ impl CoreEngine {
             bridge_url,
             bridge_cancel: CancellationToken::new(),
             queue,
+            terminal_tx,
+            terminals,
         }
     }
 
@@ -1286,9 +1294,10 @@ impl CoreEngine {
         self.queue.list().await
     }
 
-    /// Cancels side questions, background tasks, the Internal MCP Bridge, and all MCP servers.
+    /// Cancels side questions, background tasks, terminals, the Internal MCP Bridge, and all MCP servers.
     /// Call this before the process ends.
     pub async fn shutdown(&self) {
+        self.terminals.close_all();
         self.orchestrator.cancel_all();
         self.queue.shutdown().await;
         self.bridge_cancel.cancel();
@@ -1333,6 +1342,15 @@ impl CoreEngine {
     #[must_use]
     pub fn subscribe_broadcast(&self) -> broadcast::Receiver<EventEnvelope> {
         self.tx.subscribe()
+    }
+
+    /// Subscribes to live ephemeral terminal events (`TerminalOutput` / `TerminalExited`).
+    ///
+    /// Kept on a separate bounded channel so heavy terminal output never evicts
+    /// persisted session events from [`Self::subscribe_broadcast`].
+    #[must_use]
+    pub fn subscribe_terminal_events(&self) -> broadcast::Receiver<EventEnvelope> {
+        self.terminal_tx.subscribe()
     }
 
     /// Queries persisted events for `session_id` with `seq > last_seen_seq`.
@@ -2576,17 +2594,176 @@ impl CoreEngine {
                 }))
             }
 
-            ClientCommand::ListWorkspaceFiles { .. }
-            | ClientCommand::ReadWorkspaceFile { .. }
-            | ClientCommand::StartTerminal { .. }
-            | ClientCommand::RunTerminalInput { .. }
-            | ClientCommand::ResizeTerminal { .. }
-            | ClientCommand::CloseTerminal { .. } => Ok(CommandOutcome::Rejected {
-                reason:
-                    "workspace file viewer and interactive terminal commands are not available yet"
-                        .to_string(),
-            }),
+            ClientCommand::ListWorkspaceFiles { session_id, path } => {
+                let store = Arc::clone(&self.store);
+                let broker = Arc::clone(&self.broker);
+                let sid = session_id.clone();
+                let req_path = path.clone();
+                let result = blocking(move || {
+                    let session = store.get_session(&sid)?;
+                    let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
+                    let latest_globs =
+                        store.latest_workspace_protected_globs(&session.workspace_root)?;
+                    let globs = workspace_globs(&broker, &trust, latest_globs);
+                    Ok(list_workspace_directory(
+                        Path::new(&session.workspace_root),
+                        req_path.as_deref(),
+                        &broker,
+                        &trust.policy.overlay,
+                        &globs,
+                    ))
+                })
+                .await?;
+                match result {
+                    Ok((norm_path, entries)) => {
+                        Ok(CommandOutcome::Direct(ServerEvent::WorkspaceFileList {
+                            session_id,
+                            path: norm_path,
+                            entries,
+                        }))
+                    }
+                    Err(reason) => Ok(CommandOutcome::Rejected { reason }),
+                }
+            }
+
+            ClientCommand::ReadWorkspaceFile {
+                session_id,
+                path,
+                start_line,
+                end_line,
+            } => {
+                let store = Arc::clone(&self.store);
+                let broker = Arc::clone(&self.broker);
+                let sid = session_id.clone();
+                let req_path = path.clone();
+                let result = blocking(move || {
+                    let session = store.get_session(&sid)?;
+                    let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
+                    let latest_globs =
+                        store.latest_workspace_protected_globs(&session.workspace_root)?;
+                    let globs = workspace_globs(&broker, &trust, latest_globs);
+                    Ok(read_workspace_file_bounded(
+                        Path::new(&session.workspace_root),
+                        &req_path,
+                        start_line,
+                        end_line,
+                        &broker,
+                        &trust.policy.overlay,
+                        &globs,
+                    ))
+                })
+                .await?;
+                match result {
+                    Ok(file_read) => {
+                        Ok(CommandOutcome::Direct(ServerEvent::WorkspaceFileContent {
+                            session_id,
+                            path: file_read.rel_path,
+                            start_line: file_read.start_line,
+                            total_lines: file_read.total_lines,
+                            truncated: file_read.truncated,
+                            content: file_read.content,
+                        }))
+                    }
+                    Err(reason) => Ok(CommandOutcome::Rejected { reason }),
+                }
+            }
+
+            ClientCommand::StartTerminal {
+                session_id,
+                cols,
+                rows,
+            } => {
+                if let Err(reason) = crate::terminal::validate_dimensions(cols, rows) {
+                    return Ok(CommandOutcome::Rejected { reason });
+                }
+                let store = Arc::clone(&self.store);
+                let sid = session_id.clone();
+                let session = blocking(move || store.get_session(&sid)).await?;
+                let cwd = PathBuf::from(&session.workspace_root);
+                let policy = self.terminal_sandbox_policy(&cwd, &session_id);
+                let (on_spawn, on_pid_exit) = self.process_callbacks();
+                let terminals = Arc::clone(&self.terminals);
+                let runtime = tokio::runtime::Handle::current();
+                let sid_start = session_id.clone();
+                let started = blocking(move || {
+                    Ok(terminals.start(
+                        &sid_start,
+                        &cwd,
+                        cols,
+                        rows,
+                        &policy,
+                        on_spawn,
+                        on_pid_exit,
+                        runtime,
+                    ))
+                })
+                .await?;
+                match started {
+                    Ok(StartTerminalOutcome::Started) => Ok(CommandOutcome::Accepted {
+                        session_id: Some(session_id),
+                    }),
+                    Ok(StartTerminalOutcome::AlreadyRunning { tail }) => {
+                        if tail.is_empty() {
+                            Ok(CommandOutcome::Accepted {
+                                session_id: Some(session_id),
+                            })
+                        } else {
+                            Ok(CommandOutcome::Direct(ServerEvent::TerminalOutput {
+                                session_id,
+                                data: tail,
+                            }))
+                        }
+                    }
+                    Err(reason) => Ok(CommandOutcome::Rejected { reason }),
+                }
+            }
+
+            ClientCommand::RunTerminalInput { session_id, data } => {
+                match self.terminals.write_input(&session_id, data.expose()) {
+                    Ok(()) => Ok(CommandOutcome::Accepted {
+                        session_id: Some(session_id),
+                    }),
+                    Err(reason) => Ok(CommandOutcome::Rejected { reason }),
+                }
+            }
+
+            ClientCommand::ResizeTerminal {
+                session_id,
+                cols,
+                rows,
+            } => {
+                if let Err(reason) = crate::terminal::validate_dimensions(cols, rows) {
+                    return Ok(CommandOutcome::Rejected { reason });
+                }
+                let terminals = Arc::clone(&self.terminals);
+                let sid = session_id.clone();
+                let res = blocking(move || Ok(terminals.resize(&sid, cols, rows))).await?;
+                match res {
+                    Ok(()) => Ok(CommandOutcome::Accepted {
+                        session_id: Some(session_id),
+                    }),
+                    Err(reason) => Ok(CommandOutcome::Rejected { reason }),
+                }
+            }
+
+            ClientCommand::CloseTerminal { session_id } => {
+                let terminals = Arc::clone(&self.terminals);
+                let sid = session_id.clone();
+                blocking(move || {
+                    terminals.close(&sid);
+                    Ok(())
+                })
+                .await?;
+                Ok(CommandOutcome::Accepted {
+                    session_id: Some(session_id),
+                })
+            }
         }
+    }
+
+    /// Builds the sandbox policy for an interactive terminal in `cwd`.
+    fn terminal_sandbox_policy(&self, cwd: &Path, session_id: &str) -> SandboxPolicy {
+        build_turn_sandbox_policy(&self.config.sandbox, cwd, &self.state_dir, session_id)
     }
 
     async fn list_extensions(&self, session_id: String) -> Result<CommandOutcome, CoreError> {
@@ -4489,6 +4666,276 @@ fn to_protocol_file_diff(file: WorkspaceFileDiff) -> FileDiff {
             })
             .collect(),
     }
+}
+
+/// Upper limit on entries returned by a single `ListWorkspaceFiles` query.
+const MAX_WORKSPACE_LIST_ENTRIES: usize = 1000;
+
+/// Streaming scan cap for `ReadWorkspaceFile` so huge files never load into memory.
+const MAX_FILE_VIEW_SCAN_BYTES: usize = 4 * 1024 * 1024;
+
+/// Uniform error returned for protected, escaping, or invalid paths so error
+/// messages never reveal whether a protected file exists on disk.
+const PROTECTED_OR_INVALID_PATH_ERR: &str = "access to path is not allowed";
+
+struct WorkspaceFileRead {
+    rel_path: String,
+    start_line: usize,
+    total_lines: usize,
+    truncated: bool,
+    content: String,
+}
+
+fn list_workspace_directory(
+    workspace_root: &Path,
+    req_path: Option<&str>,
+    broker: &PermissionBroker,
+    overlay: &PolicyOverlay,
+    globs: &[String],
+) -> Result<(Option<String>, Vec<WorkspaceFileEntry>), String> {
+    let canonical_ws = canonicalize_with_ancestors(workspace_root);
+    let (norm_path, target_dir) = match req_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".")
+    {
+        Some(raw) => {
+            let (rel, canonical) = pins::resolve_and_validate_path(workspace_root, raw, globs)
+                .map_err(|_| PROTECTED_OR_INVALID_PATH_ERR.to_string())?;
+            if broker.is_protected_read_path(&canonical, &canonical_ws, overlay) {
+                return Err(PROTECTED_OR_INVALID_PATH_ERR.to_string());
+            }
+            if !canonical.is_dir() {
+                return Err("path is not a directory".to_string());
+            }
+            (Some(rel), canonical)
+        }
+        None => (None, canonical_ws.clone()),
+    };
+
+    let mut builder = ignore::WalkBuilder::new(&target_dir);
+    builder
+        .max_depth(Some(1))
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .require_git(false)
+        .add_custom_ignore_filename(".zealignore");
+
+    let mut entries = Vec::new();
+    for entry in builder.build() {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if entry.depth() == 0 {
+            continue;
+        }
+        let entry_path = entry.path();
+        let Some(raw_rel_path) = crate::context::strip_workspace_prefix(entry_path, &canonical_ws)
+            .or_else(|| crate::context::strip_workspace_prefix(entry_path, workspace_root))
+        else {
+            continue;
+        };
+        let display_rel = raw_rel_path.to_string_lossy().replace('\\', "/");
+        if display_rel.is_empty() || is_excluded(&display_rel, globs) {
+            continue;
+        }
+
+        // Resolve links/junctions and ensure the target stays inside the workspace
+        // and is not protected.
+        let canonical_entry = canonicalize_with_ancestors(entry_path);
+        let Some(resolved_rel_path) =
+            crate::context::strip_workspace_prefix(&canonical_entry, &canonical_ws)
+        else {
+            continue;
+        };
+        let resolved_rel = resolved_rel_path.to_string_lossy().replace('\\', "/");
+        if (!resolved_rel.is_empty() && is_excluded(&resolved_rel, globs))
+            || broker.is_protected_read_path(&canonical_entry, &canonical_ws, overlay)
+        {
+            continue;
+        }
+
+        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+        let size_bytes = if is_dir {
+            None
+        } else {
+            entry.metadata().ok().map(|m| m.len())
+        };
+        entries.push(WorkspaceFileEntry {
+            path: display_rel,
+            is_dir,
+            size_bytes,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        (!a.is_dir)
+            .cmp(&(!b.is_dir))
+            .then_with(|| {
+                a.path
+                    .to_ascii_lowercase()
+                    .cmp(&b.path.to_ascii_lowercase())
+            })
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    entries.truncate(MAX_WORKSPACE_LIST_ENTRIES);
+
+    Ok((norm_path, entries))
+}
+
+fn read_workspace_file_bounded(
+    workspace_root: &Path,
+    raw_path: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    broker: &PermissionBroker,
+    overlay: &PolicyOverlay,
+    globs: &[String],
+) -> Result<WorkspaceFileRead, String> {
+    use std::io::{BufRead, BufReader, Read};
+
+    let req_start = start_line.unwrap_or(1).max(1);
+    if let Some(end) = end_line
+        && end < req_start
+    {
+        return Err(format!(
+            "end_line ({end}) must be >= start_line ({req_start})"
+        ));
+    }
+
+    let canonical_ws = canonicalize_with_ancestors(workspace_root);
+    let (rel_path, canonical_target) =
+        pins::resolve_and_validate_file(workspace_root, raw_path, globs)
+            .map_err(|_| PROTECTED_OR_INVALID_PATH_ERR.to_string())?;
+    if broker.is_protected_read_path(&canonical_target, &canonical_ws, overlay) {
+        return Err(PROTECTED_OR_INVALID_PATH_ERR.to_string());
+    }
+
+    let meta =
+        std::fs::metadata(&canonical_target).map_err(|err| format!("cannot access file: {err}"))?;
+    if !meta.is_file() {
+        return Err("path is not a regular file".to_string());
+    }
+
+    let file =
+        std::fs::File::open(&canonical_target).map_err(|err| format!("cannot open file: {err}"))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|err| format!("cannot inspect file: {err}"))?;
+    if !opened_meta.is_file() {
+        return Err("path is not a regular file".to_string());
+    }
+    // Re-check after opening to guard against symlink/junction swaps.
+    let (_, rechecked) = pins::resolve_and_validate_file(workspace_root, raw_path, globs)
+        .map_err(|_| PROTECTED_OR_INVALID_PATH_ERR.to_string())?;
+    if broker.is_protected_read_path(&rechecked, &canonical_ws, overlay) {
+        return Err(PROTECTED_OR_INVALID_PATH_ERR.to_string());
+    }
+
+    let mut reader = BufReader::new(file);
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut total_bytes_scanned = 0usize;
+    let mut total_lines = 0usize;
+    let mut content = String::new();
+    let mut lines_emitted = 0usize;
+    let mut window_full = false;
+    let mut truncated = false;
+
+    loop {
+        if total_bytes_scanned >= MAX_FILE_VIEW_SCAN_BYTES {
+            truncated = true;
+            break;
+        }
+        line_buf.clear();
+        let remaining_scan = MAX_FILE_VIEW_SCAN_BYTES - total_bytes_scanned;
+        let max_line_read = remaining_scan.min(zeal_tools::MAX_READ_BYTES + 1);
+        let n = (&mut reader)
+            .take(max_line_read as u64)
+            .read_until(b'\n', &mut line_buf)
+            .map_err(|err| format!("cannot read file: {err}"))?;
+        if n == 0 {
+            break;
+        }
+        total_bytes_scanned = total_bytes_scanned.saturating_add(n);
+
+        if line_buf.contains(&0) {
+            return Err("binary files are not supported".to_string());
+        }
+
+        let hit_line_cap = n == max_line_read && !line_buf.ends_with(b"\n");
+        let line_text = match std::str::from_utf8(&line_buf) {
+            Ok(s) => s,
+            Err(err) if hit_line_cap && err.error_len().is_none() => {
+                std::str::from_utf8(&line_buf[..err.valid_up_to()]).unwrap_or_default()
+            }
+            Err(_) => return Err("file is not valid UTF-8".to_string()),
+        };
+
+        let trimmed_line = line_text
+            .strip_suffix("\r\n")
+            .or_else(|| line_text.strip_suffix('\n'))
+            .unwrap_or(line_text);
+
+        total_lines += 1;
+        let in_window = total_lines >= req_start && end_line.is_none_or(|e| total_lines <= e);
+        if in_window && !window_full {
+            if lines_emitted >= zeal_tools::MAX_READ_LINES {
+                truncated = true;
+                window_full = true;
+            } else {
+                let sep_len = usize::from(!content.is_empty());
+                if content.len() + sep_len + trimmed_line.len() > zeal_tools::MAX_READ_BYTES {
+                    if content.is_empty() {
+                        let mut end = zeal_tools::MAX_READ_BYTES.min(trimmed_line.len());
+                        while end > 0 && !trimmed_line.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        content.push_str(&trimmed_line[..end]);
+                    }
+                    truncated = true;
+                    window_full = true;
+                } else {
+                    if !content.is_empty() {
+                        content.push('\n');
+                    }
+                    content.push_str(trimmed_line);
+                    lines_emitted += 1;
+                }
+            }
+        }
+
+        if hit_line_cap {
+            truncated = true;
+            // Drain until next newline or scan cap without allocating.
+            let mut drain_buf = [0u8; 4096];
+            while total_bytes_scanned < MAX_FILE_VIEW_SCAN_BYTES {
+                let to_read = (MAX_FILE_VIEW_SCAN_BYTES - total_bytes_scanned).min(drain_buf.len());
+                let read_n = reader
+                    .read(&mut drain_buf[..to_read])
+                    .map_err(|err| format!("cannot read file: {err}"))?;
+                if read_n == 0 {
+                    break;
+                }
+                if drain_buf[..read_n].contains(&0) {
+                    return Err("binary files are not supported".to_string());
+                }
+                total_bytes_scanned = total_bytes_scanned.saturating_add(read_n);
+                if drain_buf[..read_n].contains(&b'\n') {
+                    break;
+                }
+            }
+        }
+    }
+
+    let actual_start = if total_lines == 0 { 0 } else { req_start };
+    Ok(WorkspaceFileRead {
+        rel_path,
+        start_line: actual_start,
+        total_lines,
+        truncated,
+        content,
+    })
 }
 
 #[cfg(test)]

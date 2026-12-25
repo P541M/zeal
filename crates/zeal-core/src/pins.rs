@@ -161,6 +161,48 @@ fn is_foreign_device(root: &Path, raw: &str) -> bool {
     found.is_some() && (found.as_deref() == Some("") || found != prefix(root))
 }
 
+/// Returns `true` if any path segment names a Windows reserved device
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), with or without
+/// an extension or trailing dots/spaces.
+pub(crate) fn is_windows_reserved_device_name(raw: &str) -> bool {
+    for segment in raw.split(['/', '\\']) {
+        let trimmed = segment.trim_end_matches(['.', ' ']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let stem = trimmed.split('.').next().unwrap_or(trimmed);
+        let upper = stem.to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Validates that `raw_path` resolves inside `root` and is not a protected path.
 /// Returns `(posix_relative_path, canonical_path)`.
 pub(crate) fn resolve_and_validate_path(
@@ -172,7 +214,10 @@ pub(crate) fn resolve_and_validate_path(
     if trimmed.is_empty() {
         return Err("path must not be empty".to_string());
     }
-    if has_windows_ads(trimmed) || is_foreign_device(root, trimmed) {
+    if has_windows_ads(trimmed)
+        || is_foreign_device(root, trimmed)
+        || is_windows_reserved_device_name(trimmed)
+    {
         return Err(format!("'{trimmed}' is not a valid workspace path"));
     }
 

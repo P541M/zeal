@@ -26,10 +26,17 @@ impl InProcessClient {
     /// task that bridges commands and deduplicated session event streams.
     pub async fn connect(engine: Arc<CoreEngine>) -> Result<Self, CoreError> {
         let broadcast_rx = engine.subscribe_broadcast();
+        let terminal_rx = engine.subscribe_terminal_events();
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
 
-        tokio::spawn(run_transport_loop(engine, broadcast_rx, cmd_rx, event_tx));
+        tokio::spawn(run_transport_loop(
+            engine,
+            broadcast_rx,
+            terminal_rx,
+            cmd_rx,
+            event_tx,
+        ));
 
         Ok(Self { cmd_tx, event_rx })
     }
@@ -63,6 +70,7 @@ async fn send_rejected(event_tx: &mpsc::Sender<EventEnvelope>, reason: String) -
 async fn run_transport_loop(
     engine: Arc<CoreEngine>,
     mut broadcast_rx: broadcast::Receiver<EventEnvelope>,
+    mut terminal_rx: broadcast::Receiver<EventEnvelope>,
     mut cmd_rx: mpsc::Receiver<ClientCommand>,
     event_tx: mpsc::Sender<EventEnvelope>,
 ) {
@@ -270,6 +278,23 @@ async fn run_transport_loop(
                     Err(broadcast::error::RecvError::Closed) => {
                         break;
                     }
+                }
+            }
+
+            term_res = terminal_rx.recv() => {
+                match term_res {
+                    Ok(envelope) => {
+                        if subscriptions.contains_key(&envelope.session_id)
+                            && event_tx.send(envelope).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Losing old terminal output on a slow client is acceptable;
+                        // persisted session events stay on their own broadcast channel.
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {}
                 }
             }
         }

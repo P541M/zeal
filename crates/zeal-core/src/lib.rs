@@ -23,6 +23,7 @@ pub mod review;
 pub mod routing;
 pub mod side_chat;
 pub mod store;
+pub mod terminal;
 pub mod transport;
 pub mod trust;
 pub mod usage;
