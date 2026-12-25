@@ -1,13 +1,15 @@
 use tokio::io::AsyncWriteExt;
 use zeal_protocol::{
-    AttachedItem, AutonomyMode, BackendKind, CheckoutMode, CheckpointKind, CheckpointSummary,
-    ClientCommand, ClientKind, CrossReviewSummary, DiffHunk, DiffLine, DiffLineKind, EventEnvelope,
-    ExtensionScope, FileDiff, FileDiffStatus, Hello, HelloResponse, HookStage, LlmProviderKind,
-    MAX_FRAME_BYTES, McpServerInfo, McpServerState, MemoryChange, MemoryEntry, MemoryProvenance,
-    MemoryScope, MentionSuggestion, MentionSuggestionKind, PROTOCOL_VERSION, PermissionDecision,
-    PermissionScope, PinSource, PinnedItem, PluginInfo, ProjectConfigFile, ProtocolError,
-    ReviewFinding, ReviewSeverity, SecretText, ServerEvent, SessionSearchMatch, SessionSummary,
-    SkillInfo, SkillState, SubagentSummary, TaskIsolation, TaskStatus, TaskSummary, UsageRow,
+    ActivityKind, ApiKeySource, AttachedItem, AuditLogEntry, AutonomyMode, BackendKind,
+    CheckoutMode, CheckpointKind, CheckpointSummary, ClientCommand, ClientKind, CrossReviewSummary,
+    DailyActivityBucket, DiffHunk, DiffLine, DiffLineKind, DiskUsageReport, EventEnvelope,
+    ExtensionScope, FileDiff, FileDiffStatus, Hello, HelloResponse, HookStage, KeptWorktree,
+    LlmProviderKind, MAX_FRAME_BYTES, McpServerInfo, McpServerState, MemoryChange, MemoryEntry,
+    MemoryProvenance, MemoryScope, MentionSuggestion, MentionSuggestionKind, NamedCount,
+    PROTOCOL_VERSION, PermissionDecision, PermissionScope, PinSource, PinnedItem, PluginInfo,
+    ProfileStats, ProjectConfigFile, ProtocolError, ProviderKeyStatus, ReviewFinding,
+    ReviewSeverity, SecretText, ServerEvent, SessionSearchMatch, SessionSummary, SkillInfo,
+    SkillState, SubagentSummary, TaskIsolation, TaskStatus, TaskSummary, UsageRow,
     WorkspaceFileEntry, WorkspaceRef, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
     read_frame, write_frame,
 };
@@ -67,7 +69,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 11);
+    assert_eq!(PROTOCOL_VERSION, 12);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -263,7 +265,8 @@ fn privileged_command_classification() {
             checkpoint_id: "cp-1".to_string(),
         },
         ClientCommand::UpdateSettings {
-            raw_toml: "autonomy = \"supervised\"".to_string(),
+            raw_toml: SecretText::from("autonomy = \"supervised\""),
+            expected_sha256: None,
         },
         ClientCommand::CompactSession {
             session_id: "sess-1".to_string(),
@@ -496,7 +499,7 @@ fn restricted_trust_states() {
 async fn roundtrip_phase_3a_acp_and_worktree_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 11);
+    assert_eq!(PROTOCOL_VERSION, 12);
     assert_eq!(BackendKind::Acp.as_str(), "acp");
 
     for mode in [CheckoutMode::Local, CheckoutMode::Worktree] {
@@ -668,7 +671,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 11);
+    assert_eq!(PROTOCOL_VERSION, 12);
     assert_eq!(SandboxMode::default(), SandboxMode::WorkspaceWrite);
 
     for mode in [
@@ -751,7 +754,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 async fn phase_2b2_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 11);
+    assert_eq!(PROTOCOL_VERSION, 12);
 
     let commands = [
         ClientCommand::CompactSession {
@@ -921,7 +924,7 @@ async fn phase_2b2_types_round_trip() {
 async fn phase_2b3_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 11);
+    assert_eq!(PROTOCOL_VERSION, 12);
 
     let commands = [
         ClientCommand::SendPrompt {
@@ -1073,7 +1076,7 @@ fn redaction_takes_linear_time_for_repeated_markers() {
 async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 11);
+    assert_eq!(PROTOCOL_VERSION, 12);
     assert_eq!(HookStage::PreMerge.as_str(), "pre_merge");
     assert_eq!(TaskIsolation::default(), TaskIsolation::Worktree);
 
@@ -1258,7 +1261,7 @@ async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
 async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 11);
+    assert_eq!(PROTOCOL_VERSION, 12);
 
     let kinds = [
         MentionSuggestionKind::File,
@@ -1362,7 +1365,7 @@ async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
 async fn roundtrip_phase_4b_files_and_terminal_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 11);
+    assert_eq!(PROTOCOL_VERSION, 12);
 
     let entries = vec![
         WorkspaceFileEntry {
@@ -1536,4 +1539,346 @@ fn run_terminal_input_debug_redacts_data() {
     assert!(pretty.contains("<redacted>"), "pretty debug: {pretty}");
     assert!(!compact.contains(secret), "compact debug leaked secret");
     assert!(!pretty.contains(secret), "pretty debug leaked secret");
+}
+
+#[tokio::test]
+async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
+    let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+
+    assert_eq!(PROTOCOL_VERSION, 12);
+
+    let commands: Vec<(ClientCommand, bool)> = vec![
+        (ClientCommand::GetSettings, true),
+        (
+            ClientCommand::UpdateSettings {
+                raw_toml: SecretText::from("default_backend = \"claude\"\n"),
+                expected_sha256: Some("ab".repeat(32)),
+            },
+            true,
+        ),
+        (ClientCommand::GetProfileStats { days: 90 }, false),
+        (ClientCommand::GetProfileStats { days: 0 }, false),
+        (
+            ClientCommand::ToggleSkill {
+                skill_id: "global:review".to_string(),
+                enabled: false,
+                workspace_root: None,
+            },
+            true,
+        ),
+        (
+            ClientCommand::ToggleSkill {
+                skill_id: "project:lint".to_string(),
+                enabled: true,
+                workspace_root: Some("C:\\repo".to_string()),
+            },
+            true,
+        ),
+        (
+            ClientCommand::SaveSkill {
+                name: "code-review".to_string(),
+                content: SecretText::from(
+                    "---\nname: code-review\ndescription: Review diffs\n---\nBody\n",
+                ),
+            },
+            true,
+        ),
+        (
+            ClientCommand::GetSkillContent {
+                name: "code-review".to_string(),
+                workspace_root: Some("C:\\repo".to_string()),
+            },
+            false,
+        ),
+        (
+            ClientCommand::SetProviderApiKey {
+                provider: LlmProviderKind::Anthropic,
+                api_key: SecretText::from("sk-ant-secret-key-value"),
+            },
+            true,
+        ),
+        (
+            ClientCommand::DeleteProviderApiKey {
+                provider: LlmProviderKind::Anthropic,
+            },
+            true,
+        ),
+        (
+            ClientCommand::GetAuditLog {
+                session_id: Some("sess-1".to_string()),
+                limit: 50,
+            },
+            true,
+        ),
+        (
+            ClientCommand::GetDiskUsage {
+                workspace_root: "C:\\repo".to_string(),
+            },
+            false,
+        ),
+        (
+            ClientCommand::CleanupOrphanWorktrees {
+                workspace_root: "C:\\repo".to_string(),
+            },
+            true,
+        ),
+    ];
+
+    for (cmd, expected_privileged) in &commands {
+        assert_eq!(
+            cmd.is_privileged(),
+            *expected_privileged,
+            "unexpected privilege for {cmd:?}"
+        );
+        write_frame(&mut client, cmd).await.unwrap();
+        let decoded: Option<ClientCommand> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded.as_ref(), Some(cmd));
+    }
+
+    // Verify optional expected_sha256 defaults to None for older callers.
+    let update_json = r#"{"type":"update_settings","raw_toml":"[general]\n"}"#;
+    let decoded_update: ClientCommand = serde_json::from_str(update_json).unwrap();
+    assert_eq!(
+        decoded_update,
+        ClientCommand::UpdateSettings {
+            raw_toml: SecretText::from("[general]\n"),
+            expected_sha256: None,
+        }
+    );
+
+    // Verify SkillState::Disabled roundtrips.
+    let disabled_skill = SkillInfo {
+        name: "lint".to_string(),
+        description: "Lint helper".to_string(),
+        scope: ExtensionScope::Global,
+        path: "C:\\cfg\\skills\\lint\\SKILL.md".to_string(),
+        bytes: 42,
+        state: SkillState::Disabled,
+        detail: Some("disabled by user".to_string()),
+    };
+    write_frame(&mut client, &disabled_skill).await.unwrap();
+    let decoded_skill: Option<SkillInfo> = read_frame(&mut server).await.unwrap();
+    assert_eq!(decoded_skill, Some(disabled_skill));
+
+    // Verify ActivityKind roundtrips.
+    for kind in [
+        ActivityKind::SkillCall,
+        ActivityKind::SubagentCall,
+        ActivityKind::McpCall,
+    ] {
+        write_frame(&mut client, &kind).await.unwrap();
+        let decoded: Option<ActivityKind> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(kind));
+    }
+
+    let profile_stats = ProfileStats {
+        days: 90,
+        total_tokens: 14_800_000,
+        total_turns: 420,
+        total_cost_micros: Some(12_345_000),
+        streak_days: 19,
+        daily_heatmap: vec![DailyActivityBucket {
+            day: "2026-12-25".to_string(),
+            total_tokens: 250_000,
+            turn_count: 12,
+            session_count: 3,
+            top_backend: Some("claude".to_string()),
+            intensity: 4,
+        }],
+        by_backend: vec![UsageRow {
+            backend: BackendKind::Claude,
+            provider: Some("anthropic".to_string()),
+            model: None,
+            turns: 200,
+            incomplete_turns: 0,
+            has_gaps: false,
+            input_tokens: Some(10_000_000),
+            cached_tokens: Some(2_000_000),
+            output_tokens: Some(2_800_000),
+            cost_micros: Some(12_345_000),
+        }],
+        by_model: vec![UsageRow {
+            backend: BackendKind::Claude,
+            provider: Some("anthropic".to_string()),
+            model: Some("claude-opus".to_string()),
+            turns: 200,
+            incomplete_turns: 0,
+            has_gaps: false,
+            input_tokens: Some(10_000_000),
+            cached_tokens: Some(2_000_000),
+            output_tokens: Some(2_800_000),
+            cost_micros: Some(12_345_000),
+        }],
+        skill_calls: 342,
+        subagent_calls: 189,
+        mcp_calls: 1204,
+        top_skills: vec![NamedCount {
+            name: "code-review".to_string(),
+            count: 90,
+        }],
+        top_mcp: vec![NamedCount {
+            name: "github".to_string(),
+            count: 400,
+        }],
+    };
+
+    let events: Vec<(ServerEvent, bool)> = vec![
+        (
+            ServerEvent::SettingsSnapshot {
+                raw_toml: SecretText::from("[appearance]\ntheme_mode = \"dark\"\n"),
+                sha256: "cd".repeat(32),
+                provider_keys: vec![
+                    ProviderKeyStatus {
+                        provider: LlmProviderKind::Anthropic,
+                        source: ApiKeySource::Keychain,
+                    },
+                    ProviderKeyStatus {
+                        provider: LlmProviderKind::OpenAi,
+                        source: ApiKeySource::Environment,
+                    },
+                    ProviderKeyStatus {
+                        provider: LlmProviderKind::Gemini,
+                        source: ApiKeySource::None,
+                    },
+                ],
+                restart_required: vec!["ipc_endpoint".to_string()],
+            },
+            true,
+        ),
+        (
+            ServerEvent::SettingsReloaded {
+                raw_toml: SecretText::from("[appearance]\ntheme_mode = \"light\"\n"),
+                sha256: "ef".repeat(32),
+                provider_keys: vec![ProviderKeyStatus {
+                    provider: LlmProviderKind::Anthropic,
+                    source: ApiKeySource::Keychain,
+                }],
+                restart_required: vec![],
+            },
+            true,
+        ),
+        (
+            ServerEvent::ProfileStatsReport {
+                stats: profile_stats,
+            },
+            false,
+        ),
+        (
+            ServerEvent::SkillSaved {
+                name: "code-review".to_string(),
+                path: "C:\\cfg\\skills\\code-review\\SKILL.md".to_string(),
+            },
+            false,
+        ),
+        (
+            ServerEvent::SkillContent {
+                name: "code-review".to_string(),
+                scope: ExtensionScope::Global,
+                path: "C:\\cfg\\skills\\code-review\\SKILL.md".to_string(),
+                content: SecretText::from("---\nname: code-review\n---\nBody\n"),
+            },
+            false,
+        ),
+        (
+            ServerEvent::AuditLogReport {
+                entries: vec![AuditLogEntry {
+                    id: "aud-1".to_string(),
+                    session_id: "sess-1".to_string(),
+                    backend: "claude".to_string(),
+                    tool_name: "Bash".to_string(),
+                    args_json: "{\"command\":\"cargo test\"}".to_string(),
+                    decision: PermissionDecision::AllowOnce,
+                    rule_matched: "user_approved".to_string(),
+                    decided_by: "user".to_string(),
+                    created_at: 1_766_600_000,
+                }],
+            },
+            true,
+        ),
+        (
+            ServerEvent::DiskUsageReportEvent {
+                report: DiskUsageReport {
+                    db_bytes: 1_048_576,
+                    shadow_bytes: 2_097_152,
+                    worktree_count: 2,
+                },
+            },
+            false,
+        ),
+        (
+            ServerEvent::OrphanWorktreesCleaned {
+                removed: 1,
+                kept: vec![KeptWorktree {
+                    worktree_id: "wt-dirty".to_string(),
+                    path: "C:\\repo\\.zeal\\worktrees\\wt-dirty".to_string(),
+                    reason: "uncommitted changes".to_string(),
+                }],
+            },
+            false,
+        ),
+        (
+            ServerEvent::TerminalStarted {
+                session_id: "sess-4c".to_string(),
+                terminal_id: 7,
+                output_seq: 3,
+                tail: "recent output".to_string(),
+            },
+            true,
+        ),
+    ];
+
+    for (idx, (event, expected_privileged)) in events.into_iter().enumerate() {
+        assert_eq!(
+            event.is_privileged(),
+            expected_privileged,
+            "unexpected event privilege for {event:?}"
+        );
+        let env = EventEnvelope {
+            session_id: String::new(),
+            seq: idx as u64 + 1,
+            event,
+        };
+        write_frame(&mut server, &env).await.unwrap();
+        let decoded: Option<EventEnvelope> = read_frame(&mut client).await.unwrap();
+        assert_eq!(decoded, Some(env));
+    }
+}
+
+#[test]
+fn phase_4c_sensitive_fields_are_redacted_in_debug() {
+    let api_secret = "sk-ant-api03-very-secret-key";
+    let key_cmd = ClientCommand::SetProviderApiKey {
+        provider: LlmProviderKind::Anthropic,
+        api_key: SecretText::from(api_secret),
+    };
+    let key_dbg = format!("{key_cmd:?}");
+    assert!(key_dbg.contains("<redacted>"), "key debug: {key_dbg}");
+    assert!(!key_dbg.contains(api_secret), "key debug leaked secret");
+
+    let toml_secret = "unique-settings-body-marker-42";
+    let settings_cmd = ClientCommand::UpdateSettings {
+        raw_toml: SecretText::from(toml_secret),
+        expected_sha256: None,
+    };
+    let settings_dbg = format!("{settings_cmd:?}");
+    assert!(
+        settings_dbg.contains("<redacted>"),
+        "settings debug: {settings_dbg}"
+    );
+    assert!(
+        !settings_dbg.contains(toml_secret),
+        "settings debug leaked raw_toml"
+    );
+
+    let skill_secret = "unique-skill-markdown-body-99";
+    let skill_cmd = ClientCommand::SaveSkill {
+        name: "my-skill".to_string(),
+        content: SecretText::from(skill_secret),
+    };
+    let skill_dbg = format!("{skill_cmd:?}");
+    assert!(skill_dbg.contains("<redacted>"), "skill debug: {skill_dbg}");
+    assert!(
+        !skill_dbg.contains(skill_secret),
+        "skill debug leaked content"
+    );
 }

@@ -2753,5 +2753,13 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::TerminalStarted { .. } => "terminal_started",
         ServerEvent::TerminalOutput { .. } => "terminal_output",
         ServerEvent::TerminalExited { .. } => "terminal_exited",
+        ServerEvent::SettingsSnapshot { .. } => "settings_snapshot",
+        ServerEvent::SettingsReloaded { .. } => "settings_reloaded",
+        ServerEvent::ProfileStatsReport { .. } => "profile_stats_report",
+        ServerEvent::SkillSaved { .. } => "skill_saved",
+        ServerEvent::SkillContent { .. } => "skill_content",
+        ServerEvent::AuditLogReport { .. } => "audit_log_report",
+        ServerEvent::DiskUsageReportEvent { .. } => "disk_usage_report",
+        ServerEvent::OrphanWorktreesCleaned { .. } => "orphan_worktrees_cleaned",
     }
 }

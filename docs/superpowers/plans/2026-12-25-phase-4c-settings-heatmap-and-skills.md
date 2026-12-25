@@ -50,28 +50,28 @@
   - New `ClientCommand` variants: `GetSettings`, `GetProfileStats { days: u32 }`, `ToggleSkill { skill_id: String, enabled: bool }` (**privileged**), `SaveSkill { name: String, content: String }` (**privileged**), `SetProviderApiKey { provider: LlmProviderKind, api_key: String }` (**privileged**, manual `Debug` redacting `api_key`!), `DeleteProviderApiKey { provider: LlmProviderKind }` (**privileged**), `GetAuditLog { session_id: Option<String>, limit: u32 }`, `GetDiskUsage { workspace_root: String }`, `CleanupOrphanWorktrees { workspace_root: String }` (**privileged**)
   - New `ServerEvent` variants: `SettingsSnapshot { raw_toml: String }`, `SettingsReloaded { raw_toml: String }`, `ProfileStatsReport { stats: ProfileStats }`, `SkillSaved { name: String, path: String }`, `AuditLogReport { entries: Vec<AuditLogEntry> }`, `DiskUsageReportEvent { report: DiskUsageReport }`, `OrphanWorktreesCleaned { removed: u32 }`
 
-- [ ] **Step 1: Write failing protocol v12 roundtrip, privilege & redaction tests**
+- [x] **Step 1: Write failing protocol v12 roundtrip, privilege & redaction tests**
 
 In `crates/zeal-protocol/tests/protocol_roundtrip.rs`, add `roundtrip_phase_4c_settings_profile_and_skills_types` asserting:
 - All new commands/events roundtrip cleanly,
 - `ToggleSkill`, `SaveSkill`, `SetProviderApiKey`, `DeleteProviderApiKey`, `CleanupOrphanWorktrees` are privileged,
 - `format!("{:?}", ClientCommand::SetProviderApiKey { provider: LlmProviderKind::Anthropic, api_key: "sk-ant-secret".into() })` contains `"<redacted>"` and does NOT contain `"sk-ant-secret"`.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-protocol`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement protocol v12 types and update workspace match sites**
+- [x] **Step 3: Implement protocol v12 types and update workspace match sites**
 
 Update `crates/zeal-protocol/src/lib.rs` (using a small `RedactedKey` wrapper or custom `Debug` on `ClientCommand`) and exhaustive match sites across crates.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-protocol crates/zeal-core crates/zeal-daemon crates/zeal-tui crates/zeal-gui

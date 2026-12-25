@@ -363,6 +363,19 @@ async fn handle_connection(
                                 }
                             }
                             Ok(CommandOutcome::Direct(event)) => {
+                                if event.is_privileged() && !allow_privileged {
+                                    if !send_rejected(
+                                        &mut writer,
+                                        "privileged event cannot be delivered to a child process"
+                                            .to_string(),
+                                    )
+                                    .await
+                                    {
+                                        reader_task.abort();
+                                        return;
+                                    }
+                                    continue;
+                                }
                                 terminals.note(&event);
                                 let env = EventEnvelope {
                                     session_id: String::new(),
@@ -394,6 +407,9 @@ async fn handle_connection(
             recv_res = broadcast_rx.recv() => {
                 match recv_res {
                     Ok(envelope) => {
+                        if envelope.event.is_privileged() && !allow_privileged {
+                            continue;
+                        }
                         let is_global = envelope.session_id.is_empty() && envelope.seq == 0;
                         if is_global {
                             if write_frame(&mut writer, &envelope).await.is_err() {

@@ -1125,7 +1125,15 @@ impl GuiState {
             | ServerEvent::MemoryChanged { .. }
             | ServerEvent::UsageReport { .. }
             | ServerEvent::ContextAttached { .. }
-            | ServerEvent::ExtensionList { .. } => {}
+            | ServerEvent::ExtensionList { .. }
+            | ServerEvent::SettingsSnapshot { .. }
+            | ServerEvent::SettingsReloaded { .. }
+            | ServerEvent::ProfileStatsReport { .. }
+            | ServerEvent::SkillSaved { .. }
+            | ServerEvent::SkillContent { .. }
+            | ServerEvent::AuditLogReport { .. }
+            | ServerEvent::DiskUsageReportEvent { .. }
+            | ServerEvent::OrphanWorktreesCleaned { .. } => {}
         }
     }
 

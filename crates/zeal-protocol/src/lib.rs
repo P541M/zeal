@@ -9,7 +9,7 @@ pub use redact::{StreamRedactor, redact_secrets};
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// Kind of client connecting to `zeal-daemon`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -592,6 +592,7 @@ pub struct PluginInfo {
 #[serde(rename_all = "snake_case")]
 pub enum SkillState {
     Active,
+    Disabled,
     Shadowed,
     Untrusted,
     Invalid,
@@ -615,6 +616,112 @@ pub struct WorkspaceFileEntry {
     pub path: String,
     pub is_dir: bool,
     pub size_bytes: Option<u64>,
+}
+
+/// Kind of recorded local developer activity event (§10.4, §11.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityKind {
+    SkillCall,
+    SubagentCall,
+    McpCall,
+}
+
+impl ActivityKind {
+    /// Returns the stable lowercase string identifier stored in SQLite.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SkillCall => "skill_call",
+            Self::SubagentCall => "subagent_call",
+            Self::McpCall => "mcp_call",
+        }
+    }
+}
+
+/// One local-day bucket in the 90-day developer activity heatmap (§10.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyActivityBucket {
+    pub day: String,
+    pub total_tokens: u64,
+    pub turn_count: u64,
+    pub session_count: u32,
+    pub top_backend: Option<String>,
+    pub intensity: u8,
+}
+
+/// Named counter entry used for top skills / top MCP targets in [`ProfileStats`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedCount {
+    pub name: String,
+    pub count: u64,
+}
+
+/// Local-first developer activity and token usage summary (§10.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileStats {
+    /// Requested lookback window in days (`0` means all time).
+    pub days: u32,
+    pub total_tokens: u64,
+    pub total_turns: u64,
+    #[serde(default)]
+    pub total_cost_micros: Option<u64>,
+    pub streak_days: u32,
+    pub daily_heatmap: Vec<DailyActivityBucket>,
+    pub by_backend: Vec<UsageRow>,
+    #[serde(default)]
+    pub by_model: Vec<UsageRow>,
+    pub skill_calls: u64,
+    pub subagent_calls: u64,
+    pub mcp_calls: u64,
+    pub top_skills: Vec<NamedCount>,
+    pub top_mcp: Vec<NamedCount>,
+}
+
+/// One redacted row from the `permission_audit` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditLogEntry {
+    pub id: String,
+    pub session_id: String,
+    pub backend: String,
+    pub tool_name: String,
+    pub args_json: String,
+    pub decision: PermissionDecision,
+    pub rule_matched: String,
+    pub decided_by: String,
+    pub created_at: i64,
+}
+
+/// Disk footprint breakdown for Zeal state and workspace worktrees.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskUsageReport {
+    pub db_bytes: u64,
+    pub shadow_bytes: u64,
+    pub worktree_count: u32,
+}
+
+/// One worktree intentionally kept during orphan cleanup, with the reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptWorktree {
+    pub worktree_id: String,
+    pub path: String,
+    pub reason: String,
+}
+
+/// Where an LLM provider API key is currently resolved from (never the key itself).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiKeySource {
+    None,
+    Environment,
+    Keychain,
+}
+
+/// Non-secret availability status of one LLM provider's API key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderKeyStatus {
+    pub provider: LlmProviderKind,
+    pub source: ApiKeySource,
 }
 
 /// Sensitive text value that serializes transparently on the wire while
@@ -766,7 +873,9 @@ pub enum ClientCommand {
         checkpoint_id: String,
     },
     UpdateSettings {
-        raw_toml: String,
+        raw_toml: SecretText,
+        #[serde(default)]
+        expected_sha256: Option<String>,
     },
     SwitchBackend {
         session_id: String,
@@ -948,6 +1057,54 @@ pub enum ClientCommand {
     CloseTerminal {
         session_id: String,
     },
+    /// Reads the current global settings TOML, hash, API key sources, and restart-required keys.
+    GetSettings,
+    /// Computes local developer activity heatmap and usage breakdown (`days == 0` means all time).
+    GetProfileStats {
+        days: u32,
+    },
+    /// Enables or disables a discovered skill (global, plugin, or trusted project per workspace).
+    ToggleSkill {
+        skill_id: String,
+        enabled: bool,
+        #[serde(default)]
+        workspace_root: Option<String>,
+    },
+    /// Validates and saves a global `SKILL.md` under `<config_dir>/skills/<name>/SKILL.md`.
+    SaveSkill {
+        name: String,
+        content: SecretText,
+    },
+    /// Reads the raw `SKILL.md` content for a skill visible to `workspace_root` (respecting trust).
+    GetSkillContent {
+        name: String,
+        #[serde(default)]
+        workspace_root: Option<String>,
+    },
+    /// Stores an LLM provider API key in the OS Keychain (never in `config.toml` or SQLite).
+    SetProviderApiKey {
+        provider: LlmProviderKind,
+        api_key: SecretText,
+    },
+    /// Removes an LLM provider API key from the OS Keychain.
+    DeleteProviderApiKey {
+        provider: LlmProviderKind,
+    },
+    /// Queries recent permission audit log rows (privileged; never exposed to agent children).
+    GetAuditLog {
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        limit: u32,
+    },
+    /// Measures local SQLite, shadow Git, and worktree storage usage without following symlinks.
+    GetDiskUsage {
+        workspace_root: String,
+    },
+    /// Safely removes unused, clean, merged Zeal-managed worktrees under `.zeal/worktrees`.
+    CleanupOrphanWorktrees {
+        workspace_root: String,
+    },
 }
 
 impl ClientCommand {
@@ -967,7 +1124,14 @@ impl ClientCommand {
                 | Self::RestoreCheckpoint { .. }
                 | Self::ApplyWorktreeHunks { .. }
                 | Self::RemoveWorktree { .. }
+                | Self::GetSettings
                 | Self::UpdateSettings { .. }
+                | Self::ToggleSkill { .. }
+                | Self::SaveSkill { .. }
+                | Self::SetProviderApiKey { .. }
+                | Self::DeleteProviderApiKey { .. }
+                | Self::GetAuditLog { .. }
+                | Self::CleanupOrphanWorktrees { .. }
                 | Self::CompactSession { .. }
                 | Self::PinContext { .. }
                 | Self::UnpinContext { .. }
@@ -1257,6 +1421,120 @@ pub enum ServerEvent {
         terminal_id: u64,
         exit_code: Option<i32>,
     },
+    SettingsSnapshot {
+        raw_toml: SecretText,
+        sha256: String,
+        #[serde(default)]
+        provider_keys: Vec<ProviderKeyStatus>,
+        #[serde(default)]
+        restart_required: Vec<String>,
+    },
+    SettingsReloaded {
+        raw_toml: SecretText,
+        sha256: String,
+        #[serde(default)]
+        provider_keys: Vec<ProviderKeyStatus>,
+        #[serde(default)]
+        restart_required: Vec<String>,
+    },
+    ProfileStatsReport {
+        stats: ProfileStats,
+    },
+    SkillSaved {
+        name: String,
+        path: String,
+    },
+    SkillContent {
+        name: String,
+        scope: ExtensionScope,
+        path: String,
+        content: SecretText,
+    },
+    AuditLogReport {
+        entries: Vec<AuditLogEntry>,
+    },
+    DiskUsageReportEvent {
+        report: DiskUsageReport,
+    },
+    OrphanWorktreesCleaned {
+        removed: u32,
+        #[serde(default)]
+        kept: Vec<KeptWorktree>,
+    },
+}
+
+impl ServerEvent {
+    /// Returns `true` if this event must only be delivered to clients allowed
+    /// privileged commands (never to descendants of daemon-spawned child processes).
+    #[must_use]
+    pub fn is_privileged(&self) -> bool {
+        match self {
+            Self::SettingsSnapshot { .. }
+            | Self::SettingsReloaded { .. }
+            | Self::AuditLogReport { .. }
+            | Self::TerminalStarted { .. }
+            | Self::TerminalOutput { .. }
+            | Self::TerminalExited { .. } => true,
+
+            Self::SessionCreated { .. }
+            | Self::SessionUpdated { .. }
+            | Self::SessionList { .. }
+            | Self::ReplayComplete { .. }
+            | Self::UserMessage { .. }
+            | Self::AgentStateChanged { .. }
+            | Self::ThinkingDelta { .. }
+            | Self::TokenDelta { .. }
+            | Self::ToolCallStarted { .. }
+            | Self::ToolCallOutput { .. }
+            | Self::ToolCallCompleted { .. }
+            | Self::PermissionRequested { .. }
+            | Self::PermissionResolved { .. }
+            | Self::UsageUpdated { .. }
+            | Self::RateLimitHit { .. }
+            | Self::TurnCompleted
+            | Self::Error { .. }
+            | Self::CommandRejected { .. }
+            | Self::WorkspaceTrustStatus { .. }
+            | Self::CheckpointCreated { .. }
+            | Self::CheckpointFailed { .. }
+            | Self::CheckpointList { .. }
+            | Self::CheckpointRestored { .. }
+            | Self::HookCompleted { .. }
+            | Self::VerificationFailed { .. }
+            | Self::WorktreeStatusChanged { .. }
+            | Self::WorktreeList { .. }
+            | Self::DiffUpdated { .. }
+            | Self::WorktreeMerged { .. }
+            | Self::HandoffCreated { .. }
+            | Self::ProviderHealthUpdated { .. }
+            | Self::ContextCompacted { .. }
+            | Self::ContextCompactionFailed { .. }
+            | Self::ContextTainted { .. }
+            | Self::PinnedContext { .. }
+            | Self::MemoryList { .. }
+            | Self::MemoryChanged { .. }
+            | Self::UsageReport { .. }
+            | Self::ContextAttached { .. }
+            | Self::ExtensionNotice { .. }
+            | Self::SideChatQuestion { .. }
+            | Self::SideChatAnswer { .. }
+            | Self::SideChatPromoted { .. }
+            | Self::ExtensionList { .. }
+            | Self::SubagentUpdated { .. }
+            | Self::TaskQueueUpdated { .. }
+            | Self::CrossReviewCompleted { .. }
+            | Self::SessionSearchResults { .. }
+            | Self::MentionSuggestions { .. }
+            | Self::WorkspaceInfo { .. }
+            | Self::WorkspaceFileList { .. }
+            | Self::WorkspaceFileContent { .. }
+            | Self::ProfileStatsReport { .. }
+            | Self::SkillSaved { .. }
+            | Self::SkillContent { .. }
+            | Self::DiskUsageReportEvent { .. }
+            | Self::OrphanWorktreesCleaned { .. } => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1265,7 +1543,7 @@ mod tests {
 
     #[test]
     fn protocol_version_is_nonzero() {
-        assert_eq!(PROTOCOL_VERSION, 11);
+        assert_eq!(PROTOCOL_VERSION, 12);
     }
 
     #[test]

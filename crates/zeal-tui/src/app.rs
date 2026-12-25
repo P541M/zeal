@@ -1120,7 +1120,15 @@ impl TuiApp {
             | ServerEvent::WorkspaceFileContent { .. }
             | ServerEvent::TerminalStarted { .. }
             | ServerEvent::TerminalOutput { .. }
-            | ServerEvent::TerminalExited { .. } => {}
+            | ServerEvent::TerminalExited { .. }
+            | ServerEvent::SettingsSnapshot { .. }
+            | ServerEvent::SettingsReloaded { .. }
+            | ServerEvent::ProfileStatsReport { .. }
+            | ServerEvent::SkillSaved { .. }
+            | ServerEvent::SkillContent { .. }
+            | ServerEvent::AuditLogReport { .. }
+            | ServerEvent::DiskUsageReportEvent { .. }
+            | ServerEvent::OrphanWorktreesCleaned { .. } => {}
         }
     }
 
@@ -2102,6 +2110,7 @@ fn mcp_state_str(state: McpServerState) -> &'static str {
 fn skill_state_str(state: SkillState) -> &'static str {
     match state {
         SkillState::Active => "active",
+        SkillState::Disabled => "disabled",
         SkillState::Shadowed => "shadowed",
         SkillState::Untrusted => "untrusted",
         SkillState::Invalid => "invalid",

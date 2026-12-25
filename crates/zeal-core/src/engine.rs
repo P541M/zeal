@@ -2757,6 +2757,19 @@ impl CoreEngine {
                     session_id: Some(session_id),
                 })
             }
+
+            ClientCommand::GetSettings
+            | ClientCommand::GetProfileStats { .. }
+            | ClientCommand::ToggleSkill { .. }
+            | ClientCommand::SaveSkill { .. }
+            | ClientCommand::GetSkillContent { .. }
+            | ClientCommand::SetProviderApiKey { .. }
+            | ClientCommand::DeleteProviderApiKey { .. }
+            | ClientCommand::GetAuditLog { .. }
+            | ClientCommand::GetDiskUsage { .. }
+            | ClientCommand::CleanupOrphanWorktrees { .. } => Ok(CommandOutcome::Rejected {
+                reason: "not yet implemented".to_string(),
+            }),
         }
     }
 
