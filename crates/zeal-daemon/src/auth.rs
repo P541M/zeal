@@ -154,7 +154,8 @@ fn descends_from(
         };
         info = parent;
     }
-    false
+    // Too many ancestors to tell.
+    true
 }
 
 /// Job object without limits that a registered child and everything it starts belong to. It
@@ -183,6 +184,7 @@ impl Marker {
         Self(attached)
     }
 
+    /// Whether `pid` belongs to the marked child, or cannot be checked.
     fn covers(&self, pid: u32) -> bool {
         use windows_sys::Win32::System::JobObjects::IsProcessInJob;
         use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
@@ -191,12 +193,12 @@ impl Marker {
             return false;
         };
         let Some(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
-            return false;
+            return true;
         };
         let mut inside = 0;
         // SAFETY: both handles are valid and `inside` is writable.
         let ok = unsafe { IsProcessInJob(process.0, job.0, &mut inside) };
-        ok != 0 && inside != 0
+        ok == 0 || inside != 0
     }
 }
 
@@ -383,6 +385,12 @@ mod tests {
         assert!(descends(777), "a peer that is gone");
         assert!(!descends(50) && !descends(51));
         assert!(!descends(52), "a client whose parent ended");
+
+        let chain = |pid: u32| Some(info(pid + 1, 0, 0));
+        assert!(
+            descends_from(1000, &registered, chain),
+            "more ancestors than are checked"
+        );
     }
 
     /// Process that stays until its stdin closes.
