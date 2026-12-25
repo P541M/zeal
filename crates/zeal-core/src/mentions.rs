@@ -2,15 +2,18 @@
 
 use crate::code_intel::{SymbolIndexes, is_excluded};
 use crate::context::{Trust, frame};
+use crate::extensions::Extensions;
 use crate::permissions::redact_secrets;
 use crate::pins::{has_windows_ads, read_bounded_file, resolve_and_validate_path};
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use zeal_plugins::mention::{Found, Mention};
-use zeal_protocol::AttachedItem;
+use zeal_protocol::{AttachedItem, MentionSuggestion, MentionSuggestionKind};
+use zeal_tools::symbols::SymbolSearchArgs;
 use zeal_tools::{AstOutlineArgs, ListFilesArgs, ast_outline, list_files};
-use zeal_workspace::{GitBinary, GitView, git_view};
+use zeal_workspace::{GitBinary, GitView, git_view, is_builtin_secret};
 
 const MAX_FILE_BYTES: usize = 24_000;
 const MAX_DIR_FILES: usize = 200;
@@ -18,6 +21,288 @@ const MAX_DIR_CHARS: usize = 8_000;
 const MAX_SYMBOL_DEFS: usize = 5;
 const MAX_SYMBOL_LINES: u32 = 200;
 const DIR_OUTLINE_MARGIN_BYTES: usize = 64 * 1024;
+const MAX_SUGGEST_FILES: usize = 10_000;
+
+/// Returns ranked `@` mention autocomplete suggestions for `query` inside
+/// `workspace_root`, strictly filtering out protected secret and control paths.
+pub(crate) async fn suggest_mentions(
+    workspace_root: &Path,
+    query: &str,
+    limit: u32,
+    symbols: &SymbolIndexes,
+    extensions: Option<&Extensions>,
+    extra_protected_globs: &[String],
+) -> Vec<MentionSuggestion> {
+    let eff_limit = if limit == 0 {
+        20usize
+    } else {
+        limit.min(50) as usize
+    };
+    let needle = query
+        .trim()
+        .trim_start_matches('@')
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let mut candidates: Vec<(u8, u8, MentionSuggestion)> = Vec::new();
+
+    // 0. Built-in syntax hint (`@symbol:` prefix discovery).
+    {
+        let (label, detail) = ("@symbol:", "Reference a code symbol by name");
+        let key = label.trim_start_matches('@');
+        if let Some(tier) =
+            match_tier(key, &needle).or_else(|| needle.starts_with("symbol:").then_some(0))
+        {
+            candidates.push((
+                tier,
+                0,
+                MentionSuggestion {
+                    kind: MentionSuggestionKind::Builtin,
+                    label: label.to_string(),
+                    detail: detail.to_string(),
+                    insert_text: label.to_string(),
+                },
+            ));
+        }
+    }
+
+    // 1. Built-in Git diff mentions.
+    for (label, detail) in [
+        ("@git-diff", "Working tree diff"),
+        ("@git-staged", "Staged changes diff"),
+        ("@git-branch", "Branch diff vs base"),
+    ] {
+        let key = label.trim_start_matches('@');
+        if let Some(tier) = match_tier(key, &needle).or_else(|| {
+            (!needle.is_empty())
+                .then_some(detail)
+                .and_then(|d| d.to_ascii_lowercase().contains(&needle).then_some(2))
+        }) {
+            candidates.push((
+                tier,
+                0,
+                MentionSuggestion {
+                    kind: MentionSuggestionKind::Git,
+                    label: label.to_string(),
+                    detail: detail.to_string(),
+                    insert_text: label.to_string(),
+                },
+            ));
+        }
+    }
+
+    // 2. Enabled plugin mentions.
+    if let Some(ext) = extensions {
+        for (id, name, mentions) in ext.enabled_plugin_mentions() {
+            let prefix = format!("@{id}:");
+            if let Some(tier) = match_tier(&id, &needle)
+                .or_else(|| name.to_ascii_lowercase().contains(&needle).then_some(2))
+            {
+                let detail = if mentions.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{name} ({})", mentions.join(", "))
+                };
+                candidates.push((
+                    tier,
+                    1,
+                    MentionSuggestion {
+                        kind: MentionSuggestionKind::Plugin,
+                        label: prefix.clone(),
+                        detail,
+                        insert_text: prefix,
+                    },
+                ));
+            }
+            for mention in mentions {
+                let key = mention.trim_start_matches('@');
+                if let Some(tier) = match_tier(key, &needle) {
+                    candidates.push((
+                        tier,
+                        1,
+                        MentionSuggestion {
+                            kind: MentionSuggestionKind::Plugin,
+                            label: mention.clone(),
+                            detail: name.clone(),
+                            insert_text: mention,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. Workspace files and folders (excluding all protected/secret paths).
+    let root = workspace_root.to_path_buf();
+    let globs = extra_protected_globs.to_vec();
+    let file_items = tokio::task::spawn_blocking(move || {
+        let raw_files = list_files(
+            &root,
+            &ListFilesArgs {
+                path: None,
+                max_results: Some(MAX_SUGGEST_FILES),
+            },
+        )
+        .unwrap_or_default();
+        let mut safe_files = Vec::new();
+        let mut folders = BTreeSet::new();
+        for path in raw_files {
+            let norm = path.replace('\\', "/");
+            let trimmed = norm.trim_start_matches("./");
+            if trimmed.is_empty() || is_protected_suggestion(trimmed, &globs) {
+                continue;
+            }
+            safe_files.push(trimmed.to_string());
+            let mut cur = trimmed;
+            while let Some((parent, _)) = cur.rsplit_once('/') {
+                if !parent.is_empty() && !is_protected_suggestion(parent, &globs) {
+                    folders.insert(format!("{parent}/"));
+                }
+                cur = parent;
+            }
+        }
+        safe_files.sort();
+        (safe_files, folders)
+    })
+    .await
+    .unwrap_or_default();
+
+    for file in file_items.0 {
+        if let Some(tier) = match_path_tier(&file, &needle) {
+            let insert_text = format_path_mention(&file);
+            candidates.push((
+                tier,
+                2,
+                MentionSuggestion {
+                    kind: MentionSuggestionKind::File,
+                    label: file,
+                    detail: "file".to_string(),
+                    insert_text,
+                },
+            ));
+        }
+    }
+    for folder in file_items.1 {
+        if let Some(tier) = match_path_tier(&folder, &needle) {
+            let insert_text = format_path_mention(&folder);
+            candidates.push((
+                tier,
+                3,
+                MentionSuggestion {
+                    kind: MentionSuggestionKind::Folder,
+                    label: folder,
+                    detail: "folder".to_string(),
+                    insert_text,
+                },
+            ));
+        }
+    }
+
+    // 4. Symbols via code intelligence index.
+    let sym_query = needle
+        .strip_prefix("symbol:")
+        .unwrap_or(needle.as_str())
+        .trim();
+    if sym_query.len() >= 2 {
+        if let Ok(found) = symbols
+            .search(
+                workspace_root,
+                extra_protected_globs,
+                SymbolSearchArgs {
+                    query: sym_query.to_string(),
+                    kind: None,
+                    path: None,
+                    max_results: Some(eff_limit),
+                },
+            )
+            .await
+        {
+            for sym in found.symbols {
+                let norm = sym.path.replace('\\', "/");
+                if is_protected_suggestion(&norm, extra_protected_globs) {
+                    continue;
+                }
+                let tier = match_tier(&sym.name, sym_query).unwrap_or(2);
+                candidates.push((
+                    tier,
+                    4,
+                    MentionSuggestion {
+                        kind: MentionSuggestionKind::Symbol,
+                        label: sym.name.clone(),
+                        detail: format!("{norm}:{}", sym.line),
+                        insert_text: format!("@symbol:{}", sym.name),
+                    },
+                ));
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.label.cmp(&b.2.label))
+    });
+
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+    for (_, _, item) in candidates {
+        if seen.insert(item.insert_text.clone()) {
+            items.push(item);
+            if items.len() >= eff_limit {
+                break;
+            }
+        }
+    }
+    items
+}
+
+fn is_protected_suggestion(rel: &str, globs: &[String]) -> bool {
+    is_excluded(rel, globs) || is_builtin_secret(rel)
+}
+
+fn format_path_mention(rel: &str) -> String {
+    if rel.chars().any(char::is_whitespace) {
+        format!("@\"{rel}\"")
+    } else {
+        format!("@{rel}")
+    }
+}
+
+fn match_tier(candidate: &str, needle: &str) -> Option<u8> {
+    if needle.is_empty() {
+        return Some(1);
+    }
+    let lower = candidate.to_ascii_lowercase();
+    if lower == needle {
+        Some(0)
+    } else if lower.starts_with(needle) {
+        Some(1)
+    } else if lower.contains(needle) {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn match_path_tier(path: &str, needle: &str) -> Option<u8> {
+    if needle.is_empty() {
+        return Some(1);
+    }
+    let lower = path.to_ascii_lowercase();
+    let file_name = lower
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(&lower);
+    if file_name == needle || lower == needle {
+        Some(0)
+    } else if file_name.starts_with(needle) || lower.starts_with(needle) {
+        Some(1)
+    } else if lower.contains(needle) {
+        Some(2)
+    } else {
+        None
+    }
+}
 
 /// Resolved attachment ready to report in `ContextAttached` and include in a turn.
 #[derive(Debug, Clone, PartialEq, Eq)]

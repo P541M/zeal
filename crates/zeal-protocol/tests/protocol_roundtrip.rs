@@ -4,11 +4,11 @@ use zeal_protocol::{
     ClientCommand, ClientKind, CrossReviewSummary, DiffHunk, DiffLine, DiffLineKind, EventEnvelope,
     ExtensionScope, FileDiff, FileDiffStatus, Hello, HelloResponse, HookStage, LlmProviderKind,
     MAX_FRAME_BYTES, McpServerInfo, McpServerState, MemoryChange, MemoryEntry, MemoryProvenance,
-    MemoryScope, PROTOCOL_VERSION, PermissionDecision, PermissionScope, PinSource, PinnedItem,
-    PluginInfo, ProjectConfigFile, ProtocolError, ReviewFinding, ReviewSeverity, ServerEvent,
-    SessionSummary, SkillInfo, SkillState, SubagentSummary, TaskIsolation, TaskStatus, TaskSummary,
-    UsageRow, WorkspaceRef, WorkspaceTrustState, WorktreeStatus, WorktreeSummary, read_frame,
-    write_frame,
+    MemoryScope, MentionSuggestion, MentionSuggestionKind, PROTOCOL_VERSION, PermissionDecision,
+    PermissionScope, PinSource, PinnedItem, PluginInfo, ProjectConfigFile, ProtocolError,
+    ReviewFinding, ReviewSeverity, ServerEvent, SessionSearchMatch, SessionSummary, SkillInfo,
+    SkillState, SubagentSummary, TaskIsolation, TaskStatus, TaskSummary, UsageRow, WorkspaceRef,
+    WorkspaceTrustState, WorktreeStatus, WorktreeSummary, read_frame, write_frame,
 };
 
 #[tokio::test]
@@ -66,7 +66,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 9);
+    assert_eq!(PROTOCOL_VERSION, 10);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -495,7 +495,7 @@ fn restricted_trust_states() {
 async fn roundtrip_phase_3a_acp_and_worktree_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 9);
+    assert_eq!(PROTOCOL_VERSION, 10);
     assert_eq!(BackendKind::Acp.as_str(), "acp");
 
     for mode in [CheckoutMode::Local, CheckoutMode::Worktree] {
@@ -667,7 +667,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 9);
+    assert_eq!(PROTOCOL_VERSION, 10);
     assert_eq!(SandboxMode::default(), SandboxMode::WorkspaceWrite);
 
     for mode in [
@@ -750,7 +750,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 async fn phase_2b2_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 9);
+    assert_eq!(PROTOCOL_VERSION, 10);
 
     let commands = [
         ClientCommand::CompactSession {
@@ -920,7 +920,7 @@ async fn phase_2b2_types_round_trip() {
 async fn phase_2b3_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 9);
+    assert_eq!(PROTOCOL_VERSION, 10);
 
     let commands = [
         ClientCommand::SendPrompt {
@@ -1072,7 +1072,7 @@ fn redaction_takes_linear_time_for_repeated_markers() {
 async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 9);
+    assert_eq!(PROTOCOL_VERSION, 10);
     assert_eq!(HookStage::PreMerge.as_str(), "pre_merge");
     assert_eq!(TaskIsolation::default(), TaskIsolation::Worktree);
 
@@ -1245,6 +1245,110 @@ async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
         let env = EventEnvelope {
             session_id: "sess-1".to_string(),
             seq: idx as u64 + 1,
+            event,
+        };
+        write_frame(&mut server, &env).await.unwrap();
+        let decoded: Option<EventEnvelope> = read_frame(&mut client).await.unwrap();
+        assert_eq!(decoded, Some(env));
+    }
+}
+
+#[tokio::test]
+async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
+    let (mut client, mut server) = tokio::io::duplex(32 * 1024);
+
+    assert_eq!(PROTOCOL_VERSION, 10);
+
+    let kinds = [
+        MentionSuggestionKind::File,
+        MentionSuggestionKind::Folder,
+        MentionSuggestionKind::Symbol,
+        MentionSuggestionKind::Git,
+        MentionSuggestionKind::Plugin,
+        MentionSuggestionKind::Builtin,
+    ];
+    for kind in kinds {
+        write_frame(&mut client, &kind).await.unwrap();
+        let decoded: Option<MentionSuggestionKind> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(kind));
+    }
+
+    let commands = [
+        ClientCommand::SearchSessions {
+            query: "composer markdown".to_string(),
+            limit: 15,
+        },
+        ClientCommand::ResolveMentionQuery {
+            session_id: "sess-4a".to_string(),
+            query: "comp".to_string(),
+            limit: 20,
+        },
+        ClientCommand::GetWorkspaceInfo {
+            workspace_root: "C:\\repo".to_string(),
+        },
+    ];
+    for cmd in &commands {
+        assert!(!cmd.is_privileged(), "expected non-privileged: {cmd:?}");
+        write_frame(&mut client, cmd).await.unwrap();
+        let decoded: Option<ClientCommand> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded.as_ref(), Some(cmd));
+    }
+
+    // Verify #[serde(default)] on limit for SearchSessions and ResolveMentionQuery.
+    let search_json = r#"{"type":"search_sessions","query":"hello"}"#;
+    let decoded_search: ClientCommand = serde_json::from_str(search_json).unwrap();
+    assert!(matches!(
+        decoded_search,
+        ClientCommand::SearchSessions { ref query, limit: 0 } if query == "hello"
+    ));
+
+    let mention_json = r#"{"type":"resolve_mention_query","session_id":"s1","query":"src"}"#;
+    let decoded_mention: ClientCommand = serde_json::from_str(mention_json).unwrap();
+    assert!(matches!(
+        decoded_mention,
+        ClientCommand::ResolveMentionQuery { ref session_id, ref query, limit: 0 }
+            if session_id == "s1" && query == "src"
+    ));
+
+    let events = [
+        ServerEvent::SessionSearchResults {
+            query: "composer".to_string(),
+            matches: vec![SessionSearchMatch {
+                session_id: "sess-4a".to_string(),
+                title: "Build composer".to_string(),
+                workspace_root: "C:\\repo".to_string(),
+                snippet: "rendering the composer view...".to_string(),
+                created_at: 1_760_000_000,
+            }],
+        },
+        ServerEvent::MentionSuggestions {
+            query: "comp".to_string(),
+            items: vec![
+                MentionSuggestion {
+                    kind: MentionSuggestionKind::File,
+                    label: "src/composer.rs".to_string(),
+                    detail: "file".to_string(),
+                    insert_text: "@src/composer.rs".to_string(),
+                },
+                MentionSuggestion {
+                    kind: MentionSuggestionKind::Symbol,
+                    label: "render_composer".to_string(),
+                    detail: "src/composer.rs:42".to_string(),
+                    insert_text: "@symbol:render_composer".to_string(),
+                },
+            ],
+        },
+        ServerEvent::WorkspaceInfo {
+            workspace_root: "C:\\repo".to_string(),
+            hostname: "dev-box".to_string(),
+            git_branch: Some("main".to_string()),
+            is_git_repo: true,
+        },
+    ];
+    for (idx, event) in events.into_iter().enumerate() {
+        let env = EventEnvelope {
+            session_id: String::new(),
+            seq: idx as u64,
             event,
         };
         write_frame(&mut server, &env).await.unwrap();

@@ -441,12 +441,12 @@ fn sqlite_migrates_v1_database_to_v3_adding_worktrees_and_acp_agent() {
         .expect("init v1");
     }
 
-    let _store = EventStore::open(&db_path).expect("migrate v1 -> v5");
+    let _store = EventStore::open(&db_path).expect("migrate v1 -> v6");
     let conn = Connection::open(&db_path).expect("reopen");
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("version");
-    assert_eq!(ver, 5);
+    assert_eq!(ver, 6);
 
     let wt_table: i64 = conn
         .query_row(

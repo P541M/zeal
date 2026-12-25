@@ -89,7 +89,7 @@ fn v2_database_keeps_its_rows() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("user_version");
-    assert_eq!(ver, 5);
+    assert_eq!(ver, 6);
 
     for table in [
         "memories",
@@ -99,6 +99,7 @@ fn v2_database_keeps_its_rows() {
         "agents",
         "tasks",
         "cross_reviews",
+        "session_messages_fts",
     ] {
         let exists: i64 = conn
             .query_row(
@@ -141,7 +142,7 @@ fn reopening_changes_nothing() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("version");
-    assert_eq!(ver, 5);
+    assert_eq!(ver, 6);
 }
 
 #[test]

@@ -14,6 +14,7 @@ use zeal_core::{
     ZealPaths,
 };
 use zeal_daemon::{DaemonClient, DaemonServer};
+use zeal_gui::{GuiLaunchOptions, SurfaceStyle, ThemeMode, run_gui};
 use zeal_llm::{KeyringSecretStore, SecretStore, SecretString};
 use zeal_protocol::{
     AutonomyMode, BackendKind, ClientCommand, ClientKind, DiffLineKind, FileDiff, FileDiffStatus,
@@ -202,6 +203,8 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Launch the native GPUI desktop application.
+    Gui,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1623,19 +1626,51 @@ async fn run_usage(
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
     let paths = ZealPaths::resolve()?;
     let config = ZealConfig::load_or_default(&paths.config_file)?;
     init_tracing(&config.logging.level);
 
-    let local = LocalEngine::new();
-    let result = run_command(cli, paths, config, &local).await;
-    if let Some(engine) = local.get() {
-        engine.shutdown().await;
+    if matches!(cli.command, Some(Commands::Gui)) {
+        let workspace_root = current_workspace_root()?;
+        let exe_path =
+            std::env::current_exe().context("failed to determine current zeal executable path")?;
+        let in_process_engine = if cli.no_daemon {
+            Some(build_engine(&paths, config)?)
+        } else {
+            None
+        };
+        let opts = GuiLaunchOptions {
+            paths,
+            exe_path,
+            no_daemon: cli.no_daemon,
+            in_process_engine,
+            session_id: cli.session,
+            workspace_root,
+            backend: cli.backend.and_then(BackendArg::to_backend),
+            model: cli.model,
+            acp_agent: cli.acp_agent,
+            autonomy_mode: cli.mode.map(Into::into),
+            theme_mode: ThemeMode::Dark,
+            surface_style: SurfaceStyle::Solid,
+        };
+        run_gui(opts).context("zeal gui failed")?;
+        return Ok(());
     }
-    result
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to initialize tokio runtime")?;
+    rt.block_on(async move {
+        let local = LocalEngine::new();
+        let result = run_command(cli, paths, config, &local).await;
+        if let Some(engine) = local.get() {
+            engine.shutdown().await;
+        }
+        result
+    })
 }
 
 async fn run_command(
@@ -1754,6 +1789,9 @@ async fn run_command(
                 json,
             )
             .await
+        }
+        Some(Commands::Gui) => {
+            unreachable!("Commands::Gui is dispatched directly on the main OS thread")
         }
         None => {
             let workspace_root = current_workspace_root()?;

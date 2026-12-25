@@ -237,6 +237,22 @@ impl Extensions {
         self.catalog.enabled().map(|p| p.id.clone()).collect()
     }
 
+    /// Enabled plugins with their display names and configured `@plugin:pattern` mentions.
+    #[must_use]
+    pub fn enabled_plugin_mentions(&self) -> Vec<(String, String, Vec<String>)> {
+        self.catalog
+            .enabled()
+            .map(|p| {
+                let mentions = p
+                    .mentions
+                    .iter()
+                    .map(|rule| format!("@{}:{}", p.id, rule.pattern))
+                    .collect();
+                (p.id.clone(), p.name.clone(), mentions)
+            })
+            .collect()
+    }
+
     /// Returns Internal MCP Bridge tool descriptors for ready plugins in `allowed_plugins`.
     #[must_use]
     pub fn plugin_bridge_tools(

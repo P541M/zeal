@@ -642,3 +642,45 @@ fn set_secret_rejects_an_empty_value_and_never_prints_it() {
     assert!(text.contains("name"), "{text}");
     assert!(!text.contains("typed-value-4711"), "{text}");
 }
+
+#[test]
+fn cli_help_lists_gui_subcommand() {
+    let top = Command::new(zeal_bin())
+        .arg("--help")
+        .output()
+        .expect("run zeal --help");
+    assert!(
+        top.status.success(),
+        "zeal --help failed: stderr={}",
+        String::from_utf8_lossy(&top.stderr)
+    );
+    let top_stdout = String::from_utf8_lossy(&top.stdout);
+    assert!(
+        top_stdout.contains("gui"),
+        "zeal --help missing `gui`:\n{top_stdout}"
+    );
+
+    let gui_help = Command::new(zeal_bin())
+        .args(["gui", "--help"])
+        .output()
+        .expect("run zeal gui --help");
+    assert!(
+        gui_help.status.success(),
+        "zeal gui --help failed: stderr={}",
+        String::from_utf8_lossy(&gui_help.stderr)
+    );
+    let gui_stdout = String::from_utf8_lossy(&gui_help.stdout);
+    for expected in [
+        "--no-daemon",
+        "--session",
+        "--backend",
+        "--model",
+        "--acp-agent",
+        "--mode",
+    ] {
+        assert!(
+            gui_stdout.contains(expected),
+            "zeal gui --help missing `{expected}`:\n{gui_stdout}"
+        );
+    }
+}

@@ -1,0 +1,597 @@
+//! Streaming-safe incremental Markdown block and inline parser for `zeal-gui`.
+
+/// Styled inline run inside a Markdown heading, paragraph, blockquote, or list item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineSpan {
+    Text(String),
+    Bold(String),
+    Italic(String),
+    Code(String),
+}
+
+/// Top-level block produced by [`parse_streaming_markdown`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarkdownBlock {
+    Heading {
+        level: u8,
+        spans: Vec<InlineSpan>,
+    },
+    Paragraph(Vec<InlineSpan>),
+    CodeBlock {
+        lang: Option<String>,
+        code: String,
+        closed: bool,
+    },
+    BulletItem(Vec<InlineSpan>),
+    NumberedItem {
+        number: u32,
+        spans: Vec<InlineSpan>,
+    },
+    Blockquote(Vec<InlineSpan>),
+    HorizontalRule,
+}
+
+/// Parses potentially incomplete streaming Markdown into renderable blocks.
+///
+/// Never panics on unclosed fences, unclosed inline markers, or arbitrary
+/// multi-byte UTF-8 prefixes.
+#[must_use]
+pub fn parse_streaming_markdown(input: &str) -> Vec<MarkdownBlock> {
+    let mut blocks = Vec::new();
+    let mut paragraph_lines: Vec<&str> = Vec::new();
+    let mut fence: Option<(char, usize, Option<String>, Vec<String>)> = None;
+
+    for raw_line in input.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+
+        if let Some((fence_char, fence_len, lang, mut code_lines)) = fence.take() {
+            if is_closing_fence(line, fence_char, fence_len) {
+                blocks.push(MarkdownBlock::CodeBlock {
+                    lang,
+                    code: code_lines.join("\n"),
+                    closed: true,
+                });
+            } else {
+                code_lines.push(line.to_string());
+                fence = Some((fence_char, fence_len, lang, code_lines));
+            }
+            continue;
+        }
+
+        if let Some((fence_char, fence_len, lang)) = parse_opening_fence(line) {
+            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            fence = Some((fence_char, fence_len, lang, Vec::new()));
+            continue;
+        }
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            continue;
+        }
+
+        if is_horizontal_rule(line) {
+            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            blocks.push(MarkdownBlock::HorizontalRule);
+            continue;
+        }
+
+        if let Some((level, text)) = parse_heading(line) {
+            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            blocks.push(MarkdownBlock::Heading {
+                level,
+                spans: parse_inline_spans(text),
+            });
+            continue;
+        }
+
+        if let Some(quote_text) = parse_blockquote(line) {
+            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            blocks.push(MarkdownBlock::Blockquote(parse_inline_spans(quote_text)));
+            continue;
+        }
+
+        if let Some((indent_level, item_text)) = parse_bullet(line) {
+            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            let mut spans = parse_inline_spans(item_text);
+            if indent_level > 0 {
+                let prefix = "\u{00a0}\u{00a0}".repeat(indent_level);
+                match spans.first_mut() {
+                    Some(InlineSpan::Text(t)) => t.insert_str(0, &prefix),
+                    _ => spans.insert(0, InlineSpan::Text(prefix)),
+                }
+            }
+            blocks.push(MarkdownBlock::BulletItem(spans));
+            continue;
+        }
+
+        if let Some((number, item_text)) = parse_numbered_item(line) {
+            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            blocks.push(MarkdownBlock::NumberedItem {
+                number,
+                spans: parse_inline_spans(item_text),
+            });
+            continue;
+        }
+
+        paragraph_lines.push(line);
+    }
+
+    if let Some((_, _, lang, code_lines)) = fence {
+        blocks.push(MarkdownBlock::CodeBlock {
+            lang,
+            code: code_lines.join("\n"),
+            closed: false,
+        });
+    } else {
+        flush_paragraph(&mut paragraph_lines, &mut blocks);
+    }
+
+    blocks
+}
+
+fn flush_paragraph(lines: &mut Vec<&str>, blocks: &mut Vec<MarkdownBlock>) {
+    if lines.is_empty() {
+        return;
+    }
+    let joined = lines.join(" ");
+    lines.clear();
+    let trimmed = joined.trim();
+    if !trimmed.is_empty() {
+        blocks.push(MarkdownBlock::Paragraph(parse_inline_spans(trimmed)));
+    }
+}
+
+fn leading_spaces(line: &str) -> usize {
+    line.bytes().take_while(|&b| b == b' ').count()
+}
+
+fn parse_opening_fence(line: &str) -> Option<(char, usize, Option<String>)> {
+    let spaces = leading_spaces(line);
+    if spaces > 3 {
+        return None;
+    }
+    let trimmed = &line[spaces..];
+    let mut chars = trimmed.chars();
+    let fence_char = chars.next()?;
+    if fence_char != '`' && fence_char != '~' {
+        return None;
+    }
+    let mut len = 1usize;
+    for ch in chars {
+        if ch == fence_char {
+            len += 1;
+        } else {
+            break;
+        }
+    }
+    if len < 3 {
+        return None;
+    }
+    let rest = trimmed[len..].trim();
+    let lang = rest
+        .split_whitespace()
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((fence_char, len, lang))
+}
+
+fn is_closing_fence(line: &str, fence_char: char, min_len: usize) -> bool {
+    let spaces = leading_spaces(line);
+    if spaces > 3 {
+        return false;
+    }
+    let trimmed = line[spaces..].trim_end();
+    if trimmed.len() < min_len {
+        return false;
+    }
+    trimmed.chars().all(|ch| ch == fence_char)
+}
+
+fn is_horizontal_rule(line: &str) -> bool {
+    let spaces = leading_spaces(line);
+    if spaces > 3 {
+        return false;
+    }
+    let trimmed = line[spaces..].trim_end();
+    let mut marker: Option<char> = None;
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if ch == ' ' || ch == '\t' {
+            continue;
+        }
+        if matches!(ch, '-' | '*' | '_') {
+            if let Some(m) = marker {
+                if m != ch {
+                    return false;
+                }
+            } else {
+                marker = Some(ch);
+            }
+            count += 1;
+        } else {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn parse_blockquote(line: &str) -> Option<&str> {
+    let spaces = leading_spaces(line);
+    if spaces > 3 {
+        return None;
+    }
+    let rest = line[spaces..].strip_prefix('>')?;
+    Some(rest.strip_prefix(' ').unwrap_or(rest).trim_end())
+}
+
+fn parse_heading(line: &str) -> Option<(u8, &str)> {
+    let spaces = leading_spaces(line);
+    if spaces > 3 {
+        return None;
+    }
+    let trimmed = &line[spaces..];
+    let mut level = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
+        if ch == '#' && level < 6 {
+            level += 1;
+        } else if ch == ' ' && level > 0 {
+            let text = trimmed[idx + 1..].trim();
+            return Some((level as u8, text));
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn parse_bullet(line: &str) -> Option<(usize, &str)> {
+    let spaces = leading_spaces(line);
+    let trimmed = &line[spaces..];
+    let rest = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))?;
+    Some((spaces / 2, rest.trim()))
+}
+
+fn parse_numbered_item(line: &str) -> Option<(u32, &str)> {
+    let spaces = leading_spaces(line);
+    let trimmed = &line[spaces..];
+    let mut digit_end = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
+        if ch.is_ascii_digit() {
+            digit_end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if digit_end == 0 {
+        return None;
+    }
+    let number: u32 = trimmed[..digit_end].parse().ok()?;
+    let after = trimmed[digit_end..].strip_prefix(". ")?;
+    Some((number, after.trim()))
+}
+
+/// Scans forward for an exact closing backtick run of length `tick_len`.
+fn find_closing_ticks(input: &str, from: usize, tick_len: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            if i - start == tick_len {
+                return Some(start);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Scans forward for a closing `delim` (e.g. `***`, `**`, `*`) skipping over
+/// inline code spans and rejecting whitespace immediately before the delimiter.
+fn find_closing_emphasis(input: &str, from: usize, delim: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let tick_len = i - start;
+            if let Some(close) = find_closing_ticks(input, i, tick_len) {
+                i = close + tick_len;
+                continue;
+            }
+            continue;
+        }
+        if input.is_char_boundary(i) && input[i..].starts_with(delim) && i > from {
+            // Reject whitespace immediately before closing delimiter.
+            if let Some(prev) = input[..i].chars().next_back()
+                && !prev.is_whitespace()
+            {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_inline_link(input: &str, start: usize) -> Option<(String, String, usize)> {
+    let rest = &input[start..];
+    let after_open = rest.strip_prefix('[')?;
+    let close_bracket = after_open.find(']')?;
+    let label = &after_open[..close_bracket];
+    let after_bracket = &after_open[close_bracket + 1..];
+    let after_paren = after_bracket.strip_prefix('(')?;
+    let close_paren = after_paren.find(')')?;
+    let url = after_paren[..close_paren].trim();
+    if label.is_empty() || url.is_empty() {
+        return None;
+    }
+    let consumed = 1 + close_bracket + 1 + 1 + close_paren + 1;
+    Some((label.to_string(), url.to_string(), start + consumed))
+}
+
+fn parse_inline_spans(input: &str) -> Vec<InlineSpan> {
+    let mut spans = Vec::new();
+    let mut buf = String::new();
+    let mut iter = input.char_indices().peekable();
+
+    let advance_to = |iter: &mut std::iter::Peekable<std::str::CharIndices<'_>>, target: usize| {
+        while let Some(&(next_idx, _)) = iter.peek() {
+            if next_idx < target {
+                let _ = iter.next();
+            } else {
+                break;
+            }
+        }
+    };
+
+    while let Some((idx, ch)) = iter.next() {
+        if ch == '`' {
+            let mut tick_len = 1usize;
+            while let Some(&(_, '`')) = iter.peek() {
+                tick_len += 1;
+                let _ = iter.next();
+            }
+            let content_start = idx + tick_len;
+            if let Some(close_idx) = find_closing_ticks(input, content_start, tick_len) {
+                flush_text(&mut buf, &mut spans);
+                let mut inner = &input[content_start..close_idx];
+                if tick_len > 1
+                    && inner.len() >= 2
+                    && inner.starts_with(' ')
+                    && inner.ends_with(' ')
+                {
+                    inner = &inner[1..inner.len() - 1];
+                }
+                spans.push(InlineSpan::Code(inner.to_string()));
+                advance_to(&mut iter, close_idx + tick_len);
+                continue;
+            }
+            for _ in 0..tick_len {
+                buf.push('`');
+            }
+            continue;
+        }
+
+        if ch == '['
+            && let Some((label, url, next_idx)) = parse_inline_link(input, idx)
+        {
+            flush_text(&mut buf, &mut spans);
+            spans.push(InlineSpan::Text(format!("{label} ({url})")));
+            advance_to(&mut iter, next_idx);
+            continue;
+        }
+
+        if ch == '*' {
+            let mut star_len = 1usize;
+            while let Some(&(_, '*')) = iter.peek() {
+                if star_len < 3 {
+                    star_len += 1;
+                    let _ = iter.next();
+                } else {
+                    break;
+                }
+            }
+            let content_start = idx + star_len;
+            let starts_with_word = input[content_start..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_whitespace());
+            if starts_with_word {
+                let delim = &input[idx..content_start];
+                if let Some(close_idx) = find_closing_emphasis(input, content_start, delim) {
+                    let inner = &input[content_start..close_idx];
+                    flush_text(&mut buf, &mut spans);
+                    if star_len >= 2 {
+                        spans.push(InlineSpan::Bold(inner.to_string()));
+                    } else {
+                        spans.push(InlineSpan::Italic(inner.to_string()));
+                    }
+                    advance_to(&mut iter, close_idx + star_len);
+                    continue;
+                }
+            }
+            for _ in 0..star_len {
+                buf.push('*');
+            }
+            continue;
+        }
+
+        buf.push(ch);
+    }
+
+    flush_text(&mut buf, &mut spans);
+    spans
+}
+
+fn flush_text(buf: &mut String, spans: &mut Vec<InlineSpan>) {
+    if !buf.is_empty() {
+        spans.push(InlineSpan::Text(std::mem::take(buf)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_headings_lists_bold_code_and_fenced_blocks() {
+        let doc = "\
+# Heading One
+## Subheading
+
+A **bold** word, *italic*, and `inline_code`.
+
+- First bullet
+* Second bullet
+
+1. Step one
+2. Step two
+
+```rust
+fn main() {
+    println!(\"hi\");
+}
+```
+";
+        let blocks = parse_streaming_markdown(doc);
+        assert_eq!(
+            blocks,
+            vec![
+                MarkdownBlock::Heading {
+                    level: 1,
+                    spans: vec![InlineSpan::Text("Heading One".to_string())],
+                },
+                MarkdownBlock::Heading {
+                    level: 2,
+                    spans: vec![InlineSpan::Text("Subheading".to_string())],
+                },
+                MarkdownBlock::Paragraph(vec![
+                    InlineSpan::Text("A ".to_string()),
+                    InlineSpan::Bold("bold".to_string()),
+                    InlineSpan::Text(" word, ".to_string()),
+                    InlineSpan::Italic("italic".to_string()),
+                    InlineSpan::Text(", and ".to_string()),
+                    InlineSpan::Code("inline_code".to_string()),
+                    InlineSpan::Text(".".to_string()),
+                ]),
+                MarkdownBlock::BulletItem(vec![InlineSpan::Text("First bullet".to_string())]),
+                MarkdownBlock::BulletItem(vec![InlineSpan::Text("Second bullet".to_string())]),
+                MarkdownBlock::NumberedItem {
+                    number: 1,
+                    spans: vec![InlineSpan::Text("Step one".to_string())],
+                },
+                MarkdownBlock::NumberedItem {
+                    number: 2,
+                    spans: vec![InlineSpan::Text("Step two".to_string())],
+                },
+                MarkdownBlock::CodeBlock {
+                    lang: Some("rust".to_string()),
+                    code: "fn main() {\n    println!(\"hi\");\n}".to_string(),
+                    closed: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn handles_unclosed_code_fence_bold_and_multibyte_utf8_streaming() {
+        let doc = "# 🦀 日本語テスト\nHere is **bold 🦀** and `code_日本語`\n\n```rust\nlet x = \"🚀\";\n```";
+        let mut saw_unclosed = false;
+        let mut saw_closed = false;
+
+        for (end, _) in doc.char_indices() {
+            let prefix = &doc[..end];
+            let blocks = parse_streaming_markdown(prefix);
+            if let Some(MarkdownBlock::CodeBlock { closed, .. }) = blocks.last() {
+                if *closed {
+                    saw_closed = true;
+                } else {
+                    saw_unclosed = true;
+                }
+            }
+        }
+        let final_blocks = parse_streaming_markdown(doc);
+        if let Some(MarkdownBlock::CodeBlock { closed, lang, code }) = final_blocks.last() {
+            assert!(*closed);
+            assert_eq!(lang.as_deref(), Some("rust"));
+            assert_eq!(code, "let x = \"🚀\";");
+            saw_closed = true;
+        }
+        assert!(saw_unclosed, "expected unclosed CodeBlock while streaming");
+        assert!(saw_closed, "expected closed CodeBlock at end of stream");
+
+        // Unclosed inline syntax must render gracefully without panic.
+        let unclosed_inline = parse_streaming_markdown("streaming **half and `open");
+        assert!(!unclosed_inline.is_empty());
+    }
+
+    #[test]
+    fn handles_spaced_asterisks_double_backticks_bold_italic_and_indented_fence() {
+        // Spaced asterisks like multiplication must NOT become italic.
+        assert_eq!(
+            parse_streaming_markdown("2 * 3 * 4"),
+            vec![MarkdownBlock::Paragraph(vec![InlineSpan::Text(
+                "2 * 3 * 4".to_string()
+            )])]
+        );
+
+        // Double backtick inline code must not emit empty Code("") spans.
+        assert_eq!(
+            parse_streaming_markdown("use ``a `b` c`` here"),
+            vec![MarkdownBlock::Paragraph(vec![
+                InlineSpan::Text("use ".to_string()),
+                InlineSpan::Code("a `b` c".to_string()),
+                InlineSpan::Text(" here".to_string()),
+            ])]
+        );
+
+        // Triple asterisks represent bold+italic text without losing characters.
+        let bi = parse_streaming_markdown("***both***");
+        assert_eq!(
+            bi,
+            vec![MarkdownBlock::Paragraph(vec![InlineSpan::Bold(
+                "both".to_string()
+            )])]
+        );
+
+        // Bold containing inline code with `**` must not break early.
+        let bc = parse_streaming_markdown("**run `a ** b` now**");
+        assert_eq!(
+            bc,
+            vec![MarkdownBlock::Paragraph(vec![InlineSpan::Bold(
+                "run `a ** b` now".to_string()
+            )])]
+        );
+
+        // Closing fence indented > 3 spaces must remain inside the code block.
+        let fenced = parse_streaming_markdown("```rust\n    ```\n```");
+        assert_eq!(
+            fenced,
+            vec![MarkdownBlock::CodeBlock {
+                lang: Some("rust".to_string()),
+                code: "    ```".to_string(),
+                closed: true,
+            }]
+        );
+
+        // Blockquotes, horizontal rules, and links.
+        let extras =
+            parse_streaming_markdown("> quoted note\n\n---\n\nSee [Zeal](https://example.com)");
+        assert_eq!(extras.len(), 3);
+        assert!(matches!(extras[0], MarkdownBlock::Blockquote(_)));
+        assert_eq!(extras[1], MarkdownBlock::HorizontalRule);
+    }
+}

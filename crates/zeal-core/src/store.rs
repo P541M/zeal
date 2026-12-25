@@ -10,15 +10,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, CrossReviewSummary,
-    EventEnvelope, PermissionDecision, ReviewFinding, ServerEvent, SessionSummary, TaskIsolation,
-    TaskStatus, TaskSummary, WorktreeStatus, WorktreeSummary,
+    EventEnvelope, PermissionDecision, ReviewFinding, ServerEvent, SessionSearchMatch,
+    SessionSummary, TaskIsolation, TaskStatus, TaskSummary, WorktreeStatus, WorktreeSummary,
 };
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
 /// Databases written before Phase 2A report version 0; Phase 2A reports version 1;
 /// Phase 3A reports version 2; Phase 2B-2 reports version 3;
-/// Phase 3B reports version 4; Phase 3C reports version 5.
-const SCHEMA_VERSION: i64 = 5;
+/// Phase 3B reports version 4; Phase 3C reports version 5;
+/// Phase 4A reports version 6.
+const SCHEMA_VERSION: i64 = 6;
 
 /// Persisted metadata for a Zeal session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -478,7 +479,17 @@ impl EventStore {
                 created_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_cross_reviews_worktree
-                ON cross_reviews(worktree_id, created_at);",
+                ON cross_reviews(worktree_id, created_at);
+
+            -- Note: unicode61 treats unspaced CJK sequences as single tokens;
+            -- this is safe and never errors on multi-byte UTF-8 input.
+            CREATE VIRTUAL TABLE IF NOT EXISTS session_messages_fts USING fts5(
+                session_id UNINDEXED,
+                seq UNINDEXED,
+                title,
+                body,
+                tokenize='unicode61'
+            );",
         )?;
 
         ensure_column(&tx, "sessions", "model", "TEXT")?;
@@ -521,6 +532,9 @@ impl EventStore {
             "CREATE INDEX IF NOT EXISTS idx_workspaces_canonical_key
                 ON workspaces(canonical_key);",
         )?;
+        if found_version < 6 {
+            backfill_session_messages_fts(&tx)?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
 
@@ -627,6 +641,11 @@ impl EventStore {
                 acp_agent,
                 now
             ],
+        )?;
+        tx.execute(
+            "INSERT INTO session_messages_fts (session_id, seq, title, body)
+             VALUES (?1, 0, ?2, '')",
+            params![session_id, redact_secrets(&resolved_title)],
         )?;
 
         tx.commit()?;
@@ -770,6 +789,91 @@ impl EventStore {
             .into_iter()
             .map(|r| r.to_summary())
             .collect())
+    }
+
+    /// Searches persisted sessions by title and secret-redacted message text using FTS5.
+    ///
+    /// Empty or whitespace-only queries return the latest sessions ordered newest first.
+    /// Non-empty queries sanitize all FTS5 syntax characters safely so malformed user input
+    /// never triggers a SQLite error.
+    pub fn search_sessions(
+        &self,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<SessionSearchMatch>, CoreError> {
+        let eff_limit = if limit == 0 { 20 } else { limit.min(100) };
+        let conn = self.lock_conn()?;
+        if query.trim().is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT s.id, s.title, w.root_path, s.created_at
+                 FROM sessions s
+                 JOIN workspaces w ON w.id = s.workspace_id
+                 ORDER BY s.created_at DESC, s.id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![i64::from(eff_limit)], |row| {
+                Ok(SessionSearchMatch {
+                    session_id: row.get(0)?,
+                    title: redact_secrets(&row.get::<_, String>(1)?),
+                    workspace_root: row.get(2)?,
+                    snippet: String::new(),
+                    created_at: row.get(3)?,
+                })
+            })?;
+            return rows.collect::<Result<Vec<_>, _>>().map_err(Into::into);
+        }
+
+        let Some(fts_query) = sanitize_session_fts_query(query) else {
+            return Ok(Vec::new());
+        };
+
+        let sql_limit = i64::from(eff_limit.saturating_mul(10).min(1000));
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.title, w.root_path,
+                    snippet(session_messages_fts, -1, '', '', '...', 24),
+                    s.created_at
+             FROM session_messages_fts
+             JOIN sessions s ON s.id = session_messages_fts.session_id
+             JOIN workspaces w ON w.id = s.workspace_id
+             WHERE session_messages_fts MATCH ?1
+             ORDER BY bm25(session_messages_fts), s.created_at DESC, s.id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![fts_query, sql_limit], |row| {
+            let session_id: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            let workspace_root: String = row.get(2)?;
+            let raw_snippet: String = row.get(3)?;
+            let created_at: i64 = row.get(4)?;
+            Ok((session_id, title, workspace_root, raw_snippet, created_at))
+        })?;
+
+        let mut seen = std::collections::HashSet::new();
+        let mut results = Vec::new();
+        for row in rows {
+            let (session_id, title, workspace_root, raw_snippet, created_at) = row?;
+            if !seen.insert(session_id.clone()) {
+                continue;
+            }
+            let redacted_title = redact_secrets(&title);
+            let cleaned = redact_secrets(raw_snippet.trim());
+            let snippet = if cleaned.is_empty() {
+                redacted_title.clone()
+            } else {
+                cleaned
+            };
+            results.push(SessionSearchMatch {
+                session_id,
+                title: redacted_title,
+                workspace_root,
+                snippet,
+                created_at,
+            });
+            if results.len() >= eff_limit as usize {
+                break;
+            }
+        }
+        Ok(results)
     }
 
     /// Updates the persisted [`AutonomyMode`] for `session_id`.
@@ -1385,6 +1489,15 @@ impl EventStore {
                 params![target.session_id, seq],
             )?;
         }
+        for &seq in &hid_seqs {
+            tx.execute(
+                "DELETE FROM session_messages_fts WHERE session_id = ?1 AND seq = ?2",
+                params![target.session_id, seq],
+            )?;
+        }
+        for &seq in &revealed_seqs {
+            index_existing_event_if_searchable(&tx, &target.session_id, seq)?;
+        }
 
         let hid_json = serde_json::to_string(&hid_seqs)?;
         let rev_json = serde_json::to_string(&revealed_seqs)?;
@@ -1886,12 +1999,241 @@ fn insert_event(
             now_unix_secs()
         ],
     )?;
+    match event {
+        ServerEvent::UserMessage { content } => {
+            let redacted = redact_secrets(content);
+            if !redacted.trim().is_empty() {
+                tx.execute(
+                    "INSERT INTO session_messages_fts (session_id, seq, title, body)
+                     VALUES (?1, ?2, '', ?3)",
+                    params![session_id, next_seq, redacted],
+                )?;
+            }
+        }
+        ServerEvent::TurnCompleted => {
+            index_turn_completed_text(tx, session_id, next_seq)?;
+        }
+        _ => {}
+    }
 
     Ok(EventEnvelope {
         session_id: session_id.to_string(),
         seq: seq_from_i64(next_seq)?,
         event: event.clone(),
     })
+}
+
+fn sanitize_session_fts_query(raw: &str) -> Option<String> {
+    let terms: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|term| !term.is_empty())
+        .take(16)
+        .map(|term| format!("\"{term}\"*"))
+        .collect();
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" "))
+    }
+}
+
+fn index_turn_completed_text(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    turn_completed_seq: i64,
+) -> Result<(), CoreError> {
+    // Only stop at the previous `turn_completed`, so a `user_message` queued mid-turn
+    // does not truncate the current turn's indexed assistant output.
+    let prev_boundary: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(seq), 0)
+         FROM events
+         WHERE session_id = ?1
+           AND seq < ?2
+           AND superseded_by_checkpoint_id IS NULL
+           AND event_type = 'turn_completed'",
+        params![session_id, turn_completed_seq],
+        |row| row.get(0),
+    )?;
+    let mut stmt = tx.prepare(
+        "SELECT event_type, payload_json
+         FROM events
+         WHERE session_id = ?1
+           AND seq > ?2
+           AND seq < ?3
+           AND superseded_by_checkpoint_id IS NULL
+           AND event_type IN ('token_delta', 'tool_call_started', 'tool_call_completed')
+         ORDER BY seq ASC",
+    )?;
+    let rows = stmt.query_map(
+        params![session_id, prev_boundary, turn_completed_seq],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    let mut combined = String::new();
+    let mut saw_gap = false;
+    for row in rows {
+        let (event_type, payload) = row?;
+        if event_type == "token_delta" {
+            if let Ok(ServerEvent::TokenDelta { text }) =
+                serde_json::from_str::<ServerEvent>(&payload)
+            {
+                if saw_gap && !combined.is_empty() && !combined.ends_with(char::is_whitespace) {
+                    combined.push(' ');
+                }
+                combined.push_str(&text);
+                saw_gap = false;
+            }
+        } else {
+            saw_gap = true;
+        }
+    }
+    let redacted = redact_secrets(&combined);
+    if !redacted.trim().is_empty() {
+        tx.execute(
+            "DELETE FROM session_messages_fts WHERE session_id = ?1 AND seq = ?2",
+            params![session_id, turn_completed_seq],
+        )?;
+        tx.execute(
+            "INSERT INTO session_messages_fts (session_id, seq, title, body)
+             VALUES (?1, ?2, '', ?3)",
+            params![session_id, turn_completed_seq, redacted],
+        )?;
+    }
+    Ok(())
+}
+
+fn index_existing_event_if_searchable(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    seq: i64,
+) -> Result<(), CoreError> {
+    let row: Option<(String, String)> = tx
+        .query_row(
+            "SELECT event_type, payload_json
+             FROM events
+             WHERE session_id = ?1 AND seq = ?2 AND superseded_by_checkpoint_id IS NULL",
+            params![session_id, seq],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((event_type, payload_json)) = row else {
+        return Ok(());
+    };
+    match event_type.as_str() {
+        "user_message" => {
+            if let Ok(ServerEvent::UserMessage { content }) =
+                serde_json::from_str::<ServerEvent>(&payload_json)
+            {
+                let redacted = redact_secrets(&content);
+                if !redacted.trim().is_empty() {
+                    tx.execute(
+                        "DELETE FROM session_messages_fts WHERE session_id = ?1 AND seq = ?2",
+                        params![session_id, seq],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO session_messages_fts (session_id, seq, title, body)
+                         VALUES (?1, ?2, '', ?3)",
+                        params![session_id, seq, redacted],
+                    )?;
+                }
+            }
+        }
+        "turn_completed" => {
+            index_turn_completed_text(tx, session_id, seq)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn backfill_session_messages_fts(tx: &Transaction<'_>) -> Result<(), CoreError> {
+    tx.execute("DELETE FROM session_messages_fts", [])?;
+    let sessions: Vec<(String, String)> = {
+        let mut stmt = tx.prepare("SELECT id, title FROM sessions")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for (sid, title) in sessions {
+        tx.execute(
+            "INSERT INTO session_messages_fts (session_id, seq, title, body)
+             VALUES (?1, 0, ?2, '')",
+            params![sid, redact_secrets(&title)],
+        )?;
+    }
+
+    let events: Vec<(String, i64, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT session_id, seq, event_type, payload_json
+             FROM events
+             WHERE superseded_by_checkpoint_id IS NULL
+               AND event_type IN (
+                   'user_message', 'token_delta', 'tool_call_started',
+                   'tool_call_completed', 'turn_completed'
+               )
+             ORDER BY session_id ASC, seq ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let mut current_session: Option<String> = None;
+    let mut pending_assistant = String::new();
+    let mut saw_gap = false;
+    for (sid, seq, event_type, payload_json) in events {
+        if current_session.as_deref() != Some(sid.as_str()) {
+            current_session = Some(sid.clone());
+            pending_assistant.clear();
+            saw_gap = false;
+        }
+        match event_type.as_str() {
+            "user_message" => {
+                if let Ok(ServerEvent::UserMessage { content }) =
+                    serde_json::from_str::<ServerEvent>(&payload_json)
+                {
+                    let redacted = redact_secrets(&content);
+                    if !redacted.trim().is_empty() {
+                        tx.execute(
+                            "INSERT INTO session_messages_fts (session_id, seq, title, body)
+                             VALUES (?1, ?2, '', ?3)",
+                            params![sid, seq, redacted],
+                        )?;
+                    }
+                }
+            }
+            "token_delta" => {
+                if let Ok(ServerEvent::TokenDelta { text }) =
+                    serde_json::from_str::<ServerEvent>(&payload_json)
+                {
+                    if saw_gap
+                        && !pending_assistant.is_empty()
+                        && !pending_assistant.ends_with(char::is_whitespace)
+                    {
+                        pending_assistant.push(' ');
+                    }
+                    pending_assistant.push_str(&text);
+                    saw_gap = false;
+                }
+            }
+            "tool_call_started" | "tool_call_completed" => {
+                saw_gap = true;
+            }
+            "turn_completed" => {
+                let redacted = redact_secrets(&pending_assistant);
+                pending_assistant.clear();
+                saw_gap = false;
+                if !redacted.trim().is_empty() {
+                    tx.execute(
+                        "INSERT INTO session_messages_fts (session_id, seq, title, body)
+                         VALUES (?1, ?2, '', ?3)",
+                        params![sid, seq, redacted],
+                    )?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn seq_from_i64(value: i64) -> Result<u64, CoreError> {
@@ -2403,5 +2745,8 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::SubagentUpdated { .. } => "subagent_updated",
         ServerEvent::TaskQueueUpdated { .. } => "task_queue_updated",
         ServerEvent::CrossReviewCompleted { .. } => "cross_review_completed",
+        ServerEvent::SessionSearchResults { .. } => "session_search_results",
+        ServerEvent::MentionSuggestions { .. } => "mention_suggestions",
+        ServerEvent::WorkspaceInfo { .. } => "workspace_info",
     }
 }

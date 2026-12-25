@@ -59,7 +59,7 @@ use zeal_tools::lsp::{LspManager, LspStatus, ProcessHooks};
 use zeal_workspace::{
     RestoreTarget, Snapshot, WorkspaceDiffLineKind, WorkspaceError, WorkspaceFileDiff,
     WorkspaceFileDiffStatus, WorktreeManager, apply_selected_hunks, compute_worktree_diff,
-    diff_stat, find_git,
+    diff_stat, find_git, workspace_git_info,
 };
 
 /// Default capacity of the live event broadcast channel.
@@ -722,6 +722,47 @@ fn workspace_globs(
     globs.sort();
     globs.dedup();
     globs
+}
+
+fn current_hostname() -> String {
+    #[cfg(windows)]
+    {
+        if let Ok(name) = std::env::var("COMPUTERNAME") {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(name) = std::env::var("HOSTNAME") {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        if let Ok(name) = std::fs::read_to_string("/etc/hostname") {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(output) = std::process::Command::new("scutil")
+                .args(["--get", "LocalHostName"])
+                .output()
+                && output.status.success()
+            {
+                let trimmed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !trimmed.is_empty() {
+                    return trimmed;
+                }
+            }
+        }
+    }
+    "localhost".to_string()
 }
 
 /// Runs a blocking store or filesystem operation off the async runtime.
@@ -2472,6 +2513,67 @@ impl CoreEngine {
             } => {
                 self.handle_address_review_findings(session_id, review_id)
                     .await
+            }
+
+            ClientCommand::SearchSessions { query, limit } => {
+                let store = Arc::clone(&self.store);
+                let q = query.clone();
+                let matches = blocking(move || store.search_sessions(&q, limit)).await?;
+                Ok(CommandOutcome::Direct(ServerEvent::SessionSearchResults {
+                    query,
+                    matches,
+                }))
+            }
+
+            ClientCommand::ResolveMentionQuery {
+                session_id,
+                query,
+                limit,
+            } => {
+                let store = Arc::clone(&self.store);
+                let broker = Arc::clone(&self.broker);
+                let (workspace_root, globs) = blocking(move || {
+                    let session = store.get_session(&session_id)?;
+                    let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
+                    let latest_globs =
+                        store.latest_workspace_protected_globs(&session.workspace_root)?;
+                    let globs = workspace_globs(&broker, &trust, latest_globs);
+                    Ok((session.workspace_root, globs))
+                })
+                .await?;
+                let symbols = self.backends.symbol_indexes();
+                let items = crate::mentions::suggest_mentions(
+                    Path::new(&workspace_root),
+                    &query,
+                    limit,
+                    &symbols,
+                    self.extensions.as_deref(),
+                    &globs,
+                )
+                .await;
+                Ok(CommandOutcome::Direct(ServerEvent::MentionSuggestions {
+                    query,
+                    items,
+                }))
+            }
+
+            ClientCommand::GetWorkspaceInfo { workspace_root } => {
+                let git_bin = self.config.checkpoints.git_binary.clone();
+                let root = workspace_root.clone();
+                let (hostname, is_git_repo, git_branch) = blocking(move || {
+                    let hostname = current_hostname();
+                    let root_path = Path::new(&root);
+                    let (is_git_repo, git_branch) = find_git(git_bin.as_deref(), root_path)
+                        .map_or((false, None), |git| workspace_git_info(&git, root_path));
+                    Ok((hostname, is_git_repo, git_branch))
+                })
+                .await?;
+                Ok(CommandOutcome::Direct(ServerEvent::WorkspaceInfo {
+                    workspace_root,
+                    hostname,
+                    git_branch,
+                    is_git_repo,
+                }))
             }
         }
     }
