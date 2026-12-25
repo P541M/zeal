@@ -757,7 +757,17 @@ impl PermissionBroker {
             .iter()
             .chain(&overlay.mcp_denylist)
             .map(String::as_str)
-            .find(|entry| mcp_entry_matches(&entry.trim().to_ascii_lowercase(), &tool_lower))
+            .find(|entry| {
+                let entry = entry.trim().to_ascii_lowercase();
+                mcp_entry_matches(&entry, &tool_lower)
+                    // A second tool whose name reads the same gets a hash at the end.
+                    || tool_lower
+                        .strip_prefix(&entry)
+                        .and_then(|rest| rest.strip_prefix('_'))
+                        .is_some_and(|hash| {
+                            hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+            })
     }
 
     fn has_session_grant(&self, session_id: &str, tool_name: &str, action: ToolActionKind) -> bool {

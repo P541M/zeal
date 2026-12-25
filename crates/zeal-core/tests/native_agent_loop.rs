@@ -388,6 +388,12 @@ async fn native_agent_loads_skill_on_demand_and_enforces_max_steps() {
     ]);
 
     let store = Arc::new(EventStore::open(&state.path().join("zeal.db")).expect("db"));
+    // Skills of a repository are loaded only once the user trusts it.
+    let root = ws.path().to_string_lossy().into_owned();
+    let review = zeal_core::WorkspaceTrust::evaluate(&store, &root);
+    assert!(review.state.is_restricted());
+    let sha = review.bundle_sha256.expect("hash");
+    zeal_core::WorkspaceTrust::grant(&store, &root, &sha).expect("trust");
     let mut reg = BackendRegistry::new();
     reg.register(Arc::new(NativeAgentBackend::with_provider_override(
         Arc::clone(&store),

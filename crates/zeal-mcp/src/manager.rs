@@ -15,7 +15,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use zeal_protocol::McpServerState;
 
-const LIVE_PROC_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time to kill a server and read its last output, on top of the time it gets to stop itself.
+const STOP_MARGIN: Duration = Duration::from_secs(3);
 
 struct ServerSlot {
     spec: ServerSpec,
@@ -60,8 +61,8 @@ struct ManagerInner {
     resolver: Resolver,
     limits: Limits,
     /// Start tasks that still exist. An aborted task can get as far as spawning its process
-    /// before it ends, so waiting for processes alone is not enough. Never locked together
-    /// with `state` by [`StartGuard`], which may drop while `state` is locked.
+    /// before it ends, so waiting for processes alone is not enough. [`StartGuard`] may drop
+    /// while `state` is locked, so `state` is never locked while this is.
     starting: Mutex<HashMap<(PathBuf, String), usize>>,
     notify_tx: watch::Sender<u64>,
     notify_rx: watch::Receiver<u64>,
@@ -97,6 +98,24 @@ impl Drop for StartGuard {
 }
 
 impl ManagerInner {
+    /// Servers of `root`, or of all workspaces, that left the configuration but have not
+    /// ended yet. Another caller is stopping them.
+    fn leaving(&self, state: &ManagerState, root: Option<&Path>) -> Vec<(PathBuf, String)> {
+        let starting: Vec<(PathBuf, String)> = self
+            .starting
+            .lock()
+            .map(|starting| starting.keys().cloned().collect())
+            .unwrap_or_default();
+        state
+            .live_procs
+            .keys()
+            .cloned()
+            .chain(starting)
+            .filter(|key| root.is_none_or(|root| key.0 == root))
+            .filter(|key| !state.servers.contains_key(key))
+            .collect()
+    }
+
     fn has_start_task(&self, key: &(PathBuf, String)) -> bool {
         self.starting
             .lock()
@@ -144,6 +163,15 @@ impl ManagerInner {
 pub struct McpPause {
     inner: Arc<ManagerInner>,
     canonical_root: PathBuf,
+    all_stopped: bool,
+}
+
+impl McpPause {
+    /// Whether every `stdio` server of the workspace has ended. If not, one may still use files.
+    #[must_use]
+    pub fn all_stopped(&self) -> bool {
+        self.all_stopped
+    }
 }
 
 impl Drop for McpPause {
@@ -198,20 +226,63 @@ impl McpManager {
         wait: Duration,
     ) -> Vec<ServerStatus> {
         let canonical_root = canonicalize_root(root);
+        self.apply(&canonical_root, specs, true).await;
+        self.wait_while_starting(&canonical_root, None, wait).await;
+        self.status(&canonical_root)
+    }
+
+    /// Like [`ensure`](Self::ensure) for a single server; leaves all others alone.
+    pub async fn ensure_one(
+        &self,
+        root: &Path,
+        spec: ServerSpec,
+        wait: Duration,
+    ) -> Option<ServerStatus> {
+        let canonical_root = canonicalize_root(root);
+        let server = spec.name.clone();
+        self.apply(&canonical_root, vec![spec], false).await;
+        self.wait_for(&canonical_root, &server, wait).await
+    }
+
+    /// Waits until `server` is no longer starting, for `wait` at most, and returns its status.
+    pub async fn wait_for(
+        &self,
+        root: &Path,
+        server: &str,
+        wait: Duration,
+    ) -> Option<ServerStatus> {
+        let canonical_root = canonicalize_root(root);
+        self.wait_while_starting(&canonical_root, Some(server), wait)
+            .await;
+        self.status(&canonical_root)
+            .into_iter()
+            .find(|status| status.name == server)
+    }
+
+    /// Longest time that a server may take to start.
+    #[must_use]
+    pub fn start_timeout(&self) -> Duration {
+        self.inner.limits.start_timeout
+    }
+
+    async fn apply(&self, canonical_root: &Path, specs: Vec<ServerSpec>, stop_missing: bool) {
+        let canonical_root = canonical_root.to_path_buf();
         let mut to_stop: Vec<Arc<McpClient>> = Vec::new();
         let mut removed_keys_to_wait: Vec<(PathBuf, String)> = Vec::new();
         let mut to_spawn: Vec<(String, ServerSpec, u64, Option<Arc<McpClient>>)> = Vec::new();
 
         {
             let Ok(mut state) = self.inner.state.lock() else {
-                return Vec::new();
+                return;
             };
 
             let wanted_names: HashSet<String> = specs.iter().map(|s| s.name.clone()).collect();
             let removed_keys: Vec<(PathBuf, String)> = state
                 .servers
                 .keys()
-                .filter(|(r, name)| *r == canonical_root && !wanted_names.contains(name))
+                .filter(|(r, name)| {
+                    stop_missing && *r == canonical_root && !wanted_names.contains(name)
+                })
                 .cloned()
                 .collect();
 
@@ -372,11 +443,8 @@ impl McpManager {
             client.stop().await;
         }
         if !removed_keys_to_wait.is_empty() {
-            self.wait_for_live_procs(&removed_keys_to_wait).await;
+            self.wait_or_warn(&removed_keys_to_wait).await;
         }
-
-        self.wait_while_starting(&canonical_root, wait).await;
-        self.status(&canonical_root)
     }
 
     /// Calls a tool on a ready MCP server.
@@ -567,12 +635,13 @@ impl McpManager {
                     affected_keys.push(key);
                 }
             }
+            affected_keys.extend(self.inner.leaving(&state, Some(&canonical_root)));
         }
         self.inner.bump_notify();
         for client in to_stop {
             client.stop().await;
         }
-        self.wait_for_live_procs(&affected_keys).await;
+        self.wait_or_warn(&affected_keys).await;
     }
 
     /// Stops all `stdio` servers in `root` (waiting until every process, including any
@@ -586,6 +655,7 @@ impl McpManager {
                 return McpPause {
                     inner: Arc::clone(&self.inner),
                     canonical_root,
+                    all_stopped: false,
                 };
             };
             *state.paused.entry(canonical_root.clone()).or_insert(0) += 1;
@@ -609,15 +679,17 @@ impl McpManager {
                     affected_keys.push(key);
                 }
             }
+            affected_keys.extend(self.inner.leaving(&state, Some(&canonical_root)));
         }
         self.inner.bump_notify();
         for client in to_stop {
             client.stop().await;
         }
-        self.wait_for_live_procs(&affected_keys).await;
+        let all_stopped = self.wait_for_live_procs(&affected_keys).await;
         McpPause {
             inner: Arc::clone(&self.inner),
             canonical_root,
+            all_stopped,
         }
     }
 
@@ -636,46 +708,56 @@ impl McpManager {
                 }
                 all_keys.push(key);
             }
-            for key in state.live_procs.keys() {
-                if !all_keys.contains(key) {
-                    all_keys.push(key.clone());
-                }
-            }
+            all_keys.extend(self.inner.leaving(&state, None));
         }
         self.inner.bump_notify();
         for client in to_stop {
             client.stop().await;
         }
-        self.wait_for_live_procs(&all_keys).await;
+        self.wait_or_warn(&all_keys).await;
     }
 
-    async fn wait_for_live_procs(&self, keys: &[(PathBuf, String)]) {
+    async fn wait_or_warn(&self, keys: &[(PathBuf, String)]) {
+        if !self.wait_for_live_procs(keys).await {
+            tracing::warn!("an MCP server did not stop in time");
+        }
+    }
+
+    /// Waits until nothing of `keys` starts or runs. Returns whether that happened in time.
+    async fn wait_for_live_procs(&self, keys: &[(PathBuf, String)]) -> bool {
         if keys.is_empty() {
-            return;
+            return true;
         }
         let mut rx = self.inner.notify_rx.clone();
-        let _ = tokio::time::timeout(LIVE_PROC_WAIT_TIMEOUT, async {
+        let wait = self.inner.limits.shutdown_timeout + STOP_MARGIN;
+        tokio::time::timeout(wait, async {
             loop {
                 // Start tasks first: one that ends has already counted its process.
                 let any_starting = keys.iter().any(|k| self.inner.has_start_task(k));
                 let any_live = {
                     let Ok(state) = self.inner.state.lock() else {
-                        return;
+                        return false;
                     };
                     keys.iter().any(|k| state.live_count(k) > 0)
                 };
                 if !any_starting && !any_live {
-                    return;
+                    return true;
                 }
                 if rx.changed().await.is_err() {
-                    return;
+                    return false;
                 }
             }
         })
-        .await;
+        .await
+        .unwrap_or(false)
     }
 
-    async fn wait_while_starting(&self, canonical_root: &Path, wait: Duration) {
+    async fn wait_while_starting(
+        &self,
+        canonical_root: &Path,
+        server: Option<&str>,
+        wait: Duration,
+    ) {
         let mut rx = self.inner.notify_rx.clone();
         let _ = tokio::time::timeout(wait, async {
             loop {
@@ -683,8 +765,10 @@ impl McpManager {
                     let Ok(state) = self.inner.state.lock() else {
                         return;
                     };
-                    state.servers.iter().any(|((r, _), slot)| {
-                        r == canonical_root && slot.state == McpServerState::Starting
+                    state.servers.iter().any(|((r, name), slot)| {
+                        r == canonical_root
+                            && server.is_none_or(|server| server == name)
+                            && slot.state == McpServerState::Starting
                     })
                 };
                 if !any_starting {

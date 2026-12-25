@@ -125,6 +125,8 @@ pub struct WorkspaceTrust {
     pub policy: ProjectPolicy,
     pub files: Vec<ProjectConfigFile>,
     pub notices: Vec<String>,
+    /// MCP settings as written, trusted or not. Only for display; use `policy.mcp`.
+    pub declared_mcp: ProjectMcp,
     key: Option<String>,
 }
 
@@ -155,6 +157,7 @@ impl WorkspaceTrust {
             policy: ProjectPolicy::default(),
             files: Vec::new(),
             notices: Vec::new(),
+            declared_mcp: ProjectMcp::default(),
             key: None,
         };
         let bundle = match read_bundle(root, home, ancestor_stop) {
@@ -180,6 +183,7 @@ impl WorkspaceTrust {
                 return trust;
             }
         };
+        trust.declared_mcp = policy.mcp.clone();
         trust.notices = notices.into_iter().map(|n| redact_secrets(&n)).collect();
 
         match store.trusted_bundle(&key) {

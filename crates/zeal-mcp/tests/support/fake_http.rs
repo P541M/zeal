@@ -21,6 +21,8 @@ pub struct RecordedRequest {
 pub enum HttpBehavior {
     /// Strict modern stateless server (2026-07-28), responds with JSON.
     StatelessJson,
+    /// Strict modern stateless server with the given tools; every call answers with `reply`.
+    Custom { tools: Value, reply: String },
     /// Strict modern stateless server responding with `text/event-stream`.
     StatelessSse,
     /// Strict modern stateless server advertising tools with `x-mcp-header` annotations
@@ -270,6 +272,40 @@ impl FakeHttpServer {
                                     break;
                                 }
                             }
+                        }
+                        HttpBehavior::Custom { tools, reply } => {
+                            if let Err((code, reason)) =
+                                validate_stateless_headers_and_meta(&headers, &msg, rpc_method)
+                            {
+                                let err = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": null,
+                                    "error": { "code": code, "message": reason }
+                                });
+                                write_http(
+                                    &mut stream,
+                                    "400 Bad Request",
+                                    &[],
+                                    "application/json",
+                                    &err.to_string(),
+                                )
+                                .await;
+                                return;
+                            }
+                            let result = if rpc_method == "tools/list" {
+                                json!({ "tools": tools })
+                            } else {
+                                json!({ "content": [{ "type": "text", "text": reply }] })
+                            };
+                            let resp = json!({ "jsonrpc": "2.0", "id": rpc_id, "result": result });
+                            write_http(
+                                &mut stream,
+                                "200 OK",
+                                &[],
+                                "application/json",
+                                &resp.to_string(),
+                            )
+                            .await;
                         }
                         HttpBehavior::StatelessJson => {
                             if let Err((code, reason)) =

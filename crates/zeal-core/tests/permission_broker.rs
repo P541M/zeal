@@ -1378,6 +1378,24 @@ fn mcp_denylist_accepts_any_trailing_wildcard() {
         broker.evaluate(AutonomyMode::Yolo, ws.path(), &denied),
         BrokerVerdict::Deny { .. }
     ));
+    // A second tool that reads the same after cleaning gets a hash; the rule covers it too.
+    let exact = PermissionsConfig {
+        mcp_denylist: vec!["mcp__docs__get_page".to_string()],
+        ..PermissionsConfig::default()
+    };
+    let exact = PermissionBroker::new(exact, state.path().to_path_buf());
+    for (name, denied) in [
+        ("mcp__docs__get_page_1a2b3c4d", true),
+        ("mcp__docs__get_page_contents", false),
+    ] {
+        let request = native_mcp_request("s", name, vec![], None);
+        let verdict = exact.evaluate(AutonomyMode::Yolo, ws.path(), &request);
+        assert_eq!(
+            matches!(verdict, BrokerVerdict::Deny { .. }),
+            denied,
+            "{name}"
+        );
+    }
     // The allowlist takes whole servers or exact names only.
     let asked = native_mcp_request("s", "mcp__docs__get_page", vec![], None);
     assert!(matches!(

@@ -93,6 +93,7 @@ fn serve() {
     let mut log_path: Option<String> = None;
     let mut gate_path: Option<String> = None;
     let mut extra_arg: Option<String> = None;
+    let mut tools_path: Option<String> = None;
 
     for arg in std::env::args() {
         if let Some(val) = arg.strip_prefix("scenario=") {
@@ -103,6 +104,8 @@ fn serve() {
             gate_path = Some(val.to_string());
         } else if let Some(val) = arg.strip_prefix("extra=") {
             extra_arg = Some(val.to_string());
+        } else if let Some(val) = arg.strip_prefix("tools=") {
+            tools_path = Some(val.to_string());
         }
     }
     let Some(scenario) = scenario else {
@@ -432,6 +435,17 @@ fn serve() {
                 if scenario == "noise" {
                     let _ = writeln!(stdout, "non-json noise before tools/list");
                     let _ = stdout.flush();
+                }
+                // `custom`: the tools in the JSON file named by `tools=`, read anew each time.
+                if scenario == "custom" {
+                    let path = tools_path.as_deref().expect("tools= argument");
+                    let text = std::fs::read_to_string(path).expect("tools file");
+                    let tools: Value = serde_json::from_str(&text).expect("tools json");
+                    write_json(
+                        &mut stdout,
+                        &json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tools } }),
+                    );
+                    continue;
                 }
                 if scenario == "list_non_complete" {
                     write_json(

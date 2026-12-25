@@ -502,67 +502,150 @@ async fn different_tools_after_a_restart_are_reported() {
     mgr.shutdown().await;
 }
 
+/// A server whose start waits in the resolver, just before its process is spawned.
+struct HeldStart {
+    mgr: McpManager,
+    running: Arc<std::sync::atomic::AtomicI64>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+impl HeldStart {
+    async fn new(ws: &Path, log: &Path, limits: Limits) -> Self {
+        let running = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let (up, down) = (Arc::clone(&running), Arc::clone(&running));
+        let hooks = ManagerHooks {
+            on_spawn: Arc::new(move |_| {
+                up.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+            on_exit: Arc::new(move |_| {
+                down.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+            tools_changed: Arc::new(|_| {}),
+        };
+        let (reached_tx, mut reached_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let resolver: Resolver = Arc::new(move |_| {
+            let _ = reached_tx.send(());
+            let _ = release_rx
+                .lock()
+                .expect("lock")
+                .recv_timeout(Duration::from_secs(10));
+            Ok("resolved-value".to_string())
+        });
+        let mgr = McpManager::new(hooks, resolver, limits);
+
+        let mut spec = stdio_spec("early", fake_mcp::command("modern", log), ws);
+        spec.config.env_from.insert(
+            "EARLY_VALUE".to_string(),
+            zeal_mcp::ValueRef::Env("EARLY_VALUE".to_string()),
+        );
+        mgr.ensure(ws, vec![spec], Duration::ZERO).await;
+        tokio::time::timeout(Duration::from_secs(5), reached_rx.recv())
+            .await
+            .expect("start reached the resolver")
+            .expect("resolver signal");
+        Self {
+            mgr,
+            running,
+            release,
+        }
+    }
+
+    /// Removes the server from the configuration, without waiting for its end.
+    async fn remove(&self, ws: &Path) {
+        let removal = self.mgr.ensure(ws, Vec::new(), Duration::ZERO);
+        assert!(
+            tokio::time::timeout(Duration::ZERO, removal).await.is_err(),
+            "the removal did not wait for the start"
+        );
+    }
+
+    fn running(&self) -> i64 {
+        self.running.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+async fn is_pending<F: Future>(future: &mut std::pin::Pin<Box<F>>) -> bool {
+    tokio::time::timeout(Duration::ZERO, future).await.is_err()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pause_waits_for_a_start_that_has_no_process_yet() {
     let ws = TempDir::new().expect("ws");
-    let log_dir = TempDir::new().expect("logs");
-    let running = Arc::new(std::sync::atomic::AtomicI64::new(0));
-    let (up, down) = (Arc::clone(&running), Arc::clone(&running));
-    let hooks = ManagerHooks {
-        on_spawn: Arc::new(move |_| {
-            up.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }),
-        on_exit: Arc::new(move |_| {
-            down.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        }),
-        tools_changed: Arc::new(|_| {}),
-    };
+    let logs = TempDir::new().expect("logs");
+    let held = HeldStart::new(ws.path(), &logs.path().join("early.jsonl"), test_limits()).await;
 
-    // The resolver runs just before the process is spawned; hold the start there.
-    let (reached_tx, mut reached_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let release_rx = std::sync::Mutex::new(release_rx);
-    let resolver: Resolver = Arc::new(move |_| {
-        let _ = reached_tx.send(());
-        let _ = release_rx
-            .lock()
-            .expect("lock")
-            .recv_timeout(Duration::from_secs(10));
-        Ok("resolved-value".to_string())
-    });
-    let mgr = McpManager::new(hooks, resolver, test_limits());
-
-    let log = log_dir.path().join("early.jsonl");
-    let mut spec = stdio_spec(
-        "early",
-        fake_mcp::command_with_args("modern", &log, &[]),
-        ws.path(),
-    );
-    spec.config.env_from.insert(
-        "EARLY_VALUE".to_string(),
-        zeal_mcp::ValueRef::Env("EARLY_VALUE".to_string()),
-    );
-    mgr.ensure(ws.path(), vec![spec], Duration::ZERO).await;
-    tokio::time::timeout(Duration::from_secs(5), reached_rx.recv())
-        .await
-        .expect("start reached the resolver")
-        .expect("resolver signal");
-
-    let mut pause = Box::pin(mgr.pause(ws.path()));
+    let mut pause = Box::pin(held.mgr.pause(ws.path()));
     assert!(
-        tokio::time::timeout(Duration::ZERO, &mut pause)
-            .await
-            .is_err(),
+        is_pending(&mut pause).await,
         "pause returned while a start could still spawn a process"
     );
-    release_tx.send(()).expect("release");
+    held.release.send(()).expect("release");
     let guard = tokio::time::timeout(Duration::from_secs(8), pause)
         .await
         .expect("pause timeout");
-    assert_eq!(running.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(guard.all_stopped());
+    assert_eq!(held.running(), 0);
 
     drop(guard);
-    mgr.shutdown().await;
+    held.mgr.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pause_and_shutdown_wait_for_a_server_that_is_being_removed() {
+    let ws = TempDir::new().expect("ws");
+    let logs = TempDir::new().expect("logs");
+    let held = HeldStart::new(ws.path(), &logs.path().join("early.jsonl"), test_limits()).await;
+    held.remove(ws.path()).await;
+
+    let mut pause = Box::pin(held.mgr.pause(ws.path()));
+    assert!(
+        is_pending(&mut pause).await,
+        "pause ignored a removed server"
+    );
+    let mut withdraw = Box::pin(held.mgr.stop_where(ws.path(), |_| true));
+    assert!(
+        is_pending(&mut withdraw).await,
+        "stop_where ignored a removed server"
+    );
+    let mut shutdown = Box::pin(held.mgr.shutdown());
+    assert!(
+        is_pending(&mut shutdown).await,
+        "shutdown ignored a removed server"
+    );
+
+    held.release.send(()).expect("release");
+    let guard = tokio::time::timeout(Duration::from_secs(8), async {
+        withdraw.await;
+        shutdown.await;
+        pause.await
+    })
+    .await
+    .expect("timeout");
+    assert!(guard.all_stopped());
+    assert_eq!(held.running(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pause_reports_a_server_that_does_not_stop() {
+    let ws = TempDir::new().expect("ws");
+    let logs = TempDir::new().expect("logs");
+    let limits = Limits {
+        shutdown_timeout: Duration::ZERO,
+        ..test_limits()
+    };
+    let held = HeldStart::new(ws.path(), &logs.path().join("early.jsonl"), limits).await;
+
+    let guard = tokio::time::timeout(Duration::from_secs(8), held.mgr.pause(ws.path()))
+        .await
+        .expect("pause timeout");
+    assert!(!guard.all_stopped());
+
+    held.release.send(()).expect("release");
+    drop(guard);
+    held.mgr.shutdown().await;
+    assert_eq!(held.running(), 0);
 }
 
 #[tokio::test]
@@ -703,6 +786,37 @@ async fn unused_server_stops() {
 
     let st_after = mgr.status(ws.path());
     assert_eq!(st_after[0].state, McpServerState::Stopped);
+
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn one_server_starts_without_touching_the_others() {
+    let ws = TempDir::new().expect("ws");
+    let logs = TempDir::new().expect("logs");
+    let mgr = McpManager::new(ManagerHooks::default(), empty_resolver(), test_limits());
+    let spec = |name: &str| {
+        let log = logs.path().join(format!("{name}.jsonl"));
+        stdio_spec(name, fake_mcp::command("modern", &log), ws.path())
+    };
+    let starts = |name: &str| {
+        fake_mcp::read_log(&logs.path().join(format!("{name}.jsonl")))
+            .iter()
+            .filter(|entry| entry["event"] == "start")
+            .count()
+    };
+
+    mgr.ensure(ws.path(), vec![spec("first")], Duration::from_secs(10))
+        .await;
+    let status = mgr
+        .ensure_one(ws.path(), spec("second"), Duration::from_secs(10))
+        .await
+        .expect("status");
+    assert_eq!(status.state, McpServerState::Ready);
+    let all = mgr.status(ws.path());
+    assert_eq!(all.len(), 2);
+    assert!(all.iter().all(|s| s.state == McpServerState::Ready));
+    assert_eq!((starts("first"), starts("second")), (1, 1));
 
     mgr.shutdown().await;
 }
