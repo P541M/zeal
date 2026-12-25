@@ -1,9 +1,12 @@
 //! MCP servers and plugins as tools of the native agent and as targets of mentions.
 
 use crate::config::ZealConfig;
-use crate::permissions::{MAX_TOOL_NAME_LEN, hashed_tool_name, provider_safe_name};
+use crate::permissions::{
+    BrokerVerdict, MAX_TOOL_NAME_LEN, PermissionBroker, ToolActionKind, ToolPermissionRequest,
+    hashed_tool_name, provider_safe_name,
+};
 use crate::trust::WorkspaceTrust;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -19,7 +22,8 @@ use zeal_mcp::{
 };
 use zeal_plugins::{Override, PluginCatalog};
 use zeal_protocol::{
-    ExtensionScope, McpServerInfo, McpServerState, PluginInfo, WorkspaceTrustState, redact_secrets,
+    AutonomyMode, ExtensionScope, McpServerInfo, McpServerState, PluginInfo, WorkspaceTrustState,
+    redact_secrets,
 };
 
 /// Longest time a turn waits for its servers. Slower ones join a later turn.
@@ -225,6 +229,130 @@ impl Extensions {
     pub fn plugin_ids(&self) -> Vec<&str> {
         let plugins = self.catalog.plugins.iter();
         plugins.map(|plugin| plugin.id.as_str()).collect()
+    }
+
+    /// IDs of currently enabled plugins.
+    #[must_use]
+    pub fn enabled_plugin_ids(&self) -> HashSet<String> {
+        self.catalog.enabled().map(|p| p.id.clone()).collect()
+    }
+
+    /// Returns Internal MCP Bridge tool descriptors for ready plugins in `allowed_plugins`.
+    #[must_use]
+    pub fn plugin_bridge_tools(
+        &self,
+        workspace_root: &Path,
+        allowed_plugins: &HashSet<String>,
+    ) -> Vec<Value> {
+        if allowed_plugins.is_empty() {
+            return Vec::new();
+        }
+        let enabled: HashSet<&str> = self.catalog.enabled().map(|p| p.id.as_str()).collect();
+        let mut out = Vec::new();
+        for status in self.manager.status(workspace_root) {
+            if status.state != McpServerState::Ready {
+                continue;
+            }
+            if !allowed_plugins.contains(&status.name) || !enabled.contains(status.name.as_str()) {
+                continue;
+            }
+            for tool in &status.tools {
+                out.push(json!({
+                    "name": format!("zeal_plugin_{}__{}", status.name, tool.name),
+                    "description": tool.description,
+                    "inputSchema": tool.input_schema,
+                }));
+            }
+        }
+        out
+    }
+
+    /// Invokes a plugin tool exposed over the Internal MCP Bridge after checking
+    /// capability attenuation, plugin enablement, and [`PermissionBroker`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_plugin_bridge_tool(
+        &self,
+        trust: &WorkspaceTrust,
+        allowed_plugins: &HashSet<String>,
+        full_name: &str,
+        args: Value,
+        broker: &PermissionBroker,
+        autonomy_mode: AutonomyMode,
+        session_id: &str,
+        agent_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Value, String> {
+        let (plugin_id, tool_name) = full_name
+            .strip_prefix("zeal_plugin_")
+            .and_then(|rest| rest.split_once("__"))
+            .filter(|(p, t)| !p.is_empty() && !t.is_empty())
+            .ok_or_else(|| format!("invalid plugin bridge tool name '{full_name}'"))?;
+        if !allowed_plugins.contains(plugin_id) {
+            return Err(format!(
+                "plugin '{plugin_id}' is not enabled on this agent's capability"
+            ));
+        }
+        let plugin = self
+            .catalog
+            .plugins
+            .iter()
+            .find(|p| p.id == plugin_id && p.enabled)
+            .ok_or_else(|| format!("plugin '{plugin_id}' is not enabled"))?;
+        let spec = self
+            .specs(trust)
+            .into_iter()
+            .find(|s| s.name == plugin.id && s.origin == Origin::Plugin)
+            .ok_or_else(|| format!("plugin '{plugin_id}' is disabled in this workspace"))?;
+
+        let root = Path::new(&trust.workspace_root);
+        let status = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err("cancelled".to_string()),
+            status = self.manager.ensure_one(root, spec, self.turn_wait) => status,
+        };
+        let status = ready(status)?;
+        let info = status
+            .tools
+            .iter()
+            .find(|t| t.name == tool_name)
+            .ok_or_else(|| format!("plugin '{plugin_id}' has no tool '{tool_name}'"))?;
+
+        let mcp_name = format!("mcp__{plugin_id}__{tool_name}");
+        let effective_mode = trust.policy.overlay.clamp(autonomy_mode);
+        let verdict = if effective_mode == AutonomyMode::Plan || trust.state.is_restricted() {
+            broker.evaluate_mention(&mcp_name, info.declared_write, &trust.policy.overlay)
+        } else {
+            let req = ToolPermissionRequest {
+                session_id: session_id.to_string(),
+                agent_id: Some(agent_id.to_string()),
+                backend: "native".to_string(),
+                tool_name: mcp_name.clone(),
+                action: ToolActionKind::External,
+                target_paths: Vec::new(),
+                command: None,
+                raw_args_json: args.to_string(),
+            };
+            broker.evaluate_with_overlay(effective_mode, root, &req, &trust.policy.overlay)
+        };
+        match verdict {
+            BrokerVerdict::Allow { .. } => {}
+            BrokerVerdict::Deny { reason, .. } => return Err(reason),
+            BrokerVerdict::Ask { summary, .. } => {
+                return Err(format!(
+                    "plugin tool '{mcp_name}' requires user approval: {summary}"
+                ));
+            }
+        }
+
+        match self
+            .manager
+            .call(root, plugin_id, tool_name, args, cancel)
+            .await
+        {
+            Ok(result) if result.is_error => Err(result.text),
+            Ok(result) => Ok(json!({ "text": result.text })),
+            Err(err) => Err(redact_secrets(&err.to_string())),
+        }
     }
 
     /// Whether `server` may run in this workspace.

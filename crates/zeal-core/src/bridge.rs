@@ -669,6 +669,15 @@ fn enforce_bridge_guard(cap: &AgentCapability, tool_name: &str, args: &Value) ->
             }
             None
         }
+        "zeal_message_agent" => {
+            if cap.depth >= cap.max_depth {
+                return Some(format!(
+                    "delegation depth limit reached ({}/{})",
+                    cap.depth, cap.max_depth
+                ));
+            }
+            None
+        }
         "zeal_spawn_agent" => {
             if cap.depth >= cap.max_depth {
                 return Some(format!(

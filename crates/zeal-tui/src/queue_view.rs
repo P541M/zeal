@@ -8,12 +8,15 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use zeal_protocol::{ClientCommand, SubagentSummary, TaskStatus, TaskSummary};
 
+use std::cell::Cell;
+
 /// Pure UI state for the `Ctrl+Q` Task Queue & Subagents drawer.
 #[derive(Debug, Default, Clone)]
 pub struct QueueDrawerState {
     pub tasks: Vec<TaskSummary>,
     pub subagents: Vec<SubagentSummary>,
     pub cursor: usize,
+    pub scroll: Cell<usize>,
 }
 
 impl QueueDrawerState {
@@ -131,9 +134,24 @@ impl QueueDrawerState {
             }
         }
 
+        let inner_height = usize::from(area.height.saturating_sub(2));
+        let max_scroll = lines.len().saturating_sub(inner_height);
+        let mut scroll = self.scroll.get().min(max_scroll);
+        if !self.tasks.is_empty() && inner_height > 0 {
+            let cursor_line = 1 + self.cursor;
+            if cursor_line < scroll {
+                scroll = cursor_line;
+            } else if cursor_line >= scroll + inner_height {
+                scroll = cursor_line + 1 - inner_height;
+            }
+            scroll = scroll.min(max_scroll);
+        }
+        self.scroll.set(scroll);
+
         let title = "Task Queue (Up/Down: select | c: cancel | Enter: attach | Esc: close)";
-        let widget =
-            Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title));
+        let widget = Paragraph::new(lines)
+            .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0))
+            .block(Block::default().borders(Borders::ALL).title(title));
         frame.render_widget(widget, area);
     }
 }
@@ -200,6 +218,58 @@ mod tests {
         assert!(
             text.contains("awaiting approval"),
             "missing prompt:\n{text}"
+        );
+    }
+
+    #[test]
+    fn queue_drawer_scrolls_long_task_list_to_keep_cursor_visible() {
+        let mut drawer = QueueDrawerState::default();
+        let tasks: Vec<TaskSummary> = (0..30)
+            .map(|i| {
+                sample_task(
+                    &format!("t-{i:02}"),
+                    TaskStatus::Queued,
+                    &format!("job {i:02}"),
+                )
+            })
+            .collect();
+        drawer.set_tasks(tasks);
+        for _ in 0..25 {
+            drawer.move_down();
+        }
+
+        let render_text = |d: &QueueDrawerState| -> String {
+            let backend = TestBackend::new(100, 10);
+            let mut terminal = Terminal::new(backend).expect("terminal");
+            terminal.draw(|f| d.render(f, f.area())).expect("draw");
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let bottom = render_text(&drawer);
+        assert!(
+            bottom.contains("job 25"),
+            "expected selected task 25 visible:\n{bottom}"
+        );
+        assert!(
+            !bottom.contains("job 00"),
+            "expected task 00 scrolled out of view:\n{bottom}"
+        );
+
+        for _ in 0..25 {
+            drawer.move_up();
+        }
+        let top = render_text(&drawer);
+        assert!(
+            top.contains("job 00"),
+            "expected task 00 visible after scrolling up:\n{top}"
         );
     }
 }

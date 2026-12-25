@@ -25,7 +25,7 @@ use zeal_agents::{
     BridgeEndpointConfig, ChildPidCallback, PermissionCallback,
 };
 use zeal_protocol::{
-    AutonomyMode, BackendKind, ClientCommand, HookStage, ReviewSeverity, SandboxMode, ServerEvent,
+    AutonomyMode, BackendKind, HookStage, ReviewSeverity, SandboxMode, ServerEvent, WorktreeStatus,
 };
 use zeal_sandbox::SandboxPolicy;
 use zeal_workspace::{compute_worktree_diff, find_git};
@@ -446,18 +446,23 @@ impl CoreEngine {
         let store = Arc::clone(&self.store);
         let rid = review_id.clone();
         let sid = session_id.clone();
-        let record = match blocking(move || {
+        let (record, work_dir_override) = match blocking(move || {
             let rec = store.get_cross_review(&rid)?;
             if rec.session_id != sid {
                 return Err(CoreError::InvalidData(format!(
                     "cross-review '{rid}' does not belong to session '{sid}'"
                 )));
             }
-            Ok(rec)
+            let wt_override = store
+                .get_worktree(&rec.worktree_id)
+                .ok()
+                .filter(|wt| wt.status == WorktreeStatus::Active && Path::new(&wt.path).is_dir())
+                .map(|wt| PathBuf::from(wt.path));
+            Ok((rec, wt_override))
         })
         .await
         {
-            Ok(rec) => rec,
+            Ok(v) => v,
             Err(err) => {
                 return Ok(CommandOutcome::Rejected {
                     reason: err.to_string(),
@@ -465,13 +470,7 @@ impl CoreEngine {
             }
         };
         let prompt = build_address_findings_prompt(&record.to_summary());
-        Box::pin(self.handle_command(
-            ClientCommand::SendMessage {
-                session_id,
-                content: prompt,
-            },
-            true,
-        ))
-        .await
+        self.enqueue_user_turn(session_id, prompt, false, work_dir_override)
+            .await
     }
 }

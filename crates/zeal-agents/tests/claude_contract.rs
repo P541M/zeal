@@ -796,3 +796,90 @@ fn claude_reports_only_a_limit_that_stops_the_user() {
         assert_eq!(line(info), ParsedClaudeLine::Ignored, "{info}");
     }
 }
+
+#[test]
+fn claude_places_bridge_mcp_config_before_double_dash_in_trusted_and_restricted_modes() {
+    use zeal_agents::BridgeEndpointConfig;
+
+    for trusted in [true, false] {
+        let backend = ClaudeCodeBackend::new(ClaudeCodeConfig {
+            extra_args: vec!["--".to_string(), "positional".to_string()],
+            ..ClaudeCodeConfig::default()
+        });
+        let req = BackendTurnRequest {
+            session_id: "sess-bridge".to_string(),
+            workspace_root: PathBuf::from("C:\\repo"),
+            prompt: "hi".to_string(),
+            external_session_id: None,
+            model: None,
+            effort: None,
+            project_config_trusted: trusted,
+            after_tool: None,
+            sandbox_policy: None,
+            protected_globs: Vec::new(),
+            turn_seq: 0,
+            allow_auto_compact: false,
+            external_tools: None,
+            attachments: Vec::new(),
+            bridge_endpoint: Some(BridgeEndpointConfig {
+                url: "http://127.0.0.1:41234/mcp".to_string(),
+                bearer_token: "tok".to_string(),
+            }),
+        };
+        let cfg_path = PathBuf::from("C:\\tmp\\claude-bridge.json");
+        let args = backend.build_args_with_bridge(&req, Some(&cfg_path));
+        let mcp_idx = args
+            .iter()
+            .position(|a| a == "--mcp-config")
+            .expect("--mcp-config present");
+        let dd_idx = args.iter().position(|a| a == "--").expect("-- present");
+        assert!(
+            mcp_idx + 1 < dd_idx,
+            "trusted={trusted}: --mcp-config <path> must precede '--', got {args:?}"
+        );
+        assert_eq!(args[mcp_idx + 1], cfg_path.to_string_lossy());
+    }
+}
+
+#[tokio::test]
+async fn claude_refuses_bridge_token_without_sandbox_policy() {
+    use zeal_agents::{AgentBackend, BridgeEndpointConfig};
+
+    let backend = ClaudeCodeBackend::new(ClaudeCodeConfig::default());
+    let req = BackendTurnRequest {
+        session_id: "sess-nosbx".to_string(),
+        workspace_root: PathBuf::from("C:\\repo"),
+        prompt: "hi".to_string(),
+        external_session_id: None,
+        model: None,
+        effort: None,
+        project_config_trusted: false,
+        after_tool: None,
+        sandbox_policy: None,
+        protected_globs: Vec::new(),
+        turn_seq: 0,
+        allow_auto_compact: false,
+        external_tools: None,
+        attachments: Vec::new(),
+        bridge_endpoint: Some(BridgeEndpointConfig {
+            url: "http://127.0.0.1:41234/mcp".to_string(),
+            bearer_token: "secret".to_string(),
+        }),
+    };
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let on_perm = Arc::new(|_q: BackendPermissionQuery| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+            as std::pin::Pin<Box<dyn std::future::Future<Output = BackendPermissionReply> + Send>>
+    });
+    let res = backend
+        .run_turn(req, tx, on_perm, None, CancellationToken::new())
+        .await;
+    assert!(
+        matches!(res, Err(AgentError::SpawnFailed(_))),
+        "expected SpawnFailed without sandbox_policy, got {res:?}"
+    );
+}

@@ -397,3 +397,40 @@ async fn bridge_rejects_duplicate_host_bad_ipv6_suffix_and_chunked_encoding() {
 
     cancel.cancel();
 }
+
+#[tokio::test]
+async fn bridge_message_agent_rejects_at_max_delegation_depth() {
+    let registry = Arc::new(CapabilityRegistry::new());
+    let dispatcher = Arc::new(RecordingDispatcher::new());
+    let cancel = CancellationToken::new();
+    let token = registry.issue(sample_cap("agent-leaf", AutonomyMode::Supervised, 2, 2));
+    let bridge = InternalMcpBridge::start(
+        Arc::clone(&registry),
+        Arc::clone(&dispatcher) as Arc<dyn BridgeDispatcher>,
+        cancel.clone(),
+    )
+    .await
+    .expect("start bridge");
+    let auth = format!("Bearer {}", token.as_str());
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {
+            "name": "zeal_message_agent",
+            "arguments": {
+                "agent_id": "child-1",
+                "message": "follow up"
+            }
+        }
+    })
+    .to_string();
+    let (status, resp_body) =
+        send_http_post(bridge.endpoint_url(), &[("Authorization", &auth)], &body).await;
+    assert_eq!(status, 200);
+    let parsed: Value = serde_json::from_str(&resp_body).expect("json");
+    assert_eq!(parsed["result"]["isError"], true);
+    assert!(resp_body.contains("depth limit"));
+    assert!(dispatcher.calls.lock().expect("calls").is_empty());
+    cancel.cancel();
+}

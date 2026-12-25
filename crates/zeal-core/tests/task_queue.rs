@@ -641,3 +641,402 @@ async fn cancel_task_stops_queued_or_running_task() {
     .await;
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn verification_gate_requires_trust_rejects_shell_ops_and_enforces_exit_code() {
+    use zeal_protocol::WorkspaceRef;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join(".zeal")).expect("create repo");
+    init_git_repo(&repo);
+    // Add a repo-local config so WorkspaceTrust produces a pinnable bundle hash.
+    std::fs::write(repo.join(".zeal/config.toml"), "[permissions]\n").expect("write config");
+
+    struct OkBackend;
+    impl AgentBackend for OkBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Echo
+        }
+        fn run_turn<'a>(
+            &'a self,
+            _req: BackendTurnRequest,
+            event_tx: mpsc::Sender<BackendEvent>,
+            _on_permission: PermissionCallback,
+            _on_spawn: Option<ChildPidCallback>,
+            _cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+            Box::pin(async move {
+                let _ = event_tx.send(BackendEvent::TurnCompleted).await;
+                Ok(())
+            })
+        }
+    }
+
+    let mut cfg = ZealConfig::default();
+    cfg.queue.max_concurrent = 1;
+    cfg.queue.max_per_backend = 1;
+    let mut reg = BackendRegistry::new();
+    reg.register(Arc::new(OkBackend));
+
+    let store = Arc::new(EventStore::open(&tmp.path().join("zeal.db")).expect("db"));
+    let engine = Arc::new(
+        CoreEngine::with_shared_store(store, cfg, tmp.path().join("state"), reg, BackendKind::Echo)
+            .with_notifier(Arc::new(NoopNotifier)),
+    );
+
+    // 1. Untrusted workspace -> verification_gate MUST fail closed (D19).
+    let ok_cmd = if cfg!(windows) {
+        "cmd /C exit 0"
+    } else {
+        "true"
+    };
+    engine
+        .handle_command(
+            ClientCommand::EnqueueTask {
+                workspace_root: repo.to_string_lossy().into_owned(),
+                prompt: "gate untrusted".to_string(),
+                backend: Some(BackendKind::Echo),
+                model: None,
+                acp_agent: None,
+                isolation: TaskIsolation::Local,
+                autonomy_mode: AutonomyMode::AutoWorkspace,
+                verification_gate: Some(ok_cmd.to_string()),
+            },
+            true,
+        )
+        .await
+        .expect("enqueue untrusted");
+    let tasks = wait_for_tasks(&engine, |ts| {
+        ts.iter()
+            .any(|t| t.prompt == "gate untrusted" && t.status == TaskStatus::Failed)
+    })
+    .await;
+    let err = tasks
+        .iter()
+        .find(|t| t.prompt == "gate untrusted")
+        .and_then(|t| t.error.as_deref())
+        .unwrap_or("");
+    assert!(
+        err.to_lowercase().contains("trust"),
+        "expected trust error, got '{err}'"
+    );
+
+    // Grant trust to repo.
+    let zeal_core::CommandOutcome::Direct(ServerEvent::WorkspaceTrustStatus {
+        bundle_sha256: Some(sha),
+        ..
+    }) = engine
+        .handle_command(
+            ClientCommand::GetWorkspaceTrust {
+                workspace: WorkspaceRef::Path {
+                    workspace_root: repo.to_string_lossy().into_owned(),
+                },
+            },
+            true,
+        )
+        .await
+        .expect("get trust")
+    else {
+        panic!("expected WorkspaceTrustStatus with bundle_sha256");
+    };
+    engine
+        .handle_command(
+            ClientCommand::TrustWorkspace {
+                workspace: WorkspaceRef::Path {
+                    workspace_root: repo.to_string_lossy().into_owned(),
+                },
+                bundle_sha256: sha,
+            },
+            true,
+        )
+        .await
+        .expect("grant trust");
+
+    // 2. Shell metacharacter rejected even when trusted.
+    engine
+        .handle_command(
+            ClientCommand::EnqueueTask {
+                workspace_root: repo.to_string_lossy().into_owned(),
+                prompt: "gate shell op".to_string(),
+                backend: Some(BackendKind::Echo),
+                model: None,
+                acp_agent: None,
+                isolation: TaskIsolation::Local,
+                autonomy_mode: AutonomyMode::AutoWorkspace,
+                verification_gate: Some("echo hi && echo bye".to_string()),
+            },
+            true,
+        )
+        .await
+        .expect("enqueue shell op");
+    wait_for_tasks(&engine, |ts| {
+        ts.iter()
+            .any(|t| t.prompt == "gate shell op" && t.status == TaskStatus::Failed)
+    })
+    .await;
+
+    // 3. Trusted exit-0 passes -> Done.
+    engine
+        .handle_command(
+            ClientCommand::EnqueueTask {
+                workspace_root: repo.to_string_lossy().into_owned(),
+                prompt: "gate pass".to_string(),
+                backend: Some(BackendKind::Echo),
+                model: None,
+                acp_agent: None,
+                isolation: TaskIsolation::Local,
+                autonomy_mode: AutonomyMode::AutoWorkspace,
+                verification_gate: Some(ok_cmd.to_string()),
+            },
+            true,
+        )
+        .await
+        .expect("enqueue pass");
+    wait_for_tasks(&engine, |ts| {
+        ts.iter()
+            .any(|t| t.prompt == "gate pass" && t.status == TaskStatus::Done)
+    })
+    .await;
+
+    // 4. Trusted non-zero exit fails -> Failed.
+    let fail_cmd = if cfg!(windows) {
+        "cmd /C exit 1"
+    } else {
+        "false"
+    };
+    engine
+        .handle_command(
+            ClientCommand::EnqueueTask {
+                workspace_root: repo.to_string_lossy().into_owned(),
+                prompt: "gate fail".to_string(),
+                backend: Some(BackendKind::Echo),
+                model: None,
+                acp_agent: None,
+                isolation: TaskIsolation::Local,
+                autonomy_mode: AutonomyMode::AutoWorkspace,
+                verification_gate: Some(fail_cmd.to_string()),
+            },
+            true,
+        )
+        .await
+        .expect("enqueue fail");
+    wait_for_tasks(&engine, |ts| {
+        ts.iter()
+            .any(|t| t.prompt == "gate fail" && t.status == TaskStatus::Failed)
+    })
+    .await;
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn rate_limit_fallback_broadcasts_handoff_and_cancel_turn_cancels_parked_task() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo");
+    init_git_repo(&repo);
+
+    // 1. Broadcast HandoffCreated + SessionUpdated on rate-limit fallback.
+    let mut cfg = ZealConfig::default();
+    cfg.routing.fallback_order = vec![BackendKind::Claude, BackendKind::Codex];
+    cfg.queue.max_concurrent = 1;
+    cfg.queue.max_per_backend = 1;
+
+    let mut reg = BackendRegistry::new();
+    reg.register(Arc::new(RateLimitBackend {
+        kind: BackendKind::Claude,
+        calls: Arc::new(AtomicUsize::new(0)),
+    }));
+    reg.register(Arc::new(FallbackSuccessBackend {
+        kind: BackendKind::Codex,
+        saw_handoff: Arc::new(Mutex::new(false)),
+    }));
+
+    let store = Arc::new(EventStore::open(&tmp.path().join("rl.db")).expect("db"));
+    let engine = Arc::new(
+        CoreEngine::with_shared_store(
+            store,
+            cfg,
+            tmp.path().join("state"),
+            reg,
+            BackendKind::Claude,
+        )
+        .with_notifier(Arc::new(NoopNotifier)),
+    );
+    let mut rx = engine.subscribe_broadcast();
+
+    engine
+        .handle_command(
+            ClientCommand::EnqueueTask {
+                workspace_root: repo.to_string_lossy().into_owned(),
+                prompt: "broadcast handoff".to_string(),
+                backend: None,
+                model: None,
+                acp_agent: None,
+                isolation: TaskIsolation::Local,
+                autonomy_mode: AutonomyMode::AutoWorkspace,
+                verification_gate: None,
+            },
+            true,
+        )
+        .await
+        .expect("enqueue");
+    wait_for_tasks(&engine, |ts| {
+        ts.len() == 1 && ts[0].status == TaskStatus::Done
+    })
+    .await;
+
+    let mut saw_handoff_ev = false;
+    let mut saw_session_upd = false;
+    while let Ok(env) = rx.try_recv() {
+        match env.event {
+            ServerEvent::HandoffCreated { .. } => saw_handoff_ev = true,
+            ServerEvent::SessionUpdated { .. } => saw_session_upd = true,
+            _ => {}
+        }
+    }
+    assert!(saw_handoff_ev, "expected HandoffCreated broadcast");
+    assert!(saw_session_upd, "expected SessionUpdated broadcast");
+    engine.shutdown().await;
+
+    // 2. CancelTurn on a parked task's session cancels the task.
+    let mut cfg2 = ZealConfig::default();
+    cfg2.queue.max_concurrent = 1;
+    cfg2.queue.max_per_backend = 1;
+    let mut reg2 = BackendRegistry::new();
+    reg2.register(Arc::new(ParkFirstThenRunSecondBackend {
+        first_started: Arc::new(Notify::new()),
+        second_done: Arc::new(Notify::new()),
+        calls: Arc::new(AtomicUsize::new(0)),
+    }));
+    let store2 = Arc::new(EventStore::open(&tmp.path().join("park.db")).expect("db2"));
+    let engine2 = Arc::new(
+        CoreEngine::with_shared_store(
+            store2,
+            cfg2,
+            tmp.path().join("state2"),
+            reg2,
+            BackendKind::Echo,
+        )
+        .with_notifier(Arc::new(NoopNotifier)),
+    );
+    engine2
+        .handle_command(
+            ClientCommand::EnqueueTask {
+                workspace_root: repo.to_string_lossy().into_owned(),
+                prompt: "TASK_ONE".to_string(),
+                backend: Some(BackendKind::Echo),
+                model: None,
+                acp_agent: None,
+                isolation: TaskIsolation::Local,
+                autonomy_mode: AutonomyMode::Supervised,
+                verification_gate: None,
+            },
+            true,
+        )
+        .await
+        .expect("enqueue parked");
+    let parked = wait_for_tasks(&engine2, |ts| {
+        ts.len() == 1 && ts[0].status == TaskStatus::Parked
+    })
+    .await;
+    let sid = parked[0].session_id.clone().expect("session id");
+    engine2
+        .handle_command(ClientCommand::CancelTurn { session_id: sid }, true)
+        .await
+        .expect("cancel turn");
+    wait_for_tasks(&engine2, |ts| {
+        ts.len() == 1 && ts[0].status == TaskStatus::Cancelled
+    })
+    .await;
+    engine2.shutdown().await;
+}
+
+#[tokio::test]
+async fn informational_rate_limit_on_succeeded_turn_does_not_trigger_fallback() {
+    struct WarnThenOkBackend {
+        kind: BackendKind,
+        calls: Arc<AtomicUsize>,
+    }
+    impl AgentBackend for WarnThenOkBackend {
+        fn kind(&self) -> BackendKind {
+            self.kind
+        }
+        fn run_turn<'a>(
+            &'a self,
+            _req: BackendTurnRequest,
+            event_tx: mpsc::Sender<BackendEvent>,
+            _on_permission: PermissionCallback,
+            _on_spawn: Option<ChildPidCallback>,
+            _cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+            let calls = Arc::clone(&self.calls);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let _ = event_tx
+                    .send(BackendEvent::RateLimitHit {
+                        reset_at_unix: None,
+                        message: "soft warning".to_string(),
+                    })
+                    .await;
+                let _ = event_tx.send(BackendEvent::TurnCompleted).await;
+                Ok(())
+            })
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo");
+    init_git_repo(&repo);
+
+    let mut cfg = ZealConfig::default();
+    cfg.routing.fallback_order = vec![BackendKind::Claude, BackendKind::Codex];
+    let claude_calls = Arc::new(AtomicUsize::new(0));
+    let codex_calls = Arc::new(AtomicUsize::new(0));
+    let mut reg = BackendRegistry::new();
+    reg.register(Arc::new(WarnThenOkBackend {
+        kind: BackendKind::Claude,
+        calls: Arc::clone(&claude_calls),
+    }));
+    reg.register(Arc::new(WarnThenOkBackend {
+        kind: BackendKind::Codex,
+        calls: Arc::clone(&codex_calls),
+    }));
+
+    let store = Arc::new(EventStore::open(&tmp.path().join("info.db")).expect("db"));
+    let engine = Arc::new(
+        CoreEngine::with_shared_store(
+            store,
+            cfg,
+            tmp.path().join("state"),
+            reg,
+            BackendKind::Claude,
+        )
+        .with_notifier(Arc::new(NoopNotifier)),
+    );
+    engine
+        .handle_command(
+            ClientCommand::EnqueueTask {
+                workspace_root: repo.to_string_lossy().into_owned(),
+                prompt: "soft warn ok".to_string(),
+                backend: None,
+                model: None,
+                acp_agent: None,
+                isolation: TaskIsolation::Local,
+                autonomy_mode: AutonomyMode::AutoWorkspace,
+                verification_gate: None,
+            },
+            true,
+        )
+        .await
+        .expect("enqueue");
+    wait_for_tasks(&engine, |ts| {
+        ts.len() == 1 && ts[0].status == TaskStatus::Done
+    })
+    .await;
+    assert_eq!(claude_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(codex_calls.load(Ordering::SeqCst), 0);
+    engine.shutdown().await;
+}

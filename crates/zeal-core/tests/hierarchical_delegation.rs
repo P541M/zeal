@@ -15,7 +15,7 @@ use zeal_agents::{
 use zeal_core::bridge::{AgentCapability, CapabilityRegistry};
 use zeal_core::orchestrator::{DelegationRequest, Orchestrator};
 use zeal_core::{BackendRegistry, EventStore, ZealConfig};
-use zeal_protocol::{AutonomyMode, BackendKind, EventEnvelope, ServerEvent};
+use zeal_protocol::{AutonomyMode, BackendKind, ClientCommand, EventEnvelope, ServerEvent};
 
 fn init_git_repo(dir: &Path) {
     let run = |args: &[&str]| {
@@ -422,4 +422,341 @@ async fn plan_parent_cannot_delegate_writing_child() {
         .await;
     assert!(res.is_err(), "Plan parent must not spawn writing child");
     assert!(!repo.join("should_not_exist.txt").exists());
+}
+
+struct SessionTrackingChildBackend {
+    seen_ext_ids: Arc<Mutex<Vec<Option<String>>>>,
+    seen_roots: Arc<Mutex<Vec<PathBuf>>>,
+}
+
+impl AgentBackend for SessionTrackingChildBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Echo
+    }
+
+    fn run_turn<'a>(
+        &'a self,
+        req: BackendTurnRequest,
+        event_tx: mpsc::Sender<BackendEvent>,
+        _on_permission: PermissionCallback,
+        _on_spawn: Option<ChildPidCallback>,
+        _cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        let seen_ext = Arc::clone(&self.seen_ext_ids);
+        let seen_roots = Arc::clone(&self.seen_roots);
+        Box::pin(async move {
+            seen_ext
+                .lock()
+                .expect("ext")
+                .push(req.external_session_id.clone());
+            seen_roots
+                .lock()
+                .expect("roots")
+                .push(req.workspace_root.clone());
+            let _ = event_tx
+                .send(BackendEvent::ExternalSessionId(
+                    "child-ext-sess-42".to_string(),
+                ))
+                .await;
+            let _ = event_tx
+                .send(BackendEvent::TokenDelta(format!("echo: {}", req.prompt)))
+                .await;
+            let _ = event_tx.send(BackendEvent::TurnCompleted).await;
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn message_child_reuses_worktree_and_external_session_and_rejects_cross_session_or_escalation()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let (store, session_id, repo) = setup_store(&tmp);
+    let other_session = store
+        .create_session_with_options(
+            &repo.to_string_lossy(),
+            Some("other"),
+            BackendKind::Echo,
+            None,
+            AutonomyMode::AutoWorkspace,
+        )
+        .expect("other session");
+    let config = ZealConfig::default();
+    let registry = Arc::new(CapabilityRegistry::new());
+    let seen_ext_ids = Arc::new(Mutex::new(Vec::new()));
+    let seen_roots = Arc::new(Mutex::new(Vec::new()));
+    let mut backends = BackendRegistry::new();
+    backends.register(Arc::new(SessionTrackingChildBackend {
+        seen_ext_ids: Arc::clone(&seen_ext_ids),
+        seen_roots: Arc::clone(&seen_roots),
+    }));
+    let (tx, _rx) = tokio::sync::broadcast::channel::<EventEnvelope>(64);
+    let orch = Orchestrator::new(
+        Arc::clone(&store),
+        Arc::new(backends),
+        Arc::clone(&registry),
+        tmp.path().join("state"),
+        config.sandbox.clone(),
+        config.checkpoints.git_binary.clone(),
+        tx,
+    );
+
+    let parent_cap = AgentCapability {
+        agent_id: "parent-root".to_string(),
+        session_id: session_id.clone(),
+        workspace_root: repo.clone(),
+        worktree_path: None,
+        autonomy_mode: AutonomyMode::AutoWorkspace,
+        depth: 0,
+        max_depth: 3,
+        enabled_plugins: HashSet::new(),
+    };
+
+    let spawned = orch
+        .spawn_child(
+            DelegationRequest {
+                parent_session_id: session_id.clone(),
+                parent_agent_id: Some("parent-root".to_string()),
+                prompt: "step 1".to_string(),
+                backend: BackendKind::Echo,
+                model: None,
+                acp_agent: None,
+                read_only: false,
+            },
+            &parent_cap,
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("spawn child");
+
+    let persisted = store.get_agent(&spawned.agent_id).expect("get_agent");
+    assert_eq!(
+        persisted.external_session_id.as_deref(),
+        Some("child-ext-sess-42")
+    );
+
+    // Follow-up from owning session succeeds and reuses worktree + external_session_id.
+    let followup = orch
+        .message_child(
+            &spawned.agent_id,
+            "step 2",
+            &parent_cap,
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("message_child ok");
+    assert_eq!(followup.agent_id, spawned.agent_id);
+    assert_eq!(followup.summary, "echo: step 2");
+    {
+        let exts = seen_ext_ids.lock().expect("ext");
+        assert_eq!(exts.len(), 2);
+        assert_eq!(exts[0], None);
+        assert_eq!(exts[1].as_deref(), Some("child-ext-sess-42"));
+        let roots = seen_roots.lock().expect("roots");
+        assert_eq!(roots[0], roots[1]);
+    }
+
+    // Cross-session caller must be rejected.
+    let other_cap = AgentCapability {
+        session_id: other_session.id,
+        ..parent_cap.clone()
+    };
+    assert!(
+        orch.message_child(
+            &spawned.agent_id,
+            "hijack",
+            &other_cap,
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .is_err(),
+        "cross-session message_child must fail"
+    );
+
+    // Plan-mode caller must NOT message a writing child (monotonic attenuation).
+    let plan_cap = AgentCapability {
+        autonomy_mode: AutonomyMode::Plan,
+        ..parent_cap
+    };
+    assert!(
+        orch.message_child(
+            &spawned.agent_id,
+            "escalate",
+            &plan_cap,
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .is_err(),
+        "Plan caller must not message a writing child"
+    );
+}
+
+#[tokio::test]
+async fn bridge_repo_map_respects_protected_globs_and_lsp_rejects_traversal() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use zeal_core::{CommandOutcome, CoreEngine};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("src");
+    init_git_repo(&repo);
+    std::fs::write(
+        repo.join("src/public_mod.rs"),
+        "pub fn public_symbol() {}\n",
+    )
+    .expect("pub");
+    std::fs::write(
+        repo.join("src/secret_mod.rs"),
+        "pub fn secret_symbol() {}\n",
+    )
+    .expect("sec");
+
+    let mut cfg = ZealConfig::default();
+    cfg.permissions.extra_protected_globs = vec!["secret_mod.rs".to_string()];
+
+    struct BridgeProbeBackend {
+        bridge_url: Arc<Mutex<Option<(String, String)>>>,
+        ready: Arc<Notify>,
+        done: Arc<Notify>,
+    }
+    impl AgentBackend for BridgeProbeBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Codex
+        }
+        fn run_turn<'a>(
+            &'a self,
+            req: BackendTurnRequest,
+            event_tx: mpsc::Sender<BackendEvent>,
+            _on_permission: PermissionCallback,
+            _on_spawn: Option<ChildPidCallback>,
+            _cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+            let slot = Arc::clone(&self.bridge_url);
+            let ready = Arc::clone(&self.ready);
+            let done = Arc::clone(&self.done);
+            Box::pin(async move {
+                if let Some(ep) = req.bridge_endpoint {
+                    *slot.lock().expect("slot") = Some((ep.url, ep.bearer_token));
+                }
+                ready.notify_one();
+                done.notified().await;
+                let _ = event_tx.send(BackendEvent::TurnCompleted).await;
+                Ok(())
+            })
+        }
+    }
+
+    let bridge_slot = Arc::new(Mutex::new(None));
+    let ready = Arc::new(Notify::new());
+    let done = Arc::new(Notify::new());
+    let mut reg = BackendRegistry::new();
+    reg.register(Arc::new(BridgeProbeBackend {
+        bridge_url: Arc::clone(&bridge_slot),
+        ready: Arc::clone(&ready),
+        done: Arc::clone(&done),
+    }));
+
+    let store = Arc::new(EventStore::open(&tmp.path().join("zeal.db")).expect("db"));
+    let engine = CoreEngine::with_shared_store(
+        store,
+        cfg,
+        tmp.path().join("state"),
+        reg,
+        BackendKind::Codex,
+    )
+    .with_code_intel();
+
+    let CommandOutcome::Accepted {
+        session_id: Some(sid),
+    } = engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: repo.to_string_lossy().into_owned(),
+                title: None,
+                backend: Some(BackendKind::Codex),
+                model: None,
+                autonomy_mode: Some(AutonomyMode::AutoWorkspace),
+                acp_agent: None,
+            },
+            true,
+        )
+        .await
+        .expect("create")
+    else {
+        panic!("expected session");
+    };
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: sid,
+                content: "probe".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send");
+
+    ready.notified().await;
+    let (url, token) = bridge_slot
+        .lock()
+        .expect("slot")
+        .clone()
+        .expect("bridge endpoint injected");
+
+    async fn call_bridge(url: &str, token: &str, name: &str, args: serde_json::Value) -> String {
+        let addr = url
+            .strip_prefix("http://")
+            .and_then(|r| r.split('/').next())
+            .expect("addr");
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        })
+        .to_string();
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        s.write_all(req.as_bytes()).await.expect("write");
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.expect("read");
+        resp.split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default()
+    }
+
+    // 1. zeal_repo_map must include public_symbol and exclude protected glob `secret_mod.rs`.
+    let map_resp = call_bridge(&url, &token, "zeal_repo_map", serde_json::json!({})).await;
+    assert!(
+        map_resp.contains("public_symbol"),
+        "expected public_symbol in zeal_repo_map: {map_resp}"
+    );
+    assert!(
+        !map_resp.contains("secret_symbol"),
+        "protected secret_mod.rs leaked into zeal_repo_map: {map_resp}"
+    );
+
+    // 2. zeal_lsp_diagnostics on restricted workspace returns notice safely.
+    let lsp_resp = call_bridge(
+        &url,
+        &token,
+        "zeal_lsp_diagnostics",
+        serde_json::json!({ "path": "../outside.rs" }),
+    )
+    .await;
+    assert!(
+        lsp_resp.contains("restricted") || lsp_resp.contains("isError"),
+        "expected restricted notice or rejection, got {lsp_resp}"
+    );
+
+    done.notify_one();
+    engine.shutdown().await;
 }

@@ -1603,6 +1603,36 @@ impl EventStore {
         Ok(())
     }
 
+    pub fn update_agent_external_session(
+        &self,
+        agent_id: &str,
+        external_session_id: &str,
+    ) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE agents SET external_session_id = ?1 WHERE id = ?2",
+            params![external_session_id, agent_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_agent(&self, agent_id: &str) -> Result<AgentRecord, CoreError> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT id, session_id, parent_agent_id, backend_type, external_session_id,
+                        worktree_id, worktree_path, branch_name, autonomy_mode, status,
+                        rate_limited_until, created_at
+                 FROM agents
+                 WHERE id = ?1",
+                params![agent_id],
+                read_agent_row,
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::InvalidData(format!("agent not found: {agent_id}")))?;
+        agent_record_from_row(row)
+    }
+
     pub fn list_agents_for_session(&self, session_id: &str) -> Result<Vec<AgentRecord>, CoreError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
@@ -1613,52 +1643,10 @@ impl EventStore {
              WHERE session_id = ?1
              ORDER BY created_at ASC",
         )?;
-        let rows = stmt.query_map(params![session_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<String>>(7)?,
-                row.get::<_, String>(8)?,
-                row.get::<_, String>(9)?,
-                row.get::<_, Option<i64>>(10)?,
-                row.get::<_, i64>(11)?,
-            ))
-        })?;
+        let rows = stmt.query_map(params![session_id], read_agent_row)?;
         let mut out = Vec::new();
         for row in rows {
-            let (
-                id,
-                session_id,
-                parent_agent_id,
-                backend_str,
-                external_session_id,
-                worktree_id,
-                worktree_path,
-                branch_name,
-                mode_str,
-                status,
-                rate_limited_until,
-                created_at,
-            ) = row?;
-            out.push(AgentRecord {
-                id,
-                session_id,
-                parent_agent_id,
-                backend: backend_kind_from_str(&backend_str)?,
-                external_session_id,
-                worktree_id,
-                worktree_path,
-                branch_name,
-                autonomy_mode: autonomy_mode_from_str(&mode_str)?,
-                status,
-                rate_limited_until,
-                created_at,
-            });
+            out.push(agent_record_from_row(row?)?);
         }
         Ok(out)
     }
@@ -1980,6 +1968,69 @@ fn session_record_from_row(row: RawSessionRow) -> Result<SessionRecord, CoreErro
         external_session_id,
         rewind_seed_pending,
         handoff_seed_md,
+        created_at,
+    })
+}
+
+type RawAgentRow = (
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    Option<i64>,
+    i64,
+);
+
+fn read_agent_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawAgentRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+    ))
+}
+
+fn agent_record_from_row(row: RawAgentRow) -> Result<AgentRecord, CoreError> {
+    let (
+        id,
+        session_id,
+        parent_agent_id,
+        backend_str,
+        external_session_id,
+        worktree_id,
+        worktree_path,
+        branch_name,
+        mode_str,
+        status,
+        rate_limited_until,
+        created_at,
+    ) = row;
+    Ok(AgentRecord {
+        id,
+        session_id,
+        parent_agent_id,
+        backend: backend_kind_from_str(&backend_str)?,
+        external_session_id,
+        worktree_id,
+        worktree_path,
+        branch_name,
+        autonomy_mode: autonomy_mode_from_str(&mode_str)?,
+        status,
+        rate_limited_until,
         created_at,
     })
 }

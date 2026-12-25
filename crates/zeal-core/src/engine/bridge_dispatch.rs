@@ -7,11 +7,12 @@ use crate::bridge::{
 };
 use crate::memory::NewMemory;
 use crate::orchestrator::{DelegationRequest, Orchestrator};
+use crate::permissions::{BrokerVerdict, ToolActionKind, ToolPermissionRequest};
 use crate::trust::WorkspaceTrust;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -120,9 +121,19 @@ impl BridgeDispatcher for CoreBridgeDispatcher {
                     if agent_id.is_empty() || message.is_empty() {
                         return Err("agent_id and message are required".to_string());
                     }
-                    Err(format!(
-                        "direct follow-up messaging to child '{agent_id}' is not supported while stateless; spawn a child with the follow-up prompt"
-                    ))
+                    let url = self.bridge_url.get().cloned();
+                    let res = self
+                        .orchestrator
+                        .message_child(agent_id, message, &cap, url, &self.cancel)
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    Ok(json!({
+                        "agent_id": res.agent_id,
+                        "summary": res.summary,
+                        "worktree_id": res.worktree_id,
+                        "branch": res.branch,
+                        "diff_stat": res.diff_stat,
+                    }))
                 }
                 "zeal_repo_map" => {
                     let max_chars = args
@@ -133,20 +144,76 @@ impl BridgeDispatcher for CoreBridgeDispatcher {
                         .worktree_path
                         .as_deref()
                         .unwrap_or(cap.workspace_root.as_path());
-                    let map = self.shared.symbols.repo_map(root, &[], max_chars).await;
+                    let store = Arc::clone(&self.shared.store);
+                    let ws_root_str = cap.workspace_root.to_string_lossy().into_owned();
+                    let trust =
+                        blocking(move || Ok(WorkspaceTrust::evaluate(&store, &ws_root_str)))
+                            .await
+                            .map_err(|err| err.to_string())?;
+                    let protected_globs: Vec<String> = self
+                        .shared
+                        .broker
+                        .protected_globs(&trust.policy.overlay)
+                        .cloned()
+                        .collect();
+                    let map = self
+                        .shared
+                        .symbols
+                        .repo_map(root, &protected_globs, max_chars)
+                        .await;
                     Ok(json!({ "repo_map": map.unwrap_or_default() }))
                 }
                 "zeal_lsp_diagnostics" => {
                     let Some(lsp) = self.shared.lsp.as_ref() else {
                         return Ok(json!({ "diagnostics": [] }));
                     };
-                    let root = cap
+                    let store = Arc::clone(&self.shared.store);
+                    let ws_root_str = cap.workspace_root.to_string_lossy().into_owned();
+                    let trust =
+                        blocking(move || Ok(WorkspaceTrust::evaluate(&store, &ws_root_str)))
+                            .await
+                            .map_err(|err| err.to_string())?;
+                    if trust.state.is_restricted() {
+                        return Ok(json!({
+                            "diagnostics": [],
+                            "notice": "LSP diagnostics are disabled while the workspace is restricted"
+                        }));
+                    }
+                    let primary_root = cap
                         .worktree_path
                         .as_deref()
                         .unwrap_or(cap.workspace_root.as_path());
+                    let fallback_root = (primary_root != cap.workspace_root.as_path())
+                        .then_some(cap.workspace_root.as_path());
+                    let maybe_path = args.get("path").and_then(Value::as_str);
+                    if let Some(rel) = maybe_path {
+                        let req = ToolPermissionRequest {
+                            session_id: cap.session_id.clone(),
+                            agent_id: Some(cap.agent_id.clone()),
+                            backend: "native".to_string(),
+                            tool_name: "zeal_lsp_diagnostics".to_string(),
+                            action: ToolActionKind::Read,
+                            target_paths: vec![PathBuf::from(rel)],
+                            command: None,
+                            raw_args_json: args.to_string(),
+                        };
+                        match self.shared.broker.evaluate_with_overlay(
+                            AutonomyMode::Plan,
+                            primary_root,
+                            &req,
+                            &trust.policy.overlay,
+                        ) {
+                            BrokerVerdict::Allow { .. } => {}
+                            BrokerVerdict::Deny { reason, .. } => return Err(reason),
+                            BrokerVerdict::Ask { summary, .. } => {
+                                return Err(format!(
+                                    "zeal_lsp_diagnostics path rejected: {summary}"
+                                ));
+                            }
+                        }
+                    }
                     let report =
-                        lsp_diagnostics_json(lsp, root, args.get("path").and_then(Value::as_str))
-                            .await;
+                        lsp_diagnostics_json(lsp, primary_root, fallback_root, maybe_path).await;
                     Ok(report)
                 }
                 "zeal_memory_search" => {
@@ -199,30 +266,83 @@ impl BridgeDispatcher for CoreBridgeDispatcher {
                     .map_err(|err| err.to_string())?;
                     Ok(json!({ "memory": saved }))
                 }
+                other if other.starts_with("zeal_plugin_") => {
+                    let Some(ext) = self.shared.extensions.as_ref() else {
+                        return Err("extensions are not enabled".to_string());
+                    };
+                    let store = Arc::clone(&self.shared.store);
+                    let ws_root_str = cap.workspace_root.to_string_lossy().into_owned();
+                    let trust =
+                        blocking(move || Ok(WorkspaceTrust::evaluate(&store, &ws_root_str)))
+                            .await
+                            .map_err(|err| err.to_string())?;
+                    ext.call_plugin_bridge_tool(
+                        &trust,
+                        &cap.enabled_plugins,
+                        other,
+                        args,
+                        &self.shared.broker,
+                        cap.autonomy_mode,
+                        &cap.session_id,
+                        &cap.agent_id,
+                        &self.cancel,
+                    )
+                    .await
+                }
                 other => Err(format!("unknown internal bridge tool '{other}'")),
             }
         })
     }
 
-    fn extra_tools(&self, _cap: &AgentCapability) -> Vec<Value> {
-        Vec::new()
+    fn extra_tools(&self, cap: &AgentCapability) -> Vec<Value> {
+        self.shared
+            .extensions
+            .as_ref()
+            .map(|ext| ext.plugin_bridge_tools(&cap.workspace_root, &cap.enabled_plugins))
+            .unwrap_or_default()
     }
 }
 
-async fn lsp_diagnostics_json(lsp: &LspManager, root: &Path, maybe_path: Option<&str>) -> Value {
+async fn lsp_diagnostics_json(
+    lsp: &LspManager,
+    primary_root: &Path,
+    fallback_root: Option<&Path>,
+    maybe_path: Option<&str>,
+) -> Value {
     if let Some(rel) = maybe_path {
-        let target = root.join(rel);
+        let target = primary_root.join(rel);
         let report = lsp
-            .after_edit(root, &target, Duration::from_millis(250))
+            .after_edit(primary_root, &target, Duration::from_millis(250))
             .await;
-        let rendered = report.map(|r| r.render(root)).unwrap_or_default();
-        return json!({ "path": rel, "diagnostics": rendered });
+        if let Some(r) = report {
+            return json!({ "path": rel, "diagnostics": r.render(primary_root) });
+        }
+        if let Some(fb) = fallback_root {
+            let fb_target = fb.join(rel);
+            let fb_report = lsp
+                .after_edit(fb, &fb_target, Duration::from_millis(250))
+                .await;
+            let rendered = fb_report.map(|r| r.render(fb)).unwrap_or_default();
+            return json!({ "path": rel, "diagnostics": rendered });
+        }
+        return json!({ "path": rel, "diagnostics": "" });
     }
     let reports = lsp
-        .unreported_errors(root, Duration::from_millis(250))
+        .unreported_errors(primary_root, Duration::from_millis(250))
         .await;
-    let rendered: Vec<String> = reports.into_iter().map(|r| r.render(root)).collect();
-    json!({ "diagnostics": rendered })
+    if !reports.is_empty() {
+        let rendered: Vec<String> = reports
+            .into_iter()
+            .map(|r| r.render(primary_root))
+            .collect();
+        return json!({ "diagnostics": rendered });
+    }
+    if let Some(fb) = fallback_root {
+        let fb_reports = lsp.unreported_errors(fb, Duration::from_millis(250)).await;
+        let rendered: Vec<String> = fb_reports.into_iter().map(|r| r.render(fb)).collect();
+        return json!({ "diagnostics": rendered });
+    }
+    json!({ "diagnostics": [] })
 }
 
 fn parse_backend(raw: &str) -> Result<BackendKind, String> {
@@ -272,6 +392,20 @@ impl SpawnAgentToolSet {
                 "required": ["prompt", "backend"]
             }),
         });
+        defs.push(ExternalToolDef {
+            name: "message_agent".to_string(),
+            description:
+                "Send a follow-up message to an existing child subagent owned by this session."
+                    .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "agent_id": { "type": "string" },
+                    "message": { "type": "string" }
+                },
+                "required": ["agent_id", "message"]
+            }),
+        });
         ExternalToolSet::new(Arc::new(Self {
             defs,
             inner,
@@ -293,7 +427,7 @@ impl ExternalTools for SpawnAgentToolSet {
         input: Value,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ExternalToolOutput> + Send + 'a>> {
-        if name != "spawn_agent" {
+        if name != "spawn_agent" && name != "message_agent" {
             if let Some(ref inner) = self.inner {
                 return inner.call(name, input, cancel);
             }
@@ -301,6 +435,56 @@ impl ExternalTools for SpawnAgentToolSet {
                 ExternalToolOutput {
                     content: "unknown tool".to_string(),
                     is_error: true,
+                }
+            });
+        }
+        if name == "message_agent" {
+            return Box::pin(async move {
+                let agent_id = input
+                    .get("agent_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let message = input
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if agent_id.is_empty() || message.is_empty() {
+                    return ExternalToolOutput {
+                        content: "agent_id and message are required".to_string(),
+                        is_error: true,
+                    };
+                }
+                match self
+                    .orchestrator
+                    .message_child(
+                        agent_id,
+                        message,
+                        &self.parent_cap,
+                        self.bridge_url.clone(),
+                        &cancel,
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        let payload = json!({
+                            "agent_id": res.agent_id,
+                            "summary": res.summary,
+                            "worktree_id": res.worktree_id,
+                            "branch": res.branch,
+                            "diff_stat": res.diff_stat,
+                        });
+                        ExternalToolOutput {
+                            content: serde_json::to_string_pretty(&payload)
+                                .unwrap_or_else(|_| payload.to_string()),
+                            is_error: false,
+                        }
+                    }
+                    Err(err) => ExternalToolOutput {
+                        content: err.to_string(),
+                        is_error: true,
+                    },
                 }
             });
         }
@@ -416,7 +600,7 @@ impl CoreEngine {
         let enabled_plugins: HashSet<String> = self
             .extensions
             .as_ref()
-            .map(|e| e.plugin_ids().into_iter().map(str::to_string).collect())
+            .map(|e| e.enabled_plugin_ids())
             .unwrap_or_default();
         let parent_cap = AgentCapability {
             agent_id: format!("root-{session_id}"),

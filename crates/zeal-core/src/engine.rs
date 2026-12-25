@@ -10,7 +10,7 @@ use crate::CoreError;
 use crate::bridge::{CapabilityRegistry, InternalMcpBridge};
 use crate::checkpoints::{CheckpointService, TurnGuard};
 use crate::code_intel::{SymbolIndexes, is_excluded, workspace_servers};
-use crate::config::{LspConfig, SandboxSettings, ZealConfig};
+use crate::config::{AcpSettings, LspConfig, SandboxSettings, ZealConfig};
 use crate::extensions::{Extensions, load_plugins, plugin_skill_dirs};
 use crate::handoff::{HandoffRecord, build_handoff_bundle};
 use crate::hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
@@ -851,6 +851,9 @@ struct QueuedTurn {
     user_seq: u64,
     /// Set only for text that a person typed in an interactive client.
     resolve_mentions: bool,
+    /// Optional active worktree directory to run the turn inside while keeping
+    /// `session.workspace_root` at the primary checkout (e.g., `AddressReviewFindings`).
+    work_dir_override: Option<PathBuf>,
     work_guard: WorkGuard,
 }
 
@@ -1068,6 +1071,7 @@ impl CoreEngine {
                 config.checkpoints.git_binary.clone(),
                 tx.clone(),
             )
+            .with_acp_settings(config.acp.clone())
             .with_broker(Arc::clone(&broker))
             .with_pid_hooks(
                 Arc::clone(&child_pid_hook),
@@ -1091,6 +1095,7 @@ impl CoreEngine {
                 bridge_url: Arc::clone(&bridge_url),
                 state_dir: state_dir.clone(),
                 sandbox: config.sandbox.clone(),
+                acp: config.acp.clone(),
                 git_binary: config.checkpoints.git_binary.clone(),
                 default_backend,
             },
@@ -1333,29 +1338,120 @@ impl CoreEngine {
         agent_name: &str,
         trust: &WorkspaceTrust,
     ) -> Result<AcpAgentConfig, String> {
-        let name = agent_name.trim();
-        if name.is_empty() {
-            return Err("ACP agent name must not be empty".to_string());
-        }
-        if let Some(entry) = self.config.acp.agents.get(name) {
-            return Ok(acp_entry_to_config(name, entry));
-        }
-        if let Some(preset) = builtin_acp_presets().into_iter().find(|p| p.name == name) {
-            return Ok(preset);
-        }
-        if trust.state == WorkspaceTrustState::Trusted {
-            if let Some(entry) = trust.policy.acp_agents.get(name) {
-                return Ok(acp_entry_to_config(name, entry));
+        resolve_acp_agent_config(&self.config.acp, agent_name, trust)
+    }
+
+    pub(super) async fn enqueue_user_turn(
+        &self,
+        session_id: String,
+        content: String,
+        resolve_mentions: bool,
+        work_dir_override: Option<PathBuf>,
+    ) -> Result<CommandOutcome, CoreError> {
+        let store = Arc::clone(&self.store);
+        let sid_check = session_id.clone();
+        let session = tokio::task::spawn_blocking(move || store.get_session(&sid_check))
+            .await
+            .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))??;
+
+        let backend: Arc<dyn AgentBackend> = if session.active_backend == BackendKind::Acp {
+            let store_t = Arc::clone(&self.store);
+            let root_t = session.workspace_root.clone();
+            let trust = blocking(move || Ok(WorkspaceTrust::evaluate(&store_t, &root_t))).await?;
+            let agent_name = session
+                .acp_agent
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(self.config.acp.default_agent.as_str());
+            match self.resolve_acp_agent(agent_name, &trust) {
+                Ok(cfg) => Arc::new(AcpBackend::new(cfg)),
+                Err(reason) => {
+                    return Ok(CommandOutcome::Rejected { reason });
+                }
             }
-        } else if trust.state.is_restricted() {
-            return Err(format!(
-                "ACP agent '{name}' is not built-in or globally configured; \
-                 project-defined [acp.agents.*] binaries require Workspace Trust (D19)"
-            ));
+        } else {
+            let Some(backend) = self.backends.get(session.active_backend) else {
+                return Ok(CommandOutcome::Rejected {
+                    reason: format!(
+                        "backend '{}' is not registered",
+                        session.active_backend.as_str()
+                    ),
+                });
+            };
+            backend
+        };
+
+        let workspace_guard = match &self.checkpoints {
+            Some(service) => {
+                let service = Arc::clone(service);
+                let root = session.workspace_root.clone();
+                let guard = blocking(move || Ok(service.try_begin_turn(&root))).await?;
+                if guard.is_none() {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: "this workspace is being rewound; try again".to_string(),
+                    });
+                }
+                guard
+            }
+            None => None,
+        };
+
+        // Ensure the loopback Internal MCP Bridge is running before turns that
+        // can delegate to external CLIs (D18).
+        if matches!(
+            session.active_backend,
+            BackendKind::Claude | BackendKind::Codex | BackendKind::Acp | BackendKind::Native
+        ) {
+            let _ = self.ensure_bridge().await;
         }
-        Err(format!(
-            "unknown ACP agent '{name}' (available built-ins: agy, gemini, opencode)"
-        ))
+
+        // Hold enqueue_lock only while persisting the message and pushing onto the queue.
+        let _enqueue_guard = self.enqueue_lock.lock().await;
+        // The backend was chosen before the lock was taken.
+        let store = Arc::clone(&self.store);
+        let sid = session_id.clone();
+        let current = blocking(move || store.get_session(&sid)).await?;
+        if current.active_backend != session.active_backend
+            || current.acp_agent != session.acp_agent
+        {
+            return Ok(CommandOutcome::Rejected {
+                reason: "the session was switched to another agent; send the message again"
+                    .to_string(),
+            });
+        }
+        let user_event = persist_and_broadcast(
+            &self.store,
+            &self.write_lock,
+            &self.tx,
+            &session_id,
+            ServerEvent::UserMessage {
+                content: content.clone(),
+            },
+        )
+        .await?;
+
+        let (queue_tx, busy) = self.ensure_session_worker(&session_id).await;
+        let work_guard = WorkGuard {
+            _workspace: workspace_guard,
+            _busy: busy,
+        };
+        queue_tx
+            .send(QueuedWork::Turn(QueuedTurn {
+                content,
+                backend,
+                user_seq: user_event.seq,
+                resolve_mentions,
+                work_dir_override,
+                work_guard,
+            }))
+            .map_err(|_| {
+                CoreError::Internal("session turn worker closed unexpectedly".to_string())
+            })?;
+        drop(_enqueue_guard);
+
+        Ok(CommandOutcome::Accepted {
+            session_id: Some(session_id),
+        })
     }
 
     /// Handles a [`ClientCommand`], enforcing `allow_privileged` for privileged
@@ -1443,113 +1539,8 @@ impl CoreEngine {
                 session_id,
                 content,
             } => {
-                let store = Arc::clone(&self.store);
-                let sid_check = session_id.clone();
-                let session = tokio::task::spawn_blocking(move || store.get_session(&sid_check))
+                self.enqueue_user_turn(session_id, content, resolve_mentions, None)
                     .await
-                    .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))??;
-
-                let backend: Arc<dyn AgentBackend> = if session.active_backend == BackendKind::Acp {
-                    let store_t = Arc::clone(&self.store);
-                    let root_t = session.workspace_root.clone();
-                    let trust =
-                        blocking(move || Ok(WorkspaceTrust::evaluate(&store_t, &root_t))).await?;
-                    let agent_name = session
-                        .acp_agent
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or(self.config.acp.default_agent.as_str());
-                    match self.resolve_acp_agent(agent_name, &trust) {
-                        Ok(cfg) => Arc::new(AcpBackend::new(cfg)),
-                        Err(reason) => {
-                            return Ok(CommandOutcome::Rejected { reason });
-                        }
-                    }
-                } else {
-                    let Some(backend) = self.backends.get(session.active_backend) else {
-                        return Ok(CommandOutcome::Rejected {
-                            reason: format!(
-                                "backend '{}' is not registered",
-                                session.active_backend.as_str()
-                            ),
-                        });
-                    };
-                    backend
-                };
-
-                let workspace_guard = match &self.checkpoints {
-                    Some(service) => {
-                        let service = Arc::clone(service);
-                        let root = session.workspace_root.clone();
-                        let guard = blocking(move || Ok(service.try_begin_turn(&root))).await?;
-                        if guard.is_none() {
-                            return Ok(CommandOutcome::Rejected {
-                                reason: "this workspace is being rewound; try again".to_string(),
-                            });
-                        }
-                        guard
-                    }
-                    None => None,
-                };
-
-                // Ensure the loopback Internal MCP Bridge is running before turns that
-                // can delegate to external CLIs (D18).
-                if matches!(
-                    session.active_backend,
-                    BackendKind::Claude
-                        | BackendKind::Codex
-                        | BackendKind::Acp
-                        | BackendKind::Native
-                ) {
-                    let _ = self.ensure_bridge().await;
-                }
-
-                // Hold enqueue_lock only while persisting the message and pushing onto the queue.
-                let _enqueue_guard = self.enqueue_lock.lock().await;
-                // The backend was chosen before the lock was taken.
-                let store = Arc::clone(&self.store);
-                let sid = session_id.clone();
-                let current = blocking(move || store.get_session(&sid)).await?;
-                if current.active_backend != session.active_backend
-                    || current.acp_agent != session.acp_agent
-                {
-                    return Ok(CommandOutcome::Rejected {
-                        reason: "the session was switched to another agent; send the message again"
-                            .to_string(),
-                    });
-                }
-                let user_event = persist_and_broadcast(
-                    &self.store,
-                    &self.write_lock,
-                    &self.tx,
-                    &session_id,
-                    ServerEvent::UserMessage {
-                        content: content.clone(),
-                    },
-                )
-                .await?;
-
-                let (queue_tx, busy) = self.ensure_session_worker(&session_id).await;
-                let work_guard = WorkGuard {
-                    _workspace: workspace_guard,
-                    _busy: busy,
-                };
-                queue_tx
-                    .send(QueuedWork::Turn(QueuedTurn {
-                        content,
-                        backend,
-                        user_seq: user_event.seq,
-                        resolve_mentions,
-                        work_guard,
-                    }))
-                    .map_err(|_| {
-                        CoreError::Internal("session turn worker closed unexpectedly".to_string())
-                    })?;
-                drop(_enqueue_guard);
-
-                Ok(CommandOutcome::Accepted {
-                    session_id: Some(session_id),
-                })
             }
 
             ClientCommand::CancelTurn { session_id } => {
@@ -1563,6 +1554,9 @@ impl CoreEngine {
                 // Propagate parent cancel to all active delegated child subagents and
                 // revoke their Internal MCP Bridge tokens immediately (D18).
                 self.orchestrator.cancel_children(&session_id);
+                // If this session belongs to a queued/parked background task, cancel
+                // the task cleanly so it does not stay stuck Parked.
+                self.queue.cancel_by_session(&session_id).await;
 
                 let pending_for_session: Vec<PendingPermission> = {
                     let mut map = self.pending_permissions.lock().await;
@@ -3169,16 +3163,20 @@ async fn run_single_turn(
         })
     };
 
-    let workspace_root = PathBuf::from(&latest.workspace_root);
+    let session_workspace_root = PathBuf::from(&latest.workspace_root);
+    let has_work_dir_override = queued.work_dir_override.is_some();
+    let workspace_root = queued
+        .work_dir_override
+        .unwrap_or_else(|| session_workspace_root.clone());
     let session_model = latest.model.clone();
     let protected_globs = workspace_globs(&shared.broker, &trust, latest_globs);
 
     if let Some(lsp) = &shared.lsp {
         if trust.state.is_restricted() {
-            lsp.configure(&workspace_root, None);
+            lsp.configure(&session_workspace_root, None);
         } else if backend_kind == BackendKind::Native {
             lsp.configure(
-                &workspace_root,
+                &session_workspace_root,
                 workspace_servers(&shared.lsp_config, &trust, &protected_globs),
             );
         }
@@ -3186,7 +3184,9 @@ async fn run_single_turn(
     // External agents can change project settings without asking, so no server may
     // load the project during their turn.
     let lsp_pause = match &shared.lsp {
-        Some(lsp) if backend_kind != BackendKind::Native => Some(lsp.pause(&workspace_root).await),
+        Some(lsp) if backend_kind != BackendKind::Native => {
+            Some(lsp.pause(&session_workspace_root).await)
+        }
         _ => None,
     };
 
@@ -3359,17 +3359,20 @@ async fn run_single_turn(
     let enabled_plugins_for_turn: HashSet<String> = shared
         .extensions
         .as_ref()
-        .map(|e| e.plugin_ids().into_iter().map(str::to_string).collect())
+        .map(|e| e.enabled_plugin_ids())
         .unwrap_or_default();
     let effective_mode_for_turn = trust.policy.overlay.clamp(scope.autonomy_mode);
     let trusted_mcp_tools = external_tools.filter(|_| project_config_trusted);
     let final_external_tools = if backend_kind == BackendKind::Native {
-        let root_cap = root_capability_for_turn(
+        let mut root_cap = root_capability_for_turn(
             sid_task,
-            &workspace_root,
+            &session_workspace_root,
             effective_mode_for_turn,
             enabled_plugins_for_turn.clone(),
         );
+        if has_work_dir_override {
+            root_cap.worktree_path = Some(workspace_root.clone());
+        }
         Some(SpawnAgentToolSet::wrap(
             trusted_mcp_tools,
             Arc::clone(&shared.orchestrator),
@@ -3396,10 +3399,13 @@ async fn run_single_turn(
             );
             let mut root_cap = root_capability_for_turn(
                 sid_task,
-                &workspace_root,
+                &session_workspace_root,
                 effective_mode_for_turn,
                 enabled_plugins_for_turn,
             );
+            if has_work_dir_override {
+                root_cap.worktree_path = Some(workspace_root.clone());
+            }
             root_cap.agent_id = root_agent_id.clone();
             let token = shared.capabilities.issue(root_cap);
             (
@@ -4186,6 +4192,41 @@ async fn evaluate_and_await_permission(
 async fn record_audit(store: &Arc<EventStore>, entry: PermissionAuditRecord) {
     let s = Arc::clone(store);
     let _ = tokio::task::spawn_blocking(move || s.record_permission_audit(&entry)).await;
+}
+
+/// Resolves an ACP agent configuration respecting Workspace Trust (D19).
+///
+/// Precedence: global user `[acp.agents.*]` -> built-in presets (`agy`,
+/// `gemini`, `opencode`) -> project `.zeal/config.toml` `[acp.agents.*]`
+/// (ONLY when `trust.state == WorkspaceTrustState::Trusted`).
+pub(crate) fn resolve_acp_agent_config(
+    acp: &AcpSettings,
+    agent_name: &str,
+    trust: &WorkspaceTrust,
+) -> Result<AcpAgentConfig, String> {
+    let name = agent_name.trim();
+    if name.is_empty() {
+        return Err("ACP agent name must not be empty".to_string());
+    }
+    if let Some(entry) = acp.agents.get(name) {
+        return Ok(acp_entry_to_config(name, entry));
+    }
+    if let Some(preset) = builtin_acp_presets().into_iter().find(|p| p.name == name) {
+        return Ok(preset);
+    }
+    if trust.state == WorkspaceTrustState::Trusted {
+        if let Some(entry) = trust.policy.acp_agents.get(name) {
+            return Ok(acp_entry_to_config(name, entry));
+        }
+    } else if trust.state.is_restricted() {
+        return Err(format!(
+            "ACP agent '{name}' is not built-in or globally configured; \
+             project-defined [acp.agents.*] binaries require Workspace Trust (D19)"
+        ));
+    }
+    Err(format!(
+        "unknown ACP agent '{name}' (available built-ins: agy, gemini, opencode)"
+    ))
 }
 
 fn acp_entry_to_config(name: &str, entry: &crate::config::AcpAgentEntry) -> AcpAgentConfig {

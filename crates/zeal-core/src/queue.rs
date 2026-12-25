@@ -4,9 +4,10 @@
 
 use crate::CoreError;
 use crate::bridge::{AgentCapability, CapabilityRegistry, DEFAULT_MAX_DELEGATION_DEPTH};
-use crate::config::{QueueConfig, SandboxSettings};
-use crate::engine::{BackendRegistry, PendingPermission};
+use crate::config::{AcpSettings, QueueConfig, SandboxSettings};
+use crate::engine::{BackendRegistry, PendingPermission, resolve_acp_agent_config};
 use crate::handoff::{HandoffRecord, build_handoff_bundle};
+use crate::hooks::{Hook, HookContext, HookSource, run_hook};
 use crate::orchestrator::Orchestrator;
 use crate::permissions::{
     BrokerVerdict, PermissionBroker, PolicyOverlay, ToolPermissionRequest, redact_secrets,
@@ -18,17 +19,18 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::sync::{Mutex, Notify, broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use uuid::Uuid;
 use zeal_agents::{
-    BackendEvent, BackendPermissionQuery, BackendPermissionReply, BackendTurnRequest,
-    BridgeEndpointConfig, PermissionCallback,
+    AcpBackend, AgentBackend, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
+    BackendTurnRequest, BridgeEndpointConfig, PermissionCallback,
 };
 use zeal_protocol::{
-    AutonomyMode, BackendKind, EventEnvelope, PermissionDecision, SandboxMode, ServerEvent,
-    TaskIsolation, TaskStatus, TaskSummary, WorktreeStatus,
+    AutonomyMode, BackendKind, EventEnvelope, HookStage, PermissionDecision, SandboxMode,
+    ServerEvent, TaskIsolation, TaskStatus, TaskSummary, WorkspaceTrustState, WorktreeStatus,
 };
 use zeal_sandbox::SandboxPolicy;
 use zeal_workspace::{WorktreeManager, find_git};
@@ -126,6 +128,7 @@ pub(crate) struct QueueDeps {
     pub(crate) bridge_url: Arc<tokio::sync::OnceCell<String>>,
     pub(crate) state_dir: PathBuf,
     pub(crate) sandbox: SandboxSettings,
+    pub(crate) acp: AcpSettings,
     pub(crate) git_binary: Option<PathBuf>,
     pub(crate) default_backend: BackendKind,
 }
@@ -300,6 +303,17 @@ impl TaskQueueScheduler {
             self.wake.notify_one();
         }
         Ok(updated)
+    }
+
+    /// Cancels the queued/running/parked task owning `session_id`, if any.
+    pub async fn cancel_by_session(&self, session_id: &str) {
+        let task_id = {
+            let st = self.state.lock().await;
+            st.session_to_task.get(session_id).cloned()
+        };
+        if let Some(tid) = task_id {
+            let _ = self.cancel(&tid).await;
+        }
     }
 
     /// Marks the task owning `session_id` as `Parked`, releases its concurrency
@@ -636,18 +650,40 @@ impl TaskQueueScheduler {
         let mut current_backend = initial_backend;
         let mut tried: HashSet<BackendKind> = HashSet::new();
         let mut current_prompt = task.prompt.clone();
+        let mut turn_seq: u64 = 0;
 
         loop {
             if cancel.is_cancelled() {
                 return Err(TaskOutcomeError::Cancelled);
             }
             tried.insert(current_backend);
+            turn_seq = turn_seq.saturating_add(1);
 
-            let Some(backend) = self.deps.backends.get(current_backend) else {
-                return Err(TaskOutcomeError::Failed(format!(
-                    "backend '{}' is not registered",
-                    current_backend.as_str()
-                )));
+            let store_trust = Arc::clone(&self.deps.store);
+            let ws_trust_root = task.workspace_root.clone();
+            let trust = tokio::task::spawn_blocking(move || {
+                WorkspaceTrust::evaluate(&store_trust, &ws_trust_root)
+            })
+            .await
+            .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?;
+
+            let backend: Arc<dyn AgentBackend> = if current_backend == BackendKind::Acp {
+                let name = task
+                    .acp_agent
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(self.deps.acp.default_agent.as_str());
+                let cfg = resolve_acp_agent_config(&self.deps.acp, name, &trust)
+                    .map_err(TaskOutcomeError::Failed)?;
+                Arc::new(AcpBackend::new(cfg))
+            } else {
+                let Some(backend) = self.deps.backends.get(current_backend) else {
+                    return Err(TaskOutcomeError::Failed(format!(
+                        "backend '{}' is not registered",
+                        current_backend.as_str()
+                    )));
+                };
+                backend
             };
 
             let agent_id = format!("queue-{}", &Uuid::new_v4().simple().to_string()[..10]);
@@ -686,13 +722,6 @@ impl TaskQueueScheduler {
                         bearer_token: token.as_str().to_string(),
                     });
 
-            let store_trust = Arc::clone(&self.deps.store);
-            let ws_trust_root = task.workspace_root.clone();
-            let trust = tokio::task::spawn_blocking(move || {
-                WorkspaceTrust::evaluate(&store_trust, &ws_trust_root)
-            })
-            .await
-            .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?;
             let effective_mode = trust.policy.overlay.clamp(task.autonomy_mode);
             let protected_globs: Vec<String> = self
                 .deps
@@ -727,7 +756,7 @@ impl TaskQueueScheduler {
                 after_tool: None,
                 sandbox_policy: Some(sandbox_policy),
                 protected_globs,
-                turn_seq: 1,
+                turn_seq,
                 allow_auto_compact: false,
                 external_tools: None,
                 attachments: Vec::new(),
@@ -821,50 +850,63 @@ impl TaskQueueScheduler {
                 return Err(TaskOutcomeError::Cancelled);
             }
 
-            if rate_limited.load(Ordering::SeqCst) && task.backend.is_none() {
-                let remaining: Vec<BackendKind> = available
-                    .iter()
-                    .copied()
-                    .filter(|b| !tried.contains(b))
-                    .collect();
+            if rate_limited.load(Ordering::SeqCst) && run_res.is_err() && task.backend.is_none() {
+                let max_per_backend = self.config.max_per_backend.max(1);
+                let remaining: Vec<BackendKind> = {
+                    let st = self.state.lock().await;
+                    available
+                        .iter()
+                        .copied()
+                        .filter(|b| !tried.contains(b) && st.backend_slots(*b) < max_per_backend)
+                        .collect()
+                };
                 if let Ok(next_backend) =
                     self.deps
                         .rate_limits
                         .resolve_available(None, &remaining, now_unix_secs())
                 {
-                    let store_ho = Arc::clone(&self.deps.store);
-                    let sid_ho = session_id.clone();
-                    let wd_ho = work_dir.clone();
-                    let git_ho = self.deps.git_binary.clone();
-                    let from_b = current_backend;
-                    let summary_md = tokio::task::spawn_blocking(move || {
-                        let Ok(session) = store_ho.get_session(&sid_ho) else {
-                            return String::new();
-                        };
-                        let events = store_ho.events_since(&sid_ho, 0).unwrap_or_default();
-                        let stat = find_git(git_ho.as_deref(), &wd_ho)
-                            .ok()
-                            .and_then(|git| zeal_workspace::diff_stat(&git, &wd_ho).ok());
-                        let summary = build_handoff_bundle(
-                            &session,
-                            &events,
-                            stat.as_deref(),
-                            "rate limit fallback",
-                        );
-                        let record = HandoffRecord {
-                            id: format!("ho-{}", &Uuid::new_v4().simple().to_string()[..10]),
-                            session_id: sid_ho.clone(),
-                            from_backend: from_b,
-                            to_backend: next_backend,
-                            reason: "rate limit fallback".to_string(),
-                            summary_md: summary.clone(),
-                            created_at: now_unix_secs(),
-                        };
-                        let _ = store_ho.switch_backend(&record, None, None);
-                        summary
-                    })
-                    .await
-                    .unwrap_or_default();
+                    let (summary_md, handoff_events) = {
+                        let _wl = self.deps.write_lock.lock().await;
+                        let store_ho = Arc::clone(&self.deps.store);
+                        let sid_ho = session_id.clone();
+                        let wd_ho = work_dir.clone();
+                        let git_ho = self.deps.git_binary.clone();
+                        let from_b = current_backend;
+                        tokio::task::spawn_blocking(move || {
+                            let Ok(session) = store_ho.get_session(&sid_ho) else {
+                                return (String::new(), Vec::new());
+                            };
+                            let events = store_ho.events_since(&sid_ho, 0).unwrap_or_default();
+                            let stat = find_git(git_ho.as_deref(), &wd_ho)
+                                .ok()
+                                .and_then(|git| zeal_workspace::diff_stat(&git, &wd_ho).ok());
+                            let summary = build_handoff_bundle(
+                                &session,
+                                &events,
+                                stat.as_deref(),
+                                "rate limit fallback",
+                            );
+                            let record = HandoffRecord {
+                                id: format!("ho-{}", &Uuid::new_v4().simple().to_string()[..10]),
+                                session_id: sid_ho.clone(),
+                                from_backend: from_b,
+                                to_backend: next_backend,
+                                reason: "rate limit fallback".to_string(),
+                                summary_md: summary.clone(),
+                                created_at: now_unix_secs(),
+                            };
+                            let emitted = store_ho
+                                .switch_backend(&record, None, None)
+                                .map(Vec::from)
+                                .unwrap_or_default();
+                            (summary, emitted)
+                        })
+                        .await
+                        .unwrap_or_default()
+                    };
+                    for env in handoff_events {
+                        let _ = self.deps.tx.send(env);
+                    }
 
                     current_backend = next_backend;
                     if let Some(r) = self.state.lock().await.running.get_mut(&task.id) {
@@ -879,10 +921,97 @@ impl TaskQueueScheduler {
                 }
             }
 
-            return match run_res {
-                Ok(()) => Ok(()),
-                Err(err) => Err(TaskOutcomeError::Failed(err.to_string())),
-            };
+            if let Err(err) = run_res {
+                return Err(TaskOutcomeError::Failed(err.to_string()));
+            }
+
+            if let Some(gate_cmd) = task
+                .verification_gate
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let store_gate_trust = Arc::clone(&self.deps.store);
+                let ws_gate_root = task.workspace_root.clone();
+                let gate_trust = tokio::task::spawn_blocking(move || {
+                    WorkspaceTrust::evaluate(&store_gate_trust, &ws_gate_root)
+                })
+                .await
+                .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?;
+                if gate_trust.state != WorkspaceTrustState::Trusted {
+                    return Err(TaskOutcomeError::Failed(
+                        "verification_gate requires Workspace Trust (D19)".to_string(),
+                    ));
+                }
+                let argv = parse_gate_command(gate_cmd).map_err(TaskOutcomeError::Failed)?;
+                let hook = Hook {
+                    stage: HookStage::OnStop,
+                    source: HookSource::Project,
+                    name: "verification_gate".to_string(),
+                    command: argv,
+                    tools: Vec::new(),
+                    timeout: Duration::from_secs(300),
+                    max_attempts: 1,
+                };
+                let gate_pids: Arc<std::sync::Mutex<Vec<u32>>> =
+                    Arc::new(std::sync::Mutex::new(Vec::new()));
+                let gate_on_spawn: zeal_agents::ChildPidCallback = {
+                    let slot = Arc::clone(&self.deps.child_pid_hook);
+                    let recorded = Arc::clone(&gate_pids);
+                    Arc::new(move |pid| {
+                        if let Ok(mut list) = recorded.lock() {
+                            list.push(pid);
+                        }
+                        if let Some(cb) = slot.lock().ok().and_then(|s| s.clone()) {
+                            cb(pid);
+                        }
+                    })
+                };
+                let outcome = run_hook(
+                    &hook,
+                    HookContext {
+                        session_id: &session_id,
+                        workspace_root: &work_dir,
+                        tool: None,
+                    },
+                    Some(&gate_on_spawn),
+                    cancel,
+                )
+                .await;
+                if let Some(exit_cb) = self
+                    .deps
+                    .child_pid_exit_hook
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.clone())
+                    && let Ok(pids) = gate_pids.lock()
+                {
+                    for pid in pids.iter().copied() {
+                        exit_cb(pid);
+                    }
+                }
+                emit_session_event(
+                    &self.deps.store,
+                    &self.deps.write_lock,
+                    &self.deps.tx,
+                    &session_id,
+                    ServerEvent::HookCompleted {
+                        stage: HookStage::OnStop,
+                        hook: hook.name,
+                        ok: outcome.ok,
+                        detail: outcome.detail.clone(),
+                    },
+                )
+                .await;
+                if !outcome.ok {
+                    return Err(TaskOutcomeError::Failed(format!(
+                        "verification_gate failed: {}",
+                        outcome.detail
+                    )));
+                }
+            }
+
+            return Ok(());
         }
     }
 
@@ -1091,4 +1220,49 @@ fn short_id(raw: &str) -> String {
 fn one_line_short(raw: &str) -> String {
     let first = raw.lines().next().unwrap_or(raw).trim();
     first.chars().take(60).collect()
+}
+
+/// Tokenizes a verification gate command without invoking a shell.
+/// Supports single and double quotes and rejects shell chaining/redirection metacharacters.
+fn parse_gate_command(raw: &str) -> Result<Vec<String>, String> {
+    const FORBIDDEN: &[&str] = &["&&", "||", ";", "|", "`", "$(", ">", "<", "\n", "\r"];
+    for op in FORBIDDEN {
+        if raw.contains(op) {
+            return Err(format!(
+                "verification_gate must not contain shell operator '{op}'"
+            ));
+        }
+    }
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '\\' if in_double => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            }
+            other => cur.push(other),
+        }
+    }
+    if in_single || in_double {
+        return Err("verification_gate has an unterminated quote".to_string());
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    if args.is_empty() {
+        return Err("verification_gate command is empty".to_string());
+    }
+    Ok(args)
 }

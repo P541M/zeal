@@ -3,8 +3,8 @@
 
 use crate::CoreError;
 use crate::bridge::{AgentCapability, CapabilityRegistry};
-use crate::config::SandboxSettings;
-use crate::engine::BackendRegistry;
+use crate::config::{AcpSettings, SandboxSettings};
+use crate::engine::{BackendRegistry, resolve_acp_agent_config};
 use crate::permissions::{BrokerVerdict, PermissionBroker, ToolPermissionRequest, redact_secrets};
 use crate::store::{AgentRecord, EventStore, WorktreeRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
@@ -16,8 +16,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
 use zeal_agents::{
-    BackendEvent, BackendPermissionQuery, BackendPermissionReply, BackendTurnRequest,
-    BridgeEndpointConfig, PermissionCallback,
+    AcpBackend, AgentBackend, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
+    BackendTurnRequest, BridgeEndpointConfig, PermissionCallback,
 };
 use zeal_protocol::{
     AutonomyMode, BackendKind, EventEnvelope, SandboxMode, ServerEvent, SubagentSummary,
@@ -83,6 +83,7 @@ pub struct Orchestrator {
     child_pid_exit_hook: Option<Arc<std::sync::Mutex<Option<zeal_agents::ChildPidCallback>>>>,
     state_dir: PathBuf,
     sandbox: SandboxSettings,
+    acp_settings: AcpSettings,
     git_binary: Option<PathBuf>,
     tx: broadcast::Sender<EventEnvelope>,
     active_children: Arc<Mutex<ActiveChildrenMap>>,
@@ -109,10 +110,18 @@ impl Orchestrator {
             child_pid_exit_hook: None,
             state_dir,
             sandbox,
+            acp_settings: AcpSettings::default(),
             git_binary,
             tx,
             active_children: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Installs global ACP settings so delegated children can target `BackendKind::Acp`.
+    #[must_use]
+    pub fn with_acp_settings(mut self, acp_settings: AcpSettings) -> Self {
+        self.acp_settings = acp_settings;
+        self
     }
 
     /// Attaches a [`PermissionBroker`] used to enforce `child_cap.autonomy_mode`
@@ -200,12 +209,15 @@ impl Orchestrator {
             &parent_cap.enabled_plugins,
         )?;
 
-        let backend = self.backends.get(req.backend).ok_or_else(|| {
-            CoreError::InvalidData(format!(
-                "backend '{}' is not registered",
-                req.backend.as_str()
-            ))
-        })?;
+        let store_trust = Arc::clone(&self.store);
+        let ws_trust_root = parent_cap.workspace_root.to_string_lossy().into_owned();
+        let trust = tokio::task::spawn_blocking(move || {
+            WorkspaceTrust::evaluate(&store_trust, &ws_trust_root)
+        })
+        .await
+        .map_err(|err| CoreError::Internal(format!("trust eval failed: {err}")))?;
+
+        let backend = self.resolve_backend(req.backend, req.acp_agent.as_deref(), &trust)?;
 
         // Writers get an isolated worktree under `.zeal/worktrees/`; readers share the workspace.
         let (work_dir, worktree_id, branch, base_oid) = if req.read_only {
@@ -249,24 +261,6 @@ impl Orchestrator {
             )
         };
 
-        let token = self.registry.issue(child_cap.clone());
-        let child_cancel = parent_cancel.child_token();
-        if let Ok(mut map) = self.active_children.lock() {
-            if parent_cancel.is_cancelled() {
-                self.registry.revoke(&child_agent_id);
-                return Err(CoreError::Internal("parent turn cancelled".to_string()));
-            }
-            map.entry(req.parent_session_id.clone())
-                .or_default()
-                .push((child_agent_id.clone(), child_cancel.clone()));
-        }
-        let _guard = ChildGuard {
-            registry: Arc::clone(&self.registry),
-            active_children: Arc::clone(&self.active_children),
-            parent_session_id: req.parent_session_id.clone(),
-            child_agent_id: child_agent_id.clone(),
-        };
-
         let agent_record = AgentRecord {
             id: child_agent_id.clone(),
             session_id: req.parent_session_id.clone(),
@@ -289,20 +283,56 @@ impl Orchestrator {
             .await
             .map_err(|err| CoreError::Internal(format!("persist agent failed: {err}")))??;
 
-        self.emit_subagent(&agent_record, "running").await;
-
-        let sandbox_policy = build_child_sandbox_policy(
-            &self.sandbox,
-            &work_dir,
-            &self.state_dir,
-            &child_agent_id,
+        self.run_child_turn(
+            agent_record,
+            child_cap,
+            backend,
+            work_dir,
+            req.prompt,
+            req.model,
+            None,
             req.read_only,
-        );
-        let bridge_endpoint = bridge_url.map(|url| BridgeEndpointConfig {
-            url,
-            bearer_token: token.as_str().to_string(),
-        });
+            base_oid.is_some(),
+            trust,
+            bridge_url,
+            parent_cancel,
+        )
+        .await
+    }
 
+    /// Sends a follow-up message to an existing child subagent owned by
+    /// `parent_cap.session_id`, reusing its worktree and `external_session_id`
+    /// under monotonic capability attenuation (D18).
+    pub async fn message_child(
+        &self,
+        agent_id: &str,
+        message: &str,
+        parent_cap: &AgentCapability,
+        bridge_url: Option<String>,
+        parent_cancel: &CancellationToken,
+    ) -> Result<DelegationResult, CoreError> {
+        if parent_cancel.is_cancelled() {
+            return Err(CoreError::Internal("parent turn cancelled".to_string()));
+        }
+        let store = Arc::clone(&self.store);
+        let aid = agent_id.to_string();
+        let agent = tokio::task::spawn_blocking(move || store.get_agent(&aid))
+            .await
+            .map_err(|err| CoreError::Internal(format!("load agent failed: {err}")))??;
+        if agent.session_id != parent_cap.session_id {
+            return Err(CoreError::InvalidData(format!(
+                "agent '{agent_id}' does not belong to session '{}'",
+                parent_cap.session_id
+            )));
+        }
+        let worktree_path = agent.worktree_path.as_ref().map(PathBuf::from);
+        let child_cap = CapabilityRegistry::attenuate(
+            parent_cap,
+            agent.id.clone(),
+            worktree_path.clone(),
+            agent.autonomy_mode,
+            &parent_cap.enabled_plugins,
+        )?;
         let store_trust = Arc::clone(&self.store);
         let ws_trust_root = parent_cap.workspace_root.to_string_lossy().into_owned();
         let trust = tokio::task::spawn_blocking(move || {
@@ -310,6 +340,107 @@ impl Orchestrator {
         })
         .await
         .map_err(|err| CoreError::Internal(format!("trust eval failed: {err}")))?;
+        let backend = self.resolve_backend(agent.backend, None, &trust)?;
+        let work_dir = worktree_path.unwrap_or_else(|| parent_cap.workspace_root.clone());
+        let read_only = agent.autonomy_mode == AutonomyMode::Plan;
+        let has_worktree = agent.worktree_id.is_some();
+        let ext_id = agent.external_session_id.clone();
+
+        self.run_child_turn(
+            agent,
+            child_cap,
+            backend,
+            work_dir,
+            message.to_string(),
+            None,
+            ext_id,
+            read_only,
+            has_worktree,
+            trust,
+            bridge_url,
+            parent_cancel,
+        )
+        .await
+    }
+
+    fn resolve_backend(
+        &self,
+        kind: BackendKind,
+        acp_agent: Option<&str>,
+        trust: &WorkspaceTrust,
+    ) -> Result<Arc<dyn AgentBackend>, CoreError> {
+        if kind == BackendKind::Acp {
+            let name = acp_agent
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(self.acp_settings.default_agent.as_str());
+            let cfg = resolve_acp_agent_config(&self.acp_settings, name, trust)
+                .map_err(CoreError::InvalidData)?;
+            return Ok(Arc::new(AcpBackend::new(cfg)));
+        }
+        self.backends.get(kind).ok_or_else(|| {
+            CoreError::InvalidData(format!("backend '{}' is not registered", kind.as_str()))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_child_turn(
+        &self,
+        agent_record: AgentRecord,
+        child_cap: AgentCapability,
+        backend: Arc<dyn AgentBackend>,
+        work_dir: PathBuf,
+        prompt: String,
+        model: Option<String>,
+        external_session_id: Option<String>,
+        read_only: bool,
+        compute_diff_stat: bool,
+        trust: WorkspaceTrust,
+        bridge_url: Option<String>,
+        parent_cancel: &CancellationToken,
+    ) -> Result<DelegationResult, CoreError> {
+        let child_agent_id = agent_record.id.clone();
+        let session_id = agent_record.session_id.clone();
+        let worktree_id = agent_record.worktree_id.clone();
+        let branch = agent_record.branch_name.clone();
+        let backend_kind = agent_record.backend;
+
+        let token = self.registry.issue(child_cap.clone());
+        let child_cancel = parent_cancel.child_token();
+        if let Ok(mut map) = self.active_children.lock() {
+            if parent_cancel.is_cancelled() {
+                self.registry.revoke(&child_agent_id);
+                return Err(CoreError::Internal("parent turn cancelled".to_string()));
+            }
+            map.entry(session_id.clone())
+                .or_default()
+                .push((child_agent_id.clone(), child_cancel.clone()));
+        }
+        let _guard = ChildGuard {
+            registry: Arc::clone(&self.registry),
+            active_children: Arc::clone(&self.active_children),
+            parent_session_id: session_id.clone(),
+            child_agent_id: child_agent_id.clone(),
+        };
+
+        let store_run = Arc::clone(&self.store);
+        let aid_run = child_agent_id.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || store_run.update_agent_status(&aid_run, "running"))
+                .await;
+        self.emit_subagent(&agent_record, "running").await;
+
+        let sandbox_policy = build_child_sandbox_policy(
+            &self.sandbox,
+            &work_dir,
+            &self.state_dir,
+            &child_agent_id,
+            read_only,
+        );
+        let bridge_endpoint = bridge_url.map(|url| BridgeEndpointConfig {
+            url,
+            bearer_token: token.as_str().to_string(),
+        });
+
         let effective_mode = trust.policy.overlay.clamp(child_cap.autonomy_mode);
         let protected_globs: Vec<String> = match self.broker {
             Some(ref broker) => broker
@@ -335,11 +466,11 @@ impl Orchestrator {
             });
 
         let turn_req = BackendTurnRequest {
-            session_id: req.parent_session_id.clone(),
+            session_id: session_id.clone(),
             workspace_root: work_dir.clone(),
-            prompt: req.prompt,
-            external_session_id: None,
-            model: req.model,
+            prompt,
+            external_session_id,
+            model,
             effort: None,
             project_config_trusted: false,
             after_tool: None,
@@ -356,18 +487,29 @@ impl Orchestrator {
             self.broker.clone(),
             effective_mode,
             trust.policy.overlay.clone(),
-            req.parent_session_id.clone(),
+            session_id.clone(),
             child_agent_id.clone(),
-            req.backend,
+            backend_kind,
             work_dir.clone(),
         );
 
         let (ev_tx, mut ev_rx) = mpsc::channel::<BackendEvent>(128);
+        let store_ext = Arc::clone(&self.store);
+        let aid_ext = child_agent_id.clone();
         let collect = tokio::spawn(async move {
             let mut text = String::new();
             while let Some(ev) = ev_rx.recv().await {
-                if let BackendEvent::TokenDelta(delta) = ev {
-                    text.push_str(&delta);
+                match ev {
+                    BackendEvent::TokenDelta(delta) => text.push_str(&delta),
+                    BackendEvent::ExternalSessionId(ext_id) if !ext_id.is_empty() => {
+                        let s = Arc::clone(&store_ext);
+                        let a = aid_ext.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            s.update_agent_external_session(&a, &ext_id)
+                        })
+                        .await;
+                    }
+                    _ => {}
                 }
             }
             text
@@ -395,7 +537,7 @@ impl Orchestrator {
 
         let (final_status, result) = match run_res {
             Ok(()) => {
-                let stat = if let (Some(_base), true) = (base_oid, work_dir.is_dir()) {
+                let stat = if compute_diff_stat && work_dir.is_dir() {
                     let wt = work_dir.clone();
                     let git_bin = self.git_binary.clone();
                     tokio::task::spawn_blocking(move || {
