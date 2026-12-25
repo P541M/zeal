@@ -1,6 +1,7 @@
 //! Core session state, event store, config, and orchestration engine for Zeal.
 
 pub mod acl;
+pub mod bridge;
 mod checkpoints;
 pub(crate) mod code_intel;
 pub mod config;
@@ -27,6 +28,9 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub use acl::{restrict_path_to_owner, write_owner_only_file};
+pub use bridge::{
+    AgentCapability, BridgeDispatcher, BridgeToken, CapabilityRegistry, InternalMcpBridge,
+};
 pub use config::{
     AcpAgentEntry, AcpSettings, CheckpointConfig, CodexSettings, ContextConfig, DaemonConfig,
     LlmConfig, LoggingConfig, LspConfig, LspServerConfig, McpConfig, MemoryConfig,
