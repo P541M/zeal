@@ -1,0 +1,25 @@
+[package]
+name = "zeal-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+zeal-core.workspace = true
+zeal-daemon.workspace = true
+zeal-protocol.workspace = true
+gpui.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros"] }
+tokio-util.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true
