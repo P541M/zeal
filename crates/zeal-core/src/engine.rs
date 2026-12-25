@@ -1,4 +1,5 @@
 mod bridge_dispatch;
+mod review_dispatch;
 mod side;
 mod turn_context;
 
@@ -1846,6 +1847,12 @@ impl CoreEngine {
                     Ok(claimed) => claimed,
                     Err(reason) => return Ok(CommandOutcome::Rejected { reason }),
                 };
+                if let Some(reason) = self
+                    .check_pre_merge_gates(&rec.session_id, &session.workspace_root, &worktree_id)
+                    .await?
+                {
+                    return Ok(CommandOutcome::Rejected { reason });
+                }
                 // The merged files may contain settings that a running server would
                 // act on.
                 let pause = match &self.lsp {
@@ -2428,10 +2435,28 @@ impl CoreEngine {
                 }))
             }
 
-            ClientCommand::RequestCrossReview { .. }
-            | ClientCommand::AddressReviewFindings { .. } => Ok(CommandOutcome::Rejected {
-                reason: "not yet implemented".to_string(),
-            }),
+            ClientCommand::RequestCrossReview {
+                session_id,
+                worktree_id,
+                reviewer_backend,
+                reviewer_model,
+            } => {
+                self.handle_request_cross_review(
+                    session_id,
+                    worktree_id,
+                    reviewer_backend,
+                    reviewer_model,
+                )
+                .await
+            }
+
+            ClientCommand::AddressReviewFindings {
+                session_id,
+                review_id,
+            } => {
+                self.handle_address_review_findings(session_id, review_id)
+                    .await
+            }
         }
     }
 

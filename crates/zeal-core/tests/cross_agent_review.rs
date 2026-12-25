@@ -1,0 +1,503 @@
+use serde_json::json;
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use zeal_agents::{
+    AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
+    BackendTurnRequest, ChildPidCallback, PermissionCallback,
+};
+use zeal_core::review::{parse_review_findings, select_reviewer_backend};
+use zeal_core::{BackendRegistry, CommandOutcome, CoreEngine, EventStore, ZealConfig};
+use zeal_protocol::{
+    AutonomyMode, BackendKind, ClientCommand, ReviewSeverity, ServerEvent, WorkspaceRef,
+};
+
+fn init_git_repo(dir: &Path) {
+    let run = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("git command");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.email", "test@zeal.local"]);
+    run(&["config", "user.name", "Zeal Test"]);
+    std::fs::write(dir.join("src_demo.txt"), "line1\nline2\n").expect("write demo");
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial"]);
+}
+
+struct StrictReviewerBackend {
+    kind: BackendKind,
+    write_denied: Arc<Mutex<bool>>,
+    seen_prompt: Arc<Mutex<String>>,
+    response: String,
+}
+
+impl AgentBackend for StrictReviewerBackend {
+    fn kind(&self) -> BackendKind {
+        self.kind
+    }
+
+    fn run_turn<'a>(
+        &'a self,
+        req: BackendTurnRequest,
+        event_tx: mpsc::Sender<BackendEvent>,
+        on_permission: PermissionCallback,
+        _on_spawn: Option<ChildPidCallback>,
+        _cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        let write_denied = Arc::clone(&self.write_denied);
+        let seen_prompt = Arc::clone(&self.seen_prompt);
+        let response = self.response.clone();
+        Box::pin(async move {
+            *seen_prompt.lock().expect("prompt") = req.prompt.clone();
+            // Attempt an edit inside the reviewer turn -> MUST be denied by strict Plan mode!
+            let reply = on_permission(BackendPermissionQuery {
+                request_id: "rev-edit-1".to_string(),
+                tool_name: "write_file".to_string(),
+                input: json!({ "path": "src_demo.txt", "content": "mutated by reviewer" }),
+            })
+            .await;
+            if matches!(reply, BackendPermissionReply::Deny { .. }) {
+                *write_denied.lock().expect("denied") = true;
+            }
+            let _ = event_tx.send(BackendEvent::TokenDelta(response)).await;
+            let _ = event_tx.send(BackendEvent::TurnCompleted).await;
+            Ok(())
+        })
+    }
+}
+
+struct AuthorBackend {
+    kind: BackendKind,
+    seen_prompts: Arc<Mutex<Vec<String>>>,
+}
+
+impl AgentBackend for AuthorBackend {
+    fn kind(&self) -> BackendKind {
+        self.kind
+    }
+
+    fn run_turn<'a>(
+        &'a self,
+        req: BackendTurnRequest,
+        event_tx: mpsc::Sender<BackendEvent>,
+        _on_permission: PermissionCallback,
+        _on_spawn: Option<ChildPidCallback>,
+        _cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        let seen = Arc::clone(&self.seen_prompts);
+        Box::pin(async move {
+            seen.lock().expect("seen").push(req.prompt);
+            let _ = event_tx
+                .send(BackendEvent::TokenDelta("addressed".to_string()))
+                .await;
+            let _ = event_tx.send(BackendEvent::TurnCompleted).await;
+            Ok(())
+        })
+    }
+}
+
+#[test]
+fn select_reviewer_prefers_different_provider_and_parser_handles_json_and_freeform() {
+    let available = [BackendKind::Claude, BackendKind::Codex, BackendKind::Native];
+    assert_eq!(
+        select_reviewer_backend(BackendKind::Claude, None, &available),
+        Some(BackendKind::Codex)
+    );
+    assert_eq!(
+        select_reviewer_backend(BackendKind::Codex, Some(BackendKind::Codex), &available),
+        Some(BackendKind::Codex)
+    );
+    assert_eq!(
+        select_reviewer_backend(BackendKind::Claude, Some(BackendKind::Native), &available),
+        Some(BackendKind::Native)
+    );
+
+    let json_raw = "```json\n[{\"file\":\"src/lib.rs\",\"line\":12,\"severity\":\"warning\",\"comment\":\"avoid unwrap\"}]\n```";
+    let parsed = parse_review_findings(json_raw);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].file, "src/lib.rs");
+    assert_eq!(parsed[0].line, Some(12));
+    assert_eq!(parsed[0].severity, ReviewSeverity::Warning);
+    assert_eq!(parsed[0].comment, "avoid unwrap");
+
+    let empty = parse_review_findings("[]");
+    assert!(empty.is_empty());
+
+    let freeform = parse_review_findings("Overall LGTM, consider splitting parse_fn.");
+    assert_eq!(freeform.len(), 1);
+    assert_eq!(freeform[0].severity, ReviewSeverity::Info);
+    assert!(freeform[0].comment.contains("consider splitting"));
+}
+
+#[tokio::test]
+async fn cross_review_runs_on_different_provider_in_strict_plan_mode_and_parses_findings() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo");
+    init_git_repo(&repo);
+
+    let write_denied = Arc::new(Mutex::new(false));
+    let seen_prompt = Arc::new(Mutex::new(String::new()));
+    let mut reg = BackendRegistry::new();
+    reg.register(Arc::new(AuthorBackend {
+        kind: BackendKind::Claude,
+        seen_prompts: Arc::new(Mutex::new(Vec::new())),
+    }));
+    reg.register(Arc::new(StrictReviewerBackend {
+        kind: BackendKind::Codex,
+        write_denied: Arc::clone(&write_denied),
+        seen_prompt: Arc::clone(&seen_prompt),
+        response: r#"[{"file":"src_demo.txt","line":2,"severity":"critical","comment":"missing validation"}]"#.to_string(),
+    }));
+
+    let store = Arc::new(EventStore::open(&tmp.path().join("zeal.db")).expect("db"));
+    let engine = CoreEngine::with_shared_store(
+        Arc::clone(&store),
+        ZealConfig::default(),
+        tmp.path().join("state"),
+        reg,
+        BackendKind::Claude,
+    );
+
+    let CommandOutcome::Accepted {
+        session_id: Some(session_id),
+    } = engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: repo.to_string_lossy().into_owned(),
+                title: Some("author".to_string()),
+                backend: Some(BackendKind::Claude),
+                model: None,
+                autonomy_mode: Some(AutonomyMode::AutoWorkspace),
+                acp_agent: None,
+            },
+            true,
+        )
+        .await
+        .expect("create session")
+    else {
+        panic!("expected Accepted");
+    };
+
+    let CommandOutcome::Direct(ServerEvent::WorktreeStatusChanged { worktree }) = engine
+        .handle_command(
+            ClientCommand::CreateWorktree {
+                session_id: session_id.clone(),
+                label: Some("rev".to_string()),
+            },
+            true,
+        )
+        .await
+        .expect("create worktree")
+    else {
+        panic!("expected WorktreeStatusChanged");
+    };
+
+    std::fs::write(
+        Path::new(&worktree.path).join("src_demo.txt"),
+        "line1\nline2-changed\n",
+    )
+    .expect("edit worktree");
+
+    let CommandOutcome::Direct(ServerEvent::CrossReviewCompleted { review }) = engine
+        .handle_command(
+            ClientCommand::RequestCrossReview {
+                session_id: session_id.clone(),
+                worktree_id: worktree.id.clone(),
+                reviewer_backend: None,
+                reviewer_model: None,
+            },
+            true,
+        )
+        .await
+        .expect("request cross review")
+    else {
+        panic!("expected CrossReviewCompleted");
+    };
+
+    assert_eq!(review.author_backend, BackendKind::Claude);
+    assert_eq!(review.reviewer_backend, BackendKind::Codex);
+    assert!(
+        *write_denied.lock().expect("denied"),
+        "reviewer must run in strict Plan mode"
+    );
+    assert!(
+        seen_prompt
+            .lock()
+            .expect("prompt")
+            .contains("line2-changed"),
+        "reviewer prompt must include worktree diff"
+    );
+    assert_eq!(review.findings.len(), 1);
+    assert_eq!(review.findings[0].severity, ReviewSeverity::Critical);
+    assert_eq!(review.findings[0].file, "src_demo.txt");
+    assert_eq!(review.findings[0].line, Some(2));
+
+    let persisted = store
+        .list_cross_reviews_for_worktree(&worktree.id)
+        .expect("list reviews");
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].id, review.id);
+}
+
+#[tokio::test]
+async fn address_review_findings_dispatches_prompt_to_author_session() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo");
+    init_git_repo(&repo);
+
+    let author_prompts = Arc::new(Mutex::new(Vec::new()));
+    let mut reg = BackendRegistry::new();
+    reg.register(Arc::new(AuthorBackend {
+        kind: BackendKind::Claude,
+        seen_prompts: Arc::clone(&author_prompts),
+    }));
+    reg.register(Arc::new(StrictReviewerBackend {
+        kind: BackendKind::Codex,
+        write_denied: Arc::new(Mutex::new(false)),
+        seen_prompt: Arc::new(Mutex::new(String::new())),
+        response:
+            r#"[{"file":"src_demo.txt","line":2,"severity":"warning","comment":"fix typo here"}]"#
+                .to_string(),
+    }));
+
+    let store = Arc::new(EventStore::open(&tmp.path().join("zeal.db")).expect("db"));
+    let engine = CoreEngine::with_shared_store(
+        store,
+        ZealConfig::default(),
+        tmp.path().join("state"),
+        reg,
+        BackendKind::Claude,
+    );
+
+    let CommandOutcome::Accepted {
+        session_id: Some(session_id),
+    } = engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: repo.to_string_lossy().into_owned(),
+                title: Some("author".to_string()),
+                backend: Some(BackendKind::Claude),
+                model: None,
+                autonomy_mode: Some(AutonomyMode::AutoWorkspace),
+                acp_agent: None,
+            },
+            true,
+        )
+        .await
+        .expect("create session")
+    else {
+        panic!("expected Accepted");
+    };
+
+    let CommandOutcome::Direct(ServerEvent::WorktreeStatusChanged { worktree }) = engine
+        .handle_command(
+            ClientCommand::CreateWorktree {
+                session_id: session_id.clone(),
+                label: Some("addr".to_string()),
+            },
+            true,
+        )
+        .await
+        .expect("create worktree")
+    else {
+        panic!("expected WorktreeStatusChanged");
+    };
+
+    std::fs::write(
+        Path::new(&worktree.path).join("src_demo.txt"),
+        "line1\ntypoo\n",
+    )
+    .expect("edit worktree");
+
+    let CommandOutcome::Direct(ServerEvent::CrossReviewCompleted { review }) = engine
+        .handle_command(
+            ClientCommand::RequestCrossReview {
+                session_id: session_id.clone(),
+                worktree_id: worktree.id,
+                reviewer_backend: None,
+                reviewer_model: None,
+            },
+            true,
+        )
+        .await
+        .expect("request cross review")
+    else {
+        panic!("expected CrossReviewCompleted");
+    };
+
+    let mut rx = engine.subscribe_broadcast();
+    let outcome = engine
+        .handle_command(
+            ClientCommand::AddressReviewFindings {
+                session_id: session_id.clone(),
+                review_id: review.id,
+            },
+            true,
+        )
+        .await
+        .expect("address findings");
+    assert!(matches!(outcome, CommandOutcome::Accepted { .. }));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(env) = rx.recv().await
+                && env.session_id == session_id
+                && matches!(env.event, ServerEvent::TurnCompleted)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("author turn completed");
+
+    let prompts = author_prompts.lock().expect("prompts");
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("src_demo.txt"));
+    assert!(prompts[0].contains("fix typo here"));
+    assert!(prompts[0].contains('2'));
+}
+
+#[tokio::test]
+async fn pre_merge_hook_blocks_apply_worktree_hunks_on_nonzero_exit() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join(".zeal")).expect("create .zeal");
+    init_git_repo(&repo);
+
+    #[cfg(windows)]
+    let hook_cmd = r#"["cmd", "/C", "exit 1"]"#;
+    #[cfg(not(windows))]
+    let hook_cmd = r#"["sh", "-c", "exit 1"]"#;
+
+    let hooks_toml =
+        format!("[[pre_merge]]\nname = \"gate\"\ncommand = {hook_cmd}\ntimeout_secs = 10\n");
+    std::fs::write(repo.join(".zeal").join("hooks.toml"), hooks_toml).expect("write hooks.toml");
+
+    let store = Arc::new(EventStore::open(&tmp.path().join("zeal.db")).expect("db"));
+    let engine = CoreEngine::with_shared_store(
+        store,
+        ZealConfig::default(),
+        tmp.path().join("state"),
+        BackendRegistry::echo_only(),
+        BackendKind::Echo,
+    );
+
+    // Trust workspace so .zeal/hooks.toml [[pre_merge]] activates (D19).
+    let CommandOutcome::Direct(ServerEvent::WorkspaceTrustStatus {
+        bundle_sha256: Some(sha),
+        ..
+    }) = engine
+        .handle_command(
+            ClientCommand::GetWorkspaceTrust {
+                workspace: WorkspaceRef::Path {
+                    workspace_root: repo.to_string_lossy().into_owned(),
+                },
+            },
+            true,
+        )
+        .await
+        .expect("get trust")
+    else {
+        panic!("expected WorkspaceTrustStatus");
+    };
+    engine
+        .handle_command(
+            ClientCommand::TrustWorkspace {
+                workspace: WorkspaceRef::Path {
+                    workspace_root: repo.to_string_lossy().into_owned(),
+                },
+                bundle_sha256: sha,
+            },
+            true,
+        )
+        .await
+        .expect("trust");
+
+    let CommandOutcome::Accepted {
+        session_id: Some(session_id),
+    } = engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: repo.to_string_lossy().into_owned(),
+                title: Some("hook".to_string()),
+                backend: Some(BackendKind::Echo),
+                model: None,
+                autonomy_mode: Some(AutonomyMode::AutoWorkspace),
+                acp_agent: None,
+            },
+            true,
+        )
+        .await
+        .expect("create session")
+    else {
+        panic!("expected Accepted");
+    };
+
+    let CommandOutcome::Direct(ServerEvent::WorktreeStatusChanged { worktree }) = engine
+        .handle_command(
+            ClientCommand::CreateWorktree {
+                session_id,
+                label: Some("gate".to_string()),
+            },
+            true,
+        )
+        .await
+        .expect("create worktree")
+    else {
+        panic!("expected WorktreeStatusChanged");
+    };
+
+    std::fs::write(
+        Path::new(&worktree.path).join("src_demo.txt"),
+        "line1\nchanged\n",
+    )
+    .expect("edit wt");
+
+    let CommandOutcome::Direct(ServerEvent::DiffUpdated { files, .. }) = engine
+        .handle_command(
+            ClientCommand::GetWorktreeDiff {
+                worktree_id: worktree.id.clone(),
+            },
+            true,
+        )
+        .await
+        .expect("diff")
+    else {
+        panic!("expected DiffUpdated");
+    };
+    let hunk_id = files[0].hunks[0].id.clone();
+
+    let res = engine
+        .handle_command(
+            ClientCommand::ApplyWorktreeHunks {
+                worktree_id: worktree.id,
+                selected_hunk_ids: vec![hunk_id],
+            },
+            true,
+        )
+        .await
+        .expect("apply");
+    assert!(
+        matches!(res, CommandOutcome::Rejected { ref reason } if reason.contains("gate")),
+        "expected pre_merge rejection, got {res:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("src_demo.txt")).expect("read primary"),
+        "line1\nline2\n",
+        "primary checkout must remain untouched when pre_merge hook fails"
+    );
+}

@@ -426,6 +426,16 @@ impl Default for QueueConfig {
     }
 }
 
+/// Cross-agent diff review configuration (`[review]`, global config only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewConfig {
+    /// Preferred reviewer backend when `RequestCrossReview` omits an explicit choice.
+    pub default_reviewer: Option<BackendKind>,
+    /// Block `ApplyWorktreeHunks` unless a completed cross-review exists with no Critical findings.
+    pub require_pre_merge_review: bool,
+}
+
 /// Top-level Zeal configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -447,6 +457,7 @@ pub struct ZealConfig {
     pub plugins: BTreeMap<String, PluginSettings>,
     pub side_chat: SideChatConfig,
     pub queue: QueueConfig,
+    pub review: ReviewConfig,
 }
 
 impl ZealConfig {

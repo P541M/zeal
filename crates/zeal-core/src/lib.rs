@@ -19,6 +19,7 @@ pub mod paths;
 pub mod permissions;
 pub mod pins;
 pub mod queue;
+pub mod review;
 pub mod routing;
 pub mod side_chat;
 pub mod store;
@@ -36,8 +37,8 @@ pub use bridge::{
 pub use config::{
     AcpAgentEntry, AcpSettings, CheckpointConfig, CodexSettings, ContextConfig, DaemonConfig,
     LlmConfig, LoggingConfig, LspConfig, LspServerConfig, McpConfig, MemoryConfig,
-    PermissionsConfig, PluginSettings, QueueConfig, RepoMapConfig, RoutingConfig, SandboxSettings,
-    SideChatConfig, ZealConfig,
+    PermissionsConfig, PluginSettings, QueueConfig, RepoMapConfig, ReviewConfig, RoutingConfig,
+    SandboxSettings, SideChatConfig, ZealConfig,
 };
 pub use engine::{BackendRegistry, CommandOutcome, CoreEngine};
 pub use handoff::{HandoffRecord, MAX_HANDOFF_BYTES, build_handoff_bundle};
@@ -51,6 +52,7 @@ pub use permissions::{
     canonicalize_with_ancestors, redact_secrets,
 };
 pub use queue::{NoopNotifier, Notifier, OsNotifier, TaskQueueScheduler};
+pub use review::{parse_review_findings, select_reviewer_backend};
 pub use routing::{RateLimitTracker, TRACKED_PROVIDERS};
 pub use store::{
     CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,

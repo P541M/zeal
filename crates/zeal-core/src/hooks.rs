@@ -63,6 +63,7 @@ struct RawHooks {
     pre_tool: Vec<RawHook>,
     post_edit: Vec<RawHook>,
     on_stop: Vec<RawHook>,
+    pre_merge: Vec<RawHook>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -98,6 +99,7 @@ impl HookSet {
             (HookStage::PreTool, raw.pre_tool),
             (HookStage::PostEdit, raw.post_edit),
             (HookStage::OnStop, raw.on_stop),
+            (HookStage::PreMerge, raw.pre_merge),
         ] {
             if entries.len() > MAX_HOOKS_PER_STAGE {
                 return Err(format!(
@@ -155,8 +157,11 @@ fn validate(stage: HookStage, source: HookSource, raw: RawHook) -> Result<Hook, 
     {
         return Err(format!("{label}: command must name a program"));
     }
-    if stage == HookStage::OnStop && !raw.tools.is_empty() {
-        return Err(format!("{label}: `tools` does not apply to on_stop"));
+    if matches!(stage, HookStage::OnStop | HookStage::PreMerge) && !raw.tools.is_empty() {
+        return Err(format!(
+            "{label}: `tools` does not apply to {}",
+            stage.as_str()
+        ));
     }
     if stage != HookStage::OnStop && raw.max_attempts.is_some() {
         return Err(format!("{label}: `max_attempts` applies only to on_stop"));
