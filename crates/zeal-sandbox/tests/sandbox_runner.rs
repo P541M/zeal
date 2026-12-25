@@ -92,6 +92,19 @@ fn rejects_empty_or_nonexistent_workspace_policy_fail_closed() {
         SandboxRunner::validate_policy(&bad_extra),
         Err(SandboxError::InvalidPolicy(_))
     ));
+
+    let mut bad_always = SandboxPolicy::for_workspace(
+        SandboxMode::WorkspaceWrite,
+        tmp.path().to_path_buf(),
+        tmp.path().join("sbx-tmp"),
+    );
+    bad_always
+        .always_writable_roots
+        .push(PathBuf::from("/tmp/evil\n(allow default)"));
+    assert!(matches!(
+        SandboxRunner::validate_policy(&bad_always),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
 }
 
 #[test]
@@ -260,6 +273,63 @@ fn seatbelt_and_bwrap_generators_scope_writes_and_deny_secret_paths() {
         "temp_dir bind must come after workspace_root bind so nested temp dirs stay writable: {ro_bwrap:?}"
     );
     assert!(!ro_bwrap.contains(&"--unshare-net".to_string()));
+}
+
+#[test]
+fn always_writable_roots_stay_writable_in_read_only_except_as_denied() {
+    let mut policy = SandboxPolicy::for_workspace(
+        SandboxMode::ReadOnly,
+        PathBuf::from("/work/repo"),
+        PathBuf::from("/work/tmp"),
+    );
+    policy
+        .extra_writable_roots
+        .push(PathBuf::from("/home/alice/.cache"));
+    policy
+        .always_writable_roots
+        .push(PathBuf::from("/home/alice/.claude"));
+    policy
+        .denied_read_paths
+        .push(PathBuf::from("/home/alice/.claude/denied"));
+    policy
+        .denied_read_paths
+        .push(PathBuf::from("/home/alice/.ssh"));
+
+    let bwrap = SandboxRunner::build_bwrap_args(&policy, "/bin/sh", &[]);
+    let at = |args: &[&str]| {
+        bwrap
+            .windows(args.len())
+            .position(|w| w == args)
+            .unwrap_or_else(|| panic!("{args:?} missing in {bwrap:?}"))
+    };
+    let ws = at(&["--ro-bind", "/work/repo", "/work/repo"]);
+    let always = at(&["--bind", "/home/alice/.claude", "/home/alice/.claude"]);
+    let denied_inside = at(&["--tmpfs", "/home/alice/.claude/denied"]);
+    assert!(ws < always);
+    assert!(always < denied_inside);
+    assert!(
+        !bwrap
+            .windows(3)
+            .any(|w| w == ["--bind", "/home/alice/.cache", "/home/alice/.cache"]),
+        "extra_writable_roots must not be writable in ReadOnly mode: {bwrap:?}"
+    );
+
+    let seatbelt = SandboxRunner::build_seatbelt_profile(&policy);
+    let at = |rule: &str| {
+        seatbelt
+            .find(rule)
+            .unwrap_or_else(|| panic!("{rule} missing in {seatbelt}"))
+    };
+    let allow_write = at("(allow file-write*");
+    assert!(seatbelt.contains(r#"(subpath "/home/alice/.claude")"#));
+    assert!(
+        !seatbelt.contains(r#"(subpath "/home/alice/.cache")"#),
+        "extra_writable_roots must not be writable in ReadOnly mode: {seatbelt}"
+    );
+    let deny_read_inside = at(r#"(deny file-read* (subpath "/home/alice/.claude/denied"))"#);
+    let deny_write_inside = at(r#"(deny file-write* (subpath "/home/alice/.claude/denied"))"#);
+    assert!(allow_write < deny_read_inside);
+    assert!(allow_write < deny_write_inside);
 }
 
 #[tokio::test]

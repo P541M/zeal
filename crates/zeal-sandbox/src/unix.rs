@@ -64,6 +64,12 @@ fn canonicalize_policy_for_runtime(policy: &SandboxPolicy) -> SandboxPolicy {
         .filter(|p| p.exists())
         .map(|p| canon(p))
         .collect();
+    resolved.always_writable_roots = resolved
+        .always_writable_roots
+        .iter()
+        .filter(|p| p.exists())
+        .map(|p| canon(p))
+        .collect();
     resolved.denied_read_paths = resolved
         .denied_read_paths
         .iter()

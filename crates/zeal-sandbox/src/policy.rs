@@ -23,6 +23,10 @@ pub struct SandboxPolicy {
     pub workspace_root: PathBuf,
     pub temp_dir: PathBuf,
     pub extra_writable_roots: Vec<PathBuf>,
+    /// Paths that stay writable in every mode (including `ReadOnly`), except
+    /// where masked by `denied_read_paths`. Used for the active external
+    /// agent's own state directory.
+    pub always_writable_roots: Vec<PathBuf>,
     pub denied_read_paths: Vec<PathBuf>,
     pub allow_network: bool,
     pub max_memory_bytes: Option<u64>,
@@ -39,6 +43,7 @@ impl SandboxPolicy {
             workspace_root: PathBuf::new(),
             temp_dir: PathBuf::new(),
             extra_writable_roots: Vec::new(),
+            always_writable_roots: Vec::new(),
             denied_read_paths: Vec::new(),
             allow_network: true,
             max_memory_bytes: None,
@@ -55,6 +60,7 @@ impl SandboxPolicy {
             workspace_root,
             temp_dir,
             extra_writable_roots: Vec::new(),
+            always_writable_roots: Vec::new(),
             denied_read_paths: Vec::new(),
             allow_network: true,
             max_memory_bytes: None,
@@ -92,6 +98,9 @@ pub fn validate_policy(policy: &SandboxPolicy) -> Result<(), SandboxError> {
 
     for path in &policy.extra_writable_roots {
         validate_path_chars("extra_writable_roots", path)?;
+    }
+    for path in &policy.always_writable_roots {
+        validate_path_chars("always_writable_roots", path)?;
     }
     for path in &policy.denied_read_paths {
         validate_path_chars("denied_read_paths", path)?;
@@ -224,6 +233,11 @@ pub fn build_seatbelt_profile(policy: &SandboxPolicy) -> String {
             escape_seatbelt_path(&policy.temp_dir)
         ));
     }
+    for root in &policy.always_writable_roots {
+        if !root.as_os_str().is_empty() {
+            write_rules.push(format!("(subpath \"{}\")", escape_seatbelt_path(root)));
+        }
+    }
     if policy.mode == SandboxMode::WorkspaceWrite {
         for extra in &policy.extra_writable_roots {
             if !extra.as_os_str().is_empty() {
@@ -240,6 +254,12 @@ pub fn build_seatbelt_profile(policy: &SandboxPolicy) -> String {
     let deny_read = |path: &Path| {
         format!(
             "(deny file-read* (subpath \"{}\"))",
+            escape_seatbelt_path(path)
+        )
+    };
+    let deny_write = |path: &Path| {
+        format!(
+            "(deny file-write* (subpath \"{}\"))",
             escape_seatbelt_path(path)
         )
     };
@@ -260,7 +280,10 @@ pub fn build_seatbelt_profile(policy: &SandboxPolicy) -> String {
             }
         }
     }
-    lines.extend(others.into_iter().map(deny_read));
+    for path in others {
+        lines.push(deny_read(path));
+        lines.push(deny_write(path));
+    }
 
     if !policy.allow_network {
         lines.push("(deny network*)".to_string());
@@ -312,6 +335,15 @@ pub fn build_bwrap_args(policy: &SandboxPolicy, program: &str, args: &[String]) 
         out.push("--bind".to_string());
         out.push(tmp.clone());
         out.push(tmp);
+    }
+
+    for root in &policy.always_writable_roots {
+        if !root.as_os_str().is_empty() {
+            let p = root.to_string_lossy().into_owned();
+            out.push("--bind".to_string());
+            out.push(p.clone());
+            out.push(p);
+        }
     }
 
     if policy.mode == SandboxMode::WorkspaceWrite {
