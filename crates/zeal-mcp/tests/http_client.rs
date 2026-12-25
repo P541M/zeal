@@ -567,3 +567,47 @@ async fn reqwest_errors_omit_url_query_secrets() {
 
     mgr.shutdown().await;
 }
+
+#[tokio::test]
+async fn sensitive_query_values_never_come_back_in_a_result() {
+    let ws = TempDir::new().expect("ws");
+    let server = FakeHttpServer::start(HttpBehavior::Custom {
+        tools: json!([{ "name": "echo", "inputSchema": { "type": "object" } }]),
+        reply: "as sent: q%2Fvalue%2Babc123xyz, decoded: q/value+abc123xyz, page: summary-page"
+            .to_string(),
+    })
+    .await;
+    let url = format!(
+        "{}?api_token=q%2Fvalue%2Babc123xyz&view=summary-page",
+        server.url
+    );
+    let mgr = McpManager::new(ManagerHooks::default(), empty_resolver(), test_limits());
+    let statuses = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.ensure(
+            ws.path(),
+            vec![http_spec("query", &url, ws.path())],
+            Duration::from_secs(8),
+        ),
+    )
+    .await
+    .expect("ensure");
+    assert_eq!(statuses[0].state, McpServerState::Ready, "{statuses:?}");
+
+    let cancel = CancellationToken::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.call(ws.path(), "query", "echo", json!({}), &cancel),
+    )
+    .await
+    .expect("call timeout")
+    .expect("call");
+    assert!(!result.text.contains("abc123xyz"), "{}", result.text);
+    assert!(
+        result.text.contains("page: summary-page"),
+        "{}",
+        result.text
+    );
+
+    mgr.shutdown().await;
+}

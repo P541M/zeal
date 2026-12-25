@@ -8,6 +8,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 const SENSITIVE_KEY_SUBSTRINGS: &[&str] = &["token", "key", "secret", "password", "auth", "cookie"];
 
@@ -16,6 +17,23 @@ fn is_sensitive_key(name: &str) -> bool {
     SENSITIVE_KEY_SUBSTRINGS
         .iter()
         .any(|needle| lower.contains(needle))
+}
+
+/// Values of query parameters with a sensitive name, as written in the URL and decoded.
+fn sensitive_query_values(raw_url: &str) -> Vec<String> {
+    let Ok(url) = Url::parse(raw_url) else {
+        return Vec::new();
+    };
+    let mut values = Vec::new();
+    for pair in url.query().unwrap_or("").split('&') {
+        for (name, value) in url::form_urlencoded::parse(pair.as_bytes()) {
+            if is_sensitive_key(&name) && !value.is_empty() {
+                values.push(value.into_owned());
+                values.extend(pair.split_once('=').map(|(_, written)| written.to_string()));
+            }
+        }
+    }
+    values
 }
 
 /// Active MCP server connection (either stdio child process or Streamable HTTP endpoint).
@@ -48,6 +66,10 @@ impl McpClient {
             if is_sensitive_key(k) {
                 resolved_secrets.push(v.clone());
             }
+        }
+
+        if let Some(url) = &spec.config.url {
+            resolved_secrets.extend(sensitive_query_values(url));
         }
 
         for (k, vref) in &spec.config.env_from {

@@ -28,6 +28,8 @@ use tracing::debug;
 use zeal_process::{ManagedChild, resolve_outside_workspace, scrubbed_child_env};
 
 const STDERR_TAIL_BYTES: usize = 2048;
+/// Longest wait for the rest of stderr after a server ended.
+const STDERR_WAIT: Duration = Duration::from_millis(500);
 
 const PROVIDER_KEY_VARS: &[&str] = &[
     "ANTHROPIC_API_KEY",
@@ -164,6 +166,8 @@ pub struct StdioClient {
     closed: Arc<AtomicBool>,
     cleaner: Cleaner,
     stderr_tail: Arc<Mutex<StderrBuffer>>,
+    /// Closes when stderr has been read to its end.
+    stderr_done: watch::Receiver<()>,
     stop_tx: mpsc::Sender<()>,
     stopped_rx: watch::Receiver<bool>,
     reader_task: JoinHandle<()>,
@@ -229,9 +233,11 @@ impl StdioClient {
         let closed = Arc::new(AtomicBool::new(false));
         let stderr_tail = Arc::new(Mutex::new(StderrBuffer::default()));
 
+        let (stderr_open, stderr_done) = watch::channel(());
         let stderr_task = stderr.map(|mut err_pipe| {
             let tail = Arc::clone(&stderr_tail);
             tokio::spawn(async move {
+                let _open = stderr_open;
                 let mut buf = [0u8; 512];
                 loop {
                     match err_pipe.read(&mut buf).await {
@@ -266,6 +272,7 @@ impl StdioClient {
         let reader_closed = Arc::clone(&closed);
         let reader_stop_tx = stop_tx.clone();
         let reader_stderr = Arc::clone(&stderr_tail);
+        let reader_stderr_done = stderr_done.clone();
         let reader_cleaner = cleaner.clone();
         let max_message_bytes = limits.max_message_bytes;
         let max_non_json_lines = limits.max_non_json_lines;
@@ -357,6 +364,7 @@ impl StdioClient {
             let reason = if let Some(r) = stop_reason {
                 McpError::Protocol(r)
             } else {
+                wait_for_stderr(&reader_stderr_done).await;
                 let stderr_snippet = read_cleaned_stderr(&reader_stderr, &reader_cleaner);
                 let msg = if stderr_snippet.is_empty() {
                     "server process exited unexpectedly (call may have run)".to_string()
@@ -389,7 +397,7 @@ impl StdioClient {
                 }
             }
             if let Some(t) = stderr_task {
-                let _ = tokio::time::timeout(Duration::from_millis(100), t).await;
+                let _ = tokio::time::timeout(STDERR_WAIT, t).await;
             }
             sup_closed.store(true, Ordering::SeqCst);
             (on_exit)(pid);
@@ -404,6 +412,7 @@ impl StdioClient {
             closed,
             cleaner,
             stderr_tail,
+            stderr_done,
             stop_tx,
             stopped_rx,
             reader_task,
@@ -463,7 +472,7 @@ impl StdioClient {
             params = with_stateless_meta(params);
         }
 
-        let (req_id, rx) = self.send_request("tools/call", params)?;
+        let (req_id, rx) = self.send_request("tools/call", params).await?;
 
         tokio::select! {
             biased;
@@ -510,8 +519,9 @@ impl StdioClient {
         deadline: Instant,
     ) -> Result<(), McpError> {
         // `server/discover` has ONLY `_meta` in `params`.
-        let (probe_id, mut probe_rx) =
-            self.send_request("server/discover", json!({ "_meta": stateless_meta() }))?;
+        let (probe_id, mut probe_rx) = self
+            .send_request("server/discover", json!({ "_meta": stateless_meta() }))
+            .await?;
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         let first_wait = probe_timeout.min(remaining);
@@ -527,7 +537,7 @@ impl StdioClient {
                 return Err(McpError::Start(err.to_string()));
             }
             Ok(Err(_)) => {
-                return Err(McpError::Start(self.start_closed_error()));
+                return Err(McpError::Start(self.start_closed_error().await));
             }
             Ok(Ok(Err(RpcResponseError::Rpc(_)))) => {
                 self.is_stateless.store(false, Ordering::SeqCst);
@@ -538,17 +548,19 @@ impl StdioClient {
             }
         }
 
-        let (init_id, mut init_rx) = self.send_request(
-            "initialize",
-            json!({
-                "protocolVersion": PROTOCOL_LEGACY,
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "zeal",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            }),
-        )?;
+        let (init_id, mut init_rx) = self
+            .send_request(
+                "initialize",
+                json!({
+                    "protocolVersion": PROTOCOL_LEGACY,
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": "zeal",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }
+                }),
+            )
+            .await?;
 
         let mut probe_open = true;
         let mut init_open = true;
@@ -583,7 +595,7 @@ impl StdioClient {
                             }
                             Ok(Err(_)) => {
                                 self.remove_pending(&RpcId::Num(init_id));
-                                return Err(McpError::Start(self.start_closed_error()));
+                                return Err(McpError::Start(self.start_closed_error().await));
                             }
                             Ok(Ok(Err(RpcResponseError::Rpc(_)))) => {}
                             Err(_) => {
@@ -608,7 +620,7 @@ impl StdioClient {
                             }
                             Ok(Err(_)) => {
                                 self.remove_pending(&RpcId::Num(probe_id));
-                                return Err(McpError::Start(self.start_closed_error()));
+                                return Err(McpError::Start(self.start_closed_error().await));
                             }
                             Ok(Ok(Err(RpcResponseError::Rpc(err)))) => {
                                 saved_init_err = Some(self.cleaner.clean_detail(&err.message));
@@ -653,7 +665,7 @@ impl StdioClient {
                     Ok(Ok(Err(RpcResponseError::Transport(err)))) => {
                         return Err(McpError::Start(err.to_string()));
                     }
-                    Ok(Err(_)) => return Err(McpError::Start(self.start_closed_error())),
+                    Ok(Err(_)) => return Err(McpError::Start(self.start_closed_error().await)),
                     Err(_) => {
                         self.remove_pending(&RpcId::Num(init_id));
                         return Err(McpError::Start(
@@ -706,17 +718,19 @@ impl StdioClient {
         protocol_version: &str,
         deadline: Instant,
     ) -> Result<(), McpError> {
-        let (init_id, init_rx) = self.send_request(
-            "initialize",
-            json!({
-                "protocolVersion": protocol_version,
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "zeal",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            }),
-        )?;
+        let (init_id, init_rx) = self
+            .send_request(
+                "initialize",
+                json!({
+                    "protocolVersion": protocol_version,
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": "zeal",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }
+                }),
+            )
+            .await?;
         let rem = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(rem, init_rx).await {
             Ok(Ok(Ok(_))) => {
@@ -729,7 +743,7 @@ impl StdioClient {
                 Err(McpError::Start(self.cleaner.clean_detail(&err.message)))
             }
             Ok(Ok(Err(RpcResponseError::Transport(err)))) => Err(McpError::Start(err.to_string())),
-            Ok(Err(_)) => Err(McpError::Start(self.start_closed_error())),
+            Ok(Err(_)) => Err(McpError::Start(self.start_closed_error().await)),
             Err(_) => {
                 self.remove_pending(&RpcId::Num(init_id));
                 Err(McpError::Start(
@@ -756,7 +770,7 @@ impl StdioClient {
             if stateless {
                 params = with_stateless_meta(params);
             }
-            let (req_id, rx) = self.send_request("tools/list", params)?;
+            let (req_id, rx) = self.send_request("tools/list", params).await?;
             let rem = deadline.saturating_duration_since(Instant::now());
             let val = match tokio::time::timeout(rem, rx).await {
                 Ok(Ok(Ok(v))) => v,
@@ -766,7 +780,7 @@ impl StdioClient {
                 Ok(Ok(Err(RpcResponseError::Transport(err)))) => {
                     return Err(McpError::Start(err.to_string()));
                 }
-                Ok(Err(_)) => return Err(McpError::Start(self.start_closed_error())),
+                Ok(Err(_)) => return Err(McpError::Start(self.start_closed_error().await)),
                 Err(_) => {
                     self.remove_pending(&RpcId::Num(req_id));
                     return Err(McpError::Start("tools/list timed out".to_string()));
@@ -784,7 +798,7 @@ impl StdioClient {
         Ok(all_tools)
     }
 
-    fn send_request(
+    async fn send_request(
         &self,
         method: &str,
         params: Value,
@@ -801,7 +815,7 @@ impl StdioClient {
         let msg = build_request(id, method, params);
         if self.tx.send(msg).is_err() {
             self.remove_pending(&RpcId::Num(id));
-            return Err(McpError::Stopped(self.start_closed_error()));
+            return Err(McpError::Stopped(self.start_closed_error().await));
         }
         Ok((id, rx))
     }
@@ -812,7 +826,8 @@ impl StdioClient {
         }
     }
 
-    fn start_closed_error(&self) -> String {
+    async fn start_closed_error(&self) -> String {
+        wait_for_stderr(&self.stderr_done).await;
         let stderr = self.stderr_snippet();
         if stderr.is_empty() {
             "MCP server exited during startup".to_string()
@@ -838,6 +853,14 @@ fn fail_all_pending(pending: &Arc<Mutex<PendingMap>>, err: McpError) {
             let _ = waiter.send(Err(RpcResponseError::Transport(err.clone())));
         }
     }
+}
+
+/// The last lines on stderr tell why a server ended. They can arrive after stdout closed.
+/// The wait is short because a child process may keep the pipe open.
+async fn wait_for_stderr(done: &watch::Receiver<()>) {
+    let mut done = done.clone();
+    let _ =
+        tokio::time::timeout(STDERR_WAIT, async { while done.changed().await.is_ok() {} }).await;
 }
 
 fn read_cleaned_stderr(tail: &Arc<Mutex<StderrBuffer>>, cleaner: &Cleaner) -> String {
