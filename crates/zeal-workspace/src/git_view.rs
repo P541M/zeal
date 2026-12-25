@@ -612,6 +612,32 @@ fn is_valid_github_ident(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// Checks whether `root` is inside a Git work tree and returns its active branch
+/// name (or short commit hash when detached). Runs through Zeal's isolated `git` runner.
+#[must_use]
+pub fn workspace_git_info(git: &GitBinary, root: &Path) -> (bool, Option<String>) {
+    let Ok(Some(inside)) = git.run_in_repo_optional(root, ["rev-parse", "--is-inside-work-tree"])
+    else {
+        return (false, None);
+    };
+    if String::from_utf8_lossy(&inside).trim() != "true" {
+        return (false, None);
+    }
+    if let Ok(Some(branch)) = git.run_in_repo_optional(root, ["symbolic-ref", "--short", "HEAD"]) {
+        let name = String::from_utf8_lossy(&branch).trim().to_string();
+        if !name.is_empty() {
+            return (true, Some(name));
+        }
+    }
+    if let Ok(Some(head)) = git.run_in_repo_optional(root, ["rev-parse", "--short", "HEAD"]) {
+        let name = String::from_utf8_lossy(&head).trim().to_string();
+        if !name.is_empty() {
+            return (true, Some(name));
+        }
+    }
+    (true, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
