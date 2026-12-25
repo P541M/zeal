@@ -2273,6 +2273,15 @@ impl CoreEngine {
             ClientCommand::RestartMcpServer { session_id, server } => {
                 self.restart_server(session_id, server).await
             }
+
+            ClientCommand::SpawnAgent { .. }
+            | ClientCommand::EnqueueTask { .. }
+            | ClientCommand::ListTasks
+            | ClientCommand::CancelTask { .. }
+            | ClientCommand::RequestCrossReview { .. }
+            | ClientCommand::AddressReviewFindings { .. } => Ok(CommandOutcome::Rejected {
+                reason: "not yet implemented".to_string(),
+            }),
         }
     }
 

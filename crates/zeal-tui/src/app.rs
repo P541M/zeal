@@ -1055,6 +1055,9 @@ impl TuiApp {
                 let section = self.pending_extension_section.take();
                 self.push_system(format_extension_list(section, &servers, &plugins, &skills));
             }
+            ServerEvent::SubagentUpdated { .. }
+            | ServerEvent::TaskQueueUpdated { .. }
+            | ServerEvent::CrossReviewCompleted { .. } => {}
         }
     }
 

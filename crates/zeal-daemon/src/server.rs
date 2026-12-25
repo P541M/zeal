@@ -390,7 +390,14 @@ async fn handle_connection(
             recv_res = broadcast_rx.recv() => {
                 match recv_res {
                     Ok(envelope) => {
-                        if let Some(high_water) = subscriptions.get_mut(&envelope.session_id)
+                        let is_global = envelope.session_id.is_empty() && envelope.seq == 0;
+                        if is_global {
+                            if write_frame(&mut writer, &envelope).await.is_err() {
+                                reader_task.abort();
+                                return;
+                            }
+                        } else if let Some(high_water) =
+                            subscriptions.get_mut(&envelope.session_id)
                             && envelope.seq > *high_water
                         {
                             *high_water = envelope.seq;

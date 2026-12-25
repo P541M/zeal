@@ -165,6 +165,7 @@ fn validate(stage: HookStage, source: HookSource, raw: RawHook) -> Result<Hook, 
         HookStage::PreTool => (30, 120),
         HookStage::PostEdit => (60, 600),
         HookStage::OnStop => (600, 3600),
+        HookStage::PreMerge => (120, 1800),
     };
     let secs = raw.timeout_secs.unwrap_or(default_secs);
     if !(1..=max_secs).contains(&secs) {

@@ -1754,5 +1754,8 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::SideChatAnswer { .. } => "side_chat_answer",
         ServerEvent::SideChatPromoted { .. } => "side_chat_promoted",
         ServerEvent::ExtensionList { .. } => "extension_list",
+        ServerEvent::SubagentUpdated { .. } => "subagent_updated",
+        ServerEvent::TaskQueueUpdated { .. } => "task_queue_updated",
+        ServerEvent::CrossReviewCompleted { .. } => "cross_review_completed",
     }
 }
