@@ -145,28 +145,28 @@ git commit -m "feat(core,daemon): add protected workspace file browser and manag
   - `pub struct CheckpointsPanelState` (`Vec<CheckpointSummary>`, last restore report)
   - `pub struct LeftPaneState` (grouped workspaces -> sessions, active `Vec<TaskSummary>`, `Vec<SubagentSummary>`, `Vec<ProviderHealthEntry>`)
 
-- [ ] **Step 1: Write failing Mission Control panel state tests**
+- [x] **Step 1: Write failing Mission Control panel state tests**
 
 In `crates/zeal-gui/tests/mission_control_state.rs`, write tests:
 - `diff_panel_maps_inline_review_findings_and_builds_selective_apply`: feeds `DiffUpdated` (2 hunks) + `CrossReviewCompleted` (finding on line inside hunk 1 + file-level finding with `line: None`), toggles hunk 2 off, verifies finding-to-hunk mapping and `build_apply_command()` includes only hunk 1.
 - `file_viewer_formats_line_range_mention_for_main_and_side_chat`: selects lines `12..=25` of `crates/zeal-gui/src/state.rs`, asserts `format_line_range_mention()` returns `Some("@crates/zeal-gui/src/state.rs:12-25")`.
 - `side_chat_checkpoints_and_left_pane_track_live_events`: feeds `SideChatQuestion`/`SideChatAnswer`, `CheckpointList`, `TaskQueueUpdated`, `SubagentUpdated`, and `ProviderHealthUpdated` into `GuiState` and verifies all pane states update cleanly.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-gui --test mission_control_state`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `crates/zeal-gui/src/right_pane.rs` and update `state.rs`**
+- [x] **Step 3: Implement `crates/zeal-gui/src/right_pane.rs` and update `state.rs`**
 
 - Keep all pane state updates inside `GuiState::apply_event` so both live and replayed events stay consistent.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-gui

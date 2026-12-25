@@ -1,6 +1,8 @@
 //! Headless-testable UI state reducer for `zeal-gui`.
 
 use crate::palette::CommandPaletteState;
+use crate::right_pane::{LeftPaneState, RightPaneState};
+use crate::terminal_model::TerminalScreen;
 use crate::theme::{SurfaceStyle, ThemeMode};
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -314,8 +316,8 @@ impl ContextGauge {
     }
 }
 
-/// Complete pure UI state for the Phase 4A GPUI desktop shell.
-#[derive(Debug, Clone, PartialEq)]
+/// Complete pure UI state for the GPUI desktop shell.
+#[derive(Debug)]
 pub struct GuiState {
     pub workspace_root: String,
     pub workspace_info: Option<WorkspaceInfoState>,
@@ -348,6 +350,8 @@ pub struct GuiState {
     pub search_results: Vec<SessionSearchMatch>,
     pub search_selected: usize,
     pub palette: CommandPaletteState,
+    pub left_pane: LeftPaneState,
+    pub right_pane: RightPaneState,
     pub left_pane_open: bool,
     pub right_pane_open: bool,
     pub theme_mode: ThemeMode,
@@ -394,6 +398,8 @@ impl GuiState {
             search_results: Vec::new(),
             search_selected: 0,
             palette: CommandPaletteState::default(),
+            left_pane: LeftPaneState::default(),
+            right_pane: RightPaneState::default(),
             left_pane_open: false,
             right_pane_open: false,
             theme_mode: ThemeMode::Dark,
@@ -433,6 +439,7 @@ impl GuiState {
         self.mention_query_in_flight = None;
         self.slash_open = false;
         self.search_open = false;
+        self.right_pane.reset_session_views();
         self.last_seq = 0;
         self.replaying = false;
         self.status_message = None;
@@ -500,6 +507,7 @@ impl GuiState {
         self.thinking_started_at = None;
         self.pending_approvals.clear();
         self.context_gauge = ContextGauge::default();
+        self.right_pane.reset_session_views();
         self.last_seq = 0;
         self.replaying = true;
         self.status_message = None;
@@ -520,6 +528,20 @@ impl GuiState {
     /// Toggles the right inspector pane state.
     pub fn toggle_right_pane(&mut self) {
         self.right_pane_open = !self.right_pane_open;
+    }
+
+    /// Returns the embedded terminal screen for the active session, if any.
+    #[must_use]
+    pub fn active_terminal(&self) -> Option<&TerminalScreen> {
+        let id = self.active_session_id.as_deref()?;
+        self.right_pane.terminal_for_session(id)
+    }
+
+    /// Returns a mutable reference to the active session's terminal screen, if any.
+    #[must_use]
+    pub fn active_terminal_mut(&mut self) -> Option<&mut TerminalScreen> {
+        let id = self.active_session_id.as_deref()?;
+        self.right_pane.terminal_for_session_mut(id)
     }
 
     /// Updates the active theme polarity and surface style.
@@ -568,6 +590,16 @@ impl GuiState {
                 | ServerEvent::MentionSuggestions { .. }
                 | ServerEvent::WorkspaceInfo { .. }
                 | ServerEvent::CommandRejected { .. }
+                | ServerEvent::ProviderHealthUpdated { .. }
+                | ServerEvent::TaskQueueUpdated { .. }
+                | ServerEvent::SubagentUpdated { .. }
+                | ServerEvent::DiffUpdated { .. }
+                | ServerEvent::CrossReviewCompleted { .. }
+                | ServerEvent::CheckpointList { .. }
+                | ServerEvent::WorkspaceFileList { .. }
+                | ServerEvent::WorkspaceFileContent { .. }
+                | ServerEvent::TerminalOutput { .. }
+                | ServerEvent::TerminalExited { .. }
         );
 
         if !is_global
@@ -595,6 +627,7 @@ impl GuiState {
                     self.thinking_started_at = None;
                     self.pending_approvals.clear();
                     self.context_gauge = ContextGauge::default();
+                    self.right_pane.reset_session_views();
                     self.last_seq = envelope.seq;
                     if !title.is_empty() {
                         self.session_title = title;
@@ -837,8 +870,13 @@ impl GuiState {
                 self.worktree_pending = false;
                 if worktree.status == WorktreeStatus::Active {
                     self.active_worktree_id = Some(worktree.id);
-                } else if self.active_worktree_id.as_deref() == Some(worktree.id.as_str()) {
-                    self.active_worktree_id = None;
+                } else {
+                    if self.active_worktree_id.as_deref() == Some(worktree.id.as_str()) {
+                        self.active_worktree_id = None;
+                    }
+                    if self.right_pane.diffs.worktree_id.as_deref() == Some(worktree.id.as_str()) {
+                        self.right_pane.diffs.reset();
+                    }
                 }
             }
             ServerEvent::WorktreeList { worktrees } => {
@@ -889,7 +927,13 @@ impl GuiState {
                     });
                 }
             }
-            ServerEvent::CheckpointList { checkpoints, .. } => {
+            ServerEvent::CheckpointList {
+                session_id,
+                checkpoints,
+            } => {
+                if self.active_session_id.as_deref() != Some(session_id.as_str()) {
+                    return;
+                }
                 if checkpoints.is_empty() {
                     self.status_message = Some("No checkpoints available to rewind.".to_string());
                 } else {
@@ -901,13 +945,24 @@ impl GuiState {
                         latest.summary
                     ));
                 }
+                self.right_pane.checkpoints.set_checkpoints(checkpoints);
+            }
+            ServerEvent::CheckpointCreated { checkpoint } => {
+                self.right_pane.checkpoints.push_created(checkpoint);
             }
             ServerEvent::CheckpointRestored {
                 checkpoint_id,
                 restored_files,
                 deleted_files,
+                skipped,
                 ..
             } => {
+                self.right_pane.checkpoints.record_restored(
+                    &checkpoint_id,
+                    restored_files,
+                    deleted_files,
+                    &skipped,
+                );
                 self.blocks.push(ChatBlock::SystemNotice(format!(
                     "Rewound to {checkpoint_id} ({restored_files} restored, {deleted_files} deleted)"
                 )));
@@ -953,28 +1008,102 @@ impl GuiState {
                 self.blocks
                     .push(ChatBlock::SystemNotice(format!("[{source}] {message}")));
             }
-            ServerEvent::CheckpointCreated { .. }
-            | ServerEvent::CheckpointFailed { .. }
-            | ServerEvent::DiffUpdated { .. }
-            | ServerEvent::WorktreeMerged { .. }
-            | ServerEvent::ProviderHealthUpdated { .. }
+            ServerEvent::SideChatQuestion { content, fresh } => {
+                self.right_pane
+                    .side_chat
+                    .push_question(envelope.seq, content, fresh);
+            }
+            ServerEvent::SideChatAnswer {
+                question_seq,
+                content,
+                error,
+            } => {
+                self.right_pane
+                    .side_chat
+                    .apply_answer(question_seq, content, error);
+            }
+            ServerEvent::SideChatPromoted { question_seq } => {
+                self.right_pane.side_chat.mark_promoted(question_seq);
+            }
+            ServerEvent::DiffUpdated { worktree_id, files } => {
+                if !envelope.session_id.is_empty()
+                    && self.active_session_id.as_deref() != Some(envelope.session_id.as_str())
+                {
+                    return;
+                }
+                self.right_pane.diffs.apply_diff(worktree_id, files);
+            }
+            ServerEvent::WorktreeMerged {
+                worktree_id,
+                applied_files,
+                applied_hunks,
+            } => {
+                self.right_pane
+                    .diffs
+                    .record_merged(&worktree_id, &applied_files, applied_hunks);
+                self.status_message = Some(format!(
+                    "Merged {applied_hunks} hunk(s) across {} file(s)",
+                    applied_files.len()
+                ));
+            }
+            ServerEvent::CrossReviewCompleted { review } => {
+                if self.active_session_id.as_deref() == Some(review.session_id.as_str()) {
+                    self.right_pane.diffs.apply_review(review);
+                }
+            }
+            ServerEvent::WorkspaceFileList {
+                session_id,
+                path,
+                entries,
+            } => {
+                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    self.right_pane.files.apply_file_list(path, entries);
+                }
+            }
+            ServerEvent::WorkspaceFileContent {
+                session_id,
+                path,
+                start_line,
+                total_lines,
+                truncated,
+                content,
+            } => {
+                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    self.right_pane.files.apply_file_content(
+                        path,
+                        start_line,
+                        total_lines,
+                        truncated,
+                        content,
+                    );
+                }
+            }
+            ServerEvent::TerminalOutput { session_id, data } => {
+                self.right_pane.apply_terminal_output(&session_id, &data);
+            }
+            ServerEvent::TerminalExited {
+                session_id,
+                exit_code,
+            } => {
+                self.right_pane.apply_terminal_exit(&session_id, exit_code);
+            }
+            ServerEvent::TaskQueueUpdated { tasks } => {
+                self.left_pane.set_tasks(tasks);
+            }
+            ServerEvent::SubagentUpdated { agent } => {
+                self.left_pane.upsert_subagent(agent);
+            }
+            ServerEvent::ProviderHealthUpdated { providers } => {
+                self.left_pane.set_providers(providers);
+            }
+            ServerEvent::CheckpointFailed { .. }
             | ServerEvent::ContextTainted { .. }
             | ServerEvent::PinnedContext { .. }
             | ServerEvent::MemoryList { .. }
             | ServerEvent::MemoryChanged { .. }
             | ServerEvent::UsageReport { .. }
             | ServerEvent::ContextAttached { .. }
-            | ServerEvent::SideChatQuestion { .. }
-            | ServerEvent::SideChatAnswer { .. }
-            | ServerEvent::SideChatPromoted { .. }
-            | ServerEvent::ExtensionList { .. }
-            | ServerEvent::SubagentUpdated { .. }
-            | ServerEvent::TaskQueueUpdated { .. }
-            | ServerEvent::CrossReviewCompleted { .. }
-            | ServerEvent::WorkspaceFileList { .. }
-            | ServerEvent::WorkspaceFileContent { .. }
-            | ServerEvent::TerminalOutput { .. }
-            | ServerEvent::TerminalExited { .. } => {}
+            | ServerEvent::ExtensionList { .. } => {}
         }
     }
 

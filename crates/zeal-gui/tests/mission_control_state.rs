@@ -1,0 +1,544 @@
+use zeal_gui::right_pane::build_terminal_input_command;
+use zeal_gui::state::GuiState;
+use zeal_protocol::{
+    AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, ClientCommand,
+    CrossReviewSummary, DiffHunk, DiffLine, DiffLineKind, EventEnvelope, FileDiff, FileDiffStatus,
+    ProviderHealthEntry, ProviderHealthStatus, ReviewFinding, ReviewSeverity, ServerEvent,
+    SessionSummary, SubagentSummary, TaskIsolation, TaskStatus, TaskSummary, WorkspaceFileEntry,
+};
+
+fn env(session_id: &str, seq: u64, event: ServerEvent) -> EventEnvelope {
+    EventEnvelope {
+        session_id: session_id.to_string(),
+        seq,
+        event,
+    }
+}
+
+fn global_env(event: ServerEvent) -> EventEnvelope {
+    env("", 0, event)
+}
+
+fn sample_diff_files(hunk1_id: &str, hunk2_id: &str) -> Vec<FileDiff> {
+    vec![FileDiff {
+        path: "src/lib.rs".to_string(),
+        status: FileDiffStatus::Modified,
+        hunks: vec![
+            DiffHunk {
+                id: hunk1_id.to_string(),
+                old_start: 10,
+                old_lines: 2,
+                new_start: 10,
+                new_lines: 3,
+                lines: vec![
+                    DiffLine {
+                        kind: DiffLineKind::Context,
+                        content: "fn alpha() {".to_string(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Remove,
+                        content: "    old_call();".to_string(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Add,
+                        content: "    new_call();".to_string(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Add,
+                        content: "    extra_call();".to_string(),
+                    },
+                ],
+            },
+            DiffHunk {
+                id: hunk2_id.to_string(),
+                old_start: 40,
+                old_lines: 1,
+                new_start: 41,
+                new_lines: 2,
+                lines: vec![
+                    DiffLine {
+                        kind: DiffLineKind::Context,
+                        content: "fn beta() {".to_string(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Add,
+                        content: "    beta_call();".to_string(),
+                    },
+                ],
+            },
+        ],
+    }]
+}
+
+#[test]
+fn diff_panel_maps_inline_review_findings_and_builds_selective_apply() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+
+    let files = sample_diff_files("h1", "h2");
+    state.apply_event(global_env(ServerEvent::DiffUpdated {
+        worktree_id: "wt-1".to_string(),
+        files: files.clone(),
+    }));
+    state.apply_event(env(
+        "s1",
+        2,
+        ServerEvent::CrossReviewCompleted {
+            review: CrossReviewSummary {
+                id: "rev-1".to_string(),
+                session_id: "s1".to_string(),
+                worktree_id: "wt-1".to_string(),
+                author_backend: BackendKind::Claude,
+                reviewer_backend: BackendKind::Codex,
+                status: "completed".to_string(),
+                findings: vec![
+                    ReviewFinding {
+                        file: "src/lib.rs".to_string(),
+                        line: Some(12), // inside hunk 1 (NEW lines 10, 11, 12)
+                        severity: ReviewSeverity::Warning,
+                        comment: "check extra_call error".to_string(),
+                    },
+                    ReviewFinding {
+                        file: "src/lib.rs".to_string(),
+                        line: None,
+                        severity: ReviewSeverity::Info,
+                        comment: "file-level note".to_string(),
+                    },
+                    ReviewFinding {
+                        file: "src/lib.rs".to_string(),
+                        line: Some(999), // out-of-hunk line goes to file
+                        severity: ReviewSeverity::Critical,
+                        comment: "out-of-hunk issue".to_string(),
+                    },
+                    ReviewFinding {
+                        file: "src/unknown.rs".to_string(),
+                        line: Some(5),
+                        severity: ReviewSeverity::Warning,
+                        comment: "unknown file issue".to_string(),
+                    },
+                ],
+                created_at: 1_760_000_000,
+            },
+        },
+    ));
+
+    let diffs = &state.right_pane.diffs;
+    let h1 = &diffs.files[0].hunks[0];
+    let h2 = &diffs.files[0].hunks[1];
+
+    let h1_findings = diffs.findings_for_hunk("src/lib.rs", h1);
+    assert_eq!(h1_findings.len(), 1);
+    assert_eq!(h1_findings[0].comment, "check extra_call error");
+    assert!(diffs.findings_for_hunk("src/lib.rs", h2).is_empty());
+
+    let file_findings = diffs.findings_for_file("src/lib.rs");
+    assert_eq!(file_findings.len(), 2);
+    assert!(file_findings.iter().any(|f| f.comment == "file-level note"));
+    assert!(
+        file_findings
+            .iter()
+            .any(|f| f.comment == "out-of-hunk issue")
+    );
+
+    let unknown_findings = diffs.findings_for_unknown_files();
+    assert_eq!(unknown_findings.len(), 1);
+    assert_eq!(unknown_findings[0].comment, "unknown file issue");
+
+    // Toggle hunk 2 off -> apply command includes only hunk 1.
+    state.right_pane.diffs.toggle_hunk("h2");
+    assert_eq!(
+        state.right_pane.diffs.build_apply_command(),
+        Some(ClientCommand::ApplyWorktreeHunks {
+            worktree_id: "wt-1".to_string(),
+            selected_hunk_ids: vec!["h1".to_string()],
+        })
+    );
+
+    // Re-receiving an unchanged diff keeps the current selection.
+    state.apply_event(global_env(ServerEvent::DiffUpdated {
+        worktree_id: "wt-1".to_string(),
+        files: files.clone(),
+    }));
+    assert!(state.right_pane.diffs.is_hunk_accepted("h1"));
+    assert!(!state.right_pane.diffs.is_hunk_accepted("h2"));
+
+    // Deselecting all hunks must NOT build an apply command.
+    state.right_pane.diffs.toggle_hunk("h1");
+    assert_eq!(state.right_pane.diffs.build_apply_command(), None);
+
+    // Receiving a new diff with different hunk IDs resets selection (all accepted).
+    state.apply_event(global_env(ServerEvent::DiffUpdated {
+        worktree_id: "wt-1".to_string(),
+        files: sample_diff_files("h1-v2", "h2-v2"),
+    }));
+    assert!(state.right_pane.diffs.is_hunk_accepted("h1-v2"));
+    assert!(state.right_pane.diffs.is_hunk_accepted("h2-v2"));
+
+    // Late diff for a worktree the user has already left is ignored.
+    state
+        .right_pane
+        .diffs
+        .expect_worktree(Some("wt-2".to_string()));
+    state.apply_event(global_env(ServerEvent::DiffUpdated {
+        worktree_id: "wt-1".to_string(),
+        files,
+    }));
+    assert_ne!(state.right_pane.diffs.worktree_id.as_deref(), Some("wt-1"));
+}
+
+#[test]
+fn file_viewer_formats_line_range_mention_for_main_and_side_chat() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+
+    state.right_pane.files.expect_dir(None);
+    state.apply_event(global_env(ServerEvent::WorkspaceFileList {
+        session_id: "s1".to_string(),
+        path: None,
+        entries: vec![WorkspaceFileEntry {
+            path: "crates/zeal-gui/src/state.rs".to_string(),
+            is_dir: false,
+            size_bytes: Some(1234),
+        }],
+    }));
+    assert_eq!(state.right_pane.files.entries.len(), 1);
+
+    state
+        .right_pane
+        .files
+        .expect_file("crates/zeal-gui/src/state.rs".to_string());
+    state.apply_event(global_env(ServerEvent::WorkspaceFileContent {
+        session_id: "s1".to_string(),
+        path: "crates/zeal-gui/src/state.rs".to_string(),
+        start_line: 1,
+        total_lines: 100,
+        truncated: false,
+        content: "line1\nline2\n".to_string(),
+    }));
+
+    state.right_pane.files.select_lines(12, 25);
+    assert_eq!(
+        state
+            .right_pane
+            .files
+            .format_line_range_mention()
+            .as_deref(),
+        Some("@crates/zeal-gui/src/state.rs:12-25")
+    );
+
+    // Single line has no range hyphen
+    state.right_pane.files.select_lines(12, 12);
+    assert_eq!(
+        state
+            .right_pane
+            .files
+            .format_line_range_mention()
+            .as_deref(),
+        Some("@crates/zeal-gui/src/state.rs:12")
+    );
+
+    // Path with spaces uses quoted mention syntax readable by zeal-plugins/zeal-core
+    state
+        .right_pane
+        .files
+        .expect_file("docs/my notes.md".to_string());
+    state.apply_event(global_env(ServerEvent::WorkspaceFileContent {
+        session_id: "s1".to_string(),
+        path: "docs/my notes.md".to_string(),
+        start_line: 1,
+        total_lines: 20,
+        truncated: false,
+        content: "hello\n".to_string(),
+    }));
+    state.right_pane.files.select_lines(3, 7);
+    assert_eq!(
+        state
+            .right_pane
+            .files
+            .format_line_range_mention()
+            .as_deref(),
+        Some("@\"docs/my notes.md\":3-7")
+    );
+    state.right_pane.files.select_lines(3, 3);
+    assert_eq!(
+        state
+            .right_pane
+            .files
+            .format_line_range_mention()
+            .as_deref(),
+        Some("@\"docs/my notes.md\":3")
+    );
+
+    // Late response for a file the user already left is ignored
+    state.right_pane.files.expect_file("src/new.rs".to_string());
+    state.apply_event(global_env(ServerEvent::WorkspaceFileContent {
+        session_id: "s1".to_string(),
+        path: "src/stale.rs".to_string(),
+        start_line: 1,
+        total_lines: 5,
+        truncated: false,
+        content: "stale".to_string(),
+    }));
+    assert_ne!(
+        state.right_pane.files.open_path.as_deref(),
+        Some("src/stale.rs")
+    );
+}
+
+#[test]
+fn side_chat_checkpoints_and_left_pane_track_live_events() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+
+    // Side Chat question -> streaming -> answer -> promoted
+    state.apply_event(env(
+        "s1",
+        10,
+        ServerEvent::SideChatQuestion {
+            content: "What does apply_event do?".to_string(),
+            fresh: false,
+        },
+    ));
+    assert!(state.right_pane.side_chat.is_streaming());
+    assert_eq!(state.right_pane.side_chat.entries.len(), 1);
+
+    state.apply_event(env(
+        "s1",
+        11,
+        ServerEvent::SideChatAnswer {
+            question_seq: 10,
+            content: "It reduces ServerEvents deterministically.".to_string(),
+            error: None,
+        },
+    ));
+    assert!(!state.right_pane.side_chat.is_streaming());
+    assert_eq!(
+        state.right_pane.side_chat.entries[0].answer,
+        Some(Ok("It reduces ServerEvents deterministically.".to_string()))
+    );
+
+    state.apply_event(env(
+        "s1",
+        12,
+        ServerEvent::SideChatPromoted { question_seq: 10 },
+    ));
+    assert!(state.right_pane.side_chat.entries[0].promoted);
+
+    // Checkpoints
+    state.apply_event(global_env(ServerEvent::CheckpointList {
+        session_id: "s1".to_string(),
+        checkpoints: vec![CheckpointSummary {
+            checkpoint_id: "cp-1".to_string(),
+            kind: CheckpointKind::Turn,
+            summary: "Before refactor".to_string(),
+            created_at: 1_760_000_000,
+            skipped_files: 0,
+        }],
+    }));
+    assert_eq!(state.right_pane.checkpoints.checkpoints.len(), 1);
+
+    state.apply_event(env(
+        "s1",
+        13,
+        ServerEvent::CheckpointRestored {
+            checkpoint_id: "cp-1".to_string(),
+            safety_checkpoint_id: "cp-safety".to_string(),
+            restored_files: 3,
+            deleted_files: 1,
+            skipped: Vec::new(),
+        },
+    ));
+    assert!(state.right_pane.checkpoints.last_restore_report.is_some());
+
+    // Left Pane: tasks, subagents, provider health, workspace grouping
+    state.apply_event(global_env(ServerEvent::TaskQueueUpdated {
+        tasks: vec![TaskSummary {
+            id: "task-1".to_string(),
+            workspace_root: "E:\\repo".to_string(),
+            prompt: "run tests".to_string(),
+            backend: Some(BackendKind::Codex),
+            acp_agent: None,
+            isolation: TaskIsolation::Worktree,
+            autonomy_mode: AutonomyMode::AutoWorkspace,
+            status: TaskStatus::Running,
+            session_id: Some("s1".to_string()),
+            worktree_id: Some("wt-1".to_string()),
+            error: None,
+            created_at: 1_760_000_000,
+            finished_at: None,
+        }],
+    }));
+    assert_eq!(state.left_pane.tasks.len(), 1);
+
+    state.apply_event(global_env(ServerEvent::SubagentUpdated {
+        agent: SubagentSummary {
+            agent_id: "agent-1".to_string(),
+            parent_agent_id: None,
+            session_id: "s1".to_string(),
+            backend: BackendKind::Claude,
+            worktree_id: None,
+            branch: None,
+            autonomy_mode: AutonomyMode::Supervised,
+            status: "running".to_string(),
+        },
+    }));
+    assert_eq!(state.left_pane.subagents.len(), 1);
+
+    state.apply_event(global_env(ServerEvent::ProviderHealthUpdated {
+        providers: vec![ProviderHealthEntry {
+            backend: BackendKind::Claude,
+            acp_agent: None,
+            status: ProviderHealthStatus::Ready,
+            last_checked_at: 1_760_000_000,
+        }],
+    }));
+    assert_eq!(state.left_pane.providers.len(), 1);
+
+    let sessions = vec![
+        SessionSummary {
+            session_id: "s1".to_string(),
+            title: "First".to_string(),
+            workspace_root: "E:\\repo-a".to_string(),
+            active_backend: BackendKind::Claude,
+            model: None,
+            acp_agent: None,
+            autonomy_mode: AutonomyMode::Supervised,
+            created_at: 100,
+        },
+        SessionSummary {
+            session_id: "s2".to_string(),
+            title: "Second".to_string(),
+            workspace_root: "E:\\repo-b".to_string(),
+            active_backend: BackendKind::Codex,
+            model: None,
+            acp_agent: None,
+            autonomy_mode: AutonomyMode::Plan,
+            created_at: 200,
+        },
+    ];
+    let grouped = state.left_pane.sessions_by_workspace(&sessions);
+    assert_eq!(grouped.len(), 2);
+}
+
+#[test]
+fn terminal_events_route_per_session_and_reset_on_reopen() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+    state.right_pane.open_terminal("s1", 10, 40);
+
+    // TerminalOutput arrives with empty envelope session_id and seq 0
+    state.apply_event(global_env(ServerEvent::TerminalOutput {
+        session_id: "s1".to_string(),
+        data: "hello s1\r\n".to_string(),
+    }));
+    state.apply_event(global_env(ServerEvent::TerminalOutput {
+        session_id: "s2".to_string(),
+        data: "hello s2\r\n".to_string(),
+    }));
+
+    let s1_lines = state
+        .active_terminal()
+        .expect("s1 terminal")
+        .visible_lines();
+    assert_eq!(s1_lines[0], "hello s1");
+    let s2_lines = state
+        .right_pane
+        .terminal_for_session("s2")
+        .expect("s2 terminal")
+        .visible_lines();
+    assert_eq!(s2_lines[0], "hello s2");
+
+    state.apply_event(global_env(ServerEvent::TerminalExited {
+        session_id: "s1".to_string(),
+        exit_code: Some(0),
+    }));
+    assert_eq!(state.active_terminal().expect("s1").exited(), Some(0));
+    assert!(
+        !state
+            .right_pane
+            .terminal_for_session("s2")
+            .expect("s2")
+            .is_exited()
+    );
+
+    // Reopening a running terminal resets its screen for the fresh tail output
+    state.right_pane.open_terminal("s1", 10, 40);
+    assert!(!state.active_terminal().expect("s1").is_exited());
+    assert_eq!(state.active_terminal().expect("s1").visible_lines()[0], "");
+
+    // Single helper constructs RunTerminalInput
+    let cmd = build_terminal_input_command("s1".to_string(), "ls\r".to_string());
+    assert!(matches!(
+        cmd,
+        ClientCommand::RunTerminalInput { ref session_id, .. } if session_id == "s1"
+    ));
+}
+
+#[test]
+fn other_session_events_and_session_switch_never_leak_stale_pane_data() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::SideChatQuestion {
+            content: "s1 question".to_string(),
+            fresh: false,
+        },
+    ));
+    state.apply_event(global_env(ServerEvent::WorkspaceFileList {
+        session_id: "s1".to_string(),
+        path: None,
+        entries: vec![WorkspaceFileEntry {
+            path: "a.rs".to_string(),
+            is_dir: false,
+            size_bytes: Some(10),
+        }],
+    }));
+
+    // Events for another session must not mutate active session's panes
+    state.apply_event(env(
+        "s2",
+        1,
+        ServerEvent::SideChatQuestion {
+            content: "s2 question".to_string(),
+            fresh: false,
+        },
+    ));
+    state.apply_event(global_env(ServerEvent::WorkspaceFileList {
+        session_id: "s2".to_string(),
+        path: None,
+        entries: vec![WorkspaceFileEntry {
+            path: "b.rs".to_string(),
+            is_dir: false,
+            size_bytes: Some(20),
+        }],
+    }));
+    state.apply_event(global_env(ServerEvent::CheckpointList {
+        session_id: "s2".to_string(),
+        checkpoints: vec![CheckpointSummary {
+            checkpoint_id: "cp-s2".to_string(),
+            kind: CheckpointKind::Turn,
+            summary: "s2".to_string(),
+            created_at: 1,
+            skipped_files: 0,
+        }],
+    }));
+
+    assert_eq!(state.right_pane.side_chat.entries.len(), 1);
+    assert_eq!(
+        state.right_pane.side_chat.entries[0].question,
+        "s1 question"
+    );
+    assert_eq!(state.right_pane.files.entries.len(), 1);
+    assert_eq!(state.right_pane.files.entries[0].path, "a.rs");
+    assert!(state.right_pane.checkpoints.checkpoints.is_empty());
+
+    // Switching sessions clears previous session's right-pane views
+    state.select_session("s2".to_string());
+    assert!(state.right_pane.side_chat.entries.is_empty());
+    assert!(state.right_pane.files.entries.is_empty());
+    assert!(state.right_pane.diffs.files.is_empty());
+    assert!(state.right_pane.checkpoints.checkpoints.is_empty());
+}
