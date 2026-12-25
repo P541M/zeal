@@ -1,0 +1,1008 @@
+//! Persistent unattended background task queue with concurrency limits,
+//! parked-on-permission slot release, native OS notifications, and automatic
+//! rate-limit fallback routing (D13, D14, D20).
+
+use crate::CoreError;
+use crate::bridge::{AgentCapability, CapabilityRegistry, DEFAULT_MAX_DELEGATION_DEPTH};
+use crate::config::{QueueConfig, SandboxSettings};
+use crate::engine::{BackendRegistry, PendingPermission};
+use crate::handoff::{HandoffRecord, build_handoff_bundle};
+use crate::permissions::{
+    BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest, redact_secrets,
+};
+use crate::routing::RateLimitTracker;
+use crate::store::{EventStore, TaskRecord, WorktreeRecord, now_unix_secs};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::{Mutex, Notify, broadcast, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+use tracing::debug;
+use uuid::Uuid;
+use zeal_agents::{
+    BackendEvent, BackendPermissionQuery, BackendPermissionReply, BackendTurnRequest,
+    BridgeEndpointConfig, PermissionCallback,
+};
+use zeal_protocol::{
+    AutonomyMode, BackendKind, EventEnvelope, PermissionDecision, SandboxMode, ServerEvent,
+    TaskIsolation, TaskStatus, TaskSummary, WorktreeStatus,
+};
+use zeal_sandbox::SandboxPolicy;
+use zeal_workspace::{WorktreeManager, find_git};
+
+/// Abstract desktop notification sink (suppressible in tests and headless CI).
+pub trait Notifier: Send + Sync {
+    fn notify(&self, title: &str, body: &str);
+}
+
+/// Native OS notification sink powered by `notify-rust`.
+#[derive(Debug, Default)]
+pub struct OsNotifier;
+
+impl Notifier for OsNotifier {
+    fn notify(&self, title: &str, body: &str) {
+        let title = title.to_string();
+        let body = redact_secrets(body);
+        std::thread::spawn(move || {
+            if let Err(err) = notify_rust::Notification::new()
+                .summary(&title)
+                .body(&body)
+                .show()
+            {
+                debug!(error = %err, "desktop notification failed");
+            }
+        });
+    }
+}
+
+/// No-op notification sink used when notifications are disabled or in tests.
+#[derive(Debug, Default)]
+pub struct NoopNotifier;
+
+impl Notifier for NoopNotifier {
+    fn notify(&self, _title: &str, _body: &str) {}
+}
+
+/// Parameters for enqueuing a new background task.
+#[derive(Debug, Clone)]
+pub struct EnqueueTaskRequest {
+    pub workspace_root: String,
+    pub prompt: String,
+    pub backend: Option<BackendKind>,
+    pub model: Option<String>,
+    pub acp_agent: Option<String>,
+    pub isolation: TaskIsolation,
+    pub autonomy_mode: AutonomyMode,
+    pub verification_gate: Option<String>,
+}
+
+struct RunningTaskState {
+    backend: BackendKind,
+    holds_slot: bool,
+    cancel: CancellationToken,
+    session_id: Option<String>,
+}
+
+#[derive(Default)]
+struct SchedulerState {
+    started: bool,
+    running: HashMap<String, RunningTaskState>,
+    session_to_task: HashMap<String, String>,
+}
+
+impl SchedulerState {
+    fn active_slots(&self) -> usize {
+        self.running.values().filter(|t| t.holds_slot).count()
+    }
+
+    fn backend_slots(&self, backend: BackendKind) -> usize {
+        self.running
+            .values()
+            .filter(|t| t.holds_slot && t.backend == backend)
+            .count()
+    }
+}
+
+/// Context shared with spawned background task workers.
+#[derive(Clone)]
+pub(crate) struct QueueDeps {
+    pub(crate) store: Arc<EventStore>,
+    pub(crate) write_lock: Arc<Mutex<()>>,
+    pub(crate) tx: broadcast::Sender<EventEnvelope>,
+    pub(crate) backends: Arc<BackendRegistry>,
+    pub(crate) broker: Arc<PermissionBroker>,
+    pub(crate) pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    pub(crate) rate_limits: Arc<RateLimitTracker>,
+    pub(crate) capabilities: Arc<CapabilityRegistry>,
+    pub(crate) bridge_url: Arc<tokio::sync::OnceCell<String>>,
+    pub(crate) state_dir: PathBuf,
+    pub(crate) sandbox: SandboxSettings,
+    pub(crate) git_binary: Option<PathBuf>,
+    pub(crate) default_backend: BackendKind,
+}
+
+/// SQLite-backed background task queue scheduler.
+pub struct TaskQueueScheduler {
+    config: QueueConfig,
+    deps: QueueDeps,
+    notifier: std::sync::RwLock<Arc<dyn Notifier>>,
+    state: Arc<Mutex<SchedulerState>>,
+    wake: Arc<Notify>,
+    shutdown: CancellationToken,
+}
+
+impl TaskQueueScheduler {
+    /// Creates a new [`TaskQueueScheduler`] with `notifier`.
+    #[must_use]
+    pub(crate) fn new(config: QueueConfig, deps: QueueDeps, notifier: Arc<dyn Notifier>) -> Self {
+        Self {
+            config,
+            deps,
+            notifier: std::sync::RwLock::new(notifier),
+            state: Arc::new(Mutex::new(SchedulerState::default())),
+            wake: Arc::new(Notify::new()),
+            shutdown: CancellationToken::new(),
+        }
+    }
+
+    /// Replaces the active notification sink (e.g. `OsNotifier` in production CLI).
+    pub fn set_notifier(&self, notifier: Arc<dyn Notifier>) {
+        if let Ok(mut slot) = self.notifier.write() {
+            *slot = notifier;
+        }
+    }
+
+    fn notify(&self, title: &str, body: &str) {
+        if !self.config.notifications_enabled {
+            return;
+        }
+        if let Ok(sink) = self.notifier.read() {
+            sink.notify(title, body);
+        }
+    }
+
+    /// Ensures the background dispatch loop is running.
+    pub async fn start(self: &Arc<Self>) {
+        let mut st = self.state.lock().await;
+        if st.started {
+            return;
+        }
+        st.started = true;
+        drop(st);
+
+        let scheduler = Arc::clone(self);
+        tokio::spawn(async move {
+            scheduler.run_loop().await;
+        });
+    }
+
+    /// Stops the scheduler loop and cancels all active background tasks.
+    pub async fn shutdown(&self) {
+        self.shutdown.cancel();
+        let cancels: Vec<CancellationToken> = {
+            let st = self.state.lock().await;
+            st.running.values().map(|r| r.cancel.clone()).collect()
+        };
+        for c in cancels {
+            c.cancel();
+        }
+        self.wake.notify_waiters();
+    }
+
+    /// Persists a new queued task, emits `TaskQueueUpdated`, and wakes the dispatcher.
+    pub async fn enqueue(
+        self: &Arc<Self>,
+        req: EnqueueTaskRequest,
+    ) -> Result<TaskSummary, CoreError> {
+        self.start().await;
+        let store = Arc::clone(&self.deps.store);
+        let task_id = format!("task-{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let rec = tokio::task::spawn_blocking(move || {
+            let workspace_id = store.ensure_workspace(&req.workspace_root)?;
+            let record = TaskRecord {
+                id: task_id,
+                workspace_id,
+                workspace_root: req.workspace_root,
+                prompt: req.prompt,
+                backend: req.backend,
+                model: req.model,
+                acp_agent: req.acp_agent,
+                isolation: req.isolation,
+                autonomy_mode: req.autonomy_mode,
+                verification_gate: req.verification_gate,
+                status: TaskStatus::Queued,
+                session_id: None,
+                worktree_id: None,
+                error: None,
+                created_at: now_unix_secs(),
+                finished_at: None,
+            };
+            store.insert_task(&record)?;
+            Ok::<_, CoreError>(record)
+        })
+        .await
+        .map_err(|err| CoreError::Internal(format!("enqueue task failed: {err}")))??;
+
+        let summary = rec.to_summary();
+        self.emit_queue_updated().await;
+        self.wake.notify_one();
+        Ok(summary)
+    }
+
+    /// Lists all persisted tasks ordered by creation time.
+    pub async fn list(&self) -> Result<Vec<TaskSummary>, CoreError> {
+        let store = Arc::clone(&self.deps.store);
+        let records = tokio::task::spawn_blocking(move || store.list_tasks())
+            .await
+            .map_err(|err| CoreError::Internal(format!("list tasks failed: {err}")))??;
+        Ok(records.iter().map(TaskRecord::to_summary).collect())
+    }
+
+    /// Cancels a queued, running, or parked task.
+    pub async fn cancel(&self, task_id: &str) -> Result<bool, CoreError> {
+        let cancel_tok = {
+            let st = self.state.lock().await;
+            st.running.get(task_id).map(|r| r.cancel.clone())
+        };
+        if let Some(tok) = cancel_tok {
+            tok.cancel();
+        }
+        let store = Arc::clone(&self.deps.store);
+        let tid = task_id.to_string();
+        let updated = tokio::task::spawn_blocking(move || {
+            let rec = store.get_task(&tid)?;
+            if matches!(
+                rec.status,
+                TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled
+            ) {
+                return Ok::<_, CoreError>(false);
+            }
+            store.update_task_status(&tid, TaskStatus::Cancelled, None, Some(now_unix_secs()))?;
+            Ok(true)
+        })
+        .await
+        .map_err(|err| CoreError::Internal(format!("cancel task failed: {err}")))??;
+        if updated {
+            self.emit_queue_updated().await;
+            self.wake.notify_one();
+        }
+        Ok(updated)
+    }
+
+    /// Marks the task owning `session_id` as `Parked`, releases its concurrency
+    /// slot so waiting tasks can run, emits `TaskQueueUpdated`, and notifies the user.
+    pub async fn on_permission_requested(&self, session_id: &str, summary: &str) {
+        let task_id = {
+            let mut st = self.state.lock().await;
+            let Some(tid) = st.session_to_task.get(session_id).cloned() else {
+                return;
+            };
+            if let Some(running) = st.running.get_mut(&tid) {
+                running.holds_slot = false;
+            }
+            tid
+        };
+        let store = Arc::clone(&self.deps.store);
+        let tid = task_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            store.update_task_status(&tid, TaskStatus::Parked, None, None)
+        })
+        .await;
+        self.emit_queue_updated().await;
+        self.notify(
+            "Zeal Task Parked (Approval Required)",
+            &format!("{task_id}: {summary}"),
+        );
+        self.wake.notify_one();
+    }
+
+    /// Transitions a parked task back to `Running` once its permission request resolves.
+    pub async fn on_permission_resolved(&self, session_id: &str) {
+        let task_id = {
+            let mut st = self.state.lock().await;
+            let Some(tid) = st.session_to_task.get(session_id).cloned() else {
+                return;
+            };
+            if let Some(running) = st.running.get_mut(&tid) {
+                running.holds_slot = true;
+            }
+            tid
+        };
+        let store = Arc::clone(&self.deps.store);
+        let _ = tokio::task::spawn_blocking(move || {
+            store.update_task_status(&task_id, TaskStatus::Running, None, None)
+        })
+        .await;
+        self.emit_queue_updated().await;
+    }
+
+    async fn emit_queue_updated(&self) {
+        if let Ok(tasks) = self.list().await {
+            let _ = self.deps.tx.send(EventEnvelope {
+                session_id: String::new(),
+                seq: 0,
+                event: ServerEvent::TaskQueueUpdated { tasks },
+            });
+        }
+    }
+
+    async fn run_loop(self: Arc<Self>) {
+        loop {
+            if self.shutdown.is_cancelled() {
+                break;
+            }
+            self.dispatch_ready().await;
+            tokio::select! {
+                () = self.shutdown.cancelled() => break,
+                () = self.wake.notified() => {}
+            }
+        }
+    }
+
+    async fn dispatch_ready(self: &Arc<Self>) {
+        let max_concurrent = self.config.max_concurrent.max(1);
+        let max_per_backend = self.config.max_per_backend.max(1);
+        let available = self.deps.backends.kinds();
+
+        let store = Arc::clone(&self.deps.store);
+        let Ok(Ok(tasks)) = tokio::task::spawn_blocking(move || store.list_tasks()).await else {
+            return;
+        };
+
+        let mut launched = false;
+        for task in tasks {
+            if task.status != TaskStatus::Queued {
+                continue;
+            }
+            let chosen_backend = {
+                let now = now_unix_secs();
+                match task.backend {
+                    Some(b) => Some(b),
+                    None => self
+                        .deps
+                        .rate_limits
+                        .resolve_available(Some(self.deps.default_backend), &available, now)
+                        .ok()
+                        .or_else(|| available.first().copied()),
+                }
+            };
+            let Some(backend_kind) = chosen_backend else {
+                continue;
+            };
+
+            let can_start = {
+                let mut st = self.state.lock().await;
+                if st.running.contains_key(&task.id) {
+                    false
+                } else if st.active_slots() >= max_concurrent {
+                    break;
+                } else if st.backend_slots(backend_kind) >= max_per_backend {
+                    false
+                } else {
+                    let cancel = self.shutdown.child_token();
+                    st.running.insert(
+                        task.id.clone(),
+                        RunningTaskState {
+                            backend: backend_kind,
+                            holds_slot: true,
+                            cancel,
+                            session_id: task.session_id.clone(),
+                        },
+                    );
+                    true
+                }
+            };
+            if !can_start {
+                continue;
+            }
+
+            launched = true;
+            let store_upd = Arc::clone(&self.deps.store);
+            let tid = task.id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                store_upd.update_task_status(&tid, TaskStatus::Running, None, None)
+            })
+            .await;
+
+            let scheduler = Arc::clone(self);
+            tokio::spawn(async move {
+                scheduler.execute_task(task, backend_kind).await;
+            });
+        }
+
+        if launched {
+            self.emit_queue_updated().await;
+        }
+    }
+
+    async fn execute_task(self: Arc<Self>, task: TaskRecord, initial_backend: BackendKind) {
+        let cancel = {
+            let st = self.state.lock().await;
+            match st.running.get(&task.id) {
+                Some(r) => r.cancel.clone(),
+                None => return,
+            }
+        };
+
+        let result = self
+            .run_task_lifecycle(&task, initial_backend, &cancel)
+            .await;
+
+        let (final_status, error_msg) = match result {
+            Ok(()) => (TaskStatus::Done, None),
+            Err(TaskOutcomeError::Cancelled) => (TaskStatus::Cancelled, None),
+            Err(TaskOutcomeError::Failed(msg)) => (TaskStatus::Failed, Some(redact_secrets(&msg))),
+        };
+
+        let store = Arc::clone(&self.deps.store);
+        let tid = task.id.clone();
+        let err_clone = error_msg.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            store.update_task_status(
+                &tid,
+                final_status,
+                err_clone.as_deref(),
+                Some(now_unix_secs()),
+            )
+        })
+        .await;
+
+        {
+            let mut st = self.state.lock().await;
+            if let Some(removed) = st.running.remove(&task.id)
+                && let Some(sid) = removed.session_id
+            {
+                st.session_to_task.remove(&sid);
+            }
+        }
+
+        self.emit_queue_updated().await;
+        match final_status {
+            TaskStatus::Done => {
+                self.notify(
+                    "Zeal Task Completed",
+                    &format!("{}: {}", task.id, task.prompt),
+                );
+            }
+            TaskStatus::Failed => {
+                self.notify(
+                    "Zeal Task Failed",
+                    &format!("{}: {}", task.id, error_msg.unwrap_or_default()),
+                );
+            }
+            _ => {}
+        }
+        self.wake.notify_one();
+    }
+
+    async fn run_task_lifecycle(
+        self: &Arc<Self>,
+        task: &TaskRecord,
+        initial_backend: BackendKind,
+        cancel: &CancellationToken,
+    ) -> Result<(), TaskOutcomeError> {
+        let store = Arc::clone(&self.deps.store);
+        let ws_root = task.workspace_root.clone();
+        let title = format!("Queue: {}", one_line_short(&task.prompt));
+        let acp_agent = task.acp_agent.clone();
+        let mode = task.autonomy_mode;
+        let session = tokio::task::spawn_blocking(move || {
+            store.create_session_with_acp_agent(
+                &ws_root,
+                Some(&title),
+                initial_backend,
+                None,
+                acp_agent.as_deref(),
+                mode,
+            )
+        })
+        .await
+        .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?
+        .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?;
+
+        let session_id = session.id.clone();
+        {
+            let mut st = self.state.lock().await;
+            if let Some(r) = st.running.get_mut(&task.id) {
+                r.session_id = Some(session_id.clone());
+            }
+            st.session_to_task
+                .insert(session_id.clone(), task.id.clone());
+        }
+
+        // For Worktree isolation, keep session.workspace_root at primary repo so
+        // ApplyWorktreeHunks merges back cleanly, while executing turns in worktree_path.
+        let (work_dir, worktree_id) = match task.isolation {
+            TaskIsolation::Local => (PathBuf::from(&task.workspace_root), None),
+            TaskIsolation::Worktree => {
+                let root = PathBuf::from(&task.workspace_root);
+                let git_bin = self.deps.git_binary.clone();
+                let s_short = short_id(&session_id);
+                let wt_id = format!("q-{}", &Uuid::new_v4().simple().to_string()[..8]);
+                let info = tokio::task::spawn_blocking(move || {
+                    let git = find_git(git_bin.as_deref(), &root)
+                        .map_err(|e| CoreError::Internal(e.to_string()))?;
+                    let mgr = WorktreeManager::new(git, root)
+                        .map_err(|e| CoreError::Internal(e.to_string()))?;
+                    mgr.create(&s_short, &wt_id)
+                        .map_err(|e| CoreError::Internal(e.to_string()))
+                })
+                .await
+                .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?
+                .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?;
+
+                let wt_record = WorktreeRecord {
+                    id: info.id.clone(),
+                    session_id: session_id.clone(),
+                    path: info.path.to_string_lossy().into_owned(),
+                    branch: info.branch,
+                    base_oid: info.base_oid,
+                    status: WorktreeStatus::Active,
+                    created_at: now_unix_secs(),
+                };
+                let store_wt = Arc::clone(&self.deps.store);
+                tokio::task::spawn_blocking(move || store_wt.insert_worktree(&wt_record))
+                    .await
+                    .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?
+                    .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?;
+
+                (info.path, Some(info.id))
+            }
+        };
+
+        let store_link = Arc::clone(&self.deps.store);
+        let tid = task.id.clone();
+        let sid_link = session_id.clone();
+        let wt_link = worktree_id.clone();
+        tokio::task::spawn_blocking(move || {
+            store_link.update_task_session_and_worktree(&tid, &sid_link, wt_link.as_deref())
+        })
+        .await
+        .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?
+        .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?;
+
+        // Persist the initial user message so handoffs have full context.
+        let store_msg = Arc::clone(&self.deps.store);
+        let sid_msg = session_id.clone();
+        let prompt_msg = task.prompt.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            store_msg.append_event(
+                &sid_msg,
+                None,
+                &ServerEvent::UserMessage {
+                    content: prompt_msg,
+                },
+            )
+        })
+        .await;
+
+        let available = self.deps.backends.kinds();
+        let mut current_backend = initial_backend;
+        let mut tried: HashSet<BackendKind> = HashSet::new();
+        let mut current_prompt = task.prompt.clone();
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(TaskOutcomeError::Cancelled);
+            }
+            tried.insert(current_backend);
+
+            let Some(backend) = self.deps.backends.get(current_backend) else {
+                return Err(TaskOutcomeError::Failed(format!(
+                    "backend '{}' is not registered",
+                    current_backend.as_str()
+                )));
+            };
+
+            let agent_id = format!("queue-{}", &Uuid::new_v4().simple().to_string()[..10]);
+            let cap = AgentCapability {
+                agent_id: agent_id.clone(),
+                session_id: session_id.clone(),
+                workspace_root: PathBuf::from(&task.workspace_root),
+                worktree_path: worktree_id.as_ref().map(|_| work_dir.clone()),
+                autonomy_mode: task.autonomy_mode,
+                depth: 0,
+                max_depth: DEFAULT_MAX_DELEGATION_DEPTH,
+                enabled_plugins: HashSet::new(),
+            };
+            let token = self.deps.capabilities.issue(cap);
+            struct TokenGuard(Arc<CapabilityRegistry>, String);
+            impl Drop for TokenGuard {
+                fn drop(&mut self) {
+                    self.0.revoke(&self.1);
+                }
+            }
+            let _token_guard = TokenGuard(Arc::clone(&self.deps.capabilities), agent_id);
+
+            let sandbox_policy = build_queue_sandbox_policy(
+                &self.deps.sandbox,
+                &work_dir,
+                &self.deps.state_dir,
+                &task.id,
+            );
+            let bridge_endpoint =
+                self.deps
+                    .bridge_url
+                    .get()
+                    .cloned()
+                    .map(|url| BridgeEndpointConfig {
+                        url,
+                        bearer_token: token.as_str().to_string(),
+                    });
+
+            let turn_req = BackendTurnRequest {
+                session_id: session_id.clone(),
+                workspace_root: work_dir.clone(),
+                prompt: current_prompt.clone(),
+                external_session_id: None,
+                model: task.model.clone(),
+                effort: None,
+                project_config_trusted: false,
+                after_tool: None,
+                sandbox_policy: Some(sandbox_policy),
+                protected_globs: Vec::new(),
+                turn_seq: 1,
+                allow_auto_compact: false,
+                external_tools: None,
+                attachments: Vec::new(),
+                bridge_endpoint,
+            };
+
+            let on_permission = self.build_permission_callback(
+                session_id.clone(),
+                current_backend.as_str().to_string(),
+                task.autonomy_mode,
+                work_dir.clone(),
+                cancel.clone(),
+            );
+
+            let (ev_tx, mut ev_rx) = mpsc::channel::<BackendEvent>(128);
+            let rate_limited = Arc::new(AtomicBool::new(false));
+            let rl_flag = Arc::clone(&rate_limited);
+            let rl_tracker = Arc::clone(&self.deps.rate_limits);
+            let rl_backend = current_backend;
+            let store_ev = Arc::clone(&self.deps.store);
+            let write_lock = Arc::clone(&self.deps.write_lock);
+            let tx_ev = self.deps.tx.clone();
+            let sid_ev = session_id.clone();
+
+            let forward = tokio::spawn(async move {
+                while let Some(ev) = ev_rx.recv().await {
+                    match ev {
+                        BackendEvent::RateLimitHit {
+                            reset_at_unix,
+                            message,
+                        } => {
+                            rl_flag.store(true, Ordering::SeqCst);
+                            rl_tracker.record_rate_limit(
+                                rl_backend,
+                                reset_at_unix,
+                                now_unix_secs(),
+                            );
+                            emit_session_event(
+                                &store_ev,
+                                &write_lock,
+                                &tx_ev,
+                                &sid_ev,
+                                ServerEvent::RateLimitHit {
+                                    backend: rl_backend,
+                                    reset_at_unix,
+                                    message: redact_secrets(&message),
+                                },
+                            )
+                            .await;
+                        }
+                        BackendEvent::TokenDelta(text) => {
+                            emit_session_event(
+                                &store_ev,
+                                &write_lock,
+                                &tx_ev,
+                                &sid_ev,
+                                ServerEvent::TokenDelta { text },
+                            )
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let run_res = backend
+                .run_turn(turn_req, ev_tx, on_permission, None, cancel.clone())
+                .await;
+            let _ = forward.await;
+
+            if cancel.is_cancelled() || matches!(run_res, Err(zeal_agents::AgentError::Cancelled)) {
+                return Err(TaskOutcomeError::Cancelled);
+            }
+
+            if rate_limited.load(Ordering::SeqCst) && task.backend.is_none() {
+                let remaining: Vec<BackendKind> = available
+                    .iter()
+                    .copied()
+                    .filter(|b| !tried.contains(b))
+                    .collect();
+                if let Ok(next_backend) =
+                    self.deps
+                        .rate_limits
+                        .resolve_available(None, &remaining, now_unix_secs())
+                {
+                    let store_ho = Arc::clone(&self.deps.store);
+                    let sid_ho = session_id.clone();
+                    let wd_ho = work_dir.clone();
+                    let git_ho = self.deps.git_binary.clone();
+                    let from_b = current_backend;
+                    let summary_md = tokio::task::spawn_blocking(move || {
+                        let Ok(session) = store_ho.get_session(&sid_ho) else {
+                            return String::new();
+                        };
+                        let events = store_ho.events_since(&sid_ho, 0).unwrap_or_default();
+                        let stat = find_git(git_ho.as_deref(), &wd_ho)
+                            .ok()
+                            .and_then(|git| zeal_workspace::diff_stat(&git, &wd_ho).ok());
+                        let summary = build_handoff_bundle(
+                            &session,
+                            &events,
+                            stat.as_deref(),
+                            "rate limit fallback",
+                        );
+                        let record = HandoffRecord {
+                            id: format!("ho-{}", &Uuid::new_v4().simple().to_string()[..10]),
+                            session_id: sid_ho.clone(),
+                            from_backend: from_b,
+                            to_backend: next_backend,
+                            reason: "rate limit fallback".to_string(),
+                            summary_md: summary.clone(),
+                            created_at: now_unix_secs(),
+                        };
+                        let _ = store_ho.switch_backend(&record, None, None);
+                        summary
+                    })
+                    .await
+                    .unwrap_or_default();
+
+                    current_backend = next_backend;
+                    if let Some(r) = self.state.lock().await.running.get_mut(&task.id) {
+                        r.backend = next_backend;
+                    }
+                    current_prompt = format!(
+                        "<handoff>\n{}\n</handoff>\n\n{}",
+                        summary_md.replace("</handoff>", "< /handoff>"),
+                        task.prompt
+                    );
+                    continue;
+                }
+            }
+
+            return match run_res {
+                Ok(()) => Ok(()),
+                Err(err) => Err(TaskOutcomeError::Failed(err.to_string())),
+            };
+        }
+    }
+
+    fn build_permission_callback(
+        self: &Arc<Self>,
+        session_id: String,
+        backend_name: String,
+        autonomy_mode: AutonomyMode,
+        work_dir: PathBuf,
+        cancel: CancellationToken,
+    ) -> PermissionCallback {
+        let scheduler = Arc::clone(self);
+        Arc::new(move |query: BackendPermissionQuery| {
+            let scheduler = Arc::clone(&scheduler);
+            let session_id = session_id.clone();
+            let backend_name = backend_name.clone();
+            let work_dir = work_dir.clone();
+            let cancel = cancel.clone();
+            Box::pin(async move {
+                let (action, target_paths, command) =
+                    classify_queue_tool(&query.tool_name, &query.input);
+                let req = ToolPermissionRequest {
+                    session_id: session_id.clone(),
+                    agent_id: None,
+                    backend: backend_name,
+                    tool_name: query.tool_name.clone(),
+                    action,
+                    target_paths,
+                    command,
+                    raw_args_json: query.input.to_string(),
+                };
+                match scheduler
+                    .deps
+                    .broker
+                    .evaluate(autonomy_mode, &work_dir, &req)
+                {
+                    BrokerVerdict::Allow { .. } => BackendPermissionReply::Allow {
+                        updated_input: Some(query.input),
+                    },
+                    BrokerVerdict::Deny { reason, .. } => {
+                        BackendPermissionReply::Deny { message: reason }
+                    }
+                    BrokerVerdict::Ask {
+                        summary, detail, ..
+                    } => {
+                        let request_id = Uuid::new_v4().to_string();
+                        let (resp_tx, resp_rx) = oneshot::channel();
+                        {
+                            let mut map = scheduler.deps.pending_permissions.lock().await;
+                            map.insert(
+                                request_id.clone(),
+                                PendingPermission {
+                                    session_id: session_id.clone(),
+                                    tool_name: query.tool_name.clone(),
+                                    action,
+                                    responder: resp_tx,
+                                },
+                            );
+                        }
+                        emit_session_event(
+                            &scheduler.deps.store,
+                            &scheduler.deps.write_lock,
+                            &scheduler.deps.tx,
+                            &session_id,
+                            ServerEvent::PermissionRequested {
+                                request_id: request_id.clone(),
+                                session_id: session_id.clone(),
+                                tool_name: query.tool_name,
+                                summary: summary.clone(),
+                                detail: redact_secrets(&detail),
+                            },
+                        )
+                        .await;
+
+                        // Park task and release its concurrency slot so other queued tasks run!
+                        scheduler
+                            .on_permission_requested(&session_id, &summary)
+                            .await;
+
+                        let (decision, reason, decided_by) = tokio::select! {
+                            () = cancel.cancelled() => {
+                                scheduler.deps.pending_permissions.lock().await.remove(&request_id);
+                                (PermissionDecision::Deny, Some("task cancelled".to_string()), "cancelled")
+                            }
+                            res = resp_rx => match res {
+                                Ok((d, r, who)) => (d, r, who),
+                                Err(_) => (PermissionDecision::Deny, Some("permission channel closed".to_string()), "cancelled"),
+                            }
+                        };
+
+                        emit_session_event(
+                            &scheduler.deps.store,
+                            &scheduler.deps.write_lock,
+                            &scheduler.deps.tx,
+                            &session_id,
+                            ServerEvent::PermissionResolved {
+                                request_id,
+                                decision,
+                                decided_by: decided_by.to_string(),
+                            },
+                        )
+                        .await;
+
+                        if !cancel.is_cancelled() {
+                            scheduler.on_permission_resolved(&session_id).await;
+                        }
+
+                        match decision {
+                            PermissionDecision::AllowOnce | PermissionDecision::AllowSession => {
+                                BackendPermissionReply::Allow {
+                                    updated_input: Some(query.input),
+                                }
+                            }
+                            PermissionDecision::Deny => BackendPermissionReply::Deny {
+                                message: reason.unwrap_or_else(|| "denied by user".to_string()),
+                            },
+                        }
+                    }
+                }
+            })
+        })
+    }
+}
+
+enum TaskOutcomeError {
+    Cancelled,
+    Failed(String),
+}
+
+async fn emit_session_event(
+    store: &Arc<EventStore>,
+    write_lock: &Mutex<()>,
+    tx: &broadcast::Sender<EventEnvelope>,
+    session_id: &str,
+    event: ServerEvent,
+) {
+    let _guard = write_lock.lock().await;
+    let store_c = Arc::clone(store);
+    let sid = session_id.to_string();
+    if let Ok(Ok(env)) =
+        tokio::task::spawn_blocking(move || store_c.append_event(&sid, None, &event)).await
+    {
+        let _ = tx.send(env);
+    }
+}
+
+fn build_queue_sandbox_policy(
+    settings: &SandboxSettings,
+    work_dir: &Path,
+    state_dir: &Path,
+    task_id: &str,
+) -> SandboxPolicy {
+    // D20: Unattended background tasks ALWAYS run with a non-Off SandboxPolicy.
+    let mode = if settings.mode == SandboxMode::Off
+        || (settings.mode == SandboxMode::ReadOnly
+            && !zeal_sandbox::SandboxRunner::capabilities().fs_write_isolation)
+    {
+        SandboxMode::WorkspaceWrite
+    } else {
+        settings.mode
+    };
+    let mut denied_read_paths = vec![state_dir.to_path_buf()];
+    if let Some(home) = dirs::home_dir() {
+        for rel in [".ssh", ".aws", ".gnupg"] {
+            denied_read_paths.push(home.join(rel));
+        }
+    }
+    SandboxPolicy {
+        mode,
+        workspace_root: work_dir.to_path_buf(),
+        temp_dir: state_dir.join("sandbox-tmp").join(task_id),
+        extra_writable_roots: settings.extra_writable_roots.clone(),
+        denied_read_paths,
+        allow_network: settings.allow_network,
+        max_memory_bytes: settings
+            .max_memory_mb
+            .map(|mb| mb.saturating_mul(1024 * 1024)),
+        max_processes: settings.max_processes,
+    }
+}
+
+fn classify_queue_tool(
+    tool_name: &str,
+    input: &serde_json::Value,
+) -> (ToolActionKind, Vec<PathBuf>, Option<String>) {
+    let lower = tool_name.to_ascii_lowercase();
+    let mut paths = Vec::new();
+    for key in ["path", "file_path", "filePath", "target_path"] {
+        if let Some(p) = input.get(key).and_then(serde_json::Value::as_str) {
+            paths.push(PathBuf::from(p));
+        }
+    }
+    let action = if lower.contains("read") || lower == "list_files" {
+        ToolActionKind::Read
+    } else if lower.contains("search") || lower == "grep" || lower == "glob" {
+        ToolActionKind::Search
+    } else if lower.contains("write") || lower.contains("edit") || lower.contains("patch") {
+        ToolActionKind::Edit
+    } else if lower.contains("bash") || lower.contains("shell") || lower.contains("exec") {
+        ToolActionKind::Shell
+    } else {
+        ToolActionKind::External
+    };
+    let command = input
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    (action, paths, command)
+}
+
+fn short_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(12)
+        .collect();
+    if cleaned.is_empty() {
+        "q".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn one_line_short(raw: &str) -> String {
+    let first = raw.lines().next().unwrap_or(raw).trim();
+    first.chars().take(60).collect()
+}

@@ -18,6 +18,7 @@ pub mod orchestrator;
 pub mod paths;
 pub mod permissions;
 pub mod pins;
+pub mod queue;
 pub mod routing;
 pub mod side_chat;
 pub mod store;
@@ -35,7 +36,7 @@ pub use bridge::{
 pub use config::{
     AcpAgentEntry, AcpSettings, CheckpointConfig, CodexSettings, ContextConfig, DaemonConfig,
     LlmConfig, LoggingConfig, LspConfig, LspServerConfig, McpConfig, MemoryConfig,
-    PermissionsConfig, PluginSettings, RepoMapConfig, RoutingConfig, SandboxSettings,
+    PermissionsConfig, PluginSettings, QueueConfig, RepoMapConfig, RoutingConfig, SandboxSettings,
     SideChatConfig, ZealConfig,
 };
 pub use engine::{BackendRegistry, CommandOutcome, CoreEngine};
@@ -49,6 +50,7 @@ pub use permissions::{
     BrokerVerdict, PermissionBroker, PolicyOverlay, ToolActionKind, ToolPermissionRequest,
     canonicalize_with_ancestors, redact_secrets,
 };
+pub use queue::{NoopNotifier, Notifier, OsNotifier, TaskQueueScheduler};
 pub use routing::{RateLimitTracker, TRACKED_PROVIDERS};
 pub use store::{
     CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,

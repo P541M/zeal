@@ -21,6 +21,7 @@ use crate::permissions::{
     BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest, redact_secrets,
 };
 use crate::pins;
+use crate::queue::{EnqueueTaskRequest, NoopNotifier, Notifier, QueueDeps, TaskQueueScheduler};
 use crate::routing::{RateLimitTracker, TRACKED_PROVIDERS};
 use crate::side_chat::promoted_blocks;
 use crate::store::{
@@ -144,6 +145,12 @@ impl BackendRegistry {
     #[must_use]
     pub fn get(&self, kind: BackendKind) -> Option<Arc<dyn AgentBackend>> {
         self.backends.get(&kind).cloned()
+    }
+
+    /// Returns all registered [`BackendKind`] keys.
+    #[must_use]
+    pub fn kinds(&self) -> Vec<BackendKind> {
+        self.backends.keys().copied().collect()
     }
 }
 
@@ -864,11 +871,11 @@ struct SessionTurnState {
     busy: Arc<()>,
 }
 
-struct PendingPermission {
-    session_id: String,
-    tool_name: String,
-    action: ToolActionKind,
-    responder: oneshot::Sender<(PermissionDecision, Option<String>, &'static str)>,
+pub(crate) struct PendingPermission {
+    pub(crate) session_id: String,
+    pub(crate) tool_name: String,
+    pub(crate) action: ToolActionKind,
+    pub(crate) responder: oneshot::Sender<(PermissionDecision, Option<String>, &'static str)>,
 }
 
 /// Ensures that if `evaluate_and_await_permission` is dropped early (e.g., by
@@ -981,6 +988,7 @@ pub struct CoreEngine {
     bridge: Arc<Mutex<Option<InternalMcpBridge>>>,
     bridge_url: Arc<tokio::sync::OnceCell<String>>,
     bridge_cancel: CancellationToken,
+    queue: Arc<TaskQueueScheduler>,
 }
 
 impl CoreEngine {
@@ -1036,6 +1044,9 @@ impl CoreEngine {
         let lsp_config = Arc::new(config.lsp.clone());
         let backends = Arc::new(backends);
         let capabilities = Arc::new(CapabilityRegistry::new());
+        let pending_permissions = Arc::new(Mutex::new(HashMap::new()));
+        let write_lock = Arc::new(Mutex::new(()));
+        let bridge_url = Arc::new(tokio::sync::OnceCell::new());
         let orchestrator = Arc::new(
             Orchestrator::new(
                 Arc::clone(&store),
@@ -1048,9 +1059,28 @@ impl CoreEngine {
             )
             .with_broker(Arc::clone(&broker)),
         );
+        let queue = Arc::new(TaskQueueScheduler::new(
+            config.queue.clone(),
+            QueueDeps {
+                store: Arc::clone(&store),
+                write_lock: Arc::clone(&write_lock),
+                tx: tx.clone(),
+                backends: Arc::clone(&backends),
+                broker: Arc::clone(&broker),
+                pending_permissions: Arc::clone(&pending_permissions),
+                rate_limits: Arc::clone(&rate_limits),
+                capabilities: Arc::clone(&capabilities),
+                bridge_url: Arc::clone(&bridge_url),
+                state_dir: state_dir.clone(),
+                sandbox: config.sandbox.clone(),
+                git_binary: config.checkpoints.git_binary.clone(),
+                default_backend,
+            },
+            Arc::new(NoopNotifier),
+        ));
         Self {
             store,
-            write_lock: Arc::new(Mutex::new(())),
+            write_lock,
             enqueue_lock: Arc::new(Mutex::new(())),
             tx,
             config,
@@ -1069,13 +1099,14 @@ impl CoreEngine {
             child_pid_hook: Arc::new(std::sync::Mutex::new(None)),
             child_pid_exit_hook: Arc::new(std::sync::Mutex::new(None)),
             session_turns: Arc::new(Mutex::new(HashMap::new())),
-            pending_permissions: Arc::new(Mutex::new(HashMap::new())),
+            pending_permissions,
             rate_limits,
             capabilities,
             orchestrator,
             bridge: Arc::new(Mutex::new(None)),
-            bridge_url: Arc::new(tokio::sync::OnceCell::new()),
+            bridge_url,
             bridge_cancel: CancellationToken::new(),
+            queue,
         }
     }
 
@@ -1179,9 +1210,22 @@ impl CoreEngine {
         )
     }
 
-    /// Cancels side questions, stops the Internal MCP Bridge, and stops all MCP servers.
+    /// Installs a custom desktop notification sink for background task queue events.
+    #[must_use]
+    pub fn with_notifier(self, notifier: Arc<dyn Notifier>) -> Self {
+        self.queue.set_notifier(notifier);
+        self
+    }
+
+    /// Lists all tasks in the persistent background task queue.
+    pub async fn list_tasks(&self) -> Result<Vec<zeal_protocol::TaskSummary>, CoreError> {
+        self.queue.list().await
+    }
+
+    /// Cancels side questions, background tasks, the Internal MCP Bridge, and all MCP servers.
     /// Call this before the process ends.
     pub async fn shutdown(&self) {
+        self.queue.shutdown().await;
         self.bridge_cancel.cancel();
         if let Some(bridge) = self.bridge.lock().await.take() {
             bridge.shutdown();
@@ -2333,10 +2377,58 @@ impl CoreEngine {
                     .await
             }
 
-            ClientCommand::EnqueueTask { .. }
-            | ClientCommand::ListTasks
-            | ClientCommand::CancelTask { .. }
-            | ClientCommand::RequestCrossReview { .. }
+            ClientCommand::EnqueueTask {
+                workspace_root,
+                prompt,
+                backend,
+                model,
+                acp_agent,
+                isolation,
+                autonomy_mode,
+                verification_gate,
+            } => {
+                if matches!(
+                    backend,
+                    Some(BackendKind::Claude | BackendKind::Codex | BackendKind::Acp)
+                ) || backend.is_none()
+                {
+                    let _ = self.ensure_bridge().await;
+                }
+                let _task = self
+                    .queue
+                    .enqueue(EnqueueTaskRequest {
+                        workspace_root,
+                        prompt,
+                        backend,
+                        model,
+                        acp_agent,
+                        isolation,
+                        autonomy_mode,
+                        verification_gate,
+                    })
+                    .await?;
+                let tasks = self.queue.list().await?;
+                Ok(CommandOutcome::Direct(ServerEvent::TaskQueueUpdated {
+                    tasks,
+                }))
+            }
+
+            ClientCommand::ListTasks => {
+                let tasks = self.queue.list().await?;
+                Ok(CommandOutcome::Direct(ServerEvent::TaskQueueUpdated {
+                    tasks,
+                }))
+            }
+
+            ClientCommand::CancelTask { task_id } => {
+                let _ = self.queue.cancel(&task_id).await?;
+                let tasks = self.queue.list().await?;
+                Ok(CommandOutcome::Direct(ServerEvent::TaskQueueUpdated {
+                    tasks,
+                }))
+            }
+
+            ClientCommand::RequestCrossReview { .. }
             | ClientCommand::AddressReviewFindings { .. } => Ok(CommandOutcome::Rejected {
                 reason: "not yet implemented".to_string(),
             }),
