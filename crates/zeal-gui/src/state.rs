@@ -967,7 +967,11 @@ impl GuiState {
             | ServerEvent::ExtensionList { .. }
             | ServerEvent::SubagentUpdated { .. }
             | ServerEvent::TaskQueueUpdated { .. }
-            | ServerEvent::CrossReviewCompleted { .. } => {}
+            | ServerEvent::CrossReviewCompleted { .. }
+            | ServerEvent::WorkspaceFileList { .. }
+            | ServerEvent::WorkspaceFileContent { .. }
+            | ServerEvent::TerminalOutput { .. }
+            | ServerEvent::TerminalExited { .. } => {}
         }
     }
 

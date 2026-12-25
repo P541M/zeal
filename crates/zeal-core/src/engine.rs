@@ -2575,6 +2575,17 @@ impl CoreEngine {
                     is_git_repo,
                 }))
             }
+
+            ClientCommand::ListWorkspaceFiles { .. }
+            | ClientCommand::ReadWorkspaceFile { .. }
+            | ClientCommand::StartTerminal { .. }
+            | ClientCommand::RunTerminalInput { .. }
+            | ClientCommand::ResizeTerminal { .. }
+            | ClientCommand::CloseTerminal { .. } => Ok(CommandOutcome::Rejected {
+                reason:
+                    "workspace file viewer and interactive terminal commands are not available yet"
+                        .to_string(),
+            }),
         }
     }
 

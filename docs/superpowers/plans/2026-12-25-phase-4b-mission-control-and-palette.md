@@ -55,25 +55,25 @@
     - `TerminalOutput { session_id: String, data: String }`
     - `TerminalExited { session_id: String, exit_code: Option<i32> }`
 
-- [ ] **Step 1: Write failing protocol v11 roundtrip & privilege tests**
+- [x] **Step 1: Write failing protocol v11 roundtrip & privilege tests**
 
 In `crates/zeal-protocol/tests/protocol_roundtrip.rs`, add `roundtrip_phase_4b_files_and_terminal_types` and assert `StartTerminal`, `RunTerminalInput`, `ResizeTerminal`, `CloseTerminal` are privileged while `ListWorkspaceFiles` / `ReadWorkspaceFile` are non-privileged.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-protocol`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement protocol v11 types and update workspace match sites**
+- [x] **Step 3: Implement protocol v11 types and update workspace match sites**
 
 Update `crates/zeal-protocol/src/lib.rs` and exhaustive match arms across `zeal-core`, `zeal-daemon`, `zeal-tui`, and `zeal-gui`.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-protocol crates/zeal-core crates/zeal-daemon crates/zeal-tui crates/zeal-gui

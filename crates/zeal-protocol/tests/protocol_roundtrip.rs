@@ -7,8 +7,9 @@ use zeal_protocol::{
     MemoryScope, MentionSuggestion, MentionSuggestionKind, PROTOCOL_VERSION, PermissionDecision,
     PermissionScope, PinSource, PinnedItem, PluginInfo, ProjectConfigFile, ProtocolError,
     ReviewFinding, ReviewSeverity, ServerEvent, SessionSearchMatch, SessionSummary, SkillInfo,
-    SkillState, SubagentSummary, TaskIsolation, TaskStatus, TaskSummary, UsageRow, WorkspaceRef,
-    WorkspaceTrustState, WorktreeStatus, WorktreeSummary, read_frame, write_frame,
+    SkillState, SubagentSummary, TaskIsolation, TaskStatus, TaskSummary, UsageRow,
+    WorkspaceFileEntry, WorkspaceRef, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
+    read_frame, write_frame,
 };
 
 #[tokio::test]
@@ -66,7 +67,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 10);
+    assert_eq!(PROTOCOL_VERSION, 11);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -495,7 +496,7 @@ fn restricted_trust_states() {
 async fn roundtrip_phase_3a_acp_and_worktree_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 10);
+    assert_eq!(PROTOCOL_VERSION, 11);
     assert_eq!(BackendKind::Acp.as_str(), "acp");
 
     for mode in [CheckoutMode::Local, CheckoutMode::Worktree] {
@@ -667,7 +668,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 10);
+    assert_eq!(PROTOCOL_VERSION, 11);
     assert_eq!(SandboxMode::default(), SandboxMode::WorkspaceWrite);
 
     for mode in [
@@ -750,7 +751,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 async fn phase_2b2_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 10);
+    assert_eq!(PROTOCOL_VERSION, 11);
 
     let commands = [
         ClientCommand::CompactSession {
@@ -920,7 +921,7 @@ async fn phase_2b2_types_round_trip() {
 async fn phase_2b3_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 10);
+    assert_eq!(PROTOCOL_VERSION, 11);
 
     let commands = [
         ClientCommand::SendPrompt {
@@ -1072,7 +1073,7 @@ fn redaction_takes_linear_time_for_repeated_markers() {
 async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 10);
+    assert_eq!(PROTOCOL_VERSION, 11);
     assert_eq!(HookStage::PreMerge.as_str(), "pre_merge");
     assert_eq!(TaskIsolation::default(), TaskIsolation::Worktree);
 
@@ -1257,7 +1258,7 @@ async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
 async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 10);
+    assert_eq!(PROTOCOL_VERSION, 11);
 
     let kinds = [
         MentionSuggestionKind::File,
@@ -1355,4 +1356,160 @@ async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
         let decoded: Option<EventEnvelope> = read_frame(&mut client).await.unwrap();
         assert_eq!(decoded, Some(env));
     }
+}
+
+#[tokio::test]
+async fn roundtrip_phase_4b_files_and_terminal_types() {
+    let (mut client, mut server) = tokio::io::duplex(32 * 1024);
+
+    assert_eq!(PROTOCOL_VERSION, 11);
+
+    let entries = vec![
+        WorkspaceFileEntry {
+            path: "src".to_string(),
+            is_dir: true,
+            size_bytes: None,
+        },
+        WorkspaceFileEntry {
+            path: "src/lib.rs".to_string(),
+            is_dir: false,
+            size_bytes: Some(2048),
+        },
+    ];
+
+    let commands = [
+        (
+            ClientCommand::ListWorkspaceFiles {
+                session_id: "sess-4b".to_string(),
+                path: Some("src".to_string()),
+            },
+            false,
+        ),
+        (
+            ClientCommand::ReadWorkspaceFile {
+                session_id: "sess-4b".to_string(),
+                path: "src/lib.rs".to_string(),
+                start_line: Some(10),
+                end_line: Some(40),
+            },
+            false,
+        ),
+        (
+            ClientCommand::StartTerminal {
+                session_id: "sess-4b".to_string(),
+                cols: 120,
+                rows: 32,
+            },
+            true,
+        ),
+        (
+            ClientCommand::RunTerminalInput {
+                session_id: "sess-4b".to_string(),
+                data: "echo hello\n".to_string(),
+            },
+            true,
+        ),
+        (
+            ClientCommand::ResizeTerminal {
+                session_id: "sess-4b".to_string(),
+                cols: 80,
+                rows: 24,
+            },
+            true,
+        ),
+        (
+            ClientCommand::CloseTerminal {
+                session_id: "sess-4b".to_string(),
+            },
+            true,
+        ),
+    ];
+
+    for (cmd, expected_privileged) in &commands {
+        assert_eq!(
+            cmd.is_privileged(),
+            *expected_privileged,
+            "unexpected privilege for {cmd:?}"
+        );
+        write_frame(&mut client, cmd).await.unwrap();
+        let decoded: Option<ClientCommand> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded.as_ref(), Some(cmd));
+    }
+
+    // Verify #[serde(default)] on optional fields.
+    let list_json = r#"{"type":"list_workspace_files","session_id":"sess-4b"}"#;
+    let decoded_list: ClientCommand = serde_json::from_str(list_json).unwrap();
+    assert_eq!(
+        decoded_list,
+        ClientCommand::ListWorkspaceFiles {
+            session_id: "sess-4b".to_string(),
+            path: None,
+        }
+    );
+
+    let read_json = r#"{"type":"read_workspace_file","session_id":"sess-4b","path":"Cargo.toml"}"#;
+    let decoded_read: ClientCommand = serde_json::from_str(read_json).unwrap();
+    assert_eq!(
+        decoded_read,
+        ClientCommand::ReadWorkspaceFile {
+            session_id: "sess-4b".to_string(),
+            path: "Cargo.toml".to_string(),
+            start_line: None,
+            end_line: None,
+        }
+    );
+
+    let events = [
+        ServerEvent::WorkspaceFileList {
+            session_id: "sess-4b".to_string(),
+            path: Some("src".to_string()),
+            entries,
+        },
+        ServerEvent::WorkspaceFileContent {
+            session_id: "sess-4b".to_string(),
+            path: "src/lib.rs".to_string(),
+            start_line: 10,
+            total_lines: 120,
+            truncated: false,
+            content: "pub fn demo() {}\n".to_string(),
+        },
+        ServerEvent::TerminalOutput {
+            session_id: "sess-4b".to_string(),
+            data: "\x1b[32mOK\x1b[0m\r\n".to_string(),
+        },
+        ServerEvent::TerminalExited {
+            session_id: "sess-4b".to_string(),
+            exit_code: Some(0),
+        },
+        ServerEvent::TerminalExited {
+            session_id: "sess-4b".to_string(),
+            exit_code: None,
+        },
+    ];
+
+    for (idx, event) in events.into_iter().enumerate() {
+        let env = EventEnvelope {
+            session_id: "sess-4b".to_string(),
+            seq: idx as u64 + 1,
+            event,
+        };
+        write_frame(&mut server, &env).await.unwrap();
+        let decoded: Option<EventEnvelope> = read_frame(&mut client).await.unwrap();
+        assert_eq!(decoded, Some(env));
+    }
+}
+
+#[test]
+fn run_terminal_input_debug_redacts_data() {
+    let secret = "super-secret-sudo-password-987654";
+    let cmd = ClientCommand::RunTerminalInput {
+        session_id: "sess-4b".to_string(),
+        data: secret.to_string(),
+    };
+    let compact = format!("{cmd:?}");
+    let pretty = format!("{cmd:#?}");
+    assert!(compact.contains("<redacted>"), "compact debug: {compact}");
+    assert!(pretty.contains("<redacted>"), "pretty debug: {pretty}");
+    assert!(!compact.contains(secret), "compact debug leaked secret");
+    assert!(!pretty.contains(secret), "pretty debug leaked secret");
 }

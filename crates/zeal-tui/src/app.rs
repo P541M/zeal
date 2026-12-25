@@ -1115,7 +1115,11 @@ impl TuiApp {
             }
             ServerEvent::SessionSearchResults { .. }
             | ServerEvent::MentionSuggestions { .. }
-            | ServerEvent::WorkspaceInfo { .. } => {}
+            | ServerEvent::WorkspaceInfo { .. }
+            | ServerEvent::WorkspaceFileList { .. }
+            | ServerEvent::WorkspaceFileContent { .. }
+            | ServerEvent::TerminalOutput { .. }
+            | ServerEvent::TerminalExited { .. } => {}
         }
     }
 
