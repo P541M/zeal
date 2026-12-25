@@ -9,7 +9,7 @@ pub use redact::{StreamRedactor, redact_secrets};
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// Kind of client connecting to `zeal-daemon`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +206,7 @@ pub enum HookStage {
     PreTool,
     PostEdit,
     OnStop,
+    PreMerge,
 }
 
 impl HookStage {
@@ -216,8 +217,117 @@ impl HookStage {
             Self::PreTool => "pre_tool",
             Self::PostEdit => "post_edit",
             Self::OnStop => "on_stop",
+            Self::PreMerge => "pre_merge",
         }
     }
+}
+
+/// Checkout isolation mode for a queued background task.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskIsolation {
+    #[default]
+    Worktree,
+    Local,
+}
+
+/// Lifecycle status of a queued background task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Queued,
+    Running,
+    Parked,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl TaskStatus {
+    /// Returns the stable lowercase string identifier for this task status.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Parked => "parked",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Wire summary for a background task in the task queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSummary {
+    pub id: String,
+    pub workspace_root: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub backend: Option<BackendKind>,
+    #[serde(default)]
+    pub acp_agent: Option<String>,
+    pub isolation: TaskIsolation,
+    pub autonomy_mode: AutonomyMode,
+    pub status: TaskStatus,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub worktree_id: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    pub created_at: i64,
+    #[serde(default)]
+    pub finished_at: Option<i64>,
+}
+
+/// Wire summary for a delegated child subagent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentSummary {
+    pub agent_id: String,
+    #[serde(default)]
+    pub parent_agent_id: Option<String>,
+    pub session_id: String,
+    pub backend: BackendKind,
+    #[serde(default)]
+    pub worktree_id: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    pub autonomy_mode: AutonomyMode,
+    pub status: String,
+}
+
+/// Severity level of an inline cross-agent review finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewSeverity {
+    Info,
+    Warning,
+    Critical,
+}
+
+/// One inline review comment targeting a file (and optional line) in a diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewFinding {
+    pub file: String,
+    #[serde(default)]
+    pub line: Option<u32>,
+    pub severity: ReviewSeverity,
+    pub comment: String,
+}
+
+/// Persisted summary of a cross-agent diff review run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossReviewSummary {
+    pub id: String,
+    pub session_id: String,
+    pub worktree_id: String,
+    pub author_backend: BackendKind,
+    pub reviewer_backend: BackendKind,
+    pub status: String,
+    pub findings: Vec<ReviewFinding>,
+    pub created_at: i64,
 }
 
 /// Checkout isolation mode for a session.
@@ -642,6 +752,54 @@ pub enum ClientCommand {
         session_id: String,
         server: String,
     },
+    /// Spawns a delegated child subagent under the caller's session.
+    SpawnAgent {
+        session_id: String,
+        prompt: String,
+        backend: BackendKind,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        acp_agent: Option<String>,
+        #[serde(default)]
+        read_only: bool,
+    },
+    /// Enqueues an unattended background task in the persistent task queue.
+    EnqueueTask {
+        workspace_root: String,
+        prompt: String,
+        #[serde(default)]
+        backend: Option<BackendKind>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        acp_agent: Option<String>,
+        #[serde(default)]
+        isolation: TaskIsolation,
+        autonomy_mode: AutonomyMode,
+        #[serde(default)]
+        verification_gate: Option<String>,
+    },
+    /// Lists all tasks in the persistent background task queue.
+    ListTasks,
+    /// Cancels a queued, running, or parked background task.
+    CancelTask {
+        task_id: String,
+    },
+    /// Requests a read-only cross-agent diff review of a worktree.
+    RequestCrossReview {
+        session_id: String,
+        worktree_id: String,
+        #[serde(default)]
+        reviewer_backend: Option<BackendKind>,
+        #[serde(default)]
+        reviewer_model: Option<String>,
+    },
+    /// Dispatches findings from a cross-agent review back to the author session.
+    AddressReviewFindings {
+        session_id: String,
+        review_id: String,
+    },
 }
 
 impl ClientCommand {
@@ -672,6 +830,11 @@ impl ClientCommand {
                 | Self::SendSideChatMessage { .. }
                 | Self::PromoteSideChatToMain { .. }
                 | Self::RestartMcpServer { .. }
+                | Self::SpawnAgent { .. }
+                | Self::EnqueueTask { .. }
+                | Self::CancelTask { .. }
+                | Self::RequestCrossReview { .. }
+                | Self::AddressReviewFindings { .. }
         )
     }
 }
@@ -883,6 +1046,15 @@ pub enum ServerEvent {
         plugins: Vec<PluginInfo>,
         skills: Vec<SkillInfo>,
     },
+    SubagentUpdated {
+        agent: SubagentSummary,
+    },
+    TaskQueueUpdated {
+        tasks: Vec<TaskSummary>,
+    },
+    CrossReviewCompleted {
+        review: CrossReviewSummary,
+    },
 }
 
 #[cfg(test)]
@@ -891,7 +1063,7 @@ mod tests {
 
     #[test]
     fn protocol_version_is_nonzero() {
-        assert_eq!(PROTOCOL_VERSION, 8);
+        assert_eq!(PROTOCOL_VERSION, 9);
     }
 
     #[test]

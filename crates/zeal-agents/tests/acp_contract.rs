@@ -48,6 +48,7 @@ fn sample_req(ws: PathBuf, ext_id: Option<&str>) -> BackendTurnRequest {
         allow_auto_compact: true,
         external_tools: None,
         attachments: Vec::new(),
+        bridge_endpoint: None,
     }
 }
 
@@ -953,4 +954,92 @@ async fn one_time_approval_never_selects_a_permanent_option() {
         reply.pointer("/result/outcome"),
         Some(&json!({"outcome": "cancelled"}))
     );
+}
+
+#[tokio::test]
+async fn acp_injects_bridge_mcp_server_on_session_new_and_load() {
+    use zeal_agents::BridgeEndpointConfig;
+
+    for (ext_id, load_session, expected_method) in [
+        (None, false, "session/new"),
+        (Some("acp-prev"), true, "session/load"),
+    ] {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+        let (client_read, client_write) = tokio::io::split(client_io);
+
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let cap_clone = Arc::clone(&captured);
+
+        let mock = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_read);
+            // initialize
+            let _ = read_json_line(&mut reader).await;
+            let init_resp = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": { "loadSession": load_session }
+                }
+            });
+            server_write
+                .write_all(format!("{init_resp}\n").as_bytes())
+                .await
+                .expect("init resp");
+            // session/new or session/load
+            if let Some(msg) = read_json_line(&mut reader).await {
+                cap_clone.lock().expect("lock").push(msg);
+            }
+            server_write
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"acp-1\"}}\n")
+                .await
+                .expect("session resp");
+            // session/prompt
+            let _ = read_json_line(&mut reader).await;
+            server_write
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}\n",
+                )
+                .await
+                .expect("prompt resp");
+            let _ = server_write.shutdown().await;
+        });
+
+        let mut req = sample_req(PathBuf::from("C:\\repo"), ext_id);
+        req.bridge_endpoint = Some(BridgeEndpointConfig {
+            url: "http://127.0.0.1:46666/mcp".to_string(),
+            bearer_token: "acp-bridge-tok".to_string(),
+        });
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let on_perm: PermissionCallback = Arc::new(|_| {
+            Box::pin(async {
+                BackendPermissionReply::Deny {
+                    message: "unused".into(),
+                }
+            })
+        });
+        run_acp_protocol(
+            BufReader::new(client_read),
+            client_write,
+            req,
+            ev_tx,
+            on_perm,
+            Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("acp ok");
+        mock.await.expect("mock");
+
+        let sent = captured.lock().expect("lock");
+        let sess_msg = &sent[0];
+        assert_eq!(sess_msg["method"], expected_method);
+        let srv = &sess_msg["params"]["mcpServers"][0];
+        assert_eq!(srv["name"], "zeal");
+        assert_eq!(srv["type"], "http");
+        assert_eq!(srv["url"], "http://127.0.0.1:46666/mcp");
+        assert_eq!(srv["headers"][0]["name"], "Authorization");
+        assert_eq!(srv["headers"][0]["value"], "Bearer acp-bridge-tok");
+    }
 }

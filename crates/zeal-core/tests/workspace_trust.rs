@@ -120,7 +120,7 @@ fn invalid_config_is_restricted_and_cannot_be_trusted() {
         ),
         (
             "hooks.toml",
-            b"[[pre_merge]]\nname = \"x\"\ncommand = [\"a\"]".to_vec(),
+            b"[[unknown_stage]]\nname = \"x\"\ncommand = [\"a\"]".to_vec(),
         ),
     ];
     for (name, content) in cases {

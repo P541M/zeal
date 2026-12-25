@@ -171,6 +171,7 @@ impl Fixture {
             allow_auto_compact: true,
             external_tools: None,
             attachments: Vec::new(),
+            bridge_endpoint: None,
         }
     }
 }

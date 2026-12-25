@@ -14,6 +14,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 zeal-process.workspace = true
 zeal-protocol.workspace = true
 zeal-sandbox.workspace = true

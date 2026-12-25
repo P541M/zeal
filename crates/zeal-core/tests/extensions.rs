@@ -513,3 +513,116 @@ async fn withdrawing_trust_stops_only_project_servers() {
     assert_eq!(state("project-docs"), McpServerState::Stopped);
     shutdown(&ext).await;
 }
+
+#[tokio::test]
+async fn plugin_bridge_tools_respect_allowed_set_plan_mode_and_denylist() {
+    use zeal_core::PermissionBroker;
+    use zeal_protocol::AutonomyMode;
+
+    let server = FakeHttpServer::start(HttpBehavior::Custom {
+        tools: json!([
+            {
+                "name": "pull_request_read",
+                "description": "Read a PR",
+                "inputSchema": { "type": "object" },
+                "annotations": { "readOnlyHint": true }
+            },
+            {
+                "name": "issue_write",
+                "description": "Write an issue",
+                "inputSchema": { "type": "object" },
+                "annotations": { "readOnlyHint": false }
+            }
+        ]),
+        reply: "ok-read".to_string(),
+    })
+    .await;
+    let mut fx = Fixture::new();
+    fx.secrets
+        .set_named("github", &SecretString::new("token-123456".to_string()))
+        .expect("set");
+    fx.plugins.insert(
+        "github".to_string(),
+        Override {
+            enabled: true,
+            url: Some(server.url.clone()),
+            bearer_from: None,
+        },
+    );
+    let ext = fx.extensions();
+    let trust = fx.evaluate();
+    let cancel = CancellationToken::new();
+    let broker = PermissionBroker::new(fx.config.permissions.clone(), fx.dir.path().to_path_buf());
+
+    // Start plugin server by preparing a mention.
+    let _ = ext
+        .prepare_mention(&trust, "github", "pr/1", &github_vars(), &cancel)
+        .await
+        .expect("prepare");
+
+    // Empty allowed_plugins exposes no bridge tools.
+    assert!(
+        ext.plugin_bridge_tools(&fx.root, &HashSet::new())
+            .is_empty()
+    );
+
+    // Allowed plugin exposes zeal_plugin_github__* tools.
+    let allowed: HashSet<String> = ["github".to_string()].into_iter().collect();
+    let tools = ext.plugin_bridge_tools(&fx.root, &allowed);
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names.contains(&"zeal_plugin_github__pull_request_read"));
+    assert!(names.contains(&"zeal_plugin_github__issue_write"));
+
+    // Plan mode allows read-only tool, denies declared-write tool.
+    let ok = ext
+        .call_plugin_bridge_tool(
+            &trust,
+            &allowed,
+            "zeal_plugin_github__pull_request_read",
+            json!({}),
+            &broker,
+            AutonomyMode::Plan,
+            "sess-1",
+            "agent-1",
+            &cancel,
+        )
+        .await
+        .expect("read tool in Plan mode");
+    assert_eq!(ok["text"], "ok-read");
+
+    let denied_write = ext
+        .call_plugin_bridge_tool(
+            &trust,
+            &allowed,
+            "zeal_plugin_github__issue_write",
+            json!({}),
+            &broker,
+            AutonomyMode::Plan,
+            "sess-1",
+            "agent-1",
+            &cancel,
+        )
+        .await;
+    assert!(
+        denied_write.is_err(),
+        "declared_write plugin tool must be denied in Plan mode"
+    );
+
+    // Calling without github in allowed_plugins fails.
+    let denied_cap = ext
+        .call_plugin_bridge_tool(
+            &trust,
+            &HashSet::new(),
+            "zeal_plugin_github__pull_request_read",
+            json!({}),
+            &broker,
+            AutonomyMode::Plan,
+            "sess-1",
+            "agent-1",
+            &cancel,
+        )
+        .await;
+    assert!(denied_cap.is_err(), "unlisted plugin must be denied");
+
+    shutdown(&ext).await;
+}

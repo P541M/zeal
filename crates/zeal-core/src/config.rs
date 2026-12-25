@@ -404,6 +404,38 @@ pub struct SideChatConfig {
     pub model: Option<String>,
 }
 
+/// Background task queue scheduling configuration (`[queue]`, global config only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QueueConfig {
+    /// Maximum number of unattended tasks running simultaneously.
+    pub max_concurrent: usize,
+    /// Maximum number of unattended tasks running simultaneously on one backend.
+    pub max_per_backend: usize,
+    /// Emit native OS desktop notifications on `done`, `failed`, and `parked`.
+    pub notifications_enabled: bool,
+}
+
+impl Default for QueueConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent: 2,
+            max_per_backend: 1,
+            notifications_enabled: true,
+        }
+    }
+}
+
+/// Cross-agent diff review configuration (`[review]`, global config only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewConfig {
+    /// Preferred reviewer backend when `RequestCrossReview` omits an explicit choice.
+    pub default_reviewer: Option<BackendKind>,
+    /// Block `ApplyWorktreeHunks` unless a completed cross-review exists with no Critical findings.
+    pub require_pre_merge_review: bool,
+}
+
 /// Top-level Zeal configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -424,6 +456,8 @@ pub struct ZealConfig {
     pub mcp: McpConfig,
     pub plugins: BTreeMap<String, PluginSettings>,
     pub side_chat: SideChatConfig,
+    pub queue: QueueConfig,
+    pub review: ReviewConfig,
 }
 
 impl ZealConfig {

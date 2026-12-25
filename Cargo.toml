@@ -41,6 +41,7 @@ futures-util = "0.3"
 grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
+notify-rust = "4"
 keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
 portable-pty = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }

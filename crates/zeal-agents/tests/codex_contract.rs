@@ -27,6 +27,7 @@ fn sample_req(ext_id: Option<&str>) -> BackendTurnRequest {
         allow_auto_compact: true,
         external_tools: None,
         attachments: Vec::new(),
+        bridge_endpoint: None,
     }
 }
 
@@ -555,6 +556,7 @@ fn codex_isolates_untrusted_workspace_and_git_root_with_valid_toml_and_neutraliz
         allow_auto_compact: true,
         external_tools: None,
         attachments: Vec::new(),
+        bridge_endpoint: None,
     };
     let args = backend.build_args(&untrusted).expect("untrusted args");
     assert_eq!(args.first().map(String::as_str), Some("app-server"));
@@ -929,4 +931,88 @@ async fn codex_missing_token_fields_stay_unknown() {
             cost_micros: None,
         })
     );
+}
+
+#[tokio::test]
+async fn codex_injects_bridge_mcp_server_on_thread_start_and_resume() {
+    use zeal_agents::BridgeEndpointConfig;
+
+    for (ext_id, expected_method) in [(None, "thread/start"), (Some("thr-prev"), "thread/resume")] {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+        let (client_read, client_write) = tokio::io::split(client_io);
+
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let cap_clone = Arc::clone(&captured);
+
+        let mock = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_read);
+            // initialize
+            let _ = read_json_line(&mut reader).await;
+            server_write
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+                .await
+                .expect("init resp");
+            // initialized
+            let _ = read_json_line(&mut reader).await;
+            // thread/start or thread/resume
+            if let Some(msg) = read_json_line(&mut reader).await {
+                cap_clone.lock().expect("lock").push(msg);
+            }
+            server_write
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"thr-1\"}}}\n",
+                )
+                .await
+                .expect("thread resp");
+            // turn/start
+            let _ = read_json_line(&mut reader).await;
+            server_write
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr-1\",\"turnId\":\"t1\"}}\n",
+                )
+                .await
+                .expect("done");
+            let _ = server_write.shutdown().await;
+        });
+
+        let mut req = sample_req(ext_id);
+        req.bridge_endpoint = Some(BridgeEndpointConfig {
+            url: "http://127.0.0.1:45555/mcp".to_string(),
+            bearer_token: "codex-bridge-tok".to_string(),
+        });
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let on_perm: PermissionCallback = Arc::new(|_| {
+            Box::pin(async {
+                BackendPermissionReply::Deny {
+                    message: "unused".into(),
+                }
+            })
+        });
+        run_jsonrpc_protocol(
+            BufReader::new(client_read),
+            client_write,
+            req,
+            ev_tx,
+            on_perm,
+            Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("protocol ok");
+        mock.await.expect("mock");
+
+        let sent = captured.lock().expect("lock");
+        let thread_msg = &sent[0];
+        assert_eq!(thread_msg["method"], expected_method);
+        assert_eq!(thread_msg["params"]["mcpServers"]["zeal"]["type"], "http");
+        assert_eq!(
+            thread_msg["params"]["mcpServers"]["zeal"]["url"],
+            "http://127.0.0.1:45555/mcp"
+        );
+        assert_eq!(
+            thread_msg["params"]["mcpServers"]["zeal"]["headers"]["Authorization"],
+            "Bearer codex-bridge-tok"
+        );
+    }
 }

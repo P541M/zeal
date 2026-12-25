@@ -9,15 +9,16 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use zeal_protocol::{
-    AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, EventEnvelope,
-    PermissionDecision, ServerEvent, SessionSummary, WorktreeStatus, WorktreeSummary,
+    AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, CrossReviewSummary,
+    EventEnvelope, PermissionDecision, ReviewFinding, ServerEvent, SessionSummary, TaskIsolation,
+    TaskStatus, TaskSummary, WorktreeStatus, WorktreeSummary,
 };
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
 /// Databases written before Phase 2A report version 0; Phase 2A reports version 1;
 /// Phase 3A reports version 2; Phase 2B-2 reports version 3;
-/// Phase 3B reports version 4.
-const SCHEMA_VERSION: i64 = 4;
+/// Phase 3B reports version 4; Phase 3C reports version 5.
+const SCHEMA_VERSION: i64 = 5;
 
 /// Persisted metadata for a Zeal session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +53,98 @@ impl SessionRecord {
             active_backend: self.active_backend,
             model: self.model.clone(),
             acp_agent: self.acp_agent.clone(),
+            created_at: self.created_at,
+        }
+    }
+}
+
+/// Persisted metadata for a delegated child subagent (§11.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRecord {
+    pub id: String,
+    pub session_id: String,
+    pub parent_agent_id: Option<String>,
+    pub backend: BackendKind,
+    pub external_session_id: Option<String>,
+    pub worktree_id: Option<String>,
+    pub worktree_path: Option<String>,
+    pub branch_name: Option<String>,
+    pub autonomy_mode: AutonomyMode,
+    pub status: String,
+    pub rate_limited_until: Option<i64>,
+    pub created_at: i64,
+}
+
+/// Persisted background queue task record (§11.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRecord {
+    pub id: String,
+    pub workspace_id: String,
+    pub workspace_root: String,
+    pub prompt: String,
+    pub backend: Option<BackendKind>,
+    pub model: Option<String>,
+    pub acp_agent: Option<String>,
+    pub isolation: TaskIsolation,
+    pub autonomy_mode: AutonomyMode,
+    pub verification_gate: Option<String>,
+    pub status: TaskStatus,
+    pub session_id: Option<String>,
+    pub worktree_id: Option<String>,
+    pub error: Option<String>,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
+}
+
+impl TaskRecord {
+    /// Converts this record into a wire [`TaskSummary`].
+    #[must_use]
+    pub fn to_summary(&self) -> TaskSummary {
+        TaskSummary {
+            id: self.id.clone(),
+            workspace_root: self.workspace_root.clone(),
+            prompt: self.prompt.clone(),
+            backend: self.backend,
+            acp_agent: self.acp_agent.clone(),
+            isolation: self.isolation,
+            autonomy_mode: self.autonomy_mode,
+            status: self.status,
+            session_id: self.session_id.clone(),
+            worktree_id: self.worktree_id.clone(),
+            error: self.error.clone(),
+            created_at: self.created_at,
+            finished_at: self.finished_at,
+        }
+    }
+}
+
+/// Persisted cross-agent diff review record (§11.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrossReviewRecord {
+    pub id: String,
+    pub session_id: String,
+    pub worktree_id: String,
+    pub author_agent_id: Option<String>,
+    pub author_backend: BackendKind,
+    pub reviewer_backend: BackendKind,
+    pub diff_ref: String,
+    pub findings: Vec<ReviewFinding>,
+    pub status: String,
+    pub created_at: i64,
+}
+
+impl CrossReviewRecord {
+    /// Converts this record into a wire [`CrossReviewSummary`].
+    #[must_use]
+    pub fn to_summary(&self) -> CrossReviewSummary {
+        CrossReviewSummary {
+            id: self.id.clone(),
+            session_id: self.session_id.clone(),
+            worktree_id: self.worktree_id.clone(),
+            author_backend: self.author_backend,
+            reviewer_backend: self.reviewer_backend,
+            status: self.status.clone(),
+            findings: self.findings.clone(),
             created_at: self.created_at,
         }
     }
@@ -333,7 +426,59 @@ impl EventStore {
                 created_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_usage_ledger_created
-                ON usage_ledger(created_at);",
+                ON usage_ledger(created_at);
+
+            CREATE TABLE IF NOT EXISTS agents (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id),
+                parent_agent_id TEXT,
+                backend_type TEXT NOT NULL,
+                external_session_id TEXT,
+                worktree_id TEXT,
+                worktree_path TEXT,
+                branch_name TEXT,
+                autonomy_mode TEXT NOT NULL,
+                status TEXT NOT NULL,
+                rate_limited_until INTEGER,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_agents_session
+                ON agents(session_id, created_at);
+
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+                prompt TEXT NOT NULL,
+                backend TEXT,
+                model TEXT,
+                acp_agent TEXT,
+                isolation TEXT NOT NULL,
+                autonomy_mode TEXT NOT NULL,
+                verification_gate TEXT,
+                status TEXT NOT NULL,
+                session_id TEXT,
+                worktree_id TEXT,
+                error TEXT,
+                created_at INTEGER NOT NULL,
+                finished_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_tasks_status
+                ON tasks(status, created_at);
+
+            CREATE TABLE IF NOT EXISTS cross_reviews (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id),
+                worktree_id TEXT NOT NULL,
+                author_agent_id TEXT,
+                author_backend TEXT NOT NULL,
+                reviewer_backend TEXT NOT NULL,
+                diff_ref TEXT NOT NULL,
+                findings_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_cross_reviews_worktree
+                ON cross_reviews(worktree_id, created_at);",
         )?;
 
         ensure_column(&tx, "sessions", "model", "TEXT")?;
@@ -1423,6 +1568,274 @@ impl EventStore {
         Ok(records)
     }
 
+    pub fn insert_agent(&self, record: &AgentRecord) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO agents (
+                id, session_id, parent_agent_id, backend_type, external_session_id,
+                worktree_id, worktree_path, branch_name, autonomy_mode, status,
+                rate_limited_until, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                record.id,
+                record.session_id,
+                record.parent_agent_id,
+                record.backend.as_str(),
+                record.external_session_id,
+                record.worktree_id,
+                record.worktree_path,
+                record.branch_name,
+                autonomy_mode_to_str(record.autonomy_mode),
+                record.status,
+                record.rate_limited_until,
+                record.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_agent_status(&self, agent_id: &str, status: &str) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE agents SET status = ?1 WHERE id = ?2",
+            params![status, agent_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_agent_external_session(
+        &self,
+        agent_id: &str,
+        external_session_id: &str,
+    ) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE agents SET external_session_id = ?1 WHERE id = ?2",
+            params![external_session_id, agent_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_agent(&self, agent_id: &str) -> Result<AgentRecord, CoreError> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT id, session_id, parent_agent_id, backend_type, external_session_id,
+                        worktree_id, worktree_path, branch_name, autonomy_mode, status,
+                        rate_limited_until, created_at
+                 FROM agents
+                 WHERE id = ?1",
+                params![agent_id],
+                read_agent_row,
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::InvalidData(format!("agent not found: {agent_id}")))?;
+        agent_record_from_row(row)
+    }
+
+    pub fn list_agents_for_session(&self, session_id: &str) -> Result<Vec<AgentRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, parent_agent_id, backend_type, external_session_id,
+                    worktree_id, worktree_path, branch_name, autonomy_mode, status,
+                    rate_limited_until, created_at
+             FROM agents
+             WHERE session_id = ?1
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], read_agent_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(agent_record_from_row(row?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn ensure_workspace(&self, workspace_root: &str) -> Result<String, CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT id FROM workspaces WHERE root_path = ?1",
+                params![workspace_root],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                let id = Uuid::new_v4().to_string();
+                let canonical_key = crate::trust::workspace_key(Path::new(workspace_root)).ok();
+                tx.execute(
+                    "INSERT INTO workspaces (id, root_path, canonical_key, trusted, created_at)
+                     VALUES (?1, ?2, ?3, 0, ?4)",
+                    params![id, workspace_root, canonical_key, now_unix_secs()],
+                )?;
+                id
+            }
+        };
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn insert_task(&self, record: &TaskRecord) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO tasks (
+                id, workspace_id, prompt, backend, model, acp_agent, isolation,
+                autonomy_mode, verification_gate, status, session_id, worktree_id,
+                error, created_at, finished_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                record.id,
+                record.workspace_id,
+                record.prompt,
+                record.backend.map(BackendKind::as_str),
+                record.model,
+                record.acp_agent,
+                task_isolation_to_str(record.isolation),
+                autonomy_mode_to_str(record.autonomy_mode),
+                record.verification_gate,
+                record.status.as_str(),
+                record.session_id,
+                record.worktree_id,
+                record.error,
+                record.created_at,
+                record.finished_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_task_status(
+        &self,
+        task_id: &str,
+        status: TaskStatus,
+        error: Option<&str>,
+        finished_at: Option<i64>,
+    ) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE tasks
+             SET status = ?1, error = COALESCE(?2, error), finished_at = COALESCE(?3, finished_at)
+             WHERE id = ?4",
+            params![status.as_str(), error, finished_at, task_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_task_session_and_worktree(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        worktree_id: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE tasks SET session_id = ?1, worktree_id = ?2 WHERE id = ?3",
+            params![session_id, worktree_id, task_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_task(&self, task_id: &str) -> Result<TaskRecord, CoreError> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT t.id, t.workspace_id, w.root_path, t.prompt, t.backend, t.model,
+                        t.acp_agent, t.isolation, t.autonomy_mode, t.verification_gate,
+                        t.status, t.session_id, t.worktree_id, t.error, t.created_at, t.finished_at
+                 FROM tasks t
+                 JOIN workspaces w ON w.id = t.workspace_id
+                 WHERE t.id = ?1",
+                params![task_id],
+                read_task_row,
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::InvalidData(format!("task not found: {task_id}")))?;
+        task_record_from_row(row)
+    }
+
+    pub fn list_tasks(&self) -> Result<Vec<TaskRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.workspace_id, w.root_path, t.prompt, t.backend, t.model,
+                    t.acp_agent, t.isolation, t.autonomy_mode, t.verification_gate,
+                    t.status, t.session_id, t.worktree_id, t.error, t.created_at, t.finished_at
+             FROM tasks t
+             JOIN workspaces w ON w.id = t.workspace_id
+             ORDER BY t.created_at ASC, t.rowid ASC",
+        )?;
+        let rows = stmt.query_map([], read_task_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(task_record_from_row(row?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn insert_cross_review(&self, record: &CrossReviewRecord) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        let findings_json = serde_json::to_string(&record.findings)?;
+        conn.execute(
+            "INSERT INTO cross_reviews (
+                id, session_id, worktree_id, author_agent_id, author_backend,
+                reviewer_backend, diff_ref, findings_json, status, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                record.id,
+                record.session_id,
+                record.worktree_id,
+                record.author_agent_id,
+                record.author_backend.as_str(),
+                record.reviewer_backend.as_str(),
+                record.diff_ref,
+                findings_json,
+                record.status,
+                record.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_cross_review(&self, review_id: &str) -> Result<CrossReviewRecord, CoreError> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT id, session_id, worktree_id, author_agent_id, author_backend,
+                        reviewer_backend, diff_ref, findings_json, status, created_at
+                 FROM cross_reviews
+                 WHERE id = ?1",
+                params![review_id],
+                read_cross_review_row,
+            )
+            .optional()?
+            .ok_or_else(|| {
+                CoreError::InvalidData(format!("cross-review not found: {review_id}"))
+            })?;
+        cross_review_record_from_row(row)
+    }
+
+    pub fn list_cross_reviews_for_worktree(
+        &self,
+        worktree_id: &str,
+    ) -> Result<Vec<CrossReviewRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, worktree_id, author_agent_id, author_backend,
+                    reviewer_backend, diff_ref, findings_json, status, created_at
+             FROM cross_reviews
+             WHERE worktree_id = ?1
+             ORDER BY created_at DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map(params![worktree_id], read_cross_review_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(cross_review_record_from_row(row?)?);
+        }
+        Ok(out)
+    }
+
     pub(crate) fn with_conn<T>(
         &self,
         op: impl FnOnce(&mut Connection) -> Result<T, CoreError>,
@@ -1559,6 +1972,69 @@ fn session_record_from_row(row: RawSessionRow) -> Result<SessionRecord, CoreErro
     })
 }
 
+type RawAgentRow = (
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    Option<i64>,
+    i64,
+);
+
+fn read_agent_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawAgentRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+    ))
+}
+
+fn agent_record_from_row(row: RawAgentRow) -> Result<AgentRecord, CoreError> {
+    let (
+        id,
+        session_id,
+        parent_agent_id,
+        backend_str,
+        external_session_id,
+        worktree_id,
+        worktree_path,
+        branch_name,
+        mode_str,
+        status,
+        rate_limited_until,
+        created_at,
+    ) = row;
+    Ok(AgentRecord {
+        id,
+        session_id,
+        parent_agent_id,
+        backend: backend_kind_from_str(&backend_str)?,
+        external_session_id,
+        worktree_id,
+        worktree_path,
+        branch_name,
+        autonomy_mode: autonomy_mode_from_str(&mode_str)?,
+        status,
+        rate_limited_until,
+        created_at,
+    })
+}
+
 type RawWorktreeRow = (String, String, String, String, String, String, i64);
 
 fn read_worktree_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawWorktreeRow> {
@@ -1582,6 +2058,176 @@ fn worktree_record_from_row(row: RawWorktreeRow) -> Result<WorktreeRecord, CoreE
         path,
         branch,
         base_oid,
+        status,
+        created_at,
+    })
+}
+
+fn task_isolation_to_str(iso: TaskIsolation) -> &'static str {
+    match iso {
+        TaskIsolation::Worktree => "worktree",
+        TaskIsolation::Local => "local",
+    }
+}
+
+fn task_isolation_from_str(s: &str) -> Result<TaskIsolation, CoreError> {
+    match s {
+        "worktree" => Ok(TaskIsolation::Worktree),
+        "local" => Ok(TaskIsolation::Local),
+        other => Err(CoreError::InvalidData(format!(
+            "unknown task isolation in SQLite: '{other}'"
+        ))),
+    }
+}
+
+fn task_status_from_str(s: &str) -> Result<TaskStatus, CoreError> {
+    match s {
+        "queued" => Ok(TaskStatus::Queued),
+        "running" => Ok(TaskStatus::Running),
+        "parked" => Ok(TaskStatus::Parked),
+        "done" => Ok(TaskStatus::Done),
+        "failed" => Ok(TaskStatus::Failed),
+        "cancelled" => Ok(TaskStatus::Cancelled),
+        other => Err(CoreError::InvalidData(format!(
+            "unknown task status in SQLite: '{other}'"
+        ))),
+    }
+}
+
+type RawTaskRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+    Option<i64>,
+);
+
+fn read_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawTaskRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+        row.get(12)?,
+        row.get(13)?,
+        row.get(14)?,
+        row.get(15)?,
+    ))
+}
+
+fn task_record_from_row(row: RawTaskRow) -> Result<TaskRecord, CoreError> {
+    let (
+        id,
+        workspace_id,
+        workspace_root,
+        prompt,
+        backend_str,
+        model,
+        acp_agent,
+        isolation_str,
+        mode_str,
+        verification_gate,
+        status_str,
+        session_id,
+        worktree_id,
+        error,
+        created_at,
+        finished_at,
+    ) = row;
+    let backend = match backend_str.as_deref() {
+        Some(s) => Some(backend_kind_from_str(s)?),
+        None => None,
+    };
+    Ok(TaskRecord {
+        id,
+        workspace_id,
+        workspace_root,
+        prompt,
+        backend,
+        model,
+        acp_agent,
+        isolation: task_isolation_from_str(&isolation_str)?,
+        autonomy_mode: autonomy_mode_from_str(&mode_str)?,
+        verification_gate,
+        status: task_status_from_str(&status_str)?,
+        session_id,
+        worktree_id,
+        error,
+        created_at,
+        finished_at,
+    })
+}
+
+type RawCrossReviewRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+);
+
+fn read_cross_review_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawCrossReviewRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+    ))
+}
+
+fn cross_review_record_from_row(row: RawCrossReviewRow) -> Result<CrossReviewRecord, CoreError> {
+    let (
+        id,
+        session_id,
+        worktree_id,
+        author_agent_id,
+        author_backend_str,
+        reviewer_backend_str,
+        diff_ref,
+        findings_json,
+        status,
+        created_at,
+    ) = row;
+    let findings: Vec<ReviewFinding> = serde_json::from_str(&findings_json)?;
+    Ok(CrossReviewRecord {
+        id,
+        session_id,
+        worktree_id,
+        author_agent_id,
+        author_backend: backend_kind_from_str(&author_backend_str)?,
+        reviewer_backend: backend_kind_from_str(&reviewer_backend_str)?,
+        diff_ref,
+        findings,
         status,
         created_at,
     })
@@ -1754,5 +2400,8 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::SideChatAnswer { .. } => "side_chat_answer",
         ServerEvent::SideChatPromoted { .. } => "side_chat_promoted",
         ServerEvent::ExtensionList { .. } => "extension_list",
+        ServerEvent::SubagentUpdated { .. } => "subagent_updated",
+        ServerEvent::TaskQueueUpdated { .. } => "task_queue_updated",
+        ServerEvent::CrossReviewCompleted { .. } => "cross_review_completed",
     }
 }

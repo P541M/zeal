@@ -5,7 +5,7 @@
 
 A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, headless CLI, and `gpui` desktop app later) that treats its own native Rust agent engine and subscribed CLI agents (**Claude Code**, **Codex CLI**, **Gemini CLI**, **OpenCode**, and custom ACP agents) as equal, first-class peers.
 
-> **Status:** Early development — **Phase 0, Phase 1A, Phase 1B, Phase 2A, Phase 2B, Phase 3A & Phase 3B complete**, next up **Phase 3C (Internal MCP Bridge, Delegation & Task Queue)**.
+> **Status:** Early development — **Phases 0, 1A, 1B, 2A, 2B, 3A, 3B & 3C complete (all of Phase 3 complete)**, next up **Phase 4 (GPUI Desktop App)**.
 
 ## Why Zeal?
 
@@ -41,7 +41,7 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, hea
 | **Phase 2B-3** | MCP servers, plugins, `@` mentions, skill discovery, Side Chat | Complete |
 | **Phase 3A** | Generic ACP adapter (`agy acp`, Gemini CLI, OpenCode), `zeal acp-serve`, smart Git worktrees & hunk diff review | Complete |
 | **Phase 3B** | Baseline OS `SandboxRunner` (D20), mid-session backend handoff, rate-limit tracking | Complete |
-| **Phase 3C** | Internal MCP Bridge (D18), hierarchical delegation, background task queue, cross-agent review | In progress |
+| **Phase 3C** | Internal MCP Bridge (D18), hierarchical delegation, background task queue, cross-agent review | Complete |
 | **Phase 4** | Pure Rust `gpui` desktop app (3-pane Mission Control, Settings, Profile heatmap) with full TUI parity | Planned |
 | **Phase 5** | CDP browser automation (`zeal-browser`), advanced sandbox network policies, packaging & release | Planned |
 
@@ -58,7 +58,32 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, hea
   # extra_writable_roots = ["/home/me/.gradle"]
   ```
 - **Handoff:** `Ctrl+H` moves an idle session to another agent. The new agent gets a summary that Zeal builds itself: the goal, recent messages, tools used, `git diff --stat`, and the last reply.
-- **Rate limits:** when an agent reports a limit, the status bar counts down until it resets. Switching is manual for now; the order in `[routing]` will be used by the task queue (Phase 3C).
+- **Rate limits:** when an agent reports a limit, the status bar counts down until it resets. Interactive switching is manual via `Ctrl+H`; the background task queue automatically falls back along `[routing].fallback_order` when a task uses `--backend auto`.
+
+## Orchestration, Background Queue & Cross-Agent Review
+
+- **Internal MCP Bridge (D18):** Every external agent (`claude`, `codex`, `acp`) and delegated child receives a scoped 256-bit bearer token over a loopback HTTP/1.1 MCP endpoint (`127.0.0.1:<port>/mcp`). Tokens are stored hashed (SHA-256) and verified in constant time; browser `Origin` headers and non-loopback `Host` headers are rejected (anti-SSRF); `zeal_spawn_agent` enforces monotonic privilege attenuation (`child_permissions ⊆ parent_permissions`, max delegation depth); and `zeal_memory_save` over the bridge is restricted strictly to `workspace` scope with `external_tainted` provenance.
+- **Hierarchical Delegation:** Both the native agent (`spawn_agent`) and external agents (`zeal_spawn_agent`) can delegate to any registered backend. Read-only children share the workspace; writing children automatically run in an isolated Git worktree (`WorktreeManager`) under `SandboxRunner`. Cancelling a parent turn propagates cancellation to all active children and immediately revokes their bridge tokens.
+- **Background Task Queue (`Ctrl+Q` / `zeal queue`):** Unattended queued tasks run inside `SandboxRunner` (D20) with `worktree` isolation by default (never auto-merging into the primary checkout), concurrency limits (`max_concurrent`, `max_per_backend`), parked-on-permission slot release with native OS notifications (`notify-rust`), and automatic rate-limit fallback handoffs when `--backend auto` is selected.
+- **Cross-Agent Review & `pre_merge` Gate (`r`/`f` in `Ctrl+D` / `zeal review`):** Requests a strict read-only (`Plan` mode) diff review on a different provider when available, persists structured findings (`info` / `warning` / `critical`), renders them inline on `Ctrl+D` hunks, and supports 1-key **Address findings** (`f`) dispatch back to the author session. `[[pre_merge]]` hooks in `hooks.toml` (and optional `[review].require_pre_merge_review`) gate `ApplyWorktreeHunks`.
+
+  ```toml
+  [queue]
+  max_concurrent = 2
+  max_per_backend = 1
+  notifications_enabled = true
+
+  [review]
+  # default_reviewer = "codex"
+  require_pre_merge_review = false
+  ```
+
+  ```bash
+  zeal queue add "Refactor auth checks" --backend auto --isolation worktree
+  zeal queue ls --json
+  zeal queue cancel <task-id>
+  zeal review <worktree-id> --json
+  ```
 
 ## Safety Net
 

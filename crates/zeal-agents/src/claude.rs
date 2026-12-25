@@ -5,7 +5,7 @@ use crate::process::{apply_scrubbed_env, resolve_cli};
 use crate::spawn_agent;
 use crate::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
-    BackendTurnRequest, ChildPidCallback, PermissionCallback,
+    BackendTurnRequest, BridgeEndpointConfig, ChildPidCallback, PermissionCallback,
 };
 use serde_json::{Value, json};
 use std::future::Future;
@@ -58,6 +58,65 @@ pub enum ParsedClaudeLine {
     Ignored,
 }
 
+/// RAII wrapper that deletes the temporary MCP bridge config file on drop.
+struct TempBridgeConfig {
+    path: PathBuf,
+}
+
+impl Drop for TempBridgeConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn write_bridge_mcp_config(
+    dir: &std::path::Path,
+    bridge: &BridgeEndpointConfig,
+) -> Result<TempBridgeConfig, AgentError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)?;
+    }
+    let path = dir.join(format!("claude-{}.json", uuid::Uuid::new_v4()));
+    let body = json!({
+        "mcpServers": {
+            "zeal": {
+                "type": "http",
+                "url": bridge.url,
+                "headers": {
+                    "Authorization": format!("Bearer {}", bridge.bearer_token),
+                }
+            }
+        }
+    });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|err| AgentError::Protocol(format!("serialize bridge mcp config: {err}")))?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)?;
+        f.write_all(&bytes)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, bytes)?;
+    }
+    Ok(TempBridgeConfig { path })
+}
+
 /// Bespoke adapter driving the `claude` CLI over `stream-json` stdio.
 #[derive(Debug, Clone)]
 pub struct ClaudeCodeBackend {
@@ -76,6 +135,18 @@ impl ClaudeCodeBackend {
     /// Never passes `--dangerously-skip-permissions` or `bypassPermissions`.
     #[must_use]
     pub fn build_args(&self, req: &BackendTurnRequest) -> Vec<String> {
+        self.build_args_with_bridge(req, None)
+    }
+
+    /// Builds the CLI argument vector for a turn, optionally inserting
+    /// `--mcp-config <path>` before `extra_args` (and therefore before any `--`
+    /// separator that could turn it into a positional argument).
+    #[must_use]
+    pub fn build_args_with_bridge(
+        &self,
+        req: &BackendTurnRequest,
+        bridge_config_path: Option<&std::path::Path>,
+    ) -> Vec<String> {
         let mut args = vec![
             "-p".to_string(),
             "--verbose".to_string(),
@@ -111,17 +182,24 @@ impl ClaudeCodeBackend {
             args.push(effort.to_string());
         }
 
-        if req.project_config_trusted {
-            for extra in &self.config.extra_args {
-                args.push(extra.clone());
-            }
-        } else {
+        if !req.project_config_trusted {
             // Isolation flags come before `extra_args` so a `--` in `extra_args`
             // cannot turn them into positional arguments.
             args.push("--setting-sources".to_string());
             args.push("user".to_string());
             args.push("--strict-mcp-config".to_string());
+        }
 
+        if let Some(path) = bridge_config_path {
+            args.push("--mcp-config".to_string());
+            args.push(path.to_string_lossy().into_owned());
+        }
+
+        if req.project_config_trusted {
+            for extra in &self.config.extra_args {
+                args.push(extra.clone());
+            }
+        } else {
             let mut iter = self.config.extra_args.iter().peekable();
             while let Some(arg) = iter.next() {
                 if arg == "--setting-sources" {
@@ -171,7 +249,21 @@ impl AgentBackend for ClaudeCodeBackend {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
         Box::pin(async move {
-            let args = self.build_args(&req);
+            // Inject the scoped Internal MCP Bridge via a short-lived private config file
+            // so the bearer token is never exposed on process command-line arguments (D18).
+            let _bridge_file = if let Some(ref bridge) = req.bridge_endpoint {
+                let Some(policy) = req.sandbox_policy.as_ref() else {
+                    return Err(AgentError::SpawnFailed(
+                        "refusing to write MCP bridge bearer token without a sandboxed temp_dir"
+                            .to_string(),
+                    ));
+                };
+                Some(write_bridge_mcp_config(&policy.temp_dir, bridge)?)
+            } else {
+                None
+            };
+            let args =
+                self.build_args_with_bridge(&req, _bridge_file.as_ref().map(|f| f.path.as_path()));
             let program = resolve_cli(&self.config.binary, &req.workspace_root).map_err(|err| {
                 AgentError::SpawnFailed(format!(
                     "failed to spawn '{}': {err}",
@@ -683,5 +775,36 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         format!("{collected}...")
     } else {
         collected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_bridge_mcp_config_writes_valid_json_and_cleans_up_on_drop() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let bridge = BridgeEndpointConfig {
+            url: "http://127.0.0.1:43210/mcp".to_string(),
+            bearer_token: "secret-bridge-token".to_string(),
+        };
+        let cfg_dir = tmp.path().join("bridge-tmp");
+        let path = {
+            let guard = write_bridge_mcp_config(&cfg_dir, &bridge).expect("write config");
+            let text = std::fs::read_to_string(&guard.path).expect("read config");
+            let parsed: Value = serde_json::from_str(&text).expect("parse json");
+            assert_eq!(parsed["mcpServers"]["zeal"]["type"], "http");
+            assert_eq!(
+                parsed["mcpServers"]["zeal"]["url"],
+                "http://127.0.0.1:43210/mcp"
+            );
+            assert_eq!(
+                parsed["mcpServers"]["zeal"]["headers"]["Authorization"],
+                "Bearer secret-bridge-token"
+            );
+            guard.path.clone()
+        };
+        assert!(!path.exists(), "bridge config file must be removed on drop");
     }
 }

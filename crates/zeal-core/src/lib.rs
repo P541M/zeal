@@ -1,6 +1,7 @@
 //! Core session state, event store, config, and orchestration engine for Zeal.
 
 pub mod acl;
+pub mod bridge;
 mod checkpoints;
 pub(crate) mod code_intel;
 pub mod config;
@@ -13,9 +14,12 @@ pub mod instructions;
 pub mod memory;
 pub mod mentions;
 pub mod native_agent;
+pub mod orchestrator;
 pub mod paths;
 pub mod permissions;
 pub mod pins;
+pub mod queue;
+pub mod review;
 pub mod routing;
 pub mod side_chat;
 pub mod store;
@@ -27,22 +31,28 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub use acl::{restrict_path_to_owner, write_owner_only_file};
+pub use bridge::{
+    AgentCapability, BridgeDispatcher, BridgeToken, CapabilityRegistry, InternalMcpBridge,
+};
 pub use config::{
     AcpAgentEntry, AcpSettings, CheckpointConfig, CodexSettings, ContextConfig, DaemonConfig,
     LlmConfig, LoggingConfig, LspConfig, LspServerConfig, McpConfig, MemoryConfig,
-    PermissionsConfig, PluginSettings, RepoMapConfig, RoutingConfig, SandboxSettings,
-    SideChatConfig, ZealConfig,
+    PermissionsConfig, PluginSettings, QueueConfig, RepoMapConfig, ReviewConfig, RoutingConfig,
+    SandboxSettings, SideChatConfig, ZealConfig,
 };
 pub use engine::{BackendRegistry, CommandOutcome, CoreEngine};
 pub use handoff::{HandoffRecord, MAX_HANDOFF_BYTES, build_handoff_bundle};
 pub use hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
 pub use instructions::{InstructionFile, ProjectContext, SkillMeta};
 pub use native_agent::{NativeAgentBackend, native_tool_definitions};
+pub use orchestrator::{DelegationRequest, DelegationResult, Orchestrator};
 pub use paths::ZealPaths;
 pub use permissions::{
     BrokerVerdict, PermissionBroker, PolicyOverlay, ToolActionKind, ToolPermissionRequest,
     canonicalize_with_ancestors, redact_secrets,
 };
+pub use queue::{NoopNotifier, Notifier, OsNotifier, TaskQueueScheduler};
+pub use review::{parse_review_findings, select_reviewer_backend};
 pub use routing::{RateLimitTracker, TRACKED_PROVIDERS};
 pub use store::{
     CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,

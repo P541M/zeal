@@ -1,12 +1,14 @@
 use tokio::io::AsyncWriteExt;
 use zeal_protocol::{
     AttachedItem, AutonomyMode, BackendKind, CheckoutMode, CheckpointKind, CheckpointSummary,
-    ClientCommand, ClientKind, DiffHunk, DiffLine, DiffLineKind, EventEnvelope, ExtensionScope,
-    FileDiff, FileDiffStatus, Hello, HelloResponse, HookStage, LlmProviderKind, MAX_FRAME_BYTES,
-    McpServerInfo, McpServerState, MemoryChange, MemoryEntry, MemoryProvenance, MemoryScope,
-    PROTOCOL_VERSION, PermissionDecision, PermissionScope, PinSource, PinnedItem, PluginInfo,
-    ProjectConfigFile, ProtocolError, ServerEvent, SessionSummary, SkillInfo, SkillState, UsageRow,
-    WorkspaceRef, WorkspaceTrustState, WorktreeStatus, WorktreeSummary, read_frame, write_frame,
+    ClientCommand, ClientKind, CrossReviewSummary, DiffHunk, DiffLine, DiffLineKind, EventEnvelope,
+    ExtensionScope, FileDiff, FileDiffStatus, Hello, HelloResponse, HookStage, LlmProviderKind,
+    MAX_FRAME_BYTES, McpServerInfo, McpServerState, MemoryChange, MemoryEntry, MemoryProvenance,
+    MemoryScope, PROTOCOL_VERSION, PermissionDecision, PermissionScope, PinSource, PinnedItem,
+    PluginInfo, ProjectConfigFile, ProtocolError, ReviewFinding, ReviewSeverity, ServerEvent,
+    SessionSummary, SkillInfo, SkillState, SubagentSummary, TaskIsolation, TaskStatus, TaskSummary,
+    UsageRow, WorkspaceRef, WorkspaceTrustState, WorktreeStatus, WorktreeSummary, read_frame,
+    write_frame,
 };
 
 #[tokio::test]
@@ -64,7 +66,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 8);
+    assert_eq!(PROTOCOL_VERSION, 9);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -493,7 +495,7 @@ fn restricted_trust_states() {
 async fn roundtrip_phase_3a_acp_and_worktree_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 8);
+    assert_eq!(PROTOCOL_VERSION, 9);
     assert_eq!(BackendKind::Acp.as_str(), "acp");
 
     for mode in [CheckoutMode::Local, CheckoutMode::Worktree] {
@@ -665,7 +667,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 8);
+    assert_eq!(PROTOCOL_VERSION, 9);
     assert_eq!(SandboxMode::default(), SandboxMode::WorkspaceWrite);
 
     for mode in [
@@ -748,7 +750,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 async fn phase_2b2_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 8);
+    assert_eq!(PROTOCOL_VERSION, 9);
 
     let commands = [
         ClientCommand::CompactSession {
@@ -918,7 +920,7 @@ async fn phase_2b2_types_round_trip() {
 async fn phase_2b3_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 8);
+    assert_eq!(PROTOCOL_VERSION, 9);
 
     let commands = [
         ClientCommand::SendPrompt {
@@ -1064,4 +1066,189 @@ fn redaction_takes_linear_time_for_repeated_markers() {
     ended
         .recv_timeout(std::time::Duration::from_secs(30))
         .expect("redaction is too slow");
+}
+
+#[tokio::test]
+async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
+    let (mut client, mut server) = tokio::io::duplex(32 * 1024);
+
+    assert_eq!(PROTOCOL_VERSION, 9);
+    assert_eq!(HookStage::PreMerge.as_str(), "pre_merge");
+    assert_eq!(TaskIsolation::default(), TaskIsolation::Worktree);
+
+    let task = TaskSummary {
+        id: "task-1".to_string(),
+        workspace_root: "C:\\repo".to_string(),
+        prompt: "implement feature".to_string(),
+        backend: Some(BackendKind::Codex),
+        acp_agent: None,
+        isolation: TaskIsolation::Worktree,
+        autonomy_mode: AutonomyMode::AutoWorkspace,
+        status: TaskStatus::Parked,
+        session_id: Some("sess-q1".to_string()),
+        worktree_id: Some("wt-q1".to_string()),
+        error: None,
+        created_at: 1_760_000_000,
+        finished_at: None,
+    };
+
+    let subagent = SubagentSummary {
+        agent_id: "ag-1".to_string(),
+        parent_agent_id: Some("ag-root".to_string()),
+        session_id: "sess-1".to_string(),
+        backend: BackendKind::Claude,
+        worktree_id: Some("wt-child".to_string()),
+        branch: Some("zeal/sess-1/wt-child".to_string()),
+        autonomy_mode: AutonomyMode::Supervised,
+        status: "running".to_string(),
+    };
+
+    let review = CrossReviewSummary {
+        id: "rev-1".to_string(),
+        session_id: "sess-1".to_string(),
+        worktree_id: "wt-q1".to_string(),
+        author_backend: BackendKind::Claude,
+        reviewer_backend: BackendKind::Codex,
+        status: "completed".to_string(),
+        findings: vec![
+            ReviewFinding {
+                file: "src/lib.rs".to_string(),
+                line: Some(42),
+                severity: ReviewSeverity::Warning,
+                comment: "handle error path".to_string(),
+            },
+            ReviewFinding {
+                file: "src/main.rs".to_string(),
+                line: None,
+                severity: ReviewSeverity::Info,
+                comment: "looks clean".to_string(),
+            },
+        ],
+        created_at: 1_760_000_100,
+    };
+
+    for status in [
+        TaskStatus::Queued,
+        TaskStatus::Running,
+        TaskStatus::Parked,
+        TaskStatus::Done,
+        TaskStatus::Failed,
+        TaskStatus::Cancelled,
+    ] {
+        write_frame(&mut client, &status).await.unwrap();
+        let decoded: Option<TaskStatus> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(status));
+    }
+
+    for iso in [TaskIsolation::Worktree, TaskIsolation::Local] {
+        write_frame(&mut client, &iso).await.unwrap();
+        let decoded: Option<TaskIsolation> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(iso));
+    }
+
+    for sev in [
+        ReviewSeverity::Info,
+        ReviewSeverity::Warning,
+        ReviewSeverity::Critical,
+    ] {
+        write_frame(&mut client, &sev).await.unwrap();
+        let decoded: Option<ReviewSeverity> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(sev));
+    }
+
+    let commands = [
+        (
+            ClientCommand::SpawnAgent {
+                session_id: "sess-1".to_string(),
+                prompt: "audit auth".to_string(),
+                backend: BackendKind::Codex,
+                model: Some("o4-mini".to_string()),
+                acp_agent: None,
+                read_only: true,
+            },
+            true,
+        ),
+        (
+            ClientCommand::EnqueueTask {
+                workspace_root: "C:\\repo".to_string(),
+                prompt: "run fix".to_string(),
+                backend: None,
+                model: None,
+                acp_agent: None,
+                isolation: TaskIsolation::Worktree,
+                autonomy_mode: AutonomyMode::AutoWorkspace,
+                verification_gate: Some("cargo test".to_string()),
+            },
+            true,
+        ),
+        (ClientCommand::ListTasks, false),
+        (
+            ClientCommand::CancelTask {
+                task_id: "task-1".to_string(),
+            },
+            true,
+        ),
+        (
+            ClientCommand::RequestCrossReview {
+                session_id: "sess-1".to_string(),
+                worktree_id: "wt-q1".to_string(),
+                reviewer_backend: Some(BackendKind::Codex),
+                reviewer_model: None,
+            },
+            true,
+        ),
+        (
+            ClientCommand::AddressReviewFindings {
+                session_id: "sess-1".to_string(),
+                review_id: "rev-1".to_string(),
+            },
+            true,
+        ),
+    ];
+
+    for (cmd, expected_privileged) in commands {
+        assert_eq!(
+            cmd.is_privileged(),
+            expected_privileged,
+            "unexpected privilege for {cmd:?}"
+        );
+        write_frame(&mut client, &cmd).await.unwrap();
+        let decoded: Option<ClientCommand> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(cmd));
+    }
+
+    // Default isolation for EnqueueTask when omitted on the wire.
+    let enqueue_json = r#"{"type":"enqueue_task","workspace_root":".","prompt":"hi","autonomy_mode":{"type":"supervised"}}"#;
+    let decoded_enqueue: ClientCommand = serde_json::from_str(enqueue_json).unwrap();
+    assert!(matches!(
+        decoded_enqueue,
+        ClientCommand::EnqueueTask {
+            isolation: TaskIsolation::Worktree,
+            backend: None,
+            verification_gate: None,
+            ..
+        }
+    ));
+
+    let events = [
+        ServerEvent::SubagentUpdated { agent: subagent },
+        ServerEvent::TaskQueueUpdated { tasks: vec![task] },
+        ServerEvent::CrossReviewCompleted { review },
+        ServerEvent::HookCompleted {
+            stage: HookStage::PreMerge,
+            hook: "checks".to_string(),
+            ok: false,
+            detail: "failed".to_string(),
+        },
+    ];
+    for (idx, event) in events.into_iter().enumerate() {
+        let env = EventEnvelope {
+            session_id: "sess-1".to_string(),
+            seq: idx as u64 + 1,
+            event,
+        };
+        write_frame(&mut server, &env).await.unwrap();
+        let decoded: Option<EventEnvelope> = read_frame(&mut client).await.unwrap();
+        assert_eq!(decoded, Some(env));
+    }
 }
