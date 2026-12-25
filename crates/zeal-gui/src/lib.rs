@@ -1,5 +1,6 @@
 //! Native GPUI desktop thin client for Zeal.
 
+pub mod markdown;
 pub mod state;
 pub mod theme;
 
