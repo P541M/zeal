@@ -37,7 +37,8 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, hea
 | **Phase 1B** | Native Rust agent (`zeal-llm` + `zeal-tools`), Codex CLI adapter (`app-server`) | Complete |
 | **Phase 2A** | Workspace Trust, shadow Git checkpoints & rewind, lifecycle hooks with `on_stop` verification gates | Complete |
 | **Phase 2B-1** | `tree-sitter` symbol index, ranked repo map, and LSP diagnostics on edit for the native agent | Complete |
-| **Phase 2B-2/3** | Compaction, FTS5 memory, usage ledger, Side Chat, MCP/Plugins & `@` mentions | Planned |
+| **Phase 2B-2** | Context compaction, pinned context, FTS5 memory, usage ledger | Complete |
+| **Phase 2B-3** | MCP servers, plugins, `@` mentions, skill discovery, Side Chat | Complete |
 | **Phase 3A** | Generic ACP adapter (`agy acp`, Gemini CLI, OpenCode), `zeal acp-serve`, smart Git worktrees & hunk diff review | Complete |
 | **Phase 3B** | Baseline OS `SandboxRunner` (D20), mid-session backend handoff, reactive rate-limit fallback | Planned |
 | **Phase 3C** | Internal MCP Bridge (D18), hierarchical delegation, background task queue, cross-agent review | Planned |
@@ -48,7 +49,7 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, hea
 
 **Rewind.** Zeal snapshots the workspace before every turn and before shell commands, in a shadow repository that never touches your own `.git`. Press `Ctrl+R` in the TUI, pick a point, and both files and conversation go back to it. The state before the rewind is saved first, so a rewind can be undone the same way. Credential files, ignored files, files over 10 MiB, and nested repositories are not covered. Requires Git 2.32 or newer; settings are in `config.toml` under `[checkpoints]` (`enabled`, `git_binary`, `max_file_mb`).
 
-**Workspace Trust.** A repository can carry its own `.zeal/config.toml` and `.zeal/hooks.toml`, as well as external CLI configuration (`.claude/settings.json`, `.claude/settings.local.json`, `.claude/commands/**/*.md`, `.claude/skills/**/SKILL.md`, `.codex/config.toml`, `.codex/hooks.json`, `.codex/rules/**`, and `.mcp.json`). They stay inactive, and agents stay read-only, until you have reviewed and trusted them: `Ctrl+T` in the TUI, or `zeal trust status` and `zeal trust grant --sha256 <hash>`. Any change to the files needs a new review. Project `.zeal/config.toml` can only tighten your own settings.
+**Workspace Trust.** A repository can carry its own `.zeal/config.toml`, `.zeal/hooks.toml`, and `.zeal/skills`, as well as external CLI configuration (`.claude/settings.json`, `.claude/settings.local.json`, `.claude/commands/**/*.md`, `.claude/skills/**/SKILL.md`, `.codex/config.toml`, `.codex/hooks.json`, `.codex/rules/**`, and `.mcp.json`). They stay inactive, and agents stay read-only, until you have reviewed and trusted them: `Ctrl+T` in the TUI, or `zeal trust status` and `zeal trust grant --sha256 <hash>`. Any change to the files needs a new review. Project `.zeal/config.toml` can only tighten your own settings.
 
 **Hooks.** Defined in `hooks.toml` in your Zeal config directory (all workspaces) or in a trusted repository's `.zeal/hooks.toml`:
 
@@ -94,6 +95,49 @@ language_id = "python"
 ```
 
 Project `[lsp]` settings remain inert until reviewed and trusted via Workspace Trust, and a project cannot enable language servers if you disabled them globally.
+
+## Extensions & Context
+
+**MCP Servers.** The native agent can use tools from MCP servers. Define them in your global `config.toml`, or in a repository's `.zeal/config.toml`, where they stay inactive until you trust the repository:
+
+```toml
+[mcp.servers.docs]
+command = ["npx", "-y", "some-mcp-server"]
+env_from = { DOCS_TOKEN = "secret:docs" }   # or "env:NAME"
+
+[mcp.servers.tracker]
+url = "https://example.com/mcp"
+bearer_from = "secret:tracker"
+
+[permissions]
+mcp_allowlist = ["mcp__docs__search"]       # global only: run without asking
+mcp_denylist = ["mcp__tracker__delete_*"]
+```
+
+Store a secret with `zeal auth set-secret docs`. It is kept in the OS keychain, and project servers cannot read it. MCP tools ask for permission by default and are not available in Plan mode. `/mcp` shows the servers, and `/mcp restart <name>` restarts one. A server is a program that runs with your user rights, so add only servers that you trust.
+
+**Plugins.** A plugin adds an MCP server and `@` mentions. GitHub is built in, read-only, and off by default. To use it, run `zeal auth set-secret github` with a personal access token and set:
+
+```toml
+[plugins.github]
+enabled = true
+```
+
+Your own plugins go in `plugins/<id>/plugin.toml` in the Zeal config directory. `/plugins` and `/skills` list what was found.
+
+**Mentions.** Type these in a TUI message to attach content for that turn:
+
+| Mention | Attaches |
+| :--- | :--- |
+| `@src/lib.rs`, `@src/lib.rs:10-40`, `@"a b.rs"` | A file, or some of its lines |
+| `@src/` | File list and symbol outline |
+| `@symbol:Name` | Definitions with that name |
+| `@git-diff`, `@git-staged`, `@git-branch`, `@commit:<sha>` | A diff |
+| `@github:pr/123`, `@github:issue/45` | A pull request or an issue of the `origin` repository |
+
+A plugin mention contacts its server without another prompt, because you typed it. Protected files are never attached.
+
+**Side Chat.** `/side <question>` asks a quick question while a turn runs, without tools and without changing the main conversation. `/side add` passes the answer to your next message, `/side new` starts afresh, and `/side stop` cancels. It needs an API key; choose a model with `model` under `[side_chat]`.
 
 ## Development
 

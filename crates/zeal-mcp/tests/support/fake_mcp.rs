@@ -94,6 +94,7 @@ fn serve() {
     let mut gate_path: Option<String> = None;
     let mut extra_arg: Option<String> = None;
     let mut tools_path: Option<String> = None;
+    let mut held_path: Option<String> = None;
 
     for arg in std::env::args() {
         if let Some(val) = arg.strip_prefix("scenario=") {
@@ -106,6 +107,8 @@ fn serve() {
             extra_arg = Some(val.to_string());
         } else if let Some(val) = arg.strip_prefix("tools=") {
             tools_path = Some(val.to_string());
+        } else if let Some(val) = arg.strip_prefix("hold=") {
+            held_path = Some(val.to_string());
         }
     }
     let Some(scenario) = scenario else {
@@ -131,6 +134,19 @@ fn serve() {
             "extra": extra_arg,
         }),
     );
+
+    // `hold=`: keeps a file open. On Windows, nobody can change it meanwhile.
+    let _held = held_path.map(|path| {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            options.share_mode(FILE_SHARE_READ);
+        }
+        options.open(path).expect("held file")
+    });
 
     if scenario == "fail_start" {
         eprintln!("simulated startup failure");

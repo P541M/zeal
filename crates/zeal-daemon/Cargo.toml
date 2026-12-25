@@ -27,9 +27,12 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 uuid.workspace = true
+zeal-llm.workspace = true
+zeal-mcp.workspace = true
 
 [lints]
 workspace = true

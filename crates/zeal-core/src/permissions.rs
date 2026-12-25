@@ -759,14 +759,7 @@ impl PermissionBroker {
             .map(String::as_str)
             .find(|entry| {
                 let entry = entry.trim().to_ascii_lowercase();
-                mcp_entry_matches(&entry, &tool_lower)
-                    // A second tool whose name reads the same gets a hash at the end.
-                    || tool_lower
-                        .strip_prefix(&entry)
-                        .and_then(|rest| rest.strip_prefix('_'))
-                        .is_some_and(|hash| {
-                            hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit())
-                        })
+                mcp_entry_matches(&entry, &tool_lower) || denies_offered_name(&entry, &tool_lower)
             })
     }
 
@@ -875,6 +868,56 @@ fn mcp_entry_matches(entry: &str, tool: &str) -> bool {
             prefix.starts_with("mcp__") && !prefix.contains('*') && tool.starts_with(prefix)
         }
         None => tool == entry,
+    }
+}
+
+/// Longest tool name that every provider accepts.
+pub(crate) const MAX_TOOL_NAME_LEN: usize = 64;
+const NAME_HASH_LEN: usize = 8;
+
+/// `name` with everything replaced that some provider refuses in a tool name.
+pub(crate) fn provider_safe_name(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' => c,
+            _ => '_',
+        })
+        .collect()
+}
+
+/// Start of the name offered for a tool whose safe name is too long or not unique. An
+/// underscore and the first digits of a hash of the original name follow.
+pub(crate) fn hashed_name_start(safe_name: &str) -> &str {
+    let keep = MAX_TOOL_NAME_LEN - NAME_HASH_LEN - 1;
+    safe_name.get(..keep).unwrap_or(safe_name)
+}
+
+/// Name offered for the tool `original` whose safe name is too long or not unique.
+pub(crate) fn hashed_tool_name(safe_name: &str, original: &str) -> String {
+    let hash = zeal_tools::sha256_hex(original.as_bytes());
+    let start = hashed_name_start(safe_name);
+    format!("{start}_{}", &hash[..NAME_HASH_LEN])
+}
+
+/// Whether a lowercase denylist entry, which may use the server's own tool name, covers
+/// the name that Zeal offers for that tool. If in doubt it does.
+fn denies_offered_name(entry: &str, tool: &str) -> bool {
+    let hashed_start = tool
+        .len()
+        .checked_sub(NAME_HASH_LEN + 1)
+        .and_then(|at| Some((tool.get(..at)?, tool.get(at..)?.strip_prefix('_')?)))
+        .filter(|(_, hash)| hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|(start, _)| start);
+    match entry.strip_suffix('*') {
+        Some(prefix) => {
+            let prefix = provider_safe_name(prefix);
+            mcp_entry_matches(&format!("{prefix}*"), tool)
+                || hashed_start.is_some_and(|start| start == hashed_name_start(&prefix))
+        }
+        None => {
+            let name = provider_safe_name(entry);
+            name == tool || hashed_start.is_some_and(|start| start == hashed_name_start(&name))
+        }
     }
 }
 

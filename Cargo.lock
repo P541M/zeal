@@ -2916,6 +2916,7 @@ name = "zeal-daemon"
 version = "0.1.0"
 dependencies = [
  "rand 0.8.8",
+ "serde_json",
  "subtle",
  "tempfile",
  "thiserror 2.0.24",
@@ -2925,6 +2926,8 @@ dependencies = [
  "uuid",
  "windows-sys 0.59.0",
  "zeal-core",
+ "zeal-llm",
+ "zeal-mcp",
  "zeal-protocol",
 ]
 

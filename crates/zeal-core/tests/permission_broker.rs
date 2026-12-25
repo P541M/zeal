@@ -1403,3 +1403,60 @@ fn mcp_denylist_accepts_any_trailing_wildcard() {
         BrokerVerdict::Ask { .. }
     ));
 }
+
+/// The name offered to the model can differ from the one the server uses: other characters
+/// become `_`, and long or ambiguous names are cut to 55 characters plus a hash.
+#[test]
+fn denylist_covers_the_name_that_the_server_uses() {
+    let long = "a".repeat(70);
+    let full = format!("mcp__docs__{long}");
+    let cut = format!("{}_1a2b3c4d", &full[..55]);
+    let ambiguous = format!("mcp__docs__{}.x", "b".repeat(47));
+    let ambiguous_cut = format!("mcp__docs__{}_1a2b3c4d", "b".repeat(44));
+    let cases: [(&str, &str, bool); 9] = [
+        ("mcp__docs__delete.repo", "mcp__docs__delete_repo", true),
+        (
+            "mcp__docs__delete.repo",
+            "mcp__docs__delete_repo_1a2b3c4d",
+            true,
+        ),
+        (
+            "mcp__docs__delete/r\u{e9}po",
+            "mcp__docs__delete_r_po",
+            true,
+        ),
+        ("mcp__docs__delete.*", "mcp__docs__delete_repo", true),
+        ("mcp__docs__delete.repo", "mcp__docs__delete_all", false),
+        (&full, &cut, true),
+        (&ambiguous, &ambiguous_cut, true),
+        ("mcp__docs__aaaa", &cut, false),
+        (
+            "mcp__docs__delete.repo",
+            "mcp__docs__delete_repo_archive",
+            false,
+        ),
+    ];
+    for (entry, tool, denied) in cases {
+        let config = PermissionsConfig {
+            mcp_denylist: vec![entry.to_string()],
+            ..PermissionsConfig::default()
+        };
+        let dir = TempDir::new().expect("state");
+        let broker = PermissionBroker::new(config, dir.path().to_path_buf());
+        let verdict = broker.evaluate_mention(tool, false, &PolicyOverlay::default());
+        assert_eq!(
+            matches!(verdict, BrokerVerdict::Deny { .. }),
+            denied,
+            "{entry} and {tool}: {verdict:?}"
+        );
+    }
+    let long_prefix = format!("{}*", &full[..60]);
+    let config = PermissionsConfig {
+        mcp_denylist: vec![long_prefix],
+        ..PermissionsConfig::default()
+    };
+    let dir = TempDir::new().expect("state");
+    let broker = PermissionBroker::new(config, dir.path().to_path_buf());
+    let verdict = broker.evaluate_mention(&cut, false, &PolicyOverlay::default());
+    assert!(matches!(verdict, BrokerVerdict::Deny { .. }), "{verdict:?}");
+}

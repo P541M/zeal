@@ -1,14 +1,22 @@
+mod side;
+mod turn_context;
+
+use self::side::SideChats;
+use self::turn_context::{MentionPlace, MentionUse, prompt_with_blocks};
 use crate::CoreError;
 use crate::checkpoints::{CheckpointService, TurnGuard};
 use crate::code_intel::{SymbolIndexes, is_excluded, workspace_servers};
 use crate::config::{LspConfig, ZealConfig};
+use crate::extensions::{Extensions, load_plugins, plugin_skill_dirs};
 use crate::hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
+use crate::instructions::{SkillSources, list_skills};
 use crate::memory::NewMemory;
 use crate::native_agent::NativeAgentBackend;
 use crate::permissions::{
     BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest, redact_secrets,
 };
 use crate::pins;
+use crate::side_chat::promoted_blocks;
 use crate::store::{
     CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,
     WorktreeRecord, now_unix_secs,
@@ -31,6 +39,7 @@ use zeal_agents::{
     ToolResultCallback, builtin_acp_presets,
 };
 use zeal_llm::{SecretStore, parse_provider_and_model};
+use zeal_mcp::{Limits, ManagerHooks};
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckpointKind, ClientCommand, DiffHunk, DiffLine, DiffLineKind,
     EventEnvelope, FileDiff, FileDiffStatus, HookStage, MemoryChange, MemoryProvenance,
@@ -82,11 +91,13 @@ impl BackendRegistry {
         secrets: Arc<dyn SecretStore>,
     ) -> Self {
         let mut reg = Self::new();
+        let plugin_skills = plugin_skill_dirs(&load_plugins(config, &config_dir));
         reg.register(Arc::new(
             NativeAgentBackend::new(store, config.llm.clone(), config_dir, secrets)
                 .with_repo_map(config.repo_map.clone())
                 .with_context(config.context.clone(), config.memory.clone())
-                .with_symbol_indexes(Arc::clone(&reg.symbol_indexes)),
+                .with_symbol_indexes(Arc::clone(&reg.symbol_indexes))
+                .with_plugin_skills(plugin_skills),
         ));
         reg.register(Arc::new(ClaudeCodeBackend::new(claude_config)));
         reg.register(Arc::new(CodexBackend::new(codex_config)));
@@ -95,7 +106,6 @@ impl BackendRegistry {
     }
 
     /// Returns the shared workspace symbol index cache.
-    #[allow(dead_code)]
     #[must_use]
     pub(crate) fn symbol_indexes(&self) -> Arc<SymbolIndexes> {
         Arc::clone(&self.symbol_indexes)
@@ -163,6 +173,9 @@ struct EngineShared {
     hooks_dir: Option<PathBuf>,
     lsp: Option<Arc<LspManager>>,
     lsp_config: Arc<LspConfig>,
+    extensions: Option<Arc<Extensions>>,
+    symbols: Arc<SymbolIndexes>,
+    git_binary: Option<PathBuf>,
     default_llm_model: String,
 }
 
@@ -283,16 +296,7 @@ impl EngineShared {
         let _guard = guard
             .ok_or("a turn is running or queued in this workspace; cancel it before rewinding")?;
         let target = target.ok_or("unknown checkpoint for this session")?;
-        let mut protected_globs: Vec<String> = self
-            .broker
-            .protected_globs(&trust.policy.overlay)
-            .cloned()
-            .collect();
-        if trust.state.is_restricted() {
-            protected_globs.extend(latest_globs);
-        }
-        protected_globs.sort();
-        protected_globs.dedup();
+        let protected_globs = workspace_globs(&self.broker, &trust, latest_globs);
 
         let (safety_snapshot, safety) = self
             .take_checkpoint(
@@ -310,11 +314,26 @@ impl EngineShared {
             .map_err(|reason| format!("nothing was changed: no safety checkpoint: {reason}"))?;
         let safety = safety.ok_or("safety checkpoint was not recorded")?;
 
-        // The restored files may contain settings that a running server would act on.
-        let pause = match &self.lsp {
+        // The restored files may contain settings that a running server would act on, and a
+        // server may keep files open.
+        let mcp_pause = match &self.extensions {
+            Some(extensions) => {
+                let pause = extensions.pause(Path::new(&session.workspace_root)).await;
+                if !pause.all_stopped() {
+                    return Err(
+                        "nothing was changed: an MCP server of this workspace did not stop; try again"
+                            .to_string(),
+                    );
+                }
+                Some(pause)
+            }
+            None => None,
+        };
+        let lsp_pause = match &self.lsp {
             Some(lsp) => Some(lsp.pause(Path::new(&session.workspace_root)).await),
             None => None,
         };
+        let pause = (mcp_pause, lsp_pause);
         let files = Arc::clone(service);
         let root = session.workspace_root.clone();
         let commit = target.shadow_commit_oid.clone();
@@ -633,6 +652,24 @@ impl EngineShared {
     }
 }
 
+/// Globs of the user and of the project. A restricted project keeps those it had before.
+fn workspace_globs(
+    broker: &PermissionBroker,
+    trust: &WorkspaceTrust,
+    latest_globs: Vec<String>,
+) -> Vec<String> {
+    let mut globs: Vec<String> = broker
+        .protected_globs(&trust.policy.overlay)
+        .cloned()
+        .collect();
+    if trust.state.is_restricted() {
+        globs.extend(latest_globs);
+    }
+    globs.sort();
+    globs.dedup();
+    globs
+}
+
 /// Runs a blocking store or filesystem operation off the async runtime.
 async fn blocking<T, F>(op: F) -> Result<T, CoreError>
 where
@@ -713,6 +750,24 @@ struct TurnScope {
 }
 
 impl TurnScope {
+    fn is_native(&self) -> bool {
+        self.backend_name == BackendKind::Native.as_str()
+    }
+
+    /// Kind, paths, and shell command of a tool call by the agent of this turn. Only Zeal
+    /// itself runs the MCP tools of the native agent.
+    fn classify(
+        &self,
+        tool_name: &str,
+        input: &serde_json::Value,
+    ) -> (ToolActionKind, Vec<PathBuf>, Option<String>) {
+        if self.is_native() {
+            PermissionBroker::classify_native_tool(tool_name, input, &self.workspace_root)
+        } else {
+            PermissionBroker::classify_tool(tool_name, input, &self.workspace_root)
+        }
+    }
+
     fn hooks_for<'a>(
         &'a self,
         stage: HookStage,
@@ -740,9 +795,13 @@ struct QueuedTurn {
     content: String,
     backend: Arc<dyn AgentBackend>,
     user_seq: u64,
+    /// Set only for text that a person typed in an interactive client.
+    resolve_mentions: bool,
     /// Keeps the workspace from being rewound until the turn ends.
     workspace_guard: Option<TurnGuard>,
 }
+
+type PidCallback = Arc<dyn Fn(u32) + Send + Sync>;
 
 enum QueuedWork {
     Turn(QueuedTurn),
@@ -857,6 +916,10 @@ pub struct CoreEngine {
     hooks_dir: Option<PathBuf>,
     lsp: Option<Arc<LspManager>>,
     lsp_config: Arc<LspConfig>,
+    extensions: Option<Arc<Extensions>>,
+    /// Directory with the user's own plugins and skills.
+    config_dir: Option<PathBuf>,
+    side_chats: SideChats,
     broker: Arc<PermissionBroker>,
     backends: Arc<BackendRegistry>,
     default_backend: BackendKind,
@@ -927,6 +990,9 @@ impl CoreEngine {
             hooks_dir: None,
             lsp: None,
             lsp_config,
+            extensions: None,
+            config_dir: None,
+            side_chats: SideChats::default(),
             broker,
             backends: Arc::new(backends),
             default_backend,
@@ -965,22 +1031,8 @@ impl CoreEngine {
     /// Enables language servers as configured by `[lsp]`. The `zeal` binary always calls this.
     #[must_use]
     pub fn with_code_intel(mut self) -> Self {
-        let spawn_slot = Arc::clone(&self.child_pid_hook);
-        let exit_slot = Arc::clone(&self.child_pid_exit_hook);
-        let hooks = ProcessHooks {
-            on_spawn: Arc::new(move |pid| {
-                let hook = spawn_slot.lock().ok().and_then(|s| s.clone());
-                if let Some(hook) = hook {
-                    hook(pid);
-                }
-            }),
-            on_exit: Arc::new(move |pid| {
-                let hook = exit_slot.lock().ok().and_then(|s| s.clone());
-                if let Some(hook) = hook {
-                    hook(pid);
-                }
-            }),
-        };
+        let (on_spawn, on_exit) = self.process_callbacks();
+        let hooks = ProcessHooks { on_spawn, on_exit };
         // At most a day; a huge value would overflow the timer.
         let idle_stop = Duration::from_secs(self.config.lsp.idle_stop_secs.min(86_400));
         self.lsp = Some(Arc::new(LspManager::new(
@@ -989,6 +1041,70 @@ impl CoreEngine {
             Arc::new(is_excluded),
         )));
         self
+    }
+
+    /// Enables the MCP servers and plugins in the user's configuration and in trusted
+    /// repositories. The `zeal` binary always calls this. Engines built without it start no
+    /// servers and resolve only local mentions.
+    #[must_use]
+    pub fn with_extensions(self, config_dir: PathBuf, secrets: Arc<dyn SecretStore>) -> Self {
+        self.with_extension_limits(config_dir, secrets, Limits::default())
+    }
+
+    /// Like [`Self::with_extensions`], with other time limits.
+    #[must_use]
+    pub fn with_extension_limits(
+        mut self,
+        config_dir: PathBuf,
+        secrets: Arc<dyn SecretStore>,
+        limits: Limits,
+    ) -> Self {
+        let (on_spawn, on_exit) = self.process_callbacks();
+        let broker = Arc::clone(&self.broker);
+        let hooks = ManagerHooks {
+            on_spawn,
+            on_exit,
+            // The user approved a tool that may now do something else.
+            tools_changed: Arc::new(move |server| {
+                broker.revoke_tool_grants(&format!("mcp__{server}__"));
+            }),
+        };
+        self.extensions = Some(Arc::new(Extensions::new(
+            &self.config,
+            Arc::new(load_plugins(&self.config, &config_dir)),
+            &self.state_dir,
+            secrets,
+            hooks,
+            limits,
+        )));
+        self.config_dir = Some(config_dir);
+        self
+    }
+
+    /// Callbacks for long-lived child processes. They use the hooks installed at the time
+    /// of the call.
+    fn process_callbacks(&self) -> (PidCallback, PidCallback) {
+        let forward = |slot: &Arc<std::sync::Mutex<Option<ChildPidCallback>>>| -> PidCallback {
+            let slot = Arc::clone(slot);
+            Arc::new(move |pid| {
+                let hook = slot.lock().ok().and_then(|slot| slot.clone());
+                if let Some(hook) = hook {
+                    hook(pid);
+                }
+            })
+        };
+        (
+            forward(&self.child_pid_hook),
+            forward(&self.child_pid_exit_hook),
+        )
+    }
+
+    /// Cancels side questions and stops all MCP servers. Call this before the process ends.
+    pub async fn shutdown(&self) {
+        self.cancel_all_side_questions();
+        if let Some(extensions) = &self.extensions {
+            extensions.shutdown().await;
+        }
     }
 
     /// Installs a callback invoked immediately whenever a backend spawns a child
@@ -1102,6 +1218,7 @@ impl CoreEngine {
             });
         }
 
+        let resolve_mentions = matches!(cmd, ClientCommand::SendPrompt { .. });
         match cmd {
             ClientCommand::CreateSession {
                 workspace_root,
@@ -1240,6 +1357,7 @@ impl CoreEngine {
                         content,
                         backend,
                         user_seq: user_event.seq,
+                        resolve_mentions,
                         workspace_guard,
                     }))
                     .map_err(|_| {
@@ -1693,9 +1811,13 @@ impl CoreEngine {
                     ref workspace_root,
                     ..
                 }) = outcome
-                    && let Some(lsp) = &self.lsp
                 {
-                    lsp.stop_workspace(Path::new(workspace_root)).await;
+                    if let Some(extensions) = &self.extensions {
+                        extensions.withdraw_project(Path::new(workspace_root)).await;
+                    }
+                    if let Some(lsp) = &self.lsp {
+                        lsp.stop_workspace(Path::new(workspace_root)).await;
+                    }
                 }
                 Ok(outcome)
             }
@@ -1843,15 +1965,7 @@ impl CoreEngine {
                                 });
                             }
                         };
-                    let mut protected_globs: Vec<String> = broker
-                        .protected_globs(&trust.policy.overlay)
-                        .cloned()
-                        .collect();
-                    if trust.state.is_restricted() {
-                        protected_globs.extend(latest_globs);
-                    }
-                    protected_globs.sort();
-                    protected_globs.dedup();
+                    let protected_globs = workspace_globs(&broker, &trust, latest_globs);
 
                     let checked = match pins::check_pin(
                         Path::new(&session.workspace_root),
@@ -2038,14 +2152,99 @@ impl CoreEngine {
                 .await
             }
 
-            ClientCommand::SendSideChatMessage { .. }
-            | ClientCommand::PromoteSideChatToMain { .. }
-            | ClientCommand::CancelSideChat { .. }
-            | ClientCommand::ListExtensions { .. }
-            | ClientCommand::RestartMcpServer { .. } => Ok(CommandOutcome::Rejected {
-                reason: "not available yet".to_string(),
-            }),
+            ClientCommand::SendSideChatMessage {
+                session_id,
+                content,
+                fresh,
+            } => self.ask_side_question(session_id, content, fresh).await,
+
+            ClientCommand::CancelSideChat { session_id } => {
+                Ok(self.cancel_side_question(session_id))
+            }
+
+            ClientCommand::PromoteSideChatToMain {
+                session_id,
+                question_seq,
+            } => self.promote_side_answer(session_id, question_seq).await,
+
+            ClientCommand::ListExtensions { session_id } => self.list_extensions(session_id).await,
+
+            ClientCommand::RestartMcpServer { session_id, server } => {
+                self.restart_server(session_id, server).await
+            }
         }
+    }
+
+    async fn list_extensions(&self, session_id: String) -> Result<CommandOutcome, CoreError> {
+        let store = Arc::clone(&self.store);
+        let extensions = self.extensions.clone();
+        let config_dir = self.config_dir.clone();
+        blocking(move || {
+            let session = store.get_session(&session_id)?;
+            let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
+            let (mut servers, mut plugins, mut skills) = (Vec::new(), Vec::new(), Vec::new());
+            if let (Some(extensions), Some(config_dir)) = (extensions, config_dir) {
+                (servers, plugins) = extensions.list(&trust);
+                skills = list_skills(&SkillSources {
+                    workspace_root: Path::new(&session.workspace_root),
+                    config_dir: &config_dir,
+                    plugin_dirs: &extensions.skill_dirs(),
+                    project_allowed: !trust.state.is_restricted(),
+                });
+            }
+            Ok(CommandOutcome::Direct(ServerEvent::ExtensionList {
+                servers,
+                plugins,
+                skills,
+            }))
+        })
+        .await
+    }
+
+    /// Starts the restart and returns. A start can take a minute, and the connection of the
+    /// client must not wait for it. The result arrives as an `ExtensionNotice`.
+    async fn restart_server(
+        &self,
+        session_id: String,
+        server: String,
+    ) -> Result<CommandOutcome, CoreError> {
+        let store = Arc::clone(&self.store);
+        let sid = session_id.clone();
+        let trust = blocking(move || {
+            let session = store.get_session(&sid)?;
+            Ok(WorkspaceTrust::evaluate(&store, &session.workspace_root))
+        })
+        .await?;
+        let extensions = match &self.extensions {
+            Some(extensions) if extensions.offers(&trust, &server) => Arc::clone(extensions),
+            _ => {
+                return Ok(CommandOutcome::Rejected {
+                    reason: format!("no MCP server '{server}' is available in this workspace"),
+                });
+            }
+        };
+        let shared = self.shared();
+        let sid = session_id.clone();
+        tokio::spawn(async move {
+            let message = match extensions.restart(&trust, &server).await {
+                Ok(()) => "restarted".to_string(),
+                Err(reason) => reason,
+            };
+            // Trust may have ended while the server was starting.
+            shared.withdraw_if_trust_ended(&trust).await;
+            shared
+                .emit(
+                    &sid,
+                    ServerEvent::ExtensionNotice {
+                        source: server,
+                        message,
+                    },
+                )
+                .await;
+        });
+        Ok(CommandOutcome::Accepted {
+            session_id: Some(session_id),
+        })
     }
 
     /// Runs a trust operation on the workspace root named by `workspace` and
@@ -2087,6 +2286,9 @@ impl CoreEngine {
             hooks_dir: self.hooks_dir.clone(),
             lsp: self.lsp.clone(),
             lsp_config: Arc::clone(&self.lsp_config),
+            extensions: self.extensions.clone(),
+            symbols: self.backends.symbol_indexes(),
+            git_binary: self.config.checkpoints.git_binary.clone(),
             default_llm_model: self.config.llm.default_model.clone(),
         }
     }
@@ -2548,16 +2750,7 @@ async fn run_single_turn(
 
     let workspace_root = PathBuf::from(&latest.workspace_root);
     let session_model = latest.model.clone();
-    let mut protected_globs: Vec<String> = shared
-        .broker
-        .protected_globs(&trust.policy.overlay)
-        .cloned()
-        .collect();
-    if trust.state.is_restricted() {
-        protected_globs.extend(latest_globs);
-    }
-    protected_globs.sort();
-    protected_globs.dedup();
+    let protected_globs = workspace_globs(&shared.broker, &trust, latest_globs);
 
     if let Some(lsp) = &shared.lsp {
         if trust.state.is_restricted() {
@@ -2582,7 +2775,7 @@ async fn run_single_turn(
         backend_name: backend_kind.as_str().to_string(),
         autonomy_mode: latest.autonomy_mode,
         protected_globs,
-        policy: trust.policy,
+        policy: trust.policy.clone(),
         initial_bundle_sha256: trust.bundle_sha256.clone(),
         hooks,
         post_edit_failures: Mutex::new(BTreeMap::new()),
@@ -2638,11 +2831,7 @@ async fn run_single_turn(
                 .await;
                 if let BackendPermissionReply::Allow { ref updated_input } = reply {
                     let effective_input = updated_input.as_ref().unwrap_or(&original_input);
-                    let (action, paths, _) = PermissionBroker::classify_tool(
-                        &tool_name,
-                        effective_input,
-                        &scope.workspace_root,
-                    );
+                    let (action, paths, _) = scope.classify(&tool_name, effective_input);
                     if action == ToolActionKind::Edit {
                         shared.lsp_before_tool(&scope, action, &paths).await;
                     }
@@ -2651,6 +2840,35 @@ async fn run_single_turn(
             })
         })
     };
+
+    let external_tools = shared.turn_tools(&scope, &trust).await;
+
+    let events = {
+        let store = Arc::clone(&shared.store);
+        let sid = sid_task.to_string();
+        blocking(move || store.events_since(&sid, 0))
+            .await
+            .unwrap_or_else(|err| {
+                warn!(error = %err, "failed to load the conversation at the start of a turn");
+                Vec::new()
+            })
+    };
+    let mut attachments = promoted_blocks(&events, queued.user_seq);
+    if queued.resolve_mentions {
+        let place = MentionPlace {
+            root: &workspace_root,
+            protected_globs: &scope.protected_globs,
+            cancel: &cancel,
+        };
+        let allowed = MentionUse::Turn {
+            scope: &scope,
+            trust: &trust,
+        };
+        let blocks = shared
+            .attach_mentions(sid_task, &queued.content, place, allowed)
+            .await;
+        attachments.extend(blocks);
+    }
 
     let mut prompt = queued.content;
     // The native agent rebuilds its history from the store, so only external CLIs
@@ -2661,15 +2879,10 @@ async fn run_single_turn(
             BackendKind::Claude | BackendKind::Codex | BackendKind::Acp
         )
     {
-        let store = Arc::clone(&shared.store);
-        let sid = sid_task.to_string();
-        let before = queued.user_seq;
-        match blocking(move || store.events_since(&sid, 0)).await {
-            Ok(events) => prompt = seed_prompt(&events, before, &prompt),
-            Err(err) => {
-                warn!(error = %err, "failed to load the conversation for a rewound session")
-            }
-        }
+        prompt = seed_prompt(&events, queued.user_seq, &prompt);
+    }
+    if backend_kind != BackendKind::Native {
+        prompt = prompt_with_blocks(&prompt, &std::mem::take(&mut attachments));
     }
 
     let after_tool = {
@@ -2679,8 +2892,7 @@ async fn run_single_turn(
             let shared = shared.clone();
             let scope = Arc::clone(&scope);
             Box::pin(async move {
-                let (action, paths, _) =
-                    PermissionBroker::classify_tool(&tool_name, &input, &scope.workspace_root);
+                let (action, paths, _) = scope.classify(&tool_name, &input);
                 match action {
                     ToolActionKind::Read => {
                         shared.lsp_after_tool(&scope, action, &paths).await;
@@ -2716,8 +2928,8 @@ async fn run_single_turn(
         protected_globs: scope.protected_globs.clone(),
         turn_seq: scope.turn_seq,
         allow_auto_compact: true,
-        external_tools: None,
-        attachments: Vec::new(),
+        external_tools,
+        attachments,
     };
 
     if matches!(
@@ -2734,7 +2946,11 @@ async fn run_single_turn(
             .await;
     }
 
-    let end = run_until_verified(shared, &scope, &queued.backend, request, on_permission).await;
+    let end = if cancel.is_cancelled() {
+        TurnEnd::Cancelled
+    } else {
+        run_until_verified(shared, &scope, &queued.backend, request, on_permission).await
+    };
 
     // Ensure any dropped permission cleanup tasks complete before reporting `idle`.
     let pending_cleanups = cleanup_tasks
@@ -2915,6 +3131,10 @@ async fn refresh_request_after_gate(
         || current_trust.bundle_sha256 != scope.initial_bundle_sha256
     {
         request.project_config_trusted = false;
+        request.external_tools = None;
+        if let Some(extensions) = &shared.extensions {
+            extensions.withdraw_project(&scope.workspace_root).await;
+        }
     }
     Ok(())
 }
@@ -2960,11 +3180,8 @@ async fn run_backend(
                     tool_name,
                     input_summary,
                 } => {
-                    let (action, _, _) = PermissionBroker::classify_tool(
-                        &tool_name,
-                        &serde_json::Value::Null,
-                        &forward_scope.workspace_root,
-                    );
+                    let (action, _, _) =
+                        forward_scope.classify(&tool_name, &serde_json::Value::Null);
                     if !matches!(action, ToolActionKind::Read | ToolActionKind::Search) {
                         forward_scope.used_tools.store(true, Ordering::Relaxed);
                     }
@@ -3259,8 +3476,7 @@ async fn evaluate_and_await_permission(
     } = shared.clone();
     let session_id = scope.session_id.clone();
     let backend_name = scope.backend_name.clone();
-    let (action, target_paths, command) =
-        PermissionBroker::classify_tool(&query.tool_name, &query.input, &scope.workspace_root);
+    let (action, target_paths, command) = scope.classify(&query.tool_name, &query.input);
     let raw_args_json = query.input.to_string();
     let perm_req = ToolPermissionRequest {
         session_id: session_id.clone(),

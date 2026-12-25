@@ -1,6 +1,7 @@
 //! MCP servers and plugins as tools of the native agent and as targets of mentions.
 
 use crate::config::ZealConfig;
+use crate::permissions::{MAX_TOOL_NAME_LEN, hashed_tool_name, provider_safe_name};
 use crate::trust::WorkspaceTrust;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -16,11 +17,10 @@ use zeal_mcp::{
     Limits, ManagerHooks, McpError, McpManager, McpPause, McpServerConfig, Origin, Resolver,
     ServerSpec, ServerStatus, ToolInfo, ValueRef,
 };
-use zeal_plugins::PluginCatalog;
+use zeal_plugins::{Override, PluginCatalog};
 use zeal_protocol::{
     ExtensionScope, McpServerInfo, McpServerState, PluginInfo, WorkspaceTrustState, redact_secrets,
 };
-use zeal_tools::sha256_hex;
 
 /// Longest time a turn waits for its servers. Slower ones join a later turn.
 const TURN_WAIT: Duration = Duration::from_secs(10);
@@ -28,8 +28,6 @@ const TURN_WAIT: Duration = Duration::from_secs(10);
 const MAX_TOOLS: usize = 128;
 /// Most bytes of names, descriptions, and schemas offered in one turn.
 const MAX_DEFINITION_BYTES: usize = 64 * 1024;
-/// Longest tool name that every provider accepts.
-const MAX_NAME_LEN: usize = 64;
 /// Prefix that keeps the servers of a repository apart from all others.
 const PROJECT_PREFIX: &str = "project-";
 
@@ -61,6 +59,8 @@ pub struct PreparedMention {
     pub args: Value,
     /// Whether the server says that the tool writes or destroys something.
     pub declared_write: bool,
+    /// Whether an argument came from the `origin` remote, which the repository controls.
+    pub uses_origin: bool,
     server: String,
     tool: String,
 }
@@ -208,6 +208,19 @@ impl Extensions {
             .collect()
     }
 
+    /// IDs of all plugins, also of those that are off, so that their mentions get a reason.
+    #[must_use]
+    pub fn plugin_ids(&self) -> Vec<&str> {
+        let plugins = self.catalog.plugins.iter();
+        plugins.map(|plugin| plugin.id.as_str()).collect()
+    }
+
+    /// Whether `server` may run in this workspace.
+    #[must_use]
+    pub fn offers(&self, trust: &WorkspaceTrust, server: &str) -> bool {
+        self.specs(trust).iter().any(|spec| spec.name == server)
+    }
+
     /// Finds the call behind a plugin mention and starts its server. Does not run it.
     pub async fn prepare_mention(
         &self,
@@ -250,6 +263,7 @@ impl Extensions {
             tool_name: full_name,
             args: call.args,
             declared_write: info.declared_write,
+            uses_origin: plugin.resolve(item, &BTreeMap::new()).is_err(),
             server: id.to_string(),
             tool: call.tool,
         })
@@ -322,10 +336,7 @@ impl Extensions {
     /// Skill directories of the enabled plugins, with the plugin ID.
     #[must_use]
     pub fn skill_dirs(&self) -> Vec<(String, PathBuf)> {
-        self.catalog
-            .enabled()
-            .filter_map(|plugin| Some((plugin.id.clone(), plugin.skills_dir.clone()?)))
-            .collect()
+        plugin_skill_dirs(&self.catalog)
     }
 
     /// All known servers and plugins with their state, without any configured value.
@@ -416,6 +427,35 @@ impl Extensions {
     }
 }
 
+/// Loads the built-in and installed plugins with the settings in `[plugins.<id>]`.
+#[must_use]
+pub fn load_plugins(config: &ZealConfig, config_dir: &Path) -> PluginCatalog {
+    let overrides = config
+        .plugins
+        .iter()
+        .map(|(id, settings)| {
+            (
+                id.clone(),
+                Override {
+                    enabled: settings.enabled,
+                    url: settings.url.clone(),
+                    bearer_from: settings.bearer_from.clone(),
+                },
+            )
+        })
+        .collect();
+    let servers: Vec<&str> = config.mcp.servers.keys().map(String::as_str).collect();
+    PluginCatalog::load(config_dir, &overrides, &servers)
+}
+
+/// Skill directories of the enabled plugins, with the plugin ID.
+pub(crate) fn plugin_skill_dirs(catalog: &PluginCatalog) -> Vec<(String, PathBuf)> {
+    catalog
+        .enabled()
+        .filter_map(|plugin| Some((plugin.id.clone(), plugin.skills_dir.clone()?)))
+        .collect()
+}
+
 fn ready(status: Option<ServerStatus>) -> Result<ServerStatus, String> {
     let Some(status) = status else {
         return Err("the MCP server was removed".to_string());
@@ -480,13 +520,7 @@ fn value_resolver(secrets: Arc<dyn SecretStore>) -> Resolver {
 /// so names of different servers never meet.
 fn full_names<'a>(server: &str, tools: &'a [ToolInfo]) -> Vec<(String, &'a ToolInfo)> {
     let prefix = format!("mcp__{server}__");
-    let safe_name = |tool: &str| -> String {
-        let cleaned = tool.chars().map(|c| match c {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' => c,
-            _ => '_',
-        });
-        prefix.chars().chain(cleaned).collect()
-    };
+    let safe_name = |tool: &str| provider_safe_name(&format!("{prefix}{tool}"));
     // Rules ignore letter case, so names may not differ in case alone.
     let mut uses: HashMap<String, usize> = HashMap::new();
     let mut originals: HashSet<&str> = HashSet::new();
@@ -512,12 +546,10 @@ fn full_names<'a>(server: &str, tools: &'a [ToolInfo]) -> Vec<(String, &'a ToolI
             Some(owner) => *owner == tool.name,
             None => uses.get(&key) == Some(&1),
         };
-        let full_name = if owns_name && safe.len() <= MAX_NAME_LEN {
+        let full_name = if owns_name && safe.len() <= MAX_TOOL_NAME_LEN {
             safe
         } else {
-            let hash = sha256_hex(tool.name.as_bytes());
-            let keep = safe.len().min(MAX_NAME_LEN - 9);
-            format!("{}_{}", &safe[..keep], &hash[..8])
+            hashed_tool_name(&safe, &tool.name)
         };
         // Only repeated tools and names made to look like a hashed one get here twice.
         if taken.insert(full_name.to_ascii_lowercase()) {

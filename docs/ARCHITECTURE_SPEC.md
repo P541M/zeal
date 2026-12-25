@@ -130,7 +130,7 @@ zeal/
 │   ├── zeal-tools/          # File read/edit/patch, ripgrep search, PTY shell, LSP client, tree-sitter, sandbox
 │   ├── zeal-browser/        # (Phase 5) CDP browser automation, DOM/console/network capture, live screencast stream
 │   ├── zeal-workspace/      # Git worktree manager, shadow git checkpoints, unified/hunk diff engine
-│   ├── zeal-mcp/            # MCP client (stdio + HTTP) + Internal MCP Bridge server
+│   ├── zeal-mcp/            # MCP client (stdio + HTTP); Internal MCP Bridge server (Phase 3C)
 │   ├── zeal-plugins/        # Plugin manifest loader (MCP server + @-mention provider + skills), keychain auth, @-mention resolver
 │   ├── zeal-agents/         # AgentBackend trait, Claude Code & Codex Rust adapters, generic ACP adapter, acp-serve, health/rate-limit monitor
 │   ├── zeal-core/           # Native agent loop, orchestrator (delegation, task queue, handoff, cross-review), permissions, hooks, memory, SQLite
@@ -179,8 +179,8 @@ zeal/
 - This guarantees **exact state parity** when both the GPUI Desktop App and the TUI are attached to the same workspace/session at the same time.
 
 ### 4.3 Core Protocol Primitives
-- **`ClientCommand`:** `CreateSession`, `SendMessage`, `SendSideChatMessage`, `PromoteSideChatToMain`, `CancelTurn`, `ApprovePermission` *(privileged)*, `DenyPermission`, `TrustWorkspace` *(privileged)*, `RevokeWorkspaceTrust` *(privileged)*, `SetAutonomyMode` *(privileged)*, `SetSessionBackend` *(privileged)*, `PinContext` *(privileged)*, `UnpinContext` *(privileged)*, `ListPins`, `CompactSession` *(privileged)*, `SaveMemory` *(privileged)*, `ApproveMemory` *(privileged)*, `DeleteMemory` *(privileged)*, `ListMemories`, `GetUsage`, `RestoreCheckpoint` *(privileged)*, `SpawnAgent`, `EnqueueTask`, `CancelTask`, `SwitchBackend`, `RequestCrossReview`, `ApplyDiffHunk`, `MergeWorktree`, `RunTerminalInput`, `BrowserNavigate` / `BrowserUserInput` / `BrowserTakeover` *(Phase 5)*, `ToggleSkill`, `ConnectPlugin`, `DisconnectPlugin`, `ResolveMentionQuery`, `UpdateSettings` *(privileged)*.
-- **`ServerEvent`:** `SessionUpdated`, `AgentStateChanged`, `TokenDelta`, `ThinkingDelta`, `SideChatDelta`, `ToolCallStarted`, `ToolCallOutput`, `ToolCallCompleted`, `PermissionRequested`, `CheckpointCreated`, `DiffUpdated`, `WorktreeStatusChanged`, `TaskQueueUpdated`, `HandoffCreated`, `CrossReviewCompleted`, `RateLimitHit`, `BrowserFrame` / `BrowserConsoleEvent` *(Phase 5)*, `MentionSuggestions`, `PluginStatusChanged`, `ProviderHealthUpdated`, `UsageUpdated`, `ContextCompacted`, `ContextCompactionFailed`, `ContextTainted`, `PinnedContext`, `MemoryList`, `MemoryChanged`, `UsageReport`, `SettingsReloaded`.
+- **`ClientCommand`:** `CreateSession`, `SendMessage`, `SendPrompt` *(privileged; the only command whose `@` mentions are resolved)*, `SendSideChatMessage` *(privileged)*, `CancelSideChat`, `PromoteSideChatToMain` *(privileged)*, `ListExtensions`, `RestartMcpServer` *(privileged)*, `CancelTurn`, `ApprovePermission` *(privileged)*, `DenyPermission`, `TrustWorkspace` *(privileged)*, `RevokeWorkspaceTrust` *(privileged)*, `SetAutonomyMode` *(privileged)*, `SetSessionBackend` *(privileged)*, `PinContext` *(privileged)*, `UnpinContext` *(privileged)*, `ListPins`, `CompactSession` *(privileged)*, `SaveMemory` *(privileged)*, `ApproveMemory` *(privileged)*, `DeleteMemory` *(privileged)*, `ListMemories`, `GetUsage`, `RestoreCheckpoint` *(privileged)*, `SpawnAgent`, `EnqueueTask`, `CancelTask`, `SwitchBackend`, `RequestCrossReview`, `ApplyDiffHunk`, `MergeWorktree`, `RunTerminalInput`, `BrowserNavigate` / `BrowserUserInput` / `BrowserTakeover` *(Phase 5)*, `ToggleSkill`, `ConnectPlugin`, `DisconnectPlugin`, `ResolveMentionQuery`, `UpdateSettings` *(privileged)*.
+- **`ServerEvent`:** `SessionUpdated`, `AgentStateChanged`, `TokenDelta`, `ThinkingDelta`, `SideChatQuestion`, `SideChatAnswer`, `SideChatPromoted`, `ContextAttached`, `ExtensionNotice`, `ExtensionList`, `ToolCallStarted`, `ToolCallOutput`, `ToolCallCompleted`, `PermissionRequested`, `CheckpointCreated`, `DiffUpdated`, `WorktreeStatusChanged`, `TaskQueueUpdated`, `HandoffCreated`, `CrossReviewCompleted`, `RateLimitHit`, `BrowserFrame` / `BrowserConsoleEvent` *(Phase 5)*, `MentionSuggestions`, `PluginStatusChanged`, `ProviderHealthUpdated`, `UsageUpdated`, `ContextCompacted`, `ContextCompactionFailed`, `ContextTainted`, `PinnedContext`, `MemoryList`, `MemoryChanged`, `UsageReport`, `SettingsReloaded`.
 - **Protocol Versioning & Auth Handshake:** Every connection opens with `Hello { protocol_version, client_kind, control_token }`; the daemon verifies the UI control token (and peer PID non-descendant status) and rejects incompatible or unauthenticated clients before accepting commands.
 
 ---
@@ -234,14 +234,15 @@ Each provider reports normalized token usage (input, cached input, output, reaso
   - Records verified repo facts (e.g., build/test commands, architecture quirks, user style preferences) with provenance and manual edit/delete controls in the UI.
   - **Anti-Poisoning Guardrail:** Agents may propose `workspace`-scoped memories automatically (tagged with `source_session_id` and untrusted provenance if external content was ingested in-turn), but writing to `global` cross-repository memory always requires explicit user approval (or manual creation) so indirect prompt injection in one repo cannot poison future sessions elsewhere.
 - **Full MCP Client (`zeal-mcp`):**
-  - Connects to external MCP servers over `stdio` and Streamable HTTP/SSE.
-  - Dynamically registers discovered MCP tools and resources into the native agent's toolset, subject to the Unified Permission Broker.
+  - Connects to external MCP servers over `stdio` and Streamable HTTP. The older HTTP+SSE transport is not supported.
+  - Offers discovered MCP tools to the native agent as `mcp__<server>__<tool>`, subject to the Unified Permission Broker. Not in Plan mode or an untrusted workspace. Resources, prompts, sampling, and elicitation come later.
 
 ### 5.5 Side Chat / Quick Questions (Zero-Pollution Ask)
 Inspired by Antigravity's side-chat workflow, **Side Chat** lets you ask quick questions, explore ideas, or clarify code/diffs **without polluting the main agent's context window or interrupting an active multi-agent run**:
 - **Context-Aware, Read-Only by Default:** Can optionally attach a snapshot of the main thread summary, currently highlighted code lines, a specific diff hunk, terminal error output, or the active Browser tab's DOM/console errors.
 - **Fast Model Routing:** Configurable to use a low-latency model (e.g., Haiku / Flash / Mini) independently of the heavy reasoning model driving the main thread.
 - **Promote or Discard:** Keep side chats ephemeral, save them as a linked Q&A thread attached to the session, or click **"Send to Main Thread"** / **"Turn into Task"** to hand an insight directly to the primary agent.
+- **First version (Phase 2B-3, TUI):** `/side <question>` sends one request without tools, with recent main conversation and local mentions as context. The answer arrives whole. `/side add` attaches it to the next main message once. Streaming, plugin mentions, and "Turn into Task" follow later.
 - **Available Everywhere:** Dedicated **Side Chat** tab in the GPUI Right Pane (and a quick toggleable split/modal in the TUI).
 
 ### 5.6 Integrated Browser & Agent Web Automation (`zeal-browser`) — *Deferred to Phase 5*
@@ -258,6 +259,8 @@ The design combines **Chrome DevTools Protocol (CDP)** for agent automation with
 - **Browser Safety:** Respects origin allowlists/denylists, isolates browser profiles per workspace (or ephemeral incognito profiles), and routes sensitive actions (e.g., navigating outside `localhost` or submitting external forms) through the Unified Permission Broker.
 
 ### 5.7 Unified `@` Mention & Workspace Context Engine
+> **Status (Phase 2B-3):** Typed mentions of files, line ranges, folders, `@symbol`, Git diffs, and commits, plus plugin items, are resolved when the turn starts, for one turn. The search palette, live environment mentions, and pinning a mention follow later.
+
 Typing `@` anywhere in the **Main Chat** or **Side Chat** composer (in both GPUI and `ratatui` TUI) opens a single fast fuzzy-search palette scoped to the **active thread's selected workspace/worktree**—unifying local repository context with connected external plugins:
 
 - **Local Workspace & Repo Mentions (Instant, `.gitignore`-Aware Index):**
@@ -370,7 +373,7 @@ All tool calls—whether from the Native Rust agent, an MCP server, or an extern
   - **Immutable Control Paths:** `.git/**` (including `.git/hooks` and `.git/config`), `.zeal/**` (`config.toml`, `hooks.toml`), `.claude/**`, `.codex/**`, `.agent/**`, `.agents/**`, `.gemini/**`, `.opencode/**`, `.mcp.json`, `opencode.json(c)`, and `bunfig.toml` are write-protected even in `Auto-Workspace` and `YOLO` modes so an agent cannot convert a file-edit grant into RCE by modifying hooks, MCP servers, or Git config.
   - **Protected Secret & State Globs:** `.env*`, `~/.ssh/**`, `~/.aws/**`, cloud credential stores, and `~/.local/state/zeal/**` (`zeal.db`, `shadows/`) block **both auto-reads and writes** across all modes, mitigating indirect prompt-injection exfiltration when untrusted `@github`/`@slack`/web content is in context.
 - **Workspace Trust & Monotonic Project Configs (D19):**
-  - Opening a new or modified repository starts in **Untrusted Workspace** state (`Plan` / safe inspection only): repo-local executable configs (`<repo>/.zeal/config.toml` LSP binary overrides, project `stdio` MCP servers, custom ACP binaries, `.zeal/hooks.toml` commands, and external CLI configs under `.claude/settings*.json`, `.claude/commands/**/*.md`, `.claude/skills/**/SKILL.md`, `.codex/config.toml`, `.codex/hooks.json`, `.codex/rules/**`, `.mcp.json`, `opencode.json(c)`, `bunfig.toml`, and the settings, hooks, policies, commands, skills, and plugins under `.agent/`, `.agents/`, `.gemini/`, and `.opencode/`) are **inert** until the user explicitly grants Workspace Trust, pinning the SHA-256 hash of those config files (any later modification re-prompts). ACP has no option that keeps an agent from loading these files, so ACP agents do not start in a restricted workspace, or if a `.env` file of the workspace or a directory above it sets variables that choose programs or servers (the review does not show `.env`).
+  - Opening a new or modified repository starts in **Untrusted Workspace** state (`Plan` / safe inspection only): repo-local executable configs (`<repo>/.zeal/config.toml` LSP binary overrides, project MCP servers over `stdio` or HTTP, custom ACP binaries, `.zeal/hooks.toml` commands, `.zeal/skills/**/SKILL.md`, and external CLI configs under `.claude/settings*.json`, `.claude/commands/**/*.md`, `.claude/skills/**/SKILL.md`, `.codex/config.toml`, `.codex/hooks.json`, `.codex/rules/**`, `.mcp.json`, `opencode.json(c)`, `bunfig.toml`, and the settings, hooks, policies, commands, skills, and plugins under `.agent/`, `.agents/`, `.gemini/`, and `.opencode/`) are **inert** until the user explicitly grants Workspace Trust, pinning the SHA-256 hash of those config files (any later modification re-prompts). ACP has no option that keeps an agent from loading these files, so ACP agents do not start in a restricted workspace, or if a `.env` file of the workspace or a directory above it sets variables that choose programs or servers (the review does not show `.env`).
   - **Monotonic Policy Merge:** Project-level `.zeal/config.toml` can *tighten* permissions (add denylists, add protected globs, lower default autonomy), never *loosen* global security policy (cannot silently elevate to `Auto-Workspace`/`YOLO` or inject auto-approved shell allowlists without explicit user confirmation).
 - **Authoritative for External Agents (D6):** Claude Code, Codex, and ACP agents are launched in their own "ask" permission modes, and every prompt is routed to the broker (Claude Code via `--permission-prompt-tool` → Internal MCP Bridge; Codex via `app-server` approval requests; ACP via `session/request_permission`). The broker applies the same mode table and lists, then either auto-answers or surfaces a unified approval card. Backends are never launched in their own bypass/YOLO modes by default.
 - **Audit Log (with Secret Redaction):** Every decision (auto or manual) is recorded with backend, tool, redacted arguments, and rule matched.
@@ -494,6 +497,7 @@ A dedicated **Skills Hub** that makes managing reusable agent workflows effortle
   - Global Zeal skills (`~/.config/zeal/skills/*/SKILL.md`)
   - Project skills (`<repo>/.zeal/skills/*/SKILL.md`)
   - Interoperable directories (`.agents/skills/`, `.claude/skills/`, custom paths) so existing skills work immediately with zero migration.
+- **Precedence:** If several skills share a name, the global one wins, then the plugin's, then the project's, so a repository cannot replace a user's skill. Project skills load only in a trusted workspace.
 - **Rich Inspection & Editing:**
   - Card/list view showing skill name, scope badge (`Global` / `Project` / `External`), trigger description, estimated token footprint, and enabled/disabled switch (global or per-workspace).
   - Built-in split **SKILL.md viewer/editor** with YAML frontmatter validation and live preview of bundled scripts/references.
@@ -504,6 +508,8 @@ A dedicated **Skills Hub** that makes managing reusable agent workflows effortle
 
 ### 10.3 Plugins, Connections & `@` Mentionable Context (`zeal-plugins`)
 A unified **Plugins & Connections** system lets users connect external services once and pull them straight into any chat—both **Main Chat** and **Side Chat**—using `@` mentions.
+
+> **Status (Phase 2B-3):** Plugins are read only from `<config_dir>/plugins/<id>/plugin.toml`, never from a repository, because a plugin mention runs without a prompt. A repository can define plain MCP servers, which need trust. The built-in GitHub preset is off by default and uses GitHub's server in read-only mode with a stored token. OAuth, multiple accounts, live search, Git installs, and other presets follow later.
 
 #### How a Plugin Works
 > **Decision (D10):** A plugin is an **MCP server + `@`-mention provider + optional skills/commands**. There are no bespoke native Rust API connectors in v1; they remain on the backburner for services where MCP proves inadequate.
@@ -576,7 +582,7 @@ Lives as the top **Profile** section inside Settings (100% locally computed from
 - `workspaces` (`id`, `root_path`, `shadow_repo_path`, `trusted`, `trusted_config_sha256`, `trusted_at`, `created_at`)
 - `sessions` (`id`, `workspace_id`, `title`, `autonomy_mode`, `active_backend`, `pinned_context_json`, `created_at`)
 - `events` (`session_id`, `seq`, `agent_id`, `event_type`, `payload_json`, `superseded_by_checkpoint_id`, `created_at`)
-- `side_chats` (`id`, `session_id`, `anchor_context_json`, `model`, `messages_json`, `created_at`)
+- Side Chat has no table of its own: questions, answers, and promotions are rows in `events`, so rewind covers them.
 - `checkpoints` (`id`, `session_id`, `turn_seq`, `shadow_commit_oid`, `summary`, `created_at`)
 - `agents` (`id`, `session_id`, `parent_agent_id`, `backend_type`, `external_session_id`, `cli_version`, `worktree_path`, `branch_name`, `status`, `rate_limited_until`)
 - `tasks` (`id`, `workspace_id`, `prompt`, `backend`, `isolation`, `autonomy_mode`, `verification_gate`, `status` [`queued` | `running` | `parked` | `done` | `failed` | `cancelled`], `session_id`, `created_at`, `finished_at`)

@@ -48,7 +48,6 @@ impl LocalContext {
     }
 
     /// Reuses a shared [`SymbolIndexes`] cache (used by `CoreEngine`).
-    #[allow(dead_code)] // Wired by CoreEngine in Task 9.
     #[must_use]
     pub(crate) fn with_symbols(mut self, symbols: Arc<SymbolIndexes>) -> Self {
         self.symbols = symbols;
@@ -520,7 +519,8 @@ fn ok_attachment(label: &str, body: String, bytes: usize, truncated: bool) -> At
     }
 }
 
-fn error_attachment(label: &str, reason: impl AsRef<str>) -> Attachment {
+/// An item that could not be attached, with the reason.
+pub(crate) fn error_attachment(label: &str, reason: impl AsRef<str>) -> Attachment {
     Attachment {
         item: AttachedItem {
             label: label.to_string(),
