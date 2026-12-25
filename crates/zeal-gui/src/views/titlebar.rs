@@ -54,8 +54,7 @@ pub(crate) fn render_titlebar(
                 .child(
                     title_btn("toggle-left", "◧", true, tokens).on_click(cx.listener(
                         |app, _ev, _w, cx| {
-                            app.state.toggle_left_pane();
-                            cx.notify();
+                            app.toggle_left_pane(cx);
                         },
                     )),
                 )
@@ -126,12 +125,46 @@ pub(crate) fn render_titlebar(
                         .child(repo_slug),
                 ),
         )
-        // Right cluster: Theme/Surface pills + [◨]
+        // Right cluster: Palette, Focus Mode, Theme/Surface pills + [◨]
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_1()
+                .child(
+                    div()
+                        .id("open-palette-btn")
+                        .cursor_pointer()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(ThemeTokens::color(tokens.bg_pill))
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child("Ctrl+K")
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.toggle_palette(cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id("toggle-focus-btn")
+                        .cursor_pointer()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(ThemeTokens::color(if state.is_focus_mode() {
+                            tokens.accent_soft
+                        } else {
+                            tokens.bg_pill
+                        }))
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child("Focus")
+                        .on_click(cx.listener(|app, _ev, window, cx| {
+                            app.toggle_focus_mode(window, cx);
+                        })),
+                )
                 .child(
                     div()
                         .id("toggle-theme")
@@ -164,9 +197,8 @@ pub(crate) fn render_titlebar(
                 )
                 .child(
                     title_btn("toggle-right", "◨", true, tokens).on_click(cx.listener(
-                        |app, _ev, _w, cx| {
-                            app.state.toggle_right_pane();
-                            cx.notify();
+                        |app, _ev, window, cx| {
+                            app.toggle_right_pane(window, cx);
                         },
                     )),
                 ),

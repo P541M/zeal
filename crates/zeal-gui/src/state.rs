@@ -1,5 +1,6 @@
 //! Headless-testable UI state reducer for `zeal-gui`.
 
+use crate::actions::{InputFocus, PendingConfirmation};
 use crate::palette::CommandPaletteState;
 use crate::right_pane::{LeftPaneState, RightPaneState};
 use crate::terminal_model::TerminalScreen;
@@ -354,6 +355,11 @@ pub struct GuiState {
     pub right_pane: RightPaneState,
     pub left_pane_open: bool,
     pub right_pane_open: bool,
+    pub saved_panes_before_focus: Option<(bool, bool)>,
+    pub input_focus: InputFocus,
+    pub side_chat_input: String,
+    pub pending_confirmation: Option<PendingConfirmation>,
+    pub action_in_flight: bool,
     pub theme_mode: ThemeMode,
     pub surface_style: SurfaceStyle,
     pub last_seq: u64,
@@ -402,6 +408,11 @@ impl GuiState {
             right_pane: RightPaneState::default(),
             left_pane_open: false,
             right_pane_open: false,
+            saved_panes_before_focus: None,
+            input_focus: InputFocus::Composer,
+            side_chat_input: String::new(),
+            pending_confirmation: None,
+            action_in_flight: false,
             theme_mode: ThemeMode::Dark,
             surface_style: SurfaceStyle::Solid,
             last_seq: 0,
@@ -523,11 +534,73 @@ impl GuiState {
     /// Toggles the left sidebar pane state.
     pub fn toggle_left_pane(&mut self) {
         self.left_pane_open = !self.left_pane_open;
+        if self.left_pane_open {
+            self.saved_panes_before_focus = None;
+        }
     }
 
     /// Toggles the right inspector pane state.
     pub fn toggle_right_pane(&mut self) {
         self.right_pane_open = !self.right_pane_open;
+        if self.right_pane_open {
+            self.saved_panes_before_focus = None;
+        } else if self.input_focus == InputFocus::Terminal
+            || self.input_focus == InputFocus::SideChatInput
+        {
+            self.input_focus = InputFocus::Composer;
+        }
+    }
+
+    /// Returns `true` when both Left and Right panes are collapsed.
+    #[must_use]
+    pub const fn is_focus_mode(&self) -> bool {
+        !self.left_pane_open && !self.right_pane_open
+    }
+
+    /// Collapses both panes into Focus Mode (remembering which panes were open),
+    /// or restores the previously open panes when already in Focus Mode.
+    pub fn toggle_focus_mode(&mut self) {
+        if self.left_pane_open || self.right_pane_open {
+            self.saved_panes_before_focus = Some((self.left_pane_open, self.right_pane_open));
+            self.left_pane_open = false;
+            self.right_pane_open = false;
+            if self.input_focus == InputFocus::Terminal
+                || self.input_focus == InputFocus::SideChatInput
+            {
+                self.input_focus = InputFocus::Composer;
+            }
+        } else {
+            let (left, right) = self.saved_panes_before_focus.take().unwrap_or((true, true));
+            if !left && !right {
+                self.left_pane_open = true;
+            } else {
+                self.left_pane_open = left;
+                self.right_pane_open = right;
+            }
+        }
+    }
+
+    /// Opens an in-window confirmation prompt unless a mutating action is already in flight.
+    pub fn request_confirmation(&mut self, confirmation: PendingConfirmation) {
+        if !self.action_in_flight {
+            self.pending_confirmation = Some(confirmation);
+        }
+    }
+
+    /// Dismisses any open in-window confirmation prompt.
+    pub fn cancel_confirmation(&mut self) {
+        self.pending_confirmation = None;
+    }
+
+    /// Confirms the pending mutating action once, marking it in-flight so it
+    /// cannot be triggered twice.
+    pub fn confirm_pending_action(&mut self) -> Option<zeal_protocol::ClientCommand> {
+        if self.action_in_flight {
+            return None;
+        }
+        let pending = self.pending_confirmation.take()?;
+        self.action_in_flight = true;
+        Some(pending.into_command())
     }
 
     /// Returns the embedded terminal screen for the active session, if any.
@@ -841,12 +914,14 @@ impl GuiState {
                 self.auto_fold_trailing_tool_groups();
             }
             ServerEvent::Error { message } => {
+                self.action_in_flight = false;
                 self.streaming = false;
                 self.thinking_started_at = None;
                 self.finish_streaming_assistant();
                 self.blocks.push(ChatBlock::SystemNotice(message));
             }
             ServerEvent::CommandRejected { reason } => {
+                self.action_in_flight = false;
                 self.worktree_pending = false;
                 self.status_message = Some(format!("Rejected: {reason}"));
             }
@@ -868,6 +943,7 @@ impl GuiState {
                 }
             }
             ServerEvent::WorktreeStatusChanged { worktree } => {
+                self.action_in_flight = false;
                 self.worktree_pending = false;
                 if worktree.status == WorktreeStatus::Active {
                     self.active_worktree_id = Some(worktree.id);
@@ -958,6 +1034,7 @@ impl GuiState {
                 skipped,
                 ..
             } => {
+                self.action_in_flight = false;
                 self.right_pane.checkpoints.record_restored(
                     &checkpoint_id,
                     restored_files,
@@ -1043,6 +1120,7 @@ impl GuiState {
                 applied_files,
                 applied_hunks,
             } => {
+                self.action_in_flight = false;
                 self.right_pane
                     .diffs
                     .record_merged(&worktree_id, &applied_files, applied_hunks);

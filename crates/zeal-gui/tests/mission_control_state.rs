@@ -1,4 +1,9 @@
-use zeal_gui::right_pane::build_terminal_input_command;
+use zeal_gui::actions::{
+    PendingConfirmation, apply_palette_action, compute_pane_widths, compute_terminal_grid,
+    sanitize_single_line, sanitize_untrusted_text,
+};
+use zeal_gui::palette::PaletteAction;
+use zeal_gui::right_pane::{RightPaneTab, build_terminal_input_command};
 use zeal_gui::state::GuiState;
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, ClientCommand,
@@ -609,4 +614,142 @@ fn other_session_events_and_session_switch_never_leak_stale_pane_data() {
     assert!(state.right_pane.files.entries.is_empty());
     assert!(state.right_pane.diffs.files.is_empty());
     assert!(state.right_pane.checkpoints.checkpoints.is_empty());
+}
+
+#[test]
+fn focus_mode_and_palette_actions_toggle_panes_and_tabs() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+
+    // Open Left Pane via palette -> emits ListSessions, ListTasks, CheckProviderHealth
+    let left_dispatch = apply_palette_action(&mut state, PaletteAction::ToggleLeftPane, 24, 80);
+    assert!(state.left_pane_open);
+    assert!(
+        left_dispatch
+            .commands
+            .iter()
+            .any(|c| matches!(c, ClientCommand::ListTasks))
+    );
+    assert!(
+        left_dispatch
+            .commands
+            .iter()
+            .any(|c| matches!(c, ClientCommand::CheckProviderHealth))
+    );
+
+    // Open Checkpoints tab via palette -> opens Right Pane, selects Checkpoints, emits ListCheckpoints
+    let cp_dispatch = apply_palette_action(&mut state, PaletteAction::OpenCheckpoints, 24, 80);
+    assert!(state.right_pane_open);
+    assert_eq!(state.right_pane.active_tab, RightPaneTab::Checkpoints);
+    assert!(
+        cp_dispatch.commands.iter().any(
+            |c| matches!(c, ClientCommand::ListCheckpoints { session_id } if session_id == "s1")
+        )
+    );
+
+    // Toggle Focus Mode collapses both panes and remembers (true, true)
+    let _ = apply_palette_action(&mut state, PaletteAction::ToggleFocusMode, 24, 80);
+    assert!(state.is_focus_mode());
+    assert!(!state.left_pane_open && !state.right_pane_open);
+
+    // Toggling Focus Mode again restores both panes
+    let _ = apply_palette_action(&mut state, PaletteAction::ToggleFocusMode, 24, 80);
+    assert!(state.left_pane_open && state.right_pane_open);
+
+    // Open Terminal via palette starts terminal and requests focus
+    let term_dispatch = apply_palette_action(&mut state, PaletteAction::OpenTerminal, 24, 80);
+    assert_eq!(state.right_pane.active_tab, RightPaneTab::Terminal);
+    assert!(term_dispatch.focus_terminal);
+    assert!(term_dispatch.commands.iter().any(|c| matches!(
+        c,
+        ClientCommand::StartTerminal {
+            session_id,
+            cols: 80,
+            rows: 24
+        } if session_id == "s1"
+    )));
+
+    // OpenFile via palette switches to Files tab and sends ReadWorkspaceFile
+    let file_dispatch = apply_palette_action(
+        &mut state,
+        PaletteAction::OpenFile("src/main.rs".to_string()),
+        24,
+        80,
+    );
+    assert_eq!(state.right_pane.active_tab, RightPaneTab::Files);
+    assert!(file_dispatch.commands.iter().any(|c| matches!(
+        c,
+        ClientCommand::ReadWorkspaceFile {
+            session_id,
+            path,
+            ..
+        } if session_id == "s1" && path == "src/main.rs"
+    )));
+}
+
+#[test]
+fn destructive_actions_require_confirmation_and_block_double_trigger() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+
+    state.request_confirmation(PendingConfirmation::RewindCheckpoint {
+        session_id: "s1".to_string(),
+        checkpoint_id: "cp-1".to_string(),
+        summary: "Before edit".to_string(),
+    });
+    assert!(state.pending_confirmation.is_some());
+
+    // First confirm emits command and marks action in-flight
+    let cmd1 = state.confirm_pending_action();
+    assert_eq!(
+        cmd1,
+        Some(ClientCommand::RestoreCheckpoint {
+            session_id: "s1".to_string(),
+            checkpoint_id: "cp-1".to_string(),
+        })
+    );
+    assert!(state.action_in_flight);
+
+    // Second confirm or new request while in-flight is blocked
+    assert_eq!(state.confirm_pending_action(), None);
+    state.request_confirmation(PendingConfirmation::DiscardWorktree {
+        worktree_id: "wt-1".to_string(),
+    });
+    assert!(state.pending_confirmation.is_none());
+
+    // Rejection clears in-flight lock and exposes reason
+    state.apply_event(global_env(ServerEvent::CommandRejected {
+        reason: "pre_merge hook failed".to_string(),
+    }));
+    assert!(!state.action_in_flight);
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Rejected: pre_merge hook failed")
+    );
+}
+
+#[test]
+fn untrusted_text_sanitizer_and_responsive_layout_math() {
+    let raw = "ok\u{202E}evil\x07\x1b[31m\nnext\tcol";
+    let clean = sanitize_untrusted_text(raw);
+    assert!(!clean.contains('\u{202E}'));
+    assert!(!clean.contains('\x07'));
+    assert!(!clean.contains('\x1b'));
+    assert!(clean.contains('\n'));
+    assert!(clean.contains('\t'));
+
+    let one_line = sanitize_single_line("hello\nworld\u{202E}!");
+    assert_eq!(one_line, "hello world!");
+
+    // At 900px with both panes open, center canvas still keeps >= 360px
+    let (left, right) = compute_pane_widths(900.0, true, true);
+    assert!(left >= 180.0);
+    assert!(right >= 240.0);
+    assert!(900.0 - left - right >= 360.0);
+
+    // Terminal grid sizing from pane pixels and monospace font metrics
+    let (rows, cols) = compute_terminal_grid(400.0, 320.0, 8.0, 16.0);
+    assert_eq!((rows, cols), (20, 50));
+    let (min_r, min_c) = compute_terminal_grid(0.0, 0.0, 8.0, 16.0);
+    assert!(min_r >= 2 && min_c >= 2);
 }

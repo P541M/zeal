@@ -1,17 +1,28 @@
-//! GPUI views composing the Phase 4A desktop shell.
+//! GPUI views composing the 3-Pane Mission Control desktop shell.
 
 mod chat;
 mod composer;
 mod launchpad;
+mod left_pane;
+mod palette_modal;
+mod right_pane;
 mod titlebar;
 
 use crate::GuiLaunchOptions;
+use crate::actions::{
+    InputFocus, TerminalKeyDecision, apply_palette_action, build_terminal_paste_command,
+    commands_for_left_pane_open, commands_for_right_tab, compute_pane_widths,
+    compute_terminal_grid, route_terminal_key, sanitize_single_line,
+};
 use crate::bridge::{BridgeEvent, GuiBridge};
+use crate::palette::build_palette_items;
+use crate::right_pane::RightPaneTab;
 use crate::state::GuiState;
+use crate::terminal_model::TerminalModifiers;
 use crate::theme::{SurfaceStyle, ThemeMode, ThemeTokens};
 use gpui::{
     Context, FocusHandle, IntoElement, KeyDownEvent, ParentElement, Render, Styled, Window, div,
-    prelude::*, px,
+    prelude::*,
 };
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -23,6 +34,10 @@ use zeal_protocol::{
 const MENTION_DEBOUNCE: Duration = Duration::from_millis(120);
 const IDLE_WAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const ACTIVE_TICK_TIMEOUT: Duration = Duration::from_millis(50);
+const TERM_CELL_WIDTH_PX: f32 = 7.4;
+const TERM_CELL_HEIGHT_PX: f32 = 16.0;
+const TERM_CHROME_HEIGHT_PX: f32 = 128.0;
+const TERM_HORIZONTAL_PAD_PX: f32 = 18.0;
 
 /// Root GPUI view binding [`GuiState`] to [`GuiBridge`].
 pub struct ZealGuiApp {
@@ -39,6 +54,7 @@ pub struct ZealGuiApp {
     pending_mention_query: Option<(String, Instant)>,
     pending_search_query: Option<(String, Instant)>,
     initial_list_requested: bool,
+    last_terminal_size: Option<(u16, u16)>,
     _poller: gpui::Task<()>,
 }
 
@@ -111,6 +127,7 @@ impl ZealGuiApp {
             pending_mention_query: None,
             pending_search_query: None,
             initial_list_requested,
+            last_terminal_size: None,
             _poller: poller,
         }
     }
@@ -197,6 +214,21 @@ impl ZealGuiApp {
                         }
                     }
                     self.state.apply_event(envelope);
+                    // If WorktreeList discovered an active worktree while Diffs tab is open,
+                    // fetch its diff automatically.
+                    if self.state.right_pane_open
+                        && self.state.right_pane.active_tab == RightPaneTab::Diffs
+                        && let Some(wt) = self.state.active_worktree_id.clone()
+                        && !self.state.right_pane.diffs.awaits(&wt)
+                    {
+                        self.state
+                            .right_pane
+                            .diffs
+                            .expect_worktree(Some(wt.clone()));
+                        let _ = self
+                            .bridge
+                            .send(ClientCommand::GetWorktreeDiff { worktree_id: wt });
+                    }
                 }
             }
         }
@@ -474,34 +506,382 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    fn send_commands(&self, commands: Vec<ClientCommand>) {
+        for cmd in commands {
+            let _ = self.bridge.send(cmd);
+        }
+    }
+
+    fn current_terminal_grid(&self, window: &Window) -> (u16, u16) {
+        let vp = window.viewport_size();
+        let (_, right_w) =
+            compute_pane_widths(f32::from(vp.width), self.state.left_pane_open, true);
+        let pane_w = (right_w - TERM_HORIZONTAL_PAD_PX).max(40.0);
+        let pane_h = (f32::from(vp.height) - TERM_CHROME_HEIGHT_PX).max(40.0);
+        compute_terminal_grid(pane_w, pane_h, TERM_CELL_WIDTH_PX, TERM_CELL_HEIGHT_PX)
+    }
+
+    pub(crate) fn toggle_left_pane(&mut self, cx: &mut Context<Self>) {
+        self.state.toggle_left_pane();
+        if self.state.left_pane_open {
+            self.send_commands(commands_for_left_pane_open(&self.state));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_right_pane(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.state.toggle_right_pane();
+        if self.state.right_pane_open {
+            let (rows, cols) = self.current_terminal_grid(window);
+            let tab = self.state.right_pane.active_tab;
+            let cmds = commands_for_right_tab(&mut self.state, tab, rows, cols);
+            self.send_commands(cmds);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_right_tab(
+        &mut self,
+        tab: RightPaneTab,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.right_pane_open = true;
+        self.state.saved_panes_before_focus = None;
+        self.state.right_pane.active_tab = tab;
+        if tab == RightPaneTab::Terminal {
+            self.state.input_focus = InputFocus::Terminal;
+        } else if self.state.input_focus == InputFocus::Terminal {
+            self.state.input_focus = InputFocus::Composer;
+        }
+        let (rows, cols) = self.current_terminal_grid(window);
+        let cmds = commands_for_right_tab(&mut self.state, tab, rows, cols);
+        self.send_commands(cmds);
+        cx.notify();
+    }
+
+    pub(crate) fn restart_terminal(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(session_id) = self.state.active_session_id.clone() else {
+            return;
+        };
+        let (rows, cols) = self.current_terminal_grid(window);
+        self.state.right_pane.open_terminal(&session_id, rows, cols);
+        self.last_terminal_size = Some((rows, cols));
+        let _ = self.bridge.send(ClientCommand::StartTerminal {
+            session_id,
+            cols,
+            rows,
+        });
+        self.state.input_focus = InputFocus::Terminal;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_focus_mode(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let (rows, cols) = self.current_terminal_grid(window);
+        let dispatch = apply_palette_action(
+            &mut self.state,
+            crate::palette::PaletteAction::ToggleFocusMode,
+            rows,
+            cols,
+        );
+        self.send_commands(dispatch.commands);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_palette(&mut self, cx: &mut Context<Self>) {
+        if self.state.palette.is_open() {
+            self.close_palette(cx);
+            return;
+        }
+        self.state.search_open = false;
+        let files: Vec<String> = self
+            .state
+            .right_pane
+            .files
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| e.path.clone())
+            .collect();
+        let items = build_palette_items(&self.state.sessions, &files);
+        self.state.palette.open(items);
+        self.state.input_focus = InputFocus::Palette;
+        if self.state.right_pane.files.entries.is_empty()
+            && let Some(sid) = self.state.active_session_id.clone()
+        {
+            self.state.right_pane.files.expect_dir(None);
+            let _ = self.bridge.send(ClientCommand::ListWorkspaceFiles {
+                session_id: sid,
+                path: None,
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_palette(&mut self, cx: &mut Context<Self>) {
+        self.state.palette.close();
+        if self.state.input_focus == InputFocus::Palette {
+            self.state.input_focus = InputFocus::Composer;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_palette_index(
+        &mut self,
+        index: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let action = self
+            .state
+            .palette
+            .filtered_items()
+            .get(index)
+            .map(|item| item.action.clone());
+        self.state.palette.close();
+        self.state.input_focus = InputFocus::Composer;
+        if let Some(action) = action {
+            self.dispatch_palette_action(action, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn dispatch_palette_action(
+        &mut self,
+        action: crate::palette::PaletteAction,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (rows, cols) = self.current_terminal_grid(window);
+        let dispatch = apply_palette_action(&mut self.state, action, rows, cols);
+        if dispatch.focus_terminal {
+            self.state.input_focus = InputFocus::Terminal;
+        }
+        self.send_commands(dispatch.commands);
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_pending_action(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.confirm_pending_action() {
+            let _ = self.bridge.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn submit_side_chat(&mut self, cx: &mut Context<Self>) {
+        let content = self.state.side_chat_input.trim().to_string();
+        if content.is_empty() {
+            return;
+        }
+        let Some(sid) = self.state.active_session_id.as_deref() else {
+            return;
+        };
+        let cmd = self
+            .state
+            .right_pane
+            .side_chat
+            .build_send_command(sid, content, false);
+        let _ = self.bridge.send(cmd);
+        self.state.side_chat_input.clear();
+        cx.notify();
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
         let key = ks.key.as_str();
+        let primary_mod = ks.modifiers.control || ks.modifiers.platform;
+
+        // 1. In-window destructive confirmation modal takes top priority.
+        if self.state.pending_confirmation.is_some() {
+            if key == "escape" {
+                self.state.cancel_confirmation();
+                cx.notify();
+            } else if key == "enter" {
+                self.confirm_pending_action(cx);
+            }
+            return;
+        }
+
+        // 2. Focused terminal captures all keys (including Ctrl+C, Ctrl+K, Tab, Escape)
+        //    except the documented F6 leave-terminal shortcut and clipboard paste.
+        if self.state.input_focus == InputFocus::Terminal
+            && self.state.right_pane_open
+            && self.state.right_pane.active_tab == RightPaneTab::Terminal
+        {
+            if key.eq_ignore_ascii_case("v")
+                && ((ks.modifiers.control && ks.modifiers.shift) || ks.modifiers.platform)
+            {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                    && let Some(sid) = self.state.active_session_id.as_deref()
+                {
+                    let bracketed = self
+                        .state
+                        .active_terminal()
+                        .is_some_and(|s| s.bracketed_paste());
+                    let _ = self
+                        .bridge
+                        .send(build_terminal_paste_command(sid, &text, bracketed));
+                }
+                return;
+            }
+            if let Some(sid) = self.state.active_session_id.as_deref() {
+                let modes = self
+                    .state
+                    .active_terminal()
+                    .map(|s| s.input_modes())
+                    .unwrap_or_default();
+                let mods = TerminalModifiers {
+                    ctrl: ks.modifiers.control,
+                    alt: ks.modifiers.alt,
+                    shift: ks.modifiers.shift,
+                };
+                match route_terminal_key(key, mods, ks.key_char.as_deref(), sid, modes) {
+                    TerminalKeyDecision::LeaveTerminal => {
+                        self.state.input_focus = InputFocus::Composer;
+                        cx.notify();
+                    }
+                    TerminalKeyDecision::Send(cmd) => {
+                        let _ = self.bridge.send(cmd);
+                    }
+                    TerminalKeyDecision::Ignore => {}
+                }
+            }
+            return;
+        }
+
+        // 3. Global modifier shortcuts (never capture bare typing keys).
+        if primary_mod && !ks.modifiers.alt {
+            if key.eq_ignore_ascii_case("k") && !ks.modifiers.shift {
+                self.toggle_palette(cx);
+                return;
+            }
+            if key.eq_ignore_ascii_case("f") && ks.modifiers.shift {
+                self.toggle_focus_mode(window, cx);
+                return;
+            }
+            if key.eq_ignore_ascii_case("b") && !ks.modifiers.shift {
+                self.toggle_left_pane(cx);
+                return;
+            }
+            if key.eq_ignore_ascii_case("j") && !ks.modifiers.shift {
+                self.toggle_right_pane(window, cx);
+                return;
+            }
+        }
+
+        // 4. Command Palette modal input.
+        if self.state.palette.is_open() {
+            if key.eq_ignore_ascii_case("v") && primary_mod {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    let mut q = self.state.palette.query().to_string();
+                    q.push_str(&text);
+                    self.state.palette.set_query(q);
+                    cx.notify();
+                }
+                return;
+            }
+            match key {
+                "escape" => self.close_palette(cx),
+                "down" => {
+                    self.state.palette.move_down();
+                    cx.notify();
+                }
+                "up" => {
+                    self.state.palette.move_up();
+                    cx.notify();
+                }
+                "enter" => {
+                    if let Some(action) = self.state.palette.confirm() {
+                        self.state.input_focus = InputFocus::Composer;
+                        self.dispatch_palette_action(action, window, cx);
+                    }
+                }
+                "backspace" => {
+                    let mut q = self.state.palette.query().to_string();
+                    q.pop();
+                    self.state.palette.set_query(q);
+                    cx.notify();
+                }
+                "space" if !primary_mod => {
+                    let mut q = self.state.palette.query().to_string();
+                    q.push(' ');
+                    self.state.palette.set_query(q);
+                    cx.notify();
+                }
+                _ => {
+                    if let Some(text) = ks.key_char.as_deref()
+                        && !primary_mod
+                    {
+                        let mut q = self.state.palette.query().to_string();
+                        q.push_str(text);
+                        self.state.palette.set_query(q);
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
 
         if key == "escape" {
             self.state.search_open = false;
             self.state.mention_suggestions.clear();
             self.state.slash_open = false;
+            self.state.input_focus = InputFocus::Composer;
             cx.notify();
             return;
         }
 
         // Clipboard paste (`Ctrl+V` / `Cmd+V`).
-        if key.eq_ignore_ascii_case("v") && (ks.modifiers.control || ks.modifiers.platform) {
+        if key.eq_ignore_ascii_case("v") && primary_mod {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 if self.state.search_open {
                     self.state.search_query.push_str(&text);
                     self.schedule_search_refresh();
+                } else if self.state.input_focus == InputFocus::SideChatInput {
+                    self.state.side_chat_input.push_str(&text);
                 } else {
                     self.state.composer_text.push_str(&text);
                     self.schedule_mention_refresh();
                 }
                 cx.notify();
+            }
+            return;
+        }
+
+        // Side Chat input focus.
+        if self.state.input_focus == InputFocus::SideChatInput
+            && self.state.right_pane_open
+            && self.state.right_pane.active_tab == RightPaneTab::SideChat
+        {
+            match key {
+                "backspace" => {
+                    self.state.side_chat_input.pop();
+                    cx.notify();
+                }
+                "enter" if ks.modifiers.shift => {
+                    self.state.side_chat_input.push('\n');
+                    cx.notify();
+                }
+                "enter" => {
+                    self.submit_side_chat(cx);
+                }
+                "space" if !primary_mod => {
+                    self.state.side_chat_input.push(' ');
+                    cx.notify();
+                }
+                _ => {
+                    if let Some(text) = ks.key_char.as_deref()
+                        && !primary_mod
+                    {
+                        self.state.side_chat_input.push_str(text);
+                        cx.notify();
+                    }
+                }
             }
             return;
         }
@@ -613,8 +993,34 @@ impl ZealGuiApp {
 }
 
 impl Render for ZealGuiApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = ThemeTokens::for_mode(self.state.theme_mode, self.state.surface_style);
+        let vp = window.viewport_size();
+        let (left_w, right_w) = compute_pane_widths(
+            f32::from(vp.width),
+            self.state.left_pane_open,
+            self.state.right_pane_open,
+        );
+
+        // Resize active PTY terminal only when computed rows/cols actually change.
+        if self.state.right_pane_open && self.state.right_pane.active_tab == RightPaneTab::Terminal
+        {
+            let (rows, cols) = self.current_terminal_grid(window);
+            if self.last_terminal_size != Some((rows, cols))
+                && let Some(sid) = self.state.active_session_id.clone()
+                && self.state.right_pane.terminal_for_session(&sid).is_some()
+            {
+                self.last_terminal_size = Some((rows, cols));
+                if let Some(screen) = self.state.right_pane.terminal_for_session_mut(&sid) {
+                    screen.resize(rows, cols);
+                }
+                let _ = self.bridge.send(ClientCommand::ResizeTerminal {
+                    session_id: sid,
+                    cols,
+                    rows,
+                });
+            }
+        }
 
         let body = if self.state.is_launchpad() {
             launchpad::render_launchpad(self, &tokens, cx).into_any_element()
@@ -624,6 +1030,7 @@ impl Render for ZealGuiApp {
 
         div()
             .id("zeal-root")
+            .relative()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .flex()
@@ -648,7 +1055,7 @@ impl Render for ZealGuiApp {
                         .child(
                             div()
                                 .text_color(ThemeTokens::color(tokens.danger))
-                                .child(format!("Disconnected: {reason}")),
+                                .child(format!("Disconnected: {}", sanitize_single_line(&reason))),
                         )
                         .when(can_reconnect, |row| {
                             row.child(
@@ -668,6 +1075,47 @@ impl Render for ZealGuiApp {
                         }),
                 )
             })
+            .when_some(self.state.status_message.clone(), |el, msg| {
+                let is_rejection = msg.starts_with("Rejected:");
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_3()
+                        .py_1()
+                        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                        .border_b_1()
+                        .border_color(ThemeTokens::color(if is_rejection {
+                            tokens.danger
+                        } else {
+                            tokens.border_hairline
+                        }))
+                        .text_xs()
+                        .child(
+                            div()
+                                .text_color(ThemeTokens::color(if is_rejection {
+                                    tokens.danger
+                                } else {
+                                    tokens.text_secondary
+                                }))
+                                .truncate()
+                                .child(sanitize_single_line(&msg)),
+                        )
+                        .child(
+                            div()
+                                .id("dismiss-status")
+                                .cursor_pointer()
+                                .px_1p5()
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child("×")
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                    app.state.status_message = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -675,19 +1123,8 @@ impl Render for ZealGuiApp {
                     .w_full()
                     .flex()
                     .flex_row()
-                    .when(self.state.left_pane_open, |el| {
-                        el.child(
-                            div()
-                                .w(px(220.0))
-                                .h_full()
-                                .border_r_1()
-                                .border_color(ThemeTokens::color(tokens.border_hairline))
-                                .bg(ThemeTokens::color(tokens.bg_surface))
-                                .p_3()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child("Threads pane (Phase 4B)"),
-                        )
+                    .when(self.state.left_pane_open && left_w > 0.0, |el| {
+                        el.child(left_pane::render_left_pane(self, left_w, &tokens, cx))
                     })
                     .child(
                         div()
@@ -698,20 +1135,16 @@ impl Render for ZealGuiApp {
                             .flex_col()
                             .child(body),
                     )
-                    .when(self.state.right_pane_open, |el| {
-                        el.child(
-                            div()
-                                .w(px(260.0))
-                                .h_full()
-                                .border_l_1()
-                                .border_color(ThemeTokens::color(tokens.border_hairline))
-                                .bg(ThemeTokens::color(tokens.bg_surface))
-                                .p_3()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child("Inspector pane (Phase 4B)"),
-                        )
+                    .when(self.state.right_pane_open && right_w > 0.0, |el| {
+                        el.child(right_pane::render_right_pane(self, right_w, &tokens, cx))
                     }),
+            )
+            .when(self.state.palette.is_open(), |el| {
+                el.child(palette_modal::render_palette_modal(self, &tokens, cx))
+            })
+            .when_some(
+                palette_modal::render_confirmation_modal(self, &tokens, cx),
+                |el, modal| el.child(modal),
             )
     }
 }

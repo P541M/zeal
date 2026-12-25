@@ -18,7 +18,6 @@ pub enum PaletteAction {
     SwitchBackendHandoff,
     SetAutonomyMode(AutonomyMode),
     CompactSession,
-    OpenSettings,
     OpenFile(String),
 }
 
@@ -440,12 +439,6 @@ pub fn build_palette_items(sessions: &[SessionSummary], files: &[String]) -> Vec
             category: "Session".to_string(),
             shortcut: None,
             action: PaletteAction::CompactSession,
-        },
-        PaletteItem {
-            label: "Open Settings".to_string(),
-            category: "App".to_string(),
-            shortcut: None,
-            action: PaletteAction::OpenSettings,
         },
     ]);
 

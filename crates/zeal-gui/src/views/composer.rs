@@ -79,6 +79,7 @@ pub(crate) fn render_composer(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_2()
@@ -88,8 +89,9 @@ pub(crate) fn render_composer(
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
-                        .gap_2()
+                        .gap_1p5()
                         .child(
                             div()
                                 .id("cycle-mode-pill")
