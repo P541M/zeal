@@ -355,7 +355,7 @@ fn migration_from_v5_backfills_session_messages_fts() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("version");
-    assert_eq!(ver, 6);
+    assert_eq!(ver, 7);
 
     assert_eq!(
         store.search_sessions("orbital", 10).expect("search user")[0].session_id,

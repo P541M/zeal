@@ -31,8 +31,8 @@ use zeal_llm::{
     parse_provider_and_model,
 };
 use zeal_protocol::{
-    BackendKind, EventEnvelope, LlmProviderKind, MemoryEntry, MemoryProvenance, MemoryScope,
-    ServerEvent,
+    ActivityKind, BackendKind, EventEnvelope, LlmProviderKind, MemoryEntry, MemoryProvenance,
+    MemoryScope, ServerEvent,
 };
 use zeal_tools::symbols::Symbol;
 use zeal_tools::{
@@ -1309,7 +1309,28 @@ async fn run_tool_dispatch(
                 );
             };
             match project_ctx.load_skill_body(&name) {
-                Some(body) => (body.to_string(), false),
+                Some(body) => {
+                    let store_act = Arc::clone(store);
+                    let sid = session_id.to_string();
+                    let skill_name = name.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(err) = store_act.record_activity(
+                            &sid,
+                            ActivityKind::SkillCall,
+                            &skill_name,
+                            BackendKind::Native,
+                        ) {
+                            tracing::warn!(
+                                session_id = %sid,
+                                skill = %skill_name,
+                                error = %err,
+                                "failed to record skill_call activity"
+                            );
+                        }
+                    })
+                    .await;
+                    (body.to_string(), false)
+                }
                 None => (format!("skill '{name}' not found"), true),
             }
         }

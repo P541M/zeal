@@ -51,10 +51,10 @@ use zeal_agents::{
 use zeal_llm::{SecretStore, parse_provider_and_model};
 use zeal_mcp::{Limits, ManagerHooks};
 use zeal_protocol::{
-    AutonomyMode, BackendKind, CheckpointKind, ClientCommand, DiffHunk, DiffLine, DiffLineKind,
-    EventEnvelope, FileDiff, FileDiffStatus, HookStage, MemoryChange, MemoryProvenance,
-    PermissionDecision, PermissionScope, ServerEvent, SessionSummary, WorkspaceFileEntry,
-    WorkspaceRef, WorkspaceTrustState, WorktreeStatus,
+    ActivityKind, AutonomyMode, BackendKind, CheckpointKind, ClientCommand, DiffHunk, DiffLine,
+    DiffLineKind, EventEnvelope, FileDiff, FileDiffStatus, HookStage, MemoryChange,
+    MemoryProvenance, PermissionDecision, PermissionScope, ServerEvent, SessionSummary,
+    WorkspaceFileEntry, WorkspaceRef, WorkspaceTrustState, WorktreeStatus,
 };
 use zeal_sandbox::SandboxPolicy;
 use zeal_tools::lsp::{LspManager, LspStatus, ProcessHooks};
@@ -2758,8 +2758,18 @@ impl CoreEngine {
                 })
             }
 
+            ClientCommand::GetProfileStats { days } => {
+                let store = Arc::clone(&self.store);
+                let stats = blocking(move || {
+                    crate::profile::compute_profile_stats(&store, days, now_unix_secs())
+                })
+                .await?;
+                Ok(CommandOutcome::Direct(ServerEvent::ProfileStatsReport {
+                    stats,
+                }))
+            }
+
             ClientCommand::GetSettings
-            | ClientCommand::GetProfileStats { .. }
             | ClientCommand::ToggleSkill { .. }
             | ClientCommand::SaveSkill { .. }
             | ClientCommand::GetSkillContent { .. }
@@ -4023,6 +4033,26 @@ async fn run_backend(
                                 .await;
                         }
                     }
+                    // Record MCP and external-backend skill activity best-effort (never fails a turn).
+                    if let Some((kind, target)) =
+                        classify_tool_activity(&tool_name, &input_summary, forward_backend)
+                    {
+                        let store_act = Arc::clone(&forward.store);
+                        let sid_act = forward_sid.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Err(err) =
+                                store_act.record_activity(&sid_act, kind, &target, forward_backend)
+                            {
+                                warn!(
+                                    session_id = %sid_act,
+                                    target = %target,
+                                    error = %err,
+                                    "failed to record tool activity"
+                                );
+                            }
+                        })
+                        .await;
+                    }
                     forward
                         .emit(
                             &forward_sid,
@@ -4950,6 +4980,38 @@ fn read_workspace_file_bounded(
         truncated,
         content,
     })
+}
+
+/// Classifies a `BackendEvent::ToolCallStarted` into a local activity counter
+/// (`McpCall` across all backends, or `SkillCall` for non-Native backends whose
+/// `load_skill` is not handled inside `native_agent.rs`).
+fn classify_tool_activity(
+    tool_name: &str,
+    input_summary: &str,
+    backend: BackendKind,
+) -> Option<(ActivityKind, String)> {
+    if crate::permissions::is_mcp_tool(tool_name) {
+        let rest = tool_name.strip_prefix("mcp__").unwrap_or(tool_name);
+        let server = rest
+            .split("__")
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(tool_name);
+        return Some((ActivityKind::McpCall, server.to_string()));
+    }
+    if backend != BackendKind::Native
+        && (tool_name.eq_ignore_ascii_case("skill") || tool_name == "load_skill")
+    {
+        let target = input_summary
+            .split_whitespace()
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_'))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("skill");
+        return Some((ActivityKind::SkillCall, target.to_string()));
+    }
+    None
 }
 
 #[cfg(test)]

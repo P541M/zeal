@@ -29,8 +29,9 @@ use zeal_agents::{
     BackendTurnRequest, BridgeEndpointConfig, PermissionCallback,
 };
 use zeal_protocol::{
-    AutonomyMode, BackendKind, EventEnvelope, HookStage, PermissionDecision, SandboxMode,
-    ServerEvent, TaskIsolation, TaskStatus, TaskSummary, WorkspaceTrustState, WorktreeStatus,
+    ActivityKind, AutonomyMode, BackendKind, EventEnvelope, HookStage, PermissionDecision,
+    SandboxMode, ServerEvent, TaskIsolation, TaskStatus, TaskSummary, WorkspaceTrustState,
+    WorktreeStatus,
 };
 use zeal_sandbox::SandboxPolicy;
 use zeal_workspace::{WorktreeManager, find_git};
@@ -630,6 +631,26 @@ impl TaskQueueScheduler {
         .await
         .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?
         .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?;
+
+        // Best-effort activity recording for queued background task execution.
+        let store_act = Arc::clone(&self.deps.store);
+        let act_sid = session_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(err) = store_act.record_activity(
+                &act_sid,
+                ActivityKind::SubagentCall,
+                initial_backend.as_str(),
+                initial_backend,
+            ) {
+                tracing::warn!(
+                    session_id = %act_sid,
+                    backend = initial_backend.as_str(),
+                    error = %err,
+                    "failed to record queued task subagent_call activity"
+                );
+            }
+        })
+        .await;
 
         // Persist the initial user message so handoffs have full context.
         let store_msg = Arc::clone(&self.deps.store);

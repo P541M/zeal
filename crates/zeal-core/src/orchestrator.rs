@@ -20,8 +20,8 @@ use zeal_agents::{
     BackendTurnRequest, BridgeEndpointConfig, PermissionCallback,
 };
 use zeal_protocol::{
-    AutonomyMode, BackendKind, EventEnvelope, SandboxMode, ServerEvent, SubagentSummary,
-    WorktreeStatus,
+    ActivityKind, AutonomyMode, BackendKind, EventEnvelope, SandboxMode, ServerEvent,
+    SubagentSummary, WorktreeStatus,
 };
 use zeal_sandbox::SandboxPolicy;
 use zeal_workspace::{WorktreeManager, diff_stat, find_git};
@@ -282,6 +282,26 @@ impl Orchestrator {
         tokio::task::spawn_blocking(move || store_ins.insert_agent(&rec_clone))
             .await
             .map_err(|err| CoreError::Internal(format!("persist agent failed: {err}")))??;
+
+        let store_act = Arc::clone(&self.store);
+        let act_sid = req.parent_session_id.clone();
+        let act_backend = req.backend;
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(err) = store_act.record_activity(
+                &act_sid,
+                ActivityKind::SubagentCall,
+                act_backend.as_str(),
+                act_backend,
+            ) {
+                warn!(
+                    session_id = %act_sid,
+                    backend = act_backend.as_str(),
+                    error = %err,
+                    "failed to record subagent_call activity"
+                );
+            }
+        })
+        .await;
 
         self.run_child_turn(
             agent_record,

@@ -18,6 +18,7 @@ pub mod orchestrator;
 pub mod paths;
 pub mod permissions;
 pub mod pins;
+pub mod profile;
 pub mod queue;
 pub mod review;
 pub mod routing;

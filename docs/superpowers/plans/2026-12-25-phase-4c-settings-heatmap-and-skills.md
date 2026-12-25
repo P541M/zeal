@@ -97,27 +97,27 @@ git commit -m "feat(protocol): bump protocol to v12 with settings hot-reload, pr
   - `EventStore::is_skill_enabled(&self, skill_id: &str) -> Result<bool, CoreError>`
   - `profile::compute_profile_stats(store: &EventStore, days: u32, today_unix: i64) -> Result<ProfileStats, CoreError>`
 
-- [ ] **Step 1: Write failing 90-day heatmap, nullable-ACP fallback & activity counter tests**
+- [x] **Step 1: Write failing 90-day heatmap, nullable-ACP fallback & activity counter tests**
 
 In `crates/zeal-core/tests/profile_heatmap.rs`, write tests:
 - `heatmap_aggregates_90_days_computes_streak_and_handles_nullable_acp_turns`: inserts `usage_ledger` rows across 4 consecutive days including an ACP row with `input_tokens = None, output_tokens = None, turn_count = 3`, plus `activity_events` for `SkillCall`, `SubagentCall`, and `McpCall`; asserts `daily_heatmap.len() == 90`, `streak_days == 4`, the ACP-only day has `intensity > 0` and `turn_count == 3`, and `skill_calls`/`subagent_calls`/`mcp_calls` + `top_skills`/`top_mcp` match exact counts.
 - `skills_state_persists_enable_disable_toggles`: toggles a skill disabled and re-enabled across store reopen.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-core --test profile_heatmap`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `SCHEMA_VERSION = 7`, `profile.rs`, and activity recording hooks**
+- [x] **Step 3: Implement `SCHEMA_VERSION = 7`, `profile.rs`, and activity recording hooks**
 
 - Compute 5 intensity levels (`0..=4`) using quartile scaling over non-zero active days (using `total_tokens` when present, falling back to `turn_count * 1000` pseudo-weight when a day only has tokenless ACP turns).
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-core
