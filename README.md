@@ -3,9 +3,9 @@
 [![CI](https://github.com/P541M/zeal/actions/workflows/ci.yml/badge.svg)](https://github.com/P541M/zeal/actions/workflows/ci.yml)
 [![License: Apache-2.0 OR MIT](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg)](#license)
 
-A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, headless CLI, and `gpui` desktop app later) that treats its own native Rust agent engine and subscribed CLI agents (**Claude Code**, **Codex CLI**, **Gemini CLI**, **OpenCode**, and custom ACP agents) as equal, first-class peers.
+A fast, native Rust coding agent workspace (interactive `ratatui` TUI, headless CLI, and native `gpui` desktop app) that treats its own native Rust agent engine and subscribed CLI agents (**Claude Code**, **Codex CLI**, **Gemini CLI**, **OpenCode**, and custom ACP agents) as equal, first-class peers.
 
-> **Status:** Early development — **Phases 0, 1A, 1B, 2A, 2B, 3A, 3B & 3C complete (all of Phase 3 complete)**, next up **Phase 4 (GPUI Desktop App)**.
+> **Status:** Early development — **Phases 0–3 & Phase 4A complete**, next up **Phase 4B (GPUI 3-Pane Mission Control, Embedded Terminal & Command Palette)**.
 
 ## Why Zeal?
 
@@ -23,11 +23,13 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, hea
 - [Phase 1A Design](docs/superpowers/specs/2026-12-23-phase-1a-design.md) & [Phase 1A Implementation Plan](docs/superpowers/plans/2026-12-23-phase-1a-tui-broker-claude.md) — Completed design and task-by-task plan for Phase 1A.
 - [Phase 1B Design](docs/superpowers/specs/2026-12-23-phase-1b-design.md) & [Phase 1B Implementation Plan](docs/superpowers/plans/2026-12-23-phase-1b-native-agent-and-codex.md) — Completed design and task-by-task plan for Phase 1B.
 - [Phase 2A Design](docs/superpowers/specs/2026-12-23-phase-2a-design.md) & [Phase 2A Implementation Plan](docs/superpowers/plans/2026-12-23-phase-2a.md) — Completed design and task-by-task plan for Phase 2A.
-- [Phase 2B-1 Design](docs/superpowers/specs/2026-12-23-phase-2b1-design.md) & [Phase 2B-1 Implementation Plan](docs/superpowers/plans/2026-12-23-phase-2b1.md) — Design and task-by-task plan for Phase 2B-1 (Code Intelligence).
+- [Phase 2B-1 Design](docs/superpowers/specs/2026-12-23-phase-2b1-design.md) & [Phase 2B-1 Implementation Plan](docs/superpowers/plans/2026-12-23-phase-2b1.md) — Completed design and task-by-task plan for Phase 2B-1 (Code Intelligence).
+- [Phase 2B-2 Design](docs/superpowers/specs/2026-12-24-phase-2b2-design.md) & [Phase 2B-2 Implementation Plan](docs/superpowers/plans/2026-12-24-phase-2b2.md) — Completed design and task-by-task plan for Phase 2B-2 (Context, Memory & Usage).
+- [Phase 2B-3 Design](docs/superpowers/specs/2026-12-24-phase-2b3-design.md) & [Phase 2B-3 Implementation Plan](docs/superpowers/plans/2026-12-24-phase-2b3.md) — Completed design and task-by-task plan for Phase 2B-3 (MCP, Plugins, Mentions & Side Chat).
 - [Phase 3A Design](docs/superpowers/specs/2026-12-23-phase-3a-design.md) & [Phase 3A Implementation Plan](docs/superpowers/plans/2026-12-23-phase-3a-acp-and-worktrees.md) — Completed design and task-by-task plan for Phase 3A.
 - [Phase 3B Design](docs/superpowers/specs/2026-12-23-phase-3b-design.md) & [Phase 3B Implementation Plan](docs/superpowers/plans/2026-12-23-phase-3b-sandbox-handoff-ratelimit.md) — Completed design and task-by-task plan for Phase 3B.
 - [Phase 3C Design](docs/superpowers/specs/2026-12-23-phase-3c-design.md) & [Phase 3C Implementation Plan](docs/superpowers/plans/2026-12-23-phase-3c-orchestration-and-queue.md) — Completed design and task-by-task plan for Phase 3C.
-- [Phase 4A Design](docs/superpowers/specs/2026-12-25-phase-4a-design.md) & [Phase 4A Implementation Plan](docs/superpowers/plans/2026-12-25-phase-4a-gpui-shell-and-chat.md) — GPUI desktop shell, daemon bridge, core chat canvas, FTS5 thread search, `@` autocomplete & Solid/Frosted themes.
+- [Phase 4A Design](docs/superpowers/specs/2026-12-25-phase-4a-design.md) & [Phase 4A Implementation Plan](docs/superpowers/plans/2026-12-25-phase-4a-gpui-shell-and-chat.md) — Completed design and task-by-task plan for Phase 4A.
 - [Phase 4B Design](docs/superpowers/specs/2026-12-25-phase-4b-design.md) & [Phase 4B Implementation Plan](docs/superpowers/plans/2026-12-25-phase-4b-mission-control-and-palette.md) — 3-pane Mission Control, Side Chat, Diffs/Worktrees, Files viewer, Checkpoints, embedded PTY terminal & Command Palette.
 - [Phase 4C Design](docs/superpowers/specs/2026-12-25-phase-4c-design.md) & [Phase 4C Implementation Plan](docs/superpowers/plans/2026-12-25-phase-4c-settings-heatmap-and-skills.md) — Settings hot-reload, Profile 90-day heatmap, Skills Hub & TUI Settings/heatmap parity.
 
@@ -45,10 +47,24 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, hea
 | **Phase 3A** | Generic ACP adapter (`agy acp`, Gemini CLI, OpenCode), `zeal acp-serve`, smart Git worktrees & hunk diff review | Complete |
 | **Phase 3B** | Baseline OS `SandboxRunner` (D20), mid-session backend handoff, rate-limit tracking | Complete |
 | **Phase 3C** | Internal MCP Bridge (D18), hierarchical delegation, background task queue, cross-agent review | Complete |
-| **Phase 4A** | GPUI desktop shell (`zeal-gui`), daemon bridge, launchpad & streaming Markdown chat, FTS5 search, `@` autocomplete, Solid/Frosted themes | Planned |
+| **Phase 4A** | GPUI desktop shell (`zeal-gui`), daemon bridge, launchpad & streaming Markdown chat, FTS5 search, `@` autocomplete, Solid/Frosted themes | Complete |
 | **Phase 4B** | GPUI 3-pane Mission Control (Left Pane, Right Pane Side Chat/Diffs/Files/Checkpoints/Terminal), Focus Mode & Command Palette (`Ctrl+K`) | Planned |
 | **Phase 4C** | Settings hot-reload (`Ctrl+,`), Profile 90-day heatmap, Skills Hub, full Settings UI & TUI Settings/heatmap parity | Planned |
 | **Phase 5** | CDP browser automation (`zeal-browser`), advanced sandbox network policies, packaging & release | Planned |
+
+## Desktop App (`zeal gui`)
+
+Launch the native GPU-accelerated GPUI desktop client attached to the same local `zeal-daemon` as the TUI (closing the window leaves the daemon and active turns running):
+
+```bash
+zeal gui
+zeal gui --session <session-id>
+zeal gui --no-daemon --backend native
+```
+
+- **Zero-Clutter Canvas:** Opens into a centered New-Chat launchpad (`workspace @ hostname`, checkout mode `Local`/`Worktree`, active Git branch, context gauge) and docks into a ~720px streaming Markdown reading column with auto-folding tool activity trees, inline permission approval cards, and Workspace Trust banners.
+- **Search & Mentions:** Full-text FTS5 thread search (`SearchSessions`) across titles and redacted messages, plus live `@` mention autocomplete (`ResolveMentionQuery`) across workspace files, symbols, Git diffs, and connected plugins (protected secret paths excluded).
+- **Themes & Surfaces:** Supports Light and Dark modes with Solid and Frosted Glass (`WindowBackgroundAppearance::Blurred`) window surfaces.
 
 ## Sandbox, Handoff & Rate Limits
 

@@ -27,8 +27,8 @@ Respect strict one-way dependencies across the workspace:
 - `zeal-workspace` — Shadow Git checkpoints: snapshot, restore, and the isolated `git` runner. Depends on no other Zeal crate.
 - `zeal-daemon` — Local IPC server/client, auto-spawn lifecycle, control-token auth, peer-PID ancestry checks, event fan-out. Depends on `zeal-protocol` and `zeal-core`.
 - `zeal-tui` — `ratatui` thin client speaking only `zeal-protocol` (via daemon IPC or `--no-daemon` in-process transport).
-- `zeal-gui` *(Phase 4)* — `gpui` thin client speaking only `zeal-protocol`.
-- `zeal-cli` — Thin binary entrypoint (`zeal`) wiring CLI flags (`clap`) to `zeal-daemon`, `zeal-tui`, and `zeal-core` (`--no-daemon`).
+- `zeal-gui` — `gpui` thin client speaking only `zeal-protocol` (via daemon IPC or `--no-daemon` in-process transport), with headless state/reducer/parser unit tests for GPU-less CI.
+- `zeal-cli` — Thin binary entrypoint (`zeal`) wiring CLI flags (`clap`) to `zeal-daemon`, `zeal-tui`, `zeal-gui` (running GPUI directly on the main OS thread), and `zeal-core` (`--no-daemon`).
 
 ## 3. Rust Coding Standards
 

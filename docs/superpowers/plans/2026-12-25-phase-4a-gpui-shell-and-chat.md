@@ -45,25 +45,25 @@
   - New `ClientCommand` variants (non-privileged): `SearchSessions { query: String, #[serde(default)] limit: u32 }`, `ResolveMentionQuery { session_id: String, query: String, #[serde(default)] limit: u32 }`, `GetWorkspaceInfo { workspace_root: String }`
   - New `ServerEvent` variants: `SessionSearchResults { query: String, matches: Vec<SessionSearchMatch> }`, `MentionSuggestions { query: String, items: Vec<MentionSuggestion> }`, `WorkspaceInfo { workspace_root: String, hostname: String, git_branch: Option<String>, is_git_repo: bool }`
 
-- [ ] **Step 1: Write failing protocol v10 roundtrip & privilege tests**
+- [x] **Step 1: Write failing protocol v10 roundtrip & privilege tests**
 
 In `crates/zeal-protocol/tests/protocol_roundtrip.rs`, add `roundtrip_phase_4a_search_mentions_and_workspace_info` and verify `SearchSessions`, `ResolveMentionQuery`, and `GetWorkspaceInfo` are non-privileged.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-protocol`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement protocol v10 types and update match sites**
+- [x] **Step 3: Implement protocol v10 types and update match sites**
 
 Update `crates/zeal-protocol/src/lib.rs` and exhaustive match arms across `zeal-core`, `zeal-daemon`, and `zeal-tui`.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-protocol crates/zeal-core crates/zeal-daemon crates/zeal-tui
@@ -87,29 +87,29 @@ git commit -m "feat(protocol): bump protocol to v10 with SearchSessions, Resolve
   - `mentions::suggest_mentions(...) -> Vec<MentionSuggestion>`
   - `CoreEngine` handling of `SearchSessions`, `ResolveMentionQuery`, and `GetWorkspaceInfo`
 
-- [ ] **Step 1: Write failing FTS5 search, mention-filter, and workspace-info tests**
+- [x] **Step 1: Write failing FTS5 search, mention-filter, and workspace-info tests**
 
 In `crates/zeal-core/tests/gui_backend_queries.rs`, write tests:
 - `search_sessions_finds_title_and_message_text_and_sanitizes_fts_syntax`: creates 2 sessions with distinct titles/messages, asserts `SearchSessions` returns matching session with snippet, and asserts queries containing `foo:bar -baz* "unclosed` do NOT error.
 - `resolve_mention_query_matches_files_symbols_git_and_excludes_secrets`: creates `src/composer.rs`, `.env.local`, `.git/config`; queries `"comp"` (returns `src/composer.rs`), `"git-"` (returns `@git-diff`, `@git-staged`, `@git-branch`), and `".env"` / `".git"` (returns zero protected file suggestions).
 - `get_workspace_info_returns_hostname_and_git_branch`: verifies `is_git_repo == true` and branch name inside a temp Git repo, and `is_git_repo == false` outside one.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-core --test gui_backend_queries`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `SCHEMA_VERSION = 6` FTS5 index, `suggest_mentions`, and engine handlers**
+- [x] **Step 3: Implement `SCHEMA_VERSION = 6` FTS5 index, `suggest_mentions`, and engine handlers**
 
 - Always quote/escape user FTS5 tokens safely and index only `redact_secrets`-cleaned text.
 - Filter every file suggestion through `code_intel::is_excluded` / `zeal_workspace::is_builtin_secret`.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-core crates/zeal-daemon
@@ -139,7 +139,7 @@ git commit -m "feat(core,daemon): add FTS5 session search, mention autocomplete,
   - `pub enum ChatBlock { User(String), Assistant { thinking: String, markdown: String, streaming: bool }, ToolGroup(ToolActivityGroup), SystemNotice(String), HandoffDivider { from: BackendKind, to: BackendKind, reason: String } }`
   - `pub struct GuiState`: full pure UI state (`apply_event(&mut self, EventEnvelope)`, `is_launchpad(&self) -> bool`, `navigate_back()`, `navigate_forward()`, `toggle_tool_group(idx)`, `toggle_left_pane()`, `toggle_right_pane()`, `set_theme(ThemeMode, SurfaceStyle)`, `active_mention_prefix(&self) -> Option<&str>`, `accept_mention(&mut self, insert_text: &str)`)
 
-- [ ] **Step 1: Write failing `GuiState` reducer, auto-fold, history nav & mention tests**
+- [x] **Step 1: Write failing `GuiState` reducer, auto-fold, history nav & mention tests**
 
 In `crates/zeal-gui/tests/gui_state.rs`, write tests:
 - `launchpad_transitions_to_chat_and_replays_in_lockstep`: feeds a full turn (`SessionCreated`, `UserMessage`, `ThinkingDelta`, `ToolCallStarted`, `ToolCallCompleted`, `TokenDelta`, `TurnCompleted`) into both a live `GuiState` and a late-attaching `GuiState`; asserts `is_launchpad()` switches `true -> false`, the tool group is expanded while tools run and **auto-folds** once `TokenDelta` arrives, and both states match identically!
@@ -147,22 +147,22 @@ In `crates/zeal-gui/tests/gui_state.rs`, write tests:
 - `composer_mention_detection_and_insertion`: tests typing `"check @comp"` extracts `Some("comp")` and `accept_mention("@src/composer.rs")` replaces `@comp` cleanly with `"check @src/composer.rs "`.
 - `permission_card_and_trust_banner_lifecycle`: verifies `PermissionRequested` -> `PermissionResolved` and `WorkspaceTrustStatus(Untrusted)` -> `WorkspaceTrustStatus(Trusted)`.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-gui --test gui_state`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `zeal-gui` crate skeleton, `state.rs`, and `theme.rs`**
+- [x] **Step 3: Implement `zeal-gui` crate skeleton, `state.rs`, and `theme.rs`**
 
 - Keep `state.rs` and `theme.rs` completely independent of `gpui::Window` so headless CI tests run fast and deterministically.
 - Verify `gpui` compiles cleanly on Windows MSVC (`cargo check -p zeal-gui`).
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add Cargo.toml Cargo.lock crates/zeal-gui
@@ -185,27 +185,27 @@ git commit -m "feat(gui): scaffold zeal-gui crate with headless GuiState reducer
   - `pub enum MarkdownBlock { Heading { level: u8, spans: Vec<InlineSpan> }, Paragraph(Vec<InlineSpan>), CodeBlock { lang: Option<String>, code: String, closed: bool }, BulletItem(Vec<InlineSpan>), NumberedItem { number: u32, spans: Vec<InlineSpan> } }`
   - `pub fn parse_streaming_markdown(input: &str) -> Vec<MarkdownBlock>`
 
-- [ ] **Step 1: Write failing streaming Markdown tests**
+- [x] **Step 1: Write failing streaming Markdown tests**
 
 In `crates/zeal-gui/src/markdown.rs`, write tests:
 - `parses_headings_lists_bold_code_and_fenced_blocks`
 - `handles_unclosed_code_fence_bold_and_multibyte_utf8_streaming`: feeds every UTF-8 prefix of a mixed Markdown document containing emojis, CJK, bold, inline code, and a Rust fenced block into `parse_streaming_markdown` and asserts zero panics and valid trailing `CodeBlock { closed: false }` before closing fence arrives.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-gui markdown`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `crates/zeal-gui/src/markdown.rs`**
+- [x] **Step 3: Implement `crates/zeal-gui/src/markdown.rs`**
 
 - Pure, allocation-lean line-by-line block parser + inline span scanner operating on `char_indices()` (never slicing raw byte offsets blindly).
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-gui
@@ -233,27 +233,27 @@ git commit -m "feat(gui): add streaming-safe incremental Markdown block and inli
   - `pub struct GuiLaunchOptions { pub no_daemon: bool, pub session_id: Option<String>, pub workspace_root: String, pub backend: Option<BackendKind>, pub model: Option<String>, pub autonomy_mode: Option<AutonomyMode> }`
   - `pub fn run_gui(opts: GuiLaunchOptions) -> Result<(), GuiError>`: opens GPUI `Window` with `WindowBackgroundAppearance::Blurred` when `SurfaceStyle::Frosted` is selected (else `Opaque`), renders `Titlebar` + centered `Launchpad` (transitioning to ~720px `ChatView` + `Composer`), inline permission cards, Workspace Trust banner, and `@` mention / `🔍` search popovers.
 
-- [ ] **Step 1: Write failing daemon-bridge multi-client lockstep test**
+- [x] **Step 1: Write failing daemon-bridge multi-client lockstep test**
 
 In `crates/zeal-gui/tests/daemon_bridge.rs`, write `gui_bridge_mirrors_tui_client_and_leaves_daemon_alive_on_drop`:
 - Starts a real `DaemonServer` in a `TempDir`, connects a `GuiBridge` (`ClientKind::Gui`) and a `DaemonClient` (`ClientKind::Tui`) to the same session, sends a prompt from the TUI client, feeds events received by `GuiBridge` into `GuiState`, asserts both mirror the exact stream, then drops `GuiBridge` and asserts the daemon and TUI client remain alive and functional!
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-gui --test daemon_bridge`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `bridge.rs` and GPUI views (`titlebar.rs`, `launchpad.rs`, `chat.rs`, `composer.rs`)**
+- [x] **Step 3: Implement `bridge.rs` and GPUI views (`titlebar.rs`, `launchpad.rs`, `chat.rs`, `composer.rs`)**
 
 - Wire `WindowOptions` with `WindowBackgroundAppearance` respecting `SurfaceStyle`.
 - Ensure clicking `Allow once` / `Allow session` / `Deny` sends `ApprovePermission` / `DenyPermission`, clicking a tool disclosure header calls `toggle_tool_group`, and typing `@` debounces `ResolveMentionQuery`.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-gui
@@ -274,20 +274,20 @@ git commit -m "feat(gui): implement GPUI daemon bridge, titlebar, launchpad, cha
 - Produces:
   - `zeal gui [--no-daemon] [--session <id>] [--backend ...] [--model ...] [--mode ...]`
 
-- [ ] **Step 1: Write failing CLI `gui` subcommand help test**
+- [x] **Step 1: Write failing CLI `gui` subcommand help test**
 
 In `crates/zeal-cli/tests/cli_modes.rs`, add `cli_help_lists_gui_subcommand` verifying `zeal --help` lists `gui` and `zeal gui --help` parses `--no-daemon`, `--session`, `--backend`, `--model`, and `--mode`.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-cli cli_help_lists_gui_subcommand`
 Expected: FAIL.
 
-- [ ] **Step 3: Wire `Commands::Gui` in `crates/zeal-cli/src/main.rs`**
+- [x] **Step 3: Wire `Commands::Gui` in `crates/zeal-cli/src/main.rs`**
 
 - Note: GPUI's `Application::new().run(...)` owns the main OS thread, so dispatch `Commands::Gui` *before* entering `#[tokio::main]` (or build a `tokio::runtime::Runtime` inside non-GUI branches while `Commands::Gui` runs directly on the main thread with `GuiBridge`'s background tokio runtime!). This is critical on macOS/Windows UI event loops!
 
-- [ ] **Step 4: Run full workspace verification**
+- [x] **Step 4: Run full workspace verification**
 
 Run:
 ```powershell
@@ -297,7 +297,7 @@ cargo test --workspace
 ```
 Expected: All tests pass, 0 clippy warnings, formatting clean.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-cli
@@ -308,9 +308,9 @@ git commit -m "feat(cli): add zeal gui entrypoint running GPUI on the main threa
 
 ## Phase 4A Exit Checklist
 
-- [ ] `zeal gui` launches the native GPUI desktop app on the main OS thread (both daemon IPC and `--no-daemon`).
-- [ ] `zeal gui` and `zeal` (TUI) attach to the same live daemon session and mirror events in lockstep; closing the GUI leaves the daemon running.
-- [ ] Centered launchpad transitions to ~720px streaming Markdown + auto-folding tool activity tree + inline permission approval cards + Workspace Trust banner.
-- [ ] `🔍` FTS5 thread search (`SearchSessions`) and `@` mention autocomplete (`ResolveMentionQuery`) work without leaking protected paths or failing on FTS syntax.
-- [ ] Solid Light, Solid Dark, and Frosted Glass surface modes render cleanly.
-- [ ] All workspace checks (`fmt`, `clippy -D warnings`, `test`) pass cleanly on Windows CI.
+- [x] `zeal gui` launches the native GPUI desktop app on the main OS thread (both daemon IPC and `--no-daemon`).
+- [x] `zeal gui` and `zeal` (TUI) attach to the same live daemon session and mirror events in lockstep; closing the GUI leaves the daemon running.
+- [x] Centered launchpad transitions to ~720px streaming Markdown + auto-folding tool activity tree + inline permission approval cards + Workspace Trust banner.
+- [x] `🔍` FTS5 thread search (`SearchSessions`) and `@` mention autocomplete (`ResolveMentionQuery`) work without leaking protected paths or failing on FTS syntax.
+- [x] Solid Light, Solid Dark, and Frosted Glass surface modes render cleanly.
+- [x] All workspace checks (`fmt`, `clippy -D warnings`, `test`) pass cleanly on Windows CI.
