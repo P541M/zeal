@@ -1485,16 +1485,26 @@ async fn roundtrip_phase_4b_files_and_terminal_types() {
             truncated: false,
             content: "pub fn demo() {}\n".to_string(),
         },
+        ServerEvent::TerminalStarted {
+            session_id: "sess-4b".to_string(),
+            terminal_id: 1_766_000_000_000,
+            output_seq: 3,
+            tail: "$ ".to_string(),
+        },
         ServerEvent::TerminalOutput {
             session_id: "sess-4b".to_string(),
+            terminal_id: 1_766_000_000_000,
+            output_seq: 4,
             data: "\x1b[32mOK\x1b[0m\r\n".to_string(),
         },
         ServerEvent::TerminalExited {
             session_id: "sess-4b".to_string(),
+            terminal_id: 1_766_000_000_000,
             exit_code: Some(0),
         },
         ServerEvent::TerminalExited {
             session_id: "sess-4b".to_string(),
+            terminal_id: 1_766_000_000_000,
             exit_code: None,
         },
     ];

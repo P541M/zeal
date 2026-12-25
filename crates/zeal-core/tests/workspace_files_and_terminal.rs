@@ -365,6 +365,73 @@ async fn workspace_file_browser_lists_non_secret_files_and_blocks_env_and_traver
     }
 }
 
+async fn read_file(
+    engine: &CoreEngine,
+    session_id: &str,
+    path: &str,
+    lines: (Option<usize>, Option<usize>),
+) -> (String, usize, String) {
+    let outcome = engine
+        .handle_command(
+            ClientCommand::ReadWorkspaceFile {
+                session_id: session_id.to_string(),
+                path: path.to_string(),
+                start_line: lines.0,
+                end_line: lines.1,
+            },
+            true,
+        )
+        .await
+        .expect("read");
+    match outcome {
+        CommandOutcome::Direct(ServerEvent::WorkspaceFileContent {
+            path,
+            total_lines,
+            content,
+            ..
+        }) => (path, total_lines, content),
+        other => panic!("expected WorkspaceFileContent for {path}, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn file_viewer_keeps_line_numbers_and_the_requested_path() {
+    let dir = TempDir::new().expect("tempdir");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(ws.join("src")).expect("mkdir");
+    std::fs::write(ws.join("blank.txt"), "\n\nthird\n\nfifth\n").expect("write");
+    // The long line ends in the middle of a read block, and more lines follow in it.
+    let long = "x".repeat(70_000);
+    std::fs::write(ws.join("long.txt"), format!("{long}\nsecond\nthird\n")).expect("write");
+    std::fs::write(ws.join("src/main.rs"), "fn main() {}\n").expect("write");
+    let engine = new_engine(&dir);
+    let session = create_session(&engine, &ws).await;
+
+    let (_, total, content) = read_file(&engine, &session, "blank.txt", (None, None)).await;
+    assert_eq!((total, content.as_str()), (5, "\n\nthird\n\nfifth"));
+    let (_, _, content) = read_file(&engine, &session, "blank.txt", (Some(4), Some(5))).await;
+    assert_eq!(content, "\nfifth");
+
+    let (_, total, content) = read_file(&engine, &session, "long.txt", (Some(2), None)).await;
+    assert_eq!((total, content.as_str()), (3, "second\nthird"));
+
+    #[cfg(windows)]
+    let linked = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([ws.join("linked"), ws.join("src")])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(ws.join("src"), ws.join("linked")).is_ok();
+    assert!(linked, "failed to create a link");
+    let (path, _, content) = read_file(&engine, &session, "linked/main.rs", (None, None)).await;
+    assert_eq!(
+        (path.as_str(), content.as_str()),
+        ("linked/main.rs", "fn main() {}")
+    );
+    engine.shutdown().await;
+}
+
 #[tokio::test]
 async fn at_mention_line_range_resolves_gui_format() {
     let dir = TempDir::new().expect("tempdir");
@@ -388,8 +455,36 @@ async fn at_mention_line_range_resolves_gui_format() {
     assert!(!block.contains("line-26"), "{block}");
 }
 
+/// The ID printed as `CHILD=<pid>`, once it is complete.
+fn child_pid(output: &str) -> Option<u32> {
+    output.split("CHILD=").skip(1).find_map(|rest| {
+        let digits = rest.find(|c: char| !c.is_ascii_digit())?;
+        rest[..digits].parse().ok()
+    })
+}
+
+#[cfg(windows)]
+fn is_alive(pid: u32) -> bool {
+    let out = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+        .expect("tasklist");
+    String::from_utf8_lossy(&out.stdout).contains(&pid.to_string())
+}
+
+#[cfg(unix)]
+fn is_alive(pid: u32) -> bool {
+    std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .is_ok_and(|out| {
+            let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            !state.is_empty() && !state.starts_with('Z')
+        })
+}
+
 #[tokio::test]
-async fn interactive_terminal_starts_scrubs_zeal_env_runs_command_and_closes_cleanly() {
+async fn interactive_terminal_runs_commands_and_ends_with_everything_it_started() {
     let dir = TempDir::new().expect("tempdir");
     let ws = dir.path().join("ws");
     std::fs::create_dir_all(&ws).expect("mkdir ws");
@@ -436,10 +531,28 @@ async fn interactive_terminal_starts_scrubs_zeal_env_runs_command_and_closes_cle
         .await
         .expect("start terminal");
 
+    let started = recv_event(&mut client).await;
+    let first_id = match started.event {
+        ServerEvent::TerminalStarted {
+            terminal_id, tail, ..
+        } if tail.is_empty() => terminal_id,
+        other => panic!("expected TerminalStarted, got {other:?}"),
+    };
+
+    // The shell also shows what is typed, so the marker is not part of the input. The
+    // process in the background must end with the terminal.
     #[cfg(windows)]
-    let cmd_input = "echo ZEAL_PTY_OK_99\r\n";
+    let cmd_input = concat!(
+        "start /b powershell -NoProfile -NonInteractive -Command ",
+        "\"'CHILD='+$PID; Start-Sleep 300\"\r\n",
+        "echo PTY_%OS%_OK\r\n"
+    );
+    #[cfg(windows)]
+    let marker = "PTY_Windows_NT_OK";
     #[cfg(not(windows))]
-    let cmd_input = "echo ZEAL_PTY_OK_99\n";
+    let cmd_input = "sleep 300 & echo CHILD=$!\necho PTY_$((90+9))_OK\n";
+    #[cfg(not(windows))]
+    let marker = "PTY_99_OK";
 
     client
         .send_command(ClientCommand::RunTerminalInput {
@@ -450,12 +563,13 @@ async fn interactive_terminal_starts_scrubs_zeal_env_runs_command_and_closes_cle
         .expect("run input");
 
     let mut collected = String::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !collected.contains("ZEAL_PTY_OK_99") {
+    let mut last_seq = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !collected.contains(marker) || child_pid(&collected).is_none() {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(
             !rem.is_zero(),
-            "timed out waiting for ZEAL_PTY_OK_99; got: {collected:?}"
+            "timed out waiting for {marker}; got: {collected:?}"
         );
         let env = timeout(rem, client.recv_event())
             .await
@@ -464,10 +578,14 @@ async fn interactive_terminal_starts_scrubs_zeal_env_runs_command_and_closes_cle
             .expect("not eof");
         if let ServerEvent::TerminalOutput {
             session_id: sid,
+            terminal_id,
+            output_seq,
             data,
         } = env.event
         {
-            assert_eq!(sid, session_id);
+            assert_eq!((sid.as_str(), terminal_id), (session_id.as_str(), first_id));
+            assert_eq!(output_seq, last_seq + 1);
+            last_seq = output_seq;
             collected.push_str(&data);
         }
     }
@@ -499,17 +617,20 @@ async fn interactive_terminal_starts_scrubs_zeal_env_runs_command_and_closes_cle
         .expect("second start terminal");
     let tail_ev = recv_event(&mut client2).await;
     match tail_ev.event {
-        ServerEvent::TerminalOutput {
+        ServerEvent::TerminalStarted {
             session_id: sid,
-            data,
+            terminal_id,
+            output_seq,
+            tail,
         } => {
-            assert_eq!(sid, session_id);
+            assert_eq!((sid.as_str(), terminal_id), (session_id.as_str(), first_id));
+            assert!(output_seq >= last_seq);
             assert!(
-                data.contains("ZEAL_PTY_OK_99"),
-                "expected tail to include recent output, got: {data:?}"
+                tail.contains(marker),
+                "expected tail to include recent output, got: {tail:?}"
             );
         }
-        other => panic!("expected TerminalOutput tail on re-attach, got {other:?}"),
+        other => panic!("expected TerminalStarted on re-attach, got {other:?}"),
     }
 
     // Resize succeeds.
@@ -551,12 +672,45 @@ async fn interactive_terminal_starts_scrubs_zeal_env_runs_command_and_closes_cle
         }
     }
 
+    let child = child_pid(&collected).expect("child pid");
+    let gone = async {
+        while is_alive(child) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    timeout(Duration::from_secs(10), gone)
+        .await
+        .expect("a background process outlived the terminal");
+
+    // A new terminal has a higher id, so clients can tell late events of the first one.
+    let outcome = engine
+        .handle_command(
+            ClientCommand::StartTerminal {
+                session_id: session_id.clone(),
+                cols: 80,
+                rows: 24,
+            },
+            true,
+        )
+        .await
+        .expect("start again");
+    assert!(
+        matches!(
+            &outcome,
+            CommandOutcome::Direct(ServerEvent::TerminalStarted { terminal_id, tail, .. })
+                if *terminal_id > first_id && tail.is_empty()
+        ),
+        "got {outcome:?}"
+    );
+
     // Terminal events must NOT be persisted in SQLite.
     let persisted = engine.events_since(&session_id, 0).await.expect("events");
     assert!(
         persisted.iter().all(|e| !matches!(
             e.event,
-            ServerEvent::TerminalOutput { .. } | ServerEvent::TerminalExited { .. }
+            ServerEvent::TerminalStarted { .. }
+                | ServerEvent::TerminalOutput { .. }
+                | ServerEvent::TerminalExited { .. }
         )),
         "terminal events must not be saved in SQLite: {persisted:?}"
     );

@@ -30,7 +30,7 @@ use crate::store::{
     CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,
     WorktreeRecord, now_unix_secs,
 };
-use crate::terminal::{StartTerminalOutcome, TERMINAL_BROADCAST_CAPACITY, TerminalManager};
+use crate::terminal::{TERMINAL_BROADCAST_CAPACITY, TerminalFollower, TerminalManager};
 use crate::trust::{ProjectPolicy, WorkspaceTrust};
 use crate::usage::{LedgerEntry, TurnUsage};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1297,7 +1297,9 @@ impl CoreEngine {
     /// Cancels side questions, background tasks, terminals, the Internal MCP Bridge, and all MCP servers.
     /// Call this before the process ends.
     pub async fn shutdown(&self) {
-        self.terminals.close_all();
+        // Closing a terminal can block.
+        let terminals = Arc::clone(&self.terminals);
+        let closing = tokio::task::spawn_blocking(move || terminals.close_all());
         self.orchestrator.cancel_all();
         self.queue.shutdown().await;
         self.bridge_cancel.cancel();
@@ -1307,6 +1309,9 @@ impl CoreEngine {
         self.end_side_questions().await;
         if let Some(extensions) = &self.extensions {
             extensions.shutdown().await;
+        }
+        if let Err(err) = closing.await {
+            warn!(error = %err, "failed to close the terminals");
         }
     }
 
@@ -1351,6 +1356,12 @@ impl CoreEngine {
     #[must_use]
     pub fn subscribe_terminal_events(&self) -> broadcast::Receiver<EventEnvelope> {
         self.terminal_tx.subscribe()
+    }
+
+    /// Terminal events for a client that missed some of [`Self::subscribe_terminal_events`].
+    #[must_use]
+    pub fn catch_up_terminals(&self, follower: &TerminalFollower) -> Vec<EventEnvelope> {
+        follower.catch_up(|session_id| self.terminals.snapshot(session_id))
     }
 
     /// Queries persisted events for `session_id` with `seq > last_seen_seq`.
@@ -2657,7 +2668,9 @@ impl CoreEngine {
                     Ok(file_read) => {
                         Ok(CommandOutcome::Direct(ServerEvent::WorkspaceFileContent {
                             session_id,
-                            path: file_read.rel_path,
+                            // As requested, which is how the client recognizes the answer. A
+                            // link inside the workspace would resolve to another path.
+                            path,
                             start_line: file_read.start_line,
                             total_lines: file_read.total_lines,
                             truncated: file_read.truncated,
@@ -2699,21 +2712,7 @@ impl CoreEngine {
                 })
                 .await?;
                 match started {
-                    Ok(StartTerminalOutcome::Started) => Ok(CommandOutcome::Accepted {
-                        session_id: Some(session_id),
-                    }),
-                    Ok(StartTerminalOutcome::AlreadyRunning { tail }) => {
-                        if tail.is_empty() {
-                            Ok(CommandOutcome::Accepted {
-                                session_id: Some(session_id),
-                            })
-                        } else {
-                            Ok(CommandOutcome::Direct(ServerEvent::TerminalOutput {
-                                session_id,
-                                data: tail,
-                            }))
-                        }
-                    }
+                    Ok(snapshot) => Ok(CommandOutcome::Direct(snapshot.into_event(session_id))),
                     Err(reason) => Ok(CommandOutcome::Rejected { reason }),
                 }
             }
@@ -4679,7 +4678,6 @@ const MAX_FILE_VIEW_SCAN_BYTES: usize = 4 * 1024 * 1024;
 const PROTECTED_OR_INVALID_PATH_ERR: &str = "access to path is not allowed";
 
 struct WorkspaceFileRead {
-    rel_path: String,
     start_line: usize,
     total_lines: usize,
     truncated: bool,
@@ -4805,9 +4803,8 @@ fn read_workspace_file_bounded(
     }
 
     let canonical_ws = canonicalize_with_ancestors(workspace_root);
-    let (rel_path, canonical_target) =
-        pins::resolve_and_validate_file(workspace_root, raw_path, globs)
-            .map_err(|_| PROTECTED_OR_INVALID_PATH_ERR.to_string())?;
+    let (_, canonical_target) = pins::resolve_and_validate_file(workspace_root, raw_path, globs)
+        .map_err(|_| PROTECTED_OR_INVALID_PATH_ERR.to_string())?;
     if broker.is_protected_read_path(&canonical_target, &canonical_ws, overlay) {
         return Err(PROTECTED_OR_INVALID_PATH_ERR.to_string());
     }
@@ -4829,7 +4826,9 @@ fn read_workspace_file_bounded(
     // Re-check after opening to guard against symlink/junction swaps.
     let (_, rechecked) = pins::resolve_and_validate_file(workspace_root, raw_path, globs)
         .map_err(|_| PROTECTED_OR_INVALID_PATH_ERR.to_string())?;
-    if broker.is_protected_read_path(&rechecked, &canonical_ws, overlay) {
+    if broker.is_protected_read_path(&rechecked, &canonical_ws, overlay)
+        || !pins::is_opened_from(&file, &rechecked)
+    {
         return Err(PROTECTED_OR_INVALID_PATH_ERR.to_string());
     }
 
@@ -4884,9 +4883,9 @@ fn read_workspace_file_bounded(
                 truncated = true;
                 window_full = true;
             } else {
-                let sep_len = usize::from(!content.is_empty());
+                let sep_len = usize::from(lines_emitted > 0);
                 if content.len() + sep_len + trimmed_line.len() > zeal_tools::MAX_READ_BYTES {
-                    if content.is_empty() {
+                    if lines_emitted == 0 {
                         let mut end = zeal_tools::MAX_READ_BYTES.min(trimmed_line.len());
                         while end > 0 && !trimmed_line.is_char_boundary(end) {
                             end -= 1;
@@ -4896,7 +4895,7 @@ fn read_workspace_file_bounded(
                     truncated = true;
                     window_full = true;
                 } else {
-                    if !content.is_empty() {
+                    if lines_emitted > 0 {
                         content.push('\n');
                     }
                     content.push_str(trimmed_line);
@@ -4907,21 +4906,24 @@ fn read_workspace_file_bounded(
 
         if hit_line_cap {
             truncated = true;
-            // Drain until next newline or scan cap without allocating.
-            let mut drain_buf = [0u8; 4096];
+            // Skip the rest of the line without keeping it.
             while total_bytes_scanned < MAX_FILE_VIEW_SCAN_BYTES {
-                let to_read = (MAX_FILE_VIEW_SCAN_BYTES - total_bytes_scanned).min(drain_buf.len());
-                let read_n = reader
-                    .read(&mut drain_buf[..to_read])
+                let buffered = reader
+                    .fill_buf()
                     .map_err(|err| format!("cannot read file: {err}"))?;
-                if read_n == 0 {
+                if buffered.is_empty() {
                     break;
                 }
-                if drain_buf[..read_n].contains(&0) {
+                let line_end = buffered.iter().position(|&b| b == b'\n');
+                let used = line_end
+                    .map_or(buffered.len(), |at| at + 1)
+                    .min(MAX_FILE_VIEW_SCAN_BYTES - total_bytes_scanned);
+                if buffered[..used].contains(&0) {
                     return Err("binary files are not supported".to_string());
                 }
-                total_bytes_scanned = total_bytes_scanned.saturating_add(read_n);
-                if drain_buf[..read_n].contains(&b'\n') {
+                reader.consume(used);
+                total_bytes_scanned += used;
+                if line_end.is_some_and(|at| at < used) {
                     break;
                 }
             }
@@ -4930,7 +4932,6 @@ fn read_workspace_file_bounded(
 
     let actual_start = if total_lines == 0 { 0 } else { req_start };
     Ok(WorkspaceFileRead {
-        rel_path,
         start_line: actual_start,
         total_lines,
         truncated,

@@ -1009,9 +1009,13 @@ async fn terminal_events_reach_only_subscribed_privileged_clients_never_descenda
         .expect("priv start terminal");
 
     #[cfg(windows)]
-    let cmd_line = "echo DAEMON_SECRET_TERM_77\r\n";
+    let cmd_line = "echo DAEMON_%OS%_77\r\n";
+    #[cfg(windows)]
+    let marker = "DAEMON_Windows_NT_77";
     #[cfg(not(windows))]
-    let cmd_line = "echo DAEMON_SECRET_TERM_77\n";
+    let cmd_line = "echo DAEMON_$((70+7))\n";
+    #[cfg(not(windows))]
+    let marker = "DAEMON_77";
 
     priv_sub
         .send_command(ClientCommand::RunTerminalInput {
@@ -1024,7 +1028,7 @@ async fn terminal_events_reach_only_subscribed_privileged_clients_never_descenda
     // Privileged subscribed client receives TerminalOutput containing the marker.
     let mut output = String::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !output.contains("DAEMON_SECRET_TERM_77") {
+    while !output.contains(marker) {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(
             !rem.is_zero(),
@@ -1038,6 +1042,7 @@ async fn terminal_events_reach_only_subscribed_privileged_clients_never_descenda
         if let ServerEvent::TerminalOutput {
             session_id: sid,
             data,
+            ..
         } = env.event
         {
             assert_eq!(sid, session_id);
@@ -1086,7 +1091,9 @@ async fn terminal_events_reach_only_subscribed_privileged_clients_never_descenda
     assert!(
         descendant_events.iter().all(|e| !matches!(
             e.event,
-            ServerEvent::TerminalOutput { .. } | ServerEvent::TerminalExited { .. }
+            ServerEvent::TerminalStarted { .. }
+                | ServerEvent::TerminalOutput { .. }
+                | ServerEvent::TerminalExited { .. }
         )),
         "descendant must NEVER receive terminal events: {descendant_events:?}"
     );
@@ -1108,7 +1115,9 @@ async fn terminal_events_reach_only_subscribed_privileged_clients_never_descenda
     assert!(
         persisted.iter().all(|e| !matches!(
             e.event,
-            ServerEvent::TerminalOutput { .. } | ServerEvent::TerminalExited { .. }
+            ServerEvent::TerminalStarted { .. }
+                | ServerEvent::TerminalOutput { .. }
+                | ServerEvent::TerminalExited { .. }
         )),
         "SQLite must not persist terminal events"
     );

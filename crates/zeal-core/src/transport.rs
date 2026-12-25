@@ -1,5 +1,6 @@
 use crate::CoreError;
 use crate::engine::{CommandOutcome, CoreEngine};
+use crate::terminal::TerminalFollower;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
@@ -79,6 +80,7 @@ async fn run_transport_loop(
     // Highest sequence number already delivered to this client per session (including
     // `SessionCreated` forwarded from `CreateSession` prior to `SubscribeSession`).
     let mut delivered_seq: HashMap<String, u64> = HashMap::new();
+    let mut terminals = TerminalFollower::default();
 
     loop {
         tokio::select! {
@@ -205,6 +207,7 @@ async fn run_transport_loop(
                                 }
                             }
                             Ok(CommandOutcome::Direct(event)) => {
+                                terminals.note(&event);
                                 let env = EventEnvelope {
                                     session_id: String::new(),
                                     seq: 0,
@@ -284,15 +287,23 @@ async fn run_transport_loop(
             term_res = terminal_rx.recv() => {
                 match term_res {
                     Ok(envelope) => {
-                        if subscriptions.contains_key(&envelope.session_id)
-                            && event_tx.send(envelope).await.is_err()
-                        {
+                        if !subscriptions.contains_key(&envelope.session_id) {
+                            continue;
+                        }
+                        terminals.note(&envelope.event);
+                        if event_tx.send(envelope).await.is_err() {
                             return;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // Losing old terminal output on a slow client is acceptable;
-                        // persisted session events stay on their own broadcast channel.
+                        // A slow client loses old output, but must not miss that a terminal
+                        // ended. Persisted events are on their own channel.
+                        for env in engine.catch_up_terminals(&terminals) {
+                            terminals.note(&env.event);
+                            if event_tx.send(env).await.is_err() {
+                                return;
+                            }
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => {}
                 }

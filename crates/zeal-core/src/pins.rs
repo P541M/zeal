@@ -260,6 +260,58 @@ pub(crate) fn resolve_and_validate_file(
     Ok((rel_posix, canonical_target))
 }
 
+/// Whether `file` is the one at the canonical path `expected`. A path that is checked before
+/// and after opening can still have led elsewhere in between.
+pub(crate) fn is_opened_from(file: &File, expected: &Path) -> bool {
+    path_of_open_file(file).is_ok_and(|path| canonicalize_with_ancestors(&path) == expected)
+}
+
+#[cfg(windows)]
+fn path_of_open_file(file: &File) -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+    let mut buf = vec![0u16; 1024];
+    loop {
+        let capacity = u32::try_from(buf.len()).map_err(std::io::Error::other)?;
+        // SAFETY: the handle is open while `file` is borrowed, and `buf` has `capacity`
+        // elements.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), capacity, 0)
+        } as usize;
+        if len == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if len < buf.len() {
+            return Ok(std::ffi::OsString::from_wide(&buf[..len]).into());
+        }
+        // The path did not fit; `len` is the size it needs.
+        buf.resize(len + 1, 0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn path_of_open_file(file: &File) -> std::io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: the descriptor is open while `file` is borrowed, and `F_GETPATH` writes at most
+    // `PATH_MAX` bytes.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    buf.truncate(buf.iter().position(|&b| b == 0).unwrap_or(buf.len()));
+    Ok(std::ffi::OsString::from_vec(buf).into())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn path_of_open_file(file: &File) -> std::io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
 /// Re-validates `raw_path` inside `root`, reads it (or an optional 1-based
 /// inclusive line range), redacts secrets before cutting, and bounds to
 /// `max_file_bytes.min(remaining_bytes)`.
@@ -298,7 +350,10 @@ pub(crate) fn read_bounded_file(
         return Err(format!("'{rel}' is not a regular file"));
     }
     // Re-check canonical path after opening to guard against symlink/junction swaps.
-    let _ = resolve_and_validate_file(root, raw_path, globs)?;
+    let (_, rechecked) = resolve_and_validate_file(root, raw_path, globs)?;
+    if !is_opened_from(&file, &rechecked) {
+        return Err(format!("'{rel}' changed while it was opened"));
+    }
 
     let cap = max_file_bytes.min(remaining_bytes);
 

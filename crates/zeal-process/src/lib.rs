@@ -34,6 +34,67 @@ fn apply_env(cmd: &mut Command, vars: Vec<(String, String)>) {
     }
 }
 
+/// Kills every process in the session that the process `leader` started with `setsid`,
+/// whatever process group it is in. Processes that started their own session are not found.
+#[cfg(unix)]
+pub fn kill_session(leader: u32) {
+    /// A process can start another one between listing and killing.
+    const MAX_ROUNDS: usize = 8;
+
+    let Ok(session) = libc::pid_t::try_from(leader) else {
+        return;
+    };
+    if session <= 1 {
+        return;
+    }
+    let mut killed = std::collections::HashSet::new();
+    for _ in 0..MAX_ROUNDS {
+        let mut found_new = false;
+        for pid in process_ids() {
+            // SAFETY: these calls take no pointers. `getsid` fails for processes that ended.
+            unsafe {
+                if libc::getsid(pid) == session {
+                    libc::kill(pid, libc::SIGKILL);
+                    found_new |= killed.insert(pid);
+                }
+            }
+        }
+        if !found_new {
+            return;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn process_ids() -> Vec<libc::pid_t> {
+    // SAFETY: without a buffer the call only returns how many processes there are.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let Ok(count) = usize::try_from(count) else {
+        return Vec::new();
+    };
+    // Room for processes that start in the meantime.
+    let mut pids = vec![0; count + 64];
+    let Ok(size) = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice())) else {
+        return Vec::new();
+    };
+    // SAFETY: `pids` is a writable buffer of `size` bytes.
+    let written = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
+    pids.truncate(usize::try_from(written).unwrap_or(0));
+    pids.retain(|&pid| pid > 0);
+    pids
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn process_ids() -> Vec<libc::pid_t> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .collect()
+}
+
 /// Finds the program to start for a CLI configured as `binary`.
 ///
 /// On Windows, npm installs CLIs as `.cmd` files, but starting a bare name only
@@ -207,6 +268,7 @@ impl ManagedChild {
             cmd.process_group(0);
         }
 
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut child = cmd.spawn()?;
 
         #[cfg(windows)]

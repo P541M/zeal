@@ -1118,6 +1118,7 @@ impl TuiApp {
             | ServerEvent::WorkspaceInfo { .. }
             | ServerEvent::WorkspaceFileList { .. }
             | ServerEvent::WorkspaceFileContent { .. }
+            | ServerEvent::TerminalStarted { .. }
             | ServerEvent::TerminalOutput { .. }
             | ServerEvent::TerminalExited { .. } => {}
         }

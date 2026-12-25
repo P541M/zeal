@@ -11,12 +11,14 @@ use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_s
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::warn;
-use zeal_protocol::{EventEnvelope, SandboxMode, ServerEvent};
+#[cfg(windows)]
+use zeal_protocol::SandboxMode;
+use zeal_protocol::{EventEnvelope, ServerEvent};
 use zeal_sandbox::{SandboxPolicy, SandboxRunner};
 
 /// Minimum allowed terminal columns or rows.
@@ -46,13 +48,95 @@ const COALESCE_WINDOW: Duration = Duration::from_millis(4);
 /// Callback invoked with the child OS PID on spawn or exit.
 pub type TerminalPidCallback = Arc<dyn Fn(u32) + Send + Sync>;
 
-/// Outcome of [`TerminalManager::start`].
+/// How long the last output may take after the shell ended. A program that left the
+/// terminal's session can hold it open for as long as it runs.
+const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(2);
+
+/// What a client needs to show a running terminal and to continue with its live output.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StartTerminalOutcome {
-    /// A new interactive shell was spawned for this session.
-    Started,
-    /// A terminal was already running; returns the bounded recent output tail.
-    AlreadyRunning { tail: String },
+pub struct TerminalSnapshot {
+    pub terminal_id: u64,
+    /// Number of the last output included in `tail`.
+    pub output_seq: u64,
+    /// Recent output, at most [`MAX_TERMINAL_TAIL_BYTES`].
+    pub tail: String,
+}
+
+impl TerminalSnapshot {
+    /// The event that tells a client about this terminal.
+    #[must_use]
+    pub fn into_event(self, session_id: String) -> ServerEvent {
+        ServerEvent::TerminalStarted {
+            session_id,
+            terminal_id: self.terminal_id,
+            output_seq: self.output_seq,
+            tail: self.tail,
+        }
+    }
+}
+
+/// The terminals one client was told about, so it can catch up after it missed events.
+#[derive(Debug, Default)]
+pub struct TerminalFollower {
+    shown: HashMap<String, u64>,
+}
+
+impl TerminalFollower {
+    /// Must see every event sent to the client.
+    pub fn note(&mut self, event: &ServerEvent) {
+        match event {
+            ServerEvent::TerminalStarted {
+                session_id,
+                terminal_id,
+                ..
+            }
+            | ServerEvent::TerminalOutput {
+                session_id,
+                terminal_id,
+                ..
+            } => {
+                let shown = self.shown.entry(session_id.clone()).or_default();
+                *shown = (*shown).max(*terminal_id);
+            }
+            // The end of an earlier terminal can arrive after a new one started.
+            ServerEvent::TerminalExited {
+                session_id,
+                terminal_id,
+                ..
+            } if self
+                .shown
+                .get(session_id)
+                .is_some_and(|shown| shown <= terminal_id) =>
+            {
+                self.shown.remove(session_id);
+            }
+            _ => {}
+        }
+    }
+
+    /// Events that replace what the client missed: the recent output of terminals that still
+    /// run, and the end of the others.
+    #[must_use]
+    pub fn catch_up(
+        &self,
+        running: impl Fn(&str) -> Option<TerminalSnapshot>,
+    ) -> Vec<EventEnvelope> {
+        self.shown
+            .iter()
+            .map(|(session_id, terminal_id)| EventEnvelope {
+                session_id: session_id.clone(),
+                seq: 0,
+                event: match running(session_id) {
+                    Some(snapshot) => snapshot.into_event(session_id.clone()),
+                    None => ServerEvent::TerminalExited {
+                        session_id: session_id.clone(),
+                        terminal_id: *terminal_id,
+                        exit_code: None,
+                    },
+                },
+            })
+            .collect()
+    }
 }
 
 /// Validates terminal dimensions (`1..=1000`).
@@ -85,11 +169,20 @@ struct TerminalHandleState {
     job_guard: Option<zeal_sandbox::JobObjectGuard>,
 }
 
+#[derive(Default)]
+struct RecentOutput {
+    seq: u64,
+    tail: String,
+}
+
 struct TerminalSession {
+    id: u64,
     #[cfg(unix)]
     pid: Option<u32>,
     state: Mutex<TerminalHandleState>,
-    tail: Mutex<String>,
+    /// Output is sent to clients while this is locked, so a snapshot includes exactly the
+    /// output up to its number.
+    recent: Mutex<RecentOutput>,
     closed: AtomicBool,
 }
 
@@ -98,32 +191,35 @@ impl TerminalSession {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Ok(mut guard) = self.state.lock() {
-            // Drop writer channel first so the writer thread exits promptly.
+        let handles = self.state.lock().ok().map(|mut guard| {
+            // Without the writer channel the writer thread ends.
             guard.writer_tx.take();
-
             #[cfg(windows)]
-            {
-                // Dropping the JobObjectGuard terminates the entire process tree.
-                guard.job_guard.take();
-            }
-            #[cfg(unix)]
-            if let Some(p) = self.pid
-                && let Ok(pgid) = i32::try_from(p)
-                && pgid > 0
-            {
-                // SAFETY: send SIGKILL to the process group created by PTY spawn.
-                unsafe {
-                    libc::kill(-pgid, libc::SIGKILL);
-                }
-            }
-
-            if let Some(mut killer) = guard.killer.take() {
-                let _ = killer.kill();
-            }
-            // Drop master PTY handle so the blocking reader thread unblocks and exits.
-            guard.master.take();
+            let job = guard.job_guard.take();
+            #[cfg(not(windows))]
+            let job = ();
+            (job, guard.killer.take(), guard.master.take())
+        });
+        // Closing these can take a while, so it happens without the lock.
+        let Some((job, killer, master)) = handles else {
+            return;
+        };
+        // Dropping the job ends the whole process tree.
+        #[cfg(windows)]
+        drop(job);
+        #[cfg(not(windows))]
+        let () = job;
+        // An interactive shell gives every job its own process group. All of them stay in
+        // the session of the shell.
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            zeal_agents::process::kill_session(pid);
         }
+        if let Some(mut killer) = killer {
+            let _ = killer.kill();
+        }
+        // Lets the blocking reader thread end.
+        drop(master);
     }
 
     fn write_bytes(&self, data: Vec<u8>) -> Result<(), String> {
@@ -164,11 +260,17 @@ impl TerminalSession {
             .map_err(|err| format!("failed to resize terminal: {err}"))
     }
 
-    fn recent_tail(&self) -> String {
-        self.tail
+    fn snapshot(&self) -> TerminalSnapshot {
+        let (output_seq, tail) = self
+            .recent
             .lock()
-            .map(|t| t.clone())
-            .unwrap_or_else(|_| String::new())
+            .map(|recent| (recent.seq, recent.tail.clone()))
+            .unwrap_or_default();
+        TerminalSnapshot {
+            terminal_id: self.id,
+            output_seq,
+            tail,
+        }
     }
 }
 
@@ -176,20 +278,41 @@ impl TerminalSession {
 pub struct TerminalManager {
     sessions: Arc<Mutex<HashMap<String, Arc<TerminalSession>>>>,
     terminal_tx: broadcast::Sender<EventEnvelope>,
+    next_id: AtomicU64,
 }
 
 impl TerminalManager {
     /// Creates a new [`TerminalManager`] publishing ephemeral live events to `terminal_tx`.
     #[must_use]
     pub fn new(terminal_tx: broadcast::Sender<EventEnvelope>) -> Self {
+        // Ids also have to grow when the daemon restarts, because clients stay open.
+        let first_id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|now| u64::try_from(now.as_millis()).ok())
+            .unwrap_or_default();
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             terminal_tx,
+            next_id: AtomicU64::new(first_id),
         }
     }
 
-    /// Starts an interactive terminal for `session_id` in `cwd`, or returns the
-    /// bounded recent output tail if one is already running.
+    /// The running terminal of `session_id`, if there is one.
+    #[must_use]
+    pub fn snapshot(&self, session_id: &str) -> Option<TerminalSnapshot> {
+        self.running(session_id).map(|session| session.snapshot())
+    }
+
+    fn running(&self, session_id: &str) -> Option<Arc<TerminalSession>> {
+        let map = self.sessions.lock().ok()?;
+        map.get(session_id)
+            .filter(|session| !session.closed.load(Ordering::SeqCst))
+            .cloned()
+    }
+
+    /// Starts an interactive terminal for `session_id` in `cwd`, or changes the one that is
+    /// already running to the new size.
     ///
     /// Must be invoked on a blocking thread (`tokio::task::spawn_blocking`) so
     /// PTY setup never blocks the async runtime.
@@ -204,17 +327,15 @@ impl TerminalManager {
         on_spawn: TerminalPidCallback,
         on_pid_exit: TerminalPidCallback,
         runtime: tokio::runtime::Handle,
-    ) -> Result<StartTerminalOutcome, String> {
+    ) -> Result<TerminalSnapshot, String> {
         validate_dimensions(cols, rows)?;
 
         // If a live terminal already exists for this session, do not spawn a second shell.
-        if let Ok(map) = self.sessions.lock()
-            && let Some(existing) = map.get(session_id)
-            && !existing.closed.load(Ordering::SeqCst)
-        {
-            return Ok(StartTerminalOutcome::AlreadyRunning {
-                tail: existing.recent_tail(),
-            });
+        if let Some(existing) = self.running(session_id) {
+            if let Err(err) = existing.resize(cols, rows) {
+                warn!(error = %err, "failed to resize the running terminal");
+            }
+            return Ok(existing.snapshot());
         }
 
         if !cwd.is_dir() {
@@ -225,8 +346,10 @@ impl TerminalManager {
         }
 
         SandboxRunner::validate_policy(policy).map_err(|err| err.to_string())?;
+        #[cfg(windows)]
         let sandbox_enabled = policy.mode != SandboxMode::Off;
-        if sandbox_enabled {
+        // The shell gets it as its temporary directory in every mode.
+        if !policy.temp_dir.as_os_str().is_empty() {
             SandboxRunner::create_private_temp_dir(&policy.temp_dir)
                 .map_err(|err| err.to_string())?;
         }
@@ -241,7 +364,7 @@ impl TerminalManager {
             })
             .map_err(|err| format!("failed to open PTY: {err}"))?;
 
-        let cmd = build_interactive_shell_command(cwd, policy);
+        let cmd = build_interactive_shell_command(cwd, policy, std::env::vars().collect());
         let mut child = pair
             .slave
             .spawn_command(cmd)
@@ -313,6 +436,7 @@ impl TerminalManager {
         let dsr_writer_tx = writer_tx.clone();
 
         let session = Arc::new(TerminalSession {
+            id: self.next_id.fetch_add(1, Ordering::SeqCst),
             #[cfg(unix)]
             pid,
             state: Mutex::new(TerminalHandleState {
@@ -322,7 +446,7 @@ impl TerminalManager {
                 #[cfg(windows)]
                 job_guard,
             }),
-            tail: Mutex::new(String::new()),
+            recent: Mutex::new(RecentOutput::default()),
             closed: AtomicBool::new(false),
         });
 
@@ -335,13 +459,13 @@ impl TerminalManager {
             if let Some(existing) = map.get(session_id)
                 && !existing.closed.load(Ordering::SeqCst)
             {
-                let tail = existing.recent_tail();
+                let snapshot = existing.snapshot();
                 drop(map);
                 session.terminate();
                 if let Some(p) = pid {
                     on_pid_exit(p);
                 }
-                return Ok(StartTerminalOutcome::AlreadyRunning { tail });
+                return Ok(snapshot);
             }
             map.insert(session_id.to_string(), Arc::clone(&session));
         }
@@ -362,7 +486,11 @@ impl TerminalManager {
         let _ = std::thread::Builder::new()
             .name("zeal-pty-reader".to_string())
             .spawn(move || {
-                let mut decoder = PtyChunkDecoder::default();
+                let mut decoder = PtyChunkDecoder {
+                    // Only ConPTY itself asks; elsewhere a program wants the real position.
+                    answers_cursor_queries: cfg!(windows),
+                    ..PtyChunkDecoder::default()
+                };
                 let mut buf = [0u8; 4096];
                 loop {
                     match reader.read(&mut buf) {
@@ -386,8 +514,8 @@ impl TerminalManager {
                 }
             });
 
-        // Wait thread: unregisters PID on exit, terminates any leftover tree, removes session.
-        let (exit_tx, exit_rx) = oneshot::channel::<Option<i32>>();
+        // Wait thread: terminates any leftover tree, unregisters the PID, removes the session.
+        let (exit_tx, mut exit_rx) = oneshot::channel::<Option<i32>>();
         let sessions_ref = Arc::clone(&self.sessions);
         let session_ref = Arc::clone(&session);
         let sid_wait = session_id.to_string();
@@ -395,10 +523,11 @@ impl TerminalManager {
             .name("zeal-pty-wait".to_string())
             .spawn(move || {
                 let code = child.wait().ok().map(|s| s.exit_code() as i32);
+                // First, because what is left of the tree is recognized by this PID (D18).
+                session_ref.terminate();
                 if let Some(p) = pid {
                     on_pid_exit(p);
                 }
-                session_ref.terminate();
                 if let Ok(mut map) = sessions_ref.lock()
                     && map
                         .get(&sid_wait)
@@ -414,7 +543,28 @@ impl TerminalManager {
         let session_out = Arc::clone(&session);
         let sid_out = session_id.to_string();
         runtime.spawn(async move {
-            while let Some(mut batch) = raw_rx.recv().await {
+            let mut exit_code = None;
+            // Set once the shell ended.
+            let mut drain_until: Option<tokio::time::Instant> = None;
+            loop {
+                let next = if let Some(until) = drain_until {
+                    tokio::time::timeout_at(until, raw_rx.recv())
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    tokio::select! {
+                        chunk = raw_rx.recv() => chunk,
+                        code = &mut exit_rx => {
+                            exit_code = code.ok().flatten();
+                            drain_until = Some(tokio::time::Instant::now() + DRAIN_AFTER_EXIT);
+                            continue;
+                        }
+                    }
+                };
+                let Some(mut batch) = next else {
+                    break;
+                };
                 let deadline = tokio::time::Instant::now() + COALESCE_WINDOW;
                 while batch.len() < COALESCE_MAX_BYTES {
                     let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -427,31 +577,42 @@ impl TerminalManager {
                     }
                 }
 
-                if let Ok(mut tail) = session_out.tail.lock() {
-                    append_tail_bounded(&mut tail, &batch, MAX_TERMINAL_TAIL_BYTES);
-                }
+                let Ok(mut recent) = session_out.recent.lock() else {
+                    break;
+                };
+                recent.seq += 1;
+                append_tail_bounded(&mut recent.tail, &batch, MAX_TERMINAL_TAIL_BYTES);
                 let _ = terminal_tx.send(EventEnvelope {
                     session_id: sid_out.clone(),
                     seq: 0,
                     event: ServerEvent::TerminalOutput {
                         session_id: sid_out.clone(),
+                        terminal_id: session_out.id,
+                        output_seq: recent.seq,
                         data: batch,
                     },
                 });
+                drop(recent);
+                if drain_until.is_some_and(|until| until <= tokio::time::Instant::now()) {
+                    break;
+                }
             }
 
-            let exit_code = exit_rx.await.ok().flatten();
+            if drain_until.is_none() {
+                exit_code = exit_rx.await.ok().flatten();
+            }
             let _ = terminal_tx.send(EventEnvelope {
                 session_id: sid_out.clone(),
                 seq: 0,
                 event: ServerEvent::TerminalExited {
                     session_id: sid_out,
+                    terminal_id: session_out.id,
                     exit_code,
                 },
             });
         });
 
-        Ok(StartTerminalOutcome::Started)
+        Ok(session.snapshot())
     }
 
     /// Queues interactive input bytes to `session_id`'s running terminal without blocking.
@@ -521,7 +682,11 @@ impl Drop for TerminalManager {
     }
 }
 
-fn build_interactive_shell_command(cwd: &Path, policy: &SandboxPolicy) -> CommandBuilder {
+fn build_interactive_shell_command(
+    cwd: &Path,
+    policy: &SandboxPolicy,
+    vars: Vec<(String, String)>,
+) -> CommandBuilder {
     #[cfg(windows)]
     let mut cmd = {
         let shell = std::env::var("COMSPEC")
@@ -547,13 +712,16 @@ fn build_interactive_shell_command(cwd: &Path, policy: &SandboxPolicy) -> Comman
 
     cmd.cwd(cwd);
     cmd.env_clear();
-    for (k, v) in SandboxRunner::build_env(policy, std::env::vars().collect()) {
+    for (k, v) in SandboxRunner::build_env(policy, vars) {
         cmd.env(k, v);
     }
     #[cfg(windows)]
     {
         cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
     }
+    // The daemon has none, or that of the terminal it was started from.
+    #[cfg(not(windows))]
+    cmd.env("TERM", "xterm-256color");
     cmd
 }
 
@@ -565,6 +733,8 @@ fn build_interactive_shell_command(cwd: &Path, policy: &SandboxPolicy) -> Comman
 #[derive(Default)]
 struct PtyChunkDecoder {
     pending: Vec<u8>,
+    /// Whether step 1 applies.
+    answers_cursor_queries: bool,
 }
 
 impl PtyChunkDecoder {
@@ -574,10 +744,11 @@ impl PtyChunkDecoder {
         self.pending.extend_from_slice(bytes);
 
         let mut dsr_count = 0usize;
-        while let Some(pos) = self
-            .pending
-            .windows(Self::DSR.len())
-            .position(|w| w == Self::DSR)
+        while self.answers_cursor_queries
+            && let Some(pos) = self
+                .pending
+                .windows(Self::DSR.len())
+                .position(|w| w == Self::DSR)
         {
             self.pending.drain(pos..pos + Self::DSR.len());
             dsr_count += 1;
@@ -587,7 +758,9 @@ impl PtyChunkDecoder {
         let dsr_holdback = (1..Self::DSR.len())
             .rev()
             .find(|&k| {
-                self.pending.len() >= k && self.pending[self.pending.len() - k..] == Self::DSR[..k]
+                self.answers_cursor_queries
+                    && self.pending.len() >= k
+                    && self.pending[self.pending.len() - k..] == Self::DSR[..k]
             })
             .unwrap_or(0);
         let emit_limit = self.pending.len() - dsr_holdback;
@@ -670,7 +843,10 @@ mod tests {
 
     #[test]
     fn decoder_joins_split_utf8_replaces_invalid_and_strips_split_dsr() {
-        let mut dec = PtyChunkDecoder::default();
+        let mut dec = PtyChunkDecoder {
+            answers_cursor_queries: true,
+            ..PtyChunkDecoder::default()
+        };
         // Split 4-byte emoji (😀 = F0 9F 98 80) + split DSR (\x1b[ + 6n) + invalid byte 0xFF.
         let (out1, dsr1) = dec.push(&[b'A', 0xF0, 0x9F]);
         assert_eq!(out1, "A");
@@ -685,6 +861,71 @@ mod tests {
         assert_eq!(dsr3, 1);
 
         assert_eq!(dec.finish(), "");
+    }
+
+    #[test]
+    fn decoder_passes_cursor_queries_on_when_it_does_not_answer_them() {
+        let mut dec = PtyChunkDecoder::default();
+        assert_eq!(
+            dec.push(b"a\x1b[6nb\x1b["),
+            ("a\x1b[6nb\x1b[".to_string(), 0)
+        );
+    }
+
+    #[test]
+    fn a_client_that_missed_events_learns_which_terminals_still_run() {
+        let output = |session: &str| ServerEvent::TerminalOutput {
+            session_id: session.to_string(),
+            terminal_id: 7,
+            output_seq: 1,
+            data: "x".to_string(),
+        };
+        let mut follower = TerminalFollower::default();
+        for session in ["running", "ended", "known-to-have-ended"] {
+            follower.note(&output(session));
+        }
+        follower.note(&ServerEvent::TerminalExited {
+            session_id: "known-to-have-ended".to_string(),
+            terminal_id: 7,
+            exit_code: Some(0),
+        });
+
+        let mut events = follower.catch_up(|session| {
+            (session == "running").then(|| TerminalSnapshot {
+                terminal_id: 7,
+                output_seq: 9,
+                tail: "recent".to_string(),
+            })
+        });
+        events.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0].event,
+            ServerEvent::TerminalExited { session_id, terminal_id: 7, exit_code: None }
+                if session_id == "ended"
+        ));
+        assert!(matches!(
+            &events[1].event,
+            ServerEvent::TerminalStarted { session_id, output_seq: 9, tail, .. }
+                if session_id == "running" && tail == "recent"
+        ));
+    }
+
+    #[test]
+    fn the_shell_gets_no_control_variables() {
+        let vars = vec![
+            ("ZEAL_CONTROL_TOKEN".to_string(), "secret".to_string()),
+            ("KEPT".to_string(), "yes".to_string()),
+            ("TERM".to_string(), "dumb".to_string()),
+        ];
+        let cmd = build_interactive_shell_command(Path::new("."), &SandboxPolicy::off(), vars);
+        assert!(cmd.get_env("ZEAL_CONTROL_TOKEN").is_none());
+        assert_eq!(cmd.get_env("KEPT").and_then(|v| v.to_str()), Some("yes"));
+        #[cfg(not(windows))]
+        assert_eq!(
+            cmd.get_env("TERM").and_then(|v| v.to_str()),
+            Some("xterm-256color")
+        );
     }
 
     #[test]

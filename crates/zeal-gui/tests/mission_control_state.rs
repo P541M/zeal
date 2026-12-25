@@ -76,10 +76,18 @@ fn diff_panel_maps_inline_review_findings_and_builds_selective_apply() {
     state.select_session("s1".to_string());
 
     let files = sample_diff_files("h1", "h2");
-    state.apply_event(global_env(ServerEvent::DiffUpdated {
-        worktree_id: "wt-1".to_string(),
-        files: files.clone(),
-    }));
+    let diff = |files: Vec<FileDiff>| {
+        global_env(ServerEvent::DiffUpdated {
+            worktree_id: "wt-1".to_string(),
+            files,
+        })
+    };
+    // Nobody asked for this one, so it belongs to a session that was left.
+    state.apply_event(diff(files.clone()));
+    assert_eq!(state.right_pane.diffs.build_apply_command(), None);
+    let request = Some("wt-1".to_string());
+    state.right_pane.diffs.expect_worktree(request.clone());
+    state.apply_event(diff(files.clone()));
     state.apply_event(env(
         "s1",
         2,
@@ -166,13 +174,12 @@ fn diff_panel_maps_inline_review_findings_and_builds_selective_apply() {
     state.right_pane.diffs.toggle_hunk("h1");
     assert_eq!(state.right_pane.diffs.build_apply_command(), None);
 
-    // Receiving a new diff with different hunk IDs resets selection (all accepted).
-    state.apply_event(global_env(ServerEvent::DiffUpdated {
-        worktree_id: "wt-1".to_string(),
-        files: sample_diff_files("h1-v2", "h2-v2"),
-    }));
-    assert!(state.right_pane.diffs.is_hunk_accepted("h1-v2"));
-    assert!(state.right_pane.diffs.is_hunk_accepted("h2-v2"));
+    // A refresh accepts nothing that the user rejected or has not seen.
+    state.right_pane.diffs.toggle_hunk("h1");
+    state.right_pane.diffs.expect_worktree(request);
+    state.apply_event(diff(sample_diff_files("h1", "h2-v2")));
+    assert!(state.right_pane.diffs.is_hunk_accepted("h1"));
+    assert!(!state.right_pane.diffs.is_hunk_accepted("h2-v2"));
 
     // Late diff for a worktree the user has already left is ignored.
     state
@@ -429,10 +436,14 @@ fn terminal_events_route_per_session_and_reset_on_reopen() {
     // TerminalOutput arrives with empty envelope session_id and seq 0
     state.apply_event(global_env(ServerEvent::TerminalOutput {
         session_id: "s1".to_string(),
+        terminal_id: 1,
+        output_seq: 1,
         data: "hello s1\r\n".to_string(),
     }));
     state.apply_event(global_env(ServerEvent::TerminalOutput {
         session_id: "s2".to_string(),
+        terminal_id: 1,
+        output_seq: 1,
         data: "hello s2\r\n".to_string(),
     }));
 
@@ -450,6 +461,7 @@ fn terminal_events_route_per_session_and_reset_on_reopen() {
 
     state.apply_event(global_env(ServerEvent::TerminalExited {
         session_id: "s1".to_string(),
+        terminal_id: 1,
         exit_code: Some(0),
     }));
     assert_eq!(state.active_terminal().expect("s1").exited(), Some(0));
@@ -472,6 +484,62 @@ fn terminal_events_route_per_session_and_reset_on_reopen() {
         cmd,
         ClientCommand::RunTerminalInput { ref session_id, .. } if session_id == "s1"
     ));
+}
+
+#[test]
+fn terminal_screens_show_every_output_once_and_ignore_earlier_terminals() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+    state.right_pane.open_terminal("s1", 10, 40);
+    let started = |terminal_id, output_seq, tail: &str| {
+        global_env(ServerEvent::TerminalStarted {
+            session_id: "s1".to_string(),
+            terminal_id,
+            output_seq,
+            tail: tail.to_string(),
+        })
+    };
+    let output = |terminal_id, output_seq, data: &str| {
+        global_env(ServerEvent::TerminalOutput {
+            session_id: "s1".to_string(),
+            terminal_id,
+            output_seq,
+            data: data.to_string(),
+        })
+    };
+    let exited = |terminal_id| {
+        global_env(ServerEvent::TerminalExited {
+            session_id: "s1".to_string(),
+            terminal_id,
+            exit_code: Some(1),
+        })
+    };
+    let first_line = |state: &GuiState| {
+        let screen = state.active_terminal().expect("terminal");
+        assert_eq!(screen.size(), (10, 40));
+        screen.visible_lines()[0].clone()
+    };
+
+    // Output 2 was still on its way when the terminal was opened again.
+    state.apply_event(started(5, 2, "ab"));
+    state.apply_event(output(5, 2, "b"));
+    state.apply_event(output(5, 3, "c"));
+    assert_eq!(first_line(&state), "abc");
+
+    // A new terminal starts before the last events of the old one arrive.
+    state.apply_event(started(6, 0, ""));
+    state.apply_event(output(5, 4, "old"));
+    state.apply_event(exited(5));
+    state.apply_event(output(6, 1, "new"));
+    assert_eq!(first_line(&state), "new");
+    assert!(!state.active_terminal().expect("terminal").is_exited());
+
+    state.apply_event(exited(6));
+    assert!(state.active_terminal().expect("terminal").is_exited());
+    // Another client opened a terminal.
+    state.apply_event(output(7, 1, "other"));
+    assert_eq!(first_line(&state), "other");
+    assert!(!state.active_terminal().expect("terminal").is_exited());
 }
 
 #[test]

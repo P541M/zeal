@@ -168,11 +168,20 @@ impl DiffPanelState {
         self.requested_worktree_id = worktree_id;
     }
 
+    /// Whether a diff of `worktree_id` was requested or is shown.
+    #[must_use]
+    pub fn awaits(&self, worktree_id: &str) -> bool {
+        self.requested_worktree_id
+            .as_deref()
+            .or(self.worktree_id.as_deref())
+            == Some(worktree_id)
+    }
+
     /// Applies a `DiffUpdated` event.
     ///
-    /// Ignores late responses for a worktree the user has already left. Preserves
-    /// hunk selection when the worktree and hunk IDs are unchanged, and resets
-    /// selection (all hunks accepted) when the hunk IDs change.
+    /// Ignores late responses for a worktree the user has already left. The first diff of a
+    /// worktree has all hunks accepted. A refresh keeps the selection, and leaves hunks that
+    /// are new or changed for the user to accept.
     pub fn apply_diff(&mut self, worktree_id: String, files: Vec<FileDiff>) {
         if let Some(ref expected) = self.requested_worktree_id
             && expected != &worktree_id
@@ -189,24 +198,12 @@ impl DiffPanelState {
             self.review = None;
         }
 
-        let old_ids: Vec<&str> = self
-            .files
+        let is_refresh = self.worktree_id.as_deref() == Some(worktree_id.as_str());
+        self.accepted_hunks = files
             .iter()
-            .flat_map(|f| f.hunks.iter().map(|h| h.id.as_str()))
+            .flat_map(|f| f.hunks.iter().map(|h| h.id.clone()))
+            .filter(|id| !is_refresh || self.accepted_hunks.contains(id))
             .collect();
-        let new_ids: Vec<&str> = files
-            .iter()
-            .flat_map(|f| f.hunks.iter().map(|h| h.id.as_str()))
-            .collect();
-        let unchanged =
-            self.worktree_id.as_deref() == Some(worktree_id.as_str()) && old_ids == new_ids;
-
-        if !unchanged {
-            self.accepted_hunks = files
-                .iter()
-                .flat_map(|f| f.hunks.iter().map(|h| h.id.clone()))
-                .collect();
-        }
         self.worktree_id = Some(worktree_id);
         self.files = files;
     }
@@ -644,6 +641,14 @@ pub struct RightPaneState {
     pub files: FileViewerState,
     pub checkpoints: CheckpointsPanelState,
     pub terminals: HashMap<String, TerminalScreen>,
+    /// Which output each terminal screen shows.
+    terminal_positions: HashMap<String, TerminalPosition>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TerminalPosition {
+    terminal_id: u64,
+    output_seq: u64,
 }
 
 impl RightPaneState {
@@ -680,22 +685,85 @@ impl RightPaneState {
         entry
     }
 
-    /// Feeds live `TerminalOutput` bytes into `session_id`'s terminal screen.
-    pub fn apply_terminal_output(&mut self, session_id: &str, data: &str) {
-        let screen = self
-            .terminals
-            .entry(session_id.to_string())
-            .or_insert_with(|| TerminalScreen::new(DEFAULT_TERMINAL_ROWS, DEFAULT_TERMINAL_COLS));
-        screen.process_bytes(data.as_bytes());
+    /// Shows the recent output of a terminal that was started, opened again, or lost output.
+    pub fn apply_terminal_started(
+        &mut self,
+        session_id: &str,
+        terminal_id: u64,
+        output_seq: u64,
+        tail: &str,
+    ) {
+        self.restart_screen(session_id, terminal_id, output_seq)
+            .process_bytes(tail.as_bytes());
     }
 
-    /// Marks `session_id`'s terminal screen as exited with `exit_code`.
-    pub fn apply_terminal_exit(&mut self, session_id: &str, exit_code: Option<i32>) {
-        let screen = self
-            .terminals
+    /// Feeds live `TerminalOutput` bytes into `session_id`'s terminal screen. Skips output
+    /// that the screen already shows, and output of earlier terminals.
+    pub fn apply_terminal_output(
+        &mut self,
+        session_id: &str,
+        terminal_id: u64,
+        output_seq: u64,
+        data: &str,
+    ) {
+        match self.terminal_positions.get_mut(session_id) {
+            Some(shown) if terminal_id < shown.terminal_id => return,
+            Some(shown) if terminal_id == shown.terminal_id => {
+                if output_seq <= shown.output_seq {
+                    return;
+                }
+                shown.output_seq = output_seq;
+            }
+            // Another client started a terminal.
+            _ => {
+                self.restart_screen(session_id, terminal_id, output_seq);
+            }
+        }
+        self.terminals
             .entry(session_id.to_string())
-            .or_insert_with(|| TerminalScreen::new(DEFAULT_TERMINAL_ROWS, DEFAULT_TERMINAL_COLS));
-        screen.set_exited(exit_code);
+            .or_insert_with(|| TerminalScreen::new(DEFAULT_TERMINAL_ROWS, DEFAULT_TERMINAL_COLS))
+            .process_bytes(data.as_bytes());
+    }
+
+    /// Marks `session_id`'s terminal screen as exited with `exit_code`, unless it shows a
+    /// newer terminal.
+    pub fn apply_terminal_exit(
+        &mut self,
+        session_id: &str,
+        terminal_id: u64,
+        exit_code: Option<i32>,
+    ) {
+        let shown = self.terminal_positions.get(session_id);
+        if shown.is_some_and(|shown| terminal_id < shown.terminal_id) {
+            return;
+        }
+        if shown.is_none_or(|shown| terminal_id > shown.terminal_id) {
+            self.restart_screen(session_id, terminal_id, 0);
+        }
+        if let Some(screen) = self.terminals.get_mut(session_id) {
+            screen.set_exited(exit_code);
+        }
+    }
+
+    /// Empties the screen of `session_id` for the output of `terminal_id`, keeping its size.
+    fn restart_screen(
+        &mut self,
+        session_id: &str,
+        terminal_id: u64,
+        output_seq: u64,
+    ) -> &mut TerminalScreen {
+        self.terminal_positions.insert(
+            session_id.to_string(),
+            TerminalPosition {
+                terminal_id,
+                output_seq,
+            },
+        );
+        let (rows, cols) = self.terminals.get(session_id).map_or(
+            (DEFAULT_TERMINAL_ROWS, DEFAULT_TERMINAL_COLS),
+            TerminalScreen::size,
+        );
+        self.open_terminal(session_id, rows, cols)
     }
 }
 

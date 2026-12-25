@@ -598,6 +598,7 @@ impl GuiState {
                 | ServerEvent::CheckpointList { .. }
                 | ServerEvent::WorkspaceFileList { .. }
                 | ServerEvent::WorkspaceFileContent { .. }
+                | ServerEvent::TerminalStarted { .. }
                 | ServerEvent::TerminalOutput { .. }
                 | ServerEvent::TerminalExited { .. }
         );
@@ -1031,6 +1032,10 @@ impl GuiState {
                 {
                     return;
                 }
+                // An answer does not say which session asked, and the user can have left it.
+                if envelope.session_id.is_empty() && !self.right_pane.diffs.awaits(&worktree_id) {
+                    return;
+                }
                 self.right_pane.diffs.apply_diff(worktree_id, files);
             }
             ServerEvent::WorktreeMerged {
@@ -1078,14 +1083,31 @@ impl GuiState {
                     );
                 }
             }
-            ServerEvent::TerminalOutput { session_id, data } => {
-                self.right_pane.apply_terminal_output(&session_id, &data);
+            ServerEvent::TerminalStarted {
+                session_id,
+                terminal_id,
+                output_seq,
+                tail,
+            } => {
+                self.right_pane
+                    .apply_terminal_started(&session_id, terminal_id, output_seq, &tail);
+            }
+            ServerEvent::TerminalOutput {
+                session_id,
+                terminal_id,
+                output_seq,
+                data,
+            } => {
+                self.right_pane
+                    .apply_terminal_output(&session_id, terminal_id, output_seq, &data);
             }
             ServerEvent::TerminalExited {
                 session_id,
+                terminal_id,
                 exit_code,
             } => {
-                self.right_pane.apply_terminal_exit(&session_id, exit_code);
+                self.right_pane
+                    .apply_terminal_exit(&session_id, terminal_id, exit_code);
             }
             ServerEvent::TaskQueueUpdated { tasks } => {
                 self.left_pane.set_tasks(tasks);

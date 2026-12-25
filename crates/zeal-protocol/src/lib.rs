@@ -1234,12 +1234,27 @@ pub enum ServerEvent {
         truncated: bool,
         content: String,
     },
+    /// Answers `StartTerminal`, for a new terminal and for one that was already running.
+    /// Also sent again when a client missed output.
+    TerminalStarted {
+        session_id: String,
+        /// Tells this terminal from earlier ones of the same session, which have lower ids.
+        terminal_id: u64,
+        /// Number of the last output that `tail` includes.
+        output_seq: u64,
+        /// Recent output, which replaces everything the client shows.
+        tail: String,
+    },
     TerminalOutput {
         session_id: String,
+        terminal_id: u64,
+        /// Counts up by one with every output of this terminal.
+        output_seq: u64,
         data: String,
     },
     TerminalExited {
         session_id: String,
+        terminal_id: u64,
         exit_code: Option<i32>,
     },
 }
