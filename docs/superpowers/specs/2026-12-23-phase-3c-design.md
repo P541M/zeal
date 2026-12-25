@@ -1,7 +1,7 @@
 # Phase 3C Design — Internal MCP Bridge, Hierarchical Delegation, Background Task Queue & Cross-Agent Review
 
 **Date:** 2026-12-25 (refreshed against `main` `70dd4cd` after Phases 2B & 3B)
-**Status:** Ready for Implementation
+**Status:** Implemented
 **Architecture Spec:** `docs/ARCHITECTURE_SPEC.md` (§7.2 #1/#2/#4, §7.3, §8.2 `pre_merge`, §11.2, §12 Phase 3, D11, D13, D15, D18, D20)
 **Depends On:** Phases 2B-1/2B-2/2B-3 (`code_intel.rs`, `memory.rs`, `extensions.rs`, `zeal-mcp`, `zeal-plugins`), Phase 3A (`WorktreeManager`, `HunkDiffEngine`), and Phase 3B (`zeal-sandbox`, `handoff.rs`, `routing.rs`) — all merged on `main`.
 
