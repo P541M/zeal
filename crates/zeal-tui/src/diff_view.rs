@@ -8,7 +8,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use std::cell::Cell;
 use std::collections::HashSet;
-use zeal_protocol::{ClientCommand, DiffLineKind, FileDiff, FileDiffStatus};
+use zeal_protocol::{
+    ClientCommand, CrossReviewSummary, DiffLineKind, FileDiff, FileDiffStatus, ReviewFinding,
+    ReviewSeverity,
+};
 
 /// Pure UI state for reviewing and selectively merging hunks from a worktree.
 #[derive(Debug, Default, Clone)]
@@ -16,6 +19,7 @@ pub struct DiffReviewState {
     pub worktree_id: Option<String>,
     pub files: Vec<FileDiff>,
     pub selected_hunks: HashSet<String>,
+    pub review: Option<CrossReviewSummary>,
     pub cursor: usize,
     pub loaded: bool,
     scroll: Cell<usize>,
@@ -27,9 +31,19 @@ impl DiffReviewState {
         self.worktree_id = None;
         self.files.clear();
         self.selected_hunks.clear();
+        self.review = None;
         self.cursor = 0;
         self.loaded = false;
         self.scroll.set(0);
+    }
+
+    /// Stores a cross-agent review result to render inline on matching `(file, line)` hunks.
+    pub fn set_review(&mut self, review: CrossReviewSummary) {
+        if self.worktree_id.as_deref() == Some(review.worktree_id.as_str())
+            || self.worktree_id.is_none()
+        {
+            self.review = Some(review);
+        }
     }
 
     /// Populates the state with a fresh diff, selecting all hunks by default.
@@ -114,6 +128,27 @@ impl DiffReviewState {
         })
     }
 
+    /// Builds the `RequestCrossReview` command for the currently reviewed worktree.
+    #[must_use]
+    pub fn request_review_command(&self, session_id: &str) -> Option<ClientCommand> {
+        Some(ClientCommand::RequestCrossReview {
+            session_id: session_id.to_string(),
+            worktree_id: self.worktree_id.clone()?,
+            reviewer_backend: None,
+            reviewer_model: None,
+        })
+    }
+
+    /// Builds the `AddressReviewFindings` command for the active cross-agent review.
+    #[must_use]
+    pub fn address_findings_command(&self, session_id: &str) -> Option<ClientCommand> {
+        let review = self.review.as_ref()?;
+        Some(ClientCommand::AddressReviewFindings {
+            session_id: session_id.to_string(),
+            review_id: review.id.clone(),
+        })
+    }
+
     /// Renders the diff review overlay into `area`.
     pub fn render(&self, frame: &mut Frame, area: Rect) {
         frame.render_widget(Clear, area);
@@ -144,6 +179,17 @@ impl DiffReviewState {
                         .add_modifier(Modifier::BOLD),
                 )));
 
+                // File-level or summary findings with no specific line number.
+                if let Some(ref review) = self.review {
+                    for finding in review
+                        .findings
+                        .iter()
+                        .filter(|f| f.file == file.path && f.line.is_none())
+                    {
+                        lines.push(render_finding_line(finding));
+                    }
+                }
+
                 for hunk in &file.hunks {
                     let is_cursor = hunk_idx == self.cursor;
                     let start_line = lines.len();
@@ -166,6 +212,7 @@ impl DiffReviewState {
                         header_style,
                     )));
 
+                    let mut new_line_no = hunk.new_start;
                     for line in &hunk.lines {
                         let (prefix, color) = match line.kind {
                             DiffLineKind::Context => (" ", Color::Gray),
@@ -176,11 +223,31 @@ impl DiffReviewState {
                             format!("    {prefix}{}", escape_untrusted(&line.content)),
                             Style::default().fg(color),
                         )));
+                        if line.kind != DiffLineKind::Remove {
+                            if let Some(ref review) = self.review {
+                                for finding in review.findings.iter().filter(|f| {
+                                    f.file == file.path
+                                        && f.line.map(|n| n as usize) == Some(new_line_no)
+                                }) {
+                                    lines.push(render_finding_line(finding));
+                                }
+                            }
+                            new_line_no += 1;
+                        }
                     }
                     if is_cursor {
                         focus_range = Some((start_line, lines.len()));
                     }
                     hunk_idx += 1;
+                }
+            }
+            if let Some(ref review) = self.review {
+                for finding in review
+                    .findings
+                    .iter()
+                    .filter(|f| !self.files.iter().any(|file| file.path == f.file))
+                {
+                    lines.push(render_finding_line(finding));
                 }
             }
         }
@@ -198,10 +265,109 @@ impl DiffReviewState {
         scroll = scroll.min(max_scroll);
         self.scroll.set(scroll);
         let visible: Vec<Line<'static>> = lines.into_iter().skip(scroll).take(max_lines).collect();
-        let title =
-            "Diff Review (Up/Down: hunk | Space: toggle | m: merge | x: discard | Esc: close)";
+        let title = "Diff Review (Up/Down: hunk | Space: toggle | m: merge | r: review | f: fix | x: discard | Esc: close)";
         let widget =
             Paragraph::new(visible).block(Block::default().borders(Borders::ALL).title(title));
         frame.render_widget(widget, area);
+    }
+}
+
+fn render_finding_line(finding: &ReviewFinding) -> Line<'static> {
+    let (label, color) = match finding.severity {
+        ReviewSeverity::Critical => ("CRITICAL", Color::Red),
+        ReviewSeverity::Warning => ("WARN", Color::Yellow),
+        ReviewSeverity::Info => ("INFO", Color::Cyan),
+    };
+    Line::from(Span::styled(
+        format!("      ↳ [{label}] {}", escape_untrusted(&finding.comment)),
+        Style::default().fg(color).add_modifier(Modifier::ITALIC),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use zeal_protocol::{
+        BackendKind, CrossReviewSummary, DiffHunk, DiffLine, ReviewFinding, ReviewSeverity,
+    };
+
+    #[test]
+    fn diff_view_renders_inline_review_findings_and_emits_address_findings() {
+        let mut state = DiffReviewState::default();
+        state.set_diff(
+            "wt-1".to_string(),
+            vec![FileDiff {
+                path: "src/lib.rs".to_string(),
+                status: FileDiffStatus::Modified,
+                hunks: vec![DiffHunk {
+                    id: "h1".to_string(),
+                    old_start: 10,
+                    old_lines: 1,
+                    new_start: 10,
+                    new_lines: 2,
+                    lines: vec![
+                        DiffLine {
+                            kind: DiffLineKind::Context,
+                            content: "fn run() {".to_string(),
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Add,
+                            content: "    let x = 1;".to_string(),
+                        },
+                    ],
+                }],
+            }],
+        );
+        state.set_review(CrossReviewSummary {
+            id: "rev-1".to_string(),
+            session_id: "sess-1".to_string(),
+            worktree_id: "wt-1".to_string(),
+            author_backend: BackendKind::Claude,
+            reviewer_backend: BackendKind::Codex,
+            status: "completed".to_string(),
+            findings: vec![ReviewFinding {
+                file: "src/lib.rs".to_string(),
+                line: Some(11),
+                severity: ReviewSeverity::Warning,
+                comment: "unused variable x".to_string(),
+            }],
+            created_at: 1_760_000_000,
+        });
+
+        let backend = TestBackend::new(100, 20);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|f| state.render(f, f.area())).expect("draw");
+        let buf = terminal.backend().buffer();
+        let text: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("WARN") && text.contains("unused variable x"),
+            "expected inline review finding in diff view:\n{text}"
+        );
+
+        assert_eq!(
+            state.address_findings_command("sess-1"),
+            Some(ClientCommand::AddressReviewFindings {
+                session_id: "sess-1".to_string(),
+                review_id: "rev-1".to_string(),
+            })
+        );
+        assert_eq!(
+            state.request_review_command("sess-1"),
+            Some(ClientCommand::RequestCrossReview {
+                session_id: "sess-1".to_string(),
+                worktree_id: "wt-1".to_string(),
+                reviewer_backend: None,
+                reviewer_model: None,
+            })
+        );
     }
 }

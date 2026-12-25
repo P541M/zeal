@@ -2,6 +2,7 @@
 
 use crate::diff_view::DiffReviewState;
 use crate::markdown::render_markdown_lines;
+use crate::queue_view::QueueDrawerState;
 use crate::side_view::SideChatView;
 use crate::slash::ExtensionSection;
 use crate::trust_view::{TrustReview, escape_untrusted};
@@ -60,6 +61,7 @@ pub enum ActiveModal {
     Handoff {
         selected: usize,
     },
+    Queue,
 }
 
 /// Target option shown in the `Ctrl+H` backend handoff modal.
@@ -224,6 +226,7 @@ pub struct TuiApp {
     /// Checkpoints of the session, newest first. `None` until the list has arrived.
     checkpoints: Option<Vec<CheckpointSummary>>,
     diff_review: DiffReviewState,
+    queue_drawer: QueueDrawerState,
     active_modal: ActiveModal,
     /// Commands that follow from received events, sent by the event loop.
     outbox: Vec<ClientCommand>,
@@ -272,6 +275,7 @@ impl TuiApp {
             sessions: Vec::new(),
             checkpoints: None,
             diff_review: DiffReviewState::default(),
+            queue_drawer: QueueDrawerState::default(),
             active_modal: ActiveModal::None,
             outbox: Vec::new(),
             replaying: true,
@@ -558,6 +562,37 @@ impl TuiApp {
         self.active_modal = ActiveModal::None;
     }
 
+    /// Opens the `Ctrl+Q` Task Queue & Subagents drawer.
+    pub fn open_queue_modal(&mut self) {
+        self.active_modal = ActiveModal::Queue;
+    }
+
+    /// Returns the `CancelTask` command for the selected task in the Queue drawer.
+    #[must_use]
+    pub fn queue_cancel_command(&self) -> Option<ClientCommand> {
+        self.queue_drawer.cancel_selected_command()
+    }
+
+    /// Returns the session ID for the selected task in the Queue drawer.
+    #[must_use]
+    pub fn queue_selected_session_id(&self) -> Option<String> {
+        self.queue_drawer.selected_session_id()
+    }
+
+    /// Returns the `RequestCrossReview` command for the worktree in Diff Review.
+    #[must_use]
+    pub fn diff_request_review_command(&self) -> Option<ClientCommand> {
+        self.diff_review
+            .request_review_command(self.session_id.as_deref()?)
+    }
+
+    /// Returns the `AddressReviewFindings` command for the active cross-agent review.
+    #[must_use]
+    pub fn diff_address_findings_command(&self) -> Option<ClientCommand> {
+        self.diff_review
+            .address_findings_command(self.session_id.as_deref()?)
+    }
+
     /// Opens the `Ctrl+D` Diff Review modal.
     pub fn open_diff_review_modal(&mut self) {
         self.diff_review.reset();
@@ -596,6 +631,7 @@ impl TuiApp {
                 *confirm = false;
             }
             ActiveModal::DiffReview => self.diff_review.move_up(),
+            ActiveModal::Queue => self.queue_drawer.move_up(),
         }
     }
 
@@ -625,6 +661,7 @@ impl TuiApp {
                 *confirm = false;
             }
             ActiveModal::DiffReview => self.diff_review.move_down(),
+            ActiveModal::Queue => self.queue_drawer.move_down(),
         }
     }
 
@@ -641,6 +678,7 @@ impl TuiApp {
                 | ServerEvent::SessionCreated { .. }
                 | ServerEvent::CommandRejected { .. }
                 | ServerEvent::ProviderHealthUpdated { .. }
+                | ServerEvent::TaskQueueUpdated { .. }
         );
         if !is_global
             && !envelope.session_id.is_empty()
@@ -1055,9 +1093,21 @@ impl TuiApp {
                 let section = self.pending_extension_section.take();
                 self.push_system(format_extension_list(section, &servers, &plugins, &skills));
             }
-            ServerEvent::SubagentUpdated { .. }
-            | ServerEvent::TaskQueueUpdated { .. }
-            | ServerEvent::CrossReviewCompleted { .. } => {}
+            ServerEvent::SubagentUpdated { agent } => {
+                self.queue_drawer.upsert_subagent(agent);
+            }
+            ServerEvent::TaskQueueUpdated { tasks } => {
+                self.queue_drawer.set_tasks(tasks);
+            }
+            ServerEvent::CrossReviewCompleted { review } => {
+                let count = review.findings.len();
+                let reviewer = review.reviewer_backend.as_str();
+                self.push_system(format!(
+                    "cross-agent review {} ({reviewer}) completed: {count} finding(s)",
+                    review.id
+                ));
+                self.diff_review.set_review(review);
+            }
         }
     }
 
@@ -1522,6 +1572,10 @@ impl TuiApp {
             }
             ActiveModal::Handoff { selected } => {
                 self.render_handoff_modal(frame, selected);
+            }
+            ActiveModal::Queue => {
+                let area = centered_rect(90, 80, frame.area());
+                self.queue_drawer.render(frame, area);
             }
         }
     }

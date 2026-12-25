@@ -9,20 +9,25 @@ use zeal_agents::{
     AcpServerHandler, AcpServerUpdate, ClaudeCodeConfig, CodexConfig, builtin_acp_presets,
     process::resolve_cli, run_acp_server,
 };
-use zeal_core::{BackendRegistry, CoreEngine, EventStore, InProcessClient, ZealConfig, ZealPaths};
+use zeal_core::{
+    BackendRegistry, CoreEngine, EventStore, InProcessClient, NoopNotifier, OsNotifier, ZealConfig,
+    ZealPaths,
+};
 use zeal_daemon::{DaemonClient, DaemonServer};
 use zeal_llm::{KeyringSecretStore, SecretStore, SecretString};
 use zeal_protocol::{
     AutonomyMode, BackendKind, ClientCommand, ClientKind, DiffLineKind, FileDiff, FileDiffStatus,
-    LlmProviderKind, ProviderHealthEntry, ProviderHealthStatus, ServerEvent, UsageRow,
-    WorkspaceRef, WorkspaceTrustState,
+    LlmProviderKind, ProviderHealthEntry, ProviderHealthStatus, ServerEvent, TaskIsolation,
+    UsageRow, WorkspaceRef, WorkspaceTrustState,
 };
 use zeal_sandbox::SandboxRunner;
 use zeal_tui::{ClientConnection, TrustReview, TuiLaunchOptions, escape_untrusted, run_tui};
 
-/// CLI value enum selecting the agent backend for a session.
+/// CLI value enum selecting the agent backend for a session or queued task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum BackendArg {
+    /// Automatic backend selection (default backend for sessions, fallback routing for queue).
+    Auto,
     Native,
     Claude,
     Codex,
@@ -30,14 +35,15 @@ enum BackendArg {
     Echo,
 }
 
-impl From<BackendArg> for BackendKind {
-    fn from(value: BackendArg) -> Self {
-        match value {
-            BackendArg::Native => Self::Native,
-            BackendArg::Claude => Self::Claude,
-            BackendArg::Codex => Self::Codex,
-            BackendArg::Acp => Self::Acp,
-            BackendArg::Echo => Self::Echo,
+impl BackendArg {
+    const fn to_backend(self) -> Option<BackendKind> {
+        match self {
+            Self::Auto => None,
+            Self::Native => Some(BackendKind::Native),
+            Self::Claude => Some(BackendKind::Claude),
+            Self::Codex => Some(BackendKind::Codex),
+            Self::Acp => Some(BackendKind::Acp),
+            Self::Echo => Some(BackendKind::Echo),
         }
     }
 }
@@ -74,6 +80,22 @@ impl From<ModeArg> for AutonomyMode {
             ModeArg::Plan => Self::Plan,
             ModeArg::Supervised => Self::Supervised,
             ModeArg::AutoWorkspace => Self::AutoWorkspace,
+        }
+    }
+}
+
+/// CLI value enum selecting isolation mode for queued background tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum IsolationArg {
+    Worktree,
+    Local,
+}
+
+impl From<IsolationArg> for TaskIsolation {
+    fn from(value: IsolationArg) -> Self {
+        match value {
+            IsolationArg::Worktree => Self::Worktree,
+            IsolationArg::Local => Self::Local,
         }
     }
 }
@@ -160,6 +182,54 @@ enum Commands {
         /// Number of days to include (clamped to 1..=3650).
         #[arg(long, default_value_t = 30)]
         days: u32,
+    },
+    /// Manage the unattended background task queue.
+    Queue {
+        #[command(subcommand)]
+        action: QueueAction,
+    },
+    /// Run a read-only cross-agent diff review for a worktree.
+    Review {
+        /// Worktree ID to review.
+        worktree_id: String,
+        /// Optional reviewer backend override (defaults to a different provider than author).
+        #[arg(long, value_enum)]
+        reviewer: Option<BackendArg>,
+        /// Optional model override passed to the reviewer backend.
+        #[arg(long, value_name = "NAME")]
+        model: Option<String>,
+        /// Emit machine-readable JSON to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum QueueAction {
+    /// Enqueue a new unattended background task.
+    Add {
+        /// Task prompt to execute.
+        prompt: String,
+        /// Isolation mode (`worktree` default keeps the primary checkout untouched).
+        #[arg(long, value_enum, default_value_t = IsolationArg::Worktree)]
+        isolation: IsolationArg,
+        /// Optional verification gate command recorded with the task.
+        #[arg(long, value_name = "CMD")]
+        verification_gate: Option<String>,
+        /// Emit machine-readable JSON to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List queued, running, parked, and completed background tasks.
+    Ls {
+        /// Emit machine-readable JSON to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel a queued, running, or parked background task.
+    Cancel {
+        /// Task ID to cancel.
+        task_id: String,
     },
 }
 
@@ -268,6 +338,7 @@ fn build_engine(paths: &ZealPaths, config: ZealConfig) -> Result<Arc<CoreEngine>
         codex_config,
         secrets,
     );
+    let notifications_enabled = config.queue.notifications_enabled;
     let engine = CoreEngine::with_shared_store(
         store,
         config,
@@ -275,6 +346,11 @@ fn build_engine(paths: &ZealPaths, config: ZealConfig) -> Result<Arc<CoreEngine>
         registry,
         BackendKind::Claude,
     )
+    .with_notifier(if notifications_enabled {
+        Arc::new(OsNotifier)
+    } else {
+        Arc::new(NoopNotifier)
+    })
     .with_safety_net()
     .with_code_intel()
     .with_global_hooks(paths.config_dir.clone())
@@ -1568,7 +1644,7 @@ async fn run_command(
     config: ZealConfig,
     local: &LocalEngine,
 ) -> Result<()> {
-    let backend = cli.backend.map(Into::into);
+    let backend = cli.backend.and_then(BackendArg::to_backend);
     let autonomy_mode = cli.mode.map(Into::into);
 
     match cli.command {
@@ -1646,6 +1722,39 @@ async fn run_command(
                 connect_client(&paths, config, cli.no_daemon, ClientKind::Cli, local).await?;
             run_usage(conn, cli.session, days).await
         }
+        Some(Commands::Queue { action }) => {
+            let workspace_root = current_workspace_root()?;
+            let conn =
+                connect_client(&paths, config, cli.no_daemon, ClientKind::Cli, local).await?;
+            run_queue_cmd(
+                conn,
+                workspace_root,
+                backend,
+                cli.model,
+                autonomy_mode,
+                cli.acp_agent,
+                action,
+            )
+            .await
+        }
+        Some(Commands::Review {
+            worktree_id,
+            reviewer,
+            model,
+            json,
+        }) => {
+            let conn =
+                connect_client(&paths, config, cli.no_daemon, ClientKind::Cli, local).await?;
+            run_review_cmd(
+                conn,
+                cli.session,
+                worktree_id,
+                reviewer.and_then(BackendArg::to_backend),
+                model,
+                json,
+            )
+            .await
+        }
         None => {
             let workspace_root = current_workspace_root()?;
             let conn =
@@ -1663,6 +1772,143 @@ async fn run_command(
             )
             .await?;
             Ok(())
+        }
+    }
+}
+
+async fn run_queue_cmd(
+    mut conn: ClientConnection,
+    workspace_root: String,
+    backend: Option<BackendKind>,
+    model: Option<String>,
+    autonomy_mode: Option<AutonomyMode>,
+    acp_agent: Option<String>,
+    action: QueueAction,
+) -> Result<()> {
+    let (cmd, json) = match action {
+        QueueAction::Add {
+            prompt,
+            isolation,
+            verification_gate,
+            json,
+        } => (
+            ClientCommand::EnqueueTask {
+                workspace_root,
+                prompt,
+                backend,
+                model,
+                acp_agent,
+                isolation: isolation.into(),
+                autonomy_mode: autonomy_mode.unwrap_or(AutonomyMode::Supervised),
+                verification_gate,
+            },
+            json,
+        ),
+        QueueAction::Ls { json } => (ClientCommand::ListTasks, json),
+        QueueAction::Cancel { task_id } => (ClientCommand::CancelTask { task_id }, false),
+    };
+
+    conn.send_command(cmd).await?;
+    loop {
+        let Some(env) = conn.recv_event().await? else {
+            bail!("daemon closed connection before replying");
+        };
+        match env.event {
+            ServerEvent::TaskQueueUpdated { tasks } => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&tasks)?);
+                } else if tasks.is_empty() {
+                    println!("no queued tasks");
+                } else {
+                    for t in &tasks {
+                        let backend = t.backend.map_or("auto", BackendKind::as_str);
+                        let wt = t.worktree_id.as_deref().unwrap_or("local");
+                        let prompt = escape_untrusted(t.prompt.lines().next().unwrap_or(""));
+                        println!(
+                            "{}\t{}\t{backend}\t{wt}\t{prompt}",
+                            escape_untrusted(&t.id),
+                            t.status.as_str()
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            ServerEvent::CommandRejected { reason } => bail!("{reason}"),
+            _ => {}
+        }
+    }
+}
+
+async fn run_review_cmd(
+    mut conn: ClientConnection,
+    session_id: Option<String>,
+    worktree_id: String,
+    reviewer_backend: Option<BackendKind>,
+    reviewer_model: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let sid = match session_id {
+        Some(sid) => sid,
+        None => {
+            conn.send_command(ClientCommand::ListSessions).await?;
+            loop {
+                let Some(env) = conn.recv_event().await? else {
+                    bail!("daemon closed connection while listing sessions");
+                };
+                match env.event {
+                    ServerEvent::SessionList { sessions } => {
+                        let Some(first) = sessions.first() else {
+                            bail!("no sessions found; pass --session <ID>");
+                        };
+                        break first.session_id.clone();
+                    }
+                    ServerEvent::CommandRejected { reason } => bail!("{reason}"),
+                    _ => {}
+                }
+            }
+        }
+    };
+
+    conn.send_command(ClientCommand::RequestCrossReview {
+        session_id: sid,
+        worktree_id,
+        reviewer_backend,
+        reviewer_model,
+    })
+    .await?;
+
+    loop {
+        let Some(env) = conn.recv_event().await? else {
+            bail!("daemon closed connection before review completed");
+        };
+        match env.event {
+            ServerEvent::CrossReviewCompleted { review } => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&review)?);
+                } else {
+                    println!(
+                        "Review {} ({} -> {}): {} finding(s)",
+                        escape_untrusted(&review.id),
+                        review.author_backend.as_str(),
+                        review.reviewer_backend.as_str(),
+                        review.findings.len()
+                    );
+                    for f in &review.findings {
+                        let loc = match f.line {
+                            Some(line) => format!("{}:{line}", escape_untrusted(&f.file)),
+                            None => escape_untrusted(&f.file),
+                        };
+                        println!(
+                            "  [{:?}] {loc}: {}",
+                            f.severity,
+                            escape_untrusted(&f.comment)
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            ServerEvent::CommandRejected { reason } => bail!("{reason}"),
+            _ => {}
         }
     }
 }

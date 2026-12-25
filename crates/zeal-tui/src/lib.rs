@@ -3,6 +3,7 @@
 pub mod app;
 pub mod diff_view;
 pub mod markdown;
+pub mod queue_view;
 pub mod side_view;
 pub(crate) mod slash;
 pub mod trust_view;
@@ -12,6 +13,7 @@ pub use app::{
     ModelModeOption, TuiApp,
 };
 pub use diff_view::DiffReviewState;
+pub use queue_view::QueueDrawerState;
 pub use trust_view::{TrustReview, escape_untrusted};
 pub use zeal_protocol::PROTOCOL_VERSION;
 
@@ -264,6 +266,16 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                 app.request_trust_review();
                 return UiAction::None;
             }
+            if matches!(key.code, KeyCode::Char('q'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                if matches!(app.active_modal(), ActiveModal::Queue) {
+                    app.close_modal();
+                    return UiAction::None;
+                }
+                app.open_queue_modal();
+                return UiAction::SendCommand(ClientCommand::ListTasks);
+            }
             if matches!(key.code, KeyCode::Char('d'))
                 && key.modifiers.contains(KeyModifiers::CONTROL)
             {
@@ -401,6 +413,37 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                             if let Some(cmd) = app.diff_remove_command() {
                                 app.close_modal();
                                 return UiAction::SendCommand(cmd);
+                            }
+                        }
+                        KeyCode::Char('r') => {
+                            if let Some(cmd) = app.diff_request_review_command() {
+                                return UiAction::SendCommand(cmd);
+                            }
+                        }
+                        KeyCode::Char('f') => {
+                            if let Some(cmd) = app.diff_address_findings_command() {
+                                app.close_modal();
+                                return UiAction::SendCommand(cmd);
+                            }
+                        }
+                        _ => {}
+                    }
+                    return UiAction::None;
+                }
+                ActiveModal::Queue => {
+                    match key.code {
+                        KeyCode::Esc => app.close_modal(),
+                        KeyCode::Up => app.modal_move_up(),
+                        KeyCode::Down => app.modal_move_down(),
+                        KeyCode::Char('c') => {
+                            if let Some(cmd) = app.queue_cancel_command() {
+                                return UiAction::SendCommand(cmd);
+                            }
+                        }
+                        KeyCode::Enter => {
+                            if let Some(sid) = app.queue_selected_session_id() {
+                                app.close_modal();
+                                return UiAction::SwitchSession(sid);
                             }
                         }
                         _ => {}
