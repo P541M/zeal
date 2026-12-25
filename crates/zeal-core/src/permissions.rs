@@ -644,7 +644,8 @@ impl PermissionBroker {
             };
         };
         let mut outside = Vec::new();
-        for raw_path in req.target_paths.iter().chain(&named) {
+        let named = named.iter().filter(|p| !req.target_paths.contains(p));
+        for raw_path in req.target_paths.iter().chain(named) {
             let candidate = if raw_path.is_absolute() {
                 raw_path.clone()
             } else {
@@ -888,6 +889,8 @@ impl PermissionBroker {
 
 /// Most texts checked in the arguments of one MCP call.
 const MAX_NAMED_PATHS: usize = 500;
+/// Most parts of all these paths together. Each part costs a look at the disk.
+const MAX_NAMED_PATH_PARTS: usize = 2_000;
 /// Longest text checked as a path.
 const MAX_NAMED_PATH_LEN: usize = 4_096;
 
@@ -906,13 +909,23 @@ fn named_paths(args_json: &str, workspace_root: &Path) -> Option<Vec<PathBuf>> {
     }
     let args = serde_json::from_str(args_json).ok()?;
     let mut paths = Vec::new();
-    collect(&args, workspace_root, &mut paths).then_some(paths)
+    if !collect(&args, workspace_root, &mut paths) {
+        return None;
+    }
+    let root_parts = workspace_root.components().count();
+    let parts: usize = paths
+        .iter()
+        .map(|path| path.components().count().saturating_sub(root_parts))
+        .sum();
+    (parts <= MAX_NAMED_PATH_PARTS).then_some(paths)
 }
 
 /// Returns whether `text` could be checked.
 fn push_named_path(text: &str, workspace_root: &Path, paths: &mut Vec<PathBuf>) -> bool {
-    let text = text.trim();
-    let is_file_url = text
+    let text = text.trim_matches(|c: char| c.is_whitespace() || c.is_control());
+    // URL parsers drop these characters everywhere, also in the scheme.
+    let url = text.replace(['\n', '\r', '\t'], "");
+    let is_file_url = url
         .get(..5)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
     // Text of several lines is content, not a path. It is a path after all if `..` removes
@@ -927,9 +940,11 @@ fn push_named_path(text: &str, workspace_root: &Path, paths: &mut Vec<PathBuf>) 
         return false;
     }
     if is_file_url {
-        // URL parsers drop these characters.
-        let rest = text[5..].replace(['\n', '\r', '\t'], "");
-        push_resolved_path(paths, &file_url_path(&rest), workspace_root);
+        // A server may parse the URL, or only cut the scheme and keep query and fragment.
+        let rest = &url[5..];
+        let end = rest.find(['?', '#']).unwrap_or(rest.len());
+        push_resolved_path(paths, &file_url_path(&rest[..end]), workspace_root);
+        push_resolved_path(paths, &file_url_path(rest), workspace_root);
     } else {
         push_resolved_path(paths, text, workspace_root);
     }
@@ -938,12 +953,14 @@ fn push_named_path(text: &str, workspace_root: &Path, paths: &mut Vec<PathBuf>) 
 
 /// Path of a `file:` URL, given what follows the scheme.
 fn file_url_path(rest: &str) -> String {
-    let rest = percent_decode(rest);
+    let rest = percent_decode(rest).replace('\\', "/");
     let path = rest.trim_start_matches('/');
     let bytes = path.as_bytes();
-    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    // `C|` is an old way to write `C:`.
+    let has_drive =
+        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && matches!(bytes[1], b':' | b'|');
     match rest.len() - path.len() {
-        _ if cfg!(windows) && has_drive => path.to_string(),
+        _ if cfg!(windows) && has_drive => path.replacen('|', ":", 1),
         // No slash: relative. Two: a host follows.
         0 | 2 => rest,
         _ => format!("/{path}"),

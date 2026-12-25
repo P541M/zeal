@@ -1187,6 +1187,14 @@ fn any_mcp_argument_that_names_a_guarded_path_asks() {
         json!({ "source": "x\n/../.env" }),
         json!({ "uri": "file:x\n/%2e%2e/.env" }),
         json!({ "uri": "file:.e\nnv" }),
+        json!({ "uri": "fi\tle:.env" }),
+        // The query and the fragment are not part of the path.
+        json!({ "uri": "file:.env?x" }),
+        json!({ "uri": "file:.env#x" }),
+        json!({ "uri": "file:server.pem#x" }),
+        json!({ "uri": r"file:.\\.env" }),
+        // But a server that only cuts the scheme sees the whole text.
+        json!({ "uri": "file:x?y/../.env" }),
     ] {
         assert_eq!(rule(args.clone()), "protected_secret_path", "{args}");
     }
@@ -1205,6 +1213,11 @@ fn any_mcp_argument_that_names_a_guarded_path_asks() {
     }
     #[cfg(windows)]
     assert_eq!(
+        rule(json!({ "uri": "file:C|/other/x.txt" })),
+        "workspace_escape"
+    );
+    #[cfg(windows)]
+    assert_eq!(
         rule(json!({ "target": r"\\localhost\share\x" })),
         "workspace_escape"
     );
@@ -1220,9 +1233,32 @@ fn any_mcp_argument_that_names_a_guarded_path_asks() {
         assert_eq!(rule(args.clone()), "allow", "{args}");
     }
 
-    // What can't be checked is asked about.
+    // What can't be checked, or not quickly, is asked about.
+    let deep = vec!["a/".repeat(1_500); 2];
+    let deep: Vec<String> = deep
+        .iter()
+        .enumerate()
+        .map(|(n, p)| format!("{n}/{p}"))
+        .collect();
+    assert_eq!(rule(json!({ "files": deep })), "mcp:unchecked_arguments");
     let many: Vec<String> = (0..5_000).map(|n| format!("f{n}")).collect();
     assert_eq!(rule(json!({ "files": many })), "mcp:unchecked_arguments");
+}
+
+#[test]
+fn a_path_question_names_each_path_once() {
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+    let args = json!({ "path": "../once.txt" });
+    let (_, paths, _) = PermissionBroker::classify_native_tool("mcp__fs__run", &args, ws.path());
+    let mut request = native_mcp_request("s", "mcp__fs__run", paths, None);
+    request.raw_args_json = args.to_string();
+    let verdict = broker.evaluate(AutonomyMode::Yolo, ws.path(), &request);
+    let BrokerVerdict::Ask { summary, .. } = verdict else {
+        panic!("must ask");
+    };
+    assert_eq!(summary.matches("once.txt").count(), 1, "{summary}");
 }
 
 #[test]

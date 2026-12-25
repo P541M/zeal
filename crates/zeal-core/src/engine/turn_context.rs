@@ -140,6 +140,13 @@ impl EngineShared {
             }
             // Counts only what was attached or refused, not words like `@param`.
             if items.len() >= MAX_MENTIONS {
+                let is_word = !matches!(mention.mention, Mention::Plugin { .. })
+                    && attach_local(&local, mention, 0, place.cancel)
+                        .await
+                        .is_none();
+                if is_word {
+                    continue;
+                }
                 items.push(
                     error_attachment(
                         &mention.label,

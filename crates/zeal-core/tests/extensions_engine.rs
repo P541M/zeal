@@ -1212,6 +1212,10 @@ async fn too_many_mentions_and_disabled_plugins_are_reported() {
     for n in 0..20 {
         std::fs::write(setup.ws.join(format!("f{n}.txt")), "x").expect("file");
         text.push_str(&format!(" @f{n}.txt"));
+        if n == 18 {
+            // The limit is reached here. An ordinary word is not worth a message.
+            text.push_str(" @Override");
+        }
     }
     let mut h = setup
         .start(BackendKind::Native, AutonomyMode::Yolo, |_| say("ok"))
@@ -1223,6 +1227,7 @@ async fn too_many_mentions_and_disabled_plugins_are_reported() {
     assert!(items[1..20].iter().all(|item| item.error.is_none()));
     let reason = items[20].error.clone().unwrap_or_default();
     assert!(reason.contains("20 mentions"), "{reason}");
+    assert_eq!(items[20].label, "f19.txt");
     h.stop().await;
 }
 

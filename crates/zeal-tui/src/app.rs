@@ -347,6 +347,7 @@ impl TuiApp {
         self.trust = None;
         self.checkpoints = None;
         self.pending_extension_section = None;
+        self.side_chat.close();
         self.clear_transcript();
     }
 
@@ -3091,6 +3092,12 @@ mod tests {
         app.apply_event(ask(13, "new question"));
         let rendered = render_to_string(&app, 100, 24);
         assert!(rendered.contains("thinking"), "{rendered}");
+
+        // A rewind replays the session, and the panel stays as it was.
+        app.clear_transcript();
+        assert!(app.is_side_panel_open());
+        app.reset_for_session(Some("s2".to_string()));
+        assert!(!app.is_side_panel_open());
     }
 
     #[test]

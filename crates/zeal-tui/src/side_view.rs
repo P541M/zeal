@@ -50,10 +50,14 @@ impl SideChatView {
         self.scroll_from_bottom.set(current.saturating_sub(lines));
     }
 
-    /// Clears all side chat entries and closes the panel.
+    /// Clears all side chat entries. The panel stays as it is.
     pub fn clear(&mut self) {
-        self.open = false;
         self.entries.clear();
+    }
+
+    /// Hides the panel.
+    pub fn close(&mut self) {
+        self.open = false;
     }
 
     /// Records a side chat question. Opens the panel for a new one, not for one from the log.

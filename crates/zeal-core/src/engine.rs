@@ -3077,10 +3077,11 @@ async fn run_until_verified(
                         },
                     )
                     .await;
-                if let Err(err) = refresh_request_after_gate(shared, scope, &mut request).await {
+                if let Err(err) =
+                    refresh_request_after_gate(shared, scope, &mut request, feedback).await
+                {
                     return TurnEnd::Failed(err);
                 }
-                request.prompt = feedback;
                 continue;
             }
         }
@@ -3111,20 +3112,26 @@ async fn run_until_verified(
             ));
         }
 
-        if let Err(err) = refresh_request_after_gate(shared, scope, &mut request).await {
+        if let Err(err) = refresh_request_after_gate(shared, scope, &mut request, feedback).await {
             return TurnEnd::Failed(err);
         }
-        request.prompt = feedback;
     }
 }
 
-/// Continues the CLI session the previous run created or resumed, and re-evaluates
-/// trust so a CLI cannot run trusted after writing repo config (§4.7).
+/// Continues with `feedback` in the CLI session the previous run created or resumed, and
+/// re-evaluates trust so a CLI cannot run trusted after writing repo config (§4.7).
 async fn refresh_request_after_gate(
     shared: &EngineShared,
     scope: &TurnScope,
     request: &mut BackendTurnRequest,
+    feedback: String,
 ) -> Result<(), String> {
+    // The output of a program, not text that the user typed.
+    request.prompt = if scope.is_native() {
+        feedback
+    } else {
+        without_mentions(&feedback).into_owned()
+    };
     let store = Arc::clone(&shared.store);
     let session_id = scope.session_id.clone();
     let workspace_root = scope.workspace_root.to_string_lossy().into_owned();
