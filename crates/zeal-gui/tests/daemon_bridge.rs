@@ -300,3 +300,166 @@ fn gui_bridge_in_process_mode_roundtrips_search_mentions_and_workspace_info() {
     };
     assert!(!hostname.trim().is_empty());
 }
+
+#[test]
+fn gui_bridge_resync_restores_history_on_same_connection_and_mid_turn_attach() {
+    let dir = TempDir::new().expect("temp dir");
+    let ws = TempDir::new().expect("ws dir");
+    let ws_str = ws.path().to_string_lossy().into_owned();
+    let paths = test_paths(&dir);
+    let store = Arc::new(EventStore::open(&paths.db_file).expect("open store"));
+    let engine = Arc::new(CoreEngine::with_shared_store(
+        Arc::clone(&store),
+        ZealConfig::default(),
+        paths.state_dir.clone(),
+        BackendRegistry::echo_only(),
+        BackendKind::Echo,
+    ));
+    let bridge = GuiBridge::connect_in_process(engine).expect("connect in-process");
+
+    // Create two sessions via bridge.
+    let s1 = store
+        .create_session(&ws_str, Some("First thread"))
+        .expect("s1");
+    store
+        .append_event(
+            &s1.id,
+            None,
+            &ServerEvent::SessionCreated {
+                session_id: s1.id.clone(),
+                title: s1.title.clone(),
+            },
+        )
+        .expect("s1 created");
+    store
+        .append_event(
+            &s1.id,
+            None,
+            &ServerEvent::UserMessage {
+                content: "first prompt".to_string(),
+            },
+        )
+        .expect("s1 user");
+    store
+        .append_event(
+            &s1.id,
+            None,
+            &ServerEvent::ToolCallStarted {
+                call_id: "tc1".to_string(),
+                tool_name: "read_file".to_string(),
+                input_summary: "src/lib.rs".to_string(),
+            },
+        )
+        .expect("s1 tool");
+    store
+        .append_event(
+            &s1.id,
+            None,
+            &ServerEvent::PermissionRequested {
+                request_id: "perm-1".to_string(),
+                session_id: s1.id.clone(),
+                tool_name: "Bash".to_string(),
+                summary: "run tests".to_string(),
+                detail: "cargo test".to_string(),
+            },
+        )
+        .expect("s1 perm");
+
+    let s2 = store
+        .create_session(&ws_str, Some("Second thread"))
+        .expect("s2");
+    store
+        .append_event(
+            &s2.id,
+            None,
+            &ServerEvent::SessionCreated {
+                session_id: s2.id.clone(),
+                title: s2.title.clone(),
+            },
+        )
+        .expect("s2 created");
+    store
+        .append_event(
+            &s2.id,
+            None,
+            &ServerEvent::UserMessage {
+                content: "second prompt".to_string(),
+            },
+        )
+        .expect("s2 user");
+
+    let mut state = GuiState::new(ws_str);
+
+    // Attach mid-turn to s1: must reconstruct tool group + pending permission card.
+    state.select_session(s1.id.clone());
+    bridge
+        .send(ClientCommand::ResyncSession {
+            session_id: s1.id.clone(),
+        })
+        .expect("resync s1");
+    loop {
+        let env = bridge
+            .recv_event_timeout(Duration::from_secs(3))
+            .expect("s1 event");
+        let done = matches!(env.event, ServerEvent::ReplayComplete { .. });
+        state.apply_event(env);
+        if done {
+            break;
+        }
+    }
+    let s1_blocks = state.blocks.clone();
+    assert_eq!(s1_blocks.len(), 2, "expected user + tool group blocks");
+    assert_eq!(
+        state
+            .pending_approvals
+            .front()
+            .map(|p| p.request_id.as_str()),
+        Some("perm-1")
+    );
+
+    // Switch s1 -> s2 on the same connection.
+    state.select_session(s2.id.clone());
+    bridge
+        .send(ClientCommand::ResyncSession {
+            session_id: s2.id.clone(),
+        })
+        .expect("resync s2");
+    loop {
+        let env = bridge
+            .recv_event_timeout(Duration::from_secs(3))
+            .expect("s2 event");
+        let done = matches!(env.event, ServerEvent::ReplayComplete { .. });
+        state.apply_event(env);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(state.blocks.len(), 1);
+    assert!(state.pending_approvals.is_empty());
+
+    // Switch BACK s2 -> s1 on the SAME connection via ResyncSession (C1 regression check).
+    state.navigate_back();
+    bridge
+        .send(ClientCommand::ResyncSession {
+            session_id: s1.id.clone(),
+        })
+        .expect("resync s1 again");
+    loop {
+        let env = bridge
+            .recv_event_timeout(Duration::from_secs(3))
+            .expect("s1 replay event");
+        let done = matches!(env.event, ServerEvent::ReplayComplete { .. });
+        state.apply_event(env);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(state.blocks, s1_blocks);
+    assert_eq!(
+        state
+            .pending_approvals
+            .front()
+            .map(|p| p.request_id.as_str()),
+        Some("perm-1")
+    );
+}

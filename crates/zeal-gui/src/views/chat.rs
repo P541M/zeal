@@ -1,11 +1,16 @@
-//! Centered ~720px streaming chat canvas with Markdown, auto-folding tool
-//! activity groups, inline permission cards, and Workspace Trust banner.
+//! Centered ~720px streaming chat canvas with styled Markdown, auto-folding
+//! tool activity groups, inline permission queue, and Workspace Trust banner.
 
 use crate::markdown::{InlineSpan, MarkdownBlock, parse_streaming_markdown};
 use crate::state::{ChatBlock, ToolActivityGroup, WorkspaceTrustBanner};
 use crate::theme::ThemeTokens;
 use crate::views::{ZealGuiApp, composer};
-use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px};
+use gpui::{
+    Context, FontStyle, FontWeight, HighlightStyle, IntoElement, ParentElement, Styled, StyledText,
+    div, prelude::*, px,
+};
+use std::ops::Range;
+use std::time::Instant;
 use zeal_protocol::{ClientCommand, PermissionScope, WorkspaceRef};
 
 pub(crate) fn render_chat_canvas(
@@ -37,7 +42,14 @@ pub(crate) fn render_chat_canvas(
                 thinking,
                 markdown,
                 streaming,
-            } => render_assistant_block(thinking, markdown, *streaming, tokens).into_any_element(),
+            } => render_assistant_block(
+                thinking,
+                markdown,
+                *streaming,
+                app.state.thinking_started_at,
+                tokens,
+            )
+            .into_any_element(),
             ChatBlock::ToolGroup(group) => {
                 render_tool_group(idx, group, tokens, cx).into_any_element()
             }
@@ -80,8 +92,13 @@ pub(crate) fn render_chat_canvas(
         });
     }
 
-    if let Some(approval) = app.state.pending_approval.as_ref() {
-        column = column.child(render_permission_card(approval, tokens, cx));
+    if let Some(approval) = app.state.pending_approvals.front() {
+        column = column.child(render_permission_card(
+            approval,
+            app.state.pending_approvals.len(),
+            tokens,
+            cx,
+        ));
     }
 
     div()
@@ -136,10 +153,25 @@ fn render_assistant_block(
     thinking: &str,
     markdown: &str,
     streaming: bool,
+    thinking_started_at: Option<Instant>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let mut container = div().w_full().flex().flex_col().gap_2();
     if !thinking.is_empty() {
+        let label = if streaming {
+            let secs = thinking_started_at
+                .map(|t| t.elapsed().as_secs())
+                .unwrap_or(0);
+            format!("Thinking… ({secs}s) {thinking}")
+        } else {
+            let first_line = thinking.lines().next().unwrap_or(thinking);
+            let chars = thinking.chars().count();
+            if chars > 120 {
+                format!("Thought ({chars} chars): {first_line}…")
+            } else {
+                format!("Thought: {first_line}")
+            }
+        };
         container = container.child(
             div()
                 .px_3()
@@ -150,11 +182,7 @@ fn render_assistant_block(
                 .border_color(ThemeTokens::color(tokens.accent))
                 .text_xs()
                 .text_color(ThemeTokens::color(tokens.text_muted))
-                .child(if streaming {
-                    format!("Thinking… {thinking}")
-                } else {
-                    format!("Thought: {thinking}")
-                }),
+                .child(label),
         );
     }
 
@@ -167,18 +195,21 @@ fn render_assistant_block(
 fn render_markdown_block(block: &MarkdownBlock, tokens: &ThemeTokens) -> impl IntoElement {
     match block {
         MarkdownBlock::Heading { level, spans } => {
-            let text = flatten_spans(spans);
-            let el = div().text_color(ThemeTokens::color(tokens.text_primary));
+            let el = div()
+                .font_weight(FontWeight::BOLD)
+                .text_color(ThemeTokens::color(tokens.text_primary))
+                .child(styled_inline_text(spans, tokens));
             if *level <= 1 {
-                el.text_lg().child(text)
+                el.text_lg().into_any_element()
             } else {
-                el.text_base().child(text)
+                el.text_base().into_any_element()
             }
         }
         MarkdownBlock::Paragraph(spans) => div()
             .text_sm()
             .text_color(ThemeTokens::color(tokens.text_primary))
-            .child(flatten_spans(spans)),
+            .child(styled_inline_text(spans, tokens))
+            .into_any_element(),
         MarkdownBlock::BulletItem(spans) => div()
             .flex()
             .gap_2()
@@ -186,7 +217,13 @@ fn render_markdown_block(block: &MarkdownBlock, tokens: &ThemeTokens) -> impl In
             .text_sm()
             .text_color(ThemeTokens::color(tokens.text_primary))
             .child("•")
-            .child(flatten_spans(spans)),
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(styled_inline_text(spans, tokens)),
+            )
+            .into_any_element(),
         MarkdownBlock::NumberedItem { number, spans } => div()
             .flex()
             .gap_2()
@@ -194,7 +231,28 @@ fn render_markdown_block(block: &MarkdownBlock, tokens: &ThemeTokens) -> impl In
             .text_sm()
             .text_color(ThemeTokens::color(tokens.text_primary))
             .child(format!("{number}."))
-            .child(flatten_spans(spans)),
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(styled_inline_text(spans, tokens)),
+            )
+            .into_any_element(),
+        MarkdownBlock::Blockquote(spans) => div()
+            .pl_3()
+            .py_1()
+            .border_l_2()
+            .border_color(ThemeTokens::color(tokens.border_hairline))
+            .text_sm()
+            .text_color(ThemeTokens::color(tokens.text_secondary))
+            .child(styled_inline_text(spans, tokens))
+            .into_any_element(),
+        MarkdownBlock::HorizontalRule => div()
+            .w_full()
+            .h(px(1.0))
+            .my_1()
+            .bg(ThemeTokens::color(tokens.border_hairline))
+            .into_any_element(),
         MarkdownBlock::CodeBlock { lang, code, closed } => div()
             .flex()
             .flex_col()
@@ -221,26 +279,71 @@ fn render_markdown_block(block: &MarkdownBlock, tokens: &ThemeTokens) -> impl In
             .child(
                 div()
                     .p_3()
+                    .font_family("Consolas")
                     .text_xs()
                     .text_color(ThemeTokens::color(tokens.text_primary))
                     .child(code.clone()),
-            ),
+            )
+            .into_any_element(),
     }
 }
 
-fn flatten_spans(spans: &[InlineSpan]) -> String {
-    let mut out = String::new();
+fn styled_inline_text(spans: &[InlineSpan], tokens: &ThemeTokens) -> StyledText {
+    let mut text = String::new();
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let code_bg = ThemeTokens::color(tokens.bg_code);
+    let accent = ThemeTokens::color(tokens.accent);
+
     for span in spans {
+        let start = text.len();
         match span {
-            InlineSpan::Text(s) | InlineSpan::Bold(s) | InlineSpan::Italic(s) => out.push_str(s),
+            InlineSpan::Text(s) => {
+                text.push_str(s);
+            }
+            InlineSpan::Bold(s) => {
+                text.push_str(s);
+                let end = text.len();
+                if end > start {
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            font_weight: Some(FontWeight::BOLD),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            InlineSpan::Italic(s) => {
+                text.push_str(s);
+                let end = text.len();
+                if end > start {
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            font_style: Some(FontStyle::Italic),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
             InlineSpan::Code(s) => {
-                out.push('`');
-                out.push_str(s);
-                out.push('`');
+                text.push_str(s);
+                let end = text.len();
+                if end > start {
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(accent.into()),
+                            background_color: Some(code_bg.into()),
+                            ..Default::default()
+                        },
+                    ));
+                }
             }
         }
     }
-    out
+
+    StyledText::new(text).with_highlights(highlights)
 }
 
 fn render_tool_group(
@@ -292,34 +395,59 @@ fn render_tool_group(
             .border_t_1()
             .border_color(ThemeTokens::color(tokens.border_hairline));
         for item in &group.items {
+            let output_preview = if item.output.trim().is_empty() {
+                None
+            } else {
+                let preview: String = item.output.lines().take(6).collect::<Vec<_>>().join("\n");
+                Some(preview)
+            };
             rows = rows.child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap_2()
+                    .flex_col()
+                    .gap_1()
                     .pt_1p5()
-                    .text_xs()
                     .child(
                         div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(ThemeTokens::color(tokens.bg_pill))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child(item.kind.badge_label()),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(ThemeTokens::color(tokens.bg_pill))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(item.kind.badge_label()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(ThemeTokens::color(if item.is_error {
+                                        tokens.danger
+                                    } else {
+                                        tokens.text_primary
+                                    }))
+                                    .child(format!("{} · {}", item.tool_name, item.summary)),
+                            ),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(ThemeTokens::color(if item.is_error {
-                                tokens.danger
-                            } else {
-                                tokens.text_primary
-                            }))
-                            .child(format!("{} · {}", item.tool_name, item.summary)),
-                    ),
+                    .when_some(output_preview, |el, preview| {
+                        el.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(ThemeTokens::color(tokens.bg_code))
+                                .font_family("Consolas")
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child(preview),
+                        )
+                    }),
             );
         }
         card = card.child(rows);
@@ -336,13 +464,18 @@ fn render_trust_banner(
     let ws = banner.workspace_root.clone();
     let sha = banner.bundle_sha256.clone();
     let ws_revoke = banner.workspace_root.clone();
+    let can_revoke = banner.can_revoke();
+    let sha_preview = banner
+        .bundle_sha256
+        .as_deref()
+        .map(|s| s.chars().take(12).collect::<String>());
+    let file_paths: Vec<String> = banner.files.iter().map(|f| f.path.clone()).collect();
 
     div()
         .w_full()
         .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
+        .flex_col()
+        .gap_2()
         .px_3()
         .py_2()
         .rounded_lg()
@@ -352,70 +485,106 @@ fn render_trust_banner(
         .child(
             div()
                 .flex()
-                .flex_col()
-                .text_xs()
+                .items_center()
+                .justify_between()
+                .gap_3()
                 .child(
                     div()
-                        .text_color(ThemeTokens::color(tokens.warning))
-                        .child("Untrusted project configuration — running in Plan mode"),
+                        .flex()
+                        .flex_col()
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.warning))
+                                .child(match sha_preview {
+                                    Some(ref p) => format!(
+                                        "Untrusted project configuration ({p}…) — Plan mode"
+                                    ),
+                                    None => {
+                                        "Untrusted project configuration — running in Plan mode"
+                                            .to_string()
+                                    }
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child(banner.workspace_root.clone()),
+                        ),
                 )
                 .child(
                     div()
-                        .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child(banner.workspace_root.clone()),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .when_some(sha, |el, bundle_sha256| {
+                            el.child(
+                                div()
+                                    .id("trust-workspace-btn")
+                                    .cursor_pointer()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(ThemeTokens::color(tokens.accent))
+                                    .text_xs()
+                                    .text_color(ThemeTokens::color(tokens.bg_canvas))
+                                    .child("Trust")
+                                    .on_click(cx.listener(move |app, _ev, _w, _cx| {
+                                        let _ = app.bridge.send(ClientCommand::TrustWorkspace {
+                                            workspace: WorkspaceRef::Path {
+                                                workspace_root: ws.clone(),
+                                            },
+                                            bundle_sha256: bundle_sha256.clone(),
+                                        });
+                                    })),
+                            )
+                        })
+                        .when(can_revoke, |el| {
+                            el.child(
+                                div()
+                                    .id("revoke-trust-btn")
+                                    .cursor_pointer()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(ThemeTokens::color(tokens.bg_pill))
+                                    .text_xs()
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("Revoke")
+                                    .on_click(cx.listener(move |app, _ev, _w, _cx| {
+                                        let _ =
+                                            app.bridge.send(ClientCommand::RevokeWorkspaceTrust {
+                                                workspace: WorkspaceRef::Path {
+                                                    workspace_root: ws_revoke.clone(),
+                                                },
+                                            });
+                                    })),
+                            )
+                        }),
                 ),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .when_some(sha, |el, bundle_sha256| {
-                    el.child(
-                        div()
-                            .id("trust-workspace-btn")
-                            .cursor_pointer()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .bg(ThemeTokens::color(tokens.accent))
-                            .text_xs()
-                            .text_color(ThemeTokens::color(tokens.bg_canvas))
-                            .child("Trust")
-                            .on_click(cx.listener(move |app, _ev, _w, _cx| {
-                                let _ = app.bridge.send(ClientCommand::TrustWorkspace {
-                                    workspace: WorkspaceRef::Path {
-                                        workspace_root: ws.clone(),
-                                    },
-                                    bundle_sha256: bundle_sha256.clone(),
-                                });
-                            })),
-                    )
-                })
-                .child(
-                    div()
-                        .id("revoke-trust-btn")
-                        .cursor_pointer()
-                        .px_2p5()
-                        .py_1()
-                        .rounded_md()
-                        .bg(ThemeTokens::color(tokens.bg_pill))
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child("Revoke")
-                        .on_click(cx.listener(move |app, _ev, _w, _cx| {
-                            let _ = app.bridge.send(ClientCommand::RevokeWorkspaceTrust {
-                                workspace: WorkspaceRef::Path {
-                                    workspace_root: ws_revoke.clone(),
-                                },
-                            });
-                        })),
-                ),
-        )
+        .when(!file_paths.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(format!("Files: {}", file_paths.join(", "))),
+            )
+        })
+        .when(!banner.notices.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child(format!("Notices: {}", banner.notices.join(" · "))),
+            )
+        })
 }
 
 fn render_permission_card(
     approval: &crate::state::PendingApproval,
+    queue_len: usize,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
@@ -435,9 +604,27 @@ fn render_permission_card(
         .bg(ThemeTokens::color(tokens.bg_surface_elevated))
         .child(
             div()
+                .flex()
+                .items_center()
+                .justify_between()
                 .text_xs()
-                .text_color(ThemeTokens::color(tokens.accent))
-                .child(format!("Permission required: {}", approval.tool_name)),
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ThemeTokens::color(tokens.accent))
+                        .child(format!("Permission required: {}", approval.tool_name)),
+                )
+                .when(queue_len > 1, |el| {
+                    el.child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(ThemeTokens::color(tokens.bg_pill))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(format!("1 of {queue_len}")),
+                    )
+                }),
         )
         .child(
             div()
@@ -451,6 +638,7 @@ fn render_permission_card(
                     .p_2()
                     .rounded_md()
                     .bg(ThemeTokens::color(tokens.bg_code))
+                    .font_family("Consolas")
                     .text_xs()
                     .text_color(ThemeTokens::color(tokens.text_secondary))
                     .child(approval.detail.clone()),

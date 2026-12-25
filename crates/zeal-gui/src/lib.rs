@@ -10,7 +10,9 @@ pub use bridge::GuiBridge;
 pub use theme::{SurfaceStyle, ThemeMode, ThemeTokens};
 pub use zeal_protocol::PROTOCOL_VERSION;
 
-use gpui::{App, AppContext, Application, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui::{
+    App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use thiserror::Error;
@@ -84,6 +86,10 @@ pub fn run_gui(opts: GuiLaunchOptions) -> Result<(), GuiError> {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_background: ThemeTokens::window_background(opts_cb.surface_style),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Zeal".into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             |window, cx| cx.new(|cx| views::ZealGuiApp::new(bridge, &opts_cb, window, cx)),

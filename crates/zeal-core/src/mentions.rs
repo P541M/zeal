@@ -21,7 +21,7 @@ const MAX_DIR_CHARS: usize = 8_000;
 const MAX_SYMBOL_DEFS: usize = 5;
 const MAX_SYMBOL_LINES: u32 = 200;
 const DIR_OUTLINE_MARGIN_BYTES: usize = 64 * 1024;
-const MAX_SUGGEST_FILES: usize = 2_000;
+const MAX_SUGGEST_FILES: usize = 10_000;
 
 /// Returns ranked `@` mention autocomplete suggestions for `query` inside
 /// `workspace_root`, strictly filtering out protected secret and control paths.
@@ -38,8 +38,32 @@ pub(crate) async fn suggest_mentions(
     } else {
         limit.min(50) as usize
     };
-    let needle = query.trim().trim_start_matches('@').to_ascii_lowercase();
+    let needle = query
+        .trim()
+        .trim_start_matches('@')
+        .replace('\\', "/")
+        .to_ascii_lowercase();
     let mut candidates: Vec<(u8, u8, MentionSuggestion)> = Vec::new();
+
+    // 0. Built-in syntax hint (`@symbol:` prefix discovery).
+    {
+        let (label, detail) = ("@symbol:", "Reference a code symbol by name");
+        let key = label.trim_start_matches('@');
+        if let Some(tier) =
+            match_tier(key, &needle).or_else(|| needle.starts_with("symbol:").then_some(0))
+        {
+            candidates.push((
+                tier,
+                0,
+                MentionSuggestion {
+                    kind: MentionSuggestionKind::Builtin,
+                    label: label.to_string(),
+                    detail: detail.to_string(),
+                    insert_text: label.to_string(),
+                },
+            ));
+        }
+    }
 
     // 1. Built-in Git diff mentions.
     for (label, detail) in [
@@ -136,6 +160,7 @@ pub(crate) async fn suggest_mentions(
                 cur = parent;
             }
         }
+        safe_files.sort();
         (safe_files, folders)
     })
     .await
@@ -177,7 +202,7 @@ pub(crate) async fn suggest_mentions(
         .strip_prefix("symbol:")
         .unwrap_or(needle.as_str())
         .trim();
-    if sym_query.len() >= 2 || needle.starts_with("symbol:") {
+    if sym_query.len() >= 2 {
         if let Ok(found) = symbols
             .search(
                 workspace_root,

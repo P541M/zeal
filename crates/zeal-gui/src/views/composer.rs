@@ -31,11 +31,14 @@ pub(crate) fn render_composer(
         CheckoutMode::Local => "Local checkout",
         CheckoutMode::Worktree => "Worktree",
     };
-    let branch_label = state
-        .workspace_info
-        .as_ref()
-        .and_then(|i| i.git_branch.clone())
-        .unwrap_or_else(|| "detached".to_string());
+    let branch_label = match state.workspace_info.as_ref() {
+        Some(info) if !info.is_git_repo => "no git".to_string(),
+        Some(info) => info
+            .git_branch
+            .clone()
+            .unwrap_or_else(|| "detached".to_string()),
+        None => "no git".to_string(),
+    };
     let gauge_pct = (state.context_gauge.fill_fraction() * 100.0).round() as u32;
 
     let text_display = if state.composer_text.is_empty() {
@@ -89,6 +92,8 @@ pub(crate) fn render_composer(
                         .gap_2()
                         .child(
                             div()
+                                .id("cycle-mode-pill")
+                                .cursor_pointer()
                                 .px_2()
                                 .py_0p5()
                                 .rounded_md()
@@ -98,7 +103,10 @@ pub(crate) fn render_composer(
                                 .child(format!(
                                     "{} · {model_label} · {mode_label}",
                                     state.active_backend.as_str()
-                                )),
+                                ))
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                    app.cycle_autonomy_mode(cx);
+                                })),
                         )
                         .child(
                             div()

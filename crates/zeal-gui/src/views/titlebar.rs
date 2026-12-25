@@ -158,8 +158,8 @@ pub(crate) fn render_titlebar(
                         .text_xs()
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(surface_label)
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            app.toggle_surface_style(cx);
+                        .on_click(cx.listener(|app, _ev, window, cx| {
+                            app.toggle_surface_style(window, cx);
                         })),
                 )
                 .child(

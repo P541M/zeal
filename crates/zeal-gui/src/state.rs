@@ -1,14 +1,20 @@
 //! Headless-testable UI state reducer for `zeal-gui`.
 
 use crate::theme::{SurfaceStyle, ThemeMode};
+use std::collections::VecDeque;
+use std::time::Instant;
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckoutMode, EventEnvelope, MentionSuggestion, PermissionDecision,
-    ServerEvent, SessionSearchMatch, SessionSummary, WorkspaceTrustState,
+    ProjectConfigFile, ServerEvent, SessionSearchMatch, SessionSummary, WorkspaceTrustState,
+    WorktreeStatus,
 };
 
 /// Default context window budget assumed by the composer gauge ring before
 /// per-model metadata arrives from the daemon.
 const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 200_000;
+
+/// Maximum buffered tool output retained per activity row in memory.
+const MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
 
 /// Visual category badge for a tool activity row inside a collapsible group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -23,34 +29,48 @@ pub enum ToolRowKind {
 
 impl ToolRowKind {
     /// Classifies a tool name reported by a backend into a compact row kind.
+    /// Checks MCP/plugin prefixes first and uses word-boundary matching so names
+    /// like `cross_review`, `thread_status`, or `mcp__github__read_issue` are
+    /// classified accurately.
     #[must_use]
     pub fn from_tool_name(name: &str) -> Self {
         let lower = name.to_ascii_lowercase();
-        if lower.contains("read") || lower.contains("view") || lower.contains("outline") {
-            Self::Read
-        } else if lower.contains("search")
-            || lower.contains("grep")
-            || lower.contains("glob")
-            || lower.contains("list_files")
-            || lower.contains("find")
-            || lower.contains("symbol")
-        {
-            Self::Search
-        } else if lower.contains("bash")
-            || lower.contains("shell")
-            || lower.contains("exec")
-            || lower.contains("command")
-            || lower.contains("run")
-            || lower.contains("terminal")
-        {
-            Self::Run
-        } else if lower.starts_with("mcp__") || lower.contains("plugin") {
-            Self::Plugin
-        } else if lower.contains("agent") || lower.contains("subagent") || lower.contains("task") {
-            Self::Subagent
-        } else {
-            Self::Other
+        if lower.starts_with("mcp__") || has_word(&lower, "plugin") {
+            return Self::Plugin;
         }
+        if has_word(&lower, "subagent")
+            || has_word(&lower, "agent")
+            || has_word(&lower, "spawn")
+            || has_word(&lower, "task")
+        {
+            return Self::Subagent;
+        }
+        if has_word(&lower, "read")
+            || has_word(&lower, "view")
+            || has_word(&lower, "outline")
+            || has_word(&lower, "cat")
+        {
+            return Self::Read;
+        }
+        if has_word(&lower, "search")
+            || has_word(&lower, "grep")
+            || has_word(&lower, "glob")
+            || lower == "list_files"
+            || has_word(&lower, "find")
+            || has_word(&lower, "symbol")
+        {
+            return Self::Search;
+        }
+        if has_word(&lower, "bash")
+            || has_word(&lower, "shell")
+            || has_word(&lower, "exec")
+            || has_word(&lower, "command")
+            || has_word(&lower, "run")
+            || has_word(&lower, "terminal")
+        {
+            return Self::Run;
+        }
+        Self::Other
     }
 
     /// Short pill label rendered next to the tool activity row.
@@ -65,6 +85,12 @@ impl ToolRowKind {
             Self::Other => "Tool",
         }
     }
+}
+
+fn has_word(lower: &str, needle: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word == needle)
 }
 
 /// One tool execution row grouped inside a [`ToolActivityGroup`].
@@ -85,6 +111,8 @@ pub struct ToolActivityItem {
 pub struct ToolActivityGroup {
     pub items: Vec<ToolActivityItem>,
     pub expanded: bool,
+    /// Prevents auto-fold from slamming shut a group the user manually re-opened.
+    pub auto_folded: bool,
 }
 
 impl ToolActivityGroup {
@@ -192,6 +220,7 @@ pub struct WorkspaceTrustBanner {
     pub workspace_root: String,
     pub state: WorkspaceTrustState,
     pub bundle_sha256: Option<String>,
+    pub files: Vec<ProjectConfigFile>,
     pub notices: Vec<String>,
 }
 
@@ -200,6 +229,15 @@ impl WorkspaceTrustBanner {
     #[must_use]
     pub const fn is_restricted(&self) -> bool {
         self.state.is_restricted()
+    }
+
+    /// Returns `true` when an existing trust record can be revoked.
+    #[must_use]
+    pub const fn can_revoke(&self) -> bool {
+        matches!(
+            self.state,
+            WorkspaceTrustState::Trusted | WorkspaceTrustState::Changed
+        )
     }
 }
 
@@ -281,6 +319,7 @@ pub struct GuiState {
     pub workspace_root: String,
     pub workspace_info: Option<WorkspaceInfoState>,
     pub active_session_id: Option<String>,
+    pub awaiting_session_create: bool,
     pub session_title: String,
     pub sessions: Vec<SessionSummary>,
     pub back_stack: Vec<String>,
@@ -290,9 +329,12 @@ pub struct GuiState {
     pub acp_agent: Option<String>,
     pub autonomy_mode: AutonomyMode,
     pub checkout_mode: CheckoutMode,
+    pub active_worktree_id: Option<String>,
+    pub worktree_pending: bool,
     pub blocks: Vec<ChatBlock>,
     pub streaming: bool,
-    pub pending_approval: Option<PendingApproval>,
+    pub thinking_started_at: Option<Instant>,
+    pub pending_approvals: VecDeque<PendingApproval>,
     pub trust_banner: Option<WorkspaceTrustBanner>,
     pub context_gauge: ContextGauge,
     pub composer_text: String,
@@ -310,6 +352,7 @@ pub struct GuiState {
     pub surface_style: SurfaceStyle,
     pub last_seq: u64,
     pub replaying: bool,
+    pub disconnected: Option<String>,
     pub status_message: Option<String>,
 }
 
@@ -321,6 +364,7 @@ impl GuiState {
             workspace_root,
             workspace_info: None,
             active_session_id: None,
+            awaiting_session_create: false,
             session_title: "New chat".to_string(),
             sessions: Vec::new(),
             back_stack: Vec::new(),
@@ -330,9 +374,12 @@ impl GuiState {
             acp_agent: None,
             autonomy_mode: AutonomyMode::Supervised,
             checkout_mode: CheckoutMode::Local,
+            active_worktree_id: None,
+            worktree_pending: false,
             blocks: Vec::new(),
             streaming: false,
-            pending_approval: None,
+            thinking_started_at: None,
+            pending_approvals: VecDeque::new(),
             trust_banner: None,
             context_gauge: ContextGauge::default(),
             composer_text: String::new(),
@@ -350,6 +397,7 @@ impl GuiState {
             surface_style: SurfaceStyle::Solid,
             last_seq: 0,
             replaying: false,
+            disconnected: None,
             status_message: None,
         }
     }
@@ -359,6 +407,32 @@ impl GuiState {
     #[must_use]
     pub fn is_launchpad(&self) -> bool {
         self.blocks.is_empty()
+    }
+
+    /// Prepares UI state for a newly requested session (`+` button).
+    pub fn begin_new_session(&mut self) {
+        if let Some(current) = self.active_session_id.take() {
+            self.back_stack.push(current);
+        }
+        self.forward_stack.clear();
+        self.awaiting_session_create = true;
+        self.session_title = "New chat".to_string();
+        self.blocks.clear();
+        self.streaming = false;
+        self.thinking_started_at = None;
+        self.pending_approvals.clear();
+        self.active_worktree_id = None;
+        self.worktree_pending = false;
+        self.context_gauge = ContextGauge::default();
+        self.composer_text.clear();
+        self.mention_suggestions.clear();
+        self.mention_selected = 0;
+        self.mention_query_in_flight = None;
+        self.slash_open = false;
+        self.search_open = false;
+        self.last_seq = 0;
+        self.replaying = false;
+        self.status_message = None;
     }
 
     /// Switches the active session and records history for `←` / `→` buttons.
@@ -394,6 +468,7 @@ impl GuiState {
     }
 
     fn reset_for_session(&mut self, session_id: String) {
+        let prev_workspace = self.workspace_root.clone();
         if let Some(summary) = self
             .sessions
             .iter()
@@ -409,10 +484,18 @@ impl GuiState {
         } else {
             self.session_title = "Session".to_string();
         }
+        if !same_workspace(&prev_workspace, &self.workspace_root) {
+            self.workspace_info = None;
+            self.trust_banner = None;
+        }
         self.active_session_id = Some(session_id);
+        self.awaiting_session_create = false;
+        self.active_worktree_id = None;
+        self.worktree_pending = false;
         self.blocks.clear();
         self.streaming = false;
-        self.pending_approval = None;
+        self.thinking_started_at = None;
+        self.pending_approvals.clear();
         self.context_gauge = ContextGauge::default();
         self.last_seq = 0;
         self.replaying = true;
@@ -452,8 +535,7 @@ impl GuiState {
     /// email address like `user@example.com`).
     #[must_use]
     pub fn active_mention_prefix(&self) -> Option<&str> {
-        let (token_start, _at_idx, query) = trailing_mention_span(&self.composer_text)?;
-        let _ = token_start;
+        let (_at_idx, _query_start, query) = trailing_mention_span(&self.composer_text)?;
         Some(query)
     }
 
@@ -500,22 +582,20 @@ impl GuiState {
 
         match envelope.event {
             ServerEvent::SessionCreated { session_id, title } => {
-                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
-                    // Replay starts from SessionCreated: reset so replaying matches live state.
-                    self.blocks.clear();
-                    self.streaming = false;
-                    self.pending_approval = None;
-                    self.context_gauge = ContextGauge::default();
-                } else {
+                let matches_active = self.active_session_id.as_deref() == Some(session_id.as_str());
+                let should_adopt = self.awaiting_session_create || self.active_session_id.is_none();
+                if matches_active || should_adopt {
                     self.active_session_id = Some(session_id);
+                    self.awaiting_session_create = false;
                     self.blocks.clear();
                     self.streaming = false;
-                    self.pending_approval = None;
+                    self.thinking_started_at = None;
+                    self.pending_approvals.clear();
                     self.context_gauge = ContextGauge::default();
                     self.last_seq = envelope.seq;
-                }
-                if !title.is_empty() {
-                    self.session_title = title;
+                    if !title.is_empty() {
+                        self.session_title = title;
+                    }
                 }
             }
             ServerEvent::SessionUpdated {
@@ -553,16 +633,21 @@ impl GuiState {
             ServerEvent::UserMessage { content } => {
                 self.finish_streaming_assistant();
                 self.streaming = true;
+                self.thinking_started_at = None;
                 self.blocks.push(ChatBlock::User(content));
             }
             ServerEvent::AgentStateChanged { state } => {
                 if state == "idle" {
                     self.streaming = false;
+                    self.thinking_started_at = None;
                     self.finish_streaming_assistant();
                 }
             }
             ServerEvent::ThinkingDelta { text } => {
                 self.streaming = true;
+                if self.thinking_started_at.is_none() {
+                    self.thinking_started_at = Some(Instant::now());
+                }
                 if let Some(ChatBlock::Assistant {
                     thinking,
                     streaming: true,
@@ -580,7 +665,8 @@ impl GuiState {
             }
             ServerEvent::TokenDelta { text } => {
                 self.streaming = true;
-                // Auto-fold contiguous tool groups once assistant text resumes without errors.
+                self.thinking_started_at = None;
+                // Auto-fold contiguous tool groups once when assistant text resumes cleanly.
                 self.auto_fold_trailing_tool_groups();
                 if let Some(ChatBlock::Assistant {
                     markdown,
@@ -615,10 +701,12 @@ impl GuiState {
                 if let Some(ChatBlock::ToolGroup(group)) = self.blocks.last_mut() {
                     group.items.push(item);
                     group.expanded = true;
+                    group.auto_folded = false;
                 } else {
                     self.blocks.push(ChatBlock::ToolGroup(ToolActivityGroup {
                         items: vec![item],
                         expanded: true,
+                        auto_folded: false,
                     }));
                 }
             }
@@ -628,7 +716,7 @@ impl GuiState {
                 is_error,
             } => {
                 if let Some(item) = self.find_tool_item_mut(&call_id) {
-                    item.output.push_str(&chunk);
+                    append_bounded(&mut item.output, &chunk, MAX_TOOL_OUTPUT_BYTES);
                     if is_error {
                         item.is_error = true;
                     }
@@ -654,26 +742,27 @@ impl GuiState {
                 summary,
                 detail,
             } => {
-                self.pending_approval = Some(PendingApproval {
-                    request_id,
-                    session_id,
-                    tool_name,
-                    summary,
-                    detail,
-                });
+                if !self
+                    .pending_approvals
+                    .iter()
+                    .any(|p| p.request_id == request_id)
+                {
+                    self.pending_approvals.push_back(PendingApproval {
+                        request_id,
+                        session_id,
+                        tool_name,
+                        summary,
+                        detail,
+                    });
+                }
             }
             ServerEvent::PermissionResolved {
                 request_id,
                 decision,
                 ..
             } => {
-                if self
-                    .pending_approval
-                    .as_ref()
-                    .is_some_and(|p| p.request_id == request_id)
-                {
-                    self.pending_approval = None;
-                }
+                self.pending_approvals
+                    .retain(|p| p.request_id != request_id);
                 let label = match decision {
                     PermissionDecision::AllowOnce => "Allowed once",
                     PermissionDecision::AllowSession => "Allowed for session",
@@ -710,30 +799,51 @@ impl GuiState {
             }
             ServerEvent::TurnCompleted => {
                 self.streaming = false;
+                self.thinking_started_at = None;
                 self.finish_streaming_assistant();
                 self.auto_fold_trailing_tool_groups();
             }
             ServerEvent::Error { message } => {
                 self.streaming = false;
+                self.thinking_started_at = None;
                 self.finish_streaming_assistant();
                 self.blocks.push(ChatBlock::SystemNotice(message));
             }
             ServerEvent::CommandRejected { reason } => {
+                self.worktree_pending = false;
                 self.status_message = Some(format!("Rejected: {reason}"));
             }
             ServerEvent::WorkspaceTrustStatus {
                 workspace_root,
                 state,
                 bundle_sha256,
+                files,
                 notices,
-                ..
             } => {
-                self.trust_banner = Some(WorkspaceTrustBanner {
-                    workspace_root,
-                    state,
-                    bundle_sha256,
-                    notices,
-                });
+                if same_workspace(&workspace_root, &self.workspace_root) {
+                    self.trust_banner = Some(WorkspaceTrustBanner {
+                        workspace_root,
+                        state,
+                        bundle_sha256,
+                        files,
+                        notices,
+                    });
+                }
+            }
+            ServerEvent::WorktreeStatusChanged { worktree } => {
+                self.worktree_pending = false;
+                if worktree.status == WorktreeStatus::Active {
+                    self.active_worktree_id = Some(worktree.id);
+                } else if self.active_worktree_id.as_deref() == Some(worktree.id.as_str()) {
+                    self.active_worktree_id = None;
+                }
+            }
+            ServerEvent::WorktreeList { worktrees } => {
+                self.worktree_pending = false;
+                self.active_worktree_id = worktrees
+                    .into_iter()
+                    .find(|w| w.status == WorktreeStatus::Active)
+                    .map(|w| w.id);
             }
             ServerEvent::HandoffCreated {
                 from_backend,
@@ -748,9 +858,11 @@ impl GuiState {
                     reason,
                 });
             }
-            ServerEvent::SessionSearchResults { matches, .. } => {
-                self.search_results = matches;
-                self.search_selected = 0;
+            ServerEvent::SessionSearchResults { query, matches } => {
+                if query == self.search_query {
+                    self.search_results = matches;
+                    self.search_selected = 0;
+                }
             }
             ServerEvent::MentionSuggestions { query, items } => {
                 if self.active_mention_prefix() == Some(query.as_str()) {
@@ -765,12 +877,27 @@ impl GuiState {
                 git_branch,
                 is_git_repo,
             } => {
-                self.workspace_info = Some(WorkspaceInfoState {
-                    workspace_root,
-                    hostname,
-                    git_branch,
-                    is_git_repo,
-                });
+                if same_workspace(&workspace_root, &self.workspace_root) {
+                    self.workspace_info = Some(WorkspaceInfoState {
+                        workspace_root,
+                        hostname,
+                        git_branch,
+                        is_git_repo,
+                    });
+                }
+            }
+            ServerEvent::CheckpointList { checkpoints, .. } => {
+                if checkpoints.is_empty() {
+                    self.status_message = Some("No checkpoints available to rewind.".to_string());
+                } else {
+                    let latest = &checkpoints[0];
+                    self.status_message = Some(format!(
+                        "{} checkpoint(s); latest: {} ({})",
+                        checkpoints.len(),
+                        latest.checkpoint_id,
+                        latest.summary
+                    ));
+                }
             }
             ServerEvent::CheckpointRestored {
                 checkpoint_id,
@@ -825,9 +952,6 @@ impl GuiState {
             }
             ServerEvent::CheckpointCreated { .. }
             | ServerEvent::CheckpointFailed { .. }
-            | ServerEvent::CheckpointList { .. }
-            | ServerEvent::WorktreeStatusChanged { .. }
-            | ServerEvent::WorktreeList { .. }
             | ServerEvent::DiffUpdated { .. }
             | ServerEvent::WorktreeMerged { .. }
             | ServerEvent::ProviderHealthUpdated { .. }
@@ -857,8 +981,9 @@ impl GuiState {
         for block in self.blocks.iter_mut().rev() {
             match block {
                 ChatBlock::ToolGroup(group) => {
-                    if !group.has_error() {
+                    if !group.auto_folded && !group.has_error() {
                         group.expanded = false;
+                        group.auto_folded = true;
                     }
                     break;
                 }
@@ -877,6 +1002,34 @@ impl GuiState {
             }
         }
         None
+    }
+}
+
+fn append_bounded(buf: &mut String, chunk: &str, max_bytes: usize) {
+    if buf.len().saturating_add(chunk.len()) <= max_bytes {
+        buf.push_str(chunk);
+        return;
+    }
+    let remaining = max_bytes.saturating_sub(buf.len());
+    if remaining == 0 {
+        return;
+    }
+    let mut end = remaining;
+    while end > 0 && !chunk.is_char_boundary(end) {
+        end -= 1;
+    }
+    buf.push_str(&chunk[..end]);
+    buf.push_str("\n…[output truncated]");
+}
+
+fn same_workspace(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_string();
+    let na = norm(a);
+    let nb = norm(b);
+    if cfg!(windows) {
+        na.eq_ignore_ascii_case(&nb)
+    } else {
+        na == nb
     }
 }
 

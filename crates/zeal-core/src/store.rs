@@ -481,6 +481,8 @@ impl EventStore {
             CREATE INDEX IF NOT EXISTS idx_cross_reviews_worktree
                 ON cross_reviews(worktree_id, created_at);
 
+            -- Note: unicode61 treats unspaced CJK sequences as single tokens;
+            -- this is safe and never errors on multi-byte UTF-8 input.
             CREATE VIRTUAL TABLE IF NOT EXISTS session_messages_fts USING fts5(
                 session_id UNINDEXED,
                 seq UNINDEXED,
@@ -812,7 +814,7 @@ impl EventStore {
             let rows = stmt.query_map(params![i64::from(eff_limit)], |row| {
                 Ok(SessionSearchMatch {
                     session_id: row.get(0)?,
-                    title: row.get(1)?,
+                    title: redact_secrets(&row.get::<_, String>(1)?),
                     workspace_root: row.get(2)?,
                     snippet: String::new(),
                     created_at: row.get(3)?,
@@ -825,6 +827,7 @@ impl EventStore {
             return Ok(Vec::new());
         };
 
+        let sql_limit = i64::from(eff_limit.saturating_mul(10).min(1000));
         let mut stmt = conn.prepare(
             "SELECT s.id, s.title, w.root_path,
                     snippet(session_messages_fts, -1, '', '', '...', 24),
@@ -833,9 +836,10 @@ impl EventStore {
              JOIN sessions s ON s.id = session_messages_fts.session_id
              JOIN workspaces w ON w.id = s.workspace_id
              WHERE session_messages_fts MATCH ?1
-             ORDER BY bm25(session_messages_fts), s.created_at DESC, s.id DESC",
+             ORDER BY bm25(session_messages_fts), s.created_at DESC, s.id DESC
+             LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![fts_query], |row| {
+        let rows = stmt.query_map(params![fts_query, sql_limit], |row| {
             let session_id: String = row.get(0)?;
             let title: String = row.get(1)?;
             let workspace_root: String = row.get(2)?;
@@ -851,15 +855,16 @@ impl EventStore {
             if !seen.insert(session_id.clone()) {
                 continue;
             }
+            let redacted_title = redact_secrets(&title);
             let cleaned = redact_secrets(raw_snippet.trim());
             let snippet = if cleaned.is_empty() {
-                redact_secrets(&title)
+                redacted_title.clone()
             } else {
                 cleaned
             };
             results.push(SessionSearchMatch {
                 session_id,
-                title,
+                title: redacted_title,
                 workspace_root,
                 snippet,
                 created_at,
@@ -2037,36 +2042,48 @@ fn index_turn_completed_text(
     session_id: &str,
     turn_completed_seq: i64,
 ) -> Result<(), CoreError> {
+    // Only stop at the previous `turn_completed`, so a `user_message` queued mid-turn
+    // does not truncate the current turn's indexed assistant output.
     let prev_boundary: i64 = tx.query_row(
         "SELECT COALESCE(MAX(seq), 0)
          FROM events
          WHERE session_id = ?1
            AND seq < ?2
            AND superseded_by_checkpoint_id IS NULL
-           AND event_type IN ('user_message', 'turn_completed')",
+           AND event_type = 'turn_completed'",
         params![session_id, turn_completed_seq],
         |row| row.get(0),
     )?;
     let mut stmt = tx.prepare(
-        "SELECT payload_json
+        "SELECT event_type, payload_json
          FROM events
          WHERE session_id = ?1
            AND seq > ?2
            AND seq < ?3
            AND superseded_by_checkpoint_id IS NULL
-           AND event_type = 'token_delta'
+           AND event_type IN ('token_delta', 'tool_call_started', 'tool_call_completed')
          ORDER BY seq ASC",
     )?;
     let rows = stmt.query_map(
         params![session_id, prev_boundary, turn_completed_seq],
-        |row| row.get::<_, String>(0),
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
     )?;
     let mut combined = String::new();
+    let mut saw_gap = false;
     for row in rows {
-        let payload = row?;
-        if let Ok(ServerEvent::TokenDelta { text }) = serde_json::from_str::<ServerEvent>(&payload)
-        {
-            combined.push_str(&text);
+        let (event_type, payload) = row?;
+        if event_type == "token_delta" {
+            if let Ok(ServerEvent::TokenDelta { text }) =
+                serde_json::from_str::<ServerEvent>(&payload)
+            {
+                if saw_gap && !combined.is_empty() && !combined.ends_with(char::is_whitespace) {
+                    combined.push(' ');
+                }
+                combined.push_str(&text);
+                saw_gap = false;
+            }
+        } else {
+            saw_gap = true;
         }
     }
     let redacted = redact_secrets(&combined);
@@ -2148,7 +2165,10 @@ fn backfill_session_messages_fts(tx: &Transaction<'_>) -> Result<(), CoreError> 
             "SELECT session_id, seq, event_type, payload_json
              FROM events
              WHERE superseded_by_checkpoint_id IS NULL
-               AND event_type IN ('user_message', 'token_delta', 'turn_completed')
+               AND event_type IN (
+                   'user_message', 'token_delta', 'tool_call_started',
+                   'tool_call_completed', 'turn_completed'
+               )
              ORDER BY session_id ASC, seq ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -2159,14 +2179,15 @@ fn backfill_session_messages_fts(tx: &Transaction<'_>) -> Result<(), CoreError> 
 
     let mut current_session: Option<String> = None;
     let mut pending_assistant = String::new();
+    let mut saw_gap = false;
     for (sid, seq, event_type, payload_json) in events {
         if current_session.as_deref() != Some(sid.as_str()) {
             current_session = Some(sid.clone());
             pending_assistant.clear();
+            saw_gap = false;
         }
         match event_type.as_str() {
             "user_message" => {
-                pending_assistant.clear();
                 if let Ok(ServerEvent::UserMessage { content }) =
                     serde_json::from_str::<ServerEvent>(&payload_json)
                 {
@@ -2184,12 +2205,23 @@ fn backfill_session_messages_fts(tx: &Transaction<'_>) -> Result<(), CoreError> 
                 if let Ok(ServerEvent::TokenDelta { text }) =
                     serde_json::from_str::<ServerEvent>(&payload_json)
                 {
+                    if saw_gap
+                        && !pending_assistant.is_empty()
+                        && !pending_assistant.ends_with(char::is_whitespace)
+                    {
+                        pending_assistant.push(' ');
+                    }
                     pending_assistant.push_str(&text);
+                    saw_gap = false;
                 }
+            }
+            "tool_call_started" | "tool_call_completed" => {
+                saw_gap = true;
             }
             "turn_completed" => {
                 let redacted = redact_secrets(&pending_assistant);
                 pending_assistant.clear();
+                saw_gap = false;
                 if !redacted.trim().is_empty() {
                     tx.execute(
                         "INSERT INTO session_messages_fts (session_id, seq, title, body)

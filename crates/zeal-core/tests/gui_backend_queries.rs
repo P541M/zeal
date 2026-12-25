@@ -373,3 +373,188 @@ fn migration_from_v5_backfills_session_messages_fts() {
         sid
     );
 }
+
+#[tokio::test]
+async fn resolve_mention_query_keeps_pinned_protected_globs_when_untrusted() {
+    let state_dir = TempDir::new().expect("state dir");
+    let ws = TempDir::new().expect("ws dir");
+    std::fs::create_dir_all(ws.path().join("secrets")).expect("mkdir secrets");
+    std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+    std::fs::create_dir_all(ws.path().join(".zeal")).expect("mkdir .zeal");
+    std::fs::write(ws.path().join("secrets/internal.txt"), "top secret\n").expect("write secret");
+    std::fs::write(ws.path().join("src/app.rs"), "pub fn run() {}\n").expect("write app.rs");
+    std::fs::write(
+        ws.path().join(".zeal/config.toml"),
+        "[permissions]\nprotected_globs = [\"secrets/**\"]\n",
+    )
+    .expect("write untrusted config");
+
+    let (engine, store) = echo_engine(&state_dir);
+    let ws_str = ws.path().to_string_lossy().into_owned();
+    let session = store
+        .create_session(&ws_str, Some("Pinned globs check"))
+        .expect("create session");
+
+    // Record a checkpoint pinning `secrets/**` as a previously active protected glob.
+    store
+        .insert_checkpoint(&zeal_core::NewCheckpoint {
+            session_id: &session.id,
+            turn_seq: 1,
+            kind: zeal_protocol::CheckpointKind::Turn,
+            shadow_repo_path: "",
+            shadow_commit_oid: "0000000",
+            tree_oid: "0000000",
+            skipped_files: 0,
+            skipped_paths: &[],
+            protected_globs: &["secrets/**".to_string()],
+            summary: "pin secrets glob",
+        })
+        .expect("insert checkpoint");
+
+    let out = engine
+        .handle_command(
+            ClientCommand::ResolveMentionQuery {
+                session_id: session.id.clone(),
+                query: "internal".to_string(),
+                limit: 20,
+            },
+            true,
+        )
+        .await
+        .expect("resolve mention");
+    let CommandOutcome::Direct(ServerEvent::MentionSuggestions { items, .. }) = out else {
+        panic!("expected MentionSuggestions, got {out:?}");
+    };
+    assert!(
+        items
+            .iter()
+            .all(|i| !i.label.to_ascii_lowercase().contains("internal.txt")),
+        "pinned protected glob leaked file suggestion: {items:?}"
+    );
+}
+
+#[tokio::test]
+async fn mentions_normalize_backslashes_and_handle_empty_symbol_prefix() {
+    let state_dir = TempDir::new().expect("state dir");
+    let ws = TempDir::new().expect("ws dir");
+    std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+    std::fs::write(ws.path().join("src/composer.rs"), "pub fn build() {}\n")
+        .expect("write composer.rs");
+
+    let (engine, store) = echo_engine(&state_dir);
+    let session = store
+        .create_session(&ws.path().to_string_lossy(), Some("Slash/symbol test"))
+        .expect("create session");
+
+    let bs = engine
+        .handle_command(
+            ClientCommand::ResolveMentionQuery {
+                session_id: session.id.clone(),
+                query: "src\\comp".to_string(),
+                limit: 20,
+            },
+            true,
+        )
+        .await
+        .expect("backslash query");
+    let CommandOutcome::Direct(ServerEvent::MentionSuggestions { items, .. }) = bs else {
+        panic!("expected MentionSuggestions, got {bs:?}");
+    };
+    assert!(
+        items.iter().any(|i| i.label == "src/composer.rs"),
+        "expected backslash query to match src/composer.rs: {items:?}"
+    );
+
+    let sym = engine
+        .handle_command(
+            ClientCommand::ResolveMentionQuery {
+                session_id: session.id,
+                query: "symbol:".to_string(),
+                limit: 20,
+            },
+            true,
+        )
+        .await
+        .expect("empty symbol query");
+    let CommandOutcome::Direct(ServerEvent::MentionSuggestions { items, .. }) = sym else {
+        panic!("expected MentionSuggestions, got {sym:?}");
+    };
+    assert!(
+        items
+            .iter()
+            .any(|i| i.kind == MentionSuggestionKind::Builtin && i.insert_text == "@symbol:"),
+        "expected Builtin @symbol: hint in {items:?}"
+    );
+}
+
+#[test]
+fn search_sessions_redacts_titles_and_separates_tool_split_tokens() {
+    let dir = TempDir::new().expect("dir");
+    let ws = TempDir::new().expect("ws");
+    let store = EventStore::open(&dir.path().join("zeal.db")).expect("open store");
+    let s = store
+        .create_session(
+            &ws.path().to_string_lossy(),
+            Some("Debug sk-ant-api03-TITLESECRET1234567890abcdef"),
+        )
+        .expect("create session");
+
+    store
+        .append_event(
+            &s.id,
+            None,
+            &ServerEvent::UserMessage {
+                content: "check split words".to_string(),
+            },
+        )
+        .expect("user");
+    store
+        .append_event(
+            &s.id,
+            None,
+            &ServerEvent::TokenDelta {
+                text: "alpha".to_string(),
+            },
+        )
+        .expect("d1");
+    store
+        .append_event(
+            &s.id,
+            None,
+            &ServerEvent::ToolCallStarted {
+                call_id: "c1".to_string(),
+                tool_name: "read_file".to_string(),
+                input_summary: "a.rs".to_string(),
+            },
+        )
+        .expect("tool");
+    store
+        .append_event(
+            &s.id,
+            None,
+            &ServerEvent::TokenDelta {
+                text: "omega".to_string(),
+            },
+        )
+        .expect("d2");
+    store
+        .append_event(&s.id, None, &ServerEvent::TurnCompleted)
+        .expect("done");
+
+    let empty_q = store.search_sessions("", 10).expect("empty query");
+    assert!(
+        !empty_q[0].title.contains("TITLESECRET1234567890"),
+        "title leaked secret on empty query: {:?}",
+        empty_q[0].title
+    );
+    let fts_q = store.search_sessions("Debug", 10).expect("fts query");
+    assert!(
+        !fts_q[0].title.contains("TITLESECRET1234567890"),
+        "title leaked secret on FTS query: {:?}",
+        fts_q[0].title
+    );
+
+    // Words separated by a tool call must remain independently searchable.
+    assert_eq!(store.search_sessions("omega", 10).expect("omega").len(), 1);
+    assert_eq!(store.search_sessions("alpha", 10).expect("alpha").len(), 1);
+}

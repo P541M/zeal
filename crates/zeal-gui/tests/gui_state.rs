@@ -269,8 +269,8 @@ fn permission_card_and_trust_banner_lifecycle() {
     ));
     assert_eq!(
         state
-            .pending_approval
-            .as_ref()
+            .pending_approvals
+            .front()
             .map(|p| p.request_id.as_str()),
         Some("req-1")
     );
@@ -284,7 +284,7 @@ fn permission_card_and_trust_banner_lifecycle() {
             decided_by: "user".to_string(),
         },
     ));
-    assert!(state.pending_approval.is_none());
+    assert!(state.pending_approvals.is_empty());
 }
 
 #[test]
@@ -298,4 +298,191 @@ fn theme_tokens_differ_across_light_dark_and_solid_frosted() {
     assert_ne!(light_solid.text_primary, dark_solid.text_primary);
     assert_ne!(light_solid.bg_canvas, light_frosted.bg_canvas);
     assert_ne!(dark_solid.bg_canvas, dark_frosted.bg_canvas);
+}
+
+#[test]
+fn review_fixes_autofold_once_concurrent_approvals_stale_search_and_tool_kinds() {
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.select_session("s1".to_string());
+
+    // Minor 1: MCP and non-read names must not be misclassified as Read.
+    assert_eq!(
+        ToolRowKind::from_tool_name("mcp__github__read_issue"),
+        ToolRowKind::Plugin
+    );
+    assert_eq!(
+        ToolRowKind::from_tool_name("cross_review"),
+        ToolRowKind::Other
+    );
+    assert_eq!(
+        ToolRowKind::from_tool_name("thread_status"),
+        ToolRowKind::Other
+    );
+    assert_eq!(ToolRowKind::from_tool_name("read_file"), ToolRowKind::Read);
+
+    // I7: Manual expand during streaming must NOT be slammed shut by the next TokenDelta.
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::ToolCallStarted {
+            call_id: "c1".to_string(),
+            tool_name: "read_file".to_string(),
+            input_summary: "a.rs".to_string(),
+        },
+    ));
+    state.apply_event(env(
+        "s1",
+        2,
+        ServerEvent::ToolCallCompleted {
+            call_id: "c1".to_string(),
+            is_error: false,
+            summary: "ok".to_string(),
+        },
+    ));
+    state.apply_event(env(
+        "s1",
+        3,
+        ServerEvent::TokenDelta {
+            text: "First chunk ".to_string(),
+        },
+    ));
+    if let ChatBlock::ToolGroup(g) = &state.blocks[0] {
+        assert!(!g.expanded, "should auto-fold on first TokenDelta");
+    } else {
+        panic!("expected ToolGroup");
+    }
+    state.toggle_tool_group(0); // user manually expands while streaming
+    state.apply_event(env(
+        "s1",
+        4,
+        ServerEvent::TokenDelta {
+            text: "Second chunk".to_string(),
+        },
+    ));
+    if let ChatBlock::ToolGroup(g) = &state.blocks[0] {
+        assert!(
+            g.expanded,
+            "manual expand must survive subsequent TokenDeltas"
+        );
+    }
+
+    // I5: Concurrent PermissionRequested events must queue rather than overwrite.
+    state.apply_event(env(
+        "s1",
+        5,
+        ServerEvent::PermissionRequested {
+            request_id: "r1".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "Bash".to_string(),
+            summary: "cmd 1".to_string(),
+            detail: String::new(),
+        },
+    ));
+    state.apply_event(env(
+        "s1",
+        6,
+        ServerEvent::PermissionRequested {
+            request_id: "r2".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "Bash".to_string(),
+            summary: "cmd 2".to_string(),
+            detail: String::new(),
+        },
+    ));
+    assert_eq!(state.pending_approvals.len(), 2);
+    assert_eq!(
+        state
+            .pending_approvals
+            .front()
+            .map(|p| p.request_id.as_str()),
+        Some("r1")
+    );
+    state.apply_event(env(
+        "s1",
+        7,
+        ServerEvent::PermissionResolved {
+            request_id: "r1".to_string(),
+            decision: PermissionDecision::AllowOnce,
+            decided_by: "user".to_string(),
+        },
+    ));
+    assert_eq!(state.pending_approvals.len(), 1);
+    assert_eq!(
+        state
+            .pending_approvals
+            .front()
+            .map(|p| p.request_id.as_str()),
+        Some("r2")
+    );
+
+    // I9: Stale SessionSearchResults must not overwrite results for a newer query.
+    state.search_query = "newest".to_string();
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::SessionSearchResults {
+            query: "newest".to_string(),
+            matches: vec![zeal_protocol::SessionSearchMatch {
+                session_id: "s-new".to_string(),
+                title: "Newest".to_string(),
+                workspace_root: "C:\\repo".to_string(),
+                snippet: String::new(),
+                created_at: 2,
+            }],
+        },
+    ));
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::SessionSearchResults {
+            query: "stale".to_string(),
+            matches: vec![],
+        },
+    ));
+    assert_eq!(state.search_results.len(), 1);
+    assert_eq!(state.search_results[0].session_id, "s-new");
+
+    // I8: Late SessionCreated from an earlier request must not hijack active session.
+    state.apply_event(env(
+        "s-hijack",
+        1,
+        ServerEvent::SessionCreated {
+            session_id: "s-hijack".to_string(),
+            title: "Stale".to_string(),
+        },
+    ));
+    assert_eq!(state.active_session_id.as_deref(), Some("s1"));
+    assert!(!state.blocks.is_empty());
+
+    // I8: WorkspaceTrustStatus and WorkspaceInfo for another workspace must be ignored.
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::WorkspaceInfo {
+            workspace_root: "C:\\other-repo".to_string(),
+            hostname: "other-host".to_string(),
+            git_branch: Some("other".to_string()),
+            is_git_repo: true,
+        },
+    ));
+    assert!(state.workspace_info.is_none());
+
+    // I3: Active worktree tracking from WorktreeStatusChanged.
+    state.apply_event(env(
+        "s1",
+        8,
+        ServerEvent::WorktreeStatusChanged {
+            worktree: zeal_protocol::WorktreeSummary {
+                id: "wt-1".to_string(),
+                session_id: "s1".to_string(),
+                path: "C:\\repo\\.zeal\\worktrees\\wt-1".to_string(),
+                branch: "zeal/s1/wt-1".to_string(),
+                base_oid: "abc".to_string(),
+                changed_files: 0,
+                status: zeal_protocol::WorktreeStatus::Active,
+                created_at: 1,
+            },
+        },
+    ));
+    assert_eq!(state.active_worktree_id.as_deref(), Some("wt-1"));
 }

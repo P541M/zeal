@@ -7856,6 +7856,7 @@ dependencies = [
  "zeal-agents",
  "zeal-core",
  "zeal-daemon",
+ "zeal-gui",
  "zeal-llm",
  "zeal-protocol",
  "zeal-sandbox",

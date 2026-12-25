@@ -748,6 +748,19 @@ fn current_hostname() -> String {
                 return trimmed.to_string();
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(output) = std::process::Command::new("scutil")
+                .args(["--get", "LocalHostName"])
+                .output()
+                && output.status.success()
+            {
+                let trimmed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !trimmed.is_empty() {
+                    return trimmed;
+                }
+            }
+        }
     }
     "localhost".to_string()
 }
@@ -2522,7 +2535,9 @@ impl CoreEngine {
                 let (workspace_root, globs) = blocking(move || {
                     let session = store.get_session(&session_id)?;
                     let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
-                    let globs = workspace_globs(&broker, &trust, Vec::new());
+                    let latest_globs =
+                        store.latest_workspace_protected_globs(&session.workspace_root)?;
+                    let globs = workspace_globs(&broker, &trust, latest_globs);
                     Ok((session.workspace_root, globs))
                 })
                 .await?;

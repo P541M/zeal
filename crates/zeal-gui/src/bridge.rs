@@ -3,7 +3,7 @@
 
 use crate::GuiError;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -13,6 +13,14 @@ use zeal_daemon::DaemonClient;
 use zeal_protocol::{ClientCommand, ClientKind, EventEnvelope};
 
 const COMMAND_CAPACITY: usize = 256;
+const EVENT_CAPACITY: usize = 2048;
+
+/// Event delivered by [`GuiBridge`] to the GPUI foreground thread.
+#[derive(Debug, Clone)]
+pub enum BridgeEvent {
+    Envelope(EventEnvelope),
+    Disconnected(String),
+}
 
 enum BridgeTransport {
     Daemon(DaemonClient),
@@ -52,7 +60,8 @@ impl BridgeTransport {
 /// `zeal-daemon` / `zeal-core` client living on its own OS thread.
 pub struct GuiBridge {
     cmd_tx: Option<tokio_mpsc::Sender<ClientCommand>>,
-    event_rx: Mutex<mpsc::Receiver<EventEnvelope>>,
+    event_rx: Mutex<tokio_mpsc::Receiver<BridgeEvent>>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -95,8 +104,17 @@ impl GuiBridge {
             + 'static,
     {
         let (cmd_tx, mut cmd_rx) = tokio_mpsc::channel::<ClientCommand>(COMMAND_CAPACITY);
-        let (event_tx, event_rx) = mpsc::channel::<EventEnvelope>();
+        let (event_tx, event_rx) = tokio_mpsc::channel::<BridgeEvent>(EVENT_CAPACITY);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), GuiError>>(1);
+        let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let wake_worker = Arc::clone(&wake);
+
+        let notify_ui = move || {
+            if let Ok(mut seq) = wake_worker.0.lock() {
+                *seq = seq.wrapping_add(1);
+                wake_worker.1.notify_all();
+            }
+        };
 
         let worker = std::thread::Builder::new()
             .name("zeal-gui-bridge".to_string())
@@ -122,23 +140,30 @@ impl GuiBridge {
                                 };
                                 if let Err(err) = transport.send_command(cmd).await {
                                     warn!(error = %err, "failed to send command from zeal-gui bridge");
+                                    let _ = event_tx.send(BridgeEvent::Disconnected(err.to_string())).await;
+                                    notify_ui();
                                     break;
                                 }
                             }
                             recv_res = transport.recv_event() => {
                                 match recv_res {
                                     Ok(Some(envelope)) => {
-                                        if event_tx.send(envelope).is_err() {
+                                        if event_tx.send(BridgeEvent::Envelope(envelope)).await.is_err() {
                                             debug!("zeal-gui bridge event receiver dropped");
                                             break;
                                         }
+                                        notify_ui();
                                     }
                                     Ok(None) => {
                                         debug!("zeal-gui bridge transport closed by peer");
+                                        let _ = event_tx.send(BridgeEvent::Disconnected("daemon connection closed".to_string())).await;
+                                        notify_ui();
                                         break;
                                     }
                                     Err(err) => {
                                         warn!(error = %err, "zeal-gui bridge transport recv error");
+                                        let _ = event_tx.send(BridgeEvent::Disconnected(err.to_string())).await;
+                                        notify_ui();
                                         break;
                                     }
                                 }
@@ -154,6 +179,7 @@ impl GuiBridge {
             Ok(Ok(())) => Ok(Self {
                 cmd_tx: Some(cmd_tx),
                 event_rx: Mutex::new(event_rx),
+                wake,
                 worker: Some(worker),
             }),
             Ok(Err(err)) => {
@@ -169,6 +195,12 @@ impl GuiBridge {
         }
     }
 
+    /// Returns a shareable wakeup handle signaled whenever new events arrive.
+    #[must_use]
+    pub fn wake_handle(&self) -> Arc<(Mutex<u64>, Condvar)> {
+        Arc::clone(&self.wake)
+    }
+
     /// Queues a [`ClientCommand`] for asynchronous delivery without blocking the UI thread.
     pub fn send(&self, cmd: ClientCommand) -> Result<(), GuiError> {
         let Some(tx) = self.cmd_tx.as_ref() else {
@@ -178,16 +210,41 @@ impl GuiBridge {
             .map_err(|err| GuiError::Bridge(format!("failed to queue command: {err}")))
     }
 
+    /// Returns the next buffered [`BridgeEvent`] immediately if available.
+    #[must_use]
+    pub fn try_recv_bridge_event(&self) -> Option<BridgeEvent> {
+        self.event_rx.lock().ok()?.try_recv().ok()
+    }
+
     /// Returns the next buffered [`EventEnvelope`] immediately if available.
     #[must_use]
     pub fn try_recv_event(&self) -> Option<EventEnvelope> {
-        self.event_rx.lock().ok()?.try_recv().ok()
+        match self.try_recv_bridge_event()? {
+            BridgeEvent::Envelope(env) => Some(env),
+            BridgeEvent::Disconnected(_) => None,
+        }
     }
 
     /// Waits up to `timeout` for the next [`EventEnvelope`].
     #[must_use]
     pub fn recv_event_timeout(&self, timeout: Duration) -> Option<EventEnvelope> {
-        self.event_rx.lock().ok()?.recv_timeout(timeout).ok()
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(ev) = self.try_recv_bridge_event() {
+                match ev {
+                    BridgeEvent::Envelope(env) => return Some(env),
+                    BridgeEvent::Disconnected(_) => return None,
+                }
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let Ok(guard) = self.wake.0.lock() else {
+                return None;
+            };
+            let _ = self.wake.1.wait_timeout(guard, remaining);
+        }
     }
 }
 
