@@ -6,15 +6,18 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use zeal_agents::{
-    AcpServerHandler, AcpServerUpdate, ClaudeCodeConfig, CodexConfig, run_acp_server,
+    AcpServerHandler, AcpServerUpdate, ClaudeCodeConfig, CodexConfig, builtin_acp_presets,
+    process::resolve_cli, run_acp_server,
 };
 use zeal_core::{BackendRegistry, CoreEngine, EventStore, InProcessClient, ZealConfig, ZealPaths};
 use zeal_daemon::{DaemonClient, DaemonServer};
 use zeal_llm::{KeyringSecretStore, SecretStore, SecretString};
 use zeal_protocol::{
     AutonomyMode, BackendKind, ClientCommand, ClientKind, DiffLineKind, FileDiff, FileDiffStatus,
-    LlmProviderKind, ServerEvent, UsageRow, WorkspaceRef, WorkspaceTrustState,
+    LlmProviderKind, ProviderHealthEntry, ProviderHealthStatus, ServerEvent, UsageRow,
+    WorkspaceRef, WorkspaceTrustState,
 };
+use zeal_sandbox::SandboxRunner;
 use zeal_tui::{ClientConnection, TrustReview, TuiLaunchOptions, escape_untrusted, run_tui};
 
 /// CLI value enum selecting the agent backend for a session.
@@ -145,6 +148,12 @@ enum Commands {
     Worktree {
         #[command(subcommand)]
         action: WorktreeAction,
+    },
+    /// Report provider readiness, active rate-limit cooldowns, and sandbox capabilities.
+    Health {
+        /// Emit machine-readable JSON to stdout.
+        #[arg(long)]
+        json: bool,
     },
     /// Show token and cost usage totals grouped by backend and model.
     Usage {
@@ -1274,6 +1283,200 @@ async fn run_worktree_cmd(
     }
 }
 
+async fn run_health(
+    paths: &ZealPaths,
+    config: ZealConfig,
+    no_daemon: bool,
+    json: bool,
+    local: &LocalEngine,
+) -> Result<()> {
+    let sandbox_mode = config.sandbox.mode;
+    let capabilities = SandboxRunner::capabilities();
+    let workspace_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+
+    let mut conn = connect_client(paths, config.clone(), no_daemon, ClientKind::Cli, local).await?;
+    conn.send_command(ClientCommand::CheckProviderHealth)
+        .await?;
+    let runtime_health = loop {
+        match conn.recv_event().await? {
+            Some(env) => match env.event {
+                ServerEvent::ProviderHealthUpdated { providers } => break providers,
+                ServerEvent::CommandRejected { reason } => {
+                    bail!("command rejected: {reason}");
+                }
+                _ => {}
+            },
+            None => bail!("connection closed before health status arrived"),
+        }
+    };
+
+    let cooldown_for = |backend: BackendKind| -> Option<Option<i64>> {
+        runtime_health.iter().find_map(|entry| {
+            if entry.backend == backend
+                && let ProviderHealthStatus::RateLimited { reset_at_unix } = entry.status
+            {
+                Some(reset_at_unix)
+            } else {
+                None
+            }
+        })
+    };
+
+    let merge_status = |backend: BackendKind, local_status: ProviderHealthStatus| {
+        if let Some(reset_at_unix) = cooldown_for(backend) {
+            ProviderHealthStatus::RateLimited { reset_at_unix }
+        } else {
+            local_status
+        }
+    };
+
+    let mut providers: Vec<ProviderHealthEntry> = Vec::new();
+
+    // Native agent readiness (any configured LLM provider API key).
+    let secrets = KeyringSecretStore::new();
+    let has_any_key = [
+        LlmProviderKind::Anthropic,
+        LlmProviderKind::OpenAi,
+        LlmProviderKind::Gemini,
+    ]
+    .iter()
+    .any(|p| matches!(secrets.key_source(*p), Ok(Some(_))));
+    let native_local = if has_any_key {
+        ProviderHealthStatus::Ready
+    } else {
+        ProviderHealthStatus::Unavailable {
+            reason: "no LLM provider API key configured".to_string(),
+        }
+    };
+    providers.push(ProviderHealthEntry {
+        backend: BackendKind::Native,
+        acp_agent: None,
+        status: merge_status(BackendKind::Native, native_local),
+        last_checked_at: now,
+    });
+
+    // Claude CLI readiness.
+    let claude_local = match resolve_cli(std::path::Path::new("claude"), &workspace_root) {
+        Ok(_) => ProviderHealthStatus::Ready,
+        Err(err) => ProviderHealthStatus::Unavailable {
+            reason: err.to_string(),
+        },
+    };
+    providers.push(ProviderHealthEntry {
+        backend: BackendKind::Claude,
+        acp_agent: None,
+        status: merge_status(BackendKind::Claude, claude_local),
+        last_checked_at: now,
+    });
+
+    // Codex CLI readiness.
+    let codex_bin = config
+        .codex
+        .binary
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("codex");
+    let codex_local = match resolve_cli(std::path::Path::new(codex_bin), &workspace_root) {
+        Ok(_) => ProviderHealthStatus::Ready,
+        Err(err) => ProviderHealthStatus::Unavailable {
+            reason: err.to_string(),
+        },
+    };
+    providers.push(ProviderHealthEntry {
+        backend: BackendKind::Codex,
+        acp_agent: None,
+        status: merge_status(BackendKind::Codex, codex_local),
+        last_checked_at: now,
+    });
+
+    // Built-in ACP presets.
+    let mut acp_names_seen = std::collections::HashSet::new();
+    for preset in builtin_acp_presets() {
+        acp_names_seen.insert(preset.name.clone());
+        let local = match resolve_cli(&preset.command, &workspace_root) {
+            Ok(_) => ProviderHealthStatus::Ready,
+            Err(err) => ProviderHealthStatus::Unavailable {
+                reason: err.to_string(),
+            },
+        };
+        providers.push(ProviderHealthEntry {
+            backend: BackendKind::Acp,
+            acp_agent: Some(preset.name),
+            status: merge_status(BackendKind::Acp, local),
+            last_checked_at: now,
+        });
+    }
+
+    // Custom configured ACP agents.
+    let mut custom_names: Vec<String> = config
+        .acp
+        .agents
+        .keys()
+        .filter(|k| !acp_names_seen.contains(*k))
+        .cloned()
+        .collect();
+    custom_names.sort();
+    for name in custom_names {
+        if let Some(entry) = config.acp.agents.get(&name) {
+            let local = match resolve_cli(std::path::Path::new(&entry.command), &workspace_root) {
+                Ok(_) => ProviderHealthStatus::Ready,
+                Err(err) => ProviderHealthStatus::Unavailable {
+                    reason: err.to_string(),
+                },
+            };
+            providers.push(ProviderHealthEntry {
+                backend: BackendKind::Acp,
+                acp_agent: Some(name),
+                status: merge_status(BackendKind::Acp, local),
+                last_checked_at: now,
+            });
+        }
+    }
+
+    if json {
+        let payload = serde_json::json!({
+            "sandbox": {
+                "mode": sandbox_mode,
+                "capabilities": capabilities,
+            },
+            "providers": providers,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    println!("Sandbox mode: {sandbox_mode:?}");
+    println!(
+        "  process_tree_kill={} resource_quotas={} restricted_token={} fs_write_isolation={}",
+        capabilities.process_tree_kill,
+        capabilities.resource_quotas,
+        capabilities.restricted_token,
+        capabilities.fs_write_isolation
+    );
+    println!("\nProviders:");
+    for entry in &providers {
+        let name = match entry.acp_agent.as_deref() {
+            Some(agent) => format!("{}:{agent}", entry.backend.as_str()),
+            None => entry.backend.as_str().to_string(),
+        };
+        let status = match &entry.status {
+            ProviderHealthStatus::Ready => "ready".to_string(),
+            ProviderHealthStatus::RateLimited {
+                reset_at_unix: Some(ts),
+            } => format!("rate_limited (reset_at={ts})"),
+            ProviderHealthStatus::RateLimited {
+                reset_at_unix: None,
+            } => "rate_limited".to_string(),
+            ProviderHealthStatus::Unavailable { reason } => format!("unavailable ({reason})"),
+        };
+        println!("  {name:<16} {status}");
+    }
+    Ok(())
+}
+
 fn format_opt_tokens(value: Option<u64>, incomplete: bool) -> String {
     match value {
         None => "-".to_string(),
@@ -1434,6 +1637,9 @@ async fn run_command(
             let conn =
                 connect_client(&paths, config, cli.no_daemon, ClientKind::Cli, local).await?;
             run_worktree_cmd(conn, cli.session, action).await
+        }
+        Some(Commands::Health { json }) => {
+            run_health(&paths, config, cli.no_daemon, json, local).await
         }
         Some(Commands::Usage { days }) => {
             let conn =

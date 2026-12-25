@@ -1,6 +1,7 @@
 //! Codex CLI adapter driving `codex app-server` over newline-delimited JSON-RPC 2.0 stdio.
 
-use crate::process::{ManagedChild, apply_scrubbed_env, resolve_cli};
+use crate::process::{apply_scrubbed_env, resolve_cli};
+use crate::spawn_agent;
 use crate::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
     BackendTurnRequest, ChildPidCallback, PermissionCallback,
@@ -131,12 +132,13 @@ impl AgentBackend for CodexBackend {
                 .stderr(Stdio::piped());
             apply_scrubbed_env(&mut cmd);
 
-            let mut managed = ManagedChild::spawn(&mut cmd).map_err(|err| {
-                AgentError::SpawnFailed(format!(
-                    "failed to spawn '{}': {err}",
-                    self.config.binary.display()
-                ))
-            })?;
+            let mut managed =
+                spawn_agent(&mut cmd, req.sandbox_policy.as_ref()).map_err(|err| {
+                    AgentError::SpawnFailed(format!(
+                        "failed to spawn '{}': {err}",
+                        self.config.binary.display()
+                    ))
+                })?;
 
             // Immediately register child PID before sending requests (D18).
             if let (Some(hook), Some(pid)) = (&on_spawn, managed.id()) {

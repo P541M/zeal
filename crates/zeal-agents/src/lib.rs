@@ -7,6 +7,7 @@ pub mod codex;
 pub mod echo;
 
 pub use zeal_process as process;
+use zeal_sandbox::{SandboxError, SandboxPolicy, SandboxRunner, SandboxedChild};
 
 pub use acp::{AcpAgentConfig, AcpBackend, builtin_acp_presets};
 pub use acp_server::{AcpServerHandler, AcpServerUpdate, run_acp_server};
@@ -130,6 +131,8 @@ pub struct BackendTurnRequest {
     /// Called after each successful tool call by backends that run tools themselves.
     /// External CLIs ignore it.
     pub after_tool: Option<ToolResultCallback>,
+    /// Limits for the processes of this turn (D20). A turn fails if they cannot be set up.
+    pub sandbox_policy: Option<SandboxPolicy>,
     /// Protected path globs from global and trusted project policy.
     /// External CLIs ignore it.
     pub protected_globs: Vec<String>,
@@ -259,6 +262,18 @@ pub type PermissionCallback = Arc<
         + Send
         + Sync,
 >;
+
+/// Starts an agent under `policy`, or without limits. Either way its whole process tree
+/// ends with the returned handle.
+fn spawn_agent(
+    cmd: &mut tokio::process::Command,
+    policy: Option<&SandboxPolicy>,
+) -> Result<SandboxedChild, SandboxError> {
+    match policy {
+        Some(policy) => SandboxRunner::spawn(cmd, policy),
+        None => SandboxRunner::spawn(cmd, &SandboxPolicy::off()),
+    }
+}
 
 /// Synchronous hook invoked immediately after a backend spawns a child process.
 pub type ChildPidCallback = Arc<dyn Fn(u32) + Send + Sync>;

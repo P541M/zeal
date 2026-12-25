@@ -1921,6 +1921,7 @@ async fn manual_compact_emits_compacted_event_and_usage() {
                 effort: None,
                 project_config_trusted: true,
                 after_tool: None,
+                sandbox_policy: None,
                 protected_globs: Vec::new(),
                 turn_seq: last_seq + 1,
                 allow_auto_compact: false,

@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 use tempfile::TempDir;
-use zeal_workspace::{GitView, find_git, git_view, github_origin, matches_protected_glob};
+use zeal_workspace::{
+    GitView, diff_stat, find_git, git_view, github_origin, matches_protected_glob,
+};
 
 #[path = "support/git.rs"]
 mod git_support;
@@ -395,6 +397,9 @@ fn a_work_tree_outside_the_workspace_is_ignored() {
     let out = git_view(&git, &repo.root, &GitView::WorkingTree, &|_| false, 24_000).expect("view");
     assert!(out.contains("+two"), "{out}");
     assert!(!out.contains("OUTSIDE"), "{out}");
+    let stat = diff_stat(&git, &repo.root).expect("stat");
+    assert!(stat.contains("a.txt | 2 +-"), "{stat}");
+    assert!(!stat.contains("OUTSIDE"), "{stat}");
 
     // Git would fail if it still looked this folder up.
     run_git(

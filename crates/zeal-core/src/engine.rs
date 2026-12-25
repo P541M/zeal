@@ -6,8 +6,9 @@ use self::turn_context::{MentionPlace, MentionUse, prompt_with_blocks, without_m
 use crate::CoreError;
 use crate::checkpoints::{CheckpointService, TurnGuard};
 use crate::code_intel::{SymbolIndexes, is_excluded, workspace_servers};
-use crate::config::{LspConfig, ZealConfig};
+use crate::config::{LspConfig, SandboxSettings, ZealConfig};
 use crate::extensions::{Extensions, load_plugins, plugin_skill_dirs};
+use crate::handoff::{HandoffRecord, build_handoff_bundle};
 use crate::hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
 use crate::instructions::{SkillSources, list_skills};
 use crate::memory::NewMemory;
@@ -16,6 +17,7 @@ use crate::permissions::{
     BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest, redact_secrets,
 };
 use crate::pins;
+use crate::routing::{RateLimitTracker, TRACKED_PROVIDERS};
 use crate::side_chat::promoted_blocks;
 use crate::store::{
     CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,
@@ -46,11 +48,12 @@ use zeal_protocol::{
     PermissionDecision, PermissionScope, ServerEvent, SessionSummary, WorkspaceRef,
     WorkspaceTrustState, WorktreeStatus,
 };
+use zeal_sandbox::SandboxPolicy;
 use zeal_tools::lsp::{LspManager, LspStatus, ProcessHooks};
 use zeal_workspace::{
     RestoreTarget, Snapshot, WorkspaceDiffLineKind, WorkspaceError, WorkspaceFileDiff,
     WorkspaceFileDiffStatus, WorktreeManager, apply_selected_hunks, compute_worktree_diff,
-    find_git,
+    diff_stat, find_git,
 };
 
 /// Default capacity of the live event broadcast channel.
@@ -171,6 +174,9 @@ struct EngineShared {
     checkpoints: Option<Arc<CheckpointService>>,
     /// Directory of the user's own `hooks.toml`.
     hooks_dir: Option<PathBuf>,
+    state_dir: PathBuf,
+    sandbox: SandboxSettings,
+    rate_limits: Arc<RateLimitTracker>,
     lsp: Option<Arc<LspManager>>,
     lsp_config: Arc<LspConfig>,
     extensions: Option<Arc<Extensions>>,
@@ -180,6 +186,31 @@ struct EngineShared {
 }
 
 impl EngineShared {
+    /// Records the cooldown of `backend` and tells the clients.
+    async fn report_rate_limit(
+        &self,
+        session_id: &str,
+        backend: BackendKind,
+        reset_at_unix: Option<i64>,
+        message: &str,
+    ) {
+        self.emit(
+            session_id,
+            ServerEvent::RateLimitHit {
+                backend,
+                reset_at_unix,
+                message: redact_secrets(message),
+            },
+        )
+        .await;
+        let now = now_unix_secs();
+        self.rate_limits
+            .record_rate_limit(backend, reset_at_unix, now);
+        let providers = self.rate_limits.snapshot(TRACKED_PROVIDERS, now);
+        self.emit(session_id, ServerEvent::ProviderHealthUpdated { providers })
+            .await;
+    }
+
     /// Runs a store operation that appends an event, then broadcasts that event.
     /// `None` means the operation decided not to record anything.
     async fn commit<T, F>(&self, op: F) -> Result<Option<T>, CoreError>
@@ -797,8 +828,7 @@ struct QueuedTurn {
     user_seq: u64,
     /// Set only for text that a person typed in an interactive client.
     resolve_mentions: bool,
-    /// Keeps the workspace from being rewound until the turn ends.
-    workspace_guard: Option<TurnGuard>,
+    work_guard: WorkGuard,
 }
 
 type PidCallback = Arc<dyn Fn(u32) + Send + Sync>;
@@ -808,13 +838,23 @@ enum QueuedWork {
     Compact {
         backend: Arc<dyn AgentBackend>,
         bound_seq: u64,
-        workspace_guard: Option<TurnGuard>,
+        work_guard: WorkGuard,
     },
+}
+
+/// Held by queued and running work, and released just before the session reports `idle`.
+struct WorkGuard {
+    /// Keeps the workspace from being rewound.
+    _workspace: Option<TurnGuard>,
+    /// Keeps the session from being handed to another backend.
+    _busy: Arc<()>,
 }
 
 struct SessionTurnState {
     queue_tx: mpsc::UnboundedSender<QueuedWork>,
     active_cancel: Option<CancellationToken>,
+    /// Cloned into every queued or running piece of work, so it is shared while there is any.
+    busy: Arc<()>,
 }
 
 struct PendingPermission {
@@ -928,6 +968,7 @@ pub struct CoreEngine {
     child_pid_exit_hook: Arc<std::sync::Mutex<Option<ChildPidCallback>>>,
     session_turns: Arc<Mutex<HashMap<String, SessionTurnState>>>,
     pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    rate_limits: Arc<RateLimitTracker>,
 }
 
 impl CoreEngine {
@@ -979,6 +1020,7 @@ impl CoreEngine {
             config.permissions.clone(),
             state_dir.clone(),
         ));
+        let rate_limits = Arc::new(RateLimitTracker::new(config.routing.clone()));
         let lsp_config = Arc::new(config.lsp.clone());
         Self {
             store,
@@ -1002,6 +1044,7 @@ impl CoreEngine {
             child_pid_exit_hook: Arc::new(std::sync::Mutex::new(None)),
             session_turns: Arc::new(Mutex::new(HashMap::new())),
             pending_permissions: Arc::new(Mutex::new(HashMap::new())),
+            rate_limits,
         }
     }
 
@@ -1027,6 +1070,10 @@ impl CoreEngine {
                 self.state_dir.clone(),
             )));
         }
+        let temp_root = sandbox_temp_root(&self.state_dir);
+        std::thread::spawn(move || {
+            remove_old_sandbox_temp_dirs(&temp_root, SANDBOX_TEMP_MAX_AGE);
+        });
         self
     }
 
@@ -1129,6 +1176,12 @@ impl CoreEngine {
     #[must_use]
     pub fn config(&self) -> &ZealConfig {
         &self.config
+    }
+
+    /// Returns the shared [`RateLimitTracker`] (used by background routing and Phase 3C queues).
+    #[must_use]
+    pub fn rate_limits(&self) -> Arc<RateLimitTracker> {
+        Arc::clone(&self.rate_limits)
     }
 
     /// Subscribes to live [`EventEnvelope`]s emitted after SQLite persistence.
@@ -1342,6 +1395,18 @@ impl CoreEngine {
 
                 // Hold enqueue_lock only while persisting the message and pushing onto the queue.
                 let _enqueue_guard = self.enqueue_lock.lock().await;
+                // The backend was chosen before the lock was taken.
+                let store = Arc::clone(&self.store);
+                let sid = session_id.clone();
+                let current = blocking(move || store.get_session(&sid)).await?;
+                if current.active_backend != session.active_backend
+                    || current.acp_agent != session.acp_agent
+                {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: "the session was switched to another agent; send the message again"
+                            .to_string(),
+                    });
+                }
                 let user_event = persist_and_broadcast(
                     &self.store,
                     &self.write_lock,
@@ -1353,14 +1418,18 @@ impl CoreEngine {
                 )
                 .await?;
 
-                let queue_tx = self.ensure_session_worker(&session_id).await;
+                let (queue_tx, busy) = self.ensure_session_worker(&session_id).await;
+                let work_guard = WorkGuard {
+                    _workspace: workspace_guard,
+                    _busy: busy,
+                };
                 queue_tx
                     .send(QueuedWork::Turn(QueuedTurn {
                         content,
                         backend,
                         user_seq: user_event.seq,
                         resolve_mentions,
-                        workspace_guard,
+                        work_guard,
                     }))
                     .map_err(|_| {
                         CoreError::Internal("session turn worker closed unexpectedly".to_string())
@@ -1788,6 +1857,32 @@ impl CoreEngine {
                 Ok(CommandOutcome::Accepted { session_id: None })
             }
 
+            ClientCommand::SwitchBackend {
+                session_id,
+                target_backend,
+                target_model,
+                target_acp_agent,
+                reason,
+            } => {
+                self.switch_backend(
+                    session_id,
+                    target_backend,
+                    target_model,
+                    target_acp_agent,
+                    reason,
+                )
+                .await
+            }
+
+            ClientCommand::CheckProviderHealth => {
+                let providers = self
+                    .rate_limits
+                    .snapshot(TRACKED_PROVIDERS, now_unix_secs());
+                Ok(CommandOutcome::Direct(ServerEvent::ProviderHealthUpdated {
+                    providers,
+                }))
+            }
+
             ClientCommand::GetWorkspaceTrust { workspace } => {
                 self.with_workspace(workspace, |store, root| {
                     Ok(WorkspaceTrust::evaluate(store, root))
@@ -1928,12 +2023,16 @@ impl CoreEngine {
                     }
                 };
 
-                let queue_tx = self.ensure_session_worker(&session_id).await;
+                let (queue_tx, busy) = self.ensure_session_worker(&session_id).await;
+                let work_guard = WorkGuard {
+                    _workspace: workspace_guard,
+                    _busy: busy,
+                };
                 queue_tx
                     .send(QueuedWork::Compact {
                         backend,
                         bound_seq,
-                        workspace_guard,
+                        work_guard,
                     })
                     .map_err(|_| {
                         CoreError::Internal("session turn worker closed unexpectedly".to_string())
@@ -2275,6 +2374,112 @@ impl CoreEngine {
         .await
     }
 
+    /// Hands an idle session to another agent, with a summary of the conversation so far.
+    async fn switch_backend(
+        &self,
+        session_id: String,
+        to_backend: BackendKind,
+        model: Option<String>,
+        acp_agent: Option<String>,
+        reason: Option<String>,
+    ) -> Result<CommandOutcome, CoreError> {
+        let rejected = |reason: String| {
+            Ok(CommandOutcome::Rejected {
+                reason: redact_secrets(&reason),
+            })
+        };
+        // Git can take a while, so it runs before any lock is taken.
+        let store = Arc::clone(&self.store);
+        let sid = session_id.clone();
+        let git_binary = self.config.checkpoints.git_binary.clone();
+        let (workspace_root, trust, changes) = blocking(move || {
+            let root = store.get_session(&sid)?.workspace_root;
+            let trust = WorkspaceTrust::evaluate(&store, &root);
+            let path = Path::new(&root);
+            let changes = find_git(git_binary.as_deref(), path)
+                .and_then(|git| diff_stat(&git, path))
+                .ok();
+            Ok((root, trust, changes))
+        })
+        .await?;
+
+        if to_backend == BackendKind::Acp {
+            let name = acp_agent
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(self.config.acp.default_agent.as_str());
+            if let Err(reason) = self.resolve_acp_agent(name, &trust) {
+                return rejected(reason);
+            }
+        } else if self.backends.get(to_backend).is_none() {
+            return rejected(format!(
+                "backend '{}' is not registered",
+                to_backend.as_str()
+            ));
+        }
+
+        // No message can be queued, and no rewind can start, until the switch is stored.
+        let _enqueue_guard = self.enqueue_lock.lock().await;
+        let _workspace = match &self.checkpoints {
+            Some(service) => match service.try_begin_turn(&workspace_root) {
+                Some(guard) => Some(guard),
+                None => {
+                    return rejected("this workspace is being rewound; try again".to_string());
+                }
+            },
+            None => None,
+        };
+        let busy = self
+            .session_turns
+            .lock()
+            .await
+            .get(&session_id)
+            .is_some_and(|state| Arc::strong_count(&state.busy) > 1);
+        if busy {
+            return rejected(
+                "cannot switch backend while a turn is active; cancel the turn first".to_string(),
+            );
+        }
+
+        let _write_guard = self.write_lock.lock().await;
+        let store = Arc::clone(&self.store);
+        let sid = session_id.clone();
+        let events = blocking(move || {
+            let session = store.get_session(&sid)?;
+            let reason = reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or("manual handoff");
+            let summary_md = build_handoff_bundle(
+                &session,
+                &store.events_since(&sid, 0)?,
+                changes.as_deref(),
+                reason,
+            );
+            store.switch_backend(
+                &HandoffRecord {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: sid,
+                    from_backend: session.active_backend,
+                    to_backend,
+                    reason: redact_secrets(reason),
+                    summary_md,
+                    created_at: now_unix_secs(),
+                },
+                model.as_deref(),
+                acp_agent.as_deref(),
+            )
+        })
+        .await?;
+        for event in events {
+            let _ = self.tx.send(event);
+        }
+        Ok(CommandOutcome::Accepted {
+            session_id: Some(session_id),
+        })
+    }
+
     fn shared(&self) -> EngineShared {
         EngineShared {
             store: Arc::clone(&self.store),
@@ -2286,6 +2491,9 @@ impl CoreEngine {
             child_pid_exit_hook: Arc::clone(&self.child_pid_exit_hook),
             checkpoints: self.checkpoints.clone(),
             hooks_dir: self.hooks_dir.clone(),
+            state_dir: self.state_dir.clone(),
+            sandbox: self.config.sandbox.clone(),
+            rate_limits: Arc::clone(&self.rate_limits),
             lsp: self.lsp.clone(),
             lsp_config: Arc::clone(&self.lsp_config),
             extensions: self.extensions.clone(),
@@ -2295,18 +2503,24 @@ impl CoreEngine {
         }
     }
 
-    async fn ensure_session_worker(&self, session_id: &str) -> mpsc::UnboundedSender<QueuedWork> {
+    /// Returns the queue of the session, and the marker that a [`WorkGuard`] holds.
+    async fn ensure_session_worker(
+        &self,
+        session_id: &str,
+    ) -> (mpsc::UnboundedSender<QueuedWork>, Arc<()>) {
         let mut turns = self.session_turns.lock().await;
         if let Some(existing) = turns.get(session_id) {
-            return existing.queue_tx.clone();
+            return (existing.queue_tx.clone(), Arc::clone(&existing.busy));
         }
 
         let (queue_tx, mut queue_rx) = mpsc::unbounded_channel::<QueuedWork>();
+        let busy = Arc::new(());
         turns.insert(
             session_id.to_string(),
             SessionTurnState {
                 queue_tx: queue_tx.clone(),
                 active_cancel: None,
+                busy: Arc::clone(&busy),
             },
         );
         drop(turns);
@@ -2332,14 +2546,14 @@ impl CoreEngine {
                     QueuedWork::Compact {
                         backend,
                         bound_seq,
-                        workspace_guard,
+                        work_guard,
                     } => {
                         run_compaction(
                             &shared,
                             &sid_worker,
                             backend,
                             bound_seq,
-                            workspace_guard,
+                            work_guard,
                             cancel,
                         )
                         .await;
@@ -2355,7 +2569,7 @@ impl CoreEngine {
             }
         });
 
-        queue_tx
+        (queue_tx, busy)
     }
 }
 
@@ -2414,7 +2628,7 @@ async fn run_compaction(
     sid: &str,
     backend: Arc<dyn AgentBackend>,
     bound_seq: u64,
-    workspace_guard: Option<TurnGuard>,
+    work_guard: WorkGuard,
     cancel: CancellationToken,
 ) {
     let store = Arc::clone(&shared.store);
@@ -2432,7 +2646,7 @@ async fn run_compaction(
                     )
                     .await;
             }
-            drop(workspace_guard);
+            drop(work_guard);
             shared
                 .emit(
                     sid,
@@ -2530,14 +2744,7 @@ async fn run_compaction(
                     message,
                 } => {
                     forward
-                        .emit(
-                            &forward_sid,
-                            ServerEvent::RateLimitHit {
-                                backend: forward_backend,
-                                reset_at_unix,
-                                message: redact_secrets(&message),
-                            },
-                        )
+                        .report_rate_limit(&forward_sid, forward_backend, reset_at_unix, &message)
                         .await;
                 }
                 _ => {}
@@ -2560,6 +2767,8 @@ async fn run_compaction(
         allow_auto_compact: false,
         external_tools: None,
         attachments: Vec::new(),
+        // Only the model provider is called.
+        sandbox_policy: None,
     };
 
     let result = backend.compact(request, ev_tx, cancel.clone()).await;
@@ -2609,7 +2818,7 @@ async fn run_compaction(
         .await;
     }
 
-    drop(workspace_guard);
+    drop(work_guard);
     shared
         .emit(
             sid,
@@ -2678,7 +2887,7 @@ async fn run_single_turn(
                     },
                 )
                 .await;
-            drop(queued.workspace_guard);
+            drop(queued.work_guard);
             shared
                 .emit(
                     sid_task,
@@ -2711,7 +2920,7 @@ async fn run_single_turn(
                     },
                 )
                 .await;
-            drop(queued.workspace_guard);
+            drop(queued.work_guard);
             shared
                 .emit(
                     sid_task,
@@ -2873,14 +3082,20 @@ async fn run_single_turn(
     }
 
     let mut prompt = queued.content;
-    // The native agent rebuilds its history from the store, so only external CLIs
-    // lose the conversation when their session is replaced by a rewind.
-    if latest.rewind_seed_pending
-        && matches!(
-            backend_kind,
-            BackendKind::Claude | BackendKind::Codex | BackendKind::Acp
-        )
-    {
+    // The native agent rebuilds its history from the store, so only external CLIs lose the
+    // conversation when their session is replaced by a handoff or a rewind.
+    let is_external = matches!(
+        backend_kind,
+        BackendKind::Claude | BackendKind::Codex | BackendKind::Acp
+    );
+    let handoff_seed = latest.handoff_seed_md.filter(|_| is_external);
+    let used_handoff_seed = handoff_seed.is_some();
+    if let Some(summary) = handoff_seed {
+        // The text ends where Zeal says so, and none of it is a mention that the user typed.
+        let summary = summary.replace("</handoff>", "< /handoff>");
+        let summary = without_mentions(&summary);
+        prompt = format!("<handoff>\n{summary}\n</handoff>\n\n{prompt}");
+    } else if latest.rewind_seed_pending && is_external {
         prompt = seed_prompt(&events, queued.user_seq, &prompt);
     }
     if backend_kind != BackendKind::Native {
@@ -2925,6 +3140,12 @@ async fn run_single_turn(
         shared.withdraw_if_trust_ended(&trust).await;
     }
 
+    let sandbox_policy = build_turn_sandbox_policy(
+        &shared.sandbox,
+        &workspace_root,
+        &shared.state_dir,
+        sid_task,
+    );
     let request = BackendTurnRequest {
         session_id: sid_task.to_string(),
         workspace_root,
@@ -2934,6 +3155,7 @@ async fn run_single_turn(
         effort: None,
         project_config_trusted,
         after_tool: Some(after_tool),
+        sandbox_policy: Some(sandbox_policy),
         protected_globs: scope.protected_globs.clone(),
         turn_seq: scope.turn_seq,
         allow_auto_compact: true,
@@ -3003,7 +3225,16 @@ async fn run_single_turn(
     .await;
 
     match end {
-        TurnEnd::Completed => shared.emit(sid_task, ServerEvent::TurnCompleted).await,
+        TurnEnd::Completed => {
+            if used_handoff_seed {
+                let store = Arc::clone(&shared.store);
+                let sid = sid_task.to_string();
+                if let Err(err) = blocking(move || store.clear_handoff_seed(&sid)).await {
+                    warn!(session_id = sid_task, error = %err, "failed to clear handoff seed");
+                }
+            }
+            shared.emit(sid_task, ServerEvent::TurnCompleted).await;
+        }
         TurnEnd::Cancelled => {}
         TurnEnd::Failed(message) => {
             shared
@@ -3019,7 +3250,7 @@ async fn run_single_turn(
 
     drop(lsp_pause);
     // Release the workspace first, so a client that sees `idle` can rewind at once.
-    drop(queued.workspace_guard);
+    drop(queued.work_guard);
     shared
         .emit(
             sid_task,
@@ -3299,14 +3530,7 @@ async fn run_backend(
                     message,
                 } => {
                     forward
-                        .emit(
-                            &forward_sid,
-                            ServerEvent::RateLimitHit {
-                                backend: forward_backend,
-                                reset_at_unix,
-                                message: redact_secrets(&message),
-                            },
-                        )
+                        .report_rate_limit(&forward_sid, forward_backend, reset_at_unix, &message)
                         .await;
                 }
                 BackendEvent::ContextCompacted {
@@ -3708,6 +3932,93 @@ fn acp_entry_to_config(name: &str, entry: &crate::config::AcpAgentEntry) -> AcpA
     }
 }
 
+/// Where the external agents and common toolchains keep their own state, below the home
+/// directory. Without write access to it the agents do not start.
+const AGENT_STATE_PATHS: &[&str] = &[
+    ".claude",
+    ".claude.json",
+    ".codex",
+    ".gemini",
+    ".config/opencode",
+    ".local/share/opencode",
+    ".cache",
+    ".npm",
+    ".cargo/registry",
+    ".cargo/git",
+];
+
+/// How long the temporary files of a session are kept after their last change.
+const SANDBOX_TEMP_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Outside the state directory, which sandboxed processes cannot read.
+fn sandbox_temp_root(state_dir: &Path) -> PathBuf {
+    state_dir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(std::env::temp_dir, Path::to_path_buf)
+        .join("zeal-sandbox-tmp")
+}
+
+/// Deletes the temporary directories of sessions that were not used for `max_age`.
+fn remove_old_sandbox_temp_dirs(root: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let is_old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|changed| changed.elapsed().is_ok_and(|age| age >= max_age));
+        if is_dir
+            && is_old
+            && let Err(err) = std::fs::remove_dir_all(entry.path())
+        {
+            warn!(error = %err, "failed to delete old temporary files of a session");
+        }
+    }
+}
+
+fn build_turn_sandbox_policy(
+    settings: &SandboxSettings,
+    workspace_root: &Path,
+    state_dir: &Path,
+    session_id: &str,
+) -> SandboxPolicy {
+    let mut denied_read_paths = vec![state_dir.to_path_buf()];
+    if let Some(home) = dirs::home_dir() {
+        for rel in [".ssh", ".aws", ".gnupg"] {
+            denied_read_paths.push(home.join(rel));
+        }
+    }
+    let safe_sid: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let dir_name = if safe_sid.is_empty() {
+        "session".to_string()
+    } else {
+        safe_sid
+    };
+    let temp_dir = sandbox_temp_root(state_dir).join(dir_name);
+    let mut extra_writable_roots = settings.extra_writable_roots.clone();
+    if let Some(home) = dirs::home_dir() {
+        extra_writable_roots.extend(AGENT_STATE_PATHS.iter().map(|rel| home.join(rel)));
+    }
+    SandboxPolicy {
+        mode: settings.mode,
+        workspace_root: workspace_root.to_path_buf(),
+        temp_dir,
+        extra_writable_roots,
+        denied_read_paths,
+        allow_network: settings.allow_network,
+        max_memory_bytes: settings
+            .max_memory_mb
+            .map(|mb| mb.saturating_mul(1024 * 1024)),
+        max_processes: settings.max_processes,
+    }
+}
+
 fn short_ident(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -3759,6 +4070,19 @@ fn to_protocol_file_diff(file: WorkspaceFileDiff) -> FileDiff {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_old_sandbox_temp_dirs_are_removed() {
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let session = root.path().join("session-1");
+        std::fs::create_dir(&session).expect("create");
+        std::fs::write(session.join("notes.txt"), "x").expect("write");
+
+        remove_old_sandbox_temp_dirs(root.path(), Duration::from_secs(3600));
+        assert!(session.join("notes.txt").is_file());
+        remove_old_sandbox_temp_dirs(root.path(), Duration::ZERO);
+        assert!(!session.exists());
+    }
 
     #[test]
     fn one_line_redacts_secrets_crossing_the_truncation_boundary() {

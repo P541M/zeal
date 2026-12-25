@@ -163,6 +163,7 @@ impl Fixture {
             effort: None,
             project_config_trusted: true,
             after_tool: None,
+            sandbox_policy: None,
             protected_globs: Vec::new(),
             turn_seq: self.append(&ServerEvent::UserMessage {
                 content: prompt.to_string(),

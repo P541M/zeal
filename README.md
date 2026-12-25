@@ -5,7 +5,7 @@
 
 A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, headless CLI, and `gpui` desktop app later) that treats its own native Rust agent engine and subscribed CLI agents (**Claude Code**, **Codex CLI**, **Gemini CLI**, **OpenCode**, and custom ACP agents) as equal, first-class peers.
 
-> **Status:** Early development — **Phase 0, Phase 1A, Phase 1B, Phase 2A, Phase 2B-1 & Phase 3A complete**, next up **Phase 2B-2 (Compaction, Memory & Ledger)** and **Phase 3B (`SandboxRunner`, Handoff & Rate-Limit Fallback)**.
+> **Status:** Early development — **Phase 0, Phase 1A, Phase 1B, Phase 2A, Phase 2B, Phase 3A & Phase 3B complete**, next up **Phase 3C (Internal MCP Bridge, Delegation & Task Queue)**.
 
 ## Why Zeal?
 
@@ -40,10 +40,25 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI first, hea
 | **Phase 2B-2** | Context compaction, pinned context, FTS5 memory, usage ledger | Complete |
 | **Phase 2B-3** | MCP servers, plugins, `@` mentions, skill discovery, Side Chat | Complete |
 | **Phase 3A** | Generic ACP adapter (`agy acp`, Gemini CLI, OpenCode), `zeal acp-serve`, smart Git worktrees & hunk diff review | Complete |
-| **Phase 3B** | Baseline OS `SandboxRunner` (D20), mid-session backend handoff, reactive rate-limit fallback | Planned |
+| **Phase 3B** | Baseline OS `SandboxRunner` (D20), mid-session backend handoff, rate-limit tracking | Complete |
 | **Phase 3C** | Internal MCP Bridge (D18), hierarchical delegation, background task queue, cross-agent review | Planned |
 | **Phase 4** | Pure Rust `gpui` desktop app (3-pane Mission Control, Settings, Profile heatmap) with full TUI parity | Planned |
 | **Phase 5** | CDP browser automation (`zeal-browser`), advanced sandbox network policies, packaging & release | Planned |
+
+## Sandbox, Handoff & Rate Limits
+
+- **Sandbox:** every shell command and external agent runs as one process tree that ends with its turn, without `ZEAL_*` variables and with its own temporary directory. On Windows this also limits the number of processes and, if set, the memory, but it does **not** limit where a process can write. On macOS, and on Linux with `bwrap`, writes are limited to the workspace, the agents' own state, and `extra_writable_roots`. MCP and language servers are not covered yet. `zeal health` shows what your system enforces, and stricter settings that it cannot enforce make a turn fail instead of being ignored.
+
+  ```toml
+  [sandbox]
+  mode = "workspace_write"   # or "read_only", "off"
+  allow_network = true
+  max_processes = 512
+  # max_memory_mb = 8192
+  # extra_writable_roots = ["/home/me/.gradle"]
+  ```
+- **Handoff:** `Ctrl+H` moves an idle session to another agent. The new agent gets a summary that Zeal builds itself: the goal, recent messages, tools used, `git diff --stat`, and the last reply.
+- **Rate limits:** when an agent reports a limit, the status bar counts down until it resets. Switching is manual for now; the order in `[routing]` will be used by the task queue (Phase 3C).
 
 ## Safety Net
 

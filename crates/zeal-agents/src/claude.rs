@@ -1,7 +1,8 @@
 //! Claude Code CLI adapter driving bidirectional `stream-json` stdio with
 //! `--permission-prompt-tool stdio` and `--permission-mode manual`.
 
-use crate::process::{ManagedChild, apply_scrubbed_env, resolve_cli};
+use crate::process::{apply_scrubbed_env, resolve_cli};
+use crate::spawn_agent;
 use crate::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
     BackendTurnRequest, ChildPidCallback, PermissionCallback,
@@ -185,12 +186,13 @@ impl AgentBackend for ClaudeCodeBackend {
                 .stderr(Stdio::piped());
             apply_scrubbed_env(&mut cmd);
 
-            let mut managed = ManagedChild::spawn(&mut cmd).map_err(|err| {
-                AgentError::SpawnFailed(format!(
-                    "failed to spawn '{}': {err}",
-                    self.config.binary.display()
-                ))
-            })?;
+            let mut managed =
+                spawn_agent(&mut cmd, req.sandbox_policy.as_ref()).map_err(|err| {
+                    AgentError::SpawnFailed(format!(
+                        "failed to spawn '{}': {err}",
+                        self.config.binary.display()
+                    ))
+                })?;
 
             // Immediately register child PID before sending the prompt (D18).
             if let (Some(hook), Some(pid)) = (&on_spawn, managed.id()) {
@@ -279,6 +281,23 @@ pub fn parse_stream_line(line: &str) -> Result<Option<ParsedClaudeLine>, AgentEr
                 ])));
             }
             Ok(Some(ParsedClaudeLine::Ignored))
+        }
+
+        // Also sent while requests are still allowed, and when paid extra usage takes over.
+        "rate_limit_event" => {
+            let info = value.get("rate_limit_info");
+            let is_true =
+                |key| info.and_then(|i| i.get(key)).and_then(Value::as_bool) == Some(true);
+            let status = info.and_then(|i| i.get("status")).and_then(Value::as_str);
+            if status != Some("rejected") || is_true("isUsingOverage") {
+                return Ok(Some(ParsedClaudeLine::Ignored));
+            }
+            Ok(Some(ParsedClaudeLine::Events(vec![
+                BackendEvent::RateLimitHit {
+                    reset_at_unix: info.and_then(|i| i.get("resetsAt")).and_then(Value::as_i64),
+                    message: "Claude usage limit reached".to_string(),
+                },
+            ])))
         }
 
         "stream_event" => {

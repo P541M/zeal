@@ -23,6 +23,7 @@ zeal-llm.workspace = true
 zeal-mcp.workspace = true
 zeal-plugins.workspace = true
 zeal-protocol.workspace = true
+zeal-sandbox.workspace = true
 zeal-tools.workspace = true
 zeal-workspace.workspace = true
 

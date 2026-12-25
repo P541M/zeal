@@ -37,8 +37,8 @@ use zeal_protocol::{
 use zeal_tools::symbols::Symbol;
 use zeal_tools::{
     AstOutlineArgs, EditFileArgs, ListFilesArgs, ReadFileArgs, RunShellArgs, SearchFilesArgs,
-    SymbolSearchArgs, WriteFileArgs, ast_outline, edit_file, list_files, read_file, run_shell,
-    search_files, write_file,
+    SymbolSearchArgs, WriteFileArgs, ast_outline, edit_file, list_files, read_file,
+    run_shell_sandboxed, search_files, write_file,
 };
 
 /// Most symbols in the result of `ast_outline`.
@@ -651,6 +651,7 @@ impl AgentBackend for NativeAgentBackend {
                             &on_permission,
                             &on_spawn,
                             &req.after_tool,
+                            req.sandbox_policy.as_ref(),
                             &cancel,
                         )
                     });
@@ -686,6 +687,7 @@ impl AgentBackend for NativeAgentBackend {
                             &on_permission,
                             &on_spawn,
                             &req.after_tool,
+                            req.sandbox_policy.as_ref(),
                             &cancel,
                         )
                         .await?;
@@ -985,6 +987,7 @@ async fn execute_single_tool(
     on_permission: &PermissionCallback,
     on_spawn: &Option<ChildPidCallback>,
     after_tool: &Option<ToolResultCallback>,
+    sandbox_policy: Option<&zeal_sandbox::SandboxPolicy>,
     cancel: &CancellationToken,
 ) -> Result<(ContentBlock, bool), AgentError> {
     if cancel.is_cancelled() {
@@ -1069,6 +1072,7 @@ async fn execute_single_tool(
         external_tools,
         event_tx,
         on_spawn,
+        sandbox_policy,
         cancel,
     )
     .await;
@@ -1129,6 +1133,7 @@ async fn run_tool_dispatch(
     external_tools: Option<&ExternalToolSet>,
     event_tx: &mpsc::Sender<BackendEvent>,
     on_spawn: &Option<ChildPidCallback>,
+    sandbox_policy: Option<&zeal_sandbox::SandboxPolicy>,
     cancel: &CancellationToken,
 ) -> (String, bool, bool) {
     let ws = workspace_root.to_path_buf();
@@ -1320,7 +1325,15 @@ async fn run_tool_dispatch(
                     });
                 }) as zeal_tools::OutputChunkCallback);
                 let spawn_hook = on_spawn.clone();
-                match run_shell(workspace_root, &args, on_output, spawn_hook, cancel.clone()).await
+                match run_shell_sandboxed(
+                    workspace_root,
+                    &args,
+                    sandbox_policy,
+                    on_output,
+                    spawn_hook,
+                    cancel.clone(),
+                )
+                .await
                 {
                     Ok(out) => match serde_json::to_string_pretty(&out) {
                         Ok(s) => (s, out.timed_out || out.exit_code.is_some_and(|c| c != 0)),

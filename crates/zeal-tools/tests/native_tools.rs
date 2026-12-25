@@ -360,3 +360,84 @@ async fn run_shell_streams_output_scrubs_zeal_env_and_enforces_timeout_or_cancel
         cancel_start.elapsed()
     );
 }
+
+#[tokio::test]
+async fn run_shell_respects_sandbox_policy_temp_dir_and_quotas() {
+    let dir = TempDir::new().expect("tempdir");
+    let ws = dir.path().join("ws");
+    let sbx_tmp = dir.path().join("sbx-tmp");
+    std::fs::create_dir_all(&ws).expect("create ws");
+
+    let mut policy = zeal_sandbox::SandboxPolicy::for_workspace(
+        zeal_protocol::SandboxMode::WorkspaceWrite,
+        ws.clone(),
+        sbx_tmp.clone(),
+    );
+    policy.max_memory_bytes = Some(512 * 1024 * 1024);
+    policy.max_processes = Some(16);
+
+    unsafe {
+        std::env::set_var("ZEAL_TOOL_SBX_LEAK", "secret-456");
+    }
+
+    #[cfg(windows)]
+    let cmd = "if defined ZEAL_TOOL_SBX_LEAK (echo LEAKED) else (echo CLEAN) & echo TEMP=%TEMP%"
+        .to_string();
+    #[cfg(not(windows))]
+    let cmd =
+        "[ -z \"$ZEAL_TOOL_SBX_LEAK\" ] && echo CLEAN || echo LEAKED; echo TEMP=$TEMP".to_string();
+
+    let out = zeal_tools::run_shell_sandboxed(
+        &ws,
+        &RunShellArgs {
+            command: cmd,
+            cwd: None,
+            timeout_secs: Some(10),
+        },
+        Some(&policy),
+        None,
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("run_shell_sandboxed");
+
+    unsafe {
+        std::env::remove_var("ZEAL_TOOL_SBX_LEAK");
+    }
+
+    assert!(!out.timed_out);
+    assert!(out.output.contains("CLEAN"), "output: {}", out.output);
+    assert!(!out.output.contains("LEAKED"), "output: {}", out.output);
+    let clean_tmp = sbx_tmp.to_string_lossy();
+    let expected_tmp = clean_tmp.strip_prefix(r"\\?\").unwrap_or(&clean_tmp);
+    assert!(
+        out.output.contains(expected_tmp),
+        "expected TEMP={expected_tmp} in output: {}",
+        out.output
+    );
+
+    // Invalid workspace root must fail closed.
+    let bad_policy = zeal_sandbox::SandboxPolicy::for_workspace(
+        zeal_protocol::SandboxMode::WorkspaceWrite,
+        dir.path().join("missing-ws"),
+        sbx_tmp,
+    );
+    let err = zeal_tools::run_shell_sandboxed(
+        &ws,
+        &RunShellArgs {
+            command: "echo hi".to_string(),
+            cwd: None,
+            timeout_secs: Some(5),
+        },
+        Some(&bad_policy),
+        None,
+        None,
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(
+        err.is_err(),
+        "expected fail-closed error for invalid policy"
+    );
+}

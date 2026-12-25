@@ -9,7 +9,7 @@ pub use redact::{StreamRedactor, redact_secrets};
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// Kind of client connecting to `zeal-daemon`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,6 +295,35 @@ pub struct FileDiff {
     pub hunks: Vec<DiffHunk>,
 }
 
+/// OS-level process sandboxing mode for shells and external CLIs (D20).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+    Off,
+    #[default]
+    WorkspaceWrite,
+    ReadOnly,
+}
+
+/// Runtime health and rate-limit status for an agent backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProviderHealthStatus {
+    Ready,
+    RateLimited { reset_at_unix: Option<i64> },
+    Unavailable { reason: String },
+}
+
+/// Health snapshot for one agent backend (or ACP preset).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderHealthEntry {
+    pub backend: BackendKind,
+    #[serde(default)]
+    pub acp_agent: Option<String>,
+    pub status: ProviderHealthStatus,
+    pub last_checked_at: i64,
+}
+
 /// Source of a context item pinned to a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -534,6 +563,17 @@ pub enum ClientCommand {
     UpdateSettings {
         raw_toml: String,
     },
+    SwitchBackend {
+        session_id: String,
+        target_backend: BackendKind,
+        #[serde(default)]
+        target_model: Option<String>,
+        #[serde(default)]
+        target_acp_agent: Option<String>,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    CheckProviderHealth,
     CompactSession {
         session_id: String,
     },
@@ -614,6 +654,8 @@ impl ClientCommand {
             Self::ApprovePermission { .. }
                 | Self::DenyPermission { .. }
                 | Self::SetAutonomyMode { .. }
+                | Self::SetSessionBackend { .. }
+                | Self::SwitchBackend { .. }
                 | Self::TrustWorkspace { .. }
                 | Self::RevokeWorkspaceTrust { .. }
                 | Self::RestoreCheckpoint { .. }
@@ -778,6 +820,17 @@ pub enum ServerEvent {
         applied_files: Vec<String>,
         applied_hunks: usize,
     },
+    HandoffCreated {
+        handoff_id: String,
+        session_id: String,
+        from_backend: BackendKind,
+        to_backend: BackendKind,
+        reason: String,
+        summary_md: String,
+    },
+    ProviderHealthUpdated {
+        providers: Vec<ProviderHealthEntry>,
+    },
     ContextCompacted {
         summary: String,
         through_seq: u64,
@@ -838,7 +891,7 @@ mod tests {
 
     #[test]
     fn protocol_version_is_nonzero() {
-        assert_eq!(PROTOCOL_VERSION, 7);
+        assert_eq!(PROTOCOL_VERSION, 8);
     }
 
     #[test]

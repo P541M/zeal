@@ -16,6 +16,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 zeal-process.workspace = true
 zeal-protocol.workspace = true
+zeal-sandbox.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

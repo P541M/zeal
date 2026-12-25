@@ -61,13 +61,15 @@ fn v2_database_keeps_its_rows() {
              DROP TABLE IF EXISTS memories_fts;
              DROP TABLE IF EXISTS memories;
              DROP TABLE IF EXISTS usage_ledger;
+             DROP TABLE IF EXISTS handoffs;
+             ALTER TABLE sessions DROP COLUMN handoff_seed_md;
              PRAGMA user_version = 2;",
         )
         .expect("downgrade to v2");
     }
 
-    // Reopen through EventStore: migrates v2 -> v3 without losing any rows.
-    let store = EventStore::open(&db_path).expect("migrate v2 -> v3");
+    // Reopen through EventStore: migrates v2 -> v4 without losing any rows.
+    let store = EventStore::open(&db_path).expect("migrate v2 -> v4");
     let session = store.get_session(&session_id).expect("session preserved");
     assert_eq!(session.title, "keep me");
 
@@ -87,9 +89,9 @@ fn v2_database_keeps_its_rows() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("user_version");
-    assert_eq!(ver, 3);
+    assert_eq!(ver, 4);
 
-    for table in ["memories", "memories_fts", "usage_ledger"] {
+    for table in ["memories", "memories_fts", "usage_ledger", "handoffs"] {
         let exists: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
@@ -102,7 +104,7 @@ fn v2_database_keeps_its_rows() {
 }
 
 #[test]
-fn reopening_v3_changes_nothing() {
+fn reopening_changes_nothing() {
     let dir = TempDir::new().expect("dir");
     let ws = TempDir::new().expect("ws");
     let db_path = dir.path().join("zeal.db");
@@ -131,7 +133,7 @@ fn reopening_v3_changes_nothing() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("version");
-    assert_eq!(ver, 3);
+    assert_eq!(ver, 4);
 }
 
 #[test]

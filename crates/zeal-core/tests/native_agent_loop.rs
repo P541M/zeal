@@ -779,6 +779,7 @@ async fn native_agent_merges_consecutive_user_messages_and_aborts_sequential_bat
             effort: None,
             project_config_trusted: true,
             after_tool: None,
+            sandbox_policy: None,
             protected_globs: Vec::new(),
             turn_seq: u2.seq,
             allow_auto_compact: true,

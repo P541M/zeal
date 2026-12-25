@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use zeal_mcp::{McpServerConfig, Origin, ValueRef};
-use zeal_protocol::AutonomyMode;
+use zeal_protocol::{AutonomyMode, BackendKind, SandboxMode};
 
 /// Default daemon idle shutdown timeout in seconds (5 minutes).
 pub const DEFAULT_IDLE_SHUTDOWN_SECS: u64 = 300;
@@ -185,6 +185,37 @@ impl Default for CheckpointConfig {
     }
 }
 
+/// OS-level process-tree sandboxing settings (`[sandbox]`, D20).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SandboxSettings {
+    /// Enforcement mode for PTY shells and external CLI subprocesses. Writes are only
+    /// limited on macOS, and on Linux with `bwrap`; `read_only` is refused elsewhere.
+    pub mode: SandboxMode,
+    /// Whether sandboxed subprocesses may access the network. `false` is refused where
+    /// it cannot be enforced, like `read_only`.
+    pub allow_network: bool,
+    /// Further directories that subprocesses may write to, such as toolchain caches.
+    pub extra_writable_roots: Vec<PathBuf>,
+    /// Optional per-job memory limit in MiB (Windows Job Objects).
+    pub max_memory_mb: Option<u64>,
+    /// Optional per-job active process count limit (Windows Job Objects).
+    pub max_processes: Option<u32>,
+}
+
+impl Default for SandboxSettings {
+    fn default() -> Self {
+        Self {
+            mode: SandboxMode::WorkspaceWrite,
+            allow_network: true,
+            extra_writable_roots: Vec::new(),
+            max_memory_mb: None,
+            // High enough for parallel builds, low enough to stop a fork bomb.
+            max_processes: Some(512),
+        }
+    }
+}
+
 /// Repository map configuration (`[repo_map]`, global config only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -200,6 +231,30 @@ impl Default for RepoMapConfig {
         Self {
             enabled: true,
             max_chars: 6000,
+        }
+    }
+}
+
+/// Reactive rate-limit fallback routing settings (`[routing]`, D13, D14).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoutingConfig {
+    /// Ordered list of backends tried when resolving an available backend.
+    pub fallback_order: Vec<BackendKind>,
+    /// Default cooldown duration in seconds when a rate-limit event omits `reset_at_unix`.
+    pub default_cooldown_secs: u64,
+}
+
+impl Default for RoutingConfig {
+    fn default() -> Self {
+        Self {
+            fallback_order: vec![
+                BackendKind::Claude,
+                BackendKind::Codex,
+                BackendKind::Native,
+                BackendKind::Acp,
+            ],
+            default_cooldown_secs: 300,
         }
     }
 }
@@ -360,6 +415,8 @@ pub struct ZealConfig {
     pub codex: CodexSettings,
     pub acp: AcpSettings,
     pub checkpoints: CheckpointConfig,
+    pub sandbox: SandboxSettings,
+    pub routing: RoutingConfig,
     pub repo_map: RepoMapConfig,
     pub lsp: LspConfig,
     pub context: ContextConfig,

@@ -542,6 +542,74 @@ async fn cli_run_native_backend_against_mock_http_sse_server() {
     assert!(saw_completed, "expected TurnCompleted in NDJSON");
 }
 
+#[test]
+fn cli_health_json_reports_providers_and_sandbox_capabilities() {
+    let state_dir = TempDir::new().expect("state dir");
+    let config_dir = TempDir::new().expect("config dir");
+
+    let output = Command::new(zeal_bin())
+        .args(["health", "--no-daemon", "--json"])
+        .env("ZEAL_STATE_DIR", state_dir.path())
+        .env("ZEAL_CONFIG_DIR", config_dir.path())
+        .output()
+        .expect("run zeal health --no-daemon --json");
+
+    assert!(
+        output.status.success(),
+        "zeal health failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("invalid JSON `{stdout}`: {e}"));
+
+    let caps = json
+        .pointer("/sandbox/capabilities")
+        .expect("missing sandbox.capabilities");
+    assert!(
+        caps.get("process_tree_kill")
+            .and_then(|v| v.as_bool())
+            .is_some()
+    );
+    assert!(
+        caps.get("resource_quotas")
+            .and_then(|v| v.as_bool())
+            .is_some()
+    );
+    assert!(
+        caps.get("restricted_token")
+            .and_then(|v| v.as_bool())
+            .is_some()
+    );
+    assert!(
+        caps.get("fs_write_isolation")
+            .and_then(|v| v.as_bool())
+            .is_some()
+    );
+
+    let providers = json
+        .get("providers")
+        .and_then(|v| v.as_array())
+        .expect("missing providers array");
+    for expected in ["native", "claude", "codex", "acp"] {
+        assert!(
+            providers
+                .iter()
+                .any(|p| p.get("backend").and_then(|b| b.as_str()) == Some(expected)),
+            "missing backend '{expected}' in {providers:?}"
+        );
+    }
+    for preset in ["agy", "gemini", "opencode"] {
+        assert!(
+            providers
+                .iter()
+                .any(|p| p.get("acp_agent").and_then(|a| a.as_str()) == Some(preset)),
+            "missing ACP preset '{preset}' in {providers:?}"
+        );
+    }
+}
+
 /// Only refused input: a value that is accepted would reach the real keychain.
 #[test]
 fn set_secret_rejects_an_empty_value_and_never_prints_it() {

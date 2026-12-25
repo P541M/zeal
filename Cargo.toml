@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/zeal-protocol",
+    "crates/zeal-sandbox",
     "crates/zeal-process",
     "crates/zeal-llm",
     "crates/zeal-tools",
@@ -24,6 +25,7 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 zeal-protocol = { path = "crates/zeal-protocol" }
+zeal-sandbox = { path = "crates/zeal-sandbox" }
 zeal-process = { path = "crates/zeal-process" }
 zeal-llm = { path = "crates/zeal-llm" }
 zeal-tools = { path = "crates/zeal-tools" }

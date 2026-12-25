@@ -7,6 +7,7 @@ pub mod config;
 pub mod context;
 pub mod engine;
 pub mod extensions;
+pub mod handoff;
 pub mod hooks;
 pub mod instructions;
 pub mod memory;
@@ -15,6 +16,7 @@ pub mod native_agent;
 pub mod paths;
 pub mod permissions;
 pub mod pins;
+pub mod routing;
 pub mod side_chat;
 pub mod store;
 pub mod transport;
@@ -28,9 +30,11 @@ pub use acl::{restrict_path_to_owner, write_owner_only_file};
 pub use config::{
     AcpAgentEntry, AcpSettings, CheckpointConfig, CodexSettings, ContextConfig, DaemonConfig,
     LlmConfig, LoggingConfig, LspConfig, LspServerConfig, McpConfig, MemoryConfig,
-    PermissionsConfig, PluginSettings, RepoMapConfig, SideChatConfig, ZealConfig,
+    PermissionsConfig, PluginSettings, RepoMapConfig, RoutingConfig, SandboxSettings,
+    SideChatConfig, ZealConfig,
 };
 pub use engine::{BackendRegistry, CommandOutcome, CoreEngine};
+pub use handoff::{HandoffRecord, MAX_HANDOFF_BYTES, build_handoff_bundle};
 pub use hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
 pub use instructions::{InstructionFile, ProjectContext, SkillMeta};
 pub use native_agent::{NativeAgentBackend, native_tool_definitions};
@@ -39,6 +43,7 @@ pub use permissions::{
     BrokerVerdict, PermissionBroker, PolicyOverlay, ToolActionKind, ToolPermissionRequest,
     canonicalize_with_ancestors, redact_secrets,
 };
+pub use routing::{RateLimitTracker, TRACKED_PROVIDERS};
 pub use store::{
     CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,
     WorktreeRecord,

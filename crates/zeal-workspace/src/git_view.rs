@@ -25,6 +25,24 @@ pub enum GitView {
     Commit(String),
 }
 
+/// Summary of the uncommitted changes in `root`, one line per file. As isolated from the
+/// repository's settings as [`git_view`].
+pub fn diff_stat(git: &GitBinary, root: &Path) -> Result<String, WorkspaceError> {
+    let git = git.with_work_tree(work_tree_of(root)?);
+    let head = try_rev_parse_commit(&git, root, "HEAD")?;
+    let mut args = vec![
+        "diff",
+        "--stat",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=all",
+        "--relative",
+    ];
+    args.extend(head.as_deref());
+    let out = git.run_in_repo(root, args)?;
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
 /// Computes a unified diff for `view` in `root` without any excluded paths,
 /// redacted and bounded to `max_bytes`.
 ///

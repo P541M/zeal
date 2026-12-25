@@ -1,6 +1,7 @@
 //! Generic ACP v1 JSON-RPC 2.0 stdio client adapter (`agy acp`, `gemini`, `opencode`, custom).
 
-use crate::process::{ManagedChild, apply_scrubbed_env, resolve_cli};
+use crate::process::{apply_scrubbed_env, resolve_cli};
+use crate::spawn_agent;
 use crate::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
     BackendTurnRequest, ChildPidCallback, PermissionCallback,
@@ -456,12 +457,13 @@ impl AgentBackend for AcpBackend {
                 cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
             }
 
-            let mut managed = ManagedChild::spawn(&mut cmd).map_err(|err| {
-                AgentError::SpawnFailed(format!(
-                    "failed to spawn ACP binary '{}': {err}",
-                    program.display()
-                ))
-            })?;
+            let mut managed =
+                spawn_agent(&mut cmd, req.sandbox_policy.as_ref()).map_err(|err| {
+                    AgentError::SpawnFailed(format!(
+                        "failed to spawn ACP binary '{}': {err}",
+                        program.display()
+                    ))
+                })?;
 
             // Register child PID immediately so it cannot invoke privileged commands (D18).
             if let (Some(hook), Some(pid)) = (&on_spawn, managed.id()) {
