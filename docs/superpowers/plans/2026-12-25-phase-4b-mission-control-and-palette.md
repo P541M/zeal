@@ -232,26 +232,26 @@ git commit -m "feat(gui): add vt100-backed embedded terminal screen model"
   - `pub struct PaletteItem { pub label: String, pub category: String, pub shortcut: Option<String>, pub action: PaletteAction }`
   - `pub struct CommandPaletteState`: `open(&mut self, items: Vec<PaletteItem>)`, `close(&mut self)`, `set_query(&mut self, q: String)`, `filtered_items(&self) -> Vec<&PaletteItem>`, `move_up(&mut self)`, `move_down(&mut self)`, `confirm(&mut self) -> Option<PaletteAction>`
 
-- [ ] **Step 1: Write failing Command Palette fuzzy search & bounds tests**
+- [x] **Step 1: Write failing Command Palette fuzzy search & bounds tests**
 
 In `crates/zeal-gui/src/palette.rs`, write tests:
 - `palette_fuzzy_ranks_matches_and_handles_empty_results_safely`: verifies `"sich"` matches `"Open Side Chat"`, `"zzzzzz"` yields 0 items where `move_up`/`move_down`/`confirm` return `None` without panicking, and `confirm()` returns the selected `PaletteAction` and closes the palette.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-gui palette`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `crates/zeal-gui/src/palette.rs`**
+- [x] **Step 3: Implement `crates/zeal-gui/src/palette.rs`**
 
 - Subsequence fuzzy matcher favoring prefix & word-boundary matches, clamping `selected_index` whenever `query` changes.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-gui

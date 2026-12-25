@@ -1,5 +1,6 @@
 //! Headless-testable UI state reducer for `zeal-gui`.
 
+use crate::palette::CommandPaletteState;
 use crate::theme::{SurfaceStyle, ThemeMode};
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -346,6 +347,7 @@ pub struct GuiState {
     pub search_query: String,
     pub search_results: Vec<SessionSearchMatch>,
     pub search_selected: usize,
+    pub palette: CommandPaletteState,
     pub left_pane_open: bool,
     pub right_pane_open: bool,
     pub theme_mode: ThemeMode,
@@ -391,6 +393,7 @@ impl GuiState {
             search_query: String::new(),
             search_results: Vec::new(),
             search_selected: 0,
+            palette: CommandPaletteState::default(),
             left_pane_open: false,
             right_pane_open: false,
             theme_mode: ThemeMode::Dark,

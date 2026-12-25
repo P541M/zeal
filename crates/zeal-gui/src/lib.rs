@@ -2,6 +2,7 @@
 
 pub mod bridge;
 pub mod markdown;
+pub mod palette;
 pub mod state;
 pub mod terminal_model;
 pub mod theme;
