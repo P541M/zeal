@@ -3,7 +3,7 @@
 use crate::config::SandboxSettings;
 use crate::permissions::canonicalize_with_ancestors;
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use tracing::warn;
 use zeal_mcp::Origin;
@@ -50,24 +50,55 @@ fn agent_state_var(backend: BackendKind) -> Option<&'static str> {
     }
 }
 
-/// The directory that a variable names, if it is one: a relative path would mean something
-/// else to every process.
+/// The directory that a variable names, without links in its path. A relative path would mean
+/// something else to every process. A path through a link is ignored if a sandboxed process
+/// could have made that link, in this or any other workspace: the policy of the next session
+/// would open whatever the link leads to.
 fn directory_from(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
-    value.map(PathBuf::from).filter(|path| path.is_absolute())
+    let dir = value.map(PathBuf::from).filter(|dir| dir.is_absolute())?;
+    if dir.components().any(|part| part == Component::ParentDir)
+        || dir.ancestors().any(is_untrusted_link)
+    {
+        warn!(
+            path = %dir.display(),
+            "ignored a directory from an environment variable: its path contains a link or `..`"
+        );
+        return None;
+    }
+    Some(canonicalize_with_ancestors(&dir))
 }
 
-/// Whether `dir` is not already writable through the workspace or `roots`. Inside those, a
-/// sandboxed process could replace it with a link, which would open the target of the link
-/// in the next session.
+/// Whether `path` is a link that did not come with the system, such as `/tmp` on macOS.
+fn is_untrusted_link(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let in_root = path.parent().is_some_and(|dir| dir.parent().is_none());
+    meta.is_symlink() && !in_root && !is_made_by_administrator(&meta)
+}
+
+/// Sandboxed processes run as the user, so they cannot make links that belong to `root`,
+/// unless the user is `root`.
+#[cfg(unix)]
+fn is_made_by_administrator(link: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let user_is_root = dirs::home_dir()
+        .and_then(|home| std::fs::metadata(home).ok())
+        .is_none_or(|home| home.uid() == 0);
+    link.uid() == 0 && !user_is_root
+}
+
+#[cfg(not(unix))]
+fn is_made_by_administrator(_link: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Whether `dir`, a path without links, is not already writable through the workspace or
+/// `roots`.
 fn needs_own_root(dir: &Path, workspace_root: &Path, roots: &[PathBuf]) -> bool {
-    !dir.starts_with(workspace_root) && !roots.iter().any(|root| dir.starts_with(root))
-}
-
-/// Whether `dir` is named as a path in the workspace but leads out of it.
-fn leaves_workspace(dir: &Path, workspace_root: &Path) -> bool {
-    dir.starts_with(workspace_root)
-        && !canonicalize_with_ancestors(dir)
-            .starts_with(canonicalize_with_ancestors(workspace_root))
+    !std::iter::once(workspace_root)
+        .chain(roots.iter().map(PathBuf::as_path))
+        .any(|root| dir.starts_with(canonicalize_with_ancestors(root)))
 }
 
 /// Next to the state directory, which sandboxed processes cannot read.
@@ -248,8 +279,7 @@ pub(crate) fn build_sandbox_policy_with_mode(
     always_writable_roots.extend(
         backend
             .and_then(agent_state_var)
-            .and_then(|name| directory_from(std::env::var_os(name)))
-            .filter(|dir| !leaves_workspace(dir, workspace_root)),
+            .and_then(|name| directory_from(std::env::var_os(name))),
     );
     if mode == SandboxMode::WorkspaceWrite && SandboxRunner::capabilities().fs_write_isolation {
         create_missing_caches(&extra_writable_roots[settings.extra_writable_roots.len()..]);
@@ -705,36 +735,64 @@ mod tests {
         assert!(!home.path().join(".cargo").exists());
     }
 
-    #[test]
-    fn directories_from_variables_cannot_be_redirected_by_a_link() {
-        let root = tempfile::TempDir::new().expect("tempdir");
-        let ws = root.path().join("ws");
-        let outside = root.path().join("outside");
-        std::fs::create_dir_all(ws.join("state")).expect("workspace");
-        std::fs::create_dir(&outside).expect("outside");
-        let caches = [root.path().join("cache")];
-        assert!(needs_own_root(&outside, &ws, &caches));
-        assert!(!needs_own_root(&ws.join("uv"), &ws, &caches));
-        assert!(!needs_own_root(&caches[0].join("uv"), &ws, &caches));
-
-        let link = ws.join("link");
+    fn link_dir(link: &Path, target: &Path) {
         #[cfg(windows)]
         let linked = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
-            .args([&link, &outside])
+            .args([link, target])
             .output()
             .is_ok_and(|out| out.status.success());
         #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        let linked = std::os::unix::fs::symlink(target, link).is_ok();
         assert!(linked, "failed to create a link");
-        assert!(leaves_workspace(&link, &ws));
-        assert!(!leaves_workspace(&ws.join("state"), &ws));
-        assert!(!leaves_workspace(&outside, &ws));
+    }
+
+    #[test]
+    fn directories_from_variables_cannot_be_redirected_by_a_link() {
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let base = canonicalize_with_ancestors(root.path());
+        let outside = base.join("outside");
+        std::fs::create_dir_all(outside.join("state")).expect("outside");
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join("state")).expect("workspace");
+        let link = ws.join("link");
+        link_dir(&link, &outside);
+
+        let from = |dir: PathBuf| directory_from(Some(dir.into()));
+        assert_eq!(from(link.clone()), None);
+        assert_eq!(from(link.join("state")), None);
+        assert_eq!(from(link.join("missing")), None);
+        assert_eq!(from(ws.join("..").join("outside")), None);
+        assert_eq!(from(ws.join("state")), Some(ws.join("state")));
+        assert_eq!(from(outside.join("missing")), Some(outside.join("missing")));
+        // The target may be gone, and come back later.
+        std::fs::remove_dir_all(&outside).expect("remove target");
+        assert_eq!(from(link), None);
+    }
+
+    #[test]
+    fn writable_directories_are_recognized_under_another_name() {
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let base = canonicalize_with_ancestors(root.path());
+        let ws = base.join("ws");
+        let cache = base.join("cache");
+        std::fs::create_dir_all(&ws).expect("workspace");
+        std::fs::create_dir_all(&cache).expect("cache");
+        let (ws_alias, cache_alias) = (base.join("ws-alias"), base.join("cache-alias"));
+        link_dir(&ws_alias, &ws);
+        link_dir(&cache_alias, &cache);
+
+        for (ws_name, cache_name) in [(&ws, &cache), (&ws_alias, &cache_alias)] {
+            let roots = std::slice::from_ref(cache_name);
+            assert!(!needs_own_root(&ws.join("uv"), ws_name, roots));
+            assert!(!needs_own_root(&cache.join("uv"), ws_name, roots));
+            assert!(needs_own_root(&base.join("other"), ws_name, roots));
+        }
     }
 
     #[test]
     fn only_absolute_paths_are_taken_from_variables() {
-        let here = std::env::temp_dir();
+        let here = canonicalize_with_ancestors(&std::env::temp_dir());
         assert_eq!(directory_from(Some(here.clone().into())), Some(here));
         assert_eq!(directory_from(Some("cache".into())), None);
         assert_eq!(directory_from(Some("".into())), None);
