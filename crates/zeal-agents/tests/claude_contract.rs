@@ -317,6 +317,7 @@ fn build_claude_args_never_uses_bypass_and_scrubs_zeal_env() {
         allow_auto_compact: true,
         external_tools: None,
         attachments: Vec::new(),
+        bridge_endpoint: None,
     };
 
     let args = backend.build_args(&req);
@@ -407,6 +408,7 @@ fn claude_isolates_untrusted_project_config_and_neutralizes_extra_args() {
         allow_auto_compact: true,
         external_tools: None,
         attachments: Vec::new(),
+        bridge_endpoint: None,
     };
     let args = backend.build_args(&untrusted);
     let max_turns_idx = args

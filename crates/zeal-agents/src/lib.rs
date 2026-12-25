@@ -116,6 +116,23 @@ impl std::fmt::Debug for ExternalToolSet {
     }
 }
 
+/// Ephemeral Internal MCP Bridge endpoint passed to spawned external CLI backends (D18).
+/// Its `Debug` implementation always redacts `bearer_token`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BridgeEndpointConfig {
+    pub url: String,
+    pub bearer_token: String,
+}
+
+impl std::fmt::Debug for BridgeEndpointConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BridgeEndpointConfig")
+            .field("url", &self.url)
+            .field("bearer_token", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Request passed to [`AgentBackend::run_turn`].
 #[derive(Debug, Clone)]
 pub struct BackendTurnRequest {
@@ -145,6 +162,8 @@ pub struct BackendTurnRequest {
     pub external_tools: Option<ExternalToolSet>,
     /// Framed attachment blocks (mentions, promoted side chat) for this turn.
     pub attachments: Vec<String>,
+    /// Optional capability-scoped Internal MCP Bridge endpoint for this turn (D18).
+    pub bridge_endpoint: Option<BridgeEndpointConfig>,
 }
 
 /// Request passed to [`AgentBackend::answer`] for a one-shot side chat question.
@@ -320,5 +339,22 @@ pub trait AgentBackend: Send + Sync {
                 "{kind} does not support side chat"
             )))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_endpoint_debug_redacts_bearer_token() {
+        let ep = BridgeEndpointConfig {
+            url: "http://127.0.0.1:41234/mcp".to_string(),
+            bearer_token: "super-secret-token-value".to_string(),
+        };
+        let dbg = format!("{ep:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("super-secret-token-value"));
+        assert!(dbg.contains("http://127.0.0.1:41234/mcp"));
     }
 }

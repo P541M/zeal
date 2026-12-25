@@ -450,7 +450,7 @@ async fn long_session_is_compacted_and_goes_on() {
 async fn failed_summary_keeps_the_whole_history() {
     let context = ContextConfig {
         auto_compact: true,
-        budget_tokens: Some(3_000),
+        budget_tokens: Some(3_400),
         compact_at_percent: 80,
         keep_recent_turns: 1,
     };
@@ -513,7 +513,7 @@ async fn failed_summary_keeps_the_whole_history() {
 async fn cancel_during_the_summary_records_nothing() {
     let context = ContextConfig {
         auto_compact: true,
-        budget_tokens: Some(3_000),
+        budget_tokens: Some(3_400),
         compact_at_percent: 80,
         keep_recent_turns: 1,
     };
@@ -1927,6 +1927,7 @@ async fn manual_compact_emits_compacted_event_and_usage() {
                 allow_auto_compact: false,
                 external_tools: None,
                 attachments: Vec::new(),
+                bridge_endpoint: None,
             },
             tx,
             CancellationToken::new(),

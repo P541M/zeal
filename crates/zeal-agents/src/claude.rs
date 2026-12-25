@@ -5,7 +5,7 @@ use crate::process::{apply_scrubbed_env, resolve_cli};
 use crate::spawn_agent;
 use crate::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
-    BackendTurnRequest, ChildPidCallback, PermissionCallback,
+    BackendTurnRequest, BridgeEndpointConfig, ChildPidCallback, PermissionCallback,
 };
 use serde_json::{Value, json};
 use std::future::Future;
@@ -56,6 +56,54 @@ pub enum ParsedClaudeLine {
     },
     /// Ignored/unknown event type (must never abort the turn).
     Ignored,
+}
+
+/// RAII wrapper that deletes the temporary MCP bridge config file on drop.
+struct TempBridgeConfig {
+    path: PathBuf,
+}
+
+impl Drop for TempBridgeConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn write_bridge_mcp_config(
+    dir: &std::path::Path,
+    bridge: &BridgeEndpointConfig,
+) -> Result<TempBridgeConfig, AgentError> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("claude-{}.json", uuid::Uuid::new_v4()));
+    let body = json!({
+        "mcpServers": {
+            "zeal": {
+                "type": "http",
+                "url": bridge.url,
+                "headers": {
+                    "Authorization": format!("Bearer {}", bridge.bearer_token),
+                }
+            }
+        }
+    });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|err| AgentError::Protocol(format!("serialize bridge mcp config: {err}")))?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)?;
+        f.write_all(&bytes)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, bytes)?;
+    }
+    Ok(TempBridgeConfig { path })
 }
 
 /// Bespoke adapter driving the `claude` CLI over `stream-json` stdio.
@@ -171,7 +219,22 @@ impl AgentBackend for ClaudeCodeBackend {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
         Box::pin(async move {
-            let args = self.build_args(&req);
+            let mut args = self.build_args(&req);
+            // Inject the scoped Internal MCP Bridge via a short-lived private config file
+            // so the bearer token is never exposed on process command-line arguments (D18).
+            let _bridge_file = if let Some(ref bridge) = req.bridge_endpoint {
+                let dir = req
+                    .sandbox_policy
+                    .as_ref()
+                    .map(|p| p.temp_dir.clone())
+                    .unwrap_or_else(|| std::env::temp_dir().join("zeal-mcp-bridge"));
+                let file = write_bridge_mcp_config(&dir, bridge)?;
+                args.push("--mcp-config".to_string());
+                args.push(file.path.to_string_lossy().into_owned());
+                Some(file)
+            } else {
+                None
+            };
             let program = resolve_cli(&self.config.binary, &req.workspace_root).map_err(|err| {
                 AgentError::SpawnFailed(format!(
                     "failed to spawn '{}': {err}",

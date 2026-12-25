@@ -89,9 +89,17 @@ fn v2_database_keeps_its_rows() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("user_version");
-    assert_eq!(ver, 4);
+    assert_eq!(ver, 5);
 
-    for table in ["memories", "memories_fts", "usage_ledger", "handoffs"] {
+    for table in [
+        "memories",
+        "memories_fts",
+        "usage_ledger",
+        "handoffs",
+        "agents",
+        "tasks",
+        "cross_reviews",
+    ] {
         let exists: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
@@ -133,7 +141,7 @@ fn reopening_changes_nothing() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("version");
-    assert_eq!(ver, 4);
+    assert_eq!(ver, 5);
 }
 
 #[test]

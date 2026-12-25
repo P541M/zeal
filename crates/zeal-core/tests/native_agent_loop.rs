@@ -785,6 +785,7 @@ async fn native_agent_merges_consecutive_user_messages_and_aborts_sequential_bat
             allow_auto_compact: true,
             external_tools: None,
             attachments: Vec::new(),
+            bridge_endpoint: None,
         },
         ev_tx,
         on_perm,

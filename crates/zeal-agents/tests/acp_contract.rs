@@ -48,6 +48,7 @@ fn sample_req(ws: PathBuf, ext_id: Option<&str>) -> BackendTurnRequest {
         allow_auto_compact: true,
         external_tools: None,
         attachments: Vec::new(),
+        bridge_endpoint: None,
     }
 }
 

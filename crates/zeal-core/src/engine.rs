@@ -1,9 +1,12 @@
+mod bridge_dispatch;
 mod side;
 mod turn_context;
 
+use self::bridge_dispatch::{SpawnAgentToolSet, root_capability_for_turn};
 use self::side::{SideChats, SideTasks};
 use self::turn_context::{MentionPlace, MentionUse, prompt_with_blocks, without_mentions};
 use crate::CoreError;
+use crate::bridge::{CapabilityRegistry, InternalMcpBridge};
 use crate::checkpoints::{CheckpointService, TurnGuard};
 use crate::code_intel::{SymbolIndexes, is_excluded, workspace_servers};
 use crate::config::{LspConfig, SandboxSettings, ZealConfig};
@@ -13,6 +16,7 @@ use crate::hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook
 use crate::instructions::{SkillSources, list_skills};
 use crate::memory::NewMemory;
 use crate::native_agent::NativeAgentBackend;
+use crate::orchestrator::Orchestrator;
 use crate::permissions::{
     BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest, redact_secrets,
 };
@@ -183,6 +187,9 @@ struct EngineShared {
     symbols: Arc<SymbolIndexes>,
     git_binary: Option<PathBuf>,
     default_llm_model: String,
+    capabilities: Arc<CapabilityRegistry>,
+    orchestrator: Arc<Orchestrator>,
+    bridge_url: Arc<tokio::sync::OnceCell<String>>,
 }
 
 impl EngineShared {
@@ -969,6 +976,11 @@ pub struct CoreEngine {
     session_turns: Arc<Mutex<HashMap<String, SessionTurnState>>>,
     pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
     rate_limits: Arc<RateLimitTracker>,
+    capabilities: Arc<CapabilityRegistry>,
+    orchestrator: Arc<Orchestrator>,
+    bridge: Arc<Mutex<Option<InternalMcpBridge>>>,
+    bridge_url: Arc<tokio::sync::OnceCell<String>>,
+    bridge_cancel: CancellationToken,
 }
 
 impl CoreEngine {
@@ -1022,6 +1034,20 @@ impl CoreEngine {
         ));
         let rate_limits = Arc::new(RateLimitTracker::new(config.routing.clone()));
         let lsp_config = Arc::new(config.lsp.clone());
+        let backends = Arc::new(backends);
+        let capabilities = Arc::new(CapabilityRegistry::new());
+        let orchestrator = Arc::new(
+            Orchestrator::new(
+                Arc::clone(&store),
+                Arc::clone(&backends),
+                Arc::clone(&capabilities),
+                state_dir.clone(),
+                config.sandbox.clone(),
+                config.checkpoints.git_binary.clone(),
+                tx.clone(),
+            )
+            .with_broker(Arc::clone(&broker)),
+        );
         Self {
             store,
             write_lock: Arc::new(Mutex::new(())),
@@ -1038,13 +1064,18 @@ impl CoreEngine {
             side_chats: SideChats::default(),
             side_tasks: SideTasks::default(),
             broker,
-            backends: Arc::new(backends),
+            backends,
             default_backend,
             child_pid_hook: Arc::new(std::sync::Mutex::new(None)),
             child_pid_exit_hook: Arc::new(std::sync::Mutex::new(None)),
             session_turns: Arc::new(Mutex::new(HashMap::new())),
             pending_permissions: Arc::new(Mutex::new(HashMap::new())),
             rate_limits,
+            capabilities,
+            orchestrator,
+            bridge: Arc::new(Mutex::new(None)),
+            bridge_url: Arc::new(tokio::sync::OnceCell::new()),
+            bridge_cancel: CancellationToken::new(),
         }
     }
 
@@ -1148,8 +1179,13 @@ impl CoreEngine {
         )
     }
 
-    /// Cancels side questions and stops all MCP servers. Call this before the process ends.
+    /// Cancels side questions, stops the Internal MCP Bridge, and stops all MCP servers.
+    /// Call this before the process ends.
     pub async fn shutdown(&self) {
+        self.bridge_cancel.cancel();
+        if let Some(bridge) = self.bridge.lock().await.take() {
+            bridge.shutdown();
+        }
         self.end_side_questions().await;
         if let Some(extensions) = &self.extensions {
             extensions.shutdown().await;
@@ -1393,6 +1429,14 @@ impl CoreEngine {
                     None => None,
                 };
 
+                // Ensure the loopback Internal MCP Bridge is running before external CLI turns (D18).
+                if matches!(
+                    session.active_backend,
+                    BackendKind::Claude | BackendKind::Codex | BackendKind::Acp
+                ) {
+                    let _ = self.ensure_bridge().await;
+                }
+
                 // Hold enqueue_lock only while persisting the message and pushing onto the queue.
                 let _enqueue_guard = self.enqueue_lock.lock().await;
                 // The backend was chosen before the lock was taken.
@@ -1449,6 +1493,9 @@ impl CoreEngine {
                 if let Some(cancel) = maybe_cancel {
                     cancel.cancel();
                 }
+                // Propagate parent cancel to all active delegated child subagents and
+                // revoke their Internal MCP Bridge tokens immediately (D18).
+                self.orchestrator.cancel_children(&session_id);
 
                 let pending_for_session: Vec<PendingPermission> = {
                     let mut map = self.pending_permissions.lock().await;
@@ -2274,8 +2321,19 @@ impl CoreEngine {
                 self.restart_server(session_id, server).await
             }
 
-            ClientCommand::SpawnAgent { .. }
-            | ClientCommand::EnqueueTask { .. }
+            ClientCommand::SpawnAgent {
+                session_id,
+                prompt,
+                backend,
+                model,
+                acp_agent,
+                read_only,
+            } => {
+                self.handle_spawn_agent(session_id, prompt, backend, model, acp_agent, read_only)
+                    .await
+            }
+
+            ClientCommand::EnqueueTask { .. }
             | ClientCommand::ListTasks
             | ClientCommand::CancelTask { .. }
             | ClientCommand::RequestCrossReview { .. }
@@ -2509,6 +2567,9 @@ impl CoreEngine {
             symbols: self.backends.symbol_indexes(),
             git_binary: self.config.checkpoints.git_binary.clone(),
             default_llm_model: self.config.llm.default_model.clone(),
+            capabilities: Arc::clone(&self.capabilities),
+            orchestrator: Arc::clone(&self.orchestrator),
+            bridge_url: Arc::clone(&self.bridge_url),
         }
     }
 
@@ -2778,6 +2839,7 @@ async fn run_compaction(
         attachments: Vec::new(),
         // Only the model provider is called.
         sandbox_policy: None,
+        bridge_endpoint: None,
     };
 
     let result = backend.compact(request, ev_tx, cancel.clone()).await;
@@ -3155,6 +3217,65 @@ async fn run_single_turn(
         &shared.state_dir,
         sid_task,
     );
+    let enabled_plugins_for_turn: HashSet<String> = shared
+        .extensions
+        .as_ref()
+        .map(|e| e.plugin_ids().into_iter().map(str::to_string).collect())
+        .unwrap_or_default();
+    let effective_mode_for_turn = trust.policy.overlay.clamp(scope.autonomy_mode);
+    let trusted_mcp_tools = external_tools.filter(|_| project_config_trusted);
+    let final_external_tools = if backend_kind == BackendKind::Native {
+        let root_cap = root_capability_for_turn(
+            sid_task,
+            &workspace_root,
+            effective_mode_for_turn,
+            enabled_plugins_for_turn.clone(),
+        );
+        Some(SpawnAgentToolSet::wrap(
+            trusted_mcp_tools,
+            Arc::clone(&shared.orchestrator),
+            root_cap,
+            shared.bridge_url.get().cloned(),
+        ))
+    } else {
+        trusted_mcp_tools
+    };
+    struct RootBridgeTokenGuard {
+        registry: Arc<CapabilityRegistry>,
+        agent_id: String,
+    }
+    impl Drop for RootBridgeTokenGuard {
+        fn drop(&mut self) {
+            self.registry.revoke(&self.agent_id);
+        }
+    }
+    let (bridge_endpoint, _root_bridge_guard) =
+        if is_external && let Some(url) = shared.bridge_url.get().cloned() {
+            let root_agent_id = format!(
+                "root-turn-{sid_task}-{}",
+                &Uuid::new_v4().simple().to_string()[..8]
+            );
+            let mut root_cap = root_capability_for_turn(
+                sid_task,
+                &workspace_root,
+                effective_mode_for_turn,
+                enabled_plugins_for_turn,
+            );
+            root_cap.agent_id = root_agent_id.clone();
+            let token = shared.capabilities.issue(root_cap);
+            (
+                Some(zeal_agents::BridgeEndpointConfig {
+                    url,
+                    bearer_token: token.as_str().to_string(),
+                }),
+                Some(RootBridgeTokenGuard {
+                    registry: Arc::clone(&shared.capabilities),
+                    agent_id: root_agent_id,
+                }),
+            )
+        } else {
+            (None, None)
+        };
     let request = BackendTurnRequest {
         session_id: sid_task.to_string(),
         workspace_root,
@@ -3168,8 +3289,9 @@ async fn run_single_turn(
         protected_globs: scope.protected_globs.clone(),
         turn_seq: scope.turn_seq,
         allow_auto_compact: true,
-        external_tools: external_tools.filter(|_| project_config_trusted),
+        external_tools: final_external_tools,
         attachments,
+        bridge_endpoint,
     };
 
     if matches!(

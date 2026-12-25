@@ -14,6 +14,7 @@ pub mod instructions;
 pub mod memory;
 pub mod mentions;
 pub mod native_agent;
+pub mod orchestrator;
 pub mod paths;
 pub mod permissions;
 pub mod pins;
@@ -42,6 +43,7 @@ pub use handoff::{HandoffRecord, MAX_HANDOFF_BYTES, build_handoff_bundle};
 pub use hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
 pub use instructions::{InstructionFile, ProjectContext, SkillMeta};
 pub use native_agent::{NativeAgentBackend, native_tool_definitions};
+pub use orchestrator::{DelegationRequest, DelegationResult, Orchestrator};
 pub use paths::ZealPaths;
 pub use permissions::{
     BrokerVerdict, PermissionBroker, PolicyOverlay, ToolActionKind, ToolPermissionRequest,

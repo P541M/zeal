@@ -27,6 +27,7 @@ fn sample_req(ext_id: Option<&str>) -> BackendTurnRequest {
         allow_auto_compact: true,
         external_tools: None,
         attachments: Vec::new(),
+        bridge_endpoint: None,
     }
 }
 
@@ -555,6 +556,7 @@ fn codex_isolates_untrusted_workspace_and_git_root_with_valid_toml_and_neutraliz
         allow_auto_compact: true,
         external_tools: None,
         attachments: Vec::new(),
+        bridge_endpoint: None,
     };
     let args = backend.build_args(&untrusted).expect("untrusted args");
     assert_eq!(args.first().map(String::as_str), Some("app-server"));

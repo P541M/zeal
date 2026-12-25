@@ -281,15 +281,27 @@ where
                     let thread_req = if let Some(ext_id) =
                         req.external_session_id.as_deref().filter(|s| !s.is_empty())
                     {
+                        let mut params = json!({
+                            "threadId": ext_id,
+                            "approvalPolicy": "on-request",
+                            "sandbox": "read-only",
+                        });
+                        if let Some(ref bridge) = req.bridge_endpoint {
+                            params["mcpServers"] = json!({
+                                "zeal": {
+                                    "type": "http",
+                                    "url": bridge.url,
+                                    "headers": {
+                                        "Authorization": format!("Bearer {}", bridge.bearer_token),
+                                    }
+                                }
+                            });
+                        }
                         json!({
                             "jsonrpc": "2.0",
                             "id": 2,
                             "method": "thread/resume",
-                            "params": {
-                                "threadId": ext_id,
-                                "approvalPolicy": "on-request",
-                                "sandbox": "read-only",
-                            }
+                            "params": params,
                         })
                     } else {
                         let mut params = json!({
@@ -299,6 +311,17 @@ where
                         });
                         if let Some(model) = req.model.as_deref().filter(|s| !s.is_empty()) {
                             params["model"] = json!(model);
+                        }
+                        if let Some(ref bridge) = req.bridge_endpoint {
+                            params["mcpServers"] = json!({
+                                "zeal": {
+                                    "type": "http",
+                                    "url": bridge.url,
+                                    "headers": {
+                                        "Authorization": format!("Bearer {}", bridge.bearer_token),
+                                    }
+                                }
+                            });
                         }
                         json!({
                             "jsonrpc": "2.0",

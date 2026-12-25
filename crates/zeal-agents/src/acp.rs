@@ -610,6 +610,20 @@ where
                         .pointer("/agentCapabilities/loadSession")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    let mcp_servers = match req.bridge_endpoint.as_ref() {
+                        Some(bridge) => json!([{
+                            "name": "zeal",
+                            "type": "http",
+                            "url": bridge.url,
+                            "headers": [
+                                {
+                                    "name": "Authorization",
+                                    "value": format!("Bearer {}", bridge.bearer_token),
+                                }
+                            ]
+                        }]),
+                        None => json!([]),
+                    };
                     let session_req = if supports_load
                         && let Some(ext_id) =
                             req.external_session_id.as_deref().filter(|s| !s.is_empty())
@@ -621,7 +635,7 @@ where
                             "params": {
                                 "sessionId": ext_id,
                                 "cwd": req.workspace_root.to_string_lossy(),
-                                "mcpServers": [],
+                                "mcpServers": mcp_servers,
                             }
                         })
                     } else {
@@ -631,7 +645,7 @@ where
                             "method": "session/new",
                             "params": {
                                 "cwd": req.workspace_root.to_string_lossy(),
-                                "mcpServers": [],
+                                "mcpServers": mcp_servers,
                             }
                         })
                     };
