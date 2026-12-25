@@ -1,6 +1,7 @@
 //! Shared OS sandbox policy construction and temp-directory management (D20).
 
 use crate::config::SandboxSettings;
+use crate::permissions::canonicalize_with_ancestors;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -53,6 +54,20 @@ fn agent_state_var(backend: BackendKind) -> Option<&'static str> {
 /// else to every process.
 fn directory_from(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
     value.map(PathBuf::from).filter(|path| path.is_absolute())
+}
+
+/// Whether `dir` is not already writable through the workspace or `roots`. Inside those, a
+/// sandboxed process could replace it with a link, which would open the target of the link
+/// in the next session.
+fn needs_own_root(dir: &Path, workspace_root: &Path, roots: &[PathBuf]) -> bool {
+    !dir.starts_with(workspace_root) && !roots.iter().any(|root| dir.starts_with(root))
+}
+
+/// Whether `dir` is named as a path in the workspace but leads out of it.
+fn leaves_workspace(dir: &Path, workspace_root: &Path) -> bool {
+    dir.starts_with(workspace_root)
+        && !canonicalize_with_ancestors(dir)
+            .starts_with(canonicalize_with_ancestors(workspace_root))
 }
 
 /// Next to the state directory, which sandboxed processes cannot read.
@@ -191,7 +206,8 @@ fn create_missing_caches(caches: &[PathBuf]) {
 /// - `temp_dir` lives under `sandbox_temp_root(state_dir)`, and is the only part of it that
 ///   the process can reach
 /// - `denied_read_paths` blocks `state_dir`, `~/.ssh`, `~/.aws`, `~/.gnupg`, and the
-///   temporary directories of all other sessions, which can hold access tokens
+///   temporary directories of all other sessions, which can hold access tokens, and the
+///   files of the user's MCP servers
 /// - `extra_writable_roots` gets user-configured roots + toolchain caches
 /// - `always_writable_roots` gets ONLY the active external agent's own state paths
 #[must_use]
@@ -204,7 +220,11 @@ pub(crate) fn build_sandbox_policy_with_mode(
     temp_label: &str,
 ) -> SandboxPolicy {
     let temp_root = sandbox_temp_root(state_dir);
-    let mut denied_read_paths = vec![state_dir.to_path_buf(), temp_root.clone()];
+    let mut denied_read_paths = vec![
+        state_dir.to_path_buf(),
+        temp_root.clone(),
+        mcp_server_dir(state_dir),
+    ];
     let mut extra_writable_roots = settings.extra_writable_roots.clone();
     let mut always_writable_roots = Vec::new();
 
@@ -218,14 +238,18 @@ pub(crate) fn build_sandbox_policy_with_mode(
         }
     }
 
-    let cache_dirs = TOOLCHAIN_CACHE_VARS
-        .iter()
-        .filter_map(|name| directory_from(std::env::var_os(name)));
-    extra_writable_roots.extend(cache_dirs);
+    for name in TOOLCHAIN_CACHE_VARS {
+        if let Some(dir) = directory_from(std::env::var_os(name))
+            && needs_own_root(&dir, workspace_root, &extra_writable_roots)
+        {
+            extra_writable_roots.push(dir);
+        }
+    }
     always_writable_roots.extend(
         backend
             .and_then(agent_state_var)
-            .and_then(|name| directory_from(std::env::var_os(name))),
+            .and_then(|name| directory_from(std::env::var_os(name)))
+            .filter(|dir| !leaves_workspace(dir, workspace_root)),
     );
     if mode == SandboxMode::WorkspaceWrite && SandboxRunner::capabilities().fs_write_isolation {
         create_missing_caches(&extra_writable_roots[settings.extra_writable_roots.len()..]);
@@ -344,7 +368,8 @@ pub(crate) fn build_review_sandbox_policy(
 /// Grants the workspace, a private temporary directory, and toolchain caches (`npx`, `uvx`),
 /// but no external agent's state. The user's own and plugin servers also get
 /// `mcp_server_dir`. Servers of a repository do not, because they could leave programs there
-/// that the user's servers run. The shared caches still allow that.
+/// that the user's servers run. The shared caches still allow that, and the user's servers can
+/// do it to each other.
 #[must_use]
 pub(crate) fn build_mcp_sandbox_policy(
     settings: &SandboxSettings,
@@ -376,7 +401,9 @@ pub(crate) fn build_mcp_sandbox_policy(
     );
     match origin {
         Origin::Global | Origin::Plugin => {
-            policy.always_writable_roots.push(mcp_server_dir(state_dir));
+            let dir = mcp_server_dir(state_dir);
+            policy.denied_read_paths.retain(|denied| *denied != dir);
+            policy.always_writable_roots.push(dir);
         }
         Origin::Project => {}
     }
@@ -406,6 +433,11 @@ mod tests {
         assert!(policy.denied_read_paths.contains(&temp_root));
         assert_eq!(policy.temp_dir.parent(), Some(temp_root.as_path()));
         assert!(!policy.denied_read_paths.contains(&policy.temp_dir));
+        assert!(
+            policy
+                .denied_read_paths
+                .contains(&mcp_server_dir(state_dir))
+        );
 
         // 2. state_dir and secret folders are denied.
         assert!(policy.denied_read_paths.contains(&state_dir.to_path_buf()));
@@ -623,6 +655,7 @@ mod tests {
         let project =
             build_mcp_sandbox_policy(&settings, ws, state_dir, "project-docs", Origin::Project);
         assert!(project.always_writable_roots.is_empty());
+        assert!(project.denied_read_paths.contains(&server_dir));
 
         for rel in TOOLCHAIN_CACHE_PATHS {
             assert!(policy.extra_writable_roots.contains(&home.join(rel)));
@@ -670,6 +703,33 @@ mod tests {
         create_missing_caches(&[npm.clone(), cargo.clone()]);
         assert!(npm.is_dir());
         assert!(!home.path().join(".cargo").exists());
+    }
+
+    #[test]
+    fn directories_from_variables_cannot_be_redirected_by_a_link() {
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let ws = root.path().join("ws");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(ws.join("state")).expect("workspace");
+        std::fs::create_dir(&outside).expect("outside");
+        let caches = [root.path().join("cache")];
+        assert!(needs_own_root(&outside, &ws, &caches));
+        assert!(!needs_own_root(&ws.join("uv"), &ws, &caches));
+        assert!(!needs_own_root(&caches[0].join("uv"), &ws, &caches));
+
+        let link = ws.join("link");
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([&link, &outside])
+            .output()
+            .is_ok_and(|out| out.status.success());
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        assert!(linked, "failed to create a link");
+        assert!(leaves_workspace(&link, &ws));
+        assert!(!leaves_workspace(&ws.join("state"), &ws));
+        assert!(!leaves_workspace(&outside, &ws));
     }
 
     #[test]
