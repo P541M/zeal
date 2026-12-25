@@ -15,6 +15,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use zeal_protocol::McpServerState;
 
+const LIVE_PROC_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
 struct ServerSlot {
     spec: ServerSpec,
     generation: u64,
@@ -33,6 +35,8 @@ struct ManagerState {
     next_gen: u64,
     paused: HashMap<PathBuf, usize>,
     servers: HashMap<(PathBuf, String), ServerSlot>,
+    /// Count of live spawned child processes per `(canonical_root, server_name)`.
+    live_procs: HashMap<(PathBuf, String), usize>,
 }
 
 impl ManagerState {
@@ -44,6 +48,10 @@ impl ManagerState {
     fn is_paused(&self, root: &Path) -> bool {
         self.paused.get(root).copied().unwrap_or(0) > 0
     }
+
+    fn live_count(&self, key: &(PathBuf, String)) -> usize {
+        self.live_procs.get(key).copied().unwrap_or(0)
+    }
 }
 
 struct ManagerInner {
@@ -51,14 +59,83 @@ struct ManagerInner {
     hooks: ManagerHooks,
     resolver: Resolver,
     limits: Limits,
+    /// Start tasks that still exist. An aborted task can get as far as spawning its process
+    /// before it ends, so waiting for processes alone is not enough. Never locked together
+    /// with `state` by [`StartGuard`], which may drop while `state` is locked.
+    starting: Mutex<HashMap<(PathBuf, String), usize>>,
     notify_tx: watch::Sender<u64>,
     notify_rx: watch::Receiver<u64>,
 }
 
+/// Counts one start task until its future is dropped, also when it is aborted.
+struct StartGuard {
+    inner: Arc<ManagerInner>,
+    key: (PathBuf, String),
+}
+
+impl StartGuard {
+    fn new(inner: Arc<ManagerInner>, key: (PathBuf, String)) -> Self {
+        if let Ok(mut starting) = inner.starting.lock() {
+            *starting.entry(key.clone()).or_insert(0) += 1;
+        }
+        Self { inner, key }
+    }
+}
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        if let Ok(mut starting) = self.inner.starting.lock()
+            && let Some(count) = starting.get_mut(&self.key)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                starting.remove(&self.key);
+            }
+        }
+        self.inner.bump_notify();
+    }
+}
+
 impl ManagerInner {
+    fn has_start_task(&self, key: &(PathBuf, String)) -> bool {
+        self.starting
+            .lock()
+            .is_ok_and(|starting| starting.contains_key(key))
+    }
+
     fn bump_notify(&self) {
         let next = self.notify_tx.borrow().wrapping_add(1);
         let _ = self.notify_tx.send(next);
+    }
+
+    /// Returns `ManagerHooks` wrapped to track live child process counts for `key`.
+    fn tracked_hooks(self: &Arc<Self>, key: (PathBuf, String)) -> ManagerHooks {
+        let inner_spawn = Arc::clone(self);
+        let key_spawn = key.clone();
+        let inner_exit = Arc::clone(self);
+        let key_exit = key;
+        ManagerHooks {
+            on_spawn: Arc::new(move |pid| {
+                if let Ok(mut state) = inner_spawn.state.lock() {
+                    *state.live_procs.entry(key_spawn.clone()).or_insert(0) += 1;
+                }
+                inner_spawn.bump_notify();
+                (inner_spawn.hooks.on_spawn)(pid);
+            }),
+            on_exit: Arc::new(move |pid| {
+                (inner_exit.hooks.on_exit)(pid);
+                if let Ok(mut state) = inner_exit.state.lock()
+                    && let Some(count) = state.live_procs.get_mut(&key_exit)
+                {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        state.live_procs.remove(&key_exit);
+                    }
+                }
+                inner_exit.bump_notify();
+            }),
+            tools_changed: Arc::clone(&self.hooks.tools_changed),
+        }
     }
 }
 
@@ -100,10 +177,12 @@ impl McpManager {
                     next_gen: 0,
                     paused: HashMap::new(),
                     servers: HashMap::new(),
+                    live_procs: HashMap::new(),
                 }),
                 hooks,
                 resolver,
                 limits,
+                starting: Mutex::new(HashMap::new()),
                 notify_tx,
                 notify_rx,
             }),
@@ -120,6 +199,7 @@ impl McpManager {
     ) -> Vec<ServerStatus> {
         let canonical_root = canonicalize_root(root);
         let mut to_stop: Vec<Arc<McpClient>> = Vec::new();
+        let mut removed_keys_to_wait: Vec<(PathBuf, String)> = Vec::new();
         let mut to_spawn: Vec<(String, ServerSpec, u64, Option<Arc<McpClient>>)> = Vec::new();
 
         {
@@ -141,6 +221,7 @@ impl McpManager {
                     if let Some(client) = slot.client.take() {
                         to_stop.push(client);
                     }
+                    removed_keys_to_wait.push(key);
                 }
             }
 
@@ -153,7 +234,6 @@ impl McpManager {
 
                 let needs_start = match state.servers.get_mut(&key) {
                     Some(slot) if slot.spec != spec => {
-                        // Configuration changed: stop old instance and restart.
                         abort_slot_tasks(slot);
                         let old_client = slot.client.take();
                         slot.spec = spec.clone();
@@ -271,7 +351,6 @@ impl McpManager {
                 }
             }
 
-            // Spawn start tasks and record their handles.
             for (name, spec, generation, old_client) in to_spawn {
                 let key = (canonical_root.clone(), name);
                 let handle = spawn_start_task(
@@ -289,12 +368,13 @@ impl McpManager {
             }
         }
 
-        // Stop removed servers outside the lock.
         for client in to_stop {
             client.stop().await;
         }
+        if !removed_keys_to_wait.is_empty() {
+            self.wait_for_live_procs(&removed_keys_to_wait).await;
+        }
 
-        // Wait up to `wait` for all `Starting` servers in this workspace to settle.
         self.wait_while_starting(&canonical_root, wait).await;
         self.status(&canonical_root)
     }
@@ -339,7 +419,6 @@ impl McpManager {
 
         let result = client.call_tool(tool, args, timeout, cancel).await;
 
-        // Touch activity again upon completion.
         if let Ok(state) = self.inner.state.lock()
             && let Some(slot) = state.servers.get(&key)
             && slot.generation == generation
@@ -349,7 +428,6 @@ impl McpManager {
 
         match &result {
             Err(McpError::Timeout) if client.is_stdio() => {
-                // Hanging stdio server is stopped on timeout.
                 self.stop_slot_if_generation(&key, generation, Some("call timed out".to_string()))
                     .await;
             }
@@ -390,7 +468,7 @@ impl McpManager {
         let canonical_root = canonicalize_root(root);
         let key = (canonical_root.clone(), server.to_string());
 
-        let (spec, generation, old_client) = {
+        let generation = {
             let Ok(mut state) = self.inner.state.lock() else {
                 return Err(McpError::Stopped("manager lock poisoned".to_string()));
             };
@@ -417,14 +495,13 @@ impl McpManager {
             let handle = spawn_start_task(
                 Arc::clone(&self.inner),
                 key.clone(),
-                spec.clone(),
+                spec,
                 generation,
-                old_client.clone(),
+                old_client,
             );
             slot.start_task = Some(handle);
-            (spec, generation, old_client)
+            generation
         };
-        let _ = (spec, old_client);
 
         let wait = self.inner.limits.start_timeout + Duration::from_secs(2);
         let mut rx = self.inner.notify_rx.clone();
@@ -462,10 +539,12 @@ impl McpManager {
         }
     }
 
-    /// Stops all servers in `root` matching `which` and waits for them to exit.
+    /// Stops all servers in `root` matching `which` and waits until every affected
+    /// process (including any still in handshake) has exited.
     pub async fn stop_where(&self, root: &Path, which: impl Fn(&ServerSpec) -> bool) {
         let canonical_root = canonicalize_root(root);
         let mut to_stop = Vec::new();
+        let mut affected_keys = Vec::new();
         {
             let Ok(mut state) = self.inner.state.lock() else {
                 return;
@@ -485,6 +564,7 @@ impl McpManager {
                     if let Some(c) = slot.client.take() {
                         to_stop.push(c);
                     }
+                    affected_keys.push(key);
                 }
             }
         }
@@ -492,13 +572,15 @@ impl McpManager {
         for client in to_stop {
             client.stop().await;
         }
+        self.wait_for_live_procs(&affected_keys).await;
     }
 
-    /// Stops all `stdio` servers in `root` and prevents any new `stdio` server from starting
-    /// until the returned [`McpPause`] guard is dropped.
+    /// Stops all `stdio` servers in `root` (waiting until every process, including any
+    /// still in handshake, has exited) and blocks new `stdio` starts until [`McpPause`] drops.
     pub async fn pause(&self, root: &Path) -> McpPause {
         let canonical_root = canonicalize_root(root);
         let mut to_stop = Vec::new();
+        let mut affected_keys = Vec::new();
         {
             let Ok(mut state) = self.inner.state.lock() else {
                 return McpPause {
@@ -524,6 +606,7 @@ impl McpManager {
                     if let Some(c) = slot.client.take() {
                         to_stop.push(c);
                     }
+                    affected_keys.push(key);
                 }
             }
         }
@@ -531,23 +614,31 @@ impl McpManager {
         for client in to_stop {
             client.stop().await;
         }
+        self.wait_for_live_procs(&affected_keys).await;
         McpPause {
             inner: Arc::clone(&self.inner),
             canonical_root,
         }
     }
 
-    /// Stops every managed server across all workspaces and waits for exit.
+    /// Stops every managed server across all workspaces and waits until all processes exit.
     pub async fn shutdown(&self) {
         let mut to_stop = Vec::new();
+        let mut all_keys = Vec::new();
         {
             let Ok(mut state) = self.inner.state.lock() else {
                 return;
             };
-            for (_, mut slot) in state.servers.drain() {
+            for (key, mut slot) in state.servers.drain() {
                 abort_slot_tasks(&mut slot);
                 if let Some(c) = slot.client.take() {
                     to_stop.push(c);
+                }
+                all_keys.push(key);
+            }
+            for key in state.live_procs.keys() {
+                if !all_keys.contains(key) {
+                    all_keys.push(key.clone());
                 }
             }
         }
@@ -555,6 +646,33 @@ impl McpManager {
         for client in to_stop {
             client.stop().await;
         }
+        self.wait_for_live_procs(&all_keys).await;
+    }
+
+    async fn wait_for_live_procs(&self, keys: &[(PathBuf, String)]) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut rx = self.inner.notify_rx.clone();
+        let _ = tokio::time::timeout(LIVE_PROC_WAIT_TIMEOUT, async {
+            loop {
+                // Start tasks first: one that ends has already counted its process.
+                let any_starting = keys.iter().any(|k| self.inner.has_start_task(k));
+                let any_live = {
+                    let Ok(state) = self.inner.state.lock() else {
+                        return;
+                    };
+                    keys.iter().any(|k| state.live_count(k) > 0)
+                };
+                if !any_starting && !any_live {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await;
     }
 
     async fn wait_while_starting(&self, canonical_root: &Path, wait: Duration) {
@@ -617,42 +735,56 @@ fn spawn_start_task(
     generation: u64,
     old_client: Option<Arc<McpClient>>,
 ) -> JoinHandle<()> {
+    let guard = StartGuard::new(Arc::clone(&inner), key.clone());
     tokio::spawn(async move {
+        let _guard = guard;
         if let Some(old) = old_client {
             old.stop().await;
         }
 
+        let tracked_hooks = inner.tracked_hooks(key.clone());
         let connect_result =
-            McpClient::connect(&spec, &inner.resolver, &inner.hooks, &inner.limits).await;
+            McpClient::connect(&spec, &inner.resolver, &tracked_hooks, &inner.limits).await;
 
-        let mut stale_client: Option<Arc<McpClient>> = None;
-        let mut notify_tools_changed: Option<String> = None;
+        match connect_result {
+            Ok((client, tools)) => {
+                let client = Arc::new(client);
 
-        {
-            let Ok(mut state) = inner.state.lock() else {
-                if let Ok((c, _)) = connect_result {
-                    c.stop().await;
-                }
-                return;
-            };
-
-            let is_current = state
-                .servers
-                .get(&key)
-                .is_some_and(|s| s.generation == generation);
-
-            if !is_current {
-                if let Ok((c, _)) = connect_result {
-                    stale_client = Some(Arc::new(c));
-                }
-            } else if let Some(slot) = state.servers.get_mut(&key) {
-                match connect_result {
-                    Ok((client, tools)) => {
-                        let client = Arc::new(client);
-                        let changed = slot.last_tools.as_ref().is_some_and(|prev| *prev != tools);
-                        if changed {
-                            notify_tools_changed = Some(key.1.clone());
+                // Phase 1: check generation and whether tools changed (including a new slot
+                // with no earlier list) BEFORE becoming Ready.
+                let should_notify = {
+                    let Ok(state) = inner.state.lock() else {
+                        client.stop().await;
+                        return;
+                    };
+                    match state.servers.get(&key) {
+                        Some(slot) if slot.generation == generation => {
+                            Some(slot.last_tools.as_ref() != Some(&tools))
                         }
+                        _ => None,
+                    }
+                };
+
+                let Some(notify_changed) = should_notify else {
+                    client.stop().await;
+                    return;
+                };
+
+                // Run `tools_changed` WITHOUT holding the lock and BEFORE setting `Ready`.
+                if notify_changed {
+                    (inner.hooks.tools_changed)(&key.1);
+                }
+
+                // Phase 2: re-check generation and transition to Ready.
+                let mut stale = false;
+                {
+                    let Ok(mut state) = inner.state.lock() else {
+                        client.stop().await;
+                        return;
+                    };
+                    if let Some(slot) = state.servers.get_mut(&key)
+                        && slot.generation == generation
+                    {
                         slot.last_tools = Some(tools.clone());
                         slot.tools = tools;
                         slot.client = Some(Arc::clone(&client));
@@ -668,24 +800,28 @@ fn spawn_start_task(
                             inner.limits.idle_timeout,
                         );
                         slot.idle_task = Some(idle_handle);
-                    }
-                    Err(err) => {
-                        slot.state = McpServerState::Failed;
-                        slot.consecutive_failures = slot.consecutive_failures.saturating_add(1);
-                        slot.detail = Some(err.to_string());
-                        slot.client = None;
+                    } else {
+                        stale = true;
                     }
                 }
+
+                inner.bump_notify();
+                if stale {
+                    client.stop().await;
+                }
             }
-        }
-
-        inner.bump_notify();
-
-        if let Some(c) = stale_client {
-            c.stop().await;
-        }
-        if let Some(server_name) = notify_tools_changed {
-            (inner.hooks.tools_changed)(&server_name);
+            Err(err) => {
+                if let Ok(mut state) = inner.state.lock()
+                    && let Some(slot) = state.servers.get_mut(&key)
+                    && slot.generation == generation
+                {
+                    slot.state = McpServerState::Failed;
+                    slot.consecutive_failures = slot.consecutive_failures.saturating_add(1);
+                    slot.detail = Some(err.to_string());
+                    slot.client = None;
+                }
+                inner.bump_notify();
+            }
         }
     })
 }
@@ -717,7 +853,6 @@ fn spawn_idle_watcher(
                 let Ok(mut state) = inner.state.lock() else {
                     return;
                 };
-                // Re-check activity under lock.
                 let latest = last_activity
                     .lock()
                     .map(|g| *g)

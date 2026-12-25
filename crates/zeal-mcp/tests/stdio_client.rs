@@ -550,3 +550,237 @@ fn environment_is_scrubbed() {
         );
     }
 }
+
+#[tokio::test]
+async fn stateless_meta_sent_only_to_stateless_servers() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("logs");
+    let mgr = McpManager::new(ManagerHooks::default(), empty_resolver(), test_limits());
+
+    let legacy_log = log_dir.path().join("legacy_meta.jsonl");
+    let spec = stdio_spec("legacy", "legacy", &legacy_log, ws.path());
+    let statuses = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.ensure(ws.path(), vec![spec], Duration::from_secs(8)),
+    )
+    .await
+    .expect("ensure");
+    assert_eq!(statuses[0].state, McpServerState::Ready);
+
+    let cancel = CancellationToken::new();
+    mgr.call(ws.path(), "legacy", "echo", json!({"text": "x"}), &cancel)
+        .await
+        .expect("call ok");
+
+    let entries = fake_mcp::read_log(&legacy_log);
+    for entry in entries.iter().filter(|e| e["event"] == "message") {
+        let method = entry["method"].as_str().unwrap_or("");
+        if matches!(method, "initialize" | "tools/list" | "tools/call") {
+            assert!(
+                entry.pointer("/params/_meta").is_none(),
+                "legacy {method} must not include _meta: {entry}"
+            );
+        }
+    }
+
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn discover_supported_versions_and_32022_negotiation() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("logs");
+    let mgr = McpManager::new(ManagerHooks::default(), empty_resolver(), test_limits());
+
+    // 1. server/discover returns supportedVersions with only legacy -> falls back to initialize.
+    for scenario in ["discover_legacy_only", "error_32022_legacy"] {
+        let log = log_dir.path().join(format!("{scenario}.jsonl"));
+        let spec = stdio_spec(scenario, scenario, &log, ws.path());
+        let statuses = tokio::time::timeout(
+            Duration::from_secs(10),
+            mgr.ensure(ws.path(), vec![spec], Duration::from_secs(8)),
+        )
+        .await
+        .expect("ensure");
+        assert_eq!(
+            statuses[0].state,
+            McpServerState::Ready,
+            "{scenario} failed: {:?}",
+            statuses[0].detail
+        );
+    }
+
+    // 2. server/discover or -32022 returns unsupported version only -> start error naming version.
+    for scenario in ["discover_unsupported", "error_32022_unsupported"] {
+        let log = log_dir.path().join(format!("{scenario}.jsonl"));
+        let spec = stdio_spec(scenario, scenario, &log, ws.path());
+        let statuses = tokio::time::timeout(
+            Duration::from_secs(10),
+            mgr.ensure(ws.path(), vec![spec], Duration::from_secs(8)),
+        )
+        .await
+        .expect("ensure");
+        assert_eq!(statuses[0].state, McpServerState::Failed);
+        let detail = statuses[0].detail.as_deref().unwrap_or("");
+        assert!(
+            detail.contains("2099-01-01"),
+            "{scenario} error should name supported versions: {detail}"
+        );
+    }
+
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn non_complete_result_type_is_rejected_for_list_and_call() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("logs");
+    let mgr = McpManager::new(ManagerHooks::default(), empty_resolver(), test_limits());
+
+    // tools/list returning resultType: "pending" fails startup.
+    let list_log = log_dir.path().join("list_pending.jsonl");
+    let list_spec = stdio_spec("list-pend", "list_non_complete", &list_log, ws.path());
+    let statuses = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.ensure(ws.path(), vec![list_spec], Duration::from_secs(8)),
+    )
+    .await
+    .expect("ensure");
+    assert_eq!(statuses[0].state, McpServerState::Failed);
+
+    // tools/call returning resultType: "pending" returns McpError::Rejected.
+    let call_log = log_dir.path().join("call_pending.jsonl");
+    let call_spec = stdio_spec("asks", "asks_user", &call_log, ws.path());
+    let statuses = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.ensure(ws.path(), vec![call_spec], Duration::from_secs(8)),
+    )
+    .await
+    .expect("ensure");
+    assert_eq!(statuses[0].state, McpServerState::Ready);
+
+    let cancel = CancellationToken::new();
+    let err = mgr
+        .call(
+            ws.path(),
+            "asks",
+            "echo",
+            json!({"result_type": "pending"}),
+            &cancel,
+        )
+        .await
+        .expect_err("non-complete resultType must be rejected");
+    assert!(
+        matches!(err, McpError::Rejected(_)),
+        "expected Rejected, got {err:?}"
+    );
+
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn stderr_tail_drops_partial_first_line_and_keeps_end() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("logs");
+    let secret_val = "split-boundary-secret-value-99999";
+    let resolver: Resolver = Arc::new(move |_| Ok(secret_val.to_string()));
+    let mgr = McpManager::new(ManagerHooks::default(), resolver, test_limits());
+
+    let log = log_dir.path().join("long_stderr.jsonl");
+    let spec = ServerSpec {
+        name: "long-err".to_string(),
+        config: McpServerConfig {
+            command: fake_mcp::command("fail_long_stderr", &log),
+            env_from: BTreeMap::from([(
+                "MY_SECRET".to_string(),
+                ValueRef::Secret("s".to_string()),
+            )]),
+            ..Default::default()
+        },
+        origin: Origin::Global,
+        workspace_root: ws.path().to_path_buf(),
+        cwd: ws.path().to_path_buf(),
+    };
+
+    let statuses = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.ensure(ws.path(), vec![spec], Duration::from_secs(8)),
+    )
+    .await
+    .expect("ensure");
+    assert_eq!(statuses[0].state, McpServerState::Failed);
+    let detail = statuses[0].detail.as_deref().unwrap_or("");
+    assert!(
+        detail.contains("FINAL_ROOT_CAUSE_LINE"),
+        "stderr detail should keep the end: {detail}"
+    );
+    assert!(
+        !detail.contains("99999") && !detail.contains("split-boundary"),
+        "stderr detail leaked secret fragment: {detail}"
+    );
+
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn plain_sensitive_env_values_are_scrubbed() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("logs");
+    let mgr = McpManager::new(ManagerHooks::default(), empty_resolver(), test_limits());
+    let plain_secret = "plain-env-token-value-777777";
+
+    let log = log_dir.path().join("plain_sec.jsonl");
+    let spec = ServerSpec {
+        name: "plain-sec".to_string(),
+        config: McpServerConfig {
+            command: fake_mcp::command("echo_plain_secret", &log),
+            env: BTreeMap::from([("API_TOKEN".to_string(), plain_secret.to_string())]),
+            ..Default::default()
+        },
+        origin: Origin::Global,
+        workspace_root: ws.path().to_path_buf(),
+        cwd: ws.path().to_path_buf(),
+    };
+
+    let statuses = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.ensure(ws.path(), vec![spec], Duration::from_secs(8)),
+    )
+    .await
+    .expect("ensure");
+    assert_eq!(statuses[0].state, McpServerState::Ready);
+
+    let cancel = CancellationToken::new();
+    let res = mgr
+        .call(ws.path(), "plain-sec", "return_secret", json!({}), &cancel)
+        .await
+        .expect("call ok");
+    assert!(
+        !res.text.contains(plain_secret),
+        "plain sensitive env value leaked: {}",
+        res.text
+    );
+
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn tool_whose_name_changes_on_cleaning_is_dropped() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("logs");
+    let mgr = McpManager::new(ManagerHooks::default(), empty_resolver(), test_limits());
+
+    let log = log_dir.path().join("dirty_name.jsonl");
+    let spec = stdio_spec("dirty", "dirty_tool_name", &log, ws.path());
+    let statuses = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.ensure(ws.path(), vec![spec], Duration::from_secs(8)),
+    )
+    .await
+    .expect("ensure");
+    assert_eq!(statuses[0].state, McpServerState::Ready);
+    let names: Vec<&str> = statuses[0].tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, vec!["good_tool"]);
+
+    mgr.shutdown().await;
+}

@@ -9,6 +9,15 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+const SENSITIVE_KEY_SUBSTRINGS: &[&str] = &["token", "key", "secret", "password", "auth", "cookie"];
+
+fn is_sensitive_key(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    SENSITIVE_KEY_SUBSTRINGS
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
 /// Active MCP server connection (either stdio child process or Streamable HTTP endpoint).
 pub enum McpClient {
     Stdio(StdioClient),
@@ -28,6 +37,18 @@ impl McpClient {
         let mut resolved_env = BTreeMap::new();
         let mut resolved_headers = BTreeMap::new();
         let mut resolved_bearer: Option<String> = None;
+
+        // Also treat plain env and headers values with sensitive key names as secrets.
+        for (k, v) in &spec.config.env {
+            if is_sensitive_key(k) {
+                resolved_secrets.push(v.clone());
+            }
+        }
+        for (k, v) in &spec.config.headers {
+            if is_sensitive_key(k) {
+                resolved_secrets.push(v.clone());
+            }
+        }
 
         for (k, vref) in &spec.config.env_from {
             let val = resolver(vref)

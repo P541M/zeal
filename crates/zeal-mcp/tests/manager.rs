@@ -428,27 +428,45 @@ async fn different_tools_after_a_restart_are_reported() {
     let log_dir = TempDir::new().expect("logs");
     let changed = Arc::new(Mutex::new(Vec::<String>::new()));
     let changed_clone = Arc::clone(&changed);
+    let ready_seen_in_cb = Arc::new(Mutex::new(Vec::<McpServerState>::new()));
+    let ready_seen_clone = Arc::clone(&ready_seen_in_cb);
+    let mgr_slot: Arc<Mutex<Option<McpManager>>> = Arc::new(Mutex::new(None));
+    let mgr_slot_cb = Arc::clone(&mgr_slot);
+    let ws_path_cb = ws.path().to_path_buf();
+
     let hooks = ManagerHooks {
         on_spawn: Arc::new(|_| {}),
         on_exit: Arc::new(|_| {}),
         tools_changed: Arc::new(move |name| {
             changed_clone.lock().expect("lock").push(name.to_string());
+            if let Some(m) = mgr_slot_cb.lock().expect("lock").as_ref() {
+                // Calling status() inside tools_changed also proves no lock is held.
+                if let Some(st) = m.status(&ws_path_cb).into_iter().find(|s| s.name == name) {
+                    ready_seen_clone.lock().expect("lock").push(st.state);
+                }
+            }
         }),
     };
     let mgr = McpManager::new(hooks, empty_resolver(), test_limits());
+    *mgr_slot.lock().expect("lock") = Some(mgr.clone());
 
     let log = log_dir.path().join("changed.jsonl");
     let spec = stdio_spec("morph", fake_mcp::command("changed_tools", &log), ws.path());
 
     let st1 = tokio::time::timeout(
         Duration::from_secs(10),
-        mgr.ensure(ws.path(), vec![spec], Duration::from_secs(8)),
+        mgr.ensure(ws.path(), vec![spec.clone()], Duration::from_secs(8)),
     )
     .await
     .expect("ensure1");
     assert_eq!(st1[0].state, McpServerState::Ready);
     assert_eq!(st1[0].tools[0].name, "alpha");
-    assert!(changed.lock().expect("lock").is_empty());
+    // New slot reports tools_changed before becoming Ready.
+    assert_eq!(*changed.lock().expect("lock"), vec!["morph".to_string()]);
+    assert_eq!(
+        *ready_seen_in_cb.lock().expect("lock"),
+        vec![McpServerState::Starting]
+    );
 
     tokio::time::timeout(Duration::from_secs(10), mgr.restart(ws.path(), "morph"))
         .await
@@ -457,7 +475,195 @@ async fn different_tools_after_a_restart_are_reported() {
 
     let st2 = mgr.status(ws.path());
     assert_eq!(st2[0].tools[0].name, "beta");
-    assert_eq!(*changed.lock().expect("lock"), vec!["morph".to_string()]);
+    assert_eq!(
+        *changed.lock().expect("lock"),
+        vec!["morph".to_string(), "morph".to_string()]
+    );
+    assert_eq!(
+        *ready_seen_in_cb.lock().expect("lock"),
+        vec![McpServerState::Starting, McpServerState::Starting]
+    );
+
+    // Removing and re-adding the server (new slot) also reports tools_changed.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.ensure(ws.path(), vec![], Duration::from_secs(5)),
+    )
+    .await
+    .expect("remove");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.ensure(ws.path(), vec![spec], Duration::from_secs(8)),
+    )
+    .await
+    .expect("re-add");
+    assert_eq!(changed.lock().expect("lock").len(), 3);
+
+    mgr.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pause_waits_for_a_start_that_has_no_process_yet() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("logs");
+    let running = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let (up, down) = (Arc::clone(&running), Arc::clone(&running));
+    let hooks = ManagerHooks {
+        on_spawn: Arc::new(move |_| {
+            up.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }),
+        on_exit: Arc::new(move |_| {
+            down.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }),
+        tools_changed: Arc::new(|_| {}),
+    };
+
+    // The resolver runs just before the process is spawned; hold the start there.
+    let (reached_tx, mut reached_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let resolver: Resolver = Arc::new(move |_| {
+        let _ = reached_tx.send(());
+        let _ = release_rx
+            .lock()
+            .expect("lock")
+            .recv_timeout(Duration::from_secs(10));
+        Ok("resolved-value".to_string())
+    });
+    let mgr = McpManager::new(hooks, resolver, test_limits());
+
+    let log = log_dir.path().join("early.jsonl");
+    let mut spec = stdio_spec(
+        "early",
+        fake_mcp::command_with_args("modern", &log, &[]),
+        ws.path(),
+    );
+    spec.config.env_from.insert(
+        "EARLY_VALUE".to_string(),
+        zeal_mcp::ValueRef::Env("EARLY_VALUE".to_string()),
+    );
+    mgr.ensure(ws.path(), vec![spec], Duration::ZERO).await;
+    tokio::time::timeout(Duration::from_secs(5), reached_rx.recv())
+        .await
+        .expect("start reached the resolver")
+        .expect("resolver signal");
+
+    let mut pause = Box::pin(mgr.pause(ws.path()));
+    assert!(
+        tokio::time::timeout(Duration::ZERO, &mut pause)
+            .await
+            .is_err(),
+        "pause returned while a start could still spawn a process"
+    );
+    release_tx.send(()).expect("release");
+    let guard = tokio::time::timeout(Duration::from_secs(8), pause)
+        .await
+        .expect("pause timeout");
+    assert_eq!(running.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    drop(guard);
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn pause_during_hanging_handshake_waits_for_on_exit() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("logs");
+    let (spawn_tx, mut spawn_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+    let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let exited_cb = Arc::clone(&exited);
+
+    let hooks = ManagerHooks {
+        on_spawn: Arc::new(move |pid| {
+            let _ = spawn_tx.send(pid);
+        }),
+        on_exit: Arc::new(move |_| {
+            exited_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+        }),
+        tools_changed: Arc::new(|_| {}),
+    };
+    let mgr = McpManager::new(hooks, empty_resolver(), test_limits());
+
+    let log = log_dir.path().join("hang_hs.jsonl");
+    let gate = log_dir.path().join("never_created.gate");
+    let spec = stdio_spec(
+        "slow-hs",
+        fake_mcp::command_with_args("modern", &log, &[("gate", gate.display().to_string())]),
+        ws.path(),
+    );
+
+    // Start in background; wait briefly so it is Starting.
+    let statuses = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.ensure(ws.path(), vec![spec], Duration::from_millis(100)),
+    )
+    .await
+    .expect("ensure");
+    assert_eq!(statuses[0].state, McpServerState::Starting);
+
+    // Wait until process has actually spawned.
+    tokio::time::timeout(Duration::from_secs(5), spawn_rx.recv())
+        .await
+        .expect("spawn timeout")
+        .expect("pid");
+
+    // pause() must wait for on_exit BEFORE returning.
+    let pause = tokio::time::timeout(Duration::from_secs(8), mgr.pause(ws.path()))
+        .await
+        .expect("pause timeout");
+    assert!(
+        exited.load(std::sync::atomic::Ordering::SeqCst),
+        "pause returned before on_exit fired for in-flight handshake process"
+    );
+
+    drop(pause);
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn process_tree_ends_after_graceful_exit_before_on_exit() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("logs");
+    let log = log_dir.path().join("child_graceful.jsonl");
+    let log_cb = log.clone();
+    let grandchild_alive_at_exit = Arc::new(Mutex::new(None::<bool>));
+    let alive_cb = Arc::clone(&grandchild_alive_at_exit);
+
+    let hooks = ManagerHooks {
+        on_spawn: Arc::new(|_| {}),
+        on_exit: Arc::new(move |_| {
+            let entries = fake_mcp::read_log(&log_cb);
+            if let Some(child_pid) = entries
+                .iter()
+                .find(|e| e["event"] == "child")
+                .and_then(|e| e["pid"].as_u64())
+            {
+                *alive_cb.lock().expect("lock") = Some(is_process_alive(child_pid as u32));
+            }
+        }),
+        tools_changed: Arc::new(|_| {}),
+    };
+    let mgr = McpManager::new(hooks, empty_resolver(), test_limits());
+
+    let spec = stdio_spec("tree-g", fake_mcp::command("child", &log), ws.path());
+    let statuses = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.ensure(ws.path(), vec![spec], Duration::from_secs(8)),
+    )
+    .await
+    .expect("ensure");
+    assert_eq!(statuses[0].state, McpServerState::Ready);
+
+    // Stop causes graceful stdin EOF exit of fake_mcp; grandchild must already be dead when on_exit runs.
+    tokio::time::timeout(Duration::from_secs(5), mgr.stop_where(ws.path(), |_| true))
+        .await
+        .expect("stop_where");
+
+    assert_eq!(
+        *grandchild_alive_at_exit.lock().expect("lock"),
+        Some(false),
+        "grandchild was still alive when on_exit fired after graceful exit"
+    );
 
     mgr.shutdown().await;
 }

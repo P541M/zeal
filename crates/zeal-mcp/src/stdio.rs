@@ -2,14 +2,17 @@
 
 use crate::clean::Cleaner;
 use crate::rpc::{
-    ERR_METHOD_NOT_FOUND, IncomingMessage, LineRead, PROTOCOL_LEGACY, PROTOCOL_STATELESS, RpcError,
-    RpcId, build_error_response, build_notification, build_request, build_result_response,
-    extract_id_from_prefix, is_unsupported_version_error, parse_message, parse_tool_result,
-    parse_tools_page, read_bounded_line,
+    ERR_METHOD_NOT_FOUND, ERR_UNSUPPORTED_VERSION, IncomingMessage, LineRead, PROTOCOL_LEGACY,
+    RpcError, RpcId, VersionDecision, build_error_response, build_notification, build_request,
+    build_result_response, decide_version, extract_discover_versions,
+    extract_error_supported_versions, extract_id_from_prefix, format_unsupported_versions,
+    parse_message, parse_tool_result, parse_tools_page, read_bounded_line, stateless_meta,
+    with_stateless_meta,
 };
 use crate::{Limits, ManagerHooks, McpError, ServerSpec, ToolInfo, ToolResult};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -35,7 +38,7 @@ const PROVIDER_KEY_VARS: &[&str] = &[
 
 const SENSITIVE_SUBSTRINGS: &[&str] = &["TOKEN", "SECRET", "PASSWORD", "_KEY"];
 
-/// Builds the scrubbed child environment for an MCP stdio server.
+/// Builds the scrubbed child environment for an MCP stdio server from UTF-8 pairs.
 ///
 /// Removes `ZEAL_*`, provider API keys, and any variable whose name contains
 /// `TOKEN`, `SECRET`, `PASSWORD`, or `_KEY`, then applies explicitly configured
@@ -60,6 +63,34 @@ pub fn build_child_env(
     env
 }
 
+/// Builds the scrubbed child environment directly from `OsString` pairs (such as
+/// `std::env::vars_os()`), never panicking on non-Unicode environment variables.
+#[must_use]
+pub(crate) fn build_child_env_os<I>(
+    base_env: I,
+    plain_env: &BTreeMap<String, String>,
+    resolved_env: &BTreeMap<String, String>,
+) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    let mut env: Vec<(OsString, OsString)> = base_env
+        .into_iter()
+        .filter(|(k, _)| {
+            let lossy = k.to_string_lossy();
+            !lossy.to_ascii_uppercase().starts_with("ZEAL_") && !is_sensitive_env_name(&lossy)
+        })
+        .collect();
+
+    for (k, v) in plain_env {
+        set_env_var_os(&mut env, k, v);
+    }
+    for (k, v) in resolved_env {
+        set_env_var_os(&mut env, k, v);
+    }
+    env
+}
+
 fn is_sensitive_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     if PROVIDER_KEY_VARS.contains(&upper.as_str()) {
@@ -78,6 +109,45 @@ fn set_env_var(env: &mut Vec<(String, String)>, key: &str, value: &str) {
     env.push((key.to_string(), value.to_string()));
 }
 
+fn set_env_var_os(env: &mut Vec<(OsString, OsString)>, key: &str, value: &str) {
+    #[cfg(windows)]
+    env.retain(|(k, _)| !k.to_string_lossy().eq_ignore_ascii_case(key));
+    #[cfg(not(windows))]
+    env.retain(|(k, _)| k.as_os_str() != std::ffi::OsStr::new(key));
+    env.push((OsString::from(key), OsString::from(value)));
+}
+
+#[derive(Default)]
+struct StderrBuffer {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl StderrBuffer {
+    fn push(&mut self, chunk: &[u8]) {
+        self.bytes.extend_from_slice(chunk);
+        if self.bytes.len() > STDERR_TAIL_BYTES {
+            let excess = self.bytes.len() - STDERR_TAIL_BYTES;
+            self.bytes.drain(..excess);
+            self.truncated = true;
+        }
+    }
+
+    /// Returns the buffered stderr text, dropping the first (partial) line if the
+    /// buffer was truncated so half a secret cannot survive at the boundary.
+    fn complete_tail_text(&self) -> String {
+        let slice = if self.truncated {
+            match self.bytes.iter().position(|&b| b == b'\n') {
+                Some(pos) => &self.bytes[pos + 1..],
+                None => &[],
+            }
+        } else {
+            &self.bytes[..]
+        };
+        String::from_utf8_lossy(slice).into_owned()
+    }
+}
+
 enum RpcResponseError {
     Rpc(RpcError),
     Transport(McpError),
@@ -88,11 +158,12 @@ type PendingMap = HashMap<RpcId, oneshot::Sender<Result<Value, RpcResponseError>
 /// Active stdio MCP server connection and process supervisor.
 pub struct StdioClient {
     next_id: AtomicI64,
+    is_stateless: AtomicBool,
     pending: Arc<Mutex<PendingMap>>,
     tx: mpsc::UnboundedSender<Value>,
     closed: Arc<AtomicBool>,
     cleaner: Cleaner,
-    stderr_tail: Arc<Mutex<Vec<u8>>>,
+    stderr_tail: Arc<Mutex<StderrBuffer>>,
     stop_tx: mpsc::Sender<()>,
     stopped_rx: watch::Receiver<bool>,
     reader_task: JoinHandle<()>,
@@ -117,10 +188,9 @@ impl StdioClient {
         let resolved = resolve_outside_workspace(Path::new(program), &spec.workspace_root)
             .map_err(|e| McpError::Start(cleaner.clean_detail(&e.to_string())))?;
 
-        let mut env_vars =
-            build_child_env(std::env::vars().collect(), &spec.config.env, resolved_env);
+        let mut env_vars = build_child_env_os(std::env::vars_os(), &spec.config.env, resolved_env);
         #[cfg(windows)]
-        set_env_var(&mut env_vars, "NoDefaultCurrentDirectoryInExePath", "1");
+        set_env_var_os(&mut env_vars, "NoDefaultCurrentDirectoryInExePath", "1");
 
         let mut cmd = Command::new(&resolved);
         cmd.args(&spec.config.command[1..]);
@@ -157,7 +227,7 @@ impl StdioClient {
         let (stopped_tx, stopped_rx) = watch::channel(false);
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
-        let stderr_tail = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let stderr_tail = Arc::new(Mutex::new(StderrBuffer::default()));
 
         let stderr_task = stderr.map(|mut err_pipe| {
             let tail = Arc::clone(&stderr_tail);
@@ -168,11 +238,7 @@ impl StdioClient {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             if let Ok(mut guard) = tail.lock() {
-                                guard.extend_from_slice(&buf[..n]);
-                                if guard.len() > STDERR_TAIL_BYTES {
-                                    let excess = guard.len() - STDERR_TAIL_BYTES;
-                                    guard.drain(..excess);
-                                }
+                                guard.push(&buf[..n]);
                             }
                         }
                     }
@@ -310,20 +376,20 @@ impl StdioClient {
         let supervisor_task = tokio::spawn(async move {
             tokio::select! {
                 _ = stop_rx.recv() => {
-                    // Graceful wait before hard tree kill.
                     let exited = tokio::time::timeout(shutdown_timeout, child.wait()).await;
+                    // Always kill the process tree (even after graceful root exit) BEFORE on_exit
+                    // so no grandchild can outlive the exit notification.
+                    child.kill_tree();
                     if exited.is_err() {
-                        child.kill_tree();
                         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                     }
                 }
                 _ = child.wait() => {
-                    // Ensure any lingering grandchildren are also cleaned up.
                     child.kill_tree();
                 }
             }
             if let Some(t) = stderr_task {
-                t.abort();
+                let _ = tokio::time::timeout(Duration::from_millis(100), t).await;
             }
             sup_closed.store(true, Ordering::SeqCst);
             (on_exit)(pid);
@@ -332,6 +398,7 @@ impl StdioClient {
 
         let client = Self {
             next_id: AtomicI64::new(1),
+            is_stateless: AtomicBool::new(false),
             pending,
             tx,
             closed,
@@ -361,7 +428,7 @@ impl StdioClient {
         self.closed.load(Ordering::SeqCst)
     }
 
-    /// Returns a cleaned snippet of recent stderr output.
+    /// Returns a cleaned tail snippet of recent stderr output.
     #[must_use]
     pub fn stderr_snippet(&self) -> String {
         read_cleaned_stderr(&self.stderr_tail, &self.cleaner)
@@ -369,7 +436,6 @@ impl StdioClient {
 
     /// Stops the server process tree and waits for `on_exit` to finish.
     pub async fn stop(&self) {
-        // Close stdin first so well-behaved servers exit gracefully on EOF.
         self.writer_task.abort();
         let _ = self.stop_tx.try_send(());
         let mut rx = self.stopped_rx.clone();
@@ -389,13 +455,15 @@ impl StdioClient {
             return Err(McpError::Stopped("server is not running".to_string()));
         }
 
-        let (req_id, rx) = self.send_request(
-            "tools/call",
-            json!({
-                "name": tool,
-                "arguments": args,
-            }),
-        )?;
+        let mut params = json!({
+            "name": tool,
+            "arguments": args,
+        });
+        if self.is_stateless.load(Ordering::SeqCst) {
+            params = with_stateless_meta(params);
+        }
+
+        let (req_id, rx) = self.send_request("tools/call", params)?;
 
         tokio::select! {
             biased;
@@ -441,18 +509,19 @@ impl StdioClient {
         probe_timeout: Duration,
         deadline: Instant,
     ) -> Result<(), McpError> {
-        let (probe_id, mut probe_rx) = self.send_request(
-            "server/discover",
-            json!({ "protocolVersion": PROTOCOL_STATELESS }),
-        )?;
+        // `server/discover` has ONLY `_meta` in `params`.
+        let (probe_id, mut probe_rx) =
+            self.send_request("server/discover", json!({ "_meta": stateless_meta() }))?;
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         let first_wait = probe_timeout.min(remaining);
 
         match tokio::time::timeout(first_wait, &mut probe_rx).await {
-            Ok(Ok(Ok(_))) => return Ok(()),
-            Ok(Ok(Err(RpcResponseError::Rpc(err)))) if is_unsupported_version_error(&err) => {
-                return Ok(());
+            Ok(Ok(Ok(val))) => {
+                return self.handle_discover_result(&val, deadline).await;
+            }
+            Ok(Ok(Err(RpcResponseError::Rpc(err)))) if err.code == ERR_UNSUPPORTED_VERSION => {
+                return self.handle_32022_error(&err, deadline).await;
             }
             Ok(Ok(Err(RpcResponseError::Transport(err)))) => {
                 return Err(McpError::Start(err.to_string()));
@@ -461,8 +530,8 @@ impl StdioClient {
                 return Err(McpError::Start(self.start_closed_error()));
             }
             Ok(Ok(Err(RpcResponseError::Rpc(_)))) => {
-                // Probe returned a normal RPC error (e.g. -32601): fall back to legacy initialize.
-                return self.run_legacy_initialize(deadline).await;
+                self.is_stateless.store(false, Ordering::SeqCst);
+                return self.run_legacy_initialize(PROTOCOL_LEGACY, deadline).await;
             }
             Err(_) => {
                 // Probe timed out (silence): keep probe_rx open and send legacy initialize.
@@ -500,14 +569,13 @@ impl StdioClient {
                     res = tokio::time::timeout(rem, &mut probe_rx) => {
                         probe_open = false;
                         match res {
-                            Ok(Ok(Ok(_))) => {
-                                // Late probe succeeded -> modern stateless server!
+                            Ok(Ok(Ok(val))) => {
                                 self.remove_pending(&RpcId::Num(init_id));
-                                return Ok(());
+                                return self.handle_discover_result(&val, deadline).await;
                             }
-                            Ok(Ok(Err(RpcResponseError::Rpc(err)))) if is_unsupported_version_error(&err) => {
+                            Ok(Ok(Err(RpcResponseError::Rpc(err)))) if err.code == ERR_UNSUPPORTED_VERSION => {
                                 self.remove_pending(&RpcId::Num(init_id));
-                                return Ok(());
+                                return self.handle_32022_error(&err, deadline).await;
                             }
                             Ok(Ok(Err(RpcResponseError::Transport(err)))) => {
                                 self.remove_pending(&RpcId::Num(init_id));
@@ -517,9 +585,7 @@ impl StdioClient {
                                 self.remove_pending(&RpcId::Num(init_id));
                                 return Err(McpError::Start(self.start_closed_error()));
                             }
-                            Ok(Ok(Err(RpcResponseError::Rpc(_)))) => {
-                                // Probe rejected; keep waiting for initialize.
-                            }
+                            Ok(Ok(Err(RpcResponseError::Rpc(_)))) => {}
                             Err(_) => {
                                 self.remove_pending(&RpcId::Num(probe_id));
                                 self.remove_pending(&RpcId::Num(init_id));
@@ -532,6 +598,7 @@ impl StdioClient {
                         match res {
                             Ok(Ok(Ok(_))) => {
                                 self.remove_pending(&RpcId::Num(probe_id));
+                                self.is_stateless.store(false, Ordering::SeqCst);
                                 let _ = self.tx.send(build_notification("notifications/initialized", None));
                                 return Ok(());
                             }
@@ -544,7 +611,6 @@ impl StdioClient {
                                 return Err(McpError::Start(self.start_closed_error()));
                             }
                             Ok(Ok(Err(RpcResponseError::Rpc(err)))) => {
-                                // Save error, but keep waiting briefly in case late probe arrives.
                                 saved_init_err = Some(self.cleaner.clean_detail(&err.message));
                             }
                             Err(_) => {
@@ -556,14 +622,13 @@ impl StdioClient {
                     }
                 }
             } else if probe_open {
-                // initialize already errored; give a short grace window for a late probe reply.
                 let grace = rem.min(Duration::from_millis(500));
                 match tokio::time::timeout(grace, &mut probe_rx).await {
-                    Ok(Ok(Ok(_))) => return Ok(()),
+                    Ok(Ok(Ok(val))) => return self.handle_discover_result(&val, deadline).await,
                     Ok(Ok(Err(RpcResponseError::Rpc(err))))
-                        if is_unsupported_version_error(&err) =>
+                        if err.code == ERR_UNSUPPORTED_VERSION =>
                     {
-                        return Ok(());
+                        return self.handle_32022_error(&err, deadline).await;
                     }
                     _ => {
                         self.remove_pending(&RpcId::Num(probe_id));
@@ -574,9 +639,9 @@ impl StdioClient {
                     }
                 }
             } else {
-                // probe already rejected; wait for initialize.
                 match tokio::time::timeout(rem, &mut init_rx).await {
                     Ok(Ok(Ok(_))) => {
+                        self.is_stateless.store(false, Ordering::SeqCst);
                         let _ = self
                             .tx
                             .send(build_notification("notifications/initialized", None));
@@ -602,11 +667,49 @@ impl StdioClient {
         Err(McpError::Start("MCP server handshake failed".to_string()))
     }
 
-    async fn run_legacy_initialize(&self, deadline: Instant) -> Result<(), McpError> {
+    async fn handle_discover_result(&self, val: &Value, deadline: Instant) -> Result<(), McpError> {
+        let supported = extract_discover_versions(val);
+        match decide_version(supported.as_deref()) {
+            VersionDecision::Stateless => {
+                self.is_stateless.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            VersionDecision::Legacy(ver) => {
+                self.is_stateless.store(false, Ordering::SeqCst);
+                self.run_legacy_initialize(&ver, deadline).await
+            }
+            VersionDecision::Unsupported(versions) => {
+                Err(format_unsupported_versions(&versions, &self.cleaner))
+            }
+        }
+    }
+
+    async fn handle_32022_error(&self, err: &RpcError, deadline: Instant) -> Result<(), McpError> {
+        let supported = extract_error_supported_versions(err);
+        match decide_version(Some(&supported)) {
+            VersionDecision::Stateless => {
+                self.is_stateless.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            VersionDecision::Legacy(ver) => {
+                self.is_stateless.store(false, Ordering::SeqCst);
+                self.run_legacy_initialize(&ver, deadline).await
+            }
+            VersionDecision::Unsupported(versions) => {
+                Err(format_unsupported_versions(&versions, &self.cleaner))
+            }
+        }
+    }
+
+    async fn run_legacy_initialize(
+        &self,
+        protocol_version: &str,
+        deadline: Instant,
+    ) -> Result<(), McpError> {
         let (init_id, init_rx) = self.send_request(
             "initialize",
             json!({
-                "protocolVersion": PROTOCOL_LEGACY,
+                "protocolVersion": protocol_version,
                 "capabilities": {},
                 "clientInfo": {
                     "name": "zeal",
@@ -641,14 +744,18 @@ impl StdioClient {
         max_pages: usize,
         deadline: Instant,
     ) -> Result<Vec<ToolInfo>, McpError> {
+        let stateless = self.is_stateless.load(Ordering::SeqCst);
         let mut all_tools = Vec::new();
         let mut cursor: Option<String> = None;
 
         for _ in 0..max_pages.max(1) {
-            let params = match &cursor {
+            let mut params = match &cursor {
                 Some(c) => json!({ "cursor": c }),
                 None => json!({}),
             };
+            if stateless {
+                params = with_stateless_meta(params);
+            }
             let (req_id, rx) = self.send_request("tools/list", params)?;
             let rem = deadline.saturating_duration_since(Instant::now());
             let val = match tokio::time::timeout(rem, rx).await {
@@ -666,9 +773,9 @@ impl StdioClient {
                 }
             };
 
-            let (page_tools, next_cursor) = parse_tools_page(&val, &self.cleaner)?;
-            all_tools.extend(page_tools);
-            match next_cursor {
+            let page = parse_tools_page(&val, &self.cleaner, false)?;
+            all_tools.extend(page.tools);
+            match page.next_cursor {
                 Some(next) => cursor = Some(next),
                 None => break,
             }
@@ -717,9 +824,10 @@ impl StdioClient {
 
 impl Drop for StdioClient {
     fn drop(&mut self) {
+        // Close stdin first, then trigger supervisor tree kill.
+        self.writer_task.abort();
         let _ = self.stop_tx.try_send(());
         self.reader_task.abort();
-        self.writer_task.abort();
         let _ = &self.supervisor_task;
     }
 }
@@ -732,11 +840,39 @@ fn fail_all_pending(pending: &Arc<Mutex<PendingMap>>, err: McpError) {
     }
 }
 
-fn read_cleaned_stderr(tail: &Arc<Mutex<Vec<u8>>>, cleaner: &Cleaner) -> String {
+fn read_cleaned_stderr(tail: &Arc<Mutex<StderrBuffer>>, cleaner: &Cleaner) -> String {
     let raw = tail
         .lock()
         .ok()
-        .map(|g| String::from_utf8_lossy(&g).into_owned())
+        .map(|g| g.complete_tail_text())
         .unwrap_or_default();
-    cleaner.clean_detail(&raw)
+    cleaner.clean_stderr_tail(&raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_child_env_os_handles_non_utf8_without_panicking() {
+        #[cfg(windows)]
+        let bad_val = {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[0xD800, b'a' as u16])
+        };
+        #[cfg(unix)]
+        let bad_val = {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(vec![0xff, b'a'])
+        };
+
+        let base = vec![
+            (OsString::from("KEEP_VAR"), bad_val.clone()),
+            (OsString::from("ZEAL_TOKEN"), OsString::from("secret")),
+            (OsString::from("MY_SECRET"), OsString::from("secret")),
+        ];
+        let out = build_child_env_os(base, &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0], (OsString::from("KEEP_VAR"), bad_val));
+    }
 }

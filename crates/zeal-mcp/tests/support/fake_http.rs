@@ -19,20 +19,36 @@ pub struct RecordedRequest {
 #[allow(dead_code)]
 #[derive(Clone)]
 pub enum HttpBehavior {
-    /// Modern stateless server (2026-07-28), responds with JSON.
+    /// Strict modern stateless server (2026-07-28), responds with JSON.
     StatelessJson,
-    /// Modern stateless server responding with `text/event-stream`.
+    /// Strict modern stateless server responding with `text/event-stream`.
     StatelessSse,
+    /// Strict modern stateless server advertising tools with `x-mcp-header` annotations
+    /// (both valid and invalid) and a non-ASCII tool name.
+    StatelessWithParamHeaders,
     /// Legacy server requiring `initialize` + `Mcp-Session-Id`.
-    /// If `expire_once` is true, returns 404 on the first `tools/call` to test session re-init.
-    LegacySession { expire_once: bool },
+    /// If `expire_once` is true, returns 404 on the first `tools/call`.
+    /// If `jsonrpc_404` is true, the 404 body is a JSON-RPC error with an ID.
+    /// If `jsonrpc_on_stateless_list` is true, the first stateless `tools/list` gets HTTP 200 with `-32601`.
+    LegacySession {
+        expire_once: bool,
+        jsonrpc_404: bool,
+        jsonrpc_on_stateless_list: bool,
+    },
+    /// Modern server returning a specific JSON-RPC error code on `tools/list` (with `id: null`, HTTP 400).
+    ModernError {
+        code: i64,
+        data: Option<Value>,
+        /// If true and client falls back to `initialize`, accept it as legacy.
+        accept_legacy: bool,
+    },
     /// Streams an endless SSE body without finishing.
     EndlessSse,
     /// Returns 302 redirect to `location`.
     Redirect { location: String },
     /// Returns 401 with a body containing the given text.
     Unauthorized { body: String },
-    /// Records requests and returns 200 OK empty JSON (e.g. redirect target check).
+    /// Records requests and returns 200 OK empty JSON.
     Sink,
 }
 
@@ -41,6 +57,111 @@ pub struct FakeHttpServer {
     pub url: String,
     pub requests: Arc<Mutex<Vec<RecordedRequest>>>,
     task: JoinHandle<()>,
+}
+
+fn validate_stateless_headers_and_meta(
+    headers: &BTreeMap<String, String>,
+    msg: &Value,
+    rpc_method: &str,
+) -> Result<(), (i64, String)> {
+    // Check required HTTP headers (-32020 on failure).
+    if headers.get("mcp-protocol-version").map(String::as_str) != Some("2026-07-28") {
+        return Err((-32020, "missing or wrong MCP-Protocol-Version".to_string()));
+    }
+    if headers.get("mcp-method").map(String::as_str) != Some(rpc_method) {
+        return Err((-32020, "missing or mismatched Mcp-Method".to_string()));
+    }
+    if rpc_method == "tools/call" {
+        let expected_name = msg
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(got_header) = headers.get("mcp-name") else {
+            return Err((-32020, "missing Mcp-Name header".to_string()));
+        };
+        let decoded = decode_rfc_base64(got_header).unwrap_or_else(|| got_header.clone());
+        if decoded != expected_name {
+            return Err((
+                -32020,
+                format!("mismatched Mcp-Name: got {decoded:?}, expected {expected_name:?}"),
+            ));
+        }
+    }
+
+    // Check params._meta (-32602 on failure).
+    let Some(meta) = msg.pointer("/params/_meta").and_then(Value::as_object) else {
+        return Err((-32602, "missing params._meta".to_string()));
+    };
+    if meta
+        .get("io.modelcontextprotocol/protocolVersion")
+        .and_then(Value::as_str)
+        != Some("2026-07-28")
+    {
+        return Err((
+            -32602,
+            "missing or wrong io.modelcontextprotocol/protocolVersion".to_string(),
+        ));
+    }
+    if !meta
+        .get("io.modelcontextprotocol/clientCapabilities")
+        .is_some_and(Value::is_object)
+    {
+        return Err((
+            -32602,
+            "missing io.modelcontextprotocol/clientCapabilities".to_string(),
+        ));
+    }
+    let Some(info) = meta
+        .get("io.modelcontextprotocol/clientInfo")
+        .and_then(Value::as_object)
+    else {
+        return Err((
+            -32602,
+            "missing io.modelcontextprotocol/clientInfo".to_string(),
+        ));
+    };
+    if info.get("name").and_then(Value::as_str) != Some("zeal")
+        || info
+            .get("version")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        return Err((-32602, "invalid clientInfo".to_string()));
+    }
+
+    Ok(())
+}
+
+fn decode_rfc_base64(s: &str) -> Option<String> {
+    let inner = s.strip_prefix("=?base64?")?.strip_suffix("?=")?;
+    let bytes = base64_decode(inner)?;
+    String::from_utf8(bytes).ok()
+}
+
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for b in input.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
 }
 
 #[allow(dead_code)]
@@ -151,6 +272,24 @@ impl FakeHttpServer {
                             }
                         }
                         HttpBehavior::StatelessJson => {
+                            if let Err((code, reason)) =
+                                validate_stateless_headers_and_meta(&headers, &msg, rpc_method)
+                            {
+                                let err = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": null,
+                                    "error": { "code": code, "message": reason }
+                                });
+                                write_http(
+                                    &mut stream,
+                                    "400 Bad Request",
+                                    &[],
+                                    "application/json",
+                                    &err.to_string(),
+                                )
+                                .await;
+                                return;
+                            }
                             let resp = stateless_response(rpc_method, &rpc_id, &msg);
                             write_http(
                                 &mut stream,
@@ -162,6 +301,24 @@ impl FakeHttpServer {
                             .await;
                         }
                         HttpBehavior::StatelessSse => {
+                            if let Err((code, reason)) =
+                                validate_stateless_headers_and_meta(&headers, &msg, rpc_method)
+                            {
+                                let err = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": null,
+                                    "error": { "code": code, "message": reason }
+                                });
+                                write_http(
+                                    &mut stream,
+                                    "400 Bad Request",
+                                    &[],
+                                    "application/json",
+                                    &err.to_string(),
+                                )
+                                .await;
+                                return;
+                            }
                             let resp = stateless_response(rpc_method, &rpc_id, &msg);
                             let sse = format!(
                                 "event: message\ndata: {}\n\nevent: message\ndata: {}\n\n",
@@ -170,96 +327,199 @@ impl FakeHttpServer {
                             );
                             write_http(&mut stream, "200 OK", &[], "text/event-stream", &sse).await;
                         }
-                        HttpBehavior::LegacySession { expire_once } => {
-                            // Reject stateless 2026-07-28 requests without initialize.
-                            if headers.get("mcp-protocol-version").map(String::as_str)
-                                == Some("2026-07-28")
-                                && rpc_method != "initialize"
+                        HttpBehavior::StatelessWithParamHeaders => {
+                            if let Err((code, reason)) =
+                                validate_stateless_headers_and_meta(&headers, &msg, rpc_method)
                             {
+                                let err = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": null,
+                                    "error": { "code": code, "message": reason }
+                                });
                                 write_http(
                                     &mut stream,
                                     "400 Bad Request",
                                     &[],
-                                    "text/plain",
-                                    "session required",
+                                    "application/json",
+                                    &err.to_string(),
                                 )
                                 .await;
                                 return;
                             }
-                            match rpc_method {
-                                "initialize" => {
-                                    let sid = {
-                                        let mut c = counter.lock().expect("counter");
-                                        *c += 1;
-                                        format!("sess-{}", *c)
-                                    };
-                                    let resp = json!({
+                            let resp = match rpc_method {
+                                "tools/list" => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_id,
+                                    "result": {
+                                        "tools": [
+                                            {
+                                                "name": "routed_tool",
+                                                "description": "Valid x-mcp-header annotations",
+                                                "inputSchema": {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "repo": { "type": "string", "x-mcp-header": "Repo" },
+                                                        "num": { "type": "integer", "x-mcp-header": "Number" },
+                                                        "draft": { "type": "boolean", "x-mcp-header": "Draft" }
+                                                    }
+                                                }
+                                            },
+                                            {
+                                                "name": "echo café",
+                                                "description": "Non-ASCII tool name",
+                                                "inputSchema": { "type": "object", "properties": {} }
+                                            },
+                                            {
+                                                "name": "bad_header_name",
+                                                "description": "Invalid header name",
+                                                "inputSchema": {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "x": { "type": "string", "x-mcp-header": "Bad Header:Name" }
+                                                    }
+                                                }
+                                            },
+                                            {
+                                                "name": "dup_header",
+                                                "description": "Duplicate header name",
+                                                "inputSchema": {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "a": { "type": "string", "x-mcp-header": "Dup" },
+                                                        "b": { "type": "string", "x-mcp-header": "dup" }
+                                                    }
+                                                }
+                                            },
+                                            {
+                                                "name": "obj_header",
+                                                "description": "Header on object property",
+                                                "inputSchema": {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "obj": { "type": "object", "x-mcp-header": "Obj" }
+                                                    }
+                                                }
+                                            },
+                                            {
+                                                "name": "arr_header",
+                                                "description": "Header on array property",
+                                                "inputSchema": {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "arr": { "type": "array", "x-mcp-header": "Arr" }
+                                                    }
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }),
+                                "tools/call" => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_id,
+                                    "result": {
+                                        "content": [{ "type": "text", "text": "routed-ok" }]
+                                    }
+                                }),
+                                _ => stateless_response(rpc_method, &rpc_id, &msg),
+                            };
+                            write_http(
+                                &mut stream,
+                                "200 OK",
+                                &[],
+                                "application/json",
+                                &resp.to_string(),
+                            )
+                            .await;
+                        }
+                        HttpBehavior::ModernError {
+                            code,
+                            data,
+                            accept_legacy,
+                        } => {
+                            if accept_legacy
+                                && headers.get("mcp-protocol-version").map(String::as_str)
+                                    != Some("2026-07-28")
+                            {
+                                handle_legacy(
+                                    &mut stream,
+                                    rpc_method,
+                                    &rpc_id,
+                                    &msg,
+                                    &counter,
+                                    &expired,
+                                    false,
+                                    false,
+                                )
+                                .await;
+                                return;
+                            }
+                            let mut err_obj = json!({
+                                "code": code,
+                                "message": format!("modern error {code}")
+                            });
+                            if let Some(d) = data {
+                                err_obj["data"] = d;
+                            }
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": null,
+                                "error": err_obj
+                            });
+                            write_http(
+                                &mut stream,
+                                "400 Bad Request",
+                                &[],
+                                "application/json",
+                                &resp.to_string(),
+                            )
+                            .await;
+                        }
+                        HttpBehavior::LegacySession {
+                            expire_once,
+                            jsonrpc_404,
+                            jsonrpc_on_stateless_list,
+                        } => {
+                            if headers.get("mcp-protocol-version").map(String::as_str)
+                                == Some("2026-07-28")
+                                && rpc_method != "initialize"
+                            {
+                                if jsonrpc_on_stateless_list {
+                                    let err = json!({
                                         "jsonrpc": "2.0",
                                         "id": rpc_id,
-                                        "result": {
-                                            "protocolVersion": "2025-11-25",
-                                            "serverInfo": { "name": "fake-http-legacy", "version": "1.0" },
-                                            "capabilities": { "tools": {} }
-                                        }
+                                        "error": { "code": -32601, "message": "not initialized" }
                                     });
                                     write_http(
                                         &mut stream,
                                         "200 OK",
-                                        &[("Mcp-Session-Id", &sid)],
-                                        "application/json",
-                                        &resp.to_string(),
-                                    )
-                                    .await;
-                                }
-                                "notifications/initialized" => {
-                                    write_http(&mut stream, "202 Accepted", &[], "text/plain", "")
-                                        .await;
-                                }
-                                "tools/call" => {
-                                    let should_expire = if expire_once {
-                                        let mut exp = expired.lock().expect("expired");
-                                        if !*exp {
-                                            *exp = true;
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    } else {
-                                        false
-                                    };
-                                    if should_expire {
-                                        write_http(
-                                            &mut stream,
-                                            "404 Not Found",
-                                            &[],
-                                            "text/plain",
-                                            "session expired",
-                                        )
-                                        .await;
-                                        return;
-                                    }
-                                    let resp = stateless_response(rpc_method, &rpc_id, &msg);
-                                    write_http(
-                                        &mut stream,
-                                        "200 OK",
                                         &[],
                                         "application/json",
-                                        &resp.to_string(),
+                                        &err.to_string(),
                                     )
                                     .await;
-                                }
-                                _ => {
-                                    let resp = stateless_response(rpc_method, &rpc_id, &msg);
+                                } else {
                                     write_http(
                                         &mut stream,
-                                        "200 OK",
+                                        "400 Bad Request",
                                         &[],
-                                        "application/json",
-                                        &resp.to_string(),
+                                        "text/plain",
+                                        "session required",
                                     )
                                     .await;
                                 }
+                                return;
                             }
+                            handle_legacy(
+                                &mut stream,
+                                rpc_method,
+                                &rpc_id,
+                                &msg,
+                                &counter,
+                                &expired,
+                                expire_once,
+                                jsonrpc_404,
+                            )
+                            .await;
                         }
                     }
                 });
@@ -281,6 +541,94 @@ impl FakeHttpServer {
 impl Drop for FakeHttpServer {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_legacy(
+    stream: &mut tokio::net::TcpStream,
+    rpc_method: &str,
+    rpc_id: &Value,
+    msg: &Value,
+    counter: &Arc<Mutex<u32>>,
+    expired: &Arc<Mutex<bool>>,
+    expire_once: bool,
+    jsonrpc_404: bool,
+) {
+    match rpc_method {
+        "initialize" => {
+            let sid = {
+                let mut c = counter.lock().expect("counter");
+                *c += 1;
+                format!("sess-{}", *c)
+            };
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "protocolVersion": "2025-11-25",
+                    "serverInfo": { "name": "fake-http-legacy", "version": "1.0" },
+                    "capabilities": { "tools": {} }
+                }
+            });
+            write_http(
+                stream,
+                "200 OK",
+                &[("Mcp-Session-Id", &sid)],
+                "application/json",
+                &resp.to_string(),
+            )
+            .await;
+        }
+        "notifications/initialized" => {
+            write_http(stream, "202 Accepted", &[], "text/plain", "").await;
+        }
+        "tools/call" => {
+            let should_expire = if expire_once {
+                let mut exp = expired.lock().expect("expired");
+                if !*exp {
+                    *exp = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if should_expire {
+                if jsonrpc_404 {
+                    let body = json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "error": { "code": -32000, "message": "session expired" }
+                    });
+                    write_http(
+                        stream,
+                        "404 Not Found",
+                        &[],
+                        "application/json",
+                        &body.to_string(),
+                    )
+                    .await;
+                } else {
+                    write_http(
+                        stream,
+                        "404 Not Found",
+                        &[],
+                        "text/plain",
+                        "session expired",
+                    )
+                    .await;
+                }
+                return;
+            }
+            let resp = stateless_response(rpc_method, rpc_id, msg);
+            write_http(stream, "200 OK", &[], "application/json", &resp.to_string()).await;
+        }
+        _ => {
+            let resp = stateless_response(rpc_method, rpc_id, msg);
+            write_http(stream, "200 OK", &[], "application/json", &resp.to_string()).await;
+        }
     }
 }
 

@@ -118,7 +118,12 @@ async fn stateless_server_gets_the_required_headers() {
 #[tokio::test]
 async fn older_server_gets_a_session() {
     let ws = TempDir::new().expect("ws");
-    let server = FakeHttpServer::start(HttpBehavior::LegacySession { expire_once: true }).await;
+    let server = FakeHttpServer::start(HttpBehavior::LegacySession {
+        expire_once: true,
+        jsonrpc_404: false,
+        jsonrpc_on_stateless_list: false,
+    })
+    .await;
     let mgr = McpManager::new(ManagerHooks::default(), empty_resolver(), test_limits());
 
     let spec = http_spec("legacy", &server.url, ws.path());
@@ -311,6 +316,253 @@ async fn status_errors_do_not_quote_headers() {
     assert!(
         !detail.contains(token),
         "detail must not contain secret token: {detail}"
+    );
+
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_detection_modern_error_codes_and_legacy_fallback() {
+    let ws = TempDir::new().expect("ws");
+    let mgr = McpManager::new(ManagerHooks::default(), empty_resolver(), test_limits());
+
+    // -32020 and -32021 (with id: null on HTTP 400) are modern start errors, no fallback.
+    for code in [-32020, -32021] {
+        let srv = FakeHttpServer::start(HttpBehavior::ModernError {
+            code,
+            data: None,
+            accept_legacy: true,
+        })
+        .await;
+        let spec = http_spec(&format!("err{code}"), &srv.url, ws.path());
+        let st = tokio::time::timeout(
+            Duration::from_secs(10),
+            mgr.ensure(ws.path(), vec![spec], Duration::from_secs(8)),
+        )
+        .await
+        .expect("ensure");
+        assert_eq!(st[0].state, McpServerState::Failed);
+        assert!(
+            !srv.recorded()
+                .iter()
+                .any(|r| r.body.contains("\"initialize\"")),
+            "error {code} must not fall back to initialize"
+        );
+    }
+
+    // -32022 with legacy version in data.supported falls back to initialize and succeeds.
+    let srv_32022_legacy = FakeHttpServer::start(HttpBehavior::ModernError {
+        code: -32022,
+        data: Some(json!({ "supported": ["2025-11-25"], "requested": "2026-07-28" })),
+        accept_legacy: true,
+    })
+    .await;
+    let st = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.ensure(
+            ws.path(),
+            vec![http_spec("v-legacy", &srv_32022_legacy.url, ws.path())],
+            Duration::from_secs(8),
+        ),
+    )
+    .await
+    .expect("ensure");
+    assert_eq!(
+        st[0].state,
+        McpServerState::Ready,
+        "expected fallback to legacy: {:?}",
+        st[0].detail
+    );
+
+    // -32022 with unknown version fails with version list.
+    let srv_32022_bad = FakeHttpServer::start(HttpBehavior::ModernError {
+        code: -32022,
+        data: Some(json!({ "supported": ["2099-01-01"], "requested": "2026-07-28" })),
+        accept_legacy: false,
+    })
+    .await;
+    let st = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.ensure(
+            ws.path(),
+            vec![http_spec("v-bad", &srv_32022_bad.url, ws.path())],
+            Duration::from_secs(8),
+        ),
+    )
+    .await
+    .expect("ensure");
+    assert_eq!(st[0].state, McpServerState::Failed);
+    assert!(st[0].detail.as_deref().unwrap_or("").contains("2099-01-01"));
+
+    // Legacy server returning JSON-RPC error with ID (HTTP 200) on first tools/list falls back to initialize.
+    let srv_jsonrpc_legacy = FakeHttpServer::start(HttpBehavior::LegacySession {
+        expire_once: false,
+        jsonrpc_404: false,
+        jsonrpc_on_stateless_list: true,
+    })
+    .await;
+    let st = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.ensure(
+            ws.path(),
+            vec![http_spec("rpc-legacy", &srv_jsonrpc_legacy.url, ws.path())],
+            Duration::from_secs(8),
+        ),
+    )
+    .await
+    .expect("ensure");
+    assert_eq!(
+        st[0].state,
+        McpServerState::Ready,
+        "JSON-RPC error on first tools/list should fall back to initialize: {:?}",
+        st[0].detail
+    );
+
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn older_server_404_with_jsonrpc_error_body_reinitializes() {
+    let ws = TempDir::new().expect("ws");
+    let server = FakeHttpServer::start(HttpBehavior::LegacySession {
+        expire_once: true,
+        jsonrpc_404: true,
+        jsonrpc_on_stateless_list: false,
+    })
+    .await;
+    let mgr = McpManager::new(ManagerHooks::default(), empty_resolver(), test_limits());
+
+    let spec = http_spec("legacy404", &server.url, ws.path());
+    let statuses = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.ensure(ws.path(), vec![spec], Duration::from_secs(8)),
+    )
+    .await
+    .expect("ensure");
+    assert_eq!(statuses[0].state, McpServerState::Ready);
+
+    let cancel = CancellationToken::new();
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        mgr.call(
+            ws.path(),
+            "legacy404",
+            "http_echo",
+            json!({"text": "after-jsonrpc-404"}),
+            &cancel,
+        ),
+    )
+    .await
+    .expect("call timeout")
+    .expect("call must succeed after 404 with JSON-RPC body");
+    assert_eq!(res.text, "http:after-jsonrpc-404");
+
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn stateless_http_sends_x_mcp_header_params_and_encodes_headers() {
+    let ws = TempDir::new().expect("ws");
+    let server = FakeHttpServer::start(HttpBehavior::StatelessWithParamHeaders).await;
+    let mgr = McpManager::new(ManagerHooks::default(), empty_resolver(), test_limits());
+
+    let spec = http_spec("routed", &server.url, ws.path());
+    let statuses = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.ensure(ws.path(), vec![spec], Duration::from_secs(8)),
+    )
+    .await
+    .expect("ensure");
+    assert_eq!(statuses[0].state, McpServerState::Ready);
+
+    // Invalid x-mcp-header tools must be left out; valid ones kept.
+    let tool_names: Vec<&str> = statuses[0].tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(tool_names, vec!["routed_tool", "echo café"]);
+
+    // Call routed_tool with string (requiring base64), integer, and boolean args.
+    let cancel = CancellationToken::new();
+    let res = mgr
+        .call(
+            ws.path(),
+            "routed",
+            "routed_tool",
+            json!({
+                "repo": " café ",
+                "num": 42,
+                "draft": true
+            }),
+            &cancel,
+        )
+        .await
+        .expect("routed_tool call ok");
+    assert_eq!(res.text, "routed-ok");
+
+    let reqs = server.recorded();
+    let call_req = reqs.last().expect("call req");
+    let repo_hdr = call_req
+        .headers
+        .get("mcp-param-repo")
+        .map(String::as_str)
+        .unwrap_or("");
+    assert!(
+        repo_hdr.starts_with("=?base64?") && repo_hdr.ends_with("?="),
+        "expected base64-encoded Mcp-Param-Repo, got {repo_hdr:?}"
+    );
+    assert_eq!(
+        call_req.headers.get("mcp-param-number").map(String::as_str),
+        Some("42")
+    );
+    assert_eq!(
+        call_req.headers.get("mcp-param-draft").map(String::as_str),
+        Some("true")
+    );
+
+    // Call non-ASCII tool name -> Mcp-Name must be base64-encoded.
+    mgr.call(ws.path(), "routed", "echo café", json!({}), &cancel)
+        .await
+        .expect("non-ASCII tool call ok");
+    let reqs2 = server.recorded();
+    let call_req2 = reqs2.last().expect("call req 2");
+    let name_hdr = call_req2
+        .headers
+        .get("mcp-name")
+        .map(String::as_str)
+        .unwrap_or("");
+    assert!(
+        name_hdr.starts_with("=?base64?") && name_hdr.ends_with("?="),
+        "expected base64-encoded Mcp-Name, got {name_hdr:?}"
+    );
+
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn reqwest_errors_omit_url_query_secrets() {
+    let ws = TempDir::new().expect("ws");
+    // Bind and drop a listener to get an unused loopback port.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    drop(listener);
+
+    let url = format!("http://{addr}/mcp?token=query-secret-xyz-12345");
+    let mgr = McpManager::new(ManagerHooks::default(), empty_resolver(), test_limits());
+    let statuses = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.ensure(
+            ws.path(),
+            vec![http_spec("dead", &url, ws.path())],
+            Duration::from_secs(8),
+        ),
+    )
+    .await
+    .expect("ensure");
+    assert_eq!(statuses[0].state, McpServerState::Failed);
+    let detail = statuses[0].detail.as_deref().unwrap_or("");
+    assert!(
+        !detail.contains("query-secret-xyz-12345"),
+        "reqwest error leaked URL query secret: {detail}"
     );
 
     mgr.shutdown().await;

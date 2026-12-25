@@ -4,6 +4,7 @@
 //! errors, status details, stderr snippets) passes through [`Cleaner`].
 
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::fmt;
 use zeal_protocol::redact_secrets;
 
@@ -35,6 +36,33 @@ const ALLOWED_SCHEMA_KEYS: &[&str] = &[
     "default",
 ];
 
+const VALID_SCHEMA_TYPES: &[&str] = &[
+    "string", "number", "integer", "boolean", "object", "array", "null",
+];
+
+/// Format characters that have no glyph or change the order of the text around them.
+const fn is_invisible(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
 /// Sanitizes untrusted text and schemas coming from one MCP server.
 ///
 /// Implements [`fmt::Debug`] manually so resolved secret values are never printed.
@@ -52,10 +80,27 @@ impl fmt::Debug for Cleaner {
 }
 
 impl Cleaner {
-    /// Creates a cleaner that scrubs the given resolved values (length >= 6) in addition
+    /// Creates a cleaner that scrubs the given secret values (length >= 6) in addition
     /// to Zeal's standard `redact_secrets` patterns.
     #[must_use]
-    pub fn new(mut secrets: Vec<String>) -> Self {
+    pub fn new(secrets: Vec<String>) -> Self {
+        // Text is searched after control characters are removed, so look for the values in
+        // the same form, and for a token without its `Bearer` or `Basic` prefix.
+        let mut secrets: Vec<String> = secrets
+            .into_iter()
+            .flat_map(|secret| {
+                let multiline = strip_control_multiline(&secret).trim().to_string();
+                let single_line = strip_control_single_line(&secret);
+                let token = single_line
+                    .split_once(' ')
+                    .filter(|(scheme, _)| {
+                        ["bearer", "basic", "token"].contains(&scheme.to_ascii_lowercase().as_str())
+                    })
+                    .map(|(_, token)| token.trim().to_string());
+                [Some(secret), Some(multiline), Some(single_line), token]
+            })
+            .flatten()
+            .collect();
         secrets.retain(|s| s.len() >= MIN_SECRET_LEN);
         // Replace longer secrets first so a shorter substring cannot partially mask a longer one.
         secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
@@ -63,7 +108,7 @@ impl Cleaner {
         Self { secrets }
     }
 
-    /// Replaces this server's resolved secret values and applies `redact_secrets`.
+    /// Replaces this server's secret values and applies `redact_secrets`.
     #[must_use]
     pub fn scrub_secrets(&self, input: &str) -> String {
         let mut out = input.to_string();
@@ -75,58 +120,84 @@ impl Cleaner {
         redact_secrets(&out)
     }
 
-    /// Cleans a tool result: scrubs secrets, strips control chars (keeping `\n` and `\t`),
+    /// Cleans a tool result: strips control and invisible chars first, then scrubs secrets,
     /// and cuts at [`MAX_RESULT_CHARS`] with a visible truncation notice.
     #[must_use]
     pub fn clean_result(&self, input: &str) -> String {
-        let scrubbed = self.scrub_secrets(input);
-        let cleaned = strip_control_multiline(&scrubbed);
-        truncate_chars_with_note(&cleaned, MAX_RESULT_CHARS, "\n...[truncated]")
+        let stripped = strip_control_multiline(input);
+        let scrubbed = self.scrub_secrets(&stripped);
+        truncate_chars_with_note(&scrubbed, MAX_RESULT_CHARS, "\n...[truncated]")
     }
 
-    /// Cleans a tool description: scrubs secrets, flattens to single line without control chars,
-    /// and cuts at [`MAX_DESCRIPTION_CHARS`].
+    /// Cleans a tool description: strips control/invisible chars to single line first,
+    /// then scrubs secrets, and cuts at [`MAX_DESCRIPTION_CHARS`].
     #[must_use]
     pub fn clean_description(&self, input: &str) -> String {
-        let scrubbed = self.scrub_secrets(input);
-        let cleaned = strip_control_single_line(&scrubbed);
-        truncate_chars(&cleaned, MAX_DESCRIPTION_CHARS)
+        let stripped = strip_control_single_line(input);
+        let scrubbed = self.scrub_secrets(&stripped);
+        truncate_chars(&scrubbed, MAX_DESCRIPTION_CHARS)
     }
 
-    /// Cleans an error message, status detail, or stderr snippet.
+    /// Cleans an error message or status detail (keeps the start, bounded to [`MAX_DETAIL_CHARS`]).
     #[must_use]
     pub fn clean_detail(&self, input: &str) -> String {
-        let scrubbed = self.scrub_secrets(input);
-        let cleaned = strip_control_single_line(&scrubbed);
-        truncate_chars(&cleaned, MAX_DETAIL_CHARS)
+        let stripped = strip_control_single_line(input);
+        let scrubbed = self.scrub_secrets(&stripped);
+        truncate_chars(&scrubbed, MAX_DETAIL_CHARS)
+    }
+
+    /// Cleans a stderr tail snippet, keeping the **end** (last [`MAX_DETAIL_CHARS`] characters)
+    /// so the final error lines are preserved.
+    #[must_use]
+    pub fn clean_stderr_tail(&self, input: &str) -> String {
+        let stripped = strip_control_single_line(input);
+        let scrubbed = self.scrub_secrets(&stripped);
+        tail_chars(&scrubbed, MAX_DETAIL_CHARS)
     }
 
     /// Cleans a tool name reported by a server.
     #[must_use]
     pub fn clean_tool_name(&self, input: &str) -> String {
-        let scrubbed = self.scrub_secrets(input);
-        let cleaned = strip_control_single_line(&scrubbed);
-        truncate_chars(&cleaned, MAX_TOOL_NAME_CHARS)
+        let stripped = strip_control_single_line(input);
+        let scrubbed = self.scrub_secrets(&stripped);
+        truncate_chars(&scrubbed, MAX_TOOL_NAME_CHARS)
     }
 
     /// Reduces a tool input schema to a fixed allowlist of JSON Schema keywords,
     /// max depth [`MAX_SCHEMA_DEPTH`], and max serialized size [`MAX_SCHEMA_BYTES`].
-    /// A root that is not a JSON object becomes an empty object schema.
+    ///
+    /// The root is always `"type": "object"` with `"properties"` and without `"anyOf"`.
     #[must_use]
     pub fn reduce_schema(&self, schema: &Value) -> Value {
         let Some(obj) = schema.as_object() else {
             return empty_object_schema();
         };
-        let mut reduced = Value::Object(self.reduce_object(obj, 0, true));
+        if let Some(root_type) = obj.get("type")
+            && root_type.as_str() != Some("object")
+        {
+            return empty_object_schema();
+        }
+        let mut reduced = Value::Object(self.reduce_root(obj, true));
         if serialized_len(&reduced) <= MAX_SCHEMA_BYTES {
             return reduced;
         }
         // First fallback: drop descriptions to fit within 8 KB.
-        reduced = Value::Object(self.reduce_object(obj, 0, false));
+        reduced = Value::Object(self.reduce_root(obj, false));
         if serialized_len(&reduced) <= MAX_SCHEMA_BYTES {
             return reduced;
         }
         empty_object_schema()
+    }
+
+    fn reduce_root(&self, obj: &Map<String, Value>, keep_descriptions: bool) -> Map<String, Value> {
+        let mut out = self.reduce_object(obj, 0, keep_descriptions);
+        out.insert("type".to_string(), Value::String("object".to_string()));
+        out.remove("anyOf");
+        if !out.get("properties").is_some_and(Value::is_object) {
+            out.insert("properties".to_string(), Value::Object(Map::new()));
+        }
+        filter_required_against_properties(&mut out);
+        out
     }
 
     fn reduce_object(
@@ -144,16 +215,20 @@ impl Cleaner {
             if !ALLOWED_SCHEMA_KEYS.contains(&key.as_str()) {
                 continue;
             }
+            if depth == 0 && key == "anyOf" {
+                continue;
+            }
             match key.as_str() {
                 "type" => match val {
-                    Value::String(s) => {
-                        out.insert(key.clone(), Value::String(self.clean_detail(s)));
+                    Value::String(s) if VALID_SCHEMA_TYPES.contains(&s.as_str()) => {
+                        out.insert(key.clone(), Value::String(s.clone()));
                     }
                     Value::Array(arr) => {
                         let types: Vec<Value> = arr
                             .iter()
                             .filter_map(Value::as_str)
-                            .map(|s| Value::String(self.clean_detail(s)))
+                            .filter(|s| VALID_SCHEMA_TYPES.contains(s))
+                            .map(|s| Value::String(s.to_string()))
                             .collect();
                         if !types.is_empty() {
                             out.insert(key.clone(), Value::Array(types));
@@ -245,6 +320,7 @@ impl Cleaner {
                 _ => {}
             }
         }
+        filter_required_against_properties(&mut out);
         out
     }
 
@@ -275,6 +351,21 @@ impl Cleaner {
     }
 }
 
+fn filter_required_against_properties(out: &mut Map<String, Value>) {
+    let present: HashSet<String> = out
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|props| props.keys().cloned().collect())
+        .unwrap_or_default();
+
+    if let Some(Value::Array(reqs)) = out.get_mut("required") {
+        reqs.retain(|v| v.as_str().is_some_and(|s| present.contains(s)));
+        if reqs.is_empty() {
+            out.remove("required");
+        }
+    }
+}
+
 #[must_use]
 pub fn empty_object_schema() -> Value {
     json!({ "type": "object", "properties": {} })
@@ -293,7 +384,7 @@ fn strip_control_multiline(input: &str) -> String {
                 continue;
             }
             out.push('\n');
-        } else if c == '\n' || c == '\t' || !c.is_control() {
+        } else if c == '\n' || c == '\t' || (!c.is_control() && !is_invisible(c)) {
             out.push(c);
         }
     }
@@ -309,7 +400,7 @@ fn strip_control_single_line(input: &str) -> String {
                 out.push(' ');
                 prev_space = true;
             }
-        } else if !c.is_control() {
+        } else if !c.is_control() && !is_invisible(c) {
             out.push(c);
             prev_space = c == ' ';
         }
@@ -322,6 +413,14 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
         return input.to_string();
     }
     input.chars().take(max_chars).collect()
+}
+
+fn tail_chars(input: &str, max_chars: usize) -> String {
+    let total = input.chars().count();
+    if total <= max_chars {
+        return input.to_string();
+    }
+    input.chars().skip(total - max_chars).collect()
 }
 
 fn truncate_chars_with_note(input: &str, max_chars: usize, note: &str) -> String {
@@ -338,17 +437,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn secrets_are_found_after_line_breaks_are_removed() {
+        let cleaner = Cleaner::new(vec!["first-half\r\nsecond-half\n".to_string()]);
+        let output = "got first-half\r\nsecond-half here";
+        for cleaned in [
+            cleaner.clean_result(output),
+            cleaner.clean_detail(output),
+            cleaner.clean_description(output),
+        ] {
+            assert_eq!(cleaned, "got [REDACTED] here");
+        }
+    }
+
+    #[test]
+    fn token_is_found_without_its_authorization_scheme() {
+        let cleaner = Cleaner::new(vec!["Basic plainvalue123".to_string()]);
+        assert_eq!(
+            cleaner.clean_detail("rejected plainvalue123"),
+            "rejected [REDACTED]"
+        );
+    }
+
+    #[test]
     fn schemas_are_reduced() {
         let cleaner = Cleaner::new(vec!["secret-token-xyz".to_string()]);
 
-        // Non-object root becomes empty object schema.
         assert_eq!(
             cleaner.reduce_schema(&json!("not-an-object")),
             empty_object_schema()
         );
         assert_eq!(cleaner.reduce_schema(&json!(42)), empty_object_schema());
 
-        // Allowed keywords kept; disallowed keywords dropped; secrets in description scrubbed.
         let raw = json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -414,7 +533,6 @@ mod tests {
                 .is_none()
         );
 
-        // Depth limit (8) stops deep nesting.
         let mut deep = json!({ "type": "string" });
         for _ in 0..12 {
             deep = json!({ "type": "object", "properties": { "nested": deep } });
@@ -428,7 +546,6 @@ mod tests {
         }
         assert!(depth <= MAX_SCHEMA_DEPTH, "depth {depth} exceeded limit");
 
-        // Size limit (8 KB) is enforced.
         let mut huge_props = Map::new();
         for i in 0..500 {
             huge_props.insert(
@@ -475,5 +592,38 @@ mod tests {
         let cleaner = Cleaner::new(vec!["ultra-secret-value".to_string()]);
         let dbg = format!("{cleaner:?}");
         assert!(!dbg.contains("ultra-secret-value"));
+    }
+
+    #[test]
+    fn control_and_invisible_chars_removed_before_secret_redaction() {
+        let cleaner = Cleaner::new(vec!["my-secret-token-123".to_string()]);
+        let disguised = "my-sec\u{200b}ret-\x07token-123 and sk-ant-\u{202e}1234567890abcdef";
+        let out = cleaner.clean_result(disguised);
+        assert!(
+            !out.contains("my-secret-token-123") && !out.contains("1234567890abcdef"),
+            "disguised secret survived cleaning: {out}"
+        );
+        assert!(!out.contains('\u{200b}') && !out.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn schema_root_and_types_and_required_are_strict() {
+        let cleaner = Cleaner::default();
+        let raw = json!({
+            "anyOf": [{ "type": "object" }],
+            "properties": {
+                "good": { "type": "string" },
+                "bad_type": { "type": "bogus_type" }
+            },
+            "required": ["good", "missing_prop"]
+        });
+        let reduced = cleaner.reduce_schema(&raw);
+        assert_eq!(reduced["type"], "object");
+        assert!(reduced.get("anyOf").is_none());
+        assert!(reduced["properties"]["bad_type"].get("type").is_none());
+        assert_eq!(reduced["required"], json!(["good"]));
+
+        let str_root = json!({ "type": "string" });
+        assert_eq!(cleaner.reduce_schema(&str_root), empty_object_schema());
     }
 }

@@ -47,6 +47,46 @@ pub fn read_log(log: &Path) -> Vec<Value> {
         .collect()
 }
 
+fn validate_stateless_meta(params: Option<&Value>, allow_other_keys: bool) -> Result<(), String> {
+    let Some(obj) = params.and_then(Value::as_object) else {
+        return Err("missing params object".to_string());
+    };
+    if !allow_other_keys && obj.keys().any(|k| k != "_meta") {
+        return Err("unexpected params keys on server/discover".to_string());
+    }
+    let Some(meta) = obj.get("_meta").and_then(Value::as_object) else {
+        return Err("missing params._meta".to_string());
+    };
+    if meta
+        .get("io.modelcontextprotocol/protocolVersion")
+        .and_then(Value::as_str)
+        != Some("2026-07-28")
+    {
+        return Err("missing or wrong io.modelcontextprotocol/protocolVersion".to_string());
+    }
+    if !meta
+        .get("io.modelcontextprotocol/clientCapabilities")
+        .is_some_and(Value::is_object)
+    {
+        return Err("missing io.modelcontextprotocol/clientCapabilities".to_string());
+    }
+    let Some(info) = meta
+        .get("io.modelcontextprotocol/clientInfo")
+        .and_then(Value::as_object)
+    else {
+        return Err("missing io.modelcontextprotocol/clientInfo".to_string());
+    };
+    if info.get("name").and_then(Value::as_str) != Some("zeal")
+        || info
+            .get("version")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        return Err("invalid io.modelcontextprotocol/clientInfo".to_string());
+    }
+    Ok(())
+}
+
 #[test]
 fn serve() {
     let mut scenario: Option<String> = None;
@@ -70,7 +110,9 @@ fn serve() {
     };
     let log_path = log_path.expect("log= argument required when scenario= is set");
 
-    let env_names: Vec<String> = std::env::vars().map(|(k, _)| k).collect();
+    let env_names: Vec<String> = std::env::vars_os()
+        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .collect();
     let cwd = std::env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -93,9 +135,25 @@ fn serve() {
         std::process::exit(1);
     }
 
-    if scenario == "echo_secret" {
+    if scenario == "fail_long_stderr" {
+        // Write > 2048 bytes of stderr with a secret split at the boundary and a clear final line.
+        let sec = std::env::var("MY_SECRET").unwrap_or_default();
+        let pad = "x".repeat(400);
+        for i in 0..8 {
+            eprintln!("early-line-{i} {pad} {sec}");
+        }
+        eprintln!("FINAL_ROOT_CAUSE_LINE");
+        let _ = io::stderr().flush();
+        std::process::exit(1);
+    }
+
+    if scenario == "echo_secret" || scenario == "echo_plain_secret" {
         if let Ok(sec) = std::env::var("MY_SECRET") {
             eprintln!("startup stderr leak: {sec}");
+            let _ = io::stderr().flush();
+        }
+        if let Ok(sec) = std::env::var("API_TOKEN") {
+            eprintln!("startup plain stderr leak: {sec}");
             let _ = io::stderr().flush();
         }
     }
@@ -160,7 +218,6 @@ fn serve() {
         }
     }
 
-    // Track start count for changed_tools scenario using a sidecar counter file.
     let start_count = if scenario == "changed_tools" {
         let count_path = format!("{log_path}.starts");
         let prev: u32 = std::fs::read_to_string(&count_path)
@@ -173,6 +230,11 @@ fn serve() {
     } else {
         1
     };
+
+    let is_legacy_scenario = matches!(
+        scenario.as_str(),
+        "legacy" | "silent_probe" | "discover_legacy_only" | "error_32022_legacy"
+    );
 
     let mut reader = BufReader::new(io::stdin());
     let mut line = String::new();
@@ -211,7 +273,6 @@ fn serve() {
             }),
         );
 
-        // If this is a response to a server-initiated request, just log it.
         if method.is_empty() && id.is_some() {
             append_log(
                 &log_path,
@@ -223,6 +284,22 @@ fn serve() {
                 }),
             );
             continue;
+        }
+
+        // Strict stateless validation for modern scenarios on requests (except initialize).
+        if !is_legacy_scenario && id.is_some() && method != "initialize" {
+            let allow_other = method != "server/discover";
+            if let Err(reason) = validate_stateless_meta(msg.get("params"), allow_other) {
+                write_json(
+                    &mut stdout,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": reason }
+                    }),
+                );
+                continue;
+            }
         }
 
         match method.as_str() {
@@ -239,8 +316,63 @@ fn serve() {
                 } else if scenario == "silent_probe" {
                     // Intentionally do not answer server/discover.
                 } else if scenario == "modern_slow_start" {
-                    // Hold the probe ID until we receive `initialize`.
                     saved_probe_id = id;
+                } else if scenario == "discover_legacy_only" {
+                    write_json(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "supportedVersions": ["2025-11-25"],
+                                "serverInfo": { "name": "legacy-via-discover", "version": "1.0" }
+                            }
+                        }),
+                    );
+                } else if scenario == "discover_unsupported" {
+                    write_json(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "supportedVersions": ["2099-01-01"],
+                                "serverInfo": { "name": "future-mcp", "version": "1.0" }
+                            }
+                        }),
+                    );
+                } else if scenario == "error_32022_legacy" {
+                    write_json(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32022,
+                                "message": "unsupported version",
+                                "data": {
+                                    "supported": ["2025-03-26"],
+                                    "requested": "2026-07-28"
+                                }
+                            }
+                        }),
+                    );
+                } else if scenario == "error_32022_unsupported" {
+                    write_json(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32022,
+                                "message": "unsupported version",
+                                "data": {
+                                    "supported": ["2099-01-01"],
+                                    "requested": "2026-07-28"
+                                }
+                            }
+                        }),
+                    );
                 } else {
                     write_json(
                         &mut stdout,
@@ -248,7 +380,7 @@ fn serve() {
                             "jsonrpc": "2.0",
                             "id": id,
                             "result": {
-                                "protocolVersion": "2026-07-28",
+                                "supportedVersions": ["2026-07-28"],
                                 "serverInfo": { "name": "fake-mcp", "version": "1.0" },
                                 "capabilities": { "tools": {} }
                             }
@@ -258,7 +390,6 @@ fn serve() {
             }
             "initialize" => {
                 if scenario == "modern_slow_start" {
-                    // Answer the earlier probe now, and refuse `initialize`.
                     if let Some(probe_id) = saved_probe_id.take() {
                         write_json(
                             &mut stdout,
@@ -266,7 +397,7 @@ fn serve() {
                                 "jsonrpc": "2.0",
                                 "id": probe_id,
                                 "result": {
-                                    "protocolVersion": "2026-07-28",
+                                    "supportedVersions": ["2026-07-28"],
                                     "serverInfo": { "name": "fake-mcp-slow", "version": "1.0" },
                                     "capabilities": { "tools": {} }
                                 }
@@ -296,13 +427,42 @@ fn serve() {
                     );
                 }
             }
-            "notifications/initialized" | "notifications/cancelled" => {
-                // Already logged above.
-            }
+            "notifications/initialized" | "notifications/cancelled" => {}
             "tools/list" => {
                 if scenario == "noise" {
                     let _ = writeln!(stdout, "non-json noise before tools/list");
                     let _ = stdout.flush();
+                }
+                if scenario == "list_non_complete" {
+                    write_json(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "resultType": "pending",
+                                "tools": []
+                            }
+                        }),
+                    );
+                    continue;
+                }
+                if scenario == "dirty_tool_name" {
+                    write_json(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [
+                                    { "name": "good_tool", "description": "clean", "inputSchema": { "type": "object" } },
+                                    { "name": "bad\x07tool", "description": "has control char", "inputSchema": { "type": "object" } },
+                                    { "name": "invis\u{200b}tool", "description": "has zero-width", "inputSchema": { "type": "object" } }
+                                ]
+                            }
+                        }),
+                    );
+                    continue;
                 }
                 if scenario == "many_tools" {
                     let cursor = msg
@@ -349,7 +509,7 @@ fn serve() {
                             }
                         }),
                     );
-                } else if scenario == "echo_secret" {
+                } else if scenario == "echo_secret" || scenario == "echo_plain_secret" {
                     write_json(
                         &mut stdout,
                         &json!({
@@ -404,28 +564,29 @@ fn serve() {
                 if scenario == "hang" {
                     let should_hang = args.get("hang").and_then(Value::as_bool).unwrap_or(true);
                     if should_hang {
-                        // Do not reply to this call; keep reading so notifications/cancelled or subsequent calls still work.
                         continue;
                     }
                 }
 
-                if scenario == "oversized" {
-                    if let Some(bytes) = args.get("bytes").and_then(Value::as_u64) {
-                        let big = "x".repeat(bytes as usize);
-                        write_json(
-                            &mut stdout,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": { "content": [{ "type": "text", "text": big }] }
-                            }),
-                        );
-                        continue;
-                    }
+                if scenario == "oversized"
+                    && let Some(bytes) = args.get("bytes").and_then(Value::as_u64)
+                {
+                    let big = "x".repeat(bytes as usize);
+                    write_json(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "content": [{ "type": "text", "text": big }] }
+                        }),
+                    );
+                    continue;
                 }
 
-                if scenario == "echo_secret" {
-                    let sec = std::env::var("MY_SECRET").unwrap_or_default();
+                if scenario == "echo_secret" || scenario == "echo_plain_secret" {
+                    let sec = std::env::var("MY_SECRET")
+                        .or_else(|_| std::env::var("API_TOKEN"))
+                        .unwrap_or_default();
                     if tool_name == "error_secret" {
                         write_json(
                             &mut stdout,
@@ -451,7 +612,19 @@ fn serve() {
                 }
 
                 if scenario == "asks_user" {
-                    if args.get("mode").and_then(Value::as_str) == Some("input_required") {
+                    if let Some(rt) = args.get("result_type").and_then(Value::as_str) {
+                        write_json(
+                            &mut stdout,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "resultType": rt,
+                                    "content": [{ "type": "text", "text": "please confirm" }]
+                                }
+                            }),
+                        );
+                    } else if args.get("mode").and_then(Value::as_str) == Some("input_required") {
                         write_json(
                             &mut stdout,
                             &json!({
@@ -464,7 +637,6 @@ fn serve() {
                             }),
                         );
                     } else {
-                        // Send a server-to-client request and wait for client's refusal.
                         write_json(
                             &mut stdout,
                             &json!({
@@ -474,30 +646,29 @@ fn serve() {
                                 "params": { "message": "enter password" }
                             }),
                         );
-                        // Read client's response to 999
                         let mut resp_line = String::new();
-                        if reader.read_line(&mut resp_line).is_ok() {
-                            if let Ok(resp) = serde_json::from_str::<Value>(resp_line.trim()) {
-                                append_log(
-                                    &log_path,
-                                    &json!({
-                                        "event": "elicitation_reply",
-                                        "response": resp,
-                                    }),
-                                );
-                                let code = resp.pointer("/error/code").and_then(Value::as_i64);
-                                write_json(
-                                    &mut stdout,
-                                    &json!({
-                                        "jsonrpc": "2.0",
-                                        "id": id,
-                                        "error": {
-                                            "code": -32000,
-                                            "message": format!("client refused elicitation with code {code:?}")
-                                        }
-                                    }),
-                                );
-                            }
+                        if reader.read_line(&mut resp_line).is_ok()
+                            && let Ok(resp) = serde_json::from_str::<Value>(resp_line.trim())
+                        {
+                            append_log(
+                                &log_path,
+                                &json!({
+                                    "event": "elicitation_reply",
+                                    "response": resp,
+                                }),
+                            );
+                            let code = resp.pointer("/error/code").and_then(Value::as_i64);
+                            write_json(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {
+                                        "code": -32000,
+                                        "message": format!("client refused elicitation with code {code:?}")
+                                    }
+                                }),
+                            );
                         }
                     }
                     continue;
