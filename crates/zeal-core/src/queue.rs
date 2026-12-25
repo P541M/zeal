@@ -7,11 +7,13 @@ use crate::bridge::{AgentCapability, CapabilityRegistry, DEFAULT_MAX_DELEGATION_
 use crate::config::{QueueConfig, SandboxSettings};
 use crate::engine::{BackendRegistry, PendingPermission};
 use crate::handoff::{HandoffRecord, build_handoff_bundle};
+use crate::orchestrator::Orchestrator;
 use crate::permissions::{
-    BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest, redact_secrets,
+    BrokerVerdict, PermissionBroker, PolicyOverlay, ToolPermissionRequest, redact_secrets,
 };
 use crate::routing::RateLimitTracker;
 use crate::store::{EventStore, TaskRecord, WorktreeRecord, now_unix_secs};
+use crate::trust::WorkspaceTrust;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -79,7 +81,7 @@ pub struct EnqueueTaskRequest {
 
 struct RunningTaskState {
     backend: BackendKind,
-    holds_slot: bool,
+    pending_asks: usize,
     cancel: CancellationToken,
     session_id: Option<String>,
 }
@@ -93,13 +95,16 @@ struct SchedulerState {
 
 impl SchedulerState {
     fn active_slots(&self) -> usize {
-        self.running.values().filter(|t| t.holds_slot).count()
+        self.running
+            .values()
+            .filter(|t| t.pending_asks == 0)
+            .count()
     }
 
     fn backend_slots(&self, backend: BackendKind) -> usize {
         self.running
             .values()
-            .filter(|t| t.holds_slot && t.backend == backend)
+            .filter(|t| t.pending_asks == 0 && t.backend == backend)
             .count()
     }
 }
@@ -115,6 +120,9 @@ pub(crate) struct QueueDeps {
     pub(crate) pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
     pub(crate) rate_limits: Arc<RateLimitTracker>,
     pub(crate) capabilities: Arc<CapabilityRegistry>,
+    pub(crate) orchestrator: Arc<Orchestrator>,
+    pub(crate) child_pid_hook: Arc<std::sync::Mutex<Option<zeal_agents::ChildPidCallback>>>,
+    pub(crate) child_pid_exit_hook: Arc<std::sync::Mutex<Option<zeal_agents::ChildPidCallback>>>,
     pub(crate) bridge_url: Arc<tokio::sync::OnceCell<String>>,
     pub(crate) state_dir: PathBuf,
     pub(crate) sandbox: SandboxSettings,
@@ -170,6 +178,24 @@ impl TaskQueueScheduler {
         }
         st.started = true;
         drop(st);
+
+        // Recover any tasks left Running/Parked by a prior crashed daemon.
+        let store_rec = Arc::clone(&self.deps.store);
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(tasks) = store_rec.list_tasks() {
+                for task in tasks {
+                    if matches!(task.status, TaskStatus::Running | TaskStatus::Parked) {
+                        let _ = store_rec.update_task_status(
+                            &task.id,
+                            TaskStatus::Failed,
+                            Some("interrupted by daemon restart"),
+                            Some(now_unix_secs()),
+                        );
+                    }
+                }
+            }
+        })
+        .await;
 
         let scheduler = Arc::clone(self);
         tokio::spawn(async move {
@@ -239,14 +265,20 @@ impl TaskQueueScheduler {
         Ok(records.iter().map(TaskRecord::to_summary).collect())
     }
 
-    /// Cancels a queued, running, or parked task.
+    /// Cancels a queued, running, or parked task (and any child subagents it spawned).
     pub async fn cancel(&self, task_id: &str) -> Result<bool, CoreError> {
-        let cancel_tok = {
+        let (cancel_tok, session_id) = {
             let st = self.state.lock().await;
-            st.running.get(task_id).map(|r| r.cancel.clone())
+            match st.running.get(task_id) {
+                Some(r) => (Some(r.cancel.clone()), r.session_id.clone()),
+                None => (None, None),
+            }
         };
         if let Some(tok) = cancel_tok {
             tok.cancel();
+        }
+        if let Some(sid) = session_id {
+            self.deps.orchestrator.cancel_children(&sid);
         }
         let store = Arc::clone(&self.deps.store);
         let tid = task_id.to_string();
@@ -279,7 +311,7 @@ impl TaskQueueScheduler {
                 return;
             };
             if let Some(running) = st.running.get_mut(&tid) {
-                running.holds_slot = false;
+                running.pending_asks = running.pending_asks.saturating_add(1);
             }
             tid
         };
@@ -299,16 +331,22 @@ impl TaskQueueScheduler {
 
     /// Transitions a parked task back to `Running` once its permission request resolves.
     pub async fn on_permission_resolved(&self, session_id: &str) {
-        let task_id = {
+        let (task_id, still_parked) = {
             let mut st = self.state.lock().await;
             let Some(tid) = st.session_to_task.get(session_id).cloned() else {
                 return;
             };
-            if let Some(running) = st.running.get_mut(&tid) {
-                running.holds_slot = true;
-            }
-            tid
+            let parked = if let Some(running) = st.running.get_mut(&tid) {
+                running.pending_asks = running.pending_asks.saturating_sub(1);
+                running.pending_asks > 0
+            } else {
+                false
+            };
+            (tid, parked)
         };
+        if still_parked {
+            return;
+        }
         let store = Arc::clone(&self.deps.store);
         let _ = tokio::task::spawn_blocking(move || {
             store.update_task_status(&task_id, TaskStatus::Running, None, None)
@@ -363,8 +401,7 @@ impl TaskQueueScheduler {
                         .deps
                         .rate_limits
                         .resolve_available(Some(self.deps.default_backend), &available, now)
-                        .ok()
-                        .or_else(|| available.first().copied()),
+                        .ok(),
                 }
             };
             let Some(backend_kind) = chosen_backend else {
@@ -385,7 +422,7 @@ impl TaskQueueScheduler {
                         task.id.clone(),
                         RunningTaskState {
                             backend: backend_kind,
-                            holds_slot: true,
+                            pending_asks: 0,
                             cancel,
                             session_id: task.session_id.clone(),
                         },
@@ -397,13 +434,26 @@ impl TaskQueueScheduler {
                 continue;
             }
 
-            launched = true;
+            // Re-check DB status so a concurrent CancelTask is never overwritten to Running.
             let store_upd = Arc::clone(&self.deps.store);
             let tid = task.id.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                store_upd.update_task_status(&tid, TaskStatus::Running, None, None)
+            let claimed = tokio::task::spawn_blocking(move || {
+                let cur = store_upd.get_task(&tid)?;
+                if cur.status != TaskStatus::Queued {
+                    return Ok::<_, CoreError>(false);
+                }
+                store_upd.update_task_status(&tid, TaskStatus::Running, None, None)?;
+                Ok(true)
             })
-            .await;
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false);
+            if !claimed {
+                self.state.lock().await.running.remove(&task.id);
+                continue;
+            }
+            launched = true;
 
             let scheduler = Arc::clone(self);
             tokio::spawn(async move {
@@ -439,12 +489,17 @@ impl TaskQueueScheduler {
         let tid = task.id.clone();
         let err_clone = error_msg.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            store.update_task_status(
+            if let Ok(cur) = store.get_task(&tid)
+                && cur.status == TaskStatus::Cancelled
+            {
+                return;
+            }
+            let _ = store.update_task_status(
                 &tid,
                 final_status,
                 err_clone.as_deref(),
                 Some(now_unix_secs()),
-            )
+            );
         })
         .await;
 
@@ -631,6 +686,36 @@ impl TaskQueueScheduler {
                         bearer_token: token.as_str().to_string(),
                     });
 
+            let store_trust = Arc::clone(&self.deps.store);
+            let ws_trust_root = task.workspace_root.clone();
+            let trust = tokio::task::spawn_blocking(move || {
+                WorkspaceTrust::evaluate(&store_trust, &ws_trust_root)
+            })
+            .await
+            .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?;
+            let effective_mode = trust.policy.overlay.clamp(task.autonomy_mode);
+            let protected_globs: Vec<String> = self
+                .deps
+                .broker
+                .protected_globs(&trust.policy.overlay)
+                .cloned()
+                .collect();
+
+            let spawned_pids: Arc<std::sync::Mutex<Vec<u32>>> =
+                Arc::new(std::sync::Mutex::new(Vec::new()));
+            let on_spawn: zeal_agents::ChildPidCallback = {
+                let slot = Arc::clone(&self.deps.child_pid_hook);
+                let recorded = Arc::clone(&spawned_pids);
+                Arc::new(move |pid| {
+                    if let Ok(mut list) = recorded.lock() {
+                        list.push(pid);
+                    }
+                    if let Some(cb) = slot.lock().ok().and_then(|s| s.clone()) {
+                        cb(pid);
+                    }
+                })
+            };
+
             let turn_req = BackendTurnRequest {
                 session_id: session_id.clone(),
                 workspace_root: work_dir.clone(),
@@ -641,7 +726,7 @@ impl TaskQueueScheduler {
                 project_config_trusted: false,
                 after_tool: None,
                 sandbox_policy: Some(sandbox_policy),
-                protected_globs: Vec::new(),
+                protected_globs,
                 turn_seq: 1,
                 allow_auto_compact: false,
                 external_tools: None,
@@ -651,8 +736,9 @@ impl TaskQueueScheduler {
 
             let on_permission = self.build_permission_callback(
                 session_id.clone(),
-                current_backend.as_str().to_string(),
-                task.autonomy_mode,
+                current_backend,
+                effective_mode,
+                trust.policy.overlay.clone(),
                 work_dir.clone(),
                 cancel.clone(),
             );
@@ -709,8 +795,26 @@ impl TaskQueueScheduler {
             });
 
             let run_res = backend
-                .run_turn(turn_req, ev_tx, on_permission, None, cancel.clone())
+                .run_turn(
+                    turn_req,
+                    ev_tx,
+                    on_permission,
+                    Some(on_spawn),
+                    cancel.clone(),
+                )
                 .await;
+            if let Some(exit_cb) = self
+                .deps
+                .child_pid_exit_hook
+                .lock()
+                .ok()
+                .and_then(|s| s.clone())
+                && let Ok(pids) = spawned_pids.lock()
+            {
+                for pid in pids.iter().copied() {
+                    exit_cb(pid);
+                }
+            }
             let _ = forward.await;
 
             if cancel.is_cancelled() || matches!(run_res, Err(zeal_agents::AgentError::Cancelled)) {
@@ -785,21 +889,31 @@ impl TaskQueueScheduler {
     fn build_permission_callback(
         self: &Arc<Self>,
         session_id: String,
-        backend_name: String,
+        backend_kind: BackendKind,
         autonomy_mode: AutonomyMode,
+        overlay: PolicyOverlay,
         work_dir: PathBuf,
         cancel: CancellationToken,
     ) -> PermissionCallback {
         let scheduler = Arc::clone(self);
+        let backend_name = backend_kind.as_str().to_string();
         Arc::new(move |query: BackendPermissionQuery| {
             let scheduler = Arc::clone(&scheduler);
+            let overlay = overlay.clone();
             let session_id = session_id.clone();
             let backend_name = backend_name.clone();
             let work_dir = work_dir.clone();
             let cancel = cancel.clone();
             Box::pin(async move {
-                let (action, target_paths, command) =
-                    classify_queue_tool(&query.tool_name, &query.input);
+                let (action, target_paths, command) = if backend_kind == BackendKind::Native {
+                    PermissionBroker::classify_native_tool(
+                        &query.tool_name,
+                        &query.input,
+                        &work_dir,
+                    )
+                } else {
+                    PermissionBroker::classify_tool(&query.tool_name, &query.input, &work_dir)
+                };
                 let req = ToolPermissionRequest {
                     session_id: session_id.clone(),
                     agent_id: None,
@@ -810,11 +924,12 @@ impl TaskQueueScheduler {
                     command,
                     raw_args_json: query.input.to_string(),
                 };
-                match scheduler
-                    .deps
-                    .broker
-                    .evaluate(autonomy_mode, &work_dir, &req)
-                {
+                match scheduler.deps.broker.evaluate_with_overlay(
+                    autonomy_mode,
+                    &work_dir,
+                    &req,
+                    &overlay,
+                ) {
                     BrokerVerdict::Allow { .. } => BackendPermissionReply::Allow {
                         updated_input: Some(query.input),
                     },
@@ -958,35 +1073,6 @@ fn build_queue_sandbox_policy(
             .map(|mb| mb.saturating_mul(1024 * 1024)),
         max_processes: settings.max_processes,
     }
-}
-
-fn classify_queue_tool(
-    tool_name: &str,
-    input: &serde_json::Value,
-) -> (ToolActionKind, Vec<PathBuf>, Option<String>) {
-    let lower = tool_name.to_ascii_lowercase();
-    let mut paths = Vec::new();
-    for key in ["path", "file_path", "filePath", "target_path"] {
-        if let Some(p) = input.get(key).and_then(serde_json::Value::as_str) {
-            paths.push(PathBuf::from(p));
-        }
-    }
-    let action = if lower.contains("read") || lower == "list_files" {
-        ToolActionKind::Read
-    } else if lower.contains("search") || lower == "grep" || lower == "glob" {
-        ToolActionKind::Search
-    } else if lower.contains("write") || lower.contains("edit") || lower.contains("patch") {
-        ToolActionKind::Edit
-    } else if lower.contains("bash") || lower.contains("shell") || lower.contains("exec") {
-        ToolActionKind::Shell
-    } else {
-        ToolActionKind::External
-    };
-    let command = input
-        .get("command")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
-    (action, paths, command)
 }
 
 fn short_id(raw: &str) -> String {

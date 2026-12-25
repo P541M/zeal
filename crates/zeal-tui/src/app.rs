@@ -1100,6 +1100,11 @@ impl TuiApp {
                 self.queue_drawer.set_tasks(tasks);
             }
             ServerEvent::CrossReviewCompleted { review } => {
+                if self.session_id.is_some()
+                    && self.session_id.as_deref() != Some(review.session_id.as_str())
+                {
+                    return;
+                }
                 let count = review.findings.len();
                 let reviewer = review.reviewer_backend.as_str();
                 self.push_system(format!(

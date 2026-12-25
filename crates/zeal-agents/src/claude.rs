@@ -73,7 +73,18 @@ fn write_bridge_mcp_config(
     dir: &std::path::Path,
     bridge: &BridgeEndpointConfig,
 ) -> Result<TempBridgeConfig, AgentError> {
-    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)?;
+    }
     let path = dir.join(format!("claude-{}.json", uuid::Uuid::new_v4()));
     let body = json!({
         "mcpServers": {
@@ -223,12 +234,13 @@ impl AgentBackend for ClaudeCodeBackend {
             // Inject the scoped Internal MCP Bridge via a short-lived private config file
             // so the bearer token is never exposed on process command-line arguments (D18).
             let _bridge_file = if let Some(ref bridge) = req.bridge_endpoint {
-                let dir = req
-                    .sandbox_policy
-                    .as_ref()
-                    .map(|p| p.temp_dir.clone())
-                    .unwrap_or_else(|| std::env::temp_dir().join("zeal-mcp-bridge"));
-                let file = write_bridge_mcp_config(&dir, bridge)?;
+                let Some(policy) = req.sandbox_policy.as_ref() else {
+                    return Err(AgentError::SpawnFailed(
+                        "refusing to write MCP bridge bearer token without a sandboxed temp_dir"
+                            .to_string(),
+                    ));
+                };
+                let file = write_bridge_mcp_config(&policy.temp_dir, bridge)?;
                 args.push("--mcp-config".to_string());
                 args.push(file.path.to_string_lossy().into_owned());
                 Some(file)

@@ -148,10 +148,18 @@ impl BackendRegistry {
         self.backends.get(&kind).cloned()
     }
 
-    /// Returns all registered [`BackendKind`] keys.
+    /// Returns all registered [`BackendKind`] keys in deterministic order.
     #[must_use]
     pub fn kinds(&self) -> Vec<BackendKind> {
-        self.backends.keys().copied().collect()
+        let mut keys: Vec<BackendKind> = self.backends.keys().copied().collect();
+        keys.sort_by_key(|k| match k {
+            BackendKind::Claude => 0,
+            BackendKind::Codex => 1,
+            BackendKind::Native => 2,
+            BackendKind::Acp => 3,
+            BackendKind::Echo => 4,
+        });
+        keys
     }
 }
 
@@ -1048,6 +1056,8 @@ impl CoreEngine {
         let pending_permissions = Arc::new(Mutex::new(HashMap::new()));
         let write_lock = Arc::new(Mutex::new(()));
         let bridge_url = Arc::new(tokio::sync::OnceCell::new());
+        let child_pid_hook = Arc::new(std::sync::Mutex::new(None));
+        let child_pid_exit_hook = Arc::new(std::sync::Mutex::new(None));
         let orchestrator = Arc::new(
             Orchestrator::new(
                 Arc::clone(&store),
@@ -1058,7 +1068,11 @@ impl CoreEngine {
                 config.checkpoints.git_binary.clone(),
                 tx.clone(),
             )
-            .with_broker(Arc::clone(&broker)),
+            .with_broker(Arc::clone(&broker))
+            .with_pid_hooks(
+                Arc::clone(&child_pid_hook),
+                Arc::clone(&child_pid_exit_hook),
+            ),
         );
         let queue = Arc::new(TaskQueueScheduler::new(
             config.queue.clone(),
@@ -1071,6 +1085,9 @@ impl CoreEngine {
                 pending_permissions: Arc::clone(&pending_permissions),
                 rate_limits: Arc::clone(&rate_limits),
                 capabilities: Arc::clone(&capabilities),
+                orchestrator: Arc::clone(&orchestrator),
+                child_pid_hook: Arc::clone(&child_pid_hook),
+                child_pid_exit_hook: Arc::clone(&child_pid_exit_hook),
                 bridge_url: Arc::clone(&bridge_url),
                 state_dir: state_dir.clone(),
                 sandbox: config.sandbox.clone(),
@@ -1097,8 +1114,8 @@ impl CoreEngine {
             broker,
             backends,
             default_backend,
-            child_pid_hook: Arc::new(std::sync::Mutex::new(None)),
-            child_pid_exit_hook: Arc::new(std::sync::Mutex::new(None)),
+            child_pid_hook,
+            child_pid_exit_hook,
             session_turns: Arc::new(Mutex::new(HashMap::new())),
             pending_permissions,
             rate_limits,
@@ -1226,6 +1243,7 @@ impl CoreEngine {
     /// Cancels side questions, background tasks, the Internal MCP Bridge, and all MCP servers.
     /// Call this before the process ends.
     pub async fn shutdown(&self) {
+        self.orchestrator.cancel_all();
         self.queue.shutdown().await;
         self.bridge_cancel.cancel();
         if let Some(bridge) = self.bridge.lock().await.take() {
@@ -1474,10 +1492,14 @@ impl CoreEngine {
                     None => None,
                 };
 
-                // Ensure the loopback Internal MCP Bridge is running before external CLI turns (D18).
+                // Ensure the loopback Internal MCP Bridge is running before turns that
+                // can delegate to external CLIs (D18).
                 if matches!(
                     session.active_backend,
-                    BackendKind::Claude | BackendKind::Codex | BackendKind::Acp
+                    BackendKind::Claude
+                        | BackendKind::Codex
+                        | BackendKind::Acp
+                        | BackendKind::Native
                 ) {
                     let _ = self.ensure_bridge().await;
                 }

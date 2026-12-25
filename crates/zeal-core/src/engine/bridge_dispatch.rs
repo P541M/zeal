@@ -435,7 +435,7 @@ impl CoreEngine {
             turns
                 .get(&session_id)
                 .and_then(|s| s.active_cancel.clone())
-                .unwrap_or_default()
+                .unwrap_or_else(|| self.bridge_cancel.child_token())
         };
         let reply_sid = parent_cap.session_id.clone();
         tokio::spawn(async move {

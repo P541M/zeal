@@ -344,3 +344,56 @@ async fn bridge_memory_save_rejects_global_scope() {
 
     cancel.cancel();
 }
+
+#[tokio::test]
+async fn bridge_rejects_duplicate_host_bad_ipv6_suffix_and_chunked_encoding() {
+    let registry = Arc::new(CapabilityRegistry::new());
+    let dispatcher = Arc::new(RecordingDispatcher::new());
+    let cancel = CancellationToken::new();
+    let token = registry.issue(sample_cap("agent-http", AutonomyMode::Supervised, 0, 2));
+    let bridge = InternalMcpBridge::start(Arc::clone(&registry), dispatcher, cancel.clone())
+        .await
+        .expect("start bridge");
+    let url = bridge.endpoint_url();
+    let addr = url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split('/').next())
+        .expect("addr");
+    let auth = format!("Bearer {}", token.as_str());
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}).to_string();
+
+    async fn send_raw(addr: &str, raw: &str) -> u16 {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream.write_all(raw.as_bytes()).await.expect("write");
+        stream.flush().await.expect("flush");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.expect("read");
+        resp.lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .expect("status")
+    }
+
+    // 1. Duplicate Host header (evil + loopback) -> 400.
+    let dup_host = format!(
+        "POST /mcp HTTP/1.1\r\nHost: evil.example\r\nHost: {addr}\r\nAuthorization: {auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    assert_eq!(send_raw(addr, &dup_host).await, 400);
+
+    // 2. Malformed IPv6 Host suffix `[::1]evil.com` -> 403.
+    let bad_ipv6 = format!(
+        "POST /mcp HTTP/1.1\r\nHost: [::1]evil.com\r\nAuthorization: {auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    assert_eq!(send_raw(addr, &bad_ipv6).await, 403);
+
+    // 3. Transfer-Encoding: chunked -> 501 (not silently ignored as empty body).
+    let chunked = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {auth}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
+    );
+    assert_eq!(send_raw(addr, &chunked).await, 501);
+
+    cancel.cancel();
+}

@@ -5,10 +5,9 @@ use crate::CoreError;
 use crate::bridge::{AgentCapability, CapabilityRegistry};
 use crate::config::SandboxSettings;
 use crate::engine::BackendRegistry;
-use crate::permissions::{
-    BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest, redact_secrets,
-};
+use crate::permissions::{BrokerVerdict, PermissionBroker, ToolPermissionRequest, redact_secrets};
 use crate::store::{AgentRecord, EventStore, WorktreeRecord, now_unix_secs};
+use crate::trust::WorkspaceTrust;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -80,6 +79,8 @@ pub struct Orchestrator {
     backends: Arc<BackendRegistry>,
     registry: Arc<CapabilityRegistry>,
     broker: Option<Arc<PermissionBroker>>,
+    child_pid_hook: Option<Arc<std::sync::Mutex<Option<zeal_agents::ChildPidCallback>>>>,
+    child_pid_exit_hook: Option<Arc<std::sync::Mutex<Option<zeal_agents::ChildPidCallback>>>>,
     state_dir: PathBuf,
     sandbox: SandboxSettings,
     git_binary: Option<PathBuf>,
@@ -104,6 +105,8 @@ impl Orchestrator {
             backends,
             registry,
             broker: None,
+            child_pid_hook: None,
+            child_pid_exit_hook: None,
             state_dir,
             sandbox,
             git_binary,
@@ -120,6 +123,18 @@ impl Orchestrator {
         self
     }
 
+    /// Attaches daemon child-PID registration/exit hooks (D18 peer-PID ancestry).
+    #[must_use]
+    pub fn with_pid_hooks(
+        mut self,
+        on_spawn: Arc<std::sync::Mutex<Option<zeal_agents::ChildPidCallback>>>,
+        on_exit: Arc<std::sync::Mutex<Option<zeal_agents::ChildPidCallback>>>,
+    ) -> Self {
+        self.child_pid_hook = Some(on_spawn);
+        self.child_pid_exit_hook = Some(on_exit);
+        self
+    }
+
     /// Cancels all active child subagents owned by `parent_session_id` and
     /// immediately revokes their Internal MCP Bridge tokens.
     pub fn cancel_children(&self, parent_session_id: &str) {
@@ -130,6 +145,20 @@ impl Orchestrator {
             .and_then(|mut map| map.remove(parent_session_id))
             .unwrap_or_default();
         for (agent_id, token) in children {
+            token.cancel();
+            self.registry.revoke(&agent_id);
+        }
+    }
+
+    /// Cancels all active child subagents across every session (used during shutdown).
+    pub fn cancel_all(&self) {
+        let all: Vec<(String, CancellationToken)> = self
+            .active_children
+            .lock()
+            .ok()
+            .map(|mut map| map.drain().flat_map(|(_, v)| v).collect())
+            .unwrap_or_default();
+        for (agent_id, token) in all {
             token.cancel();
             self.registry.revoke(&agent_id);
         }
@@ -150,6 +179,9 @@ impl Orchestrator {
         bridge_url: Option<String>,
         parent_cancel: &CancellationToken,
     ) -> Result<DelegationResult, CoreError> {
+        if parent_cancel.is_cancelled() {
+            return Err(CoreError::Internal("parent turn cancelled".to_string()));
+        }
         let requested_mode = if req.read_only {
             AutonomyMode::Plan
         } else if parent_cap.autonomy_mode == AutonomyMode::Plan {
@@ -220,6 +252,10 @@ impl Orchestrator {
         let token = self.registry.issue(child_cap.clone());
         let child_cancel = parent_cancel.child_token();
         if let Ok(mut map) = self.active_children.lock() {
+            if parent_cancel.is_cancelled() {
+                self.registry.revoke(&child_agent_id);
+                return Err(CoreError::Internal("parent turn cancelled".to_string()));
+            }
             map.entry(req.parent_session_id.clone())
                 .or_default()
                 .push((child_agent_id.clone(), child_cancel.clone()));
@@ -267,6 +303,37 @@ impl Orchestrator {
             bearer_token: token.as_str().to_string(),
         });
 
+        let store_trust = Arc::clone(&self.store);
+        let ws_trust_root = parent_cap.workspace_root.to_string_lossy().into_owned();
+        let trust = tokio::task::spawn_blocking(move || {
+            WorkspaceTrust::evaluate(&store_trust, &ws_trust_root)
+        })
+        .await
+        .map_err(|err| CoreError::Internal(format!("trust eval failed: {err}")))?;
+        let effective_mode = trust.policy.overlay.clamp(child_cap.autonomy_mode);
+        let protected_globs: Vec<String> = match self.broker {
+            Some(ref broker) => broker
+                .protected_globs(&trust.policy.overlay)
+                .cloned()
+                .collect(),
+            None => trust.policy.overlay.extra_protected_globs.clone(),
+        };
+
+        let spawned_pids: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let on_spawn: Option<zeal_agents::ChildPidCallback> =
+            self.child_pid_hook.as_ref().map(|hook_slot| {
+                let slot = Arc::clone(hook_slot);
+                let recorded = Arc::clone(&spawned_pids);
+                Arc::new(move |pid| {
+                    if let Ok(mut list) = recorded.lock() {
+                        list.push(pid);
+                    }
+                    if let Some(cb) = slot.lock().ok().and_then(|s| s.clone()) {
+                        cb(pid);
+                    }
+                }) as zeal_agents::ChildPidCallback
+            });
+
         let turn_req = BackendTurnRequest {
             session_id: req.parent_session_id.clone(),
             workspace_root: work_dir.clone(),
@@ -277,7 +344,7 @@ impl Orchestrator {
             project_config_trusted: false,
             after_tool: None,
             sandbox_policy: Some(sandbox_policy),
-            protected_globs: Vec::new(),
+            protected_globs,
             turn_seq: 0,
             allow_auto_compact: false,
             external_tools: None,
@@ -287,10 +354,11 @@ impl Orchestrator {
 
         let on_permission = build_child_permission_callback(
             self.broker.clone(),
-            child_cap.autonomy_mode,
+            effective_mode,
+            trust.policy.overlay.clone(),
             req.parent_session_id.clone(),
             child_agent_id.clone(),
-            req.backend.as_str().to_string(),
+            req.backend,
             work_dir.clone(),
         );
 
@@ -306,8 +374,22 @@ impl Orchestrator {
         });
 
         let run_res = backend
-            .run_turn(turn_req, ev_tx, on_permission, None, child_cancel.clone())
+            .run_turn(
+                turn_req,
+                ev_tx,
+                on_permission,
+                on_spawn,
+                child_cancel.clone(),
+            )
             .await;
+        if let Some(exit_slot) = self.child_pid_exit_hook.as_ref()
+            && let Some(exit_cb) = exit_slot.lock().ok().and_then(|s| s.clone())
+            && let Ok(pids) = spawned_pids.lock()
+        {
+            for pid in pids.iter().copied() {
+                exit_cb(pid);
+            }
+        }
         let summary_raw = collect.await.unwrap_or_default();
         let summary = redact_secrets(summary_raw.trim());
 
@@ -435,13 +517,16 @@ fn build_child_sandbox_policy(
 fn build_child_permission_callback(
     broker: Option<Arc<PermissionBroker>>,
     autonomy_mode: AutonomyMode,
+    overlay: crate::permissions::PolicyOverlay,
     session_id: String,
     agent_id: String,
-    backend_name: String,
+    backend_kind: BackendKind,
     work_dir: PathBuf,
 ) -> PermissionCallback {
+    let backend_name = backend_kind.as_str().to_string();
     Arc::new(move |query: BackendPermissionQuery| {
         let broker = broker.clone();
+        let overlay = overlay.clone();
         let session_id = session_id.clone();
         let agent_id = agent_id.clone();
         let backend_name = backend_name.clone();
@@ -453,8 +538,11 @@ fn build_child_permission_callback(
                     message: "no permission broker configured for delegated child".to_string(),
                 };
             };
-            let (action, target_paths, command) =
-                classify_child_tool(&query.tool_name, &query.input);
+            let (action, target_paths, command) = if backend_kind == BackendKind::Native {
+                PermissionBroker::classify_native_tool(&query.tool_name, &query.input, &work_dir)
+            } else {
+                PermissionBroker::classify_tool(&query.tool_name, &query.input, &work_dir)
+            };
             let req = ToolPermissionRequest {
                 session_id,
                 agent_id: Some(agent_id),
@@ -465,7 +553,7 @@ fn build_child_permission_callback(
                 command,
                 raw_args_json: query.input.to_string(),
             };
-            match broker.evaluate(autonomy_mode, &work_dir, &req) {
+            match broker.evaluate_with_overlay(autonomy_mode, &work_dir, &req, &overlay) {
                 BrokerVerdict::Allow { .. } => BackendPermissionReply::Allow {
                     updated_input: Some(query.input),
                 },
@@ -478,33 +566,4 @@ fn build_child_permission_callback(
             }
         })
     })
-}
-
-fn classify_child_tool(
-    tool_name: &str,
-    input: &serde_json::Value,
-) -> (ToolActionKind, Vec<PathBuf>, Option<String>) {
-    let lower = tool_name.to_ascii_lowercase();
-    let mut paths = Vec::new();
-    for key in ["path", "file_path", "filePath", "target_path"] {
-        if let Some(p) = input.get(key).and_then(serde_json::Value::as_str) {
-            paths.push(PathBuf::from(p));
-        }
-    }
-    let action = if lower.contains("read") || lower == "list_files" || lower == "ast_outline" {
-        ToolActionKind::Read
-    } else if lower.contains("search") || lower == "grep" || lower == "glob" {
-        ToolActionKind::Search
-    } else if lower.contains("write") || lower.contains("edit") || lower.contains("patch") {
-        ToolActionKind::Edit
-    } else if lower.contains("bash") || lower.contains("shell") || lower.contains("exec") {
-        ToolActionKind::Shell
-    } else {
-        ToolActionKind::External
-    };
-    let command = input
-        .get("command")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
-    (action, paths, command)
 }

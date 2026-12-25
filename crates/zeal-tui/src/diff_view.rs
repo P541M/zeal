@@ -39,15 +39,20 @@ impl DiffReviewState {
 
     /// Stores a cross-agent review result to render inline on matching `(file, line)` hunks.
     pub fn set_review(&mut self, review: CrossReviewSummary) {
-        if self.worktree_id.as_deref() == Some(review.worktree_id.as_str())
-            || self.worktree_id.is_none()
-        {
+        if self.worktree_id.as_deref() == Some(review.worktree_id.as_str()) {
             self.review = Some(review);
         }
     }
 
     /// Populates the state with a fresh diff, selecting all hunks by default.
     pub fn set_diff(&mut self, worktree_id: String, files: Vec<FileDiff>) {
+        if self
+            .review
+            .as_ref()
+            .is_some_and(|r| r.worktree_id != worktree_id)
+        {
+            self.review = None;
+        }
         self.worktree_id = Some(worktree_id);
         self.selected_hunks = files
             .iter()
@@ -179,13 +184,31 @@ impl DiffReviewState {
                         .add_modifier(Modifier::BOLD),
                 )));
 
-                // File-level or summary findings with no specific line number.
+                // File-level findings or findings whose line falls outside displayed hunks.
                 if let Some(ref review) = self.review {
-                    for finding in review
-                        .findings
+                    let hunk_new_lines: HashSet<usize> = file
+                        .hunks
                         .iter()
-                        .filter(|f| f.file == file.path && f.line.is_none())
-                    {
+                        .flat_map(|h| {
+                            let mut n = h.new_start;
+                            h.lines.iter().filter_map(move |l| {
+                                if l.kind == DiffLineKind::Remove {
+                                    None
+                                } else {
+                                    let cur = n;
+                                    n += 1;
+                                    Some(cur)
+                                }
+                            })
+                        })
+                        .collect();
+                    for finding in review.findings.iter().filter(|f| {
+                        f.file == file.path
+                            && match f.line {
+                                None => true,
+                                Some(line) => !hunk_new_lines.contains(&(line as usize)),
+                            }
+                    }) {
                         lines.push(render_finding_line(finding));
                     }
                 }
@@ -369,5 +392,64 @@ mod tests {
                 reviewer_model: None,
             })
         );
+    }
+
+    #[test]
+    fn diff_view_clears_stale_review_and_shows_out_of_hunk_findings() {
+        let mut state = DiffReviewState::default();
+        state.set_diff(
+            "wt-1".to_string(),
+            vec![FileDiff {
+                path: "src/lib.rs".to_string(),
+                status: FileDiffStatus::Modified,
+                hunks: vec![DiffHunk {
+                    id: "h1".to_string(),
+                    old_start: 1,
+                    old_lines: 1,
+                    new_start: 1,
+                    new_lines: 1,
+                    lines: vec![DiffLine {
+                        kind: DiffLineKind::Add,
+                        content: "fn a() {}".to_string(),
+                    }],
+                }],
+            }],
+        );
+        state.set_review(CrossReviewSummary {
+            id: "rev-1".to_string(),
+            session_id: "sess-1".to_string(),
+            worktree_id: "wt-1".to_string(),
+            author_backend: BackendKind::Claude,
+            reviewer_backend: BackendKind::Codex,
+            status: "completed".to_string(),
+            findings: vec![ReviewFinding {
+                file: "src/lib.rs".to_string(),
+                line: Some(999),
+                severity: ReviewSeverity::Critical,
+                comment: "out of hunk note".to_string(),
+            }],
+            created_at: 1_760_000_000,
+        });
+
+        let backend = TestBackend::new(100, 20);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|f| state.render(f, f.area())).expect("draw");
+        let buf = terminal.backend().buffer();
+        let text: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("out of hunk note"),
+            "out-of-hunk finding must still render:\n{text}"
+        );
+
+        // Switching to wt-2 must clear wt-1's review.
+        state.set_diff("wt-2".to_string(), vec![]);
+        assert!(state.review.is_none());
     }
 }

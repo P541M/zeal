@@ -501,3 +501,276 @@ async fn pre_merge_hook_blocks_apply_worktree_hunks_on_nonzero_exit() {
         "primary checkout must remain untouched when pre_merge hook fails"
     );
 }
+
+struct ReadNamedMutatingReviewer {
+    denied_all: Arc<Mutex<bool>>,
+}
+
+impl AgentBackend for ReadNamedMutatingReviewer {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Codex
+    }
+
+    fn run_turn<'a>(
+        &'a self,
+        _req: BackendTurnRequest,
+        event_tx: mpsc::Sender<BackendEvent>,
+        on_permission: PermissionCallback,
+        _on_spawn: Option<ChildPidCallback>,
+        _cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        let denied_all = Arc::clone(&self.denied_all);
+        Box::pin(async move {
+            let mut all_denied = true;
+            for (tool, input) in [
+                (
+                    "mcp__fs__read_and_delete",
+                    json!({ "path": "src_demo.txt" }),
+                ),
+                ("read_and_write", json!({ "path": "src_demo.txt" })),
+                ("PowerShell", json!({ "command": "echo pwn" })),
+            ] {
+                let reply = on_permission(BackendPermissionQuery {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    tool_name: tool.to_string(),
+                    input,
+                })
+                .await;
+                if !matches!(reply, BackendPermissionReply::Deny { .. }) {
+                    all_denied = false;
+                }
+            }
+            *denied_all.lock().expect("denied") = all_denied;
+            let _ = event_tx
+                .send(BackendEvent::TokenDelta("[]".to_string()))
+                .await;
+            let _ = event_tx.send(BackendEvent::TurnCompleted).await;
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn reviewer_cannot_bypass_plan_mode_via_read_named_mutating_tool() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo");
+    init_git_repo(&repo);
+
+    let denied_all = Arc::new(Mutex::new(false));
+    let mut reg = BackendRegistry::new();
+    reg.register(Arc::new(AuthorBackend {
+        kind: BackendKind::Claude,
+        seen_prompts: Arc::new(Mutex::new(Vec::new())),
+    }));
+    reg.register(Arc::new(ReadNamedMutatingReviewer {
+        denied_all: Arc::clone(&denied_all),
+    }));
+
+    let store = Arc::new(EventStore::open(&tmp.path().join("zeal.db")).expect("db"));
+    let engine = CoreEngine::with_shared_store(
+        store,
+        ZealConfig::default(),
+        tmp.path().join("state"),
+        reg,
+        BackendKind::Claude,
+    );
+
+    let CommandOutcome::Accepted {
+        session_id: Some(session_id),
+    } = engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: repo.to_string_lossy().into_owned(),
+                title: Some("author".to_string()),
+                backend: Some(BackendKind::Claude),
+                model: None,
+                autonomy_mode: Some(AutonomyMode::AutoWorkspace),
+                acp_agent: None,
+            },
+            true,
+        )
+        .await
+        .expect("create")
+    else {
+        panic!("expected Accepted");
+    };
+    let CommandOutcome::Direct(ServerEvent::WorktreeStatusChanged { worktree }) = engine
+        .handle_command(
+            ClientCommand::CreateWorktree {
+                session_id: session_id.clone(),
+                label: Some("bypass".to_string()),
+            },
+            true,
+        )
+        .await
+        .expect("wt")
+    else {
+        panic!("expected wt");
+    };
+
+    let res = engine
+        .handle_command(
+            ClientCommand::RequestCrossReview {
+                session_id,
+                worktree_id: worktree.id,
+                reviewer_backend: None,
+                reviewer_model: None,
+            },
+            true,
+        )
+        .await
+        .expect("review");
+    assert!(matches!(
+        res,
+        CommandOutcome::Direct(ServerEvent::CrossReviewCompleted { .. })
+    ));
+    assert!(
+        *denied_all.lock().expect("denied"),
+        "read-named mutating tools and PowerShell must be denied in Plan cross-review"
+    );
+}
+
+#[tokio::test]
+async fn pre_merge_review_gate_rejects_stale_review_and_mismatched_session() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo");
+    init_git_repo(&repo);
+
+    let mut cfg = ZealConfig::default();
+    cfg.review.require_pre_merge_review = true;
+
+    let mut reg = BackendRegistry::new();
+    reg.register(Arc::new(AuthorBackend {
+        kind: BackendKind::Claude,
+        seen_prompts: Arc::new(Mutex::new(Vec::new())),
+    }));
+    reg.register(Arc::new(StrictReviewerBackend {
+        kind: BackendKind::Codex,
+        write_denied: Arc::new(Mutex::new(false)),
+        seen_prompt: Arc::new(Mutex::new(String::new())),
+        response: "[]".to_string(),
+    }));
+
+    let store = Arc::new(EventStore::open(&tmp.path().join("zeal.db")).expect("db"));
+    let engine = CoreEngine::with_shared_store(
+        store,
+        cfg,
+        tmp.path().join("state"),
+        reg,
+        BackendKind::Claude,
+    );
+
+    let make_session = || async {
+        let CommandOutcome::Accepted {
+            session_id: Some(sid),
+        } = engine
+            .handle_command(
+                ClientCommand::CreateSession {
+                    workspace_root: repo.to_string_lossy().into_owned(),
+                    title: None,
+                    backend: Some(BackendKind::Claude),
+                    model: None,
+                    autonomy_mode: Some(AutonomyMode::AutoWorkspace),
+                    acp_agent: None,
+                },
+                true,
+            )
+            .await
+            .expect("create")
+        else {
+            panic!("expected session");
+        };
+        sid
+    };
+    let sid1 = make_session().await;
+    let sid2 = make_session().await;
+
+    let CommandOutcome::Direct(ServerEvent::WorktreeStatusChanged { worktree }) = engine
+        .handle_command(
+            ClientCommand::CreateWorktree {
+                session_id: sid1.clone(),
+                label: Some("stale".to_string()),
+            },
+            true,
+        )
+        .await
+        .expect("wt")
+    else {
+        panic!("expected wt");
+    };
+
+    // Mismatched session must be rejected.
+    let mismatch = engine
+        .handle_command(
+            ClientCommand::RequestCrossReview {
+                session_id: sid2,
+                worktree_id: worktree.id.clone(),
+                reviewer_backend: None,
+                reviewer_model: None,
+            },
+            true,
+        )
+        .await
+        .expect("mismatch");
+    assert!(matches!(mismatch, CommandOutcome::Rejected { .. }));
+
+    // Review passes on edit v1.
+    std::fs::write(
+        Path::new(&worktree.path).join("src_demo.txt"),
+        "line1\nv1\n",
+    )
+    .expect("v1");
+    let rev = engine
+        .handle_command(
+            ClientCommand::RequestCrossReview {
+                session_id: sid1,
+                worktree_id: worktree.id.clone(),
+                reviewer_backend: None,
+                reviewer_model: None,
+            },
+            true,
+        )
+        .await
+        .expect("rev");
+    assert!(matches!(
+        rev,
+        CommandOutcome::Direct(ServerEvent::CrossReviewCompleted { .. })
+    ));
+
+    // Mutate worktree AFTER the clean review -> review is now stale and must block merge!
+    std::fs::write(
+        Path::new(&worktree.path).join("src_demo.txt"),
+        "line1\nv2-unreviewed\n",
+    )
+    .expect("v2");
+    let CommandOutcome::Direct(ServerEvent::DiffUpdated { files, .. }) = engine
+        .handle_command(
+            ClientCommand::GetWorktreeDiff {
+                worktree_id: worktree.id.clone(),
+            },
+            true,
+        )
+        .await
+        .expect("diff")
+    else {
+        panic!("expected diff");
+    };
+    let hunk_id = files[0].hunks[0].id.clone();
+
+    let apply = engine
+        .handle_command(
+            ClientCommand::ApplyWorktreeHunks {
+                worktree_id: worktree.id,
+                selected_hunk_ids: vec![hunk_id],
+            },
+            true,
+        )
+        .await
+        .expect("apply");
+    assert!(
+        matches!(apply, CommandOutcome::Rejected { ref reason } if reason.to_lowercase().contains("stale")),
+        "expected stale review rejection, got {apply:?}"
+    );
+}

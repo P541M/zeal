@@ -1851,21 +1851,49 @@ async fn run_review_cmd(
         Some(sid) => sid,
         None => {
             conn.send_command(ClientCommand::ListSessions).await?;
-            loop {
+            let sessions = loop {
                 let Some(env) = conn.recv_event().await? else {
                     bail!("daemon closed connection while listing sessions");
                 };
                 match env.event {
-                    ServerEvent::SessionList { sessions } => {
-                        let Some(first) = sessions.first() else {
-                            bail!("no sessions found; pass --session <ID>");
-                        };
-                        break first.session_id.clone();
-                    }
+                    ServerEvent::SessionList { sessions } => break sessions,
                     ServerEvent::CommandRejected { reason } => bail!("{reason}"),
                     _ => {}
                 }
+            };
+            if sessions.is_empty() {
+                bail!("no sessions found; pass --session <ID>");
             }
+            let mut found_sid = None;
+            for s in &sessions {
+                conn.send_command(ClientCommand::ListWorktrees {
+                    session_id: s.session_id.clone(),
+                })
+                .await?;
+                loop {
+                    let Some(env) = conn.recv_event().await? else {
+                        bail!("daemon closed connection while locating worktree");
+                    };
+                    match env.event {
+                        ServerEvent::WorktreeList { worktrees } => {
+                            if worktrees.iter().any(|w| w.id == worktree_id) {
+                                found_sid = Some(s.session_id.clone());
+                            }
+                            break;
+                        }
+                        ServerEvent::CommandRejected { .. } => break,
+                        _ => {}
+                    }
+                }
+                if found_sid.is_some() {
+                    break;
+                }
+            }
+            found_sid.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "could not find session owning worktree '{worktree_id}'; pass --session <ID>"
+                )
+            })?
         }
     };
 

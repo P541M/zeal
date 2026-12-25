@@ -298,6 +298,12 @@ impl InternalMcpBridge {
     }
 }
 
+impl Drop for InternalMcpBridge {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 struct ParsedHttpRequest {
     method: String,
     path: String,
@@ -340,14 +346,28 @@ async fn read_http_request(
     let mut headers = HashMap::new();
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            let key = name.trim().to_ascii_lowercase();
+            let val = value.trim().to_string();
+            // Reject duplicate security-sensitive headers to prevent request smuggling.
+            if matches!(key.as_str(), "host" | "content-length" | "authorization")
+                && headers.contains_key(&key)
+            {
+                return Err((400, "duplicate header rejected"));
+            }
+            headers.insert(key, val);
         }
     }
 
-    let content_length = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
+    if headers.contains_key("transfer-encoding") {
+        return Err((501, "Transfer-Encoding is not supported"));
+    }
+
+    let content_length = match headers.get("content-length") {
+        None => 0,
+        Some(v) => v
+            .parse::<usize>()
+            .map_err(|_| (400, "invalid Content-Length header"))?,
+    };
     if content_length > MAX_BODY_BYTES {
         return Err((413, "request body too large"));
     }
@@ -384,11 +404,28 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    let bare = host
-        .trim()
-        .strip_prefix('[')
-        .and_then(|rest| rest.split_once(']').map(|(ip, _)| ip))
-        .unwrap_or_else(|| host.trim().split(':').next().unwrap_or(""));
+    let trimmed = host.trim();
+    let bare = if let Some(after_open) = trimmed.strip_prefix('[') {
+        let Some((ip, rest)) = after_open.split_once(']') else {
+            return false;
+        };
+        if !rest.is_empty() {
+            let Some(port) = rest.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+        }
+        ip
+    } else if let Some((name, port)) = trimmed.split_once(':') {
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        name
+    } else {
+        trimmed
+    };
     bare.eq_ignore_ascii_case("127.0.0.1")
         || bare.eq_ignore_ascii_case("localhost")
         || bare == "::1"
@@ -665,6 +702,7 @@ fn status_reason(code: u16) -> &'static str {
         408 => "Request Timeout",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
         _ => "Error",
     }
 }

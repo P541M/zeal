@@ -4,28 +4,42 @@ use super::{CommandOutcome, CoreEngine, blocking};
 use crate::CoreError;
 use crate::bridge::{AgentCapability, DEFAULT_MAX_DELEGATION_DEPTH};
 use crate::hooks::{HookContext, HookSet, run_hook};
-use crate::permissions::{BrokerVerdict, ToolActionKind, ToolPermissionRequest, redact_secrets};
+use crate::permissions::{
+    BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest, redact_secrets,
+};
 use crate::review::{
     MAX_REVIEW_DIFF_BYTES, build_address_findings_prompt, build_review_prompt,
     parse_review_findings, render_unified_diff_for_review, select_reviewer_backend,
 };
 use crate::store::{CrossReviewRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeal_agents::{
     BackendEvent, BackendPermissionQuery, BackendPermissionReply, BackendTurnRequest,
-    BridgeEndpointConfig, PermissionCallback,
+    BridgeEndpointConfig, ChildPidCallback, PermissionCallback,
 };
 use zeal_protocol::{
     AutonomyMode, BackendKind, ClientCommand, HookStage, ReviewSeverity, SandboxMode, ServerEvent,
 };
 use zeal_sandbox::SandboxPolicy;
 use zeal_workspace::{compute_worktree_diff, find_git};
+
+const CROSS_REVIEW_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn diff_sha256(diff_text: &str) -> String {
+    let digest = Sha256::digest(diff_text.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
+}
 
 impl CoreEngine {
     /// Runs global and trusted project `[[pre_merge]]` hooks plus optional
@@ -40,13 +54,34 @@ impl CoreEngine {
         if self.config.review.require_pre_merge_review {
             let store = Arc::clone(&self.store);
             let wt_id = worktree_id.to_string();
-            let reviews = blocking(move || store.list_cross_reviews_for_worktree(&wt_id)).await?;
+            let git_bin = self.config.checkpoints.git_binary.clone();
+            let (reviews, current_diff_hash) = blocking(move || {
+                let wt = store.get_worktree(&wt_id)?;
+                let wt_path = Path::new(&wt.path);
+                let git = find_git(git_bin.as_deref(), wt_path)
+                    .map_err(|err| CoreError::Internal(err.to_string()))?;
+                let diffs = compute_worktree_diff(&git, wt_path, &wt.base_oid)
+                    .map_err(|err| CoreError::Internal(err.to_string()))?;
+                let hash = diff_sha256(&render_unified_diff_for_review(
+                    &diffs,
+                    MAX_REVIEW_DIFF_BYTES,
+                ));
+                let reviews = store.list_cross_reviews_for_worktree(&wt_id)?;
+                Ok((reviews, hash))
+            })
+            .await?;
             let Some(latest) = reviews.first() else {
                 return Ok(Some(
                     "merge blocked: require_pre_merge_review is enabled and no cross-agent review exists for this worktree"
                         .to_string(),
                 ));
             };
+            if latest.diff_ref != current_diff_hash {
+                return Ok(Some(format!(
+                    "merge blocked: cross-agent review '{}' is stale (worktree changed after review)",
+                    latest.id
+                )));
+            }
             if latest
                 .findings
                 .iter()
@@ -76,8 +111,22 @@ impl CoreEngine {
         })
         .await?;
 
+        let spawned_pids: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let on_spawn: ChildPidCallback = {
+            let slot = Arc::clone(&self.child_pid_hook);
+            let recorded = Arc::clone(&spawned_pids);
+            Arc::new(move |pid| {
+                if let Ok(mut list) = recorded.lock() {
+                    list.push(pid);
+                }
+                if let Some(cb) = slot.lock().ok().and_then(|s| s.clone()) {
+                    cb(pid);
+                }
+            })
+        };
+
         let root_path = Path::new(workspace_root);
-        let cancel = CancellationToken::new();
+        let cancel = self.bridge_cancel.child_token();
         let shared = self.shared();
         for hook in hooks.stage(HookStage::PreMerge) {
             let outcome = run_hook(
@@ -87,7 +136,7 @@ impl CoreEngine {
                     workspace_root: root_path,
                     tool: None,
                 },
-                None,
+                Some(&on_spawn),
                 &cancel,
             )
             .await;
@@ -103,14 +152,26 @@ impl CoreEngine {
                 )
                 .await;
             if !outcome.ok {
+                self.unregister_pids(&spawned_pids);
                 return Ok(Some(format!(
                     "pre_merge hook '{}' failed: {}",
                     hook.name, outcome.detail
                 )));
             }
         }
+        self.unregister_pids(&spawned_pids);
 
         Ok(None)
+    }
+
+    fn unregister_pids(&self, spawned_pids: &Arc<Mutex<Vec<u32>>>) {
+        if let Some(exit_cb) = self.child_pid_exit_hook.lock().ok().and_then(|s| s.clone())
+            && let Ok(mut pids) = spawned_pids.lock()
+        {
+            for pid in pids.drain(..) {
+                exit_cb(pid);
+            }
+        }
     }
 
     pub(super) async fn handle_request_cross_review(
@@ -127,15 +188,21 @@ impl CoreEngine {
         let loaded = blocking(move || {
             let session = store.get_session(&sid)?;
             let wt = store.get_worktree(&wt_id)?;
+            if wt.session_id != sid {
+                return Err(CoreError::InvalidData(format!(
+                    "worktree '{wt_id}' does not belong to session '{sid}'"
+                )));
+            }
+            let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
             let wt_path = Path::new(&wt.path);
             let git = find_git(git_bin.as_deref(), wt_path)
                 .map_err(|err| CoreError::Internal(err.to_string()))?;
             let diffs = compute_worktree_diff(&git, wt_path, &wt.base_oid)
                 .map_err(|err| CoreError::Internal(err.to_string()))?;
-            Ok((session, wt, diffs))
+            Ok((session, wt, trust, diffs))
         })
         .await;
-        let (session, wt, diffs) = match loaded {
+        let (session, wt, trust, diffs) = match loaded {
             Ok(v) => v,
             Err(err) => {
                 return Ok(CommandOutcome::Rejected {
@@ -170,9 +237,11 @@ impl CoreEngine {
         }
 
         let diff_text = render_unified_diff_for_review(&diffs, MAX_REVIEW_DIFF_BYTES);
+        let diff_hash = diff_sha256(&diff_text);
         let prompt = build_review_prompt(&diff_text);
 
-        // Issue a strict read-only (Plan mode) capability token for the reviewer (D18).
+        // Issue a strict read-only (Plan mode) capability token with depth == max_depth
+        // so cross-reviewers cannot mutate files or spawn nested subagents (D18).
         let reviewer_agent_id = format!("rev-{}", &Uuid::new_v4().simple().to_string()[..10]);
         let wt_path = PathBuf::from(&wt.path);
         let rev_cap = AgentCapability {
@@ -181,7 +250,7 @@ impl CoreEngine {
             workspace_root: PathBuf::from(&session.workspace_root),
             worktree_path: Some(wt_path.clone()),
             autonomy_mode: AutonomyMode::Plan,
-            depth: 1,
+            depth: DEFAULT_MAX_DELEGATION_DEPTH,
             max_depth: DEFAULT_MAX_DELEGATION_DEPTH,
             enabled_plugins: HashSet::new(),
         };
@@ -223,6 +292,26 @@ impl CoreEngine {
             max_processes: self.config.sandbox.max_processes,
         };
 
+        let protected_globs: Vec<String> = self
+            .broker
+            .protected_globs(&trust.policy.overlay)
+            .cloned()
+            .collect();
+
+        let spawned_pids: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let on_spawn: ChildPidCallback = {
+            let slot = Arc::clone(&self.child_pid_hook);
+            let recorded = Arc::clone(&spawned_pids);
+            Arc::new(move |pid| {
+                if let Ok(mut list) = recorded.lock() {
+                    list.push(pid);
+                }
+                if let Some(cb) = slot.lock().ok().and_then(|s| s.clone()) {
+                    cb(pid);
+                }
+            })
+        };
+
         let turn_req = BackendTurnRequest {
             session_id: session_id.clone(),
             workspace_root: wt_path.clone(),
@@ -233,7 +322,7 @@ impl CoreEngine {
             project_config_trusted: false,
             after_tool: None,
             sandbox_policy: Some(sandbox_policy),
-            protected_globs: Vec::new(),
+            protected_globs,
             turn_seq: 0,
             allow_auto_compact: false,
             external_tools: None,
@@ -241,24 +330,26 @@ impl CoreEngine {
             bridge_endpoint,
         };
 
-        // Strict Plan-mode permission broker callback: denies all edits, shells, and asks.
+        // Strict Plan-mode permission broker callback using canonical classifier & overlay.
         let broker = Arc::clone(&self.broker);
+        let overlay = trust.policy.overlay.clone();
         let perm_sid = session_id.clone();
         let perm_aid = reviewer_agent_id.clone();
         let perm_backend = chosen_kind.as_str().to_string();
         let on_permission: PermissionCallback = Arc::new(move |query: BackendPermissionQuery| {
             let broker = Arc::clone(&broker);
+            let overlay = overlay.clone();
             let perm_sid = perm_sid.clone();
             let perm_aid = perm_aid.clone();
             let perm_backend = perm_backend.clone();
             let wt_path = wt_path.clone();
             Box::pin(async move {
-                let (action, target_paths, command) =
-                    classify_review_tool(&query.tool_name, &query.input);
-                if matches!(
-                    action,
-                    ToolActionKind::Edit | ToolActionKind::Shell | ToolActionKind::External
-                ) {
+                let (action, target_paths, command) = if chosen_kind == BackendKind::Native {
+                    PermissionBroker::classify_native_tool(&query.tool_name, &query.input, &wt_path)
+                } else {
+                    PermissionBroker::classify_tool(&query.tool_name, &query.input, &wt_path)
+                };
+                if !matches!(action, ToolActionKind::Read | ToolActionKind::Search) {
                     return BackendPermissionReply::Deny {
                         message: "cross-agent reviewer runs in strict read-only Plan mode"
                             .to_string(),
@@ -274,7 +365,7 @@ impl CoreEngine {
                     command,
                     raw_args_json: query.input.to_string(),
                 };
-                match broker.evaluate(AutonomyMode::Plan, &wt_path, &req) {
+                match broker.evaluate_with_overlay(AutonomyMode::Plan, &wt_path, &req, &overlay) {
                     BrokerVerdict::Allow { .. } => BackendPermissionReply::Allow {
                         updated_input: Some(query.input),
                     },
@@ -300,18 +391,29 @@ impl CoreEngine {
             out
         });
 
-        let cancel = CancellationToken::new();
-        let run_res = backend
-            .run_turn(turn_req, ev_tx, on_permission, None, cancel)
-            .await;
+        let cancel = self.bridge_cancel.child_token();
+        let run_res = tokio::time::timeout(
+            CROSS_REVIEW_TIMEOUT,
+            backend.run_turn(turn_req, ev_tx, on_permission, Some(on_spawn), cancel),
+        )
+        .await;
+        self.unregister_pids(&spawned_pids);
         let raw_output = collect.await.unwrap_or_default();
-        if let Err(err) = run_res {
-            return Ok(CommandOutcome::Rejected {
-                reason: format!(
-                    "cross-agent review failed: {}",
-                    redact_secrets(&err.to_string())
-                ),
-            });
+        match run_res {
+            Err(_) => {
+                return Ok(CommandOutcome::Rejected {
+                    reason: "cross-agent review timed out".to_string(),
+                });
+            }
+            Ok(Err(err)) => {
+                return Ok(CommandOutcome::Rejected {
+                    reason: format!(
+                        "cross-agent review failed: {}",
+                        redact_secrets(&err.to_string())
+                    ),
+                });
+            }
+            Ok(Ok(())) => {}
         }
 
         let findings = parse_review_findings(&raw_output);
@@ -322,7 +424,7 @@ impl CoreEngine {
             author_agent_id: None,
             author_backend: session.active_backend,
             reviewer_backend: chosen_kind,
-            diff_ref: wt.base_oid,
+            diff_ref: diff_hash,
             findings,
             status: "completed".to_string(),
             created_at: now_unix_secs(),
@@ -343,7 +445,18 @@ impl CoreEngine {
     ) -> Result<CommandOutcome, CoreError> {
         let store = Arc::clone(&self.store);
         let rid = review_id.clone();
-        let record = match blocking(move || store.get_cross_review(&rid)).await {
+        let sid = session_id.clone();
+        let record = match blocking(move || {
+            let rec = store.get_cross_review(&rid)?;
+            if rec.session_id != sid {
+                return Err(CoreError::InvalidData(format!(
+                    "cross-review '{rid}' does not belong to session '{sid}'"
+                )));
+            }
+            Ok(rec)
+        })
+        .await
+        {
             Ok(rec) => rec,
             Err(err) => {
                 return Ok(CommandOutcome::Rejected {
@@ -361,33 +474,4 @@ impl CoreEngine {
         ))
         .await
     }
-}
-
-fn classify_review_tool(
-    tool_name: &str,
-    input: &serde_json::Value,
-) -> (ToolActionKind, Vec<PathBuf>, Option<String>) {
-    let lower = tool_name.to_ascii_lowercase();
-    let mut paths = Vec::new();
-    for key in ["path", "file_path", "filePath", "target_path"] {
-        if let Some(p) = input.get(key).and_then(serde_json::Value::as_str) {
-            paths.push(PathBuf::from(p));
-        }
-    }
-    let action = if lower.contains("read") || lower == "list_files" || lower == "ast_outline" {
-        ToolActionKind::Read
-    } else if lower.contains("search") || lower == "grep" || lower == "glob" {
-        ToolActionKind::Search
-    } else if lower.contains("write") || lower.contains("edit") || lower.contains("patch") {
-        ToolActionKind::Edit
-    } else if lower.contains("bash") || lower.contains("shell") || lower.contains("exec") {
-        ToolActionKind::Shell
-    } else {
-        ToolActionKind::External
-    };
-    let command = input
-        .get("command")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
-    (action, paths, command)
 }

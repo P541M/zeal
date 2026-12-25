@@ -1838,7 +1838,7 @@ impl EventStore {
                     reviewer_backend, diff_ref, findings_json, status, created_at
              FROM cross_reviews
              WHERE worktree_id = ?1
-             ORDER BY created_at DESC",
+             ORDER BY created_at DESC, rowid DESC",
         )?;
         let rows = stmt.query_map(params![worktree_id], read_cross_review_row)?;
         let mut out = Vec::new();
