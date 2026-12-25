@@ -6,8 +6,8 @@ use zeal_protocol::{
     MAX_FRAME_BYTES, McpServerInfo, McpServerState, MemoryChange, MemoryEntry, MemoryProvenance,
     MemoryScope, MentionSuggestion, MentionSuggestionKind, PROTOCOL_VERSION, PermissionDecision,
     PermissionScope, PinSource, PinnedItem, PluginInfo, ProjectConfigFile, ProtocolError,
-    ReviewFinding, ReviewSeverity, ServerEvent, SessionSearchMatch, SessionSummary, SkillInfo,
-    SkillState, SubagentSummary, TaskIsolation, TaskStatus, TaskSummary, UsageRow,
+    ReviewFinding, ReviewSeverity, SecretText, ServerEvent, SessionSearchMatch, SessionSummary,
+    SkillInfo, SkillState, SubagentSummary, TaskIsolation, TaskStatus, TaskSummary, UsageRow,
     WorkspaceFileEntry, WorkspaceRef, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
     read_frame, write_frame,
 };
@@ -1405,7 +1405,7 @@ async fn roundtrip_phase_4b_files_and_terminal_types() {
         (
             ClientCommand::RunTerminalInput {
                 session_id: "sess-4b".to_string(),
-                data: "echo hello\n".to_string(),
+                data: SecretText::from("echo hello\n"),
             },
             true,
         ),
@@ -1459,6 +1459,18 @@ async fn roundtrip_phase_4b_files_and_terminal_types() {
         }
     );
 
+    // Verify wire format of RunTerminalInput is unchanged (transparent string).
+    let input_json = r#"{"type":"run_terminal_input","session_id":"sess-4b","data":"echo hi\n"}"#;
+    let decoded_input: ClientCommand = serde_json::from_str(input_json).unwrap();
+    assert_eq!(
+        decoded_input,
+        ClientCommand::RunTerminalInput {
+            session_id: "sess-4b".to_string(),
+            data: SecretText::from("echo hi\n".to_string()),
+        }
+    );
+    assert_eq!(serde_json::to_string(&decoded_input).unwrap(), input_json);
+
     let events = [
         ServerEvent::WorkspaceFileList {
             session_id: "sess-4b".to_string(),
@@ -1502,9 +1514,11 @@ async fn roundtrip_phase_4b_files_and_terminal_types() {
 #[test]
 fn run_terminal_input_debug_redacts_data() {
     let secret = "super-secret-sudo-password-987654";
+    let text = SecretText::from(secret);
+    assert_eq!(text.expose(), secret);
     let cmd = ClientCommand::RunTerminalInput {
         session_id: "sess-4b".to_string(),
-        data: secret.to_string(),
+        data: text,
     };
     let compact = format!("{cmd:?}");
     let pretty = format!("{cmd:#?}");

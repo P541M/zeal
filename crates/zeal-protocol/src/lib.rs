@@ -617,8 +617,64 @@ pub struct WorkspaceFileEntry {
     pub size_bytes: Option<u64>,
 }
 
+/// Sensitive text value that serializes transparently on the wire while
+/// redacting its contents in [`std::fmt::Debug`] output.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretText(String);
+
+impl SecretText {
+    /// Creates a new [`SecretText`] from any string-like value.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Explicitly returns the underlying text.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Consumes the wrapper and returns the underlying `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+
+    /// Returns the byte length of the underlying text.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns `true` when the underlying text is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<String> for SecretText {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for SecretText {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl std::fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 /// Commands sent from a client (TUI, GUI, CLI, or test harness) to `zeal-daemon`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientCommand {
     CreateSession {
@@ -880,7 +936,7 @@ pub enum ClientCommand {
     /// Writes interactive user keystrokes to `session_id`'s PTY terminal.
     RunTerminalInput {
         session_id: String,
-        data: String,
+        data: SecretText,
     },
     /// Resizes `session_id`'s interactive PTY terminal.
     ResizeTerminal {
@@ -892,376 +948,6 @@ pub enum ClientCommand {
     CloseTerminal {
         session_id: String,
     },
-}
-
-impl std::fmt::Debug for ClientCommand {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::CreateSession {
-                workspace_root,
-                title,
-                backend,
-                model,
-                autonomy_mode,
-                acp_agent,
-            } => f
-                .debug_struct("CreateSession")
-                .field("workspace_root", workspace_root)
-                .field("title", title)
-                .field("backend", backend)
-                .field("model", model)
-                .field("autonomy_mode", autonomy_mode)
-                .field("acp_agent", acp_agent)
-                .finish(),
-            Self::ListSessions => f.write_str("ListSessions"),
-            Self::SubscribeSession {
-                session_id,
-                last_seen_seq,
-            } => f
-                .debug_struct("SubscribeSession")
-                .field("session_id", session_id)
-                .field("last_seen_seq", last_seen_seq)
-                .finish(),
-            Self::SendMessage {
-                session_id,
-                content,
-            } => f
-                .debug_struct("SendMessage")
-                .field("session_id", session_id)
-                .field("content", content)
-                .finish(),
-            Self::CancelTurn { session_id } => f
-                .debug_struct("CancelTurn")
-                .field("session_id", session_id)
-                .finish(),
-            Self::ApprovePermission { request_id, scope } => f
-                .debug_struct("ApprovePermission")
-                .field("request_id", request_id)
-                .field("scope", scope)
-                .finish(),
-            Self::DenyPermission { request_id, reason } => f
-                .debug_struct("DenyPermission")
-                .field("request_id", request_id)
-                .field("reason", reason)
-                .finish(),
-            Self::SetAutonomyMode { session_id, mode } => f
-                .debug_struct("SetAutonomyMode")
-                .field("session_id", session_id)
-                .field("mode", mode)
-                .finish(),
-            Self::SetSessionBackend {
-                session_id,
-                backend,
-                model,
-                acp_agent,
-            } => f
-                .debug_struct("SetSessionBackend")
-                .field("session_id", session_id)
-                .field("backend", backend)
-                .field("model", model)
-                .field("acp_agent", acp_agent)
-                .finish(),
-            Self::CreateWorktree { session_id, label } => f
-                .debug_struct("CreateWorktree")
-                .field("session_id", session_id)
-                .field("label", label)
-                .finish(),
-            Self::ListWorktrees { session_id } => f
-                .debug_struct("ListWorktrees")
-                .field("session_id", session_id)
-                .finish(),
-            Self::GetWorktreeDiff { worktree_id } => f
-                .debug_struct("GetWorktreeDiff")
-                .field("worktree_id", worktree_id)
-                .finish(),
-            Self::ApplyWorktreeHunks {
-                worktree_id,
-                selected_hunk_ids,
-            } => f
-                .debug_struct("ApplyWorktreeHunks")
-                .field("worktree_id", worktree_id)
-                .field("selected_hunk_ids", selected_hunk_ids)
-                .finish(),
-            Self::RemoveWorktree { worktree_id, force } => f
-                .debug_struct("RemoveWorktree")
-                .field("worktree_id", worktree_id)
-                .field("force", force)
-                .finish(),
-            Self::GetWorkspaceTrust { workspace } => f
-                .debug_struct("GetWorkspaceTrust")
-                .field("workspace", workspace)
-                .finish(),
-            Self::TrustWorkspace {
-                workspace,
-                bundle_sha256,
-            } => f
-                .debug_struct("TrustWorkspace")
-                .field("workspace", workspace)
-                .field("bundle_sha256", bundle_sha256)
-                .finish(),
-            Self::RevokeWorkspaceTrust { workspace } => f
-                .debug_struct("RevokeWorkspaceTrust")
-                .field("workspace", workspace)
-                .finish(),
-            Self::ResyncSession { session_id } => f
-                .debug_struct("ResyncSession")
-                .field("session_id", session_id)
-                .finish(),
-            Self::ListCheckpoints { session_id } => f
-                .debug_struct("ListCheckpoints")
-                .field("session_id", session_id)
-                .finish(),
-            Self::RestoreCheckpoint {
-                session_id,
-                checkpoint_id,
-            } => f
-                .debug_struct("RestoreCheckpoint")
-                .field("session_id", session_id)
-                .field("checkpoint_id", checkpoint_id)
-                .finish(),
-            Self::UpdateSettings { raw_toml } => f
-                .debug_struct("UpdateSettings")
-                .field("raw_toml", raw_toml)
-                .finish(),
-            Self::SwitchBackend {
-                session_id,
-                target_backend,
-                target_model,
-                target_acp_agent,
-                reason,
-            } => f
-                .debug_struct("SwitchBackend")
-                .field("session_id", session_id)
-                .field("target_backend", target_backend)
-                .field("target_model", target_model)
-                .field("target_acp_agent", target_acp_agent)
-                .field("reason", reason)
-                .finish(),
-            Self::CheckProviderHealth => f.write_str("CheckProviderHealth"),
-            Self::CompactSession { session_id } => f
-                .debug_struct("CompactSession")
-                .field("session_id", session_id)
-                .finish(),
-            Self::PinContext { session_id, source } => f
-                .debug_struct("PinContext")
-                .field("session_id", session_id)
-                .field("source", source)
-                .finish(),
-            Self::UnpinContext { session_id, pin_id } => f
-                .debug_struct("UnpinContext")
-                .field("session_id", session_id)
-                .field("pin_id", pin_id)
-                .finish(),
-            Self::SaveMemory {
-                session_id,
-                scope,
-                content,
-            } => f
-                .debug_struct("SaveMemory")
-                .field("session_id", session_id)
-                .field("scope", scope)
-                .field("content", content)
-                .finish(),
-            Self::ApproveMemory {
-                session_id,
-                memory_id,
-            } => f
-                .debug_struct("ApproveMemory")
-                .field("session_id", session_id)
-                .field("memory_id", memory_id)
-                .finish(),
-            Self::DeleteMemory {
-                session_id,
-                memory_id,
-            } => f
-                .debug_struct("DeleteMemory")
-                .field("session_id", session_id)
-                .field("memory_id", memory_id)
-                .finish(),
-            Self::ListPins { session_id } => f
-                .debug_struct("ListPins")
-                .field("session_id", session_id)
-                .finish(),
-            Self::ListMemories { session_id, query } => f
-                .debug_struct("ListMemories")
-                .field("session_id", session_id)
-                .field("query", query)
-                .finish(),
-            Self::GetUsage { session_id, days } => f
-                .debug_struct("GetUsage")
-                .field("session_id", session_id)
-                .field("days", days)
-                .finish(),
-            Self::SendPrompt {
-                session_id,
-                content,
-            } => f
-                .debug_struct("SendPrompt")
-                .field("session_id", session_id)
-                .field("content", content)
-                .finish(),
-            Self::SendSideChatMessage {
-                session_id,
-                content,
-                fresh,
-            } => f
-                .debug_struct("SendSideChatMessage")
-                .field("session_id", session_id)
-                .field("content", content)
-                .field("fresh", fresh)
-                .finish(),
-            Self::PromoteSideChatToMain {
-                session_id,
-                question_seq,
-            } => f
-                .debug_struct("PromoteSideChatToMain")
-                .field("session_id", session_id)
-                .field("question_seq", question_seq)
-                .finish(),
-            Self::CancelSideChat { session_id } => f
-                .debug_struct("CancelSideChat")
-                .field("session_id", session_id)
-                .finish(),
-            Self::ListExtensions { session_id } => f
-                .debug_struct("ListExtensions")
-                .field("session_id", session_id)
-                .finish(),
-            Self::RestartMcpServer { session_id, server } => f
-                .debug_struct("RestartMcpServer")
-                .field("session_id", session_id)
-                .field("server", server)
-                .finish(),
-            Self::SpawnAgent {
-                session_id,
-                prompt,
-                backend,
-                model,
-                acp_agent,
-                read_only,
-            } => f
-                .debug_struct("SpawnAgent")
-                .field("session_id", session_id)
-                .field("prompt", prompt)
-                .field("backend", backend)
-                .field("model", model)
-                .field("acp_agent", acp_agent)
-                .field("read_only", read_only)
-                .finish(),
-            Self::EnqueueTask {
-                workspace_root,
-                prompt,
-                backend,
-                model,
-                acp_agent,
-                isolation,
-                autonomy_mode,
-                verification_gate,
-            } => f
-                .debug_struct("EnqueueTask")
-                .field("workspace_root", workspace_root)
-                .field("prompt", prompt)
-                .field("backend", backend)
-                .field("model", model)
-                .field("acp_agent", acp_agent)
-                .field("isolation", isolation)
-                .field("autonomy_mode", autonomy_mode)
-                .field("verification_gate", verification_gate)
-                .finish(),
-            Self::ListTasks => f.write_str("ListTasks"),
-            Self::CancelTask { task_id } => f
-                .debug_struct("CancelTask")
-                .field("task_id", task_id)
-                .finish(),
-            Self::RequestCrossReview {
-                session_id,
-                worktree_id,
-                reviewer_backend,
-                reviewer_model,
-            } => f
-                .debug_struct("RequestCrossReview")
-                .field("session_id", session_id)
-                .field("worktree_id", worktree_id)
-                .field("reviewer_backend", reviewer_backend)
-                .field("reviewer_model", reviewer_model)
-                .finish(),
-            Self::AddressReviewFindings {
-                session_id,
-                review_id,
-            } => f
-                .debug_struct("AddressReviewFindings")
-                .field("session_id", session_id)
-                .field("review_id", review_id)
-                .finish(),
-            Self::SearchSessions { query, limit } => f
-                .debug_struct("SearchSessions")
-                .field("query", query)
-                .field("limit", limit)
-                .finish(),
-            Self::ResolveMentionQuery {
-                session_id,
-                query,
-                limit,
-            } => f
-                .debug_struct("ResolveMentionQuery")
-                .field("session_id", session_id)
-                .field("query", query)
-                .field("limit", limit)
-                .finish(),
-            Self::GetWorkspaceInfo { workspace_root } => f
-                .debug_struct("GetWorkspaceInfo")
-                .field("workspace_root", workspace_root)
-                .finish(),
-            Self::ListWorkspaceFiles { session_id, path } => f
-                .debug_struct("ListWorkspaceFiles")
-                .field("session_id", session_id)
-                .field("path", path)
-                .finish(),
-            Self::ReadWorkspaceFile {
-                session_id,
-                path,
-                start_line,
-                end_line,
-            } => f
-                .debug_struct("ReadWorkspaceFile")
-                .field("session_id", session_id)
-                .field("path", path)
-                .field("start_line", start_line)
-                .field("end_line", end_line)
-                .finish(),
-            Self::StartTerminal {
-                session_id,
-                cols,
-                rows,
-            } => f
-                .debug_struct("StartTerminal")
-                .field("session_id", session_id)
-                .field("cols", cols)
-                .field("rows", rows)
-                .finish(),
-            Self::RunTerminalInput {
-                session_id,
-                data: _,
-            } => f
-                .debug_struct("RunTerminalInput")
-                .field("session_id", session_id)
-                .field("data", &"<redacted>")
-                .finish(),
-            Self::ResizeTerminal {
-                session_id,
-                cols,
-                rows,
-            } => f
-                .debug_struct("ResizeTerminal")
-                .field("session_id", session_id)
-                .field("cols", cols)
-                .field("rows", rows)
-                .finish(),
-            Self::CloseTerminal { session_id } => f
-                .debug_struct("CloseTerminal")
-                .field("session_id", session_id)
-                .finish(),
-        }
-    }
 }
 
 impl ClientCommand {
