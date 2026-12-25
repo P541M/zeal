@@ -1,7 +1,107 @@
 //! Native GPUI desktop thin client for Zeal.
 
+pub mod bridge;
 pub mod markdown;
 pub mod state;
 pub mod theme;
+pub mod views;
 
+pub use bridge::GuiBridge;
+pub use theme::{SurfaceStyle, ThemeMode, ThemeTokens};
 pub use zeal_protocol::PROTOCOL_VERSION;
+
+use gpui::{App, AppContext, Application, Bounds, WindowBounds, WindowOptions, px, size};
+use std::path::PathBuf;
+use std::sync::Arc;
+use thiserror::Error;
+use zeal_core::{CoreEngine, CoreError, ZealPaths};
+use zeal_daemon::DaemonError;
+use zeal_protocol::{AutonomyMode, BackendKind};
+
+/// Errors returned by `zeal-gui` transport or window initialization.
+#[derive(Debug, Error)]
+pub enum GuiError {
+    /// Error communicating with `zeal-daemon`.
+    #[error("daemon transport error: {0}")]
+    Daemon(#[from] DaemonError),
+
+    /// Error communicating with in-process `zeal-core`.
+    #[error("in-process core error: {0}")]
+    Core(#[from] CoreError),
+
+    /// Error inside the background bridge thread or channel.
+    #[error("bridge error: {0}")]
+    Bridge(String),
+
+    /// GPUI failed to open or initialize the desktop window.
+    #[error("window error: {0}")]
+    Window(String),
+}
+
+/// Options controlling how [`run_gui`] attaches to `zeal-daemon` (or runs
+/// in-process) and initializes its GPUI desktop window.
+pub struct GuiLaunchOptions {
+    pub paths: ZealPaths,
+    pub exe_path: PathBuf,
+    pub no_daemon: bool,
+    pub in_process_engine: Option<Arc<CoreEngine>>,
+    pub session_id: Option<String>,
+    pub workspace_root: String,
+    pub backend: Option<BackendKind>,
+    pub model: Option<String>,
+    pub acp_agent: Option<String>,
+    pub autonomy_mode: Option<AutonomyMode>,
+    pub theme_mode: ThemeMode,
+    pub surface_style: SurfaceStyle,
+}
+
+/// Runs the native GPUI desktop application on the calling (main) OS thread.
+///
+/// Must be called outside any `#[tokio::main]` runtime because GPUI owns the
+/// native UI event loop and [`GuiBridge`] owns its own background `tokio` runtime.
+pub fn run_gui(opts: GuiLaunchOptions) -> Result<(), GuiError> {
+    let bridge = if opts.no_daemon {
+        let engine = opts.in_process_engine.clone().ok_or_else(|| {
+            GuiError::Bridge("missing in-process engine for --no-daemon mode".to_string())
+        })?;
+        GuiBridge::connect_in_process(engine)?
+    } else {
+        GuiBridge::connect_daemon(opts.paths.clone(), opts.exe_path.clone())?
+    };
+
+    let open_err: Arc<std::sync::Mutex<Option<GuiError>>> = Arc::new(std::sync::Mutex::new(None));
+    let open_err_cb = Arc::clone(&open_err);
+    let mut bridge_slot = Some(bridge);
+    let opts = Arc::new(opts);
+    let opts_cb = Arc::clone(&opts);
+
+    Application::new().run(move |cx: &mut App| {
+        let Some(bridge) = bridge_slot.take() else {
+            return;
+        };
+        let bounds = Bounds::centered(None, size(px(1080.0), px(760.0)), cx);
+        let result = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_background: ThemeTokens::window_background(opts_cb.surface_style),
+                ..Default::default()
+            },
+            |window, cx| cx.new(|cx| views::ZealGuiApp::new(bridge, &opts_cb, window, cx)),
+        );
+        if let Err(err) = result {
+            if let Ok(mut guard) = open_err_cb.lock() {
+                *guard = Some(GuiError::Window(err.to_string()));
+            }
+            cx.quit();
+            return;
+        }
+        cx.activate(true);
+    });
+
+    if let Ok(mut guard) = open_err.lock()
+        && let Some(err) = guard.take()
+    {
+        return Err(err);
+    }
+    Ok(())
+}
