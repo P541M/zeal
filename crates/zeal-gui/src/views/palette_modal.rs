@@ -3,6 +3,7 @@
 
 use crate::actions::sanitize_single_line;
 use crate::anim::{ease_out_cubic, popup_duration};
+use crate::icons::{Icon, lucide_icon};
 use crate::theme::ThemeTokens;
 use crate::views::{ZealGuiApp, caret_bar};
 use gpui::{
@@ -18,7 +19,7 @@ pub(crate) fn render_palette_modal(
     let palette = &app.state.palette;
     let query = palette.query();
     let query_display = if query.is_empty() {
-        "Type a command, session, or file…".to_string()
+        "Search threads, commands, or files…".to_string()
     } else {
         query.to_string()
     };
@@ -147,7 +148,8 @@ pub(crate) fn render_palette_modal(
                 .rounded_2xl()
                 .border_1()
                 .border_color(ThemeTokens::color(tokens.border_hairline))
-                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                .bg(ThemeTokens::color(tokens.popover_bg()))
+                .shadow_lg()
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -164,23 +166,32 @@ pub(crate) fn render_palette_modal(
                         .bg(ThemeTokens::color(tokens.bg_surface))
                         .flex()
                         .items_center()
+                        .gap_2()
                         .text_sm()
                         .text_color(ThemeTokens::color(if query.is_empty() {
                             tokens.text_muted
                         } else {
                             tokens.text_primary
                         }))
-                        .when(query.is_empty(), |row| {
-                            row.child(caret_bar(app.caret_visible, 15.0, tokens))
-                                .child(query_display.clone())
-                        })
-                        .when(!query.is_empty(), |row| {
-                            row.child(query_display).child(caret_bar(
-                                app.caret_visible,
-                                15.0,
-                                tokens,
-                            ))
-                        }),
+                        .child(lucide_icon(Icon::Search, 14.0, tokens.text_muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .when(query.is_empty(), |row| {
+                                    row.child(caret_bar(app.caret_visible, 15.0, tokens))
+                                        .child(query_display.clone())
+                                })
+                                .when(!query.is_empty(), |row| {
+                                    row.child(query_display).child(caret_bar(
+                                        app.caret_visible,
+                                        15.0,
+                                        tokens,
+                                    ))
+                                }),
+                        ),
                 )
                 .child(list_el)
                 .with_animation(

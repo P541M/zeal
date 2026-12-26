@@ -1078,6 +1078,9 @@ impl ZealGuiApp {
             }
         }
         self.state.palette.open(items);
+        if self.state.disconnected.is_none() {
+            let _ = self.bridge.send(ClientCommand::ListSessions);
+        }
         cx.notify();
     }
 

@@ -3,15 +3,13 @@
 //! window controls.
 
 use crate::actions::sanitize_single_line;
-use crate::anim::{ease_out_cubic, popup_duration};
 use crate::icons::{Icon, lucide_icon};
 use crate::theme::ThemeTokens;
-use crate::views::{ZealGuiApp, caret_bar};
+use crate::views::ZealGuiApp;
 use gpui::{
-    Animation, AnimationExt, Context, Decorations, IntoElement, ParentElement, Styled, Window,
-    WindowControlArea, div, prelude::*, px, rgba,
+    Context, Decorations, IntoElement, ParentElement, Styled, Window, WindowControlArea, div,
+    prelude::*, px, rgba,
 };
-use zeal_protocol::ClientCommand;
 
 /// Horizontal padding on macOS to clear the native traffic lights when windowed.
 const MACOS_TRAFFIC_LIGHT_INSET_PX: f32 = 76.0;
@@ -146,14 +144,7 @@ pub(crate) fn render_titlebar(
                     title_icon_btn("toggle-search", Icon::Search, true, tokens).on_click(
                         cx.listener(|app, _ev, window, cx| {
                             app.focus_handle.focus(window);
-                            app.state.toggle_search();
-                            if app.state.search_open {
-                                app.send(ClientCommand::SearchSessions {
-                                    query: app.state.search_query.clone(),
-                                    limit: 15,
-                                });
-                            }
-                            cx.notify();
+                            app.toggle_palette(cx);
                         }),
                     ),
                 ),
@@ -210,9 +201,6 @@ pub(crate) fn render_titlebar(
         // Integrated OS window controls (Windows & Linux client-side decorations).
         .when(chrome.show_window_controls, |el| {
             el.child(render_window_controls(is_maximized, tokens))
-        })
-        .when(state.search_open, |el| {
-            el.child(render_search_popover(app, bar_height, tokens, cx))
         })
 }
 
@@ -350,116 +338,6 @@ fn title_icon_btn(
             }
         })
         .child(lucide_icon(icon, 15.0, icon_color))
-}
-
-fn render_search_popover(
-    app: &ZealGuiApp,
-    bar_height: f32,
-    tokens: &ThemeTokens,
-    cx: &mut Context<ZealGuiApp>,
-) -> impl IntoElement {
-    let query_display = if app.state.search_query.is_empty() {
-        "Type to search threads...".to_string()
-    } else {
-        app.state.search_query.clone()
-    };
-
-    let mut list = div().flex().flex_col().gap_1().mt_2();
-    if app.state.search_results.is_empty() {
-        list = list.child(
-            div()
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .py_2()
-                .child("No matching threads"),
-        );
-    } else {
-        for (idx, item) in app.state.search_results.iter().enumerate() {
-            let sid = item.session_id.clone();
-            let selected = idx == app.state.search_selected;
-            list = list.child(
-                div()
-                    .id(("search-row", idx))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_col()
-                    .px_2()
-                    .py_1p5()
-                    .rounded_md()
-                    .bg(ThemeTokens::color(if selected {
-                        tokens.accent_soft
-                    } else {
-                        tokens.bg_surface
-                    }))
-                    .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
-                    .on_click(cx.listener(move |app, _ev, _w, cx| {
-                        app.switch_to_session(sid.clone(), cx);
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(ThemeTokens::color(tokens.text_primary))
-                            .child(sanitize_single_line(&item.title)),
-                    )
-                    .when(!item.snippet.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .truncate()
-                                .child(sanitize_single_line(&item.snippet)),
-                        )
-                    }),
-            );
-        }
-    }
-
-    let dur = popup_duration(app.state.appearance.reduced_motion);
-    let base_top = bar_height + 4.0;
-
-    div()
-        .occlude()
-        .absolute()
-        .top(px(base_top))
-        .left(px(12.0))
-        .w(px(380.0))
-        .p_3()
-        .rounded_2xl()
-        .border_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
-        .bg(ThemeTokens::color(tokens.popover_bg()))
-        .shadow_lg()
-        .child(
-            div()
-                .px_2()
-                .py_1p5()
-                .rounded_lg()
-                .border_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
-                .bg(ThemeTokens::color(tokens.bg_surface))
-                .flex()
-                .items_center()
-                .text_xs()
-                .text_color(ThemeTokens::color(if app.state.search_query.is_empty() {
-                    tokens.text_muted
-                } else {
-                    tokens.text_primary
-                }))
-                .when(app.state.search_query.is_empty(), |row| {
-                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
-                        .child(query_display.clone())
-                })
-                .when(!app.state.search_query.is_empty(), |row| {
-                    row.child(query_display)
-                        .child(caret_bar(app.caret_visible, 13.0, tokens))
-                }),
-        )
-        .child(list)
-        .with_animation(
-            "search-popover-enter",
-            Animation::new(dur).with_easing(ease_out_cubic),
-            move |el, delta| el.opacity(delta).top(px(base_top - (1.0 - delta) * 6.0)),
-        )
 }
 
 #[cfg(test)]
