@@ -520,6 +520,7 @@ pub struct GuiState {
     pub slash_open: bool,
     pub autonomy_menu_open: bool,
     pub model_menu_open: bool,
+    pub model_search_query: String,
     pub titlebar_renaming: bool,
     /// Whether the user has completed the one-time safety acknowledgment for
     /// switching into `AutonomyMode::AutoWorkspace`.
@@ -589,6 +590,7 @@ impl GuiState {
             slash_open: false,
             autonomy_menu_open: false,
             model_menu_open: false,
+            model_search_query: String::new(),
             titlebar_renaming: false,
             auto_mode_acknowledged: false,
             search_open: false,
@@ -652,6 +654,7 @@ impl GuiState {
         self.slash_open = false;
         self.autonomy_menu_open = false;
         self.model_menu_open = false;
+        self.model_search_query.clear();
         self.titlebar_renaming = false;
         self.search_open = false;
         self.right_pane.reset_session_views();
@@ -708,6 +711,7 @@ impl GuiState {
         self.search_open = false;
         self.autonomy_menu_open = false;
         self.model_menu_open = false;
+        self.model_search_query.clear();
         self.titlebar_renaming = false;
         self.left_pane.close_thread_menu();
         self.left_pane.cancel_rename();
@@ -779,6 +783,9 @@ impl GuiState {
         }
         if self.palette.is_open() {
             return KeyTarget::Palette;
+        }
+        if self.model_menu_open {
+            return KeyTarget::ModelSearch;
         }
         match self.input_focus {
             InputFocus::Terminal if shows(RightPaneTab::Terminal) => KeyTarget::Terminal,
@@ -1047,6 +1054,7 @@ impl GuiState {
         self.search_open = false;
         self.autonomy_menu_open = false;
         self.model_menu_open = false;
+        self.model_search_query.clear();
         self.titlebar_renaming = false;
         self.left_pane.close_thread_menu();
         self.left_pane.cancel_rename();

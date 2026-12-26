@@ -5,19 +5,21 @@
 
 use crate::actions::{KeyTarget, sanitize_single_line};
 use crate::anim::{
-    MODEL_POPUP_DURATION, THERMAL_SHIMMER_PERIOD_SECS, context_ring_color, ease_out_cubic,
-    nearest_stop_index, popup_duration, slider_fraction_from_x, stop_fraction,
-    thermal_color_at_fraction, thermal_halo_params, thermal_reasoning_color, with_packed_alpha,
+    MODEL_POPUP_DURATION, context_ring_color, ease_out_cubic, nearest_stop_index, popup_duration,
+    slider_fraction_from_x, stop_fraction, thermal_color_at_fraction, thermal_reasoning_color,
+    with_packed_alpha,
 };
 use crate::icons::{Icon, lucide_icon, provider_brand_color, provider_logo};
-use crate::models::{ReasoningLevel, has_any_connected_provider};
+use crate::models::{
+    ModelSpec, ReasoningLevel, filter_provider_groups, has_any_connected_provider,
+};
 use crate::settings_model::{SettingsSection, format_compact_number};
 use crate::theme::ThemeTokens;
 use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
     Animation, AnimationExt, Bounds, Context, Corners, Edges, FontWeight, HighlightStyle,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement, PathBuilder, Pixels, Point, Styled,
-    StyledText, canvas, div, point, prelude::*, px, quad, size,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, PathBuilder, Pixels,
+    Point, Styled, StyledText, canvas, div, point, prelude::*, px, quad, size,
 };
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Instant;
@@ -368,33 +370,20 @@ pub(crate) fn render_composer(
                                         .child(sanitize_single_line(&active_spec.display_name)),
                                 )
                                 .when_some(pill_reasoning, |btn, lvl| {
-                                    let dot_color =
+                                    let chip_color =
                                         thermal_reasoning_color(lvl, theme_mode, tokens);
                                     btn.child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_color(ThemeTokens::color(
-                                                        tokens.text_muted,
-                                                    ))
-                                                    .child("·"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .size(px(6.0))
-                                                    .rounded_full()
-                                                    .bg(ThemeTokens::color(dot_color)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(ThemeTokens::color(
-                                                        tokens.text_secondary,
-                                                    ))
-                                                    .child(lvl.tick_label()),
-                                            ),
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded_full()
+                                            .bg(ThemeTokens::color(with_packed_alpha(
+                                                chip_color, 0.16,
+                                            )))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(ThemeTokens::color(chip_color))
+                                            .child(lvl.tick_label()),
                                     )
                                 })
                                 .child(lucide_icon(
@@ -539,6 +528,11 @@ pub(crate) fn render_composer(
         .when(state.model_menu_open, |el| {
             el.child(render_model_popover(app, tokens, cx))
         })
+        .when(state.model_menu_open, |el| {
+            el.when_some(app.hovered_model_spec.clone(), |outer, hovered| {
+                outer.child(render_model_detail_card(&hovered, state.theme_mode, tokens))
+            })
+        })
         .when(state.autonomy_menu_open, |el| {
             el.child(render_autonomy_popover(app, tokens, cx))
         })
@@ -557,7 +551,8 @@ fn render_model_popover(
     } else {
         MODEL_POPUP_DURATION
     };
-    let groups = state.visible_model_groups();
+    let all_groups = state.visible_model_groups();
+    let groups = filter_provider_groups(&all_groups, &state.model_search_query);
     let active_spec = state.active_model_spec();
     let active_reasoning = state.active_reasoning_level();
     let display_reasoning = app.reasoning_drag_preview_level.or(active_reasoning);
@@ -565,15 +560,104 @@ fn render_model_popover(
         has_any_connected_provider(&state.settings.provider_keys, &state.available_backends);
     let streaming = state.streaming;
     let popover_bg = tokens.popover_bg();
+    let search_query = &state.model_search_query;
+    let search_focused = state.key_target() == KeyTarget::ModelSearch;
+
+    // HeroUI Pro `ModelSelector.Search` secondary search field
+    let search_bar = div().px_2().pt_2().pb_1().child(
+        div()
+            .id("model-selector-search")
+            .w_full()
+            .px_2p5()
+            .py_1p5()
+            .rounded_xl()
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border_hairline))
+            .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(lucide_icon(Icon::Search, 13.0, tokens.text_muted))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .text_color(ThemeTokens::color(if search_query.is_empty() {
+                        tokens.text_muted
+                    } else {
+                        tokens.text_primary
+                    }))
+                    .when(search_focused && search_query.is_empty(), |row| {
+                        row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(if search_query.is_empty() {
+                                "Search models…".to_string()
+                            } else {
+                                sanitize_single_line(search_query)
+                            }),
+                    )
+                    .when(search_focused && !search_query.is_empty(), |row| {
+                        row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                    }),
+            )
+            .when(!search_query.is_empty(), |bar| {
+                bar.child(
+                    div()
+                        .id("model-search-clear")
+                        .cursor_pointer()
+                        .p_0p5()
+                        .rounded_full()
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                        .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.state.model_search_query.clear();
+                            cx.notify();
+                        })),
+                )
+            }),
+    );
 
     let mut list = div()
         .id("model-selector-list")
-        .max_h(px(280.0))
+        .max_h(px(260.0))
         .overflow_y_scroll()
-        .p_2()
+        .px_2()
+        .py_1()
         .flex()
         .flex_col()
         .gap_0p5();
+
+    if groups.is_empty() {
+        list = list.child(
+            div()
+                .py_6()
+                .px_3()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child("No models found"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child("Try a different model or provider name."),
+                ),
+        );
+    }
 
     let mut row_uid = 0usize;
     for (g_idx, group) in groups.iter().enumerate() {
@@ -598,7 +682,7 @@ fn render_model_popover(
                 .child(provider_logo(group.brand, 12.0, brand_color))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ThemeTokens::color(tokens.text_muted))
                         .child(group.brand.section_title()),
@@ -609,7 +693,9 @@ fn render_model_popover(
             let selected = spec.backend == active_spec.backend
                 && spec.id == active_spec.id
                 && spec.acp_agent == active_spec.acp_agent;
-            let spec_owned = spec.clone();
+            let spec_for_click = spec.clone();
+            let spec_for_hover = spec.clone();
+            let ctx_label = spec.context_window_label();
             let id_idx = row_uid;
             row_uid += 1;
 
@@ -620,7 +706,7 @@ fn render_model_popover(
                     .when(streaming, |el| el.opacity(0.55))
                     .px_2p5()
                     .py_1p5()
-                    .rounded_lg()
+                    .rounded_xl()
                     .bg(ThemeTokens::color(if selected {
                         tokens.bg_pill
                     } else {
@@ -633,8 +719,21 @@ fn render_model_popover(
                     .items_center()
                     .justify_between()
                     .gap_2()
+                    .on_hover(cx.listener(move |app, &hovered, _w, cx| {
+                        if hovered {
+                            app.hovered_model_spec = Some(spec_for_hover.clone());
+                            cx.notify();
+                        } else if app.hovered_model_spec.as_ref().is_some_and(|cur| {
+                            cur.id == spec_for_hover.id
+                                && cur.backend == spec_for_hover.backend
+                                && cur.acp_agent == spec_for_hover.acp_agent
+                        }) {
+                            app.hovered_model_spec = None;
+                            cx.notify();
+                        }
+                    }))
                     .on_click(cx.listener(move |app, _ev, _w, cx| {
-                        app.select_model_spec(&spec_owned, cx);
+                        app.select_model_spec(&spec_for_click, cx);
                     }))
                     .child(
                         div()
@@ -650,67 +749,31 @@ fn render_model_popover(
                             .truncate()
                             .child(sanitize_single_line(&spec.display_name)),
                     )
-                    .when(selected, |row| {
-                        row.child(lucide_icon(Icon::Check, 13.0, tokens.accent))
-                    }),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                                    .text_size(px(10.0))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .child(ctx_label),
+                            )
+                            .when(selected, |right| {
+                                right.child(lucide_icon(Icon::Check, 13.0, tokens.accent))
+                            }),
+                    ),
             );
         }
     }
 
-    if !any_connected {
-        list = list.child(
-            div()
-                .mt_1()
-                .px_2()
-                .py_1p5()
-                .rounded_lg()
-                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child("No providers connected"),
-                )
-                .child(
-                    div()
-                        .id("open-models-settings-btn")
-                        .cursor_pointer()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .bg(ThemeTokens::color(tokens.bg_pill))
-                        .hover(|s| s.bg(ThemeTokens::color(tokens.accent_soft)))
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ThemeTokens::color(tokens.accent))
-                        .child("Models & Keys")
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            app.state.model_menu_open = false;
-                            app.open_settings(SettingsSection::Models, cx);
-                        })),
-                ),
-        );
-    }
-
-    if streaming {
-        list = list.child(
-            div()
-                .mt_1()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .bg(ThemeTokens::color(tokens.bg_surface))
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .child("Wait for current turn to finish"),
-        );
-    }
-
-    let reasoning_footer = render_thermal_reasoning_bar(
+    let effort_footer = render_pill_effort_slider(
         app,
         &active_spec.supported_reasoning,
         display_reasoning,
@@ -737,10 +800,84 @@ fn render_model_popover(
                 cx.stop_propagation();
             }),
         )
+        // Handle drag moves and release directly on the occluded popover so
+        // `.occlude()` never blocks slider dragging inside the popup.
+        .on_mouse_move(cx.listener(|app, ev: &MouseMoveEvent, _w, cx| {
+            if app.reasoning_dragging {
+                if !ev.dragging() {
+                    app.finish_reasoning_drag(cx);
+                } else {
+                    app.update_reasoning_drag(ev.position.x, cx);
+                }
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|app, _ev, _w, cx| {
+                if app.reasoning_dragging {
+                    app.finish_reasoning_drag(cx);
+                }
+            }),
+        )
         .flex()
         .flex_col()
+        .child(search_bar)
         .child(list)
-        .child(reasoning_footer)
+        .when(!any_connected, |card| {
+            card.child(
+                div()
+                    .mx_2()
+                    .mb_1p5()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_xl()
+                    .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child("No providers connected"),
+                    )
+                    .child(
+                        div()
+                            .id("open-models-settings-btn")
+                            .cursor_pointer()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(ThemeTokens::color(tokens.bg_pill))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.accent_soft)))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.accent))
+                            .child("Models & Keys")
+                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                app.state.model_menu_open = false;
+                                app.state.model_search_query.clear();
+                                app.open_settings(SettingsSection::Models, cx);
+                            })),
+                    ),
+            )
+        })
+        .when(streaming, |card| {
+            card.child(
+                div()
+                    .mx_2()
+                    .mb_1p5()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_lg()
+                    .bg(ThemeTokens::color(tokens.bg_surface))
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child("Wait for current turn to finish"),
+            )
+        })
+        .child(effort_footer)
         .with_animation(
             "model-popover-enter",
             Animation::new(dur).with_easing(ease_out_cubic),
@@ -748,7 +885,129 @@ fn render_model_popover(
         )
 }
 
-fn render_thermal_reasoning_bar(
+/// Floating HeroUI Pro `ModelSelector.Detail` card rendered beside the popover on row hover.
+fn render_model_detail_card(
+    spec: &ModelSpec,
+    theme_mode: crate::theme::ThemeMode,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let brand_color = provider_brand_color(spec.provider, theme_mode);
+
+    let rating_dots =
+        |score: u8| {
+            let mut row = div().flex().items_center().gap(px(3.0));
+            for i in 1..=5u8 {
+                let filled = i <= score;
+                row = row.child(div().size(px(6.0)).rounded_full().bg(ThemeTokens::color(
+                    if filled {
+                        tokens.accent
+                    } else {
+                        tokens.bg_pill
+                    },
+                )));
+            }
+            row
+        };
+
+    div()
+        .id("model-detail-card")
+        .occlude()
+        .absolute()
+        .bottom(px(36.0))
+        .left(px(326.0))
+        .w(px(220.0))
+        .p_3()
+        .rounded_2xl()
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .bg(ThemeTokens::color(tokens.popover_bg()))
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap_2p5()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(provider_logo(spec.provider, 15.0, brand_color))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .truncate()
+                        .child(sanitize_single_line(&spec.display_name)),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child(sanitize_single_line(&spec.description)),
+        )
+        .child(
+            div()
+                .pt_1p5()
+                .border_t_1()
+                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child("Speed"),
+                        )
+                        .child(rating_dots(spec.speed)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child("Intelligence"),
+                        )
+                        .child(rating_dots(spec.intelligence)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child("Context"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(spec.context_window_label()),
+                        ),
+                ),
+        )
+}
+
+/// HeroUI Pro-inspired pill Effort slider: thick rounded pill track, concentric
+/// pill fill with thermal tone progression, subtle vertical level ticks,
+/// concentric rounded pill thumb (no pulsing dot), and "Faster" / "Smarter" ends.
+fn render_pill_effort_slider(
     app: &ZealGuiApp,
     stops: &[ReasoningLevel],
     display_level: Option<ReasoningLevel>,
@@ -756,7 +1015,6 @@ fn render_thermal_reasoning_bar(
     cx: &mut Context<ZealGuiApp>,
 ) -> gpui::AnyElement {
     let theme_mode = app.state.theme_mode;
-    let reduced_motion = app.state.appearance.reduced_motion;
     let streaming = app.state.streaming;
     let popover_bg = tokens.popover_bg();
 
@@ -775,7 +1033,7 @@ fn render_thermal_reasoning_bar(
                 div()
                     .text_xs()
                     .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child("Reasoning"),
+                    .child("Effort"),
             )
             .child(
                 div()
@@ -790,72 +1048,23 @@ fn render_thermal_reasoning_bar(
     let active_lvl = display_level.unwrap_or(stops[0]);
     let live_color = thermal_color_at_fraction(stops, thumb_frac, theme_mode, tokens);
     let label_color = thermal_reasoning_color(active_lvl, theme_mode, tokens);
-    let is_dragging = app.reasoning_dragging;
     let stops_for_canvas = stops.to_vec();
     let bounds_slot = app.reasoning_slider_bounds.clone();
-    let shimmer_phase = if reduced_motion {
-        0.0
-    } else {
-        (app.thermal_shimmer_origin.elapsed().as_secs_f32() / THERMAL_SHIMMER_PERIOD_SECS) % 1.0
-    };
-    let live_intensity = {
-        let scaled = thumb_frac * ((stops.len() - 1) as f32);
-        let lo = (scaled.floor() as usize).min(stops.len() - 1);
-        let hi = (lo + 1).min(stops.len() - 1);
-        let t = scaled - (lo as f32);
-        let ia = stops[lo].thermal_intensity();
-        let ib = stops[hi].thermal_intensity();
-        ia + (ib - ia) * t
-    };
     let tokens_copy = *tokens;
-
-    let mut labels_row = div()
-        .w_full()
-        .px(px(4.0))
-        .flex()
-        .items_center()
-        .justify_between();
-    for (idx, &stop) in stops.iter().enumerate() {
-        let is_active = stop == active_lvl;
-        let stop_color = if is_active {
-            thermal_reasoning_color(stop, theme_mode, tokens)
-        } else {
-            tokens.text_muted
-        };
-        labels_row = labels_row.child(
-            div()
-                .id(("reasoning-stop-label", idx))
-                .when(!streaming, |el| el.cursor_pointer())
-                .px_1()
-                .py_0p5()
-                .rounded_sm()
-                .text_size(px(10.0))
-                .font_weight(if is_active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(ThemeTokens::color(stop_color))
-                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                    app.commit_reasoning_level(Some(stop), cx);
-                }))
-                .child(stop.tick_label()),
-        );
-    }
 
     div()
         .w_full()
         .px_3()
         .pt_2p5()
-        .pb_2()
+        .pb_2p5()
         .border_t_1()
         .border_color(ThemeTokens::color(tokens.border_hairline))
         .bg(ThemeTokens::color(tokens.bg_surface))
         .when(streaming, |el| el.opacity(0.55))
         .flex()
         .flex_col()
-        .gap_1()
-        // Header row: clean "Reasoning" on left, thermal-tinted level name on right (no cost text)
+        .gap_1p5()
+        // Header row: "Effort" on left, thermal-tinted level name on right
         .child(
             div()
                 .w_full()
@@ -866,7 +1075,7 @@ fn render_thermal_reasoning_bar(
                     div()
                         .text_xs()
                         .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child("Reasoning"),
+                        .child("Effort"),
                 )
                 .child(
                     div()
@@ -876,13 +1085,13 @@ fn render_thermal_reasoning_bar(
                         .child(active_lvl.label()),
                 ),
         )
-        // Custom GPUI canvas interactive thermal drag track
+        // Thick rounded pill slider track with concentric pill fill, ticks, and pill thumb
         .child(
             div()
-                .id("reasoning-thermal-track")
+                .id("reasoning-pill-track")
                 .when(!streaming, |el| el.cursor_pointer())
                 .w_full()
-                .h(px(28.0))
+                .h(px(24.0))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
@@ -899,7 +1108,7 @@ fn render_thermal_reasoning_bar(
                                 f32::from(ev.position.x),
                                 f32::from(bounds.origin.x),
                                 f32::from(bounds.size.width),
-                                10.0,
+                                7.0,
                             );
                             let idx = nearest_stop_index(frac, spec.supported_reasoning.len());
                             app.reasoning_dragging = true;
@@ -917,158 +1126,106 @@ fn render_thermal_reasoning_bar(
                             *bounds_slot.borrow_mut() = Some(bounds);
                         },
                         move |bounds: Bounds<Pixels>, _, window, _cx| {
-                            const INSET: f32 = 10.0;
-                            let left = f32::from(bounds.origin.x) + INSET;
-                            let width = (f32::from(bounds.size.width) - 2.0 * INSET).max(1.0);
+                            const TRACK_H: f32 = 18.0;
+                            const THUMB_W: f32 = 10.0;
+                            const THUMB_H: f32 = 14.0;
+                            const INSET: f32 = 2.0;
+
+                            let track_left = f32::from(bounds.origin.x);
+                            let track_w = f32::from(bounds.size.width).max(TRACK_H);
                             let cy =
                                 f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
-                            let track_h = 4.0f32;
-                            let track_top = cy - track_h * 0.5;
+                            let track_top = cy - TRACK_H * 0.5;
+                            let track_r = TRACK_H * 0.5;
 
-                            // 1. Neutral recessed base track
+                            // Rail travel bounds for the pill thumb inside the track
+                            let rail_left = track_left + INSET + THUMB_W * 0.5;
+                            let rail_w = (track_w - 2.0 * INSET - THUMB_W).max(1.0);
+                            let thumb_cx = rail_left + rail_w * thumb_frac;
+
+                            // Subtle static outer glow around the pill track at High / XHigh (no pulsing!)
+                            let intensity = active_lvl.thermal_intensity();
+                            if intensity >= 0.72 {
+                                let glow_alpha = if intensity >= 0.92 { 0.22 } else { 0.12 };
+                                window.paint_quad(quad(
+                                    Bounds::new(
+                                        point(px(track_left - 2.0), px(track_top - 2.0)),
+                                        size(px(track_w + 4.0), px(TRACK_H + 4.0)),
+                                    ),
+                                    Corners::all(px(track_r + 2.0)),
+                                    ThemeTokens::color(with_packed_alpha(live_color, glow_alpha)),
+                                    Edges::default(),
+                                    ThemeTokens::color(0x0000_0000),
+                                    gpui::BorderStyle::Solid,
+                                ));
+                            }
+
+                            // 1. Recessed rounded pill track
                             window.paint_quad(quad(
                                 Bounds::new(
-                                    point(px(left), px(track_top)),
-                                    size(px(width), px(track_h)),
+                                    point(px(track_left), px(track_top)),
+                                    size(px(track_w), px(TRACK_H)),
                                 ),
-                                Corners::all(px(track_h * 0.5)),
+                                Corners::all(px(track_r)),
                                 ThemeTokens::color(tokens_copy.bg_pill),
+                                Edges::all(px(1.0)),
+                                ThemeTokens::color(tokens_copy.border_hairline),
+                                gpui::BorderStyle::Solid,
+                            ));
+
+                            // 2. Concentric rounded pill fill reaching from track start past the thumb
+                            let fill_right =
+                                (thumb_cx + THUMB_W * 0.5 + INSET).min(track_left + track_w);
+                            let fill_w = (fill_right - track_left).max(TRACK_H);
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    point(px(track_left), px(track_top)),
+                                    size(px(fill_w), px(TRACK_H)),
+                                ),
+                                Corners::all(px(track_r)),
+                                ThemeTokens::color(live_color),
                                 Edges::default(),
                                 ThemeTokens::color(0x0000_0000),
                                 gpui::BorderStyle::Solid,
                             ));
 
-                            // 2. Multi-segment thermal gradient fill bar
-                            let fill_w = (width * thumb_frac).clamp(0.0, width);
-                            if fill_w > 1.0 {
-                                let segs: usize = 20;
-                                let seg_w = fill_w / (segs as f32);
-                                for s in 0..segs {
-                                    let seg_x = left + (s as f32) * seg_w;
-                                    let seg_frac = ((s as f32 + 0.5) / (segs as f32)) * thumb_frac;
-                                    let seg_col = thermal_color_at_fraction(
-                                        &stops_for_canvas,
-                                        seg_frac,
-                                        theme_mode,
-                                        &tokens_copy,
-                                    );
-                                    let r_left = if s == 0 { px(track_h * 0.5) } else { px(0.0) };
-                                    let r_right = if s + 1 == segs {
-                                        px(track_h * 0.5)
-                                    } else {
-                                        px(0.0)
-                                    };
-                                    window.paint_quad(quad(
-                                        Bounds::new(
-                                            point(px(seg_x), px(track_top)),
-                                            size(px(seg_w + 0.6), px(track_h)),
-                                        ),
-                                        Corners {
-                                            top_left: r_left,
-                                            bottom_left: r_left,
-                                            top_right: r_right,
-                                            bottom_right: r_right,
-                                        },
-                                        ThemeTokens::color(seg_col),
-                                        Edges::default(),
-                                        ThemeTokens::color(0x0000_0000),
-                                        gpui::BorderStyle::Solid,
-                                    ));
-                                }
-
-                                // 3. Subtle sweeping shimmer sheen at High / Extra High
-                                if !reduced_motion && live_intensity >= 0.72 && fill_w > 18.0 {
-                                    let sheen_w = 28.0f32.min(fill_w * 0.65);
-                                    let travel = fill_w - sheen_w;
-                                    let sheen_x = left + travel * shimmer_phase;
-                                    let edge_fade = (shimmer_phase * std::f32::consts::PI).sin();
-                                    let peak_alpha =
-                                        if live_intensity >= 0.92 { 0.34 } else { 0.24 };
-                                    let sheen_col =
-                                        with_packed_alpha(0xFFFF_FFFF, peak_alpha * edge_fade);
-                                    window.paint_quad(quad(
-                                        Bounds::new(
-                                            point(px(sheen_x), px(track_top)),
-                                            size(px(sheen_w), px(track_h)),
-                                        ),
-                                        Corners::all(px(track_h * 0.5)),
-                                        ThemeTokens::color(sheen_col),
-                                        Edges::default(),
-                                        ThemeTokens::color(0x0000_0000),
-                                        gpui::BorderStyle::Solid,
-                                    ));
-                                }
-                            }
-
-                            // 4. Detent dots along the track
-                            let dot_d = 5.0f32;
-                            for (i, &stop) in stops_for_canvas.iter().enumerate() {
+                            // 3. Subtle 2x4 vertical level ticks along the pill rail
+                            for i in 0..stops_for_canvas.len() {
                                 let sf = stop_fraction(i, stops_for_canvas.len());
-                                let sx = left + width * sf;
-                                let traversed = sf <= thumb_frac + 0.005;
-                                let dot_col = if traversed {
-                                    thermal_reasoning_color(stop, theme_mode, &tokens_copy)
+                                let tx = rail_left + rail_w * sf;
+                                // Skip tick hidden directly under the thumb
+                                if (tx - thumb_cx).abs() < THUMB_W * 0.65 {
+                                    continue;
+                                }
+                                let covered = tx < fill_right - 4.0;
+                                let tick_col = if covered {
+                                    with_packed_alpha(popover_bg, 0.45)
                                 } else {
-                                    tokens_copy.border_hairline
+                                    with_packed_alpha(tokens_copy.text_muted, 0.45)
                                 };
                                 window.paint_quad(quad(
                                     Bounds::new(
-                                        point(px(sx - dot_d * 0.5), px(cy - dot_d * 0.5)),
-                                        size(px(dot_d), px(dot_d)),
+                                        point(px(tx - 1.0), px(cy - 2.0)),
+                                        size(px(2.0), px(4.0)),
                                     ),
-                                    Corners::all(px(dot_d * 0.5)),
-                                    ThemeTokens::color(dot_col),
+                                    Corners::all(px(1.0)),
+                                    ThemeTokens::color(tick_col),
                                     Edges::default(),
                                     ThemeTokens::color(0x0000_0000),
                                     gpui::BorderStyle::Solid,
                                 ));
                             }
 
-                            // 5. Concentric thermal halo behind the thumb
-                            let thumb_x = left + width * thumb_frac;
-                            let (halo_r, halo_a) =
-                                thermal_halo_params(live_intensity, shimmer_phase, reduced_motion);
-                            if halo_r > 0.5 && halo_a > 0.01 {
-                                let outer_r = halo_r;
-                                window.paint_quad(quad(
-                                    Bounds::new(
-                                        point(px(thumb_x - outer_r), px(cy - outer_r)),
-                                        size(px(outer_r * 2.0), px(outer_r * 2.0)),
-                                    ),
-                                    Corners::all(px(outer_r)),
-                                    ThemeTokens::color(with_packed_alpha(
-                                        live_color,
-                                        halo_a * 0.45,
-                                    )),
-                                    Edges::default(),
-                                    ThemeTokens::color(0x0000_0000),
-                                    gpui::BorderStyle::Solid,
-                                ));
-                                let inner_r = halo_r * 0.68;
-                                window.paint_quad(quad(
-                                    Bounds::new(
-                                        point(px(thumb_x - inner_r), px(cy - inner_r)),
-                                        size(px(inner_r * 2.0), px(inner_r * 2.0)),
-                                    ),
-                                    Corners::all(px(inner_r)),
-                                    ThemeTokens::color(with_packed_alpha(live_color, halo_a)),
-                                    Edges::default(),
-                                    ThemeTokens::color(0x0000_0000),
-                                    gpui::BorderStyle::Solid,
-                                ));
-                            }
-
-                            // 6. Crisp draggable orb thumb with active thermal ring
-                            let thumb_d = if is_dragging { 14.0f32 } else { 12.0f32 };
+                            // 4. Concentric rounded pill thumb (no pulsing dot)
                             window.paint_quad(quad(
                                 Bounds::new(
-                                    point(px(thumb_x - thumb_d * 0.5), px(cy - thumb_d * 0.5)),
-                                    size(px(thumb_d), px(thumb_d)),
+                                    point(px(thumb_cx - THUMB_W * 0.5), px(cy - THUMB_H * 0.5)),
+                                    size(px(THUMB_W), px(THUMB_H)),
                                 ),
-                                Corners::all(px(thumb_d * 0.5)),
+                                Corners::all(px(THUMB_W * 0.5)),
                                 ThemeTokens::color(popover_bg),
-                                Edges::all(px(2.0)),
-                                ThemeTokens::color(live_color),
+                                Edges::default(),
+                                ThemeTokens::color(0x0000_0000),
                                 gpui::BorderStyle::Solid,
                             ));
                         },
@@ -1076,7 +1233,40 @@ fn render_thermal_reasoning_bar(
                     .size_full(),
                 ),
         )
-        .child(labels_row)
+        // HeroUI Pro "Faster" / "Smarter" end labels (clickable to jump to min/max)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child({
+                    let first = stops[0];
+                    div()
+                        .id("effort-end-faster")
+                        .when(!streaming, |el| el.cursor_pointer())
+                        .text_size(px(10.5))
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .hover(|s| s.text_color(ThemeTokens::color(tokens.text_primary)))
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            app.commit_reasoning_level(Some(first), cx);
+                        }))
+                        .child("Faster")
+                })
+                .child({
+                    let last = stops[stops.len() - 1];
+                    div()
+                        .id("effort-end-smarter")
+                        .when(!streaming, |el| el.cursor_pointer())
+                        .text_size(px(10.5))
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .hover(|s| s.text_color(ThemeTokens::color(tokens.text_primary)))
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            app.commit_reasoning_level(Some(last), cx);
+                        }))
+                        .child("Smarter")
+                }),
+        )
         .into_any_element()
 }
 

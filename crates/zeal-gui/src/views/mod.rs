@@ -20,8 +20,7 @@ use crate::actions::{
 };
 use crate::anim::{
     CARET_BLINK_INTERVAL, CONTEXT_RING_DURATION, PANE_SLIDE_DURATION, REASONING_THUMB_DURATION,
-    SmoothValue, THERMAL_SHIMMER_PERIOD_SECS, caret_is_visible, nearest_stop_index,
-    slider_fraction_from_x, stop_fraction,
+    SmoothValue, caret_is_visible, nearest_stop_index, slider_fraction_from_x, stop_fraction,
 };
 use crate::bridge::{BridgeEvent, GuiBridge};
 use crate::icons::{Icon, lucide_icon};
@@ -181,7 +180,7 @@ pub struct ZealGuiApp {
     pub(crate) reasoning_drag_fraction: Option<f32>,
     pub(crate) reasoning_drag_preview_level: Option<ReasoningLevel>,
     pub(crate) reasoning_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
-    pub(crate) thermal_shimmer_origin: Instant,
+    pub(crate) hovered_model_spec: Option<ModelSpec>,
     left_pane_width_override: Option<f32>,
     right_pane_width_override: Option<f32>,
     resizing_pane: Option<PaneResizeSide>,
@@ -285,7 +284,7 @@ impl ZealGuiApp {
             reasoning_drag_fraction: None,
             reasoning_drag_preview_level: None,
             reasoning_slider_bounds: Rc::new(RefCell::new(None)),
-            thermal_shimmer_origin: Instant::now(),
+            hovered_model_spec: None,
             left_pane_width_override: None,
             right_pane_width_override: None,
             resizing_pane: None,
@@ -876,7 +875,7 @@ impl ZealGuiApp {
             f32::from(pointer_x),
             f32::from(bounds.origin.x),
             f32::from(bounds.size.width),
-            10.0,
+            7.0,
         );
         let idx = nearest_stop_index(frac, spec.supported_reasoning.len());
         self.reasoning_drag_fraction = Some(frac);
@@ -1579,6 +1578,7 @@ impl ZealGuiApp {
             KeyTarget::SideChat => edit(&mut self.state.side_chat_input),
             KeyTarget::ThreadFilter => edit(&mut self.state.left_pane.thread_filter),
             KeyTarget::ThreadRename => edit(&mut self.state.left_pane.rename_draft),
+            KeyTarget::ModelSearch => edit(&mut self.state.model_search_query),
             KeyTarget::Composer => {
                 edit(&mut self.state.composer_text);
                 self.schedule_mention_refresh();
@@ -1751,6 +1751,8 @@ impl ZealGuiApp {
         }
         if self.state.model_menu_open && key == "escape" {
             self.state.model_menu_open = false;
+            self.state.model_search_query.clear();
+            self.hovered_model_spec = None;
             self.reasoning_dragging = false;
             self.reasoning_drag_fraction = None;
             self.reasoning_drag_preview_level = None;
@@ -2102,20 +2104,17 @@ impl Render for ZealGuiApp {
             self.reasoning_thumb_fraction = self.reasoning_thumb_anim.value_at(now);
         }
 
-        let display_reasoning = self.reasoning_drag_preview_level.or(active_reasoning);
-        let shimmer_active = self.state.model_menu_open
-            && !reduced_motion
-            && matches!(
-                display_reasoning,
-                Some(ReasoningLevel::High | ReasoningLevel::XHigh)
-            );
-        let _shimmer_period = THERMAL_SHIMMER_PERIOD_SECS;
+        if !self.state.model_menu_open {
+            self.hovered_model_spec = None;
+            self.reasoning_dragging = false;
+            self.reasoning_drag_fraction = None;
+            self.reasoning_drag_preview_level = None;
+        }
 
         let any_animating = self.left_pane_anim.is_animating(now)
             || self.right_pane_anim.is_animating(now)
             || self.context_gauge_anim.is_animating(now)
-            || self.reasoning_thumb_anim.is_animating(now)
-            || shimmer_active;
+            || self.reasoning_thumb_anim.is_animating(now);
         self.left_pane_anim.settle_if_done(now);
         self.right_pane_anim.settle_if_done(now);
         self.context_gauge_anim.settle_if_done(now);
@@ -2182,6 +2181,8 @@ impl Render for ZealGuiApp {
                     }
                     if app.state.model_menu_open {
                         app.state.model_menu_open = false;
+                        app.state.model_search_query.clear();
+                        app.hovered_model_spec = None;
                         app.reasoning_dragging = false;
                         app.reasoning_drag_fraction = None;
                         app.reasoning_drag_preview_level = None;

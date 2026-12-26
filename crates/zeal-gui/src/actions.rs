@@ -43,6 +43,7 @@ pub enum KeyTarget {
     NewProjectModal,
     Settings,
     Palette,
+    ModelSearch,
     Terminal,
     Search,
     SideChat,

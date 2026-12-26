@@ -144,6 +144,7 @@ impl ReasoningLevel {
 pub struct ModelSpec {
     pub id: String,
     pub display_name: String,
+    pub description: String,
     pub provider: ProviderBrand,
     pub backend: BackendKind,
     pub acp_agent: Option<String>,
@@ -153,6 +154,24 @@ pub struct ModelSpec {
     /// Accurately reflects provider behavior when a session arrives with `reasoning_effort == None`.
     pub unset_display_reasoning: Option<ReasoningLevel>,
     pub context_window_tokens: u64,
+    /// Relative response speed rating from `1..=5`.
+    pub speed: u8,
+    /// Relative reasoning / capability rating from `1..=5`.
+    pub intelligence: u8,
+}
+
+impl ModelSpec {
+    /// Compact human-readable context window label (e.g. `"1M"`, `"200K"`, `"128K"`).
+    #[must_use]
+    pub fn context_window_label(&self) -> String {
+        if self.context_window_tokens >= 1_000_000 {
+            format!("{}M", self.context_window_tokens / 1_000_000)
+        } else if self.context_window_tokens >= 1_000 {
+            format!("{}K", self.context_window_tokens / 1_000)
+        } else {
+            self.context_window_tokens.to_string()
+        }
+    }
 }
 
 /// Group of selectable models belonging to a single provider brand.
@@ -172,6 +191,7 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
         ModelSpec {
             id: "anthropic/claude-opus-4-6".to_string(),
             display_name: "Claude Opus 4.6".to_string(),
+            description: "Flagship reasoning and deep architecture work.".to_string(),
             provider: ProviderBrand::Anthropic,
             backend: BackendKind::Native,
             acp_agent: None,
@@ -179,10 +199,13 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
             default_reasoning: Some(R::Medium),
             unset_display_reasoning: Some(R::Off),
             context_window_tokens: 200_000,
+            speed: 3,
+            intelligence: 5,
         },
         ModelSpec {
             id: "anthropic/claude-sonnet-4-6".to_string(),
             display_name: "Claude Sonnet 4.6".to_string(),
+            description: "Balanced speed and precision for daily coding.".to_string(),
             provider: ProviderBrand::Anthropic,
             backend: BackendKind::Native,
             acp_agent: None,
@@ -190,10 +213,13 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
             default_reasoning: Some(R::Medium),
             unset_display_reasoning: Some(R::Off),
             context_window_tokens: 200_000,
+            speed: 4,
+            intelligence: 4,
         },
         ModelSpec {
             id: "anthropic/claude-haiku-4-5".to_string(),
             display_name: "Claude Haiku 4.5".to_string(),
+            description: "Ultra-fast responses for quick edits and lookups.".to_string(),
             provider: ProviderBrand::Anthropic,
             backend: BackendKind::Native,
             acp_agent: None,
@@ -201,11 +227,14 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
             default_reasoning: Some(R::Off),
             unset_display_reasoning: Some(R::Off),
             context_window_tokens: 200_000,
+            speed: 5,
+            intelligence: 3,
         },
         // Gemini (Direct API — BackendKind::Native)
         ModelSpec {
             id: "gemini/gemini-3.1-pro-preview".to_string(),
             display_name: "Gemini 3.1 Pro".to_string(),
+            description: "Next-gen multimodal reasoning with 1M context.".to_string(),
             provider: ProviderBrand::Gemini,
             backend: BackendKind::Native,
             acp_agent: None,
@@ -213,10 +242,13 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
             default_reasoning: Some(R::Medium),
             unset_display_reasoning: Some(R::Medium),
             context_window_tokens: 1_000_000,
+            speed: 4,
+            intelligence: 5,
         },
         ModelSpec {
             id: "gemini/gemini-2.5-pro".to_string(),
             display_name: "Gemini 2.5 Pro".to_string(),
+            description: "Deep thinking model with full 1M token window.".to_string(),
             provider: ProviderBrand::Gemini,
             backend: BackendKind::Native,
             acp_agent: None,
@@ -224,10 +256,13 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
             default_reasoning: Some(R::Medium),
             unset_display_reasoning: Some(R::Medium),
             context_window_tokens: 1_000_000,
+            speed: 3,
+            intelligence: 5,
         },
         ModelSpec {
             id: "gemini/gemini-2.5-flash".to_string(),
             display_name: "Gemini 2.5 Flash".to_string(),
+            description: "Fast, low-latency thinking model with 1M window.".to_string(),
             provider: ProviderBrand::Gemini,
             backend: BackendKind::Native,
             acp_agent: None,
@@ -235,11 +270,14 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
             default_reasoning: Some(R::Low),
             unset_display_reasoning: Some(R::Low),
             context_window_tokens: 1_000_000,
+            speed: 5,
+            intelligence: 4,
         },
         // OpenAI (Direct API — BackendKind::Native)
         ModelSpec {
             id: "openai/gpt-5.4".to_string(),
             display_name: "GPT-5.4".to_string(),
+            description: "Frontier general and software engineering model.".to_string(),
             provider: ProviderBrand::OpenAi,
             backend: BackendKind::Native,
             acp_agent: None,
@@ -247,10 +285,13 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
             default_reasoning: Some(R::Medium),
             unset_display_reasoning: Some(R::Medium),
             context_window_tokens: 200_000,
+            speed: 4,
+            intelligence: 5,
         },
         ModelSpec {
             id: "openai/gpt-5.3-codex".to_string(),
             display_name: "GPT-5.3 Codex".to_string(),
+            description: "Agentic coding model tuned for long-horizon tasks.".to_string(),
             provider: ProviderBrand::OpenAi,
             backend: BackendKind::Native,
             acp_agent: None,
@@ -258,10 +299,13 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
             default_reasoning: Some(R::Medium),
             unset_display_reasoning: Some(R::Medium),
             context_window_tokens: 200_000,
+            speed: 4,
+            intelligence: 5,
         },
         ModelSpec {
             id: "openai/o4-mini".to_string(),
             display_name: "o4-mini".to_string(),
+            description: "Compact, high-speed reasoning for STEM and code.".to_string(),
             provider: ProviderBrand::OpenAi,
             backend: BackendKind::Native,
             acp_agent: None,
@@ -269,10 +313,13 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
             default_reasoning: Some(R::Medium),
             unset_display_reasoning: Some(R::Medium),
             context_window_tokens: 200_000,
+            speed: 5,
+            intelligence: 4,
         },
         ModelSpec {
             id: "openai/gpt-4o".to_string(),
             display_name: "GPT-4o".to_string(),
+            description: "Fast non-reasoning multimodal model.".to_string(),
             provider: ProviderBrand::OpenAi,
             backend: BackendKind::Native,
             acp_agent: None,
@@ -280,11 +327,14 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
             default_reasoning: None,
             unset_display_reasoning: None,
             context_window_tokens: 128_000,
+            speed: 5,
+            intelligence: 3,
         },
         // Claude Code (CLI — BackendKind::Claude)
         ModelSpec {
             id: "claude-opus-4-6".to_string(),
             display_name: "Claude Opus 4.6".to_string(),
+            description: "Flagship reasoning via local Claude Code CLI.".to_string(),
             provider: ProviderBrand::ClaudeCode,
             backend: BackendKind::Claude,
             acp_agent: None,
@@ -292,10 +342,13 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
             default_reasoning: Some(R::Medium),
             unset_display_reasoning: Some(R::Medium),
             context_window_tokens: 200_000,
+            speed: 3,
+            intelligence: 5,
         },
         ModelSpec {
             id: "claude-sonnet-4-6".to_string(),
             display_name: "Claude Sonnet 4.6".to_string(),
+            description: "Everyday coding via local Claude Code CLI.".to_string(),
             provider: ProviderBrand::ClaudeCode,
             backend: BackendKind::Claude,
             acp_agent: None,
@@ -303,10 +356,13 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
             default_reasoning: Some(R::Medium),
             unset_display_reasoning: Some(R::Medium),
             context_window_tokens: 200_000,
+            speed: 4,
+            intelligence: 4,
         },
         ModelSpec {
             id: "claude-haiku-4-5".to_string(),
             display_name: "Claude Haiku 4.5".to_string(),
+            description: "Fast lightweight turns via Claude Code CLI.".to_string(),
             provider: ProviderBrand::ClaudeCode,
             backend: BackendKind::Claude,
             acp_agent: None,
@@ -314,11 +370,14 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
             default_reasoning: Some(R::Off),
             unset_display_reasoning: Some(R::Off),
             context_window_tokens: 200_000,
+            speed: 5,
+            intelligence: 3,
         },
         // Codex (CLI — BackendKind::Codex)
         ModelSpec {
             id: "gpt-5.3-codex".to_string(),
             display_name: "GPT-5.3 Codex".to_string(),
+            description: "Agentic coding via local Codex CLI.".to_string(),
             provider: ProviderBrand::Codex,
             backend: BackendKind::Codex,
             acp_agent: None,
@@ -326,10 +385,13 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
             default_reasoning: Some(R::Medium),
             unset_display_reasoning: Some(R::Medium),
             context_window_tokens: 200_000,
+            speed: 4,
+            intelligence: 5,
         },
         ModelSpec {
             id: "gpt-5.4".to_string(),
             display_name: "GPT-5.4".to_string(),
+            description: "Frontier general coding via local Codex CLI.".to_string(),
             provider: ProviderBrand::Codex,
             backend: BackendKind::Codex,
             acp_agent: None,
@@ -337,10 +399,13 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
             default_reasoning: Some(R::Medium),
             unset_display_reasoning: Some(R::Medium),
             context_window_tokens: 200_000,
+            speed: 4,
+            intelligence: 5,
         },
         ModelSpec {
             id: "o4-mini".to_string(),
             display_name: "o4-mini".to_string(),
+            description: "Fast reasoning turns via local Codex CLI.".to_string(),
             provider: ProviderBrand::Codex,
             backend: BackendKind::Codex,
             acp_agent: None,
@@ -348,6 +413,8 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
             default_reasoning: Some(R::Medium),
             unset_display_reasoning: Some(R::Medium),
             context_window_tokens: 200_000,
+            speed: 5,
+            intelligence: 4,
         },
     ];
 
@@ -360,6 +427,7 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
             models.push(ModelSpec {
                 id: agent_name.to_string(),
                 display_name: acp_agent_display_name(agent_name),
+                description: "External ACP-compatible coding agent.".to_string(),
                 provider: ProviderBrand::Acp,
                 backend: BackendKind::Acp,
                 acp_agent: Some(agent_name.to_string()),
@@ -367,6 +435,8 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
                 default_reasoning: None,
                 unset_display_reasoning: None,
                 context_window_tokens: 200_000,
+                speed: 4,
+                intelligence: 4,
             });
         }
     }
@@ -490,6 +560,7 @@ fn synthesize_fallback_spec(
     ModelSpec {
         id,
         display_name,
+        description: "Active session model.".to_string(),
         provider,
         backend: active_backend,
         acp_agent: active_acp_agent.map(str::to_string),
@@ -497,7 +568,51 @@ fn synthesize_fallback_spec(
         default_reasoning: None,
         unset_display_reasoning: None,
         context_window_tokens: 200_000,
+        speed: 3,
+        intelligence: 4,
     }
+}
+
+/// Filters provider groups by model name, model ID, or provider name.
+#[must_use]
+pub fn filter_provider_groups(groups: &[ProviderGroup], query: &str) -> Vec<ProviderGroup> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return groups.to_vec();
+    }
+    let tokens: Vec<String> = trimmed
+        .split_whitespace()
+        .map(|tok| tok.to_ascii_lowercase())
+        .collect();
+
+    groups
+        .iter()
+        .filter_map(|group| {
+            let provider_lower = group.brand.label().to_ascii_lowercase();
+            let models: Vec<ModelSpec> = group
+                .models
+                .iter()
+                .filter(|m| {
+                    let name_lower = m.display_name.to_ascii_lowercase();
+                    let id_lower = m.id.to_ascii_lowercase();
+                    tokens.iter().all(|tok| {
+                        name_lower.contains(tok)
+                            || id_lower.contains(tok)
+                            || provider_lower.contains(tok)
+                    })
+                })
+                .cloned()
+                .collect();
+            if models.is_empty() {
+                None
+            } else {
+                Some(ProviderGroup {
+                    brand: group.brand,
+                    models,
+                })
+            }
+        })
+        .collect()
 }
 
 /// Filters the curated catalog to connected providers and synthesizes a fallback entry
@@ -814,5 +929,28 @@ mod tests {
         let active = resolve_active_model(&groups, BackendKind::Claude, None, None);
         assert_eq!(active.id, "claude-opus-4-6");
         assert!(!active.supported_reasoning.is_empty());
+    }
+
+    #[test]
+    fn filter_provider_groups_matches_model_and_provider_names() {
+        let keys = vec![
+            key(LlmProviderKind::Anthropic, ApiKeySource::Keychain),
+            key(LlmProviderKind::Gemini, ApiKeySource::Keychain),
+            key(LlmProviderKind::OpenAi, ApiKeySource::Keychain),
+        ];
+        let groups = visible_provider_groups(&keys, &[], BackendKind::Native, None, None);
+
+        let by_provider = filter_provider_groups(&groups, "gemini");
+        assert_eq!(by_provider.len(), 1);
+        assert_eq!(by_provider[0].brand, ProviderBrand::Gemini);
+        assert_eq!(by_provider[0].models[0].context_window_label(), "1M");
+
+        let by_model = filter_provider_groups(&groups, "haiku");
+        assert_eq!(by_model.len(), 1);
+        assert_eq!(by_model[0].models.len(), 1);
+        assert_eq!(by_model[0].models[0].display_name, "Claude Haiku 4.5");
+
+        let empty = filter_provider_groups(&groups, "nonexistent-xyz");
+        assert!(empty.is_empty());
     }
 }
