@@ -62,27 +62,106 @@ pub(crate) fn render_settings_overlay(
     let settings = &app.state.settings;
     let compact = app.state.appearance.density.is_compact();
 
-    let mut rail = div()
+    let search_query = &settings.section_search;
+    let search_focused = settings.focus == SettingsFocus::SectionSearch;
+    let search_trimmed = search_query.trim();
+    let matching_sections: Vec<SettingsSection> = SettingsSection::ALL
+        .into_iter()
+        .filter(|section| section.matches_query(search_query))
+        .collect();
+    let show_raw_match = !search_trimmed.is_empty()
+        && ("raw config.toml toml editor configuration".contains(&search_trimmed.to_lowercase())
+            || search_trimmed
+                .split_whitespace()
+                .all(|t| "raw config.toml editor configuration".contains(&t.to_lowercase())));
+
+    let search_box = div()
+        .id("settings-section-search")
+        .cursor_text()
+        .mx_2p5()
+        .mb_1p5()
+        .px_2p5()
+        .py_1p5()
+        .rounded_xl()
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .bg(ThemeTokens::color(tokens.bg_canvas))
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .text_xs()
+        .text_color(ThemeTokens::color(if search_query.is_empty() {
+            tokens.text_muted
+        } else {
+            tokens.text_primary
+        }))
+        .child(lucide_icon(Icon::Search, 13.0, tokens.text_muted))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .when(search_focused && search_query.is_empty(), |row| {
+                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(if search_query.is_empty() {
+                            "Search settings…".to_string()
+                        } else {
+                            sanitize_single_line(search_query)
+                        }),
+                )
+                .when(search_focused && !search_query.is_empty(), |row| {
+                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                }),
+        )
+        .when(!search_query.is_empty(), |row| {
+            row.child(
+                div()
+                    .id("settings-search-clear")
+                    .cursor_pointer()
+                    .p_0p5()
+                    .rounded_full()
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        cx.stop_propagation();
+                        app.state.settings.section_search.clear();
+                        cx.notify();
+                    })),
+            )
+        })
+        .on_click(cx.listener(|app, _ev, _w, cx| {
+            app.state.settings.focus = SettingsFocus::SectionSearch;
+            cx.notify();
+        }));
+
+    let mut rail_list = div()
         .id("settings-nav-rail")
-        .w(px(210.0))
+        .flex_1()
         .min_h_0()
-        .mb_2p5()
         .overflow_y_scroll()
         .px_2p5()
-        .pt_1()
         .pb_2()
         .flex()
         .flex_col()
         .gap_0p5();
 
-    for (idx, section) in SettingsSection::ALL.iter().copied().enumerate() {
+    for (idx, section) in matching_sections.iter().copied().enumerate() {
         let selected = !settings.raw_editor_open && settings.section == section;
         let icon_color = if selected {
             tokens.accent
         } else {
             tokens.text_muted
         };
-        rail = rail.child(
+        rail_list = rail_list.child(
             div()
                 .id(("settings-nav", idx))
                 .cursor_pointer()
@@ -107,6 +186,64 @@ pub(crate) fn render_settings_overlay(
                 })),
         );
     }
+
+    if show_raw_match {
+        let selected = settings.raw_editor_open;
+        rail_list = rail_list.child(
+            div()
+                .id("settings-nav-raw-match")
+                .cursor_pointer()
+                .px_2p5()
+                .py(px(if compact { 5.0 } else { 7.0 }))
+                .rounded_xl()
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .text_xs()
+                .when(selected, |el| el.bg(ThemeTokens::color(tokens.accent_soft)))
+                .text_color(ThemeTokens::color(if selected {
+                    tokens.text_primary
+                } else {
+                    tokens.text_secondary
+                }))
+                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                .child(lucide_icon(
+                    Icon::FileText,
+                    14.0,
+                    if selected {
+                        tokens.accent
+                    } else {
+                        tokens.text_muted
+                    },
+                ))
+                .child(div().min_w_0().truncate().child("Raw config.toml"))
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    app.state.settings.open_raw_editor();
+                    cx.notify();
+                })),
+        );
+    }
+
+    if matching_sections.is_empty() && !show_raw_match {
+        rail_list = rail_list.child(
+            div()
+                .px_2p5()
+                .py_3()
+                .text_xs()
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child("No matching settings"),
+        );
+    }
+
+    let rail = div()
+        .w(px(210.0))
+        .min_h_0()
+        .mb_2p5()
+        .pt_1()
+        .flex()
+        .flex_col()
+        .child(search_box)
+        .child(rail_list);
 
     let body_content = if settings.raw_editor_open {
         render_raw_toml_editor(app, tokens, cx).into_any_element()

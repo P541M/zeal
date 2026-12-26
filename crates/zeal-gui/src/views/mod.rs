@@ -1383,6 +1383,7 @@ impl ZealGuiApp {
             SettingsFocus::DefaultModel => edit(&mut self.state.settings.default_model_input),
             SettingsFocus::MemoryFilter => edit(&mut self.state.settings.memory_filter),
             SettingsFocus::AuditFilter => edit(&mut self.state.settings.audit_filter),
+            SettingsFocus::SectionSearch => edit(&mut self.state.settings.section_search),
         }
     }
 
@@ -1464,11 +1465,33 @@ impl ZealGuiApp {
         }
 
         match key {
-            "escape" => self.request_close_settings(cx),
+            "escape" => {
+                if self.state.settings.focus == SettingsFocus::SectionSearch
+                    && !self.state.settings.section_search.is_empty()
+                {
+                    self.state.settings.section_search.clear();
+                    cx.notify();
+                } else {
+                    self.request_close_settings(cx);
+                }
+            }
             "backspace" => self.edit_text(KeyTarget::Settings, cx, |input| {
                 input.pop();
             }),
             "enter" => match self.state.settings.focus {
+                SettingsFocus::SectionSearch => {
+                    let q = self.state.settings.section_search.clone();
+                    if let Some(section) = SettingsSection::ALL
+                        .into_iter()
+                        .find(|s| s.matches_query(&q))
+                    {
+                        self.select_settings_section(section, cx);
+                    } else if q.to_lowercase().contains("toml") || q.to_lowercase().contains("raw")
+                    {
+                        self.state.settings.open_raw_editor();
+                        cx.notify();
+                    }
+                }
                 SettingsFocus::ApiKey(_) => self.submit_api_key(cx),
                 SettingsFocus::AccentHex => self.apply_accent_input(cx),
                 SettingsFocus::DefaultModel => self.apply_default_model_input(cx),

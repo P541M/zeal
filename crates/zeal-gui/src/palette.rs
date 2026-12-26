@@ -415,35 +415,6 @@ fn file_item(path: String) -> PaletteItem {
     )
 }
 
-fn settings_section_keywords(section: SettingsSection) -> &'static str {
-    match section {
-        SettingsSection::Profile => "profile activity heatmap tokens sessions streak stats",
-        SettingsSection::General => "general default backend autonomy workspace checkout worktree",
-        SettingsSection::Appearance => {
-            "appearance theme mode dark light system window surface solid frosted glass accent color font size monospace density compact comfortable reduced motion"
-        }
-        SettingsSection::Notifications => "notifications alerts sound desktop toast",
-        SettingsSection::Models => {
-            "models api keys keychain anthropic openai gemini claude codex provider default model"
-        }
-        SettingsSection::Agents => "agents subagents acp parallel concurrency",
-        SettingsSection::SkillsHub => "skills hub skill.md custom prompt new skill",
-        SettingsSection::Plugins => "plugins extensions marketplace",
-        SettingsSection::McpServers => "mcp model context protocol servers stdio http restart",
-        SettingsSection::Permissions => {
-            "permissions sandbox workspace trust audit log policy allow deny"
-        }
-        SettingsSection::Hooks => "hooks pre post tool lifecycle",
-        SettingsSection::ContextMemory => "context memory compaction pin memories",
-        SettingsSection::BrowserPreview => "browser preview web automation",
-        SettingsSection::Usage => "usage export csv json cost tokens analytics spend",
-        SettingsSection::Keybindings => "keybindings shortcuts hotkeys keyboard",
-        SettingsSection::DataStorage => {
-            "data storage disk cleanup orphan worktrees database sqlite"
-        }
-    }
-}
-
 /// Builds the default static Command Palette items plus all searchable
 /// Settings sections, live sessions, and workspace file entries.
 #[must_use]
@@ -570,7 +541,7 @@ pub fn build_palette_items(sessions: &[SessionSummary], files: &[String]) -> Vec
             section.label(),
             "Settings",
             None,
-            settings_section_keywords(section),
+            section.keywords(),
             PaletteAction::OpenSettingsSection(section),
         ));
     }
