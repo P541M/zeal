@@ -25,6 +25,8 @@ fn init_git_repo(dir: &Path) {
         git::run_git(dir, args);
     };
     run(&["init", "-b", "main"]);
+    // A watcher per repository, which some systems start by default, can block Git.
+    run(&["config", "core.fsmonitor", "false"]);
     run(&["config", "user.email", "test@zeal.local"]);
     run(&["config", "user.name", "Zeal Test"]);
     std::fs::write(dir.join("src_demo.txt"), "line1\nline2\n").expect("write demo");

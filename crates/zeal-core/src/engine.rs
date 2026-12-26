@@ -25,6 +25,10 @@ use crate::permissions::{
 use crate::pins;
 use crate::queue::{EnqueueTaskRequest, NoopNotifier, Notifier, QueueDeps, TaskQueueScheduler};
 use crate::routing::{RateLimitTracker, TRACKED_PROVIDERS};
+use crate::sandbox::{
+    SANDBOX_TEMP_MAX_AGE, build_terminal_sandbox_policy, build_turn_sandbox_policy,
+    remove_old_sandbox_temp_dirs, sandbox_temp_root,
+};
 use crate::side_chat::promoted_blocks;
 use crate::store::{
     CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,
@@ -2765,7 +2769,7 @@ impl CoreEngine {
 
     /// Builds the sandbox policy for an interactive terminal in `cwd`.
     fn terminal_sandbox_policy(&self, cwd: &Path, session_id: &str) -> SandboxPolicy {
-        build_turn_sandbox_policy(&self.config.sandbox, cwd, &self.state_dir, session_id)
+        build_terminal_sandbox_policy(&self.config.sandbox, cwd, &self.state_dir, session_id)
     }
 
     async fn list_extensions(&self, session_id: String) -> Result<CommandOutcome, CoreError> {
@@ -3644,6 +3648,7 @@ async fn run_single_turn(
 
     let sandbox_policy = build_turn_sandbox_policy(
         &shared.sandbox,
+        backend_kind,
         &workspace_root,
         &shared.state_dir,
         sid_task,
@@ -4535,93 +4540,6 @@ fn acp_entry_to_config(name: &str, entry: &crate::config::AcpAgentEntry) -> AcpA
     }
 }
 
-/// Where the external agents and common toolchains keep their own state, below the home
-/// directory. Without write access to it the agents do not start.
-const AGENT_STATE_PATHS: &[&str] = &[
-    ".claude",
-    ".claude.json",
-    ".codex",
-    ".gemini",
-    ".config/opencode",
-    ".local/share/opencode",
-    ".cache",
-    ".npm",
-    ".cargo/registry",
-    ".cargo/git",
-];
-
-/// How long the temporary files of a session are kept after their last change.
-const SANDBOX_TEMP_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-
-/// Outside the state directory, which sandboxed processes cannot read.
-fn sandbox_temp_root(state_dir: &Path) -> PathBuf {
-    state_dir
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map_or_else(std::env::temp_dir, Path::to_path_buf)
-        .join("zeal-sandbox-tmp")
-}
-
-/// Deletes the temporary directories of sessions that were not used for `max_age`.
-fn remove_old_sandbox_temp_dirs(root: &Path, max_age: Duration) {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-        let is_old = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .is_ok_and(|changed| changed.elapsed().is_ok_and(|age| age >= max_age));
-        if is_dir
-            && is_old
-            && let Err(err) = std::fs::remove_dir_all(entry.path())
-        {
-            warn!(error = %err, "failed to delete old temporary files of a session");
-        }
-    }
-}
-
-fn build_turn_sandbox_policy(
-    settings: &SandboxSettings,
-    workspace_root: &Path,
-    state_dir: &Path,
-    session_id: &str,
-) -> SandboxPolicy {
-    let mut denied_read_paths = vec![state_dir.to_path_buf()];
-    if let Some(home) = dirs::home_dir() {
-        for rel in [".ssh", ".aws", ".gnupg"] {
-            denied_read_paths.push(home.join(rel));
-        }
-    }
-    let safe_sid: String = session_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
-    let dir_name = if safe_sid.is_empty() {
-        "session".to_string()
-    } else {
-        safe_sid
-    };
-    let temp_dir = sandbox_temp_root(state_dir).join(dir_name);
-    let mut extra_writable_roots = settings.extra_writable_roots.clone();
-    if let Some(home) = dirs::home_dir() {
-        extra_writable_roots.extend(AGENT_STATE_PATHS.iter().map(|rel| home.join(rel)));
-    }
-    SandboxPolicy {
-        mode: settings.mode,
-        workspace_root: workspace_root.to_path_buf(),
-        temp_dir,
-        extra_writable_roots,
-        denied_read_paths,
-        allow_network: settings.allow_network,
-        max_memory_bytes: settings
-            .max_memory_mb
-            .map(|mb| mb.saturating_mul(1024 * 1024)),
-        max_processes: settings.max_processes,
-    }
-}
-
 fn short_ident(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -4945,19 +4863,6 @@ fn read_workspace_file_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_old_sandbox_temp_dirs_are_removed() {
-        let root = tempfile::TempDir::new().expect("tempdir");
-        let session = root.path().join("session-1");
-        std::fs::create_dir(&session).expect("create");
-        std::fs::write(session.join("notes.txt"), "x").expect("write");
-
-        remove_old_sandbox_temp_dirs(root.path(), Duration::from_secs(3600));
-        assert!(session.join("notes.txt").is_file());
-        remove_old_sandbox_temp_dirs(root.path(), Duration::ZERO);
-        assert!(!session.exists());
-    }
 
     #[test]
     fn one_line_redacts_secrets_crossing_the_truncation_boundary() {

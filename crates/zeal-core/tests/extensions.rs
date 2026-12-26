@@ -36,11 +36,17 @@ impl Fixture {
         let root = dir.path().join("Repo");
         std::fs::create_dir_all(root.join(".zeal")).expect("mkdir");
         let store = EventStore::open(&dir.path().join("db").join("zeal.db")).expect("open");
+        let mut config = ZealConfig::default();
+        // The servers write their logs there.
+        config
+            .sandbox
+            .extra_writable_roots
+            .push(dir.path().to_path_buf());
         Self {
             dir,
             root,
             store,
-            config: ZealConfig::default(),
+            config,
             plugins: BTreeMap::new(),
             secrets: Arc::new(InMemorySecretStore::new()),
         }
@@ -261,7 +267,7 @@ async fn global_servers_start_outside_the_workspace() {
     let cwd = Path::new(starts[0]["cwd"].as_str().expect("cwd"));
     assert_eq!(
         std::fs::canonicalize(cwd).expect("cwd"),
-        std::fs::canonicalize(fx.dir.path().join("state").join("mcp")).expect("state")
+        std::fs::canonicalize(fx.dir.path().join("zeal-mcp")).expect("server directory")
     );
     shutdown(&ext).await;
 }

@@ -104,7 +104,7 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-fn check_no_symlink_inside(root: &Path, rel: &str) -> Result<(), WorkspaceError> {
+pub(crate) fn check_no_symlink_inside(root: &Path, rel: &str) -> Result<(), WorkspaceError> {
     let real_root = std::fs::canonicalize(root).map_err(|err| WorkspaceError::io(root, err))?;
     let mut cur = root.to_path_buf();
     for comp in Path::new(rel).components() {
@@ -113,7 +113,7 @@ fn check_no_symlink_inside(root: &Path, rel: &str) -> Result<(), WorkspaceError>
             Ok(meta) => {
                 if is_link(&meta) {
                     return Err(WorkspaceError::Unsupported(format!(
-                        "refusing symlink or junction in diff path '{rel}'"
+                        "refusing symlink or junction in path '{rel}'"
                     )));
                 }
                 let real =

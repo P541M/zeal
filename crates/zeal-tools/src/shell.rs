@@ -77,7 +77,8 @@ pub async fn run_shell_sandboxed(
         .map_err(|err| ToolError::Shell(err.to_string()))?;
 
     let sandbox_enabled = effective_policy.mode != SandboxMode::Off;
-    if sandbox_enabled {
+    // The shell gets it as its temporary directory in every mode.
+    if !effective_policy.temp_dir.as_os_str().is_empty() {
         SandboxRunner::create_private_temp_dir(&effective_policy.temp_dir)
             .map_err(|err| ToolError::Shell(err.to_string()))?;
     }
