@@ -259,6 +259,11 @@ pub(crate) fn render_confirmation_modal(
     let pending = app.state.pending_confirmation.as_ref()?;
     let title = pending.title();
     let description = pending.description();
+    let confirm_label = pending.confirm_label();
+    let is_auto_warning = matches!(
+        pending,
+        crate::actions::PendingConfirmation::EnableAutoMode { .. }
+    );
 
     let dur = popup_duration(app.state.appearance.reduced_motion);
 
@@ -274,23 +279,46 @@ pub(crate) fn render_confirmation_modal(
             .flex()
             .items_center()
             .justify_center()
+            .on_click(cx.listener(|app, _ev, _w, cx| {
+                app.state.cancel_confirmation();
+                cx.notify();
+            }))
             .child(
                 div()
                     .id("confirm-dialog")
-                    .w(px(420.0))
+                    .w(px(440.0))
                     .p_4()
                     .rounded_2xl()
                     .border_1()
-                    .border_color(ThemeTokens::color(tokens.warning))
-                    .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                    .border_color(ThemeTokens::color(tokens.border_hairline))
+                    .bg(ThemeTokens::color(tokens.popover_bg()))
+                    .shadow_lg()
                     .flex()
                     .flex_col()
                     .gap_3()
+                    .on_click(cx.listener(|_app, _ev, _w, cx| {
+                        cx.stop_propagation();
+                    }))
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(ThemeTokens::color(tokens.text_primary))
-                            .child(title),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(lucide_icon(
+                                Icon::TriangleExclamationPoint,
+                                16.0,
+                                if is_auto_warning {
+                                    tokens.warning
+                                } else {
+                                    tokens.danger
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(ThemeTokens::color(tokens.text_primary))
+                                    .child(title),
+                            ),
                     )
                     .child(
                         div()
@@ -304,14 +332,16 @@ pub(crate) fn render_confirmation_modal(
                             .items_center()
                             .justify_end()
                             .gap_2()
+                            .pt_1()
                             .child(
                                 div()
                                     .id("confirm-cancel-btn")
                                     .cursor_pointer()
                                     .px_3()
-                                    .py_1()
-                                    .rounded_md()
+                                    .py_1p5()
+                                    .rounded_lg()
                                     .bg(ThemeTokens::color(tokens.bg_pill))
+                                    .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
                                     .text_xs()
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child("Cancel")
@@ -325,12 +355,16 @@ pub(crate) fn render_confirmation_modal(
                                     .id("confirm-ok-btn")
                                     .cursor_pointer()
                                     .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(ThemeTokens::color(tokens.danger))
+                                    .py_1p5()
+                                    .rounded_lg()
+                                    .bg(ThemeTokens::color(if is_auto_warning {
+                                        tokens.warning
+                                    } else {
+                                        tokens.danger
+                                    }))
                                     .text_xs()
                                     .text_color(ThemeTokens::color(tokens.bg_canvas))
-                                    .child("Confirm")
+                                    .child(confirm_label)
                                     .on_click(cx.listener(|app, _ev, _w, cx| {
                                         app.confirm_pending_action(cx);
                                     })),

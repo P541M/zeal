@@ -87,6 +87,9 @@ pub enum PendingConfirmation {
         session_id: String,
         memory_id: String,
     },
+    EnableAutoMode {
+        session_id: Option<String>,
+    },
     DiscardSettingsChanges,
 }
 
@@ -104,7 +107,17 @@ impl PendingConfirmation {
             Self::DeleteProviderApiKey { .. } => "Delete API Key",
             Self::CleanupOrphanWorktrees { .. } => "Clean Up Orphan Worktrees",
             Self::DeleteMemory { .. } => "Delete Memory",
+            Self::EnableAutoMode { .. } => "Enable Auto Workspace Mode?",
             Self::DiscardSettingsChanges => "Discard Unsaved Changes",
+        }
+    }
+
+    /// Label for the primary confirmation button in the modal.
+    #[must_use]
+    pub const fn confirm_label(&self) -> &'static str {
+        match self {
+            Self::EnableAutoMode { .. } => "I Understand, Enable Auto",
+            _ => "Confirm",
         }
     }
 
@@ -153,6 +166,7 @@ impl PendingConfirmation {
             Self::DeleteMemory { .. } => {
                 "Permanently delete this persisted memory entry.".to_string()
             }
+            Self::EnableAutoMode { .. } => "In Auto mode, Zeal can edit workspace files and run allowlisted commands automatically without asking for approval each time. Only enable this in trusted repositories where you can review or revert changes with Git.\n\nYou only need to confirm this once for all current and future threads.".to_string(),
             Self::DiscardSettingsChanges => {
                 "You have unsaved edits in Settings. Close and discard them?".to_string()
             }
@@ -231,6 +245,15 @@ impl PendingConfirmation {
                 session_id,
                 memory_id,
             },
+            Self::EnableAutoMode { session_id } => {
+                return session_id
+                    .map(|session_id| ClientCommand::SetAutonomyMode {
+                        session_id,
+                        mode: zeal_protocol::AutonomyMode::AutoWorkspace,
+                    })
+                    .into_iter()
+                    .collect();
+            }
             Self::DiscardSettingsChanges => return Vec::new(),
         };
         vec![command]
@@ -715,7 +738,11 @@ pub fn apply_palette_action(
             }
         }
         PaletteAction::SetAutonomyMode(mode) => {
-            if let Some(session_id) = state.active_session_id.clone() {
+            if mode == zeal_protocol::AutonomyMode::AutoWorkspace && !state.auto_mode_acknowledged {
+                state.request_confirmation(PendingConfirmation::EnableAutoMode {
+                    session_id: state.active_session_id.clone(),
+                });
+            } else if let Some(session_id) = state.active_session_id.clone() {
                 dispatch
                     .commands
                     .push(ClientCommand::SetAutonomyMode { session_id, mode });
@@ -922,5 +949,55 @@ mod tests {
         assert_eq!(narrow_left, 232.0);
         assert_eq!(narrow_right, 316.0);
         assert!(1000.0 - narrow_left - narrow_right - 12.0 >= MIN_CENTER_WIDTH);
+    }
+
+    #[test]
+    fn auto_mode_requires_one_time_confirmation_then_applies_immediately() {
+        let mut state = GuiState::new("C:\\repo".to_string());
+        state.select_session("s1".to_string());
+        assert!(!state.auto_mode_acknowledged);
+
+        // First switch to Auto opens the one-time warning modal instead of sending immediately.
+        let first = apply_palette_action(
+            &mut state,
+            PaletteAction::SetAutonomyMode(zeal_protocol::AutonomyMode::AutoWorkspace),
+            24,
+            80,
+        );
+        assert!(first.commands.is_empty());
+        assert_eq!(
+            state.pending_confirmation,
+            Some(PendingConfirmation::EnableAutoMode {
+                session_id: Some("s1".to_string()),
+            })
+        );
+
+        // Confirming marks acknowledgment and dispatches SetAutonomyMode.
+        let confirmed_cmds = state.confirm_pending_action();
+        assert!(state.auto_mode_acknowledged);
+        assert!(confirmed_cmds.iter().any(|c| matches!(
+            c,
+            ClientCommand::SetAutonomyMode {
+                session_id,
+                mode: zeal_protocol::AutonomyMode::AutoWorkspace,
+            } if session_id == "s1"
+        )));
+
+        // Switching another thread to Auto no longer prompts.
+        state.select_session("s2".to_string());
+        let second = apply_palette_action(
+            &mut state,
+            PaletteAction::SetAutonomyMode(zeal_protocol::AutonomyMode::AutoWorkspace),
+            24,
+            80,
+        );
+        assert!(state.pending_confirmation.is_none());
+        assert!(second.commands.iter().any(|c| matches!(
+            c,
+            ClientCommand::SetAutonomyMode {
+                session_id,
+                mode: zeal_protocol::AutonomyMode::AutoWorkspace,
+            } if session_id == "s2"
+        )));
     }
 }

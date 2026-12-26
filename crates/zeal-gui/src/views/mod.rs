@@ -656,6 +656,14 @@ impl ZealGuiApp {
 
     pub(crate) fn set_autonomy_mode(&mut self, mode: AutonomyMode, cx: &mut Context<Self>) {
         self.state.autonomy_menu_open = false;
+        if mode == AutonomyMode::AutoWorkspace && !self.state.auto_mode_acknowledged {
+            self.state
+                .request_confirmation(PendingConfirmation::EnableAutoMode {
+                    session_id: self.state.active_session_id.clone(),
+                });
+            cx.notify();
+            return;
+        }
         if let Some(session_id) = self.state.active_session_id.clone() {
             self.send(ClientCommand::SetAutonomyMode { session_id, mode });
         } else {

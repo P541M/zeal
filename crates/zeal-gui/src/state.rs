@@ -419,6 +419,9 @@ pub struct GuiState {
     pub mention_query_in_flight: Option<String>,
     pub slash_open: bool,
     pub autonomy_menu_open: bool,
+    /// Whether the user has completed the one-time safety acknowledgment for
+    /// switching into `AutonomyMode::AutoWorkspace`.
+    pub auto_mode_acknowledged: bool,
     pub search_open: bool,
     pub search_query: String,
     pub search_results: Vec<SessionSearchMatch>,
@@ -480,6 +483,7 @@ impl GuiState {
             mention_query_in_flight: None,
             slash_open: false,
             autonomy_menu_open: false,
+            auto_mode_acknowledged: false,
             search_open: false,
             search_query: String::new(),
             search_results: Vec::new(),
@@ -785,6 +789,19 @@ impl GuiState {
             }
             PendingConfirmation::CleanupOrphanWorktrees { .. } => {
                 self.settings.cleaning_worktrees = true;
+            }
+            PendingConfirmation::EnableAutoMode { .. } => {
+                self.auto_mode_acknowledged = true;
+                self.autonomy_mode = AutonomyMode::AutoWorkspace;
+                let mut cmds = confirmed.into_commands();
+                if let Some(save_cmd) = self.settings.build_set_config_value_command(
+                    "permissions",
+                    "auto_mode_acknowledged",
+                    "true",
+                ) {
+                    cmds.push(save_cmd);
+                }
+                return cmds;
             }
             _ => {}
         }
@@ -1553,6 +1570,7 @@ impl GuiState {
                     problem,
                     false,
                 ) {
+                    self.auto_mode_acknowledged |= cfg.permissions.auto_mode_acknowledged;
                     self.shortcuts = Shortcuts::from_bindings(&cfg.keybindings.bindings);
                     if has_appearance_section {
                         self.apply_appearance_config(&cfg.appearance);
@@ -1574,6 +1592,7 @@ impl GuiState {
                     problem,
                     true,
                 ) {
+                    self.auto_mode_acknowledged |= cfg.permissions.auto_mode_acknowledged;
                     self.shortcuts = Shortcuts::from_bindings(&cfg.keybindings.bindings);
                     self.apply_appearance_config(&cfg.appearance);
                 }
