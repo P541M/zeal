@@ -107,16 +107,6 @@ pub(crate) fn render_composer(
         .flex()
         .flex_col()
         .gap_1p5()
-        .when(!state.mention_suggestions.is_empty(), |el| {
-            el.child(render_mention_popover(app, tokens, cx))
-        })
-        .when(
-            state.slash_open && state.mention_suggestions.is_empty(),
-            |el| el.child(render_slash_popover(app, tokens, cx)),
-        )
-        .when(state.autonomy_menu_open, |el| {
-            el.child(render_autonomy_popover(app, tokens, cx))
-        })
         // Chat input box: attached file chips on top, input in middle, circular
         // Attach (+) and Send buttons inline along the bottom.
         .child(
@@ -416,6 +406,17 @@ pub(crate) fn render_composer(
                         .child(render_context_ring(ring_fill, tokens)),
                 ),
         )
+        // Floating popovers painted last so they always appear on top of the chat box.
+        .when(!state.mention_suggestions.is_empty(), |el| {
+            el.child(render_mention_popover(app, tokens, cx))
+        })
+        .when(
+            state.slash_open && state.mention_suggestions.is_empty(),
+            |el| el.child(render_slash_popover(app, tokens, cx)),
+        )
+        .when(state.autonomy_menu_open, |el| {
+            el.child(render_autonomy_popover(app, tokens, cx))
+        })
 }
 
 /// Renders a dynamic circular progress ring for the token context window:
