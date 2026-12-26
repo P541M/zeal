@@ -1762,7 +1762,7 @@ impl SettingsViewState {
         match set_toml_value(self.config_toml.expose(), table, key, value_literal) {
             Ok(updated) => {
                 self.saving_config = true;
-                self.feedback_message = Some("Saving settings…".to_string());
+                self.feedback_message = None;
                 self.feedback_is_error = false;
                 Some(ClientCommand::UpdateSettings {
                     raw_toml: SecretText::new(updated),
@@ -1790,7 +1790,7 @@ impl SettingsViewState {
         match remove_toml_key(self.config_toml.expose(), table, key) {
             Ok(updated) => {
                 self.saving_config = true;
-                self.feedback_message = Some("Saving settings…".to_string());
+                self.feedback_message = None;
                 self.feedback_is_error = false;
                 Some(ClientCommand::UpdateSettings {
                     raw_toml: SecretText::new(updated),
@@ -2000,9 +2000,8 @@ impl SettingsViewState {
         self.provider_keys = provider_keys;
         self.restart_required = restart_required;
 
-        if reloaded && !self.raw_editor_outdated {
-            self.feedback_message = Some("Settings applied.".to_string());
-            self.feedback_is_error = false;
+        if reloaded && !self.raw_editor_outdated && !self.feedback_is_error {
+            self.feedback_message = None;
         }
         parsed
     }
