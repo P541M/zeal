@@ -1315,6 +1315,10 @@ impl ZealGuiApp {
         let target = self.state.key_target();
         self.last_caret_activity = Instant::now();
         self.caret_visible = true;
+        if self.state.autonomy_menu_open {
+            self.state.autonomy_menu_open = false;
+            cx.notify();
+        }
 
         if target == KeyTarget::Confirmation {
             if key == "escape" {
@@ -1645,6 +1649,15 @@ impl Render for ZealGuiApp {
             .relative()
             .when(is_resizing, |el| el.cursor(CursorStyle::ResizeColumn))
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, _ev: &MouseDownEvent, _w, cx| {
+                    if app.state.autonomy_menu_open {
+                        app.state.autonomy_menu_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(|app, ev: &MouseMoveEvent, window, cx| {
                 if app.composer_selecting {
                     if !ev.dragging() {

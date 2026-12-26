@@ -393,14 +393,19 @@ pub(crate) fn render_composer(
                                     ))
                                 })
                                 .child(lucide_icon(Icon::ChevronDown, 12.0, tokens.text_muted))
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
-                                    app.state.autonomy_menu_open = !app.state.autonomy_menu_open;
-                                    if app.state.autonomy_menu_open {
-                                        app.state.slash_open = false;
-                                        app.state.mention_suggestions.clear();
-                                    }
-                                    cx.notify();
-                                })),
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _ev: &MouseDownEvent, _w, cx| {
+                                        cx.stop_propagation();
+                                        app.state.autonomy_menu_open =
+                                            !app.state.autonomy_menu_open;
+                                        if app.state.autonomy_menu_open {
+                                            app.state.slash_open = false;
+                                            app.state.mention_suggestions.clear();
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
                         )
                         // Dynamic animated circular context-window ring
                         .child(render_context_ring(ring_fill, tokens)),
@@ -520,6 +525,12 @@ fn render_autonomy_popover(
         .border_color(ThemeTokens::color(tokens.border_hairline))
         .bg(ThemeTokens::color(popover_bg))
         .shadow_lg()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                cx.stop_propagation();
+            }),
+        )
         .flex()
         .flex_col()
         .gap_1p5()
