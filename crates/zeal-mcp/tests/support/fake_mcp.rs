@@ -122,6 +122,7 @@ fn serve() {
     let cwd = std::env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let args: Vec<String> = std::env::args().collect();
 
     append_log(
         &log_path,
@@ -131,6 +132,11 @@ fn serve() {
             "scenario": scenario,
             "cwd": cwd,
             "env_names": env_names,
+            "temp": std::env::var("TEMP").ok(),
+            "tmpdir": std::env::var("TMPDIR").ok(),
+            "no_default_cwd": std::env::var("NoDefaultCurrentDirectoryInExePath").ok(),
+            "my_secret": std::env::var("MY_SECRET").ok(),
+            "args": args,
             "extra": extra_arg,
         }),
     );

@@ -76,6 +76,9 @@ impl WorktreeManager {
             });
         }
 
+        // A repository can contain links, also as `.zeal`. Agents would then work at a place
+        // that the repository chose.
+        crate::diff::check_no_symlink_inside(&self.repo_root, ".zeal/worktrees")?;
         let worktrees_dir = self.worktrees_dir();
         std::fs::create_dir_all(&worktrees_dir)
             .map_err(|err| WorkspaceError::io(&worktrees_dir, err))?;

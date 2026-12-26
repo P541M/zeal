@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use zeal_protocol::McpServerState;
+use zeal_sandbox::SandboxPolicy;
 
 /// Unresolved description of an MCP server.
 ///
@@ -30,6 +31,10 @@ pub struct ServerSpec {
     pub origin: Origin,
     pub workspace_root: PathBuf,
     pub cwd: PathBuf,
+    /// Optional OS sandbox policy applied to `stdio` servers (D20).
+    /// When `None`, defaults to [`SandboxPolicy::off()`] (no quotas/FS limits,
+    /// but process-tree kill-on-drop and `ZEAL_*` scrubbing remain active).
+    pub sandbox_policy: Option<SandboxPolicy>,
 }
 
 impl fmt::Debug for ServerSpec {
@@ -40,6 +45,10 @@ impl fmt::Debug for ServerSpec {
             .field("origin", &self.origin)
             .field("workspace_root", &self.workspace_root)
             .field("cwd", &self.cwd)
+            .field(
+                "sandbox_mode",
+                &self.sandbox_policy.as_ref().map(|p| p.mode),
+            )
             .finish()
     }
 }

@@ -7,16 +7,17 @@ use crate::bridge::{AgentCapability, CapabilityRegistry, DEFAULT_MAX_DELEGATION_
 use crate::config::{AcpSettings, QueueConfig, SandboxSettings};
 use crate::engine::{BackendRegistry, PendingPermission, resolve_acp_agent_config};
 use crate::handoff::{HandoffRecord, build_handoff_bundle};
-use crate::hooks::{Hook, HookContext, HookSource, run_hook};
+use crate::hooks::{Hook, HookContext, HookSource, run_hook_in};
 use crate::orchestrator::Orchestrator;
 use crate::permissions::{
     BrokerVerdict, PermissionBroker, PolicyOverlay, ToolPermissionRequest, redact_secrets,
 };
 use crate::routing::RateLimitTracker;
+use crate::sandbox::{build_queue_sandbox_policy, gate_sandbox_policy};
 use crate::store::{EventStore, TaskRecord, WorktreeRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -29,10 +30,9 @@ use zeal_agents::{
     BackendTurnRequest, BridgeEndpointConfig, PermissionCallback,
 };
 use zeal_protocol::{
-    AutonomyMode, BackendKind, EventEnvelope, HookStage, PermissionDecision, SandboxMode,
-    ServerEvent, TaskIsolation, TaskStatus, TaskSummary, WorkspaceTrustState, WorktreeStatus,
+    AutonomyMode, BackendKind, EventEnvelope, HookStage, PermissionDecision, ServerEvent,
+    TaskIsolation, TaskStatus, TaskSummary, WorkspaceTrustState, WorktreeStatus,
 };
-use zeal_sandbox::SandboxPolicy;
 use zeal_workspace::{WorktreeManager, find_git};
 
 /// Abstract desktop notification sink (suppressible in tests and headless CI).
@@ -708,10 +708,12 @@ impl TaskQueueScheduler {
 
             let sandbox_policy = build_queue_sandbox_policy(
                 &self.deps.sandbox,
+                current_backend,
                 &work_dir,
                 &self.deps.state_dir,
                 &task.id,
             );
+            let gate_policy = gate_sandbox_policy(&sandbox_policy);
             let bridge_endpoint =
                 self.deps
                     .bridge_url
@@ -967,13 +969,14 @@ impl TaskQueueScheduler {
                         }
                     })
                 };
-                let outcome = run_hook(
+                let outcome = run_hook_in(
                     &hook,
                     HookContext {
                         session_id: &session_id,
                         workspace_root: &work_dir,
                         tool: None,
                     },
+                    &gate_policy,
                     Some(&gate_on_spawn),
                     cancel,
                 )
@@ -1166,41 +1169,6 @@ async fn emit_session_event(
         tokio::task::spawn_blocking(move || store_c.append_event(&sid, None, &event)).await
     {
         let _ = tx.send(env);
-    }
-}
-
-fn build_queue_sandbox_policy(
-    settings: &SandboxSettings,
-    work_dir: &Path,
-    state_dir: &Path,
-    task_id: &str,
-) -> SandboxPolicy {
-    // D20: Unattended background tasks ALWAYS run with a non-Off SandboxPolicy.
-    let mode = if settings.mode == SandboxMode::Off
-        || (settings.mode == SandboxMode::ReadOnly
-            && !zeal_sandbox::SandboxRunner::capabilities().fs_write_isolation)
-    {
-        SandboxMode::WorkspaceWrite
-    } else {
-        settings.mode
-    };
-    let mut denied_read_paths = vec![state_dir.to_path_buf()];
-    if let Some(home) = dirs::home_dir() {
-        for rel in [".ssh", ".aws", ".gnupg"] {
-            denied_read_paths.push(home.join(rel));
-        }
-    }
-    SandboxPolicy {
-        mode,
-        workspace_root: work_dir.to_path_buf(),
-        temp_dir: state_dir.join("sandbox-tmp").join(task_id),
-        extra_writable_roots: settings.extra_writable_roots.clone(),
-        denied_read_paths,
-        allow_network: settings.allow_network,
-        max_memory_bytes: settings
-            .max_memory_mb
-            .map(|mb| mb.saturating_mul(1024 * 1024)),
-        max_processes: settings.max_processes,
     }
 }
 

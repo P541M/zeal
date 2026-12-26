@@ -11,6 +11,10 @@ use zeal_protocol::{
     BackendKind, ClientCommand, ClientKind, EventEnvelope, MentionSuggestionKind, ServerEvent,
 };
 
+/// Upper limit for a wait. Waits end as soon as the event arrives; a busy machine
+/// can need several seconds to open the store or start Git.
+const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn test_paths(dir: &TempDir) -> ZealPaths {
     let id = Uuid::new_v4();
     let ipc_endpoint = if cfg!(windows) {
@@ -120,7 +124,7 @@ async fn gui_bridge_mirrors_tui_client_and_leaves_daemon_alive_on_drop() {
             break;
         }
     }
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + EVENT_TIMEOUT;
     while Instant::now() < deadline {
         if let Some(env) = gui_bridge.recv_event_timeout(Duration::from_millis(200)) {
             let done = matches!(env.event, ServerEvent::ReplayComplete { .. });
@@ -147,7 +151,7 @@ async fn gui_bridge_mirrors_tui_client_and_leaves_daemon_alive_on_drop() {
             break;
         }
     }
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + EVENT_TIMEOUT;
     while Instant::now() < deadline {
         if let Some(env) = gui_bridge.recv_event_timeout(Duration::from_millis(200)) {
             let done = matches!(env.event, ServerEvent::TurnCompleted);
@@ -186,7 +190,7 @@ async fn gui_bridge_mirrors_tui_client_and_leaves_daemon_alive_on_drop() {
         })
         .expect("reopen subscribe");
     let mut replayed_state = GuiState::new(ws_str);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + EVENT_TIMEOUT;
     while Instant::now() < deadline {
         if let Some(env) = reopened.recv_event_timeout(Duration::from_millis(200)) {
             let done = matches!(env.event, ServerEvent::ReplayComplete { .. });
@@ -227,7 +231,7 @@ fn gui_bridge_in_process_mode_roundtrips_search_mentions_and_workspace_info() {
             acp_agent: None,
         })
         .expect("create session");
-    let created = recv_gui_until(&bridge, Duration::from_secs(3), |env| {
+    let created = recv_gui_until(&bridge, EVENT_TIMEOUT, |env| {
         matches!(env.event, ServerEvent::SessionCreated { .. })
     });
     let session_id = created.session_id;
@@ -238,7 +242,7 @@ fn gui_bridge_in_process_mode_roundtrips_search_mentions_and_workspace_info() {
             last_seen_seq: created.seq,
         })
         .expect("subscribe");
-    let _ = recv_gui_until(&bridge, Duration::from_secs(3), |env| {
+    let _ = recv_gui_until(&bridge, EVENT_TIMEOUT, |env| {
         matches!(env.event, ServerEvent::ReplayComplete { .. })
     });
 
@@ -248,7 +252,7 @@ fn gui_bridge_in_process_mode_roundtrips_search_mentions_and_workspace_info() {
             content: "quantum pineapple message".to_string(),
         })
         .expect("send prompt");
-    let _ = recv_gui_until(&bridge, Duration::from_secs(3), |env| {
+    let _ = recv_gui_until(&bridge, EVENT_TIMEOUT, |env| {
         matches!(env.event, ServerEvent::TurnCompleted)
     });
 
@@ -258,7 +262,7 @@ fn gui_bridge_in_process_mode_roundtrips_search_mentions_and_workspace_info() {
             limit: 10,
         })
         .expect("search");
-    let search_env = recv_gui_until(&bridge, Duration::from_secs(3), |env| {
+    let search_env = recv_gui_until(&bridge, EVENT_TIMEOUT, |env| {
         matches!(env.event, ServerEvent::SessionSearchResults { .. })
     });
     let ServerEvent::SessionSearchResults { matches, .. } = search_env.event else {
@@ -274,7 +278,7 @@ fn gui_bridge_in_process_mode_roundtrips_search_mentions_and_workspace_info() {
             limit: 10,
         })
         .expect("mentions");
-    let mention_env = recv_gui_until(&bridge, Duration::from_secs(3), |env| {
+    let mention_env = recv_gui_until(&bridge, EVENT_TIMEOUT, |env| {
         matches!(env.event, ServerEvent::MentionSuggestions { .. })
     });
     let ServerEvent::MentionSuggestions { items, .. } = mention_env.event else {
@@ -292,7 +296,7 @@ fn gui_bridge_in_process_mode_roundtrips_search_mentions_and_workspace_info() {
             workspace_root: ws_str,
         })
         .expect("workspace info");
-    let info_env = recv_gui_until(&bridge, Duration::from_secs(3), |env| {
+    let info_env = recv_gui_until(&bridge, EVENT_TIMEOUT, |env| {
         matches!(env.event, ServerEvent::WorkspaceInfo { .. })
     });
     let ServerEvent::WorkspaceInfo { hostname, .. } = info_env.event else {
@@ -398,9 +402,7 @@ fn gui_bridge_resync_restores_history_on_same_connection_and_mid_turn_attach() {
         })
         .expect("resync s1");
     loop {
-        let env = bridge
-            .recv_event_timeout(Duration::from_secs(3))
-            .expect("s1 event");
+        let env = bridge.recv_event_timeout(EVENT_TIMEOUT).expect("s1 event");
         let done = matches!(env.event, ServerEvent::ReplayComplete { .. });
         state.apply_event(env);
         if done {
@@ -425,9 +427,7 @@ fn gui_bridge_resync_restores_history_on_same_connection_and_mid_turn_attach() {
         })
         .expect("resync s2");
     loop {
-        let env = bridge
-            .recv_event_timeout(Duration::from_secs(3))
-            .expect("s2 event");
+        let env = bridge.recv_event_timeout(EVENT_TIMEOUT).expect("s2 event");
         let done = matches!(env.event, ServerEvent::ReplayComplete { .. });
         state.apply_event(env);
         if done {
@@ -446,7 +446,7 @@ fn gui_bridge_resync_restores_history_on_same_connection_and_mid_turn_attach() {
         .expect("resync s1 again");
     loop {
         let env = bridge
-            .recv_event_timeout(Duration::from_secs(3))
+            .recv_event_timeout(EVENT_TIMEOUT)
             .expect("s1 replay event");
         let done = matches!(env.event, ServerEvent::ReplayComplete { .. });
         state.apply_event(env);

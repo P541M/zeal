@@ -7953,6 +7953,7 @@ version = "0.1.0"
 dependencies = [
  "eventsource-stream",
  "futures-util",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",
@@ -7965,6 +7966,7 @@ dependencies = [
  "url",
  "zeal-process",
  "zeal-protocol",
+ "zeal-sandbox",
 ]
 
 [[package]]
