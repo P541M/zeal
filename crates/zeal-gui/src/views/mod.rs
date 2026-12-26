@@ -1673,6 +1673,16 @@ impl Render for ZealGuiApp {
         );
         let rendered_left_w = (full_left_w * left_progress).round();
         let rendered_right_w = (full_right_w * right_progress).round();
+        let left_handle_w = if self.state.left_pane_open && left_progress >= 0.95 {
+            6.0
+        } else {
+            0.0
+        };
+        let chat_left_offset_px = if left_visible {
+            rendered_left_w + left_handle_w
+        } else {
+            0.0
+        };
         let is_resizing = self.resizing_pane.is_some();
         let resizing_left = self.resizing_pane == Some(PaneResizeSide::Left);
         let resizing_right = self.resizing_pane == Some(PaneResizeSide::Right);
@@ -1775,7 +1785,13 @@ impl Render for ZealGuiApp {
             .size_full()
             .bg(ThemeTokens::color(tokens.bg_surface))
             .text_color(ThemeTokens::color(tokens.text_primary))
-            .child(titlebar::render_titlebar(self, window, &tokens, cx))
+            .child(titlebar::render_titlebar(
+                self,
+                window,
+                chat_left_offset_px,
+                &tokens,
+                cx,
+            ))
             .child(
                 div()
                     .id("zeal-body")

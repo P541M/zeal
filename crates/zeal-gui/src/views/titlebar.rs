@@ -63,6 +63,7 @@ fn compute_chrome_layout(
 pub(crate) fn render_titlebar(
     app: &ZealGuiApp,
     window: &Window,
+    chat_left_offset_px: f32,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
@@ -70,14 +71,15 @@ pub(crate) fn render_titlebar(
     let can_back = !state.back_stack.is_empty();
     let can_forward = !state.forward_stack.is_empty();
 
-    let repo_slug = state
+    let project_name = state
         .workspace_info
         .as_ref()
-        .map(|info| format!("{} @ {}", info.repo_name(), info.hostname))
+        .map(|info| info.repo_name())
         .unwrap_or_else(|| {
             std::path::Path::new(&state.workspace_root)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| state.workspace_root.clone())
         });
 
@@ -96,6 +98,8 @@ pub(crate) fn render_titlebar(
         matches!(window.window_decorations(), Decorations::Client { .. }),
     );
 
+    let left_slot_min_w = (chat_left_offset_px - chrome.left_padding_px).max(0.0);
+
     div()
         .relative()
         .flex()
@@ -105,53 +109,67 @@ pub(crate) fn render_titlebar(
         .pl(px(chrome.left_padding_px))
         .pr(px(chrome.right_padding_px))
         .bg(ThemeTokens::color(tokens.bg_surface))
-        // Left cluster: PanelLeft, ArrowLeft, ArrowRight, Plus, Search
+        // Left cluster aligned over the left sidebar so the breadcrumb starts
+        // right at the beginning of the chat pane.
         .child(
             div()
                 .flex()
                 .items_center()
+                .h_full()
                 .flex_shrink_0()
-                .gap_1()
+                .min_w(px(left_slot_min_w))
                 .child(
-                    title_icon_btn("toggle-left", Icon::PanelLeft, true, tokens).on_click(
-                        cx.listener(|app, _ev, _w, cx| {
-                            app.toggle_left_pane(cx);
-                        }),
-                    ),
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .child(
+                            title_icon_btn("toggle-left", Icon::PanelLeft, true, tokens).on_click(
+                                cx.listener(|app, _ev, _w, cx| {
+                                    app.toggle_left_pane(cx);
+                                }),
+                            ),
+                        )
+                        .child(
+                            title_icon_btn("nav-back", Icon::ArrowLeft, can_back, tokens).on_click(
+                                cx.listener(|app, _ev, _w, cx| {
+                                    app.navigate_back(cx);
+                                }),
+                            ),
+                        )
+                        .child(
+                            title_icon_btn("nav-forward", Icon::ArrowRight, can_forward, tokens)
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                    app.navigate_forward(cx);
+                                })),
+                        )
+                        .child(
+                            title_icon_btn("new-chat", Icon::Plus, true, tokens).on_click(
+                                cx.listener(|app, _ev, _w, cx| {
+                                    app.create_new_session(cx);
+                                }),
+                            ),
+                        )
+                        .child(
+                            title_icon_btn("toggle-search", Icon::Search, true, tokens).on_click(
+                                cx.listener(|app, _ev, window, cx| {
+                                    app.focus_handle.focus(window);
+                                    app.toggle_palette(cx);
+                                }),
+                            ),
+                        ),
                 )
                 .child(
-                    title_icon_btn("nav-back", Icon::ArrowLeft, can_back, tokens).on_click(
-                        cx.listener(|app, _ev, _w, cx| {
-                            app.navigate_back(cx);
-                        }),
-                    ),
-                )
-                .child(
-                    title_icon_btn("nav-forward", Icon::ArrowRight, can_forward, tokens).on_click(
-                        cx.listener(|app, _ev, _w, cx| {
-                            app.navigate_forward(cx);
-                        }),
-                    ),
-                )
-                .child(
-                    title_icon_btn("new-chat", Icon::Plus, true, tokens).on_click(cx.listener(
-                        |app, _ev, _w, cx| {
-                            app.create_new_session(cx);
-                        },
-                    )),
-                )
-                .child(
-                    title_icon_btn("toggle-search", Icon::Search, true, tokens).on_click(
-                        cx.listener(|app, _ev, window, cx| {
-                            app.focus_handle.focus(window);
-                            app.toggle_palette(cx);
-                        }),
-                    ),
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .min_w(px(8.0))
+                        .window_control_area(WindowControlArea::Drag),
                 ),
         )
-        // Center drag region: session title + backend badge + repo @ host.
-        // Spans all free horizontal space so dragging and double-click maximize
-        // work anywhere between the left and right button clusters.
+        // Drag region starting at the left edge of the chat pane:
+        // "project / thread title".
         .child(
             div()
                 .id("titlebar-drag-region")
@@ -159,35 +177,34 @@ pub(crate) fn render_titlebar(
                 .flex_1()
                 .h_full()
                 .min_w_0()
-                .px_3()
+                .pr_3()
                 .flex()
                 .items_center()
-                .justify_center()
-                .gap_2()
+                .justify_start()
+                .gap_1p5()
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .flex_shrink_0()
+                        .max_w(px(200.0))
                         .truncate()
-                        .child(sanitize_single_line(&state.session_title)),
+                        .text_sm()
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child(sanitize_single_line(&project_name)),
                 )
                 .child(
                     div()
                         .flex_shrink_0()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .bg(ThemeTokens::color(tokens.bg_pill))
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(state.active_backend.as_str().to_string()),
+                        .text_sm()
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child("/"),
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .min_w_0()
                         .truncate()
-                        .child(sanitize_single_line(&repo_slug)),
+                        .text_sm()
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child(sanitize_single_line(&state.session_title)),
                 ),
         )
         // Right cluster: PanelRight toggle
