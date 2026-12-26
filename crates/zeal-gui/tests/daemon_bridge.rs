@@ -87,6 +87,7 @@ async fn gui_bridge_mirrors_tui_client_and_leaves_daemon_alive_on_drop() {
         model: None,
         autonomy_mode: None,
         acp_agent: None,
+        reasoning_effort: None,
     })
     .await
     .expect("create session");
@@ -229,6 +230,7 @@ fn gui_bridge_in_process_mode_roundtrips_search_mentions_and_workspace_info() {
             model: None,
             autonomy_mode: None,
             acp_agent: None,
+            reasoning_effort: None,
         })
         .expect("create session");
     let created = recv_gui_until(&bridge, EVENT_TIMEOUT, |env| {

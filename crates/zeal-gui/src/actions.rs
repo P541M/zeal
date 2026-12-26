@@ -732,12 +732,8 @@ pub fn apply_palette_action(
                     }
                 };
                 let groups = state.visible_model_groups();
-                let target_spec = crate::models::resolve_active_model(
-                    &groups,
-                    target_backend,
-                    None,
-                    None,
-                );
+                let target_spec =
+                    crate::models::resolve_active_model(&groups, target_backend, None, None);
                 let target_reasoning_effort = crate::models::clamp_reasoning_for_switch(
                     &target_spec,
                     state.active_reasoning_level(),

@@ -515,10 +515,14 @@ pub fn visible_provider_groups(
 
     for brand in ProviderBrand::ORDER {
         let connected = match brand {
-            ProviderBrand::Anthropic => api_provider_connected(provider_keys, LlmProviderKind::Anthropic),
+            ProviderBrand::Anthropic => {
+                api_provider_connected(provider_keys, LlmProviderKind::Anthropic)
+            }
             ProviderBrand::Gemini => api_provider_connected(provider_keys, LlmProviderKind::Gemini),
             ProviderBrand::OpenAi => api_provider_connected(provider_keys, LlmProviderKind::OpenAi),
-            ProviderBrand::ClaudeCode => cli_backend_available(available_backends, BackendKind::Claude),
+            ProviderBrand::ClaudeCode => {
+                cli_backend_available(available_backends, BackendKind::Claude)
+            }
             ProviderBrand::Codex => cli_backend_available(available_backends, BackendKind::Codex),
             ProviderBrand::Acp => cli_backend_available(available_backends, BackendKind::Acp),
         };
@@ -745,8 +749,14 @@ mod tests {
             .find(|m| m.id == "gemini/gemini-2.5-pro")
             .expect("gemini pro");
 
-        assert_eq!(effective_reasoning_level(opus, None), Some(ReasoningLevel::Off));
-        assert_eq!(effective_reasoning_level(pro, None), Some(ReasoningLevel::Medium));
+        assert_eq!(
+            effective_reasoning_level(opus, None),
+            Some(ReasoningLevel::Off)
+        );
+        assert_eq!(
+            effective_reasoning_level(pro, None),
+            Some(ReasoningLevel::Medium)
+        );
         assert_eq!(
             effective_reasoning_level(opus, Some("high")),
             Some(ReasoningLevel::High)
@@ -771,6 +781,11 @@ mod tests {
             .map(|m| m.acp_agent.as_deref())
             .collect();
         assert_eq!(names, vec![Some("agy"), Some("my-agent")]);
-        assert!(acp_group.models.iter().all(|m| m.supported_reasoning.is_empty()));
+        assert!(
+            acp_group
+                .models
+                .iter()
+                .all(|m| m.supported_reasoning.is_empty())
+        );
     }
 }

@@ -581,7 +581,11 @@ async fn reasoning_effort_persists_and_clears_to_null() {
         panic!("expected Accepted with session_id, got {created:?}");
     };
     assert_eq!(
-        store.get_session(&sid).expect("get").reasoning_effort.as_deref(),
+        store
+            .get_session(&sid)
+            .expect("get")
+            .reasoning_effort
+            .as_deref(),
         Some("high")
     );
 
@@ -601,7 +605,11 @@ async fn reasoning_effort_persists_and_clears_to_null() {
         .expect("update xhigh");
     assert!(matches!(updated, CommandOutcome::Accepted { .. }));
     assert_eq!(
-        store.get_session(&sid).expect("get").reasoning_effort.as_deref(),
+        store
+            .get_session(&sid)
+            .expect("get")
+            .reasoning_effort
+            .as_deref(),
         Some("xhigh")
     );
 

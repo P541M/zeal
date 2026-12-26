@@ -1187,14 +1187,26 @@ impl EventStore {
                      SET active_backend = ?1, model = ?2, acp_agent = ?3, reasoning_effort = ?4,
                          external_session_id = NULL, handoff_seed_md = NULL
                      WHERE id = ?5",
-                    params![backend.as_str(), model, acp_agent, reasoning_effort, session_id],
+                    params![
+                        backend.as_str(),
+                        model,
+                        acp_agent,
+                        reasoning_effort,
+                        session_id
+                    ],
                 )?;
             } else {
                 conn.execute(
                     "UPDATE sessions
                      SET active_backend = ?1, model = ?2, acp_agent = ?3, reasoning_effort = ?4
                      WHERE id = ?5",
-                    params![backend.as_str(), model, acp_agent, reasoning_effort, session_id],
+                    params![
+                        backend.as_str(),
+                        model,
+                        acp_agent,
+                        reasoning_effort,
+                        session_id
+                    ],
                 )?;
             }
         }

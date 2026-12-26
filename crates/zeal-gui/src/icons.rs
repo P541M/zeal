@@ -196,7 +196,11 @@ mod tests {
                 .expect("asset load should not fail")
                 .unwrap_or_else(|| panic!("missing SVG for {}", brand.logo_asset_path()));
             let text = std::str::from_utf8(&bytes).expect("valid utf-8 svg");
-            assert!(text.contains("<svg"), "not svg: {}", brand.logo_asset_path());
+            assert!(
+                text.contains("<svg"),
+                "not svg: {}",
+                brand.logo_asset_path()
+            );
             assert!(
                 text.contains("viewBox"),
                 "missing viewBox: {}",

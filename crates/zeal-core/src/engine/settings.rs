@@ -142,7 +142,7 @@ fn probe_available_backends(config: &ZealConfig, probe_dir: &Path) -> Vec<Backen
             .get(&preset.name)
             .map(|entry| Path::new(entry.command.as_str()))
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| preset.command.as_path());
+            .unwrap_or(preset.command.as_path());
         out.push(BackendAvailability {
             backend: BackendKind::Acp,
             acp_agent: Some(preset.name),

@@ -19,10 +19,13 @@ use crate::actions::{
     route_terminal_key, sanitize_single_line,
 };
 use crate::anim::{
-    CARET_BLINK_INTERVAL, CONTEXT_RING_DURATION, PANE_SLIDE_DURATION, SmoothValue, caret_is_visible,
+    CARET_BLINK_INTERVAL, CONTEXT_RING_DURATION, PANE_SLIDE_DURATION, REASONING_THUMB_DURATION,
+    SmoothValue, THERMAL_SHIMMER_PERIOD_SECS, caret_is_visible, nearest_stop_index,
+    slider_fraction_from_x, stop_fraction,
 };
 use crate::bridge::{BridgeEvent, GuiBridge};
 use crate::icons::{Icon, lucide_icon};
+use crate::models::{ModelSpec, ReasoningLevel, clamp_reasoning_for_switch};
 use crate::palette::{PaletteAction, build_palette_items};
 use crate::right_pane::RightPaneTab;
 use crate::settings_model::{SettingsFocus, SettingsSection};
@@ -32,9 +35,10 @@ use crate::terminal_model::TerminalModifiers;
 use crate::text_cursor::{CursorStep, TextCursor};
 use crate::theme::{SurfaceStyle, ThemeTokens, parse_hex_rgb};
 use gpui::{
-    ClipboardItem, Context, CursorStyle, FocusHandle, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement, PathPromptOptions, Pixels, Point, Render,
-    ScrollHandle, Size, Styled, TextLayout, Window, WindowAppearance, div, font, prelude::*, px,
+    Bounds, ClipboardItem, Context, CursorStyle, FocusHandle, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, PathPromptOptions, Pixels, Point,
+    Render, ScrollHandle, Size, Styled, TextLayout, Window, WindowAppearance, div, font,
+    prelude::*, px,
 };
 use std::cell::RefCell;
 use std::ops::Range;
@@ -124,6 +128,13 @@ pub struct ZealGuiApp {
     right_pane_anim: SmoothValue,
     context_gauge_anim: SmoothValue,
     pub(crate) context_ring_fill: f32,
+    reasoning_thumb_anim: SmoothValue,
+    pub(crate) reasoning_thumb_fraction: f32,
+    pub(crate) reasoning_dragging: bool,
+    pub(crate) reasoning_drag_fraction: Option<f32>,
+    pub(crate) reasoning_drag_preview_level: Option<ReasoningLevel>,
+    pub(crate) reasoning_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(crate) thermal_shimmer_origin: Instant,
     left_pane_width_override: Option<f32>,
     right_pane_width_override: Option<f32>,
     resizing_pane: Option<PaneResizeSide>,
@@ -221,6 +232,13 @@ impl ZealGuiApp {
             right_pane_anim: SmoothValue::new(right_init, PANE_SLIDE_DURATION),
             context_gauge_anim: SmoothValue::new(gauge_init, CONTEXT_RING_DURATION),
             context_ring_fill: gauge_init,
+            reasoning_thumb_anim: SmoothValue::new(0.0, REASONING_THUMB_DURATION),
+            reasoning_thumb_fraction: 0.0,
+            reasoning_dragging: false,
+            reasoning_drag_fraction: None,
+            reasoning_drag_preview_level: None,
+            reasoning_slider_bounds: Rc::new(RefCell::new(None)),
+            thermal_shimmer_origin: Instant::now(),
             left_pane_width_override: None,
             right_pane_width_override: None,
             resizing_pane: None,
@@ -684,6 +702,134 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    pub(crate) fn select_model_spec(&mut self, spec: &ModelSpec, cx: &mut Context<Self>) {
+        if self.state.streaming {
+            return;
+        }
+        let current_spec = self.state.active_model_spec();
+        if current_spec.backend == spec.backend
+            && current_spec.id == spec.id
+            && current_spec.acp_agent == spec.acp_agent
+        {
+            self.state.model_menu_open = false;
+            self.reasoning_dragging = false;
+            self.reasoning_drag_fraction = None;
+            self.reasoning_drag_preview_level = None;
+            cx.notify();
+            return;
+        }
+
+        let prev_backend = self.state.active_backend;
+        let clamped = clamp_reasoning_for_switch(spec, self.state.active_reasoning_level());
+        let wire_effort = clamped.map(|lvl| lvl.as_wire_str().to_string());
+        let wire_model = if spec.id.is_empty() {
+            None
+        } else {
+            Some(spec.id.clone())
+        };
+        let wire_acp = spec.acp_agent.clone();
+
+        // Optimistically update local state so the bottom reasoning slider morphs smoothly right away.
+        self.state.active_backend = spec.backend;
+        self.state.model = wire_model.clone();
+        self.state.acp_agent = wire_acp.clone();
+        self.state.reasoning_effort = wire_effort.clone();
+        self.state.sync_context_window_for_active_model();
+        self.reasoning_dragging = false;
+        self.reasoning_drag_fraction = None;
+        self.reasoning_drag_preview_level = None;
+
+        if let Some(session_id) = self.state.active_session_id.clone() {
+            let needs_handoff = prev_backend != spec.backend && !self.state.blocks.is_empty();
+            if needs_handoff {
+                self.send(ClientCommand::SwitchBackend {
+                    session_id,
+                    target_backend: spec.backend,
+                    target_model: wire_model,
+                    target_acp_agent: wire_acp,
+                    target_reasoning_effort: wire_effort,
+                    reason: Some("Switched via model selector".to_string()),
+                });
+            } else {
+                self.send(ClientCommand::SetSessionBackend {
+                    session_id,
+                    backend: spec.backend,
+                    model: wire_model,
+                    acp_agent: wire_acp,
+                    reasoning_effort: wire_effort,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn commit_reasoning_level(
+        &mut self,
+        level: Option<ReasoningLevel>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.streaming {
+            return;
+        }
+        let wire_effort = level.map(|lvl| lvl.as_wire_str().to_string());
+        if self.state.reasoning_effort == wire_effort {
+            cx.notify();
+            return;
+        }
+        self.state.reasoning_effort = wire_effort.clone();
+        if let Some(session_id) = self.state.active_session_id.clone() {
+            self.send(ClientCommand::SetSessionBackend {
+                session_id,
+                backend: self.state.active_backend,
+                model: self.state.model.clone(),
+                acp_agent: self.state.acp_agent.clone(),
+                reasoning_effort: wire_effort,
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn update_reasoning_drag(&mut self, pointer_x: Pixels, cx: &mut Context<Self>) {
+        if self.state.streaming {
+            self.reasoning_dragging = false;
+            self.reasoning_drag_fraction = None;
+            self.reasoning_drag_preview_level = None;
+            return;
+        }
+        let spec = self.state.active_model_spec();
+        if spec.supported_reasoning.len() < 2 {
+            return;
+        }
+        let Some(bounds) = *self.reasoning_slider_bounds.borrow() else {
+            return;
+        };
+        let frac = slider_fraction_from_x(
+            f32::from(pointer_x),
+            f32::from(bounds.origin.x),
+            f32::from(bounds.size.width),
+            10.0,
+        );
+        let idx = nearest_stop_index(frac, spec.supported_reasoning.len());
+        self.reasoning_drag_fraction = Some(frac);
+        self.reasoning_drag_preview_level = spec.supported_reasoning.get(idx).copied();
+        self.reasoning_thumb_fraction = frac;
+        cx.notify();
+    }
+
+    pub(crate) fn finish_reasoning_drag(&mut self, cx: &mut Context<Self>) {
+        if !self.reasoning_dragging {
+            return;
+        }
+        self.reasoning_dragging = false;
+        let preview = self.reasoning_drag_preview_level.take();
+        self.reasoning_drag_fraction = None;
+        if let Some(level) = preview {
+            self.commit_reasoning_level(Some(level), cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     fn handle_slash_command(&mut self, content: &str, session_id: &str) -> bool {
         let mut parts = content.split_whitespace();
         let Some(cmd) = parts.next() else {
@@ -904,6 +1050,7 @@ impl ZealGuiApp {
         let model = self.state.model.clone();
         let autonomy_mode = Some(self.state.autonomy_mode);
         let acp_agent = self.state.acp_agent.clone();
+        let reasoning_effort = self.state.reasoning_effort.clone();
         self.state.begin_new_session();
         if self.send(ClientCommand::CreateSession {
             workspace_root,
@@ -912,7 +1059,7 @@ impl ZealGuiApp {
             model,
             autonomy_mode,
             acp_agent,
-            reasoning_effort: None,
+            reasoning_effort,
         }) {
             self.send(ClientCommand::ListSessions);
         }
@@ -1533,6 +1680,14 @@ impl ZealGuiApp {
             self.state.autonomy_menu_open = false;
             cx.notify();
         }
+        if self.state.model_menu_open && key == "escape" {
+            self.state.model_menu_open = false;
+            self.reasoning_dragging = false;
+            self.reasoning_drag_fraction = None;
+            self.reasoning_drag_preview_level = None;
+            cx.notify();
+            return;
+        }
 
         if target == KeyTarget::Confirmation {
             if key == "escape" {
@@ -1857,12 +2012,45 @@ impl Render for ZealGuiApp {
         let right_progress = self.right_pane_anim.value_at(now);
         self.context_ring_fill = self.context_gauge_anim.value_at(now);
 
+        let active_spec = self.state.active_model_spec();
+        let active_reasoning = self.state.active_reasoning_level();
+        let target_thumb_frac = if let (Some(lvl), stops) =
+            (active_reasoning, &active_spec.supported_reasoning)
+            && stops.len() >= 2
+        {
+            let idx = stops.iter().position(|&s| s == lvl).unwrap_or(0);
+            stop_fraction(idx, stops.len())
+        } else {
+            0.0
+        };
+        if let Some(drag_frac) = self.reasoning_drag_fraction {
+            self.reasoning_thumb_fraction = drag_frac;
+            self.reasoning_thumb_anim
+                .set_target_at(drag_frac, now, true);
+        } else {
+            self.reasoning_thumb_anim
+                .set_target_at(target_thumb_frac, now, reduced_motion);
+            self.reasoning_thumb_fraction = self.reasoning_thumb_anim.value_at(now);
+        }
+
+        let display_reasoning = self.reasoning_drag_preview_level.or(active_reasoning);
+        let shimmer_active = self.state.model_menu_open
+            && !reduced_motion
+            && matches!(
+                display_reasoning,
+                Some(ReasoningLevel::High | ReasoningLevel::XHigh)
+            );
+        let _shimmer_period = THERMAL_SHIMMER_PERIOD_SECS;
+
         let any_animating = self.left_pane_anim.is_animating(now)
             || self.right_pane_anim.is_animating(now)
-            || self.context_gauge_anim.is_animating(now);
+            || self.context_gauge_anim.is_animating(now)
+            || self.reasoning_thumb_anim.is_animating(now)
+            || shimmer_active;
         self.left_pane_anim.settle_if_done(now);
         self.right_pane_anim.settle_if_done(now);
         self.context_gauge_anim.settle_if_done(now);
+        self.reasoning_thumb_anim.settle_if_done(now);
         if any_animating {
             window.request_animation_frame();
         }
@@ -1915,13 +2103,32 @@ impl Render for ZealGuiApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|app, _ev: &MouseDownEvent, _w, cx| {
+                    let mut changed = false;
                     if app.state.autonomy_menu_open {
                         app.state.autonomy_menu_open = false;
+                        changed = true;
+                    }
+                    if app.state.model_menu_open {
+                        app.state.model_menu_open = false;
+                        app.reasoning_dragging = false;
+                        app.reasoning_drag_fraction = None;
+                        app.reasoning_drag_preview_level = None;
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 }),
             )
             .on_mouse_move(cx.listener(|app, ev: &MouseMoveEvent, window, cx| {
+                if app.reasoning_dragging {
+                    if !ev.dragging() {
+                        app.finish_reasoning_drag(cx);
+                    } else {
+                        app.update_reasoning_drag(ev.position.x, cx);
+                    }
+                    return;
+                }
                 if app.composer_selecting {
                     if !ev.dragging() {
                         app.composer_selecting = false;
@@ -1964,6 +2171,9 @@ impl Render for ZealGuiApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|app, _ev, _w, cx| {
+                    if app.reasoning_dragging {
+                        app.finish_reasoning_drag(cx);
+                    }
                     let mut changed = app.resizing_pane.take().is_some();
                     if app.composer_selecting {
                         app.composer_selecting = false;
@@ -1977,6 +2187,9 @@ impl Render for ZealGuiApp {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|app, _ev, _w, cx| {
+                    if app.reasoning_dragging {
+                        app.finish_reasoning_drag(cx);
+                    }
                     let mut changed = app.resizing_pane.take().is_some();
                     if app.composer_selecting {
                         app.composer_selecting = false;

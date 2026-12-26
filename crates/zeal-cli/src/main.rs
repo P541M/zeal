@@ -573,6 +573,7 @@ async fn attach_or_create_session(
                 model: target.model,
                 autonomy_mode: target.autonomy_mode,
                 acp_agent: target.acp_agent,
+                reasoning_effort: None,
             })
             .await?;
 
