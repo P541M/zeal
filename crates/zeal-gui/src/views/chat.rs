@@ -18,13 +18,17 @@ pub(crate) fn render_chat_canvas(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
+    let compact = app.state.appearance.density.is_compact();
+    let mono_px = app.state.appearance.mono_px();
+    let reduced_motion = app.state.appearance.reduced_motion;
+
     let mut column = div()
         .w_full()
         .max_w(px(720.0))
         .flex()
         .flex_col()
-        .gap_4()
-        .py_6();
+        .gap(px(if compact { 8.0 } else { 16.0 }))
+        .py(px(if compact { 12.0 } else { 24.0 }));
 
     if let Some(banner) = app
         .state
@@ -47,6 +51,8 @@ pub(crate) fn render_chat_canvas(
                 markdown,
                 *streaming,
                 app.state.thinking_started_at,
+                mono_px,
+                reduced_motion,
                 tokens,
             )
             .into_any_element(),
@@ -154,15 +160,21 @@ fn render_assistant_block(
     markdown: &str,
     streaming: bool,
     thinking_started_at: Option<Instant>,
+    mono_px: f32,
+    reduced_motion: bool,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let mut container = div().w_full().flex().flex_col().gap_2();
     if !thinking.is_empty() {
         let label = if streaming {
-            let secs = thinking_started_at
-                .map(|t| t.elapsed().as_secs())
-                .unwrap_or(0);
-            format!("Thinking… ({secs}s) {thinking}")
+            if reduced_motion {
+                format!("Thinking… {thinking}")
+            } else {
+                let secs = thinking_started_at
+                    .map(|t| t.elapsed().as_secs())
+                    .unwrap_or(0);
+                format!("Thinking… ({secs}s) {thinking}")
+            }
         } else {
             let first_line = thinking.lines().next().unwrap_or(thinking);
             let chars = thinking.chars().count();
@@ -187,12 +199,16 @@ fn render_assistant_block(
     }
 
     for block in parse_streaming_markdown(markdown) {
-        container = container.child(render_markdown_block(&block, tokens));
+        container = container.child(render_markdown_block(&block, mono_px, tokens));
     }
     container
 }
 
-fn render_markdown_block(block: &MarkdownBlock, tokens: &ThemeTokens) -> impl IntoElement {
+fn render_markdown_block(
+    block: &MarkdownBlock,
+    mono_px: f32,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
     match block {
         MarkdownBlock::Heading { level, spans } => {
             let el = div()
@@ -279,8 +295,8 @@ fn render_markdown_block(block: &MarkdownBlock, tokens: &ThemeTokens) -> impl In
             .child(
                 div()
                     .p_3()
-                    .font_family("Consolas")
-                    .text_xs()
+                    .font_family(crate::views::MONO_FONT)
+                    .text_size(px(mono_px))
                     .text_color(ThemeTokens::color(tokens.text_primary))
                     .child(code.clone()),
             )

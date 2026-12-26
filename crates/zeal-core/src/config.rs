@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, RwLock};
 use zeal_mcp::{McpServerConfig, Origin, ValueRef};
 use zeal_protocol::{AutonomyMode, BackendKind, SandboxMode};
 
@@ -436,6 +437,121 @@ pub struct ReviewConfig {
     pub require_pre_merge_review: bool,
 }
 
+/// Look of the graphical client (`[appearance]`, global config only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceConfig {
+    /// `dark`, `light`, or `system`.
+    pub theme_mode: String,
+    /// `solid` or `frosted`.
+    pub surface_style: String,
+    /// `#rrggbb`, or empty for the accent color of the theme.
+    pub accent_color: String,
+    pub ui_font_size: u16,
+    pub mono_font_size: u16,
+    /// `comfortable` or `compact`.
+    pub density: String,
+    pub reduced_motion: bool,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self {
+            theme_mode: "dark".to_string(),
+            surface_style: "solid".to_string(),
+            accent_color: String::new(),
+            ui_font_size: 14,
+            mono_font_size: 13,
+            density: "comfortable".to_string(),
+            reduced_motion: false,
+        }
+    }
+}
+
+impl AppearanceConfig {
+    fn validate(&self) -> Result<(), String> {
+        let one_of = |key: &str, value: &str, allowed: &[&str]| {
+            if allowed.contains(&value) {
+                return Ok(());
+            }
+            Err(format!("{key} must be one of: {}", allowed.join(", ")))
+        };
+        one_of("theme_mode", &self.theme_mode, &["dark", "light", "system"])?;
+        one_of("surface_style", &self.surface_style, &["solid", "frosted"])?;
+        one_of("density", &self.density, &["comfortable", "compact"])?;
+        let is_color = self
+            .accent_color
+            .strip_prefix('#')
+            .is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !self.accent_color.is_empty() && !is_color {
+            return Err("accent_color must be empty or have the form #rrggbb".to_string());
+        }
+        for (key, size) in [
+            ("ui_font_size", self.ui_font_size),
+            ("mono_font_size", self.mono_font_size),
+        ] {
+            if !(8..=32).contains(&size) {
+                return Err(format!("{key} must be between 8 and 32"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Which background task events show a desktop notification (`[notifications]`, global
+/// config only). `[queue] notifications_enabled = false` turns all of them off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationConfig {
+    pub task_completed: bool,
+    pub task_failed: bool,
+    pub approval_required: bool,
+}
+
+impl Default for NotificationConfig {
+    fn default() -> Self {
+        Self {
+            task_completed: true,
+            task_failed: true,
+            approval_required: true,
+        }
+    }
+}
+
+/// Keyboard shortcuts of the graphical client (`[keybindings]`, global config only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeybindingsConfig {
+    /// `standard`, `vim`, or `emacs`. All have the same shortcuts so far.
+    pub preset: String,
+    /// Shortcuts by action name, such as `palette = "ctrl+shift+p"`, which replace those of
+    /// the preset.
+    pub bindings: BTreeMap<String, String>,
+}
+
+impl Default for KeybindingsConfig {
+    fn default() -> Self {
+        Self {
+            preset: "standard".to_string(),
+            bindings: BTreeMap::new(),
+        }
+    }
+}
+
+impl KeybindingsConfig {
+    fn validate(&self) -> Result<(), String> {
+        if !["standard", "vim", "emacs"].contains(&self.preset.as_str()) {
+            return Err("preset must be one of: standard, vim, emacs".to_string());
+        }
+        for (action, keys) in &self.bindings {
+            if keys.trim().is_empty() {
+                return Err(format!("the shortcut of '{action}' must not be empty"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Top-level Zeal configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -458,6 +574,9 @@ pub struct ZealConfig {
     pub side_chat: SideChatConfig,
     pub queue: QueueConfig,
     pub review: ReviewConfig,
+    pub appearance: AppearanceConfig,
+    pub notifications: NotificationConfig,
+    pub keybindings: KeybindingsConfig,
 }
 
 impl ZealConfig {
@@ -475,34 +594,68 @@ impl ZealConfig {
             }
         };
 
-        let cfg: Self = toml::from_str(&raw).map_err(|err| CoreError::ConfigParse {
+        Self::parse(path, &raw)
+    }
+
+    /// Parses and checks the text of the configuration file at `path`, which is only used
+    /// in messages. Errors never repeat a value of the text.
+    pub fn parse(path: &Path, raw: &str) -> Result<Self, CoreError> {
+        let cfg: Self = toml::from_str(raw).map_err(|err| CoreError::ConfigParse {
             path: path.to_path_buf(),
-            reason: zeal_mcp::config::describe_toml_error(&raw, err.message(), err.span()),
+            reason: zeal_mcp::config::describe_toml_error(raw, err.message(), err.span()),
         })?;
-        for (name, server) in &cfg.lsp.servers {
-            if let Err(reason) = validate_lsp_server(name, server) {
-                return Err(CoreError::InvalidData(format!(
-                    "{}: {reason}",
-                    path.display()
-                )));
-            }
-        }
-        if let Err(reason) =
-            crate::permissions::validate_mcp_denylist(&cfg.permissions.mcp_denylist)
-        {
-            return Err(CoreError::InvalidData(format!(
-                "{}: [permissions] {reason}",
-                path.display()
-            )));
-        }
-        for (name, server) in &cfg.mcp.servers {
-            if let Err(reason) = zeal_mcp::config::validate(name, server, Origin::Global) {
-                return Err(CoreError::InvalidData(format!(
-                    "{}: {reason}",
-                    path.display()
-                )));
-            }
-        }
+        cfg.validate().map_err(|reason| CoreError::ConfigParse {
+            path: path.to_path_buf(),
+            reason,
+        })?;
         Ok(cfg)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        for (name, server) in &self.lsp.servers {
+            validate_lsp_server(name, server)?;
+        }
+        let section = |name: &'static str| move |reason| format!("[{name}] {reason}");
+        crate::permissions::validate_mcp_denylist(&self.permissions.mcp_denylist)
+            .map_err(section("permissions"))?;
+        for (name, server) in &self.mcp.servers {
+            zeal_mcp::config::validate(name, server, Origin::Global)?;
+        }
+        self.appearance.validate().map_err(section("appearance"))?;
+        self.keybindings.validate().map_err(section("keybindings"))
+    }
+}
+
+/// The configuration that all parts of a running engine share.
+///
+/// A turn, task, or decision takes one [`Self::current`] and uses it to its end, so a
+/// reload never mixes old and new values.
+#[derive(Debug, Clone, Default)]
+pub struct LiveConfig(Arc<RwLock<Arc<ZealConfig>>>);
+
+impl LiveConfig {
+    #[must_use]
+    pub fn new(config: ZealConfig) -> Self {
+        Self(Arc::new(RwLock::new(Arc::new(config))))
+    }
+
+    #[must_use]
+    pub fn current(&self) -> Arc<ZealConfig> {
+        Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub(crate) fn replace(&self, config: ZealConfig) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(config);
+    }
+
+    pub(crate) fn update(&self, change: impl FnOnce(&mut ZealConfig)) {
+        let mut slot = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        change(Arc::make_mut(&mut slot));
+    }
+}
+
+impl From<ZealConfig> for LiveConfig {
+    fn from(config: ZealConfig) -> Self {
+        Self::new(config)
     }
 }

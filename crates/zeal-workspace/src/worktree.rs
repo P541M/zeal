@@ -1,6 +1,7 @@
 //! Smart Git worktree lifecycle isolated under `<repo_root>/.zeal/worktrees/`.
 
 use crate::WorkspaceError;
+use crate::diff::is_link;
 use crate::git::GitBinary;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,17 @@ pub struct WorktreeInfo {
 pub struct WorktreeManager {
     git: GitBinary,
     repo_root: PathBuf,
+}
+
+/// Result of [`WorktreeManager::remove_if_clean`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CleanRemoval {
+    /// The worktree and its branch were deleted.
+    Removed,
+    /// There was no folder and no registration left to delete.
+    Gone,
+    /// Nothing was deleted, for the reason given.
+    Kept(String),
 }
 
 impl WorktreeManager {
@@ -189,12 +201,11 @@ impl WorktreeManager {
                 .unwrap_or(&w.branch)
                 .to_string()
         });
-        let is_prunable = existing.as_ref().is_some_and(|w| w.prunable) || !target_path.exists();
+        // No `git worktree prune` here: it also forgets other worktrees whose folder is gone,
+        // and with them commits that are on no branch.
+        let is_gone = existing.is_none() && !target_path.exists();
 
-        if force && is_prunable {
-            self.git
-                .run_in_repo(&self.repo_root, ["worktree", "prune"])?;
-        } else {
+        if !(force && is_gone) {
             let mut last_err = None;
             for (attempt, backoff) in std::iter::once(Duration::ZERO)
                 .chain(LOCK_RETRY_BACKOFFS)
@@ -250,8 +261,111 @@ impl WorktreeManager {
             }
         }
 
-        let _ = self.git.run_in_repo(&self.repo_root, ["worktree", "prune"]);
         Ok(())
+    }
+
+    /// Removes worktree `id` at `path` with its branch `branch`, unless that could lose work.
+    ///
+    /// It is kept if it is not a plain folder below [`Self::worktrees_dir`], if it holds
+    /// files that are not committed (also ignored ones), or if it or its branch has commits
+    /// that `HEAD` of the main checkout does not contain.
+    pub fn remove_if_clean(
+        &self,
+        id: &str,
+        path: &Path,
+        branch: &str,
+    ) -> Result<CleanRemoval, WorkspaceError> {
+        validate_ident(id, "worktree id")?;
+        let kept = |reason: &str| Ok(CleanRemoval::Kept(reason.to_string()));
+        let target = self.worktrees_dir().join(id);
+        let key = normalize_compare_key(&normalize_path(&target));
+        if normalize_compare_key(&normalize_path(path)) != key {
+            return kept("it is not in the worktree folder of this workspace");
+        }
+
+        let mut exists = true;
+        for dir in [
+            &self.repo_root.join(".zeal"),
+            &self.worktrees_dir(),
+            &target,
+        ] {
+            match std::fs::symlink_metadata(dir) {
+                Ok(meta) if meta.is_dir() && !is_link(&meta) => {}
+                Ok(_) => return kept("its path leads through a link"),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    exists = false;
+                    break;
+                }
+                Err(err) => return Err(WorkspaceError::io(dir, err)),
+            }
+        }
+
+        let head = format!("refs/heads/{branch}^{{commit}}");
+        let branch_oid = self
+            .git
+            .run_in_repo_optional(
+                &self.repo_root,
+                ["rev-parse", "--verify", "--quiet", head.as_str()],
+            )?
+            .map(|out| String::from_utf8_lossy(&out).trim().to_string());
+        if let Some(oid) = &branch_oid
+            && !self.is_merged(oid)?
+        {
+            return kept("its branch has commits that are not merged");
+        }
+
+        // Not `list`, which leaves out worktrees whose folder is gone.
+        let out = self
+            .git
+            .run_in_repo(&self.repo_root, ["worktree", "list", "--porcelain"])?;
+        let registered = parse_porcelain(&String::from_utf8_lossy(&out))
+            .into_iter()
+            .find(|entry| normalize_compare_key(&normalize_path(&entry.path)) == key);
+        match (exists, registered) {
+            (false, None) => return Ok(CleanRemoval::Gone),
+            (true, None) => return kept("git does not know it as a worktree"),
+            (false, Some(entry)) => {
+                // Commits without a branch are lost when git forgets the worktree.
+                if !entry.head.is_empty() && !self.is_merged(&entry.head)? {
+                    return kept("it has commits that are not merged");
+                }
+            }
+            (true, Some(_)) => {
+                let git = self.git.with_work_tree(target.clone());
+                let out = git.run_in_repo(
+                    &target,
+                    [
+                        "status",
+                        "--porcelain",
+                        "--ignored",
+                        "--untracked-files=all",
+                        "--ignore-submodules=none",
+                    ],
+                )?;
+                let status = String::from_utf8_lossy(&out);
+                if status.lines().any(|line| !line.starts_with("!!")) {
+                    return kept("it has changes that are not committed");
+                }
+                if !status.is_empty() {
+                    return kept("it has files that git ignores");
+                }
+                let out = git.run_in_repo(&target, ["rev-parse", "HEAD"])?;
+                if !self.is_merged(String::from_utf8_lossy(&out).trim())? {
+                    return kept("it has commits that are not merged");
+                }
+            }
+        }
+        self.remove(id, false)?;
+        Ok(CleanRemoval::Removed)
+    }
+
+    /// Whether `HEAD` of the main checkout contains commit `oid`.
+    fn is_merged(&self, oid: &str) -> Result<bool, WorkspaceError> {
+        let found = self.git.run_in_repo_optional(
+            &self.repo_root,
+            ["merge-base", "--is-ancestor", oid, "HEAD"],
+        )?;
+        Ok(found.is_some())
     }
 
     /// Prunes orphaned Git worktree metadata and removes stale empty directories

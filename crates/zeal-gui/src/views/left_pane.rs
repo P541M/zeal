@@ -3,6 +3,7 @@
 
 use crate::actions::{InputFocus, KeyTarget, PendingConfirmation, sanitize_single_line};
 use crate::right_pane::{LeftPaneState, is_running};
+use crate::shortcuts::ShortcutAction;
 use crate::theme::ThemeTokens;
 use crate::views::ZealGuiApp;
 use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px, uniform_list};
@@ -54,6 +55,11 @@ pub(crate) fn render_left_pane(
 
     let row_count = rows.len();
     let tokens_copy = *tokens;
+    let row_h = if state.appearance.density.is_compact() {
+        22.0
+    } else {
+        28.0
+    };
 
     let threads_section = if row_count == 0 {
         div()
@@ -79,7 +85,7 @@ pub(crate) fn render_left_pane(
                         ThreadListRow::WorkspaceHeader(name) => div()
                             .id(("ws-hdr", idx))
                             .w_full()
-                            .h(px(28.0))
+                            .h(px(row_h))
                             .px_2()
                             .flex()
                             .items_center()
@@ -99,7 +105,7 @@ pub(crate) fn render_left_pane(
                                 .id(("thread-row", idx))
                                 .cursor_pointer()
                                 .w_full()
-                                .h(px(28.0))
+                                .h(px(row_h))
                                 .px_2()
                                 .rounded_md()
                                 .flex()
@@ -523,5 +529,38 @@ pub(crate) fn render_left_pane(
                         .child("Providers"),
                 )
                 .child(health_list),
+        )
+        // Settings gear trigger
+        .child(
+            div()
+                .border_t_1()
+                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .p_2()
+                .child(
+                    div()
+                        .id("left-settings-btn")
+                        .cursor_pointer()
+                        .w_full()
+                        .px_2()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child("⚙ Settings")
+                        .child(
+                            div()
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child(state.shortcuts.label(ShortcutAction::Settings)),
+                        )
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            let section = app.state.settings.section;
+                            app.open_settings(section, cx);
+                        })),
+                ),
         )
 }

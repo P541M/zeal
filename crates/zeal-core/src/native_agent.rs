@@ -1,10 +1,13 @@
 //! Native Rust agent backend driving direct LLM SSE providers (`zeal-llm`),
 //! native file/search/shell tools (`zeal-tools`), and `SKILL.md` progressive disclosure.
 
+use crate::activity;
 use crate::code_intel::{SymbolIndexes, is_excluded};
-use crate::config::{ContextConfig, LlmConfig, MemoryConfig, RepoMapConfig};
+use crate::config::{
+    ContextConfig, LiveConfig, LlmConfig, MemoryConfig, RepoMapConfig, ZealConfig,
+};
 use crate::context::{self, Budget, Conversation, FRAME_RULES, Trust, frame};
-use crate::instructions::{ProjectContext, SkillSources};
+use crate::instructions::{DisabledSkills, ProjectContext, SkillSources};
 use crate::memory::NewMemory;
 use crate::permissions::{is_mcp_tool, redact_secrets};
 use crate::pins;
@@ -16,7 +19,7 @@ use std::future::Future;
 use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -31,8 +34,8 @@ use zeal_llm::{
     parse_provider_and_model,
 };
 use zeal_protocol::{
-    BackendKind, EventEnvelope, LlmProviderKind, MemoryEntry, MemoryProvenance, MemoryScope,
-    ServerEvent,
+    ActivityKind, BackendKind, EventEnvelope, LlmProviderKind, MemoryEntry, MemoryProvenance,
+    MemoryScope, ServerEvent,
 };
 use zeal_tools::symbols::Symbol;
 use zeal_tools::{
@@ -82,19 +85,19 @@ fn render_symbols(symbols: &[Symbol], note: Option<String>) -> (String, bool) {
     }
 }
 
+/// Skill directories of the enabled plugins, with the plugin ID. A reload replaces them.
+pub(crate) type PluginSkillDirs = Arc<RwLock<Vec<(String, PathBuf)>>>;
+
 /// Native Rust agent backend implementing [`AgentBackend`] over `zeal-llm` and `zeal-tools`.
 pub struct NativeAgentBackend {
     store: Arc<EventStore>,
-    config: LlmConfig,
-    context: ContextConfig,
-    memory: MemoryConfig,
-    repo_map: RepoMapConfig,
+    config: LiveConfig,
     symbol_indexes: Arc<SymbolIndexes>,
     config_dir: PathBuf,
     secrets: Option<Arc<dyn SecretStore>>,
     provider_override: Option<Arc<dyn LlmProvider>>,
     /// Skill directories of enabled plugins, with the plugin ID.
-    plugin_skills: Vec<(String, PathBuf)>,
+    plugin_skills: PluginSkillDirs,
 }
 
 impl NativeAgentBackend {
@@ -108,15 +111,15 @@ impl NativeAgentBackend {
     ) -> Self {
         Self {
             store,
-            config,
-            context: ContextConfig::default(),
-            memory: MemoryConfig::default(),
-            repo_map: RepoMapConfig::default(),
+            config: LiveConfig::new(ZealConfig {
+                llm: config,
+                ..ZealConfig::default()
+            }),
             symbol_indexes: Arc::new(SymbolIndexes::default()),
             config_dir,
             secrets: Some(secrets),
             provider_override: None,
-            plugin_skills: Vec::new(),
+            plugin_skills: PluginSkillDirs::default(),
         }
     }
 
@@ -131,37 +134,51 @@ impl NativeAgentBackend {
     ) -> Self {
         Self {
             store,
-            config,
-            context: ContextConfig::default(),
-            memory: MemoryConfig::default(),
-            repo_map: RepoMapConfig::default(),
+            config: LiveConfig::new(ZealConfig {
+                llm: config,
+                ..ZealConfig::default()
+            }),
             symbol_indexes: Arc::new(SymbolIndexes::default()),
             config_dir,
             secrets: None,
             provider_override: Some(provider),
-            plugin_skills: Vec::new(),
+            plugin_skills: PluginSkillDirs::default(),
         }
     }
 
     /// Configures repository map injection for this backend.
     #[must_use]
-    pub fn with_repo_map(mut self, config: RepoMapConfig) -> Self {
-        self.repo_map = config;
+    pub fn with_repo_map(self, config: RepoMapConfig) -> Self {
+        self.config.update(|live| live.repo_map = config);
         self
     }
 
     /// Configures context budgeting/compaction and scoped memory settings for this backend.
     #[must_use]
-    pub fn with_context(mut self, context: ContextConfig, memory: MemoryConfig) -> Self {
-        self.context = context;
-        self.memory = memory;
+    pub fn with_context(self, context: ContextConfig, memory: MemoryConfig) -> Self {
+        self.config.update(|live| {
+            live.context = context;
+            live.memory = memory;
+        });
         self
     }
 
     /// Adds the skill directories of enabled plugins, with the plugin ID.
     #[must_use]
     pub fn with_plugin_skills(mut self, dirs: Vec<(String, PathBuf)>) -> Self {
-        self.plugin_skills = dirs;
+        self.plugin_skills = Arc::new(RwLock::new(dirs));
+        self
+    }
+
+    /// Makes the next turn use the current state of `config` and `plugin_skills`.
+    #[must_use]
+    pub(crate) fn with_live_config(
+        mut self,
+        config: LiveConfig,
+        plugin_skills: PluginSkillDirs,
+    ) -> Self {
+        self.config = config;
+        self.plugin_skills = plugin_skills;
         self
     }
 
@@ -174,11 +191,12 @@ impl NativeAgentBackend {
 
     fn resolve_provider(
         &self,
+        config: &LlmConfig,
         model_spec: Option<&str>,
     ) -> Result<(Arc<dyn LlmProvider>, LlmProviderKind, String), AgentError> {
         let raw_model = model_spec
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(self.config.default_model.as_str());
+            .unwrap_or(config.default_model.as_str());
         let (kind, model) = parse_provider_and_model(raw_model);
 
         if let Some(ref ov) = self.provider_override {
@@ -205,16 +223,14 @@ impl NativeAgentBackend {
         let provider: Arc<dyn LlmProvider> = match kind {
             LlmProviderKind::Anthropic => Arc::new(AnthropicProvider::new(
                 api_key,
-                self.config.anthropic_base_url.clone(),
+                config.anthropic_base_url.clone(),
             )),
-            LlmProviderKind::OpenAi => Arc::new(OpenAiProvider::new(
-                api_key,
-                self.config.openai_base_url.clone(),
-            )),
-            LlmProviderKind::Gemini => Arc::new(GeminiProvider::new(
-                api_key,
-                self.config.gemini_base_url.clone(),
-            )),
+            LlmProviderKind::OpenAi => {
+                Arc::new(OpenAiProvider::new(api_key, config.openai_base_url.clone()))
+            }
+            LlmProviderKind::Gemini => {
+                Arc::new(GeminiProvider::new(api_key, config.gemini_base_url.clone()))
+            }
         };
         Ok((provider, kind, model))
     }
@@ -242,7 +258,7 @@ impl AgentBackend for NativeAgentBackend {
                 return Err(AgentError::Cancelled);
             }
             let (provider, _provider_kind, model) =
-                self.resolve_provider(question.model.as_deref())?;
+                self.resolve_provider(&self.config.current().llm, question.model.as_deref())?;
             let store = Arc::clone(&self.store);
             let sid = question.session_id.clone();
             let events = tokio::task::spawn_blocking(move || store.events_since(&sid, 0))
@@ -266,8 +282,15 @@ impl AgentBackend for NativeAgentBackend {
             if cancel.is_cancelled() {
                 return Err(AgentError::Cancelled);
             }
-            let (provider, provider_kind, model) = self.resolve_provider(req.model.as_deref())?;
-            let budget = Budget::new(&self.context, provider_kind, &model, self.config.max_tokens);
+            let config = self.config.current();
+            let (provider, provider_kind, model) =
+                self.resolve_provider(&config.llm, req.model.as_deref())?;
+            let budget = Budget::new(
+                &config.context,
+                provider_kind,
+                &model,
+                config.llm.max_tokens,
+            );
 
             let store = Arc::clone(&self.store);
             let sid = req.session_id.clone();
@@ -288,7 +311,7 @@ impl AgentBackend for NativeAgentBackend {
                 &req.session_id,
                 &events,
                 req.turn_seq,
-                self.context.keep_recent_turns,
+                config.context.keep_recent_turns,
                 budget,
                 tokens_before,
                 0,
@@ -331,22 +354,52 @@ impl AgentBackend for NativeAgentBackend {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
         Box::pin(async move {
-            let (provider, provider_kind, model) = self.resolve_provider(req.model.as_deref())?;
-            let budget = Budget::new(&self.context, provider_kind, &model, self.config.max_tokens);
+            let config = self.config.current();
+            let (provider, provider_kind, model) =
+                self.resolve_provider(&config.llm, req.model.as_deref())?;
+            let budget = Budget::new(
+                &config.context,
+                provider_kind,
+                &model,
+                config.llm.max_tokens,
+            );
 
+            let plugin_dirs = self
+                .plugin_skills
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let store = Arc::clone(&self.store);
+            let session_id = req.session_id.clone();
+            let turn_root = req.workspace_root.clone();
+            let disabled = tokio::task::spawn_blocking(move || {
+                // A turn in a worktree follows the switches of the main folder.
+                let root = match store.get_session(&session_id) {
+                    Ok(session) => session.workspace_root,
+                    Err(crate::CoreError::SessionNotFound(_)) => {
+                        turn_root.to_string_lossy().into_owned()
+                    }
+                    Err(err) => return Err(err),
+                };
+                DisabledSkills::load(&store, &root)
+            })
+            .await
+            .map_err(|err| AgentError::Protocol(format!("failed to load skills: {err}")))?
+            .map_err(|err| AgentError::Protocol(format!("failed to load skills: {err}")))?;
             let project_ctx = ProjectContext::discover_with(&SkillSources {
                 workspace_root: &req.workspace_root,
                 config_dir: &self.config_dir,
-                plugin_dirs: &self.plugin_skills,
+                plugin_dirs: &plugin_dirs,
                 project_allowed: req.project_config_trusted,
+                disabled: &disabled,
             })
             .unwrap_or_default();
             let mut system_prompt = project_ctx.render_system_prompt(&req.workspace_root);
-            if self.repo_map.enabled {
+            if config.repo_map.enabled {
                 let map = self.symbol_indexes.repo_map(
                     &req.workspace_root,
                     &req.protected_globs,
-                    self.repo_map.max_chars,
+                    config.repo_map.max_chars,
                 );
                 let map = tokio::select! {
                     biased;
@@ -364,8 +417,8 @@ impl AgentBackend for NativeAgentBackend {
             let ws_root = req.workspace_root.clone();
             let protected_globs = req.protected_globs.clone();
             let prompt_for_mem = req.prompt.clone();
-            let mem_enabled = self.memory.enabled;
-            let mem_max_chars = self.memory.max_inject_chars;
+            let mem_enabled = config.memory.enabled;
+            let mem_max_chars = config.memory.max_inject_chars;
             let (mut events, pins_block, injected_memories, mut tainted) =
                 tokio::task::spawn_blocking(move || {
                     let events = store.events_since(&sid, 0)?;
@@ -409,7 +462,7 @@ impl AgentBackend for NativeAgentBackend {
                     .map(|text| ContentBlock::Text { text: text.clone() }),
             );
 
-            let mut tools = native_tool_definitions_for(self.memory.enabled);
+            let mut tools = native_tool_definitions_for(config.memory.enabled);
             for external in req.external_tools.iter().flat_map(|set| set.definitions()) {
                 // A built-in tool keeps its name.
                 if tools.iter().all(|tool| tool.name != external.name) {
@@ -429,7 +482,7 @@ impl AgentBackend for NativeAgentBackend {
                 .saturating_add(context::estimate_messages(&conversation.messages));
 
             if req.allow_auto_compact
-                && self.context.auto_compact
+                && config.context.auto_compact
                 && initial_tokens > budget.threshold
             {
                 match compact_history(
@@ -438,7 +491,7 @@ impl AgentBackend for NativeAgentBackend {
                     &req.session_id,
                     &events,
                     req.turn_seq,
-                    self.context.keep_recent_turns,
+                    config.context.keep_recent_turns,
                     budget,
                     initial_tokens,
                     base_fixed_tokens,
@@ -489,7 +542,7 @@ impl AgentBackend for NativeAgentBackend {
             let mut last_measured_input: Option<u64> = None;
             let mut tokens_added_since_measure: u64 = 0;
 
-            let max_steps = self.config.max_steps.max(1);
+            let max_steps = config.llm.max_steps.max(1);
             for _step in 0..max_steps {
                 if cancel.is_cancelled() {
                     return Err(AgentError::Cancelled);
@@ -505,9 +558,9 @@ impl AgentBackend for NativeAgentBackend {
                     system: Some(system_prompt.clone()),
                     messages: conversation.messages.clone(),
                     tools: tools.clone(),
-                    max_tokens: self.config.max_tokens,
+                    max_tokens: config.llm.max_tokens,
                     reasoning_effort: req.effort.clone(),
-                    prompt_caching: self.config.prompt_caching,
+                    prompt_caching: config.llm.prompt_caching,
                 };
 
                 let (stream_tx, mut stream_rx) = mpsc::channel::<LlmStreamEvent>(128);
@@ -641,7 +694,7 @@ impl AgentBackend for NativeAgentBackend {
                             req.workspace_root.clone(),
                             project_ctx.clone(),
                             &self.store,
-                            self.memory.enabled,
+                            config.memory.enabled,
                             tainted,
                             &taint_emitted,
                             &self.symbol_indexes,
@@ -677,7 +730,7 @@ impl AgentBackend for NativeAgentBackend {
                             req.workspace_root.clone(),
                             project_ctx.clone(),
                             &self.store,
-                            self.memory.enabled,
+                            config.memory.enabled,
                             tainted,
                             &taint_emitted,
                             &self.symbol_indexes,
@@ -1309,7 +1362,17 @@ async fn run_tool_dispatch(
                 );
             };
             match project_ctx.load_skill_body(&name) {
-                Some(body) => (body.to_string(), false),
+                Some(body) => {
+                    activity::record(
+                        store,
+                        session_id,
+                        ActivityKind::SkillCall,
+                        &name,
+                        BackendKind::Native,
+                    )
+                    .await;
+                    (body.to_string(), false)
+                }
                 None => (format!("skill '{name}' not found"), true),
             }
         }

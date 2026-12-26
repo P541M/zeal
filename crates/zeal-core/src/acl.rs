@@ -28,12 +28,36 @@ pub fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), CoreError>
         path: Some(path.to_path_buf()),
         source,
     })?;
-    file.flush().map_err(|source| CoreError::Io {
+    file.sync_all().map_err(|source| CoreError::Io {
         path: Some(path.to_path_buf()),
         source,
     })?;
 
     Ok(())
+}
+
+/// Replaces the file at `path` in one step with one that only the current user can access.
+///
+/// Readers see the old content or the new one, never a part. On an error the old file is
+/// unchanged.
+pub(crate) fn replace_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| CoreError::InvalidData("the path names no file".to_string()))?;
+    let mut temp_name = std::ffi::OsString::from(".");
+    temp_name.push(name);
+    temp_name.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+    let temp = path.with_file_name(temp_name);
+    let replaced = write_owner_only_file(&temp, bytes).and_then(|()| {
+        std::fs::rename(&temp, path).map_err(|source| CoreError::Io {
+            path: Some(path.to_path_buf()),
+            source,
+        })
+    });
+    if replaced.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    replaced
 }
 
 /// Restricts an existing file or directory at `path` so that only the current

@@ -5,13 +5,16 @@ pub mod bridge;
 pub mod markdown;
 pub mod palette;
 pub mod right_pane;
+pub mod settings_model;
+pub mod shortcuts;
 pub mod state;
 pub mod terminal_model;
+pub mod text_cursor;
 pub mod theme;
 pub mod views;
 
 pub use bridge::GuiBridge;
-pub use theme::{SurfaceStyle, ThemeMode, ThemeTokens};
+pub use theme::{GuiAppearance, SurfaceStyle, ThemeMode, ThemePreference, ThemeTokens, UiDensity};
 pub use zeal_protocol::PROTOCOL_VERSION;
 
 use gpui::{

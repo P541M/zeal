@@ -1,5 +1,6 @@
 //! Slash-command parser for the Zeal TUI composer.
 
+use crate::settings_view::SettingsTab;
 use zeal_protocol::{BackendKind, ClientCommand, MemoryScope, PinSource};
 
 /// Which section of [`zeal_protocol::ServerEvent::ExtensionList`] the user asked for.
@@ -15,6 +16,7 @@ pub(crate) enum ExtensionSection {
 pub(crate) enum SlashInput {
     Command(ClientCommand),
     ToggleSidePanel,
+    OpenSettings(SettingsTab),
     Usage(&'static str),
     NotACommand,
 }
@@ -221,6 +223,20 @@ pub(crate) fn parse(input: &str, session_id: &str, backend: BackendKind) -> Slas
                     content: rest.to_string(),
                     fresh: false,
                 }),
+            }
+        }
+        "/settings" => {
+            if rest.is_empty() {
+                SlashInput::OpenSettings(SettingsTab::Config)
+            } else {
+                SlashInput::Usage("usage: /settings")
+            }
+        }
+        "/profile" => {
+            if rest.is_empty() {
+                SlashInput::OpenSettings(SettingsTab::Profile)
+            } else {
+                SlashInput::Usage("usage: /profile")
             }
         }
         "/mcp" => {

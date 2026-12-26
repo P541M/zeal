@@ -2,6 +2,7 @@
 
 use super::{CommandOutcome, CoreEngine, blocking};
 use crate::CoreError;
+use crate::activity;
 use crate::bridge::{AgentCapability, DEFAULT_MAX_DELEGATION_DEPTH};
 use crate::hooks::{HookContext, HookSet, run_hook};
 use crate::permissions::{
@@ -51,10 +52,11 @@ impl CoreEngine {
         workspace_root: &str,
         worktree_id: &str,
     ) -> Result<Option<String>, CoreError> {
-        if self.config.review.require_pre_merge_review {
+        let config = self.config();
+        if config.review.require_pre_merge_review {
             let store = Arc::clone(&self.store);
             let wt_id = worktree_id.to_string();
-            let git_bin = self.config.checkpoints.git_binary.clone();
+            let git_bin = config.checkpoints.git_binary.clone();
             let (reviews, current_diff_hash) = blocking(move || {
                 let wt = store.get_worktree(&wt_id)?;
                 let wt_path = Path::new(&wt.path);
@@ -181,10 +183,16 @@ impl CoreEngine {
         reviewer_backend: Option<BackendKind>,
         reviewer_model: Option<String>,
     ) -> Result<CommandOutcome, CoreError> {
+        let config = self.config();
         let store = Arc::clone(&self.store);
-        let git_bin = self.config.checkpoints.git_binary.clone();
+        let git_bin = config.checkpoints.git_binary.clone();
         let sid = session_id.clone();
         let wt_id = worktree_id.clone();
+        let Some(_worktree_use) = self.worktree_uses.acquire(&worktree_id) else {
+            return Ok(CommandOutcome::Rejected {
+                reason: "this worktree is being removed".to_string(),
+            });
+        };
         let loaded = blocking(move || {
             let session = store.get_session(&sid)?;
             let wt = store.get_worktree(&wt_id)?;
@@ -212,7 +220,7 @@ impl CoreEngine {
         };
 
         let available = self.backends.kinds();
-        let configured = reviewer_backend.or(self.config.review.default_reviewer);
+        let configured = reviewer_backend.or(config.review.default_reviewer);
         let Some(chosen_kind) =
             select_reviewer_backend(session.active_backend, configured, &available)
         else {
@@ -273,18 +281,14 @@ impl CoreEngine {
             });
 
         let sandbox_policy = build_review_sandbox_policy(
-            &self.config.sandbox,
+            &config.sandbox,
             chosen_kind,
             &wt_path,
             &self.state_dir,
             &reviewer_agent_id,
         );
 
-        let protected_globs: Vec<String> = self
-            .broker
-            .protected_globs(&trust.policy.overlay)
-            .cloned()
-            .collect();
+        let protected_globs: Vec<String> = self.broker.protected_globs(&trust.policy.overlay);
 
         let spawned_pids: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
         let on_spawn: ChildPidCallback = {
@@ -369,9 +373,12 @@ impl CoreEngine {
         });
 
         let (ev_tx, mut ev_rx) = mpsc::channel::<BackendEvent>(128);
+        let activity_store = Arc::clone(&self.store);
+        let activity_sid = session_id.clone();
         let collect = tokio::spawn(async move {
             let mut out = String::new();
             while let Some(ev) = ev_rx.recv().await {
+                activity::record_event(&activity_store, &activity_sid, chosen_kind, &ev).await;
                 if let BackendEvent::TokenDelta(delta) = ev {
                     out.push_str(&delta);
                 }
@@ -434,19 +441,21 @@ impl CoreEngine {
         let store = Arc::clone(&self.store);
         let rid = review_id.clone();
         let sid = session_id.clone();
-        let (record, work_dir_override) = match blocking(move || {
+        let uses = Arc::clone(&self.worktree_uses);
+        let (record, worktree) = match blocking(move || {
             let rec = store.get_cross_review(&rid)?;
             if rec.session_id != sid {
                 return Err(CoreError::InvalidData(format!(
                     "cross-review '{rid}' does not belong to session '{sid}'"
                 )));
             }
-            let wt_override = store
-                .get_worktree(&rec.worktree_id)
-                .ok()
-                .filter(|wt| wt.status == WorktreeStatus::Active && Path::new(&wt.path).is_dir())
-                .map(|wt| PathBuf::from(wt.path));
-            Ok((rec, wt_override))
+            // Taken first, so that the worktree cannot go away after the check.
+            let worktree = uses.acquire(&rec.worktree_id).and_then(|worktree_use| {
+                let wt = store.get_worktree(&rec.worktree_id).ok()?;
+                let usable = wt.status == WorktreeStatus::Active && Path::new(&wt.path).is_dir();
+                usable.then(|| (PathBuf::from(wt.path), worktree_use))
+            });
+            Ok((rec, worktree))
         })
         .await
         {
@@ -458,7 +467,7 @@ impl CoreEngine {
             }
         };
         let prompt = build_address_findings_prompt(&record.to_summary());
-        self.enqueue_user_turn(session_id, prompt, false, work_dir_override)
+        self.enqueue_user_turn(session_id, prompt, false, worktree)
             .await
     }
 }

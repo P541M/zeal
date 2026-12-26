@@ -1,6 +1,7 @@
 //! What a turn gets besides its prompt: MCP tools, promoted side answers, and mentions.
 
 use super::{EngineShared, TurnScope, blocking, record_audit};
+use crate::activity;
 use crate::context::{Trust, frame};
 use crate::mentions::{Attachment, LocalContext, attach_local, attach_text, error_attachment};
 use crate::permissions::{BrokerVerdict, ToolActionKind};
@@ -15,7 +16,7 @@ use uuid::Uuid;
 use zeal_agents::ExternalToolSet;
 use zeal_plugins::{Found, Mention, find_mentions};
 use zeal_protocol::{
-    AttachedItem, AutonomyMode, PermissionDecision, ServerEvent, WorkspaceTrustState,
+    ActivityKind, AttachedItem, AutonomyMode, PermissionDecision, ServerEvent, WorkspaceTrustState,
 };
 use zeal_workspace::{GitBinary, find_git, github_origin};
 
@@ -118,6 +119,7 @@ impl EngineShared {
             .as_ref()
             .map(|extensions| extensions.plugin_ids())
             .unwrap_or_default();
+        let plugin_ids: Vec<&str> = plugin_ids.iter().map(String::as_str).collect();
         let found = find_mentions(text, &plugin_ids);
         if found.is_empty() {
             return Vec::new();
@@ -222,7 +224,7 @@ impl EngineShared {
         if !needed {
             return None;
         }
-        let configured = self.git_binary.clone();
+        let configured = self.config.checkpoints.git_binary.clone();
         let root = root.to_path_buf();
         blocking(move || Ok(find_git(configured.as_deref(), &root).ok()))
             .await
@@ -316,6 +318,14 @@ impl EngineShared {
             ServerEvent::ContextTainted {
                 source: call.tool_name.clone(),
             },
+        )
+        .await;
+        activity::record(
+            &self.store,
+            &scope.session_id,
+            ActivityKind::McpCall,
+            id,
+            scope.backend,
         )
         .await;
         match extensions.run_mention(trust, call, &scope.cancel).await {

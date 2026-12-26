@@ -84,6 +84,10 @@ impl CoreEngine {
         let store = Arc::clone(&self.store);
         let sid = session_id.clone();
         let session = blocking(move || store.get_session(&sid)).await?;
+        let root_use = match self.use_root(&session.workspace_root).await? {
+            Ok(root_use) => root_use,
+            Err(reason) => return Ok(rejected(reason)),
+        };
         let Some(claim) = SideClaim::new(&self.side_chats, &session_id) else {
             return Ok(rejected(
                 "a side question is still running; cancel it or wait for its answer",
@@ -104,7 +108,7 @@ impl CoreEngine {
             .await?
             .ok_or_else(|| CoreError::Internal("side question was not stored".to_string()))?;
 
-        let model = self
+        let model = shared
             .config
             .side_chat
             .model
@@ -121,6 +125,7 @@ impl CoreEngine {
             .map_err(|_| CoreError::Internal("side chat lock poisoned".to_string()))?;
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
+            let _root_use = root_use;
             answer_side_question(
                 &shared,
                 &session,
@@ -245,7 +250,7 @@ async fn answer_side_question(
             Some(resolve_ledger_model(
                 BackendKind::Native,
                 model.as_deref(),
-                &shared.default_llm_model,
+                &shared.config.llm.default_model,
             )),
         ),
         // Nothing was sent, for example because there is no API key.

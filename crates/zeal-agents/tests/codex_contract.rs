@@ -161,6 +161,16 @@ async fn parses_recorded_codex_streaming_turn_and_ignores_unknown_notifications(
     assert!(events.iter().any(|e| matches!(e, BackendEvent::ToolCallStarted { call_id, tool_name, .. } if call_id == "cmd_1" && tool_name == "Bash")));
     assert!(events.iter().any(|e| matches!(e, BackendEvent::ToolCallOutput { call_id, chunk, .. } if call_id == "cmd_1" && chunk.contains("running 4 tests"))));
     assert!(events.iter().any(|e| matches!(e, BackendEvent::ToolCallCompleted { call_id, is_error: false, .. } if call_id == "cmd_1")));
+    assert!(events.contains(&BackendEvent::ToolCallStarted {
+        call_id: "mcp_1".into(),
+        tool_name: "mcp__github__list_issues".into(),
+        input_summary: "{\"state\":\"open\"}".into(),
+    }));
+    assert!(events.contains(&BackendEvent::ToolCallCompleted {
+        call_id: "mcp_1".into(),
+        is_error: true,
+        summary: "not found".into(),
+    }));
     assert!(events.contains(&BackendEvent::TokenDelta("All tests ".into())));
     assert!(events.contains(&BackendEvent::TokenDelta("passed.".into())));
     assert!(events.iter().any(|e| matches!(

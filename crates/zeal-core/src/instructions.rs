@@ -2,12 +2,16 @@
 //! `.zeal/rules/*.md`) and `SKILL.md` progressive-disclosure loader.
 
 use crate::CoreError;
+use crate::acl::replace_owner_only_file;
 use crate::permissions::strip_windows_verbatim_prefix;
+use crate::store::EventStore;
+use crate::trust::{is_link, workspace_key};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use zeal_protocol::{ExtensionScope, SkillInfo, SkillState};
+use zeal_tools::sha256_hex;
 
 /// Maximum total bytes of instruction content rendered into the system prompt.
 const MAX_INSTRUCTION_BYTES: usize = 64 * 1024;
@@ -27,6 +31,42 @@ pub struct SkillSources<'a> {
     pub config_dir: &'a Path,
     pub plugin_dirs: &'a [(String, PathBuf)],
     pub project_allowed: bool,
+    pub disabled: &'a DisabledSkills,
+}
+
+/// Skills that the user turned off, by scope and lower-case name.
+///
+/// Skills of the user and of plugins are off in every workspace, and those of a project in
+/// that workspace only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DisabledSkills(HashSet<(String, String)>);
+
+impl DisabledSkills {
+    /// Loads what applies to the workspace of a session, whose `workspace_root` is the main
+    /// folder even if a turn works in a worktree of it.
+    pub fn load(store: &EventStore, workspace_root: &str) -> Result<Self, CoreError> {
+        let key = workspace_key(Path::new(workspace_root)).ok();
+        store
+            .disabled_skills_for_workspace(key.as_deref())
+            .map(Self)
+    }
+
+    fn contains(&self, scope: ExtensionScope, name: &str) -> bool {
+        // The user and plugins share one list of names, and so one switch for each name.
+        let scopes: &[&str] = match scope {
+            ExtensionScope::Project => &["project"],
+            ExtensionScope::Global | ExtensionScope::Plugin => &["global", "plugin"],
+        };
+        scopes
+            .iter()
+            .any(|scope| self.0.contains(&((*scope).to_string(), skill_id(name))))
+    }
+}
+
+/// The key of a skill in the list of disabled ones. Names that differ only in case are the
+/// same skill, as they are when skills are discovered.
+fn skill_id(name: &str) -> String {
+    name.to_lowercase()
 }
 
 /// A discovered project instruction file.
@@ -64,6 +104,7 @@ impl ProjectContext {
             config_dir,
             plugin_dirs: &[],
             project_allowed: true,
+            disabled: &DisabledSkills::default(),
         })
     }
 
@@ -115,12 +156,19 @@ impl ProjectContext {
             }
         }
 
-        let (found, _) = scan_skills(sources);
-        let skill_bodies = found
-            .iter()
-            .map(|(skill, body)| (skill.name.clone(), body.clone()))
-            .collect();
-        let mut skills: Vec<SkillMeta> = found.into_iter().map(|(skill, _)| skill).collect();
+        let mut skills = Vec::new();
+        let mut skill_bodies = HashMap::new();
+        for found in scan_skills(sources) {
+            if let (SkillState::Active, Some(body)) = (found.info.state, found.body) {
+                skill_bodies.insert(found.info.name.clone(), body);
+                skills.push(SkillMeta {
+                    name: found.info.name,
+                    description: found.info.description,
+                    path: found.path,
+                    scope: found.source,
+                });
+            }
+        }
         skills.sort_by(|a, b| a.name.cmp(&b.name));
 
         Ok(Self {
@@ -193,13 +241,190 @@ impl ProjectContext {
 }
 
 /// Every skill found across global, plugin, and project scopes, including those
-/// shadowed, untrusted, or invalid (spec §4).
+/// shadowed, untrusted, disabled, or invalid (spec §4).
 #[must_use]
 pub fn list_skills(sources: &SkillSources<'_>) -> Vec<SkillInfo> {
-    scan_skills(sources).1
+    scan_skills(sources)
+        .into_iter()
+        .map(|found| found.info)
+        .collect()
 }
 
-fn scan_skills(sources: &SkillSources<'_>) -> (Vec<(SkillMeta, String)>, Vec<SkillInfo>) {
+/// The skill that `name` stands for in `sources`, with its `SKILL.md` text. It can be
+/// disabled. The error tells why there is none.
+pub(crate) fn find_skill(
+    sources: &SkillSources<'_>,
+    name: &str,
+) -> Result<(SkillInfo, String), String> {
+    let id = skill_id(name);
+    let mut reason = format!("there is no skill '{name}' here");
+    for found in scan_skills(sources) {
+        if skill_id(&found.info.name) != id {
+            continue;
+        }
+        match (found.info.state, found.body) {
+            (SkillState::Active | SkillState::Disabled, Some(body)) => {
+                return Ok((found.info, body));
+            }
+            (SkillState::Untrusted, _) => {
+                reason = format!("the skill '{name}' needs a trusted workspace");
+            }
+            (SkillState::Invalid, _) => {
+                reason = format!("the skill '{name}' is invalid");
+            }
+            _ => {}
+        }
+    }
+    Err(reason)
+}
+
+/// Turns the skill that `name` stands for in `sources` on or off.
+pub(crate) fn toggle_skill(
+    store: &EventStore,
+    sources: &SkillSources<'_>,
+    name: &str,
+    enabled: bool,
+) -> Result<Result<(), String>, CoreError> {
+    let info = match find_skill(sources, name) {
+        Ok((info, _)) => info,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let (scope, workspace) = match info.scope {
+        ExtensionScope::Global => ("global", None),
+        ExtensionScope::Plugin => ("plugin", None),
+        ExtensionScope::Project => ("project", Some(workspace_key(sources.workspace_root)?)),
+    };
+    store.set_skill_enabled(
+        &skill_id(&info.name),
+        scope,
+        workspace.as_deref(),
+        &info.path,
+        enabled,
+    )?;
+    Ok(Ok(()))
+}
+
+/// Saves `content` as the user's skill `name` and returns its file.
+///
+/// With `expected` it replaces the skill whose text has that hash, wherever that is in the
+/// skills folder. Without it the skill is a new one in `<config_dir>/skills/<name>/SKILL.md`.
+/// Nothing is written unless the skill is valid, and never through a link.
+pub(crate) fn save_global_skill(
+    config_dir: &Path,
+    name: &str,
+    content: &str,
+    expected: Option<&str>,
+) -> Result<PathBuf, String> {
+    validate_skill(name, content)?;
+    let write_error = |err: std::io::Error| format!("could not save the skill: {err}");
+    let mut same_name = scan_skills(&SkillSources {
+        workspace_root: Path::new(""),
+        config_dir,
+        plugin_dirs: &[],
+        project_allowed: false,
+        disabled: &DisabledSkills::default(),
+    })
+    .into_iter()
+    .filter(|found| skill_id(&found.info.name) == skill_id(name));
+    let current = match expected {
+        None => same_name.next(),
+        Some(_) => same_name.find(|found| found.body.is_some()),
+    };
+    let new_file = config_dir.join("skills").join(name).join("SKILL.md");
+    let file = match (expected, current) {
+        (None, None) if fs::symlink_metadata(&new_file).is_ok() => {
+            return Err(format!("'{}' holds another skill", new_file.display()));
+        }
+        (None, None) => new_file,
+        (None, Some(_)) => return Err(format!("there already is a skill named '{name}'")),
+        (Some(expected), Some(found))
+            if found.body.as_deref().is_some_and(|body| {
+                sha256_hex(body.as_bytes()).eq_ignore_ascii_case(expected.trim())
+            }) =>
+        {
+            found.path
+        }
+        (Some(_), _) => {
+            return Err(format!(
+                "the skill '{name}' has changed in the meantime; open it again"
+            ));
+        }
+    };
+
+    fs::create_dir_all(config_dir).map_err(write_error)?;
+    let dir = file.parent().unwrap_or(config_dir);
+    for dir in [config_dir.join("skills").as_path(), dir] {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() && !is_link(&meta) => {}
+            Ok(_) => return Err(format!("'{}' is not a regular folder", dir.display())),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                fs::create_dir(dir).map_err(write_error)?;
+            }
+            Err(err) => return Err(write_error(err)),
+        }
+    }
+    if fs::symlink_metadata(&file).is_ok_and(|meta| is_link(&meta) || !meta.is_file()) {
+        return Err(format!("'{}' is not a regular file", file.display()));
+    }
+    replace_owner_only_file(&file, content.as_bytes())
+        .map_err(|err| format!("could not save the skill: {err}"))?;
+    Ok(file)
+}
+
+fn validate_skill(name: &str, content: &str) -> Result<(), String> {
+    let is_plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_';
+    if name.is_empty() || name.len() > MAX_SKILL_NAME_CHARS || !name.chars().all(is_plain) {
+        return Err(format!(
+            "a skill name must be 1 to {MAX_SKILL_NAME_CHARS} characters from a-z, 0-9, '-', and '_'"
+        ));
+    }
+    if is_windows_device(name) {
+        return Err("this skill name is reserved on Windows".to_string());
+    }
+    if content.len() as u64 > MAX_SKILL_BYTES {
+        return Err(format!("skill file exceeds {} KiB", MAX_SKILL_BYTES / 1024));
+    }
+    let (found, description) = parse_skill_frontmatter(content)
+        .ok_or("the skill must start with frontmatter that has a name and a description")?;
+    if found != name {
+        return Err(format!("the name in the frontmatter must be '{name}'"));
+    }
+    single_line_description(&description).map(drop)
+}
+
+/// Device names that Windows gives to a file of that name in any folder.
+fn is_windows_device(name: &str) -> bool {
+    matches!(name, "con" | "prn" | "aux" | "nul")
+        || ["com", "lpt"].iter().any(|device| {
+            name.strip_prefix(device)
+                .is_some_and(|port| port.len() == 1 && port.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+fn single_line_description(raw: &str) -> Result<String, String> {
+    let description = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if description.is_empty()
+        || description.chars().count() > MAX_SKILL_DESC_CHARS
+        || description.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "skill description must be 1 to {MAX_SKILL_DESC_CHARS} single-line characters"
+        ));
+    }
+    Ok(description)
+}
+
+/// A `SKILL.md` and what became of it.
+struct FoundSkill {
+    info: SkillInfo,
+    path: PathBuf,
+    /// `global`, `plugin:<id>`, or `project:<folder>`.
+    source: String,
+    /// Text of a skill that is active or only disabled.
+    body: Option<String>,
+}
+
+fn scan_skills(sources: &SkillSources<'_>) -> Vec<FoundSkill> {
     let real_ws = fs::canonicalize(sources.workspace_root)
         .ok()
         .map(strip_windows_verbatim_prefix);
@@ -217,27 +442,21 @@ fn scan_skills(sources: &SkillSources<'_>) -> (Vec<(SkillMeta, String)>, Vec<Ski
             format!("plugin:{plugin_id}"),
         ));
     }
-    skill_roots.push((
-        sources.workspace_root.join(".zeal").join("skills"),
-        ExtensionScope::Project,
-        "project:.zeal".to_string(),
-    ));
-    skill_roots.push((
-        sources.workspace_root.join(".agents").join("skills"),
-        ExtensionScope::Project,
-        "project:.agents".to_string(),
-    ));
-    skill_roots.push((
-        sources.workspace_root.join(".claude").join("skills"),
-        ExtensionScope::Project,
-        "project:.claude".to_string(),
-    ));
+    // An empty root stands for no workspace, not for the current directory.
+    if !sources.workspace_root.as_os_str().is_empty() {
+        for folder in [".zeal", ".agents", ".claude"] {
+            skill_roots.push((
+                sources.workspace_root.join(folder).join("skills"),
+                ExtensionScope::Project,
+                format!("project:{folder}"),
+            ));
+        }
+    }
 
     let mut seen_names = HashSet::new();
-    let mut active = Vec::new();
     let mut all = Vec::new();
 
-    for (dir, scope, meta_scope) in skill_roots {
+    for (dir, scope, source) in skill_roots {
         if !dir.is_dir() {
             continue;
         }
@@ -258,155 +477,83 @@ fn scan_skills(sources: &SkillSources<'_>) -> (Vec<(SkillMeta, String)>, Vec<Ski
                 _ => continue,
             }
 
-            let fallback_name = child
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("unknown")
-                .to_string();
-            let path_str = skill_file.display().to_string();
-            let bytes = fs::metadata(&skill_file).map(|m| m.len()).unwrap_or(0);
-
-            // Project skills must resolve inside the workspace before any bytes are read.
-            if scope == ExtensionScope::Project {
-                let inside = match (&real_ws, fs::canonicalize(&skill_file)) {
-                    (Some(ws), Ok(real_skill)) => {
-                        let real_skill = strip_windows_verbatim_prefix(real_skill);
-                        path_inside_workspace(&real_skill, ws)
-                    }
-                    _ => false,
-                };
-                if !inside {
-                    all.push(SkillInfo {
-                        name: fallback_name,
-                        description: String::new(),
-                        scope,
-                        path: path_str,
-                        bytes,
-                        state: SkillState::Invalid,
-                        detail: Some("skill resolves outside the workspace".to_string()),
-                    });
-                    continue;
-                }
-            }
-
-            let raw = match read_bounded_skill_utf8(&skill_file) {
-                Ok(text) => text,
-                Err(reason) => {
-                    all.push(SkillInfo {
-                        name: fallback_name,
-                        description: String::new(),
-                        scope,
-                        path: path_str,
-                        bytes,
-                        state: SkillState::Invalid,
-                        detail: Some(reason),
-                    });
-                    continue;
-                }
-            };
-
-            let Some((name, raw_description)) = parse_skill_frontmatter(&raw) else {
-                all.push(SkillInfo {
-                    name: fallback_name,
+            let mut found = FoundSkill {
+                info: SkillInfo {
+                    name: child
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("unknown")
+                        .to_string(),
                     description: String::new(),
                     scope,
-                    path: path_str,
-                    bytes,
+                    path: skill_file.display().to_string(),
+                    bytes: fs::metadata(&skill_file).map(|m| m.len()).unwrap_or(0),
                     state: SkillState::Invalid,
-                    detail: Some(
-                        "missing or malformed frontmatter (requires name and description)"
-                            .to_string(),
-                    ),
-                });
-                continue;
-            };
-
-            let description: String = raw_description
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-
-            if name.is_empty()
-                || name.chars().count() > MAX_SKILL_NAME_CHARS
-                || name.chars().any(char::is_control)
-            {
-                all.push(SkillInfo {
-                    name: fallback_name,
-                    description: String::new(),
-                    scope,
-                    path: path_str,
-                    bytes,
-                    state: SkillState::Invalid,
-                    detail: Some(format!(
-                        "skill name must be 1 to {MAX_SKILL_NAME_CHARS} printable characters"
-                    )),
-                });
-                continue;
-            }
-
-            if description.is_empty()
-                || description.chars().count() > MAX_SKILL_DESC_CHARS
-                || description.chars().any(char::is_control)
-            {
-                all.push(SkillInfo {
-                    name,
-                    description: String::new(),
-                    scope,
-                    path: path_str,
-                    bytes,
-                    state: SkillState::Invalid,
-                    detail: Some(format!(
-                        "skill description must be 1 to {MAX_SKILL_DESC_CHARS} single-line characters"
-                    )),
-                });
-                continue;
-            }
-
-            if scope == ExtensionScope::Project && !sources.project_allowed {
-                all.push(SkillInfo {
-                    name,
-                    description,
-                    scope,
-                    path: path_str,
-                    bytes,
-                    state: SkillState::Untrusted,
-                    detail: Some("workspace trust required".to_string()),
-                });
-                continue;
-            }
-
-            if seen_names.insert(name.to_lowercase()) {
-                let meta = SkillMeta {
-                    name: name.clone(),
-                    description: description.clone(),
-                    path: skill_file,
-                    scope: meta_scope.clone(),
-                };
-                active.push((meta, raw));
-                all.push(SkillInfo {
-                    name,
-                    description,
-                    scope,
-                    path: path_str,
-                    bytes,
-                    state: SkillState::Active,
                     detail: None,
-                });
-            } else {
-                all.push(SkillInfo {
-                    name,
-                    description,
-                    scope,
-                    path: path_str,
-                    bytes,
-                    state: SkillState::Shadowed,
-                    detail: Some("shadowed by higher-precedence skill".to_string()),
-                });
+                },
+                path: skill_file,
+                source: source.clone(),
+                body: None,
+            };
+            if let Err(reason) = read_skill(&mut found, real_ws.as_deref()) {
+                found.info.detail = Some(reason);
+                all.push(found);
+                continue;
             }
+
+            let (state, detail) = if scope == ExtensionScope::Project && !sources.project_allowed {
+                (SkillState::Untrusted, Some("workspace trust required"))
+            } else if !seen_names.insert(skill_id(&found.info.name)) {
+                (
+                    SkillState::Shadowed,
+                    Some("shadowed by higher-precedence skill"),
+                )
+            } else if sources.disabled.contains(scope, &found.info.name) {
+                (SkillState::Disabled, Some("turned off"))
+            } else {
+                (SkillState::Active, None)
+            };
+            if !matches!(state, SkillState::Active | SkillState::Disabled) {
+                found.body = None;
+            }
+            found.info.state = state;
+            found.info.detail = detail.map(str::to_string);
+            all.push(found);
         }
     }
 
-    (active, all)
+    all
+}
+
+/// Fills in the name, description, and text of `found`. An error tells why it is invalid.
+fn read_skill(found: &mut FoundSkill, real_ws: Option<&Path>) -> Result<(), String> {
+    // Project skills must resolve inside the workspace before any bytes are read.
+    if found.info.scope == ExtensionScope::Project {
+        let inside = match (real_ws, fs::canonicalize(&found.path)) {
+            (Some(ws), Ok(real_skill)) => {
+                path_inside_workspace(&strip_windows_verbatim_prefix(real_skill), ws)
+            }
+            _ => false,
+        };
+        if !inside {
+            return Err("skill resolves outside the workspace".to_string());
+        }
+    }
+    let raw = read_bounded_skill_utf8(&found.path)?;
+    let (name, description) = parse_skill_frontmatter(&raw)
+        .ok_or("missing or malformed frontmatter (requires name and description)")?;
+    if name.is_empty()
+        || name.chars().count() > MAX_SKILL_NAME_CHARS
+        || name.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "skill name must be 1 to {MAX_SKILL_NAME_CHARS} printable characters"
+        ));
+    }
+    found.info.name = name;
+    found.info.description = single_line_description(&description)?;
+    found.body = Some(raw);
+    Ok(())
 }
 
 fn read_bounded_skill_utf8(path: &Path) -> Result<String, String> {
@@ -504,11 +651,41 @@ fn parse_skill_frontmatter(raw: &str) -> Option<(String, String)> {
 }
 
 fn unquote_yaml(s: &str) -> String {
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
-        s[1..s.len() - 1].trim().to_string()
+    let inner = |quote: char| s.strip_prefix(quote)?.strip_suffix(quote);
+    if let Some(inner) = inner('"') {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.trim().chars().peekable();
+        while let Some(c) = chars.next() {
+            match chars.peek() {
+                Some(&escaped @ ('"' | '\\')) if c == '\\' => {
+                    out.push(escaped);
+                    chars.next();
+                }
+                _ => out.push(c),
+            }
+        }
+        out
+    } else if let Some(inner) = inner('\'') {
+        inner.trim().replace("''", "'")
     } else {
         s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoted_values_are_read_without_their_escapes() {
+        for (quoted, plain) in [
+            (r#""say \"hi\" to C:\\x""#, r#"say "hi" to C:\x"#),
+            (r#""a \n b""#, r#"a \n b"#),
+            ("'it''s'", "it's"),
+            ("plain \\ text", "plain \\ text"),
+            ("\"", "\""),
+        ] {
+            assert_eq!(unquote_yaml(quoted), plain);
+        }
     }
 }

@@ -8159,15 +8159,19 @@ name = "zeal-gui"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
+ "toml 0.8.23",
  "tracing",
  "uuid",
  "vt100",
  "zeal-core",
  "zeal-daemon",
+ "zeal-llm",
  "zeal-protocol",
 ]
 

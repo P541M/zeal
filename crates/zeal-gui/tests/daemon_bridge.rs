@@ -463,3 +463,69 @@ fn gui_bridge_resync_restores_history_on_same_connection_and_mid_turn_attach() {
         Some("perm-1")
     );
 }
+
+/// A settings change made in the desktop app reaches an attached TUI at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_update_from_gui_hot_reloads_attached_tui_client() {
+    let dir = TempDir::new().expect("temp dir");
+    let paths = test_paths(&dir);
+    paths.ensure_dirs().expect("ensure dirs");
+    let store = EventStore::open(&paths.db_file).expect("open store");
+    let secrets = Arc::new(zeal_llm::InMemorySecretStore::new());
+    let engine = CoreEngine::new(store, ZealConfig::default())
+        .with_extensions(paths.config_dir.clone(), secrets);
+    let server = DaemonServer::bind(paths.clone(), Arc::new(engine)).expect("bind daemon");
+    let shutdown = CancellationToken::new();
+    let server_task = tokio::spawn(server.serve(shutdown.clone()));
+
+    let mut tui = DaemonClient::connect(&paths, ClientKind::Tui)
+        .await
+        .expect("connect tui");
+    let gui_bridge = GuiBridge::connect_daemon_existing(paths.clone()).expect("connect gui");
+    // The answer shows that the daemon has attached the GUI before the change is sent.
+    gui_bridge
+        .send(ClientCommand::GetSettings)
+        .expect("get settings");
+    recv_gui_until(&gui_bridge, EVENT_TIMEOUT, |env| {
+        matches!(env.event, ServerEvent::SettingsSnapshot { .. })
+    });
+
+    let raw_toml = "[appearance]\ntheme_mode = \"light\"\n";
+    gui_bridge
+        .send(ClientCommand::UpdateSettings {
+            raw_toml: raw_toml.into(),
+            expected_sha256: None,
+        })
+        .expect("update settings");
+
+    let seen_by_gui = recv_gui_until(&gui_bridge, EVENT_TIMEOUT, |env| {
+        matches!(env.event, ServerEvent::SettingsReloaded { .. })
+    });
+    let seen_by_tui = tokio::time::timeout(EVENT_TIMEOUT, async {
+        loop {
+            let env = tui.recv_event().await.expect("tui recv").expect("tui eof");
+            if matches!(env.event, ServerEvent::SettingsReloaded { .. }) {
+                break env;
+            }
+        }
+    })
+    .await
+    .expect("the TUI gets the change");
+    for env in [seen_by_gui, seen_by_tui] {
+        let ServerEvent::SettingsReloaded { raw_toml: text, .. } = env.event else {
+            unreachable!("both waits return SettingsReloaded");
+        };
+        assert_eq!(text.expose(), raw_toml);
+    }
+    assert_eq!(
+        std::fs::read_to_string(&paths.config_file).expect("read config"),
+        raw_toml
+    );
+
+    shutdown.cancel();
+    tokio::time::timeout(EVENT_TIMEOUT, server_task)
+        .await
+        .expect("server end")
+        .expect("server join")
+        .expect("server exit");
+}

@@ -4,6 +4,7 @@ pub mod app;
 pub mod diff_view;
 pub mod markdown;
 pub mod queue_view;
+pub mod settings_view;
 pub mod side_view;
 pub(crate) mod slash;
 pub mod trust_view;
@@ -14,12 +15,13 @@ pub use app::{
 };
 pub use diff_view::DiffReviewState;
 pub use queue_view::QueueDrawerState;
+pub use settings_view::{SettingsModalState, SettingsTab};
 pub use trust_view::{TrustReview, escape_untrusted};
 pub use zeal_protocol::PROTOCOL_VERSION;
 
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-    MouseEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -210,6 +212,22 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                 && key.modifiers.contains(KeyModifiers::CONTROL)
             {
                 return UiAction::Quit;
+            }
+
+            if matches!(key.code, KeyCode::Char(','))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                if matches!(app.active_modal(), ActiveModal::Settings) {
+                    // Like Esc, so that no edited text gets lost.
+                    app.settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                } else {
+                    app.open_settings_modal(SettingsTab::Config);
+                }
+                return UiAction::None;
+            }
+            if matches!(app.active_modal(), ActiveModal::Settings) {
+                app.settings_key(key);
+                return UiAction::None;
             }
 
             // Global modal toggles and tool tree toggle.
@@ -481,7 +499,7 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                     }
                     _ => return UiAction::None,
                 },
-                ActiveModal::None => {}
+                ActiveModal::None | ActiveModal::Settings => {}
             }
 
             // Esc cancels an active turn when no modal is open.
@@ -552,6 +570,11 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                             slash::SlashInput::ToggleSidePanel => {
                                 app.take_input();
                                 app.toggle_side_panel();
+                                return UiAction::None;
+                            }
+                            slash::SlashInput::OpenSettings(tab) => {
+                                app.take_input();
+                                app.open_settings_modal(tab);
                                 return UiAction::None;
                             }
                             slash::SlashInput::Usage(usage) => {
@@ -717,7 +740,7 @@ pub async fn run_tui(mut conn: ClientConnection, opts: TuiLaunchOptions) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyEvent, MouseEvent, MouseEventKind};
+    use crossterm::event::{MouseEvent, MouseEventKind};
     use zeal_protocol::PermissionScope;
 
     fn press(code: KeyCode, modifiers: KeyModifiers) -> Event {
@@ -1577,5 +1600,96 @@ mod tests {
             handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
             UiAction::None
         );
+    }
+
+    #[test]
+    fn settings_modal_opens_by_key_and_by_slash_command() {
+        use crate::slash::{SlashInput, parse};
+
+        for (text, tab) in [
+            ("/settings", SettingsTab::Config),
+            ("/profile", SettingsTab::Profile),
+        ] {
+            assert_eq!(
+                parse(text, "s1", BackendKind::Native),
+                SlashInput::OpenSettings(tab)
+            );
+            assert!(matches!(
+                parse(&format!("{text} now"), "s1", BackendKind::Native),
+                SlashInput::Usage(_)
+            ));
+        }
+
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        assert_eq!(type_and_enter(&mut app, "/profile"), UiAction::None);
+        assert_eq!(app.active_modal(), &ActiveModal::Settings);
+        assert_eq!(
+            app.take_commands(),
+            vec![ClientCommand::GetProfileStats { days: 90 }]
+        );
+        let toggle = || press(KeyCode::Char(','), KeyModifiers::CONTROL);
+        handle_terminal_event(&mut app, toggle());
+        assert_eq!(app.active_modal(), &ActiveModal::None);
+        handle_terminal_event(&mut app, toggle());
+        assert_eq!(app.active_modal(), &ActiveModal::Settings);
+        assert_eq!(app.take_commands(), vec![ClientCommand::GetSettings]);
+        assert_eq!(app.take_input(), "");
+    }
+
+    #[test]
+    fn settings_modal_takes_every_key_and_keeps_a_typed_secret_to_itself() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        app.open_settings_modal(SettingsTab::Config);
+        app.take_commands();
+        for c in "asecretvalue".chars() {
+            handle_terminal_event(&mut app, press(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        // A shortcut must not swap the modal below a half-typed key.
+        handle_terminal_event(&mut app, press(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert_eq!(app.active_modal(), &ActiveModal::Settings);
+        assert!(!draw_app(&app, 80, 24).contains("secret"));
+        assert!(!format!("{app:?}").contains("secretvalue"));
+        // The toggle first leaves the key entry, then the modal.
+        let toggle = || press(KeyCode::Char(','), KeyModifiers::CONTROL);
+        handle_terminal_event(&mut app, toggle());
+        assert_eq!(app.active_modal(), &ActiveModal::Settings);
+        handle_terminal_event(&mut app, toggle());
+        assert_eq!(app.active_modal(), &ActiveModal::None);
+        assert_eq!(app.take_input(), "");
+        assert_eq!(app.take_commands(), Vec::new());
+    }
+
+    #[test]
+    fn settings_reload_updates_the_modal_and_does_not_break_a_streaming_answer() {
+        use zeal_protocol::SecretText;
+
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        let event = |event| EventEnvelope {
+            session_id: String::new(),
+            seq: 0,
+            event,
+        };
+        let delta = |text: &str| ServerEvent::TokenDelta {
+            text: text.to_string(),
+        };
+        app.apply_event(event(delta("one ")));
+        app.open_settings_modal(SettingsTab::Config);
+        app.apply_event(event(ServerEvent::SettingsReloaded {
+            raw_toml: SecretText::new("# from another client".to_string()),
+            sha256: "hash".to_string(),
+            provider_keys: Vec::new(),
+            restart_required: Vec::new(),
+            problem: None,
+        }));
+        let screen = draw_app(&app, 80, 24);
+        assert!(screen.contains("# from another client"), "{screen}");
+        app.apply_event(event(ServerEvent::CommandRejected {
+            reason: "the file changed in the meantime".to_string(),
+        }));
+        let screen = draw_app(&app, 80, 24);
+        assert!(screen.contains("Refused: the file changed"), "{screen}");
+        app.apply_event(event(delta("two")));
+        app.close_modal();
+        assert!(draw_app(&app, 80, 24).contains("one two"));
     }
 }

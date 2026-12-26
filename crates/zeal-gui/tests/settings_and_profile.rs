@@ -1,0 +1,1222 @@
+use zeal_gui::actions::{
+    InputFocus, KeyTarget, PendingConfirmation, apply_palette_action, commands_for_session,
+};
+use zeal_gui::palette::{PaletteAction, build_palette_items};
+use zeal_gui::settings_model::{
+    HeatmapGrid, NewSkillForm, SettingsFocus, SettingsSection, TomlEditError, can_edit_skill,
+    editor_lines, export_usage_csv, export_usage_json, set_toml_value, step_value,
+    validate_skill_markdown, weekday_from_iso,
+};
+use zeal_gui::shortcuts::ShortcutAction;
+use zeal_gui::state::GuiState;
+use zeal_gui::theme::{SurfaceStyle, ThemeMode, ThemePreference, ThemeTokens, UiDensity};
+use zeal_protocol::{
+    ApiKeySource, AuditLogEntry, BackendKind, ClientCommand, DailyActivityBucket, DiskUsageReport,
+    EventEnvelope, ExtensionScope, KeptWorktree, LlmProviderKind, McpServerInfo, McpServerState,
+    MemoryChange, MemoryEntry, MemoryProvenance, MemoryScope, NamedCount, PermissionDecision,
+    PluginInfo, ProfileStats, ProviderKeyStatus, SecretText, ServerEvent, SkillInfo, SkillState,
+    UsageRow,
+};
+
+fn env(session_id: &str, seq: u64, event: ServerEvent) -> EventEnvelope {
+    EventEnvelope {
+        session_id: session_id.to_string(),
+        seq,
+        event,
+    }
+}
+
+fn global_env(event: ServerEvent) -> EventEnvelope {
+    env("", 0, event)
+}
+
+/// Builds `count` consecutive daily buckets ending on Thursday 2026-12-24.
+fn make_buckets(count: usize) -> Vec<DailyActivityBucket> {
+    let mut date = (2026_u32, 12_u32, 24_u32);
+    let mut days = Vec::with_capacity(count);
+    for idx in 0..count {
+        days.push(DailyActivityBucket {
+            day: format!("{:04}-{:02}-{:02}", date.0, date.1, date.2),
+            total_tokens: ((idx as u64) + 1) * 1000,
+            turn_count: (idx as u64 % 7) + 1,
+            session_count: 1 + (idx as u32 % 3),
+            top_backend: Some("claude".to_string()),
+            intensity: ((idx % 6) as u8), // intentionally includes 5 to verify clamping to 0..=4
+        });
+        date = match date {
+            (year, 1, 1) => (year - 1, 12, 31),
+            (year, month, 1) => {
+                let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+                let last = match month - 1 {
+                    2 if leap => 29,
+                    2 => 28,
+                    4 | 6 | 9 | 11 => 30,
+                    _ => 31,
+                };
+                (year, month - 1, last)
+            }
+            (year, month, day) => (year, month, day - 1),
+        };
+    }
+    days.reverse();
+    days
+}
+
+fn sample_stats(count: usize) -> ProfileStats {
+    ProfileStats {
+        days: count as u32,
+        total_tokens: 1_500_000,
+        total_turns: 42,
+        total_cost_micros: Some(2_340_000),
+        streak_days: 7,
+        daily_heatmap: make_buckets(count),
+        by_backend: vec![UsageRow {
+            backend: BackendKind::Claude,
+            provider: Some("anthropic".to_string()),
+            model: None,
+            turns: 20,
+            incomplete_turns: 0,
+            has_gaps: false,
+            input_tokens: Some(900_000),
+            cached_tokens: Some(100_000),
+            output_tokens: Some(200_000),
+            cost_micros: Some(1_500_000),
+        }],
+        by_model: vec![UsageRow {
+            backend: BackendKind::Native,
+            provider: Some("anthropic".to_string()),
+            model: Some("claude-sonnet-4".to_string()),
+            turns: 12,
+            incomplete_turns: 0,
+            has_gaps: false,
+            input_tokens: Some(300_000),
+            cached_tokens: Some(50_000),
+            output_tokens: Some(100_000),
+            cost_micros: Some(840_000),
+        }],
+        skill_calls: 15,
+        subagent_calls: 9,
+        mcp_calls: 31,
+        top_skills: vec![NamedCount {
+            name: "deploy".to_string(),
+            count: 10,
+        }],
+        top_mcp: vec![NamedCount {
+            name: "github/list_prs".to_string(),
+            count: 18,
+        }],
+    }
+}
+
+#[test]
+fn heatmap_grid_builds_7x13_calendar_and_filters_clicked_day() {
+    // 90 consecutive days ending Thursday 2026-12-24 start on Saturday 2026-09-26.
+    assert_eq!(weekday_from_iso("2026-09-26"), Some(5)); // Saturday
+    assert_eq!(weekday_from_iso("2026-12-24"), Some(3)); // Thursday
+    assert_eq!(weekday_from_iso("2024-02-29"), Some(3)); // Leap Thursday
+    assert_eq!(weekday_from_iso("2025-02-29"), None); // Non-leap invalid
+    assert_eq!(weekday_from_iso("bad-date"), None);
+
+    let buckets = make_buckets(90);
+    let grid = HeatmapGrid::from_buckets(&buckets);
+    assert!(
+        grid.weeks.len() >= 13,
+        "expected at least 13 week columns, got {}",
+        grid.weeks.len()
+    );
+
+    // First week starts on Saturday (row 5), so Mon..Fri (0..5) must be empty.
+    let first_non_empty_week = grid
+        .weeks
+        .iter()
+        .position(|w| w.iter().any(Option::is_some))
+        .expect("has populated weeks");
+    for (row, cell) in grid.weeks[first_non_empty_week].iter().enumerate().take(5) {
+        assert!(cell.is_none(), "row {row} before Saturday must be None");
+    }
+    assert_eq!(
+        grid.weeks[first_non_empty_week][5]
+            .as_ref()
+            .map(|b| b.day.as_str()),
+        Some("2026-09-26")
+    );
+    assert_eq!(
+        grid.weeks[first_non_empty_week][6]
+            .as_ref()
+            .map(|b| b.day.as_str()),
+        Some("2026-09-27")
+    );
+
+    // Last week ends on Thursday (row 3), so Fri..Sun (4..7) must be empty.
+    let last_week = grid.weeks.last().expect("last week");
+    assert_eq!(
+        last_week[3].as_ref().map(|b| b.day.as_str()),
+        Some("2026-12-24")
+    );
+    for (row, cell) in last_week.iter().enumerate().skip(4) {
+        assert!(cell.is_none(), "row {row} after Thursday must be None");
+    }
+
+    // All placed buckets have exact weekday placement and intensity clamped to 0..=4.
+    let mut placed_count = 0usize;
+    for week in &grid.weeks {
+        for (row, cell) in week.iter().enumerate() {
+            if let Some(bucket) = cell {
+                placed_count += 1;
+                assert_eq!(weekday_from_iso(&bucket.day), Some(row));
+                assert!(
+                    bucket.intensity <= 4,
+                    "intensity {} exceeded 4",
+                    bucket.intensity
+                );
+            }
+        }
+    }
+    assert_eq!(placed_count, 90);
+
+    // Short range (7d) and empty buckets still yield at least 13 columns.
+    assert!(HeatmapGrid::from_buckets(&make_buckets(7)).weeks.len() >= 13);
+    assert!(HeatmapGrid::from_buckets(&[]).weeks.len() >= 13);
+
+    // Clicking a day selects its breakdown; clicking again toggles it off.
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.apply_event(global_env(ServerEvent::ProfileStatsReport {
+        stats: sample_stats(90),
+    }));
+    state.settings.select_heatmap_day("2026-12-24".to_string());
+    assert_eq!(
+        state.settings.selected_day_bucket().map(|b| b.day.as_str()),
+        Some("2026-12-24")
+    );
+    state.settings.select_heatmap_day("2026-12-24".to_string());
+    assert!(state.settings.selected_day_bucket().is_none());
+}
+
+#[test]
+fn settings_reloaded_updates_gui_theme_and_surface_live() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    assert_eq!(state.theme_mode, ThemeMode::Dark);
+    assert_eq!(state.surface_style, SurfaceStyle::Solid);
+
+    // SettingsReloaded is global and applies even with no active session.
+    let raw = r##"
+[appearance]
+theme_mode = "light"
+surface_style = "frosted"
+accent_color = "#4c8bf5"
+ui_font_size = 16
+mono_font_size = 15
+density = "compact"
+reduced_motion = true
+"##;
+    state.apply_event(global_env(ServerEvent::SettingsReloaded {
+        raw_toml: SecretText::new(raw.to_string()),
+        sha256: "sha-1".to_string(),
+        provider_keys: vec![],
+        restart_required: vec![],
+        problem: None,
+    }));
+
+    assert_eq!(state.theme_preference, ThemePreference::Light);
+    assert_eq!(state.theme_mode, ThemeMode::Light);
+    assert_eq!(state.surface_style, SurfaceStyle::Frosted);
+    assert_eq!(state.appearance.accent_color, "#4c8bf5");
+    assert_eq!(state.appearance.ui_font_size, 16);
+    assert_eq!(state.appearance.mono_font_size, 15);
+    assert_eq!(state.appearance.density, UiDensity::Compact);
+    assert!(state.appearance.reduced_motion);
+
+    let tokens = state.resolved_theme_tokens();
+    assert_eq!(tokens.accent, 0x4C8BF5FF);
+    assert_ne!(
+        tokens.accent,
+        ThemeTokens::for_mode(ThemeMode::Light, SurfaceStyle::Frosted).accent
+    );
+
+    // System theme tracks OS dark/light polarity live.
+    let system_raw = r#"
+[appearance]
+theme_mode = "system"
+surface_style = "solid"
+"#;
+    state.apply_event(global_env(ServerEvent::SettingsReloaded {
+        raw_toml: SecretText::new(system_raw.to_string()),
+        sha256: "sha-2".to_string(),
+        provider_keys: vec![],
+        restart_required: vec![],
+        problem: None,
+    }));
+    assert_eq!(state.theme_preference, ThemePreference::System);
+    state.set_system_dark(true);
+    assert_eq!(state.theme_mode, ThemeMode::Dark);
+    state.set_system_dark(false);
+    assert_eq!(state.theme_mode, ThemeMode::Light);
+}
+
+#[test]
+fn usage_export_produces_valid_csv_and_json() {
+    let rows = vec![
+        UsageRow {
+            backend: BackendKind::Native,
+            provider: Some("anthropic".to_string()),
+            model: Some("claude-sonnet-4".to_string()),
+            turns: 10,
+            incomplete_turns: 1,
+            has_gaps: false,
+            input_tokens: Some(12_000),
+            cached_tokens: Some(3_000),
+            output_tokens: Some(4_500),
+            cost_micros: Some(1_250_000),
+        },
+        UsageRow {
+            backend: BackendKind::Acp,
+            provider: Some("=CMD|' /C calc'!A0".to_string()),
+            model: Some("+evil,\"quoted\"\nline".to_string()),
+            turns: 2,
+            incomplete_turns: 0,
+            has_gaps: true,
+            input_tokens: None,
+            cached_tokens: None,
+            output_tokens: None,
+            cost_micros: None,
+        },
+        UsageRow {
+            backend: BackendKind::Codex,
+            provider: Some("-2+3".to_string()),
+            model: Some("@SUM(A1:A2)".to_string()),
+            turns: 3,
+            incomplete_turns: 0,
+            has_gaps: false,
+            input_tokens: Some(500),
+            cached_tokens: None,
+            output_tokens: Some(250),
+            cost_micros: Some(50_000),
+        },
+    ];
+
+    let csv = export_usage_csv(&rows);
+    let lines: Vec<&str> = csv.lines().collect();
+    assert!(lines[0].starts_with("backend,provider,model,turns,"));
+    assert!(csv.contains("native,anthropic,claude-sonnet-4,10,1,false,12000,3000,4500,1.25"));
+    // Formula-leading cells are prefixed with '\'' and properly quoted.
+    assert!(csv.contains("\"'=CMD|' /C calc'!A0\""));
+    assert!(csv.contains("\"'+evil,\"\"quoted\"\"\nline\""));
+    assert!(csv.contains("\"'-2+3\""));
+    assert!(csv.contains("\"'@SUM(A1:A2)\""));
+
+    let json = export_usage_json(&rows);
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+    let arr = parsed.as_array().expect("JSON array");
+    assert_eq!(arr.len(), 3);
+    assert_eq!(arr[0]["model"], "claude-sonnet-4");
+    assert_eq!(arr[1]["provider"], "=CMD|' /C calc'!A0");
+    assert_eq!(arr[2]["model"], "@SUM(A1:A2)");
+}
+
+#[test]
+fn opening_settings_sections_dispatches_expected_commands() {
+    let mut state = GuiState::new("E:\\workspace\\zeal".to_string());
+    state.select_session("sess-1".to_string());
+
+    // All 16 sections exist, including BrowserPreview placeholder.
+    assert_eq!(SettingsSection::ALL.len(), 16);
+    assert_eq!(SettingsSection::BrowserPreview.label(), "Browser (Phase 5)");
+
+    let profile_cmds = state.open_settings(SettingsSection::Profile);
+    assert!(state.settings.open);
+    assert!(
+        profile_cmds
+            .iter()
+            .any(|c| matches!(c, ClientCommand::GetProfileStats { days: 90 }))
+    );
+    assert!(
+        profile_cmds
+            .iter()
+            .any(|c| matches!(c, ClientCommand::GetSettings))
+    );
+
+    let skills_cmds = state.select_settings_section(SettingsSection::SkillsHub);
+    assert!(skills_cmds.iter().any(|c| matches!(
+        c,
+        ClientCommand::ListExtensions { session_id } if session_id == "sess-1"
+    )));
+
+    let perm_cmds = state.select_settings_section(SettingsSection::Permissions);
+    assert!(perm_cmds.iter().any(|c| matches!(
+        c,
+        ClientCommand::GetAuditLog {
+            session_id: None,
+            ..
+        }
+    )));
+
+    let storage_cmds = state.select_settings_section(SettingsSection::DataStorage);
+    assert!(storage_cmds.iter().any(|c| matches!(
+        c,
+        ClientCommand::GetDiskUsage { workspace_root } if workspace_root == "E:\\workspace\\zeal"
+    )));
+
+    let mem_cmds = state.select_settings_section(SettingsSection::ContextMemory);
+    assert!(mem_cmds.iter().any(|c| matches!(
+        c,
+        ClientCommand::ListMemories { session_id, query: None } if session_id == "sess-1"
+    )));
+
+    let agent_cmds = state.select_settings_section(SettingsSection::Agents);
+    assert!(
+        agent_cmds
+            .iter()
+            .any(|c| matches!(c, ClientCommand::CheckProviderHealth))
+    );
+
+    let usage_cmds = state.select_settings_section(SettingsSection::Usage);
+    assert!(usage_cmds.iter().any(|c| matches!(
+        c,
+        ClientCommand::GetUsage {
+            session_id: None,
+            ..
+        }
+    )));
+
+    let browser_cmds = state.select_settings_section(SettingsSection::BrowserPreview);
+    assert!(browser_cmds.is_empty());
+
+    // Command Palette exposes Open Settings and dispatches it cleanly.
+    state.close_settings_force();
+    let palette_items = build_palette_items(&[], &[]);
+    assert!(
+        palette_items
+            .iter()
+            .any(|item| item.action == PaletteAction::OpenSettings)
+    );
+    let dispatch = apply_palette_action(&mut state, PaletteAction::OpenSettings, 24, 80);
+    assert!(state.settings.open);
+    assert!(!dispatch.commands.is_empty());
+}
+
+#[test]
+fn skill_frontmatter_validation_and_new_skill_form() {
+    let valid_md = "---\nname: rust-checks\ndescription: Run fmt, clippy, and tests\n---\n\nAlways check clippy.\n";
+    let res = validate_skill_markdown(Some("rust-checks"), valid_md);
+    assert!(res.valid, "errors: {:?}", res.errors);
+    assert_eq!(res.parsed_name.as_deref(), Some("rust-checks"));
+    assert_eq!(
+        res.parsed_description.as_deref(),
+        Some("Run fmt, clippy, and tests")
+    );
+
+    // CRLF + folded YAML description is accepted.
+    let folded_crlf = "---\r\nname: folded_skill\r\ndescription: >-\r\n  First line\r\n  second line\r\n---\r\nBody\r\n";
+    let res_folded = validate_skill_markdown(Some("folded_skill"), folded_crlf);
+    assert!(res_folded.valid, "errors: {:?}", res_folded.errors);
+    assert_eq!(
+        res_folded.parsed_description.as_deref(),
+        Some("First line second line")
+    );
+
+    // Missing frontmatter, bad name, traversal, Windows device name, name mismatch are rejected.
+    assert!(!validate_skill_markdown(None, "# No frontmatter").valid);
+    assert!(
+        !validate_skill_markdown(
+            Some("../evil"),
+            "---\nname: ../evil\ndescription: bad\n---\nbody"
+        )
+        .valid
+    );
+    assert!(
+        !validate_skill_markdown(Some("nul"), "---\nname: nul\ndescription: bad\n---\nbody").valid
+    );
+    assert!(
+        !validate_skill_markdown(
+            Some("expected-name"),
+            "---\nname: other-name\ndescription: desc\n---\nbody"
+        )
+        .valid
+    );
+
+    // Only global skills are editable; plugin and project skills are read-only.
+    assert!(can_edit_skill(ExtensionScope::Global));
+    assert!(!can_edit_skill(ExtensionScope::Plugin));
+    assert!(!can_edit_skill(ExtensionScope::Project));
+
+    // New Skill form renders valid markdown and builds SaveSkill command.
+    let mut form = NewSkillForm::default();
+    assert!(form.build_save_command().is_err());
+    form.name = "my-skill".to_string();
+    form.description = "Helpful workflow".to_string();
+    form.body = "Step 1: inspect tests.".to_string();
+    let cmd = form.build_save_command().expect("valid new skill");
+    match cmd {
+        ClientCommand::SaveSkill {
+            name,
+            content,
+            expected_sha256,
+        } => {
+            assert_eq!(expected_sha256, None, "a new skill replaces nothing");
+            assert_eq!(name, "my-skill");
+            let check = validate_skill_markdown(Some(&name), content.expose());
+            assert!(check.valid, "{:?}", check.errors);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+}
+
+#[test]
+fn toml_line_editor_preserves_comments_order_unknown_keys_and_refuses_unsafe() {
+    // 1. Missing table appends cleanly while keeping comments & unknown keys.
+    let base = "# top comment\n[custom]\nunknown_key = 42\n";
+    let updated = set_toml_value(base, "appearance", "theme_mode", "\"light\"")
+        .expect("append missing table");
+    assert!(updated.contains("# top comment"));
+    assert!(updated.contains("unknown_key = 42"));
+    assert!(updated.contains("[appearance]\ntheme_mode = \"light\""));
+
+    // 2. Missing key in existing table inserts inside that table preserving order.
+    let with_table = "# header\n[appearance]\n# comment inside\nsurface_style = \"solid\"\n\n[logging]\nlevel = \"info\"\n";
+    let added = set_toml_value(with_table, "appearance", "density", "\"compact\"")
+        .expect("insert missing key");
+    let app_pos = added.find("[appearance]").expect("appearance");
+    let den_pos = added.find("density = \"compact\"").expect("density");
+    let log_pos = added.find("[logging]").expect("logging");
+    assert!(app_pos < den_pos && den_pos < log_pos);
+    assert!(added.contains("# comment inside"));
+
+    // 3. Commented key is left intact and an active key is added.
+    let commented = "[appearance]\n# theme_mode = \"light\"\nsurface_style = \"solid\"\n";
+    let with_active = set_toml_value(commented, "appearance", "theme_mode", "\"dark\"")
+        .expect("keep commented key");
+    assert!(with_active.contains("# theme_mode = \"light\""));
+    assert!(with_active.contains("\ntheme_mode = \"dark\""));
+
+    // 4. Trailing comment preserved, including when string literal contains '#'.
+    let trailing =
+        "[appearance]\naccent_color = \"#4cc09d\" # my teal\ntheme_mode = \"dark\"   # keep\n";
+    let edited_accent = set_toml_value(trailing, "appearance", "accent_color", "\"#ff00aa\"")
+        .expect("preserve trailing comment");
+    assert!(edited_accent.contains("accent_color = \"#ff00aa\" # my teal"));
+    assert!(edited_accent.contains("theme_mode = \"dark\"   # keep"));
+
+    // 5. CRLF line endings preserved.
+    let crlf = "# note\r\n[appearance]\r\ntheme_mode = \"dark\" # trailing\r\n";
+    let crlf_edited =
+        set_toml_value(crlf, "appearance", "theme_mode", "\"light\"").expect("preserve crlf");
+    assert_eq!(
+        crlf_edited,
+        "# note\r\n[appearance]\r\ntheme_mode = \"light\" # trailing\r\n"
+    );
+    let crlf_added =
+        set_toml_value(crlf, "appearance", "reduced_motion", "true").expect("append with crlf");
+    assert!(crlf_added.contains("reduced_motion = true\r\n"));
+
+    // 6. Inline table -> refuse safely and point to raw editor.
+    let inline = "appearance = { theme_mode = \"dark\", density = \"comfortable\" }\n";
+    let err = set_toml_value(inline, "appearance", "theme_mode", "\"light\"")
+        .expect_err("must refuse inline table");
+    let TomlEditError::UnsafeToEdit(msg) = err;
+    assert!(msg.to_lowercase().contains("raw"));
+
+    // 7. Dotted key -> refuse safely and point to raw editor.
+    let dotted = "appearance.theme_mode = \"dark\"\n";
+    let err = set_toml_value(dotted, "appearance", "theme_mode", "\"light\"")
+        .expect_err("must refuse dotted key");
+    let TomlEditError::UnsafeToEdit(msg) = err;
+    assert!(msg.to_lowercase().contains("raw"));
+
+    // 8. Multi-line value -> refuse safely.
+    let multiline = "[appearance]\ntheme_mode = \"\"\"\ndark\n\"\"\"\n";
+    assert!(set_toml_value(multiline, "appearance", "theme_mode", "\"light\"").is_err());
+
+    // 9. Broken TOML -> refuse safely.
+    let broken = "[appearance\ntheme_mode = \"dark\"\n";
+    assert!(set_toml_value(broken, "appearance", "theme_mode", "\"light\"").is_err());
+
+    // 10. Permissions default_mode inline-tagged AutonomyMode parses cleanly into ZealConfig.
+    let perms = set_toml_value(
+        "",
+        "permissions",
+        "default_mode",
+        "{ type = \"auto_workspace\" }",
+    )
+    .expect("set permissions.default_mode");
+    let parsed_cfg: zeal_core::ZealConfig = toml::from_str(&perms).expect("valid ZealConfig");
+    assert_eq!(
+        parsed_cfg.permissions.default_mode,
+        zeal_protocol::AutonomyMode::AutoWorkspace
+    );
+}
+
+#[test]
+fn settings_concurrency_unsaved_edits_rejection_and_disconnect() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    let _ = state.open_settings(SettingsSection::General);
+    state.apply_event(global_env(ServerEvent::SettingsSnapshot {
+        raw_toml: SecretText::new("[logging]\nlevel = \"info\"\n".to_string()),
+        sha256: "hash-1".to_string(),
+        provider_keys: vec![],
+        restart_required: vec![],
+        problem: None,
+    }));
+
+    state.settings.open_raw_editor();
+    state
+        .settings
+        .edit_raw_editor(|buf| buf.push_str("# draft\n"));
+    assert!(state.settings.has_unsaved_changes());
+
+    // Saving uses expected_sha256 from the opened snapshot.
+    let save_cmd = state
+        .settings
+        .build_save_raw_editor_command()
+        .expect("save cmd");
+    match save_cmd {
+        ClientCommand::UpdateSettings {
+            raw_toml,
+            expected_sha256,
+        } => {
+            assert_eq!(expected_sha256.as_deref(), Some("hash-1"));
+            assert!(raw_toml.expose().contains("# draft"));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    assert!(state.settings.saving_config);
+
+    // Another client reloads settings with a new hash -> unsaved edits MUST NOT be overwritten!
+    state.apply_event(global_env(ServerEvent::SettingsReloaded {
+        raw_toml: SecretText::new("[logging]\nlevel = \"debug\"\n".to_string()),
+        sha256: "hash-2".to_string(),
+        provider_keys: vec![],
+        restart_required: vec!["logging.level".to_string()],
+        problem: None,
+    }));
+    assert!(!state.settings.saving_config);
+    assert!(state.settings.raw_editor_outdated);
+    assert!(state.settings.raw_editor_text().contains("# draft"));
+
+    // CommandRejected clears every in-flight saving flag.
+    state.settings.saving_config = true;
+    state.settings.saving_skill = true;
+    state.settings.saving_api_key = true;
+    state.settings.cleaning_worktrees = true;
+    state.apply_event(global_env(ServerEvent::CommandRejected {
+        reason: "stale sha256".to_string(),
+    }));
+    assert!(!state.settings.saving_config);
+    assert!(!state.settings.saving_skill);
+    assert!(!state.settings.saving_api_key);
+    assert!(!state.settings.cleaning_worktrees);
+    assert!(
+        state
+            .settings
+            .feedback_message
+            .as_deref()
+            .is_some_and(|m| m.contains("stale sha256"))
+    );
+
+    // Disconnect clears every saving flag and wipes any typed API key.
+    state.settings.saving_config = true;
+    state.settings.saving_skill = true;
+    state.settings.saving_api_key = true;
+    state.settings.cleaning_worktrees = true;
+    state
+        .settings
+        .begin_api_key_entry(LlmProviderKind::Anthropic);
+    state.settings.edit_api_key(|k| k.push_str("sk-ant-secret"));
+    state.disconnect("pipe closed".to_string());
+    assert!(!state.settings.saving_config);
+    assert!(!state.settings.saving_skill);
+    assert!(!state.settings.saving_api_key);
+    assert!(!state.settings.cleaning_worktrees);
+    assert!(state.settings.api_key_entry.is_none());
+}
+
+#[test]
+fn api_key_entry_is_masked_never_logged_and_cleared_on_send_and_close() {
+    const SECRET: &str = "sk-test-never-leak-987654321";
+    let mut state = GuiState::new("E:\\repo".to_string());
+    let _ = state.open_settings(SettingsSection::Models);
+    state.apply_event(global_env(ServerEvent::SettingsSnapshot {
+        raw_toml: SecretText::new(String::new()),
+        sha256: "h0".to_string(),
+        provider_keys: vec![
+            ProviderKeyStatus {
+                provider: LlmProviderKind::Anthropic,
+                source: ApiKeySource::Keychain,
+            },
+            ProviderKeyStatus {
+                provider: LlmProviderKind::OpenAi,
+                source: ApiKeySource::Environment,
+            },
+            ProviderKeyStatus {
+                provider: LlmProviderKind::Gemini,
+                source: ApiKeySource::None,
+            },
+        ],
+        restart_required: vec![],
+        problem: None,
+    }));
+
+    state.settings.begin_api_key_entry(LlmProviderKind::Gemini);
+    state.settings.edit_api_key(|k| k.push_str(SECRET));
+
+    // Masked display and Debug output must never reveal the secret.
+    let masked = state.settings.masked_api_key().expect("masked");
+    assert!(!masked.contains("sk-test"));
+    assert!(masked.chars().all(|c| c == '•'));
+    assert!(!format!("{state:?}").contains("sk-test"));
+
+    // Submitting returns SetProviderApiKey and immediately wipes the input buffer.
+    let cmd = state
+        .settings
+        .submit_api_key_entry()
+        .expect("submit command");
+    assert_eq!(
+        cmd,
+        ClientCommand::SetProviderApiKey {
+            provider: LlmProviderKind::Gemini,
+            api_key: SecretText::new(SECRET.to_string()),
+        }
+    );
+    assert!(!format!("{cmd:?}").contains("sk-test"));
+    assert!(state.settings.api_key_entry.is_none());
+
+    // Closing Settings wipes any unsent key.
+    state.settings.begin_api_key_entry(LlmProviderKind::OpenAi);
+    state.settings.edit_api_key(|k| k.push_str(SECRET));
+    state.close_settings_force();
+    assert!(state.settings.api_key_entry.is_none());
+
+    // Destructive actions route through PendingConfirmation.
+    state.request_confirmation(PendingConfirmation::DeleteProviderApiKey {
+        provider: LlmProviderKind::Anthropic,
+    });
+    assert_eq!(state.key_target(), KeyTarget::Confirmation);
+    let del_cmds = state.confirm_pending_action();
+    assert_eq!(
+        del_cmds,
+        vec![ClientCommand::DeleteProviderApiKey {
+            provider: LlmProviderKind::Anthropic,
+        }]
+    );
+
+    state.request_confirmation(PendingConfirmation::CleanupOrphanWorktrees {
+        workspace_root: "E:\\repo".to_string(),
+    });
+    let clean_cmds = state.confirm_pending_action();
+    assert_eq!(
+        clean_cmds,
+        vec![
+            ClientCommand::CleanupOrphanWorktrees {
+                workspace_root: "E:\\repo".to_string(),
+            },
+            ClientCommand::GetDiskUsage {
+                workspace_root: "E:\\repo".to_string(),
+            },
+        ]
+    );
+
+    state.apply_event(global_env(ServerEvent::OrphanWorktreesCleaned {
+        removed: 2,
+        kept: vec![KeptWorktree {
+            worktree_id: "wt-dirty".to_string(),
+            path: "E:\\repo\\.zeal\\worktrees\\wt-dirty".to_string(),
+            reason: "uncommitted changes".to_string(),
+        }],
+    }));
+    let (removed, kept) = state
+        .settings
+        .last_cleanup
+        .as_ref()
+        .expect("cleanup result");
+    assert_eq!(*removed, 2);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].worktree_id, "wt-dirty");
+    assert_eq!(kept[0].reason, "uncommitted changes");
+}
+
+#[test]
+fn settings_key_routing_and_escape_confirmation() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.right_pane_open = true;
+    state.input_focus = InputFocus::Terminal;
+
+    // Opening Settings captures keys so terminal/side-chat/composer never receive them.
+    let _ = state.open_settings(SettingsSection::Appearance);
+    assert_eq!(state.key_target(), KeyTarget::Settings);
+
+    // Clean Settings closes immediately on request_close_settings().
+    assert!(state.request_close_settings());
+    assert!(!state.settings.open);
+
+    // Dirty raw TOML editor asks for confirmation before closing.
+    let _ = state.open_settings(SettingsSection::General);
+    state.settings.open_raw_editor();
+    state.settings.focus = SettingsFocus::RawToml;
+    state.settings.edit_raw_editor(|b| b.push_str("x = 1\n"));
+    assert!(!state.request_close_settings());
+    assert!(state.settings.open);
+    assert_eq!(
+        state.pending_confirmation,
+        Some(PendingConfirmation::DiscardSettingsChanges)
+    );
+    assert_eq!(state.key_target(), KeyTarget::Confirmation);
+
+    // Confirming closes Settings and clears unsaved edits.
+    let cmds = state.confirm_pending_action();
+    assert!(cmds.is_empty());
+    assert!(!state.settings.open);
+    assert!(!state.settings.has_unsaved_changes());
+}
+
+#[test]
+fn settings_ignores_stale_events_from_other_sessions_or_workspaces() {
+    let mut state = GuiState::new("E:\\repo-a".to_string());
+    state.select_session("s1".to_string());
+    let _ = state.open_settings(SettingsSection::SkillsHub);
+
+    // Request extensions for s1, then switch to s2 before reply arrives.
+    let _ = state.select_settings_section(SettingsSection::SkillsHub);
+    let _ = state.select_settings_section(SettingsSection::ContextMemory);
+    let _ = state.select_settings_section(SettingsSection::DataStorage);
+    state.workspace_root = "E:\\repo-b".to_string();
+    state.select_session("s2".to_string());
+
+    // Late replies for s1 / repo-a must be ignored.
+    state.apply_event(global_env(ServerEvent::ExtensionList {
+        servers: vec![McpServerInfo {
+            name: "old-mcp".to_string(),
+            scope: ExtensionScope::Project,
+            target: "cmd".to_string(),
+            state: McpServerState::Ready,
+            tools: vec![],
+            variables: vec![],
+            detail: None,
+        }],
+        plugins: vec![PluginInfo {
+            id: "old".to_string(),
+            name: "Old".to_string(),
+            enabled: true,
+            mentions: vec![],
+            error: None,
+        }],
+        skills: vec![SkillInfo {
+            name: "old-skill".to_string(),
+            description: "stale".to_string(),
+            scope: ExtensionScope::Project,
+            path: String::new(),
+            bytes: 100,
+            state: SkillState::Active,
+            detail: None,
+        }],
+    }));
+    assert!(state.settings.skills.is_empty());
+    assert!(state.settings.mcp_servers.is_empty());
+
+    state.apply_event(global_env(ServerEvent::MemoryList {
+        memories: vec![MemoryEntry {
+            id: "m-old".to_string(),
+            scope: MemoryScope::Workspace,
+            content: "stale".to_string(),
+            provenance: MemoryProvenance::User,
+            approved: true,
+            source_session_id: Some("s1".to_string()),
+            updated_at: 1,
+        }],
+    }));
+    assert!(state.settings.memories.is_empty());
+
+    state.apply_event(global_env(ServerEvent::DiskUsageReportEvent {
+        report: DiskUsageReport {
+            db_bytes: 999,
+            shadow_bytes: 888,
+            worktree_count: 7,
+        },
+    }));
+    assert!(state.settings.disk_usage.is_none());
+
+    // Session-tagged events for another session are also ignored.
+    state.apply_event(env(
+        "s1",
+        99,
+        ServerEvent::ExtensionList {
+            servers: vec![],
+            plugins: vec![],
+            skills: vec![SkillInfo {
+                name: "wrong-session".to_string(),
+                description: "stale".to_string(),
+                scope: ExtensionScope::Global,
+                path: String::new(),
+                bytes: 50,
+                state: SkillState::Active,
+                detail: None,
+            }],
+        },
+    ));
+    assert!(state.settings.skills.is_empty());
+
+    // Global AuditLogReport and ProfileStatsReport apply regardless of active session.
+    state.apply_event(global_env(ServerEvent::AuditLogReport {
+        entries: vec![AuditLogEntry {
+            id: "a1".to_string(),
+            session_id: "s1".to_string(),
+            backend: "claude".to_string(),
+            tool_name: "read_file".to_string(),
+            args_json: "{}".to_string(),
+            decision: PermissionDecision::AllowOnce,
+            rule_matched: "workspace_read".to_string(),
+            decided_by: "broker".to_string(),
+            created_at: 100,
+        }],
+    }));
+    assert_eq!(state.settings.audit_log.len(), 1);
+}
+
+fn snapshot(raw: &str, sha: &str) -> EventEnvelope {
+    global_env(ServerEvent::SettingsSnapshot {
+        raw_toml: SecretText::new(raw.to_string()),
+        sha256: sha.to_string(),
+        provider_keys: vec![],
+        restart_required: vec![],
+        problem: None,
+    })
+}
+
+#[test]
+fn a_control_never_replaces_a_config_that_is_not_loaded() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    let _ = state.open_settings(SettingsSection::Appearance);
+    let settings = &mut state.settings;
+    assert_eq!(
+        settings.build_set_config_value_command("appearance", "density", "\"compact\""),
+        None
+    );
+    assert_eq!(
+        settings.build_remove_config_key_command("daemon", "idle_shutdown_secs"),
+        None
+    );
+    settings.open_raw_editor();
+    settings.edit_raw_editor(|text| text.push('x'));
+    assert_eq!(settings.build_save_raw_editor_command(), None);
+    assert!(settings.feedback_is_error);
+
+    state.apply_event(snapshot("[llm]\nmax_steps = 7\n", "h1"));
+    let settings = &mut state.settings;
+    let command = settings.build_set_config_value_command("appearance", "density", "\"compact\"");
+    let Some(ClientCommand::UpdateSettings {
+        raw_toml,
+        expected_sha256,
+    }) = command
+    else {
+        panic!("expected UpdateSettings");
+    };
+    assert!(raw_toml.expose().starts_with("[llm]\nmax_steps = 7\n"));
+    assert_eq!(expected_sha256.as_deref(), Some("h1"));
+    // A second change waits for the first one, because it would start from the old file.
+    assert_eq!(
+        settings.build_set_config_value_command("llm", "max_steps", "8"),
+        None
+    );
+}
+
+#[test]
+fn a_control_edits_a_config_with_text_in_any_language() {
+    let raw = "[llm]\nnote = \"\"\"é ü\nñ 日本\"\"\" # ö\nmax_steps = 7 # für später\n";
+    let edited = set_toml_value(raw, "llm", "max_steps", "8").expect("edit");
+    assert_eq!(edited, raw.replace("= 7", "= 8"));
+}
+
+#[test]
+fn unsaved_config_text_survives_other_pages_and_typing_while_saving() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    let _ = state.open_settings(SettingsSection::General);
+    state.apply_event(snapshot("a = 1\n", "h1"));
+    state.settings.open_raw_editor();
+    state
+        .settings
+        .edit_at_cursor(|cursor, text| cursor.insert(text, "# one\n"));
+
+    // Another page, then back.
+    state.settings.raw_editor_open = false;
+    let _ = state.select_settings_section(SettingsSection::Models);
+    assert!(state.settings.has_unsaved_changes());
+    state.settings.open_raw_editor();
+    assert_eq!(state.settings.raw_editor_text(), "# one\na = 1\n");
+
+    assert!(state.settings.build_save_raw_editor_command().is_some());
+    state
+        .settings
+        .edit_at_cursor(|cursor, text| cursor.insert(text, "# two\n"));
+    state.apply_event(global_env(ServerEvent::SettingsReloaded {
+        raw_toml: SecretText::new("# one\na = 1\n".to_string()),
+        sha256: "h2".to_string(),
+        provider_keys: vec![],
+        restart_required: vec![],
+        problem: None,
+    }));
+    assert!(!state.settings.raw_editor_outdated);
+    assert!(state.settings.raw_editor_dirty);
+    let Some(ClientCommand::UpdateSettings {
+        raw_toml,
+        expected_sha256,
+    }) = state.settings.build_save_raw_editor_command()
+    else {
+        panic!("expected UpdateSettings");
+    };
+    assert_eq!(raw_toml.expose(), "# two\n# one\na = 1\n");
+    assert_eq!(expected_sha256.as_deref(), Some("h2"));
+}
+
+#[test]
+fn unsaved_skill_text_is_not_replaced() {
+    let skill = |name: &str| {
+        global_env(ServerEvent::SkillContent {
+            name: name.to_string(),
+            scope: ExtensionScope::Global,
+            path: format!("{name}/SKILL.md"),
+            content: SecretText::new(format!("---\nname: {name}\ndescription: d\n---\nBody\n")),
+            sha256: format!("sha-{name}"),
+        })
+    };
+    let mut state = GuiState::new("E:\\repo".to_string());
+    // Nobody asked for it.
+    state.apply_event(skill("other"));
+    assert_eq!(state.settings.selected_skill_name, None);
+    assert!(
+        state
+            .settings
+            .build_get_skill_content_command("first".to_string(), None)
+            .is_some()
+    );
+    state.apply_event(skill("first"));
+    state.settings.focus_editor(SettingsFocus::SkillEditor, 4);
+    let line = state
+        .settings
+        .edit_at_cursor(|cursor, text| cursor.insert(text, " text"));
+    assert_eq!(line, Some(4));
+    assert!(state.settings.skill_editor_dirty);
+    assert_eq!(
+        state
+            .settings
+            .build_get_skill_content_command("second".to_string(), None),
+        None
+    );
+    state.apply_event(skill("second"));
+    assert!(state.settings.skill_editor_text.contains("Body text"));
+
+    // Text typed after saving stays unsaved.
+    let expected = |command| match command {
+        Some(ClientCommand::SaveSkill {
+            expected_sha256, ..
+        }) => expected_sha256,
+        other => panic!("expected SaveSkill, got {other:?}"),
+    };
+    assert_eq!(
+        expected(state.settings.build_save_selected_skill_command()).as_deref(),
+        Some("sha-first")
+    );
+    state
+        .settings
+        .edit_at_cursor(|cursor, text| cursor.insert(text, "!"));
+    // The hash of the text on its way is not known yet.
+    assert_eq!(state.settings.build_save_selected_skill_command(), None);
+    // The refusal of another command changes nothing about that.
+    state.apply_event(global_env(ServerEvent::CommandRejected {
+        reason: "no".to_string(),
+    }));
+    state.apply_event(global_env(ServerEvent::SkillSaved {
+        name: "first".to_string(),
+        path: "first/SKILL.md".to_string(),
+        sha256: "sha-2".to_string(),
+    }));
+    assert!(state.settings.skill_editor_dirty);
+    assert!(state.settings.skill_editor_original.contains("Body text\n"));
+    assert_eq!(
+        expected(state.settings.build_save_selected_skill_command()).as_deref(),
+        Some("sha-2")
+    );
+}
+
+#[test]
+fn a_new_skill_form_keeps_text_that_was_typed_while_saving() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    let saved = || {
+        global_env(ServerEvent::SkillSaved {
+            name: "deploy".to_string(),
+            path: "deploy/SKILL.md".to_string(),
+            sha256: "sha".to_string(),
+        })
+    };
+    state.settings.new_skill_open = true;
+    state.settings.new_skill_form.name = "deploy".to_string();
+    state.settings.new_skill_form.description = "Say \"go\": C:\\x".to_string();
+    let check = state.settings.new_skill_form.validate();
+    assert_eq!(
+        check.parsed_description.as_deref(),
+        Some("Say \"go\": C:\\x")
+    );
+
+    assert!(state.settings.build_save_new_skill_command().is_some());
+    state.settings.new_skill_form.body = "More".to_string();
+    state.apply_event(saved());
+    assert!(state.settings.new_skill_open);
+    assert_eq!(state.settings.new_skill_form.body, "More");
+
+    assert!(state.settings.build_save_new_skill_command().is_some());
+    state.apply_event(saved());
+    assert!(!state.settings.new_skill_open);
+    assert!(!state.settings.new_skill_form.has_input());
+}
+
+#[test]
+fn leaving_the_raw_editor_takes_the_focus_away_and_keeps_its_text() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.apply_event(snapshot("a = 1\n", "h1"));
+    state.settings.open_raw_editor();
+    state
+        .settings
+        .edit_at_cursor(|cursor, text| cursor.insert(text, "# one\n"));
+    let _ = state.select_settings_section(SettingsSection::Models);
+    assert!(!state.settings.raw_editor_open);
+    assert_eq!(state.settings.focus, SettingsFocus::None);
+    let line = state
+        .settings
+        .edit_at_cursor(|cursor, text| cursor.insert(text, "x"));
+    assert_eq!(line, None, "typing went into the hidden editor");
+    state.settings.open_raw_editor();
+    assert_eq!(state.settings.raw_editor_text(), "# one\na = 1\n");
+}
+
+#[test]
+fn a_raw_save_is_recognized_after_another_snapshot() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.apply_event(snapshot("a = 1\n", "h1"));
+    state.settings.open_raw_editor();
+    let type_line = |state: &mut GuiState| {
+        state
+            .settings
+            .edit_at_cursor(|cursor, text| cursor.insert(text, "# x\n"))
+    };
+    type_line(&mut state);
+    assert!(state.settings.build_save_raw_editor_command().is_some());
+    type_line(&mut state);
+    // The answer to an earlier request comes first.
+    state.apply_event(snapshot("a = 1\n", "h1"));
+    state.apply_event(snapshot("# x\na = 1\n", "h2"));
+    assert!(!state.settings.raw_editor_outdated);
+    assert_eq!(state.settings.raw_editor_base_sha256, "h2");
+    assert!(state.settings.raw_editor_dirty);
+}
+
+#[test]
+fn settings_that_are_not_in_effect_change_nothing_but_say_why() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.apply_event(snapshot("[appearance]\ntheme_mode = \"light\"\n", "h1"));
+    let mode = state.theme_mode;
+    let mut invalid = snapshot("[appearance]\ntheme_mode = \"dark\"\n[x\n", "h2");
+    if let ServerEvent::SettingsSnapshot { problem, .. } = &mut invalid.event {
+        *problem = Some("line 3".to_string());
+    }
+    state.apply_event(invalid);
+    assert_eq!(state.settings.config_problem.as_deref(), Some("line 3"));
+    assert_eq!(state.theme_mode, mode);
+    assert_eq!(state.settings.parsed_config.appearance.theme_mode, "light");
+}
+
+#[test]
+fn a_session_switch_loads_the_open_page_again_and_drops_a_late_cleanup() {
+    let mut state = GuiState::new("E:\\repo-a".to_string());
+    state.select_session("s1".to_string());
+    let _ = state.open_settings(SettingsSection::DataStorage);
+    state.settings.cleaning_worktrees = true;
+    state.workspace_root = "E:\\repo-b".to_string();
+    state.select_session("s2".to_string());
+    state.settings.reset_for_session(true);
+    let commands = commands_for_session(&mut state, "s2", 24, 80);
+    assert!(commands.iter().any(
+        |command| matches!(command, ClientCommand::GetDiskUsage { workspace_root } if *workspace_root == state.workspace_root)
+    ));
+
+    let cleaned = |removed| {
+        global_env(ServerEvent::OrphanWorktreesCleaned {
+            removed,
+            kept: vec![],
+        })
+    };
+    state.apply_event(cleaned(3));
+    assert_eq!(state.settings.last_cleanup, None);
+    state.settings.cleaning_worktrees = true;
+    state.apply_event(cleaned(1));
+    assert_eq!(state.settings.last_cleanup, Some((1, vec![])));
+}
+
+#[test]
+fn a_new_memory_is_not_added_to_a_filtered_list() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    let saved = |id: &str| {
+        global_env(ServerEvent::MemoryChanged {
+            change: MemoryChange::Saved,
+            memory: MemoryEntry {
+                id: id.to_string(),
+                scope: MemoryScope::Workspace,
+                content: "text".to_string(),
+                provenance: MemoryProvenance::User,
+                approved: true,
+                source_session_id: None,
+                updated_at: 1,
+            },
+        })
+    };
+    state.apply_event(saved("m1"));
+    state.settings.memory_filter = "other".to_string();
+    state.apply_event(saved("m2"));
+    assert_eq!(state.settings.memories.len(), 1);
+}
+
+#[test]
+fn editors_show_lines_cursor_and_no_secret() {
+    let key = format!("sk-ant-{}", "a1".repeat(20));
+    let text = format!("[a]\r\nkey = \"{key}\"\r\nend\t1");
+    let lines = editor_lines(&text, Some((1, 12)), "empty");
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0], "[a]");
+    assert!(!lines[1].contains("a1a1"), "{}", lines[1]);
+    assert!(lines[1].ends_with('▏'));
+    assert_eq!(editor_lines(&text, Some((2, 3)), "empty")[2], "end▏    1");
+    assert_eq!(editor_lines("", None, "empty"), ["empty"]);
+}
+
+#[test]
+fn step_buttons_never_move_a_value_the_wrong_way() {
+    assert_eq!(step_value(10u64, 1, 0..=100), Some(11));
+    assert_eq!(step_value(100u64, 1, 0..=100), None);
+    assert_eq!(step_value(250u8, 5, 0..=90), None);
+    assert_eq!(step_value(250u8, -5, 20..=u64::MAX), Some(245));
+    assert_eq!(step_value(1usize, -1, 1..=u64::MAX), None);
+}
+
+#[test]
+fn usage_of_all_time_asks_for_more_than_a_day() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.settings.usage_days = 0;
+    let commands = state.open_settings(SettingsSection::Usage);
+    let days = commands.iter().find_map(|command| match command {
+        ClientCommand::GetUsage { days, .. } => Some(*days),
+        _ => None,
+    });
+    assert_eq!(days, Some(3650));
+    state.settings.apply_usage_report(3650, vec![]);
+    assert_eq!(state.settings.usage_days, 0);
+}
+
+#[test]
+fn shortcuts_of_the_config_apply_live() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.apply_event(snapshot(
+        "[keybindings.bindings]\npalette = \"ctrl+shift+p\"\n",
+        "h1",
+    ));
+    assert_eq!(
+        state.shortcuts.action_for("p", true),
+        Some(ShortcutAction::Palette)
+    );
+    assert_eq!(state.shortcuts.action_for("k", false), None);
+}

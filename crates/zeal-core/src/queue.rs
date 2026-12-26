@@ -3,8 +3,9 @@
 //! rate-limit fallback routing (D13, D14, D20).
 
 use crate::CoreError;
+use crate::activity;
 use crate::bridge::{AgentCapability, CapabilityRegistry, DEFAULT_MAX_DELEGATION_DEPTH};
-use crate::config::{AcpSettings, QueueConfig, SandboxSettings};
+use crate::config::{LiveConfig, NotificationConfig};
 use crate::engine::{BackendRegistry, PendingPermission, resolve_acp_agent_config};
 use crate::handoff::{HandoffRecord, build_handoff_bundle};
 use crate::hooks::{Hook, HookContext, HookSource, run_hook_in};
@@ -14,6 +15,7 @@ use crate::permissions::{
 };
 use crate::routing::RateLimitTracker;
 use crate::sandbox::{build_queue_sandbox_policy, gate_sandbox_policy};
+use crate::storage::WorktreeUses;
 use crate::store::{EventStore, TaskRecord, WorktreeRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
 use std::collections::{HashMap, HashSet};
@@ -30,8 +32,8 @@ use zeal_agents::{
     BackendTurnRequest, BridgeEndpointConfig, PermissionCallback,
 };
 use zeal_protocol::{
-    AutonomyMode, BackendKind, EventEnvelope, HookStage, PermissionDecision, ServerEvent,
-    TaskIsolation, TaskStatus, TaskSummary, WorkspaceTrustState, WorktreeStatus,
+    ActivityKind, AutonomyMode, BackendKind, EventEnvelope, HookStage, PermissionDecision,
+    ServerEvent, TaskIsolation, TaskStatus, TaskSummary, WorkspaceTrustState, WorktreeStatus,
 };
 use zeal_workspace::{WorktreeManager, find_git};
 
@@ -127,15 +129,13 @@ pub(crate) struct QueueDeps {
     pub(crate) child_pid_exit_hook: Arc<std::sync::Mutex<Option<zeal_agents::ChildPidCallback>>>,
     pub(crate) bridge_url: Arc<tokio::sync::OnceCell<String>>,
     pub(crate) state_dir: PathBuf,
-    pub(crate) sandbox: SandboxSettings,
-    pub(crate) acp: AcpSettings,
-    pub(crate) git_binary: Option<PathBuf>,
+    pub(crate) config: LiveConfig,
+    pub(crate) worktree_uses: Arc<WorktreeUses>,
     pub(crate) default_backend: BackendKind,
 }
 
 /// SQLite-backed background task queue scheduler.
 pub struct TaskQueueScheduler {
-    config: QueueConfig,
     deps: QueueDeps,
     notifier: std::sync::RwLock<Arc<dyn Notifier>>,
     state: Arc<Mutex<SchedulerState>>,
@@ -146,9 +146,8 @@ pub struct TaskQueueScheduler {
 impl TaskQueueScheduler {
     /// Creates a new [`TaskQueueScheduler`] with `notifier`.
     #[must_use]
-    pub(crate) fn new(config: QueueConfig, deps: QueueDeps, notifier: Arc<dyn Notifier>) -> Self {
+    pub(crate) fn new(deps: QueueDeps, notifier: Arc<dyn Notifier>) -> Self {
         Self {
-            config,
             deps,
             notifier: std::sync::RwLock::new(notifier),
             state: Arc::new(Mutex::new(SchedulerState::default())),
@@ -164,8 +163,14 @@ impl TaskQueueScheduler {
         }
     }
 
-    fn notify(&self, title: &str, body: &str) {
-        if !self.config.notifications_enabled {
+    /// Dispatches again, because changed settings may let more tasks run.
+    pub(crate) fn settings_changed(&self) {
+        self.wake.notify_one();
+    }
+
+    fn notify(&self, wanted: fn(&NotificationConfig) -> bool, title: &str, body: &str) {
+        let config = self.deps.config.current();
+        if !config.queue.notifications_enabled || !wanted(&config.notifications) {
             return;
         }
         if let Ok(sink) = self.notifier.read() {
@@ -337,6 +342,7 @@ impl TaskQueueScheduler {
         .await;
         self.emit_queue_updated().await;
         self.notify(
+            |on| on.approval_required,
             "Zeal Task Parked (Approval Required)",
             &format!("{task_id}: {summary}"),
         );
@@ -393,8 +399,9 @@ impl TaskQueueScheduler {
     }
 
     async fn dispatch_ready(self: &Arc<Self>) {
-        let max_concurrent = self.config.max_concurrent.max(1);
-        let max_per_backend = self.config.max_per_backend.max(1);
+        let limits = self.deps.config.current().queue.clone();
+        let max_concurrent = limits.max_concurrent.max(1);
+        let max_per_backend = limits.max_per_backend.max(1);
         let available = self.deps.backends.kinds();
 
         let store = Arc::clone(&self.deps.store);
@@ -530,12 +537,14 @@ impl TaskQueueScheduler {
         match final_status {
             TaskStatus::Done => {
                 self.notify(
+                    |on| on.task_completed,
                     "Zeal Task Completed",
                     &format!("{}: {}", task.id, task.prompt),
                 );
             }
             TaskStatus::Failed => {
                 self.notify(
+                    |on| on.task_failed,
                     "Zeal Task Failed",
                     &format!("{}: {}", task.id, error_msg.unwrap_or_default()),
                 );
@@ -551,6 +560,15 @@ impl TaskQueueScheduler {
         initial_backend: BackendKind,
         cancel: &CancellationToken,
     ) -> Result<(), TaskOutcomeError> {
+        // A task keeps the settings it started with.
+        let config = self.deps.config.current();
+        let uses = Arc::clone(&self.deps.worktree_uses);
+        let root = PathBuf::from(&task.workspace_root);
+        // Held until the task ends.
+        let _root_use = tokio::task::spawn_blocking(move || uses.acquire_root(&root))
+            .await
+            .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?
+            .map_err(TaskOutcomeError::Failed)?;
         let store = Arc::clone(&self.deps.store);
         let ws_root = task.workspace_root.clone();
         let title = format!("Queue: {}", one_line_short(&task.prompt));
@@ -582,13 +600,19 @@ impl TaskQueueScheduler {
 
         // For Worktree isolation, keep session.workspace_root at primary repo so
         // ApplyWorktreeHunks merges back cleanly, while executing turns in worktree_path.
+        let _worktree_use;
         let (work_dir, worktree_id) = match task.isolation {
-            TaskIsolation::Local => (PathBuf::from(&task.workspace_root), None),
+            TaskIsolation::Local => {
+                _worktree_use = None;
+                (PathBuf::from(&task.workspace_root), None)
+            }
             TaskIsolation::Worktree => {
                 let root = PathBuf::from(&task.workspace_root);
-                let git_bin = self.deps.git_binary.clone();
+                let git_bin = config.checkpoints.git_binary.clone();
                 let s_short = short_id(&session_id);
                 let wt_id = format!("q-{}", &Uuid::new_v4().simple().to_string()[..8]);
+                // Held until the task ends.
+                _worktree_use = self.deps.worktree_uses.acquire(&wt_id);
                 let info = tokio::task::spawn_blocking(move || {
                     let git = find_git(git_bin.as_deref(), &root)
                         .map_err(|e| CoreError::Internal(e.to_string()))?;
@@ -631,6 +655,15 @@ impl TaskQueueScheduler {
         .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?
         .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?;
 
+        activity::record(
+            &self.deps.store,
+            &session_id,
+            ActivityKind::SubagentCall,
+            initial_backend.as_str(),
+            initial_backend,
+        )
+        .await;
+
         // Persist the initial user message so handoffs have full context.
         let store_msg = Arc::clone(&self.deps.store);
         let sid_msg = session_id.clone();
@@ -672,8 +705,8 @@ impl TaskQueueScheduler {
                     .acp_agent
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(self.deps.acp.default_agent.as_str());
-                let cfg = resolve_acp_agent_config(&self.deps.acp, name, &trust)
+                    .unwrap_or(config.acp.default_agent.as_str());
+                let cfg = resolve_acp_agent_config(&config.acp, name, &trust)
                     .map_err(TaskOutcomeError::Failed)?;
                 Arc::new(AcpBackend::new(cfg))
             } else {
@@ -707,7 +740,7 @@ impl TaskQueueScheduler {
             let _token_guard = TokenGuard(Arc::clone(&self.deps.capabilities), agent_id);
 
             let sandbox_policy = build_queue_sandbox_policy(
-                &self.deps.sandbox,
+                &config.sandbox,
                 current_backend,
                 &work_dir,
                 &self.deps.state_dir,
@@ -725,12 +758,8 @@ impl TaskQueueScheduler {
                     });
 
             let effective_mode = trust.policy.overlay.clamp(task.autonomy_mode);
-            let protected_globs: Vec<String> = self
-                .deps
-                .broker
-                .protected_globs(&trust.policy.overlay)
-                .cloned()
-                .collect();
+            let protected_globs: Vec<String> =
+                self.deps.broker.protected_globs(&trust.policy.overlay);
 
             let spawned_pids: Arc<std::sync::Mutex<Vec<u32>>> =
                 Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -786,6 +815,7 @@ impl TaskQueueScheduler {
 
             let forward = tokio::spawn(async move {
                 while let Some(ev) = ev_rx.recv().await {
+                    activity::record_event(&store_ev, &sid_ev, rl_backend, &ev).await;
                     match ev {
                         BackendEvent::RateLimitHit {
                             reset_at_unix,
@@ -853,7 +883,7 @@ impl TaskQueueScheduler {
             }
 
             if rate_limited.load(Ordering::SeqCst) && run_res.is_err() && task.backend.is_none() {
-                let max_per_backend = self.config.max_per_backend.max(1);
+                let max_per_backend = config.queue.max_per_backend.max(1);
                 let remaining: Vec<BackendKind> = {
                     let st = self.state.lock().await;
                     available
@@ -872,7 +902,7 @@ impl TaskQueueScheduler {
                         let store_ho = Arc::clone(&self.deps.store);
                         let sid_ho = session_id.clone();
                         let wd_ho = work_dir.clone();
-                        let git_ho = self.deps.git_binary.clone();
+                        let git_ho = config.checkpoints.git_binary.clone();
                         let from_b = current_backend;
                         tokio::task::spawn_blocking(move || {
                             let Ok(session) = store_ho.get_session(&sid_ho) else {

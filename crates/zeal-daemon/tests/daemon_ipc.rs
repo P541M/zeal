@@ -1129,3 +1129,111 @@ async fn terminal_events_reach_only_subscribed_privileged_clients_never_descenda
         .expect("server join")
         .expect("server result");
 }
+
+#[tokio::test]
+async fn settings_reach_every_client_of_the_user_and_no_child_process() {
+    let dir = TempDir::new().expect("tempdir");
+    let paths = test_paths(&dir);
+    paths.ensure_dirs().expect("ensure dirs");
+    let store = EventStore::open(&paths.db_file).expect("open event store");
+    let secrets = Arc::new(zeal_llm::InMemorySecretStore::new());
+    let engine = CoreEngine::new(store, ZealConfig::default())
+        .with_extensions(paths.config_dir.clone(), secrets);
+    let server = DaemonServer::bind(paths.clone(), Arc::new(engine)).expect("bind server");
+    let registry = server.child_registry();
+    let shutdown = CancellationToken::new();
+    let server_task = tokio::spawn(server.serve(shutdown.clone()));
+
+    let mut tui = DaemonClient::connect(&paths, ClientKind::Tui)
+        .await
+        .expect("connect tui");
+    let mut gui = DaemonClient::connect(&paths, ClientKind::Gui)
+        .await
+        .expect("connect gui");
+    registry.register_child(std::process::id());
+    let mut child = DaemonClient::connect(&paths, ClientKind::Test)
+        .await
+        .expect("connect child");
+
+    tui.send_command(ClientCommand::CreateSession {
+        workspace_root: dir.path().to_string_lossy().into_owned(),
+        title: None,
+        backend: None,
+        model: None,
+        autonomy_mode: None,
+        acp_agent: None,
+    })
+    .await
+    .expect("create session");
+    let ServerEvent::SessionCreated { session_id, .. } = recv_with_timeout(&mut tui).await.event
+    else {
+        panic!("expected SessionCreated");
+    };
+    child
+        .send_command(ClientCommand::SubscribeSession {
+            session_id: session_id.clone(),
+            last_seen_seq: 0,
+        })
+        .await
+        .expect("subscribe");
+    while !matches!(
+        recv_with_timeout(&mut child).await.event,
+        ServerEvent::ReplayComplete { .. }
+    ) {}
+
+    let raw_toml = "[appearance]\ntheme_mode = \"light\"\n";
+    let update = || ClientCommand::UpdateSettings {
+        raw_toml: SecretText::from(raw_toml),
+        expected_sha256: None,
+    };
+    for command in [
+        ClientCommand::GetSettings,
+        ClientCommand::GetAuditLog {
+            session_id: None,
+            limit: 10,
+        },
+        update(),
+    ] {
+        child.send_command(command).await.expect("send");
+        assert!(matches!(
+            recv_with_timeout(&mut child).await.event,
+            ServerEvent::CommandRejected { .. }
+        ));
+    }
+
+    tui.send_command(update()).await.expect("update");
+    for client in [&mut tui, &mut gui] {
+        match recv_with_timeout(client).await.event {
+            ServerEvent::SettingsReloaded { raw_toml: text, .. } => {
+                assert_eq!(text.expose(), raw_toml);
+            }
+            other => panic!("expected SettingsReloaded, got {other:?}"),
+        }
+    }
+    gui.send_command(ClientCommand::GetSettings)
+        .await
+        .expect("get settings");
+    assert!(matches!(
+        recv_with_timeout(&mut gui).await.event,
+        ServerEvent::SettingsSnapshot { .. }
+    ));
+
+    // The daemon sends broadcast events in order, so what the child gets first from the
+    // session shows that the change before it was held back.
+    tui.send_command(ClientCommand::SendMessage {
+        session_id,
+        content: "after the change".to_string(),
+    })
+    .await
+    .expect("send message");
+    assert!(matches!(
+        recv_with_timeout(&mut child).await.event,
+        ServerEvent::UserMessage { .. }
+    ));
+
+    shutdown.cancel();
+    server_task
+        .await
+        .expect("server join")
+        .expect("server exit");
+}

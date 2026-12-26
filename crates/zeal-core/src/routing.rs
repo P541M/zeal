@@ -1,6 +1,6 @@
 //! Reactive per-backend rate-limit cooldown tracking and fallback routing (D13, D14).
 
-use crate::config::RoutingConfig;
+use crate::config::{LiveConfig, RoutingConfig, ZealConfig};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use zeal_protocol::{BackendKind, ProviderHealthEntry, ProviderHealthStatus};
@@ -16,7 +16,7 @@ pub const TRACKED_PROVIDERS: &[BackendKind] = &[
 /// Thread-safe reactive tracker recording per-backend rate-limit cooldown
 /// windows and resolving fallback candidates along `[routing].fallback_order`.
 pub struct RateLimitTracker {
-    config: RoutingConfig,
+    config: LiveConfig,
     cooldowns: Mutex<HashMap<BackendKind, i64>>,
 }
 
@@ -24,16 +24,20 @@ impl RateLimitTracker {
     /// Creates a new [`RateLimitTracker`] using `config`.
     #[must_use]
     pub fn new(config: RoutingConfig) -> Self {
+        let config = ZealConfig {
+            routing: config,
+            ..ZealConfig::default()
+        };
+        Self::with_live_config(config.into())
+    }
+
+    /// Creates a tracker that follows changes of `config` and keeps its cooldowns.
+    #[must_use]
+    pub fn with_live_config(config: LiveConfig) -> Self {
         Self {
             config,
             cooldowns: Mutex::new(HashMap::new()),
         }
-    }
-
-    /// Returns the active [`RoutingConfig`].
-    #[must_use]
-    pub fn config(&self) -> &RoutingConfig {
-        &self.config
     }
 
     /// Records a rate-limit cooldown for `backend`.
@@ -46,7 +50,8 @@ impl RateLimitTracker {
         reset_at_unix: Option<i64>,
         now_unix: i64,
     ) {
-        let fallback_secs = i64::try_from(self.config.default_cooldown_secs).unwrap_or(300);
+        let fallback_secs =
+            i64::try_from(self.config.current().routing.default_cooldown_secs).unwrap_or(300);
         let until = reset_at_unix.unwrap_or_else(|| now_unix.saturating_add(fallback_secs));
         if let Ok(mut map) = self.cooldowns.lock() {
             map.insert(backend, until);
@@ -92,7 +97,7 @@ impl RateLimitTracker {
         {
             candidates.push(pref);
         }
-        for &backend in &self.config.fallback_order {
+        for &backend in &self.config.current().routing.fallback_order {
             if available_set.contains(&backend) && seen.insert(backend) {
                 candidates.push(backend);
             }

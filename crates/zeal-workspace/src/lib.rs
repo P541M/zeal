@@ -19,7 +19,7 @@ pub use git_view::{GitView, diff_stat, git_view, github_origin, workspace_git_in
 pub use shadow::{
     RestoreReport, RestoreTarget, ShadowOptions, ShadowRepo, SkipReason, SkippedFile, Snapshot,
 };
-pub use worktree::{WorktreeInfo, WorktreeManager};
+pub use worktree::{CleanRemoval, WorktreeInfo, WorktreeManager};
 
 use std::path::PathBuf;
 use thiserror::Error;

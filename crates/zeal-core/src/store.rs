@@ -4,22 +4,23 @@ use crate::handoff::HandoffRecord;
 use crate::permissions::redact_secrets;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use zeal_protocol::{
-    AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, CrossReviewSummary,
-    EventEnvelope, PermissionDecision, ReviewFinding, ServerEvent, SessionSearchMatch,
-    SessionSummary, TaskIsolation, TaskStatus, TaskSummary, WorktreeStatus, WorktreeSummary,
+    ActivityKind, AuditLogEntry, AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary,
+    CrossReviewSummary, EventEnvelope, PermissionDecision, ReviewFinding, ServerEvent,
+    SessionSearchMatch, SessionSummary, TaskIsolation, TaskStatus, TaskSummary, WorktreeStatus,
+    WorktreeSummary,
 };
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
 /// Databases written before Phase 2A report version 0; Phase 2A reports version 1;
 /// Phase 3A reports version 2; Phase 2B-2 reports version 3;
 /// Phase 3B reports version 4; Phase 3C reports version 5;
-/// Phase 4A reports version 6.
-const SCHEMA_VERSION: i64 = 6;
+/// Phase 4A reports version 6; Phase 4C reports version 7.
+const SCHEMA_VERSION: i64 = 7;
 
 /// Persisted metadata for a Zeal session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +249,7 @@ impl CheckpointRecord {
 
 /// SQLite-backed append-only event store and session metadata repository.
 pub struct EventStore {
+    db_path: PathBuf,
     conn: Mutex<Connection>,
 }
 
@@ -489,6 +491,31 @@ impl EventStore {
                 title,
                 body,
                 tokenize='unicode61'
+            );
+
+            CREATE TABLE IF NOT EXISTS activity_events (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id),
+                workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+                kind TEXT NOT NULL CHECK (kind IN ('skill_call', 'subagent_call', 'mcp_call')),
+                target_name TEXT NOT NULL,
+                agent_backend TEXT NOT NULL,
+                day_bucket TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_activity_events_created
+                ON activity_events(created_at);
+            CREATE INDEX IF NOT EXISTS idx_activity_events_kind_created
+                ON activity_events(kind, created_at);
+
+            CREATE TABLE IF NOT EXISTS skills_state (
+                skill_id TEXT NOT NULL,
+                scope TEXT NOT NULL CHECK (scope IN ('global', 'plugin', 'project')),
+                workspace_id TEXT NOT NULL DEFAULT '',
+                source_path TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_triggered_at INTEGER,
+                PRIMARY KEY (skill_id, workspace_id)
             );",
         )?;
 
@@ -539,8 +566,15 @@ impl EventStore {
         tx.commit()?;
 
         Ok(Self {
+            db_path: db_path.to_path_buf(),
             conn: Mutex::new(conn),
         })
+    }
+
+    /// Returns the filesystem path of the backing SQLite database file.
+    #[must_use]
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
     }
 
     /// Creates a new session using default backend (`Echo`), model (`None`), and
@@ -1949,6 +1983,274 @@ impl EventStore {
         Ok(out)
     }
 
+    /// Records one local developer activity event (`skill_call`, `subagent_call`,
+    /// or `mcp_call`) at the current timestamp.
+    pub fn record_activity(
+        &self,
+        session_id: &str,
+        kind: ActivityKind,
+        target_name: &str,
+        backend: BackendKind,
+    ) -> Result<(), CoreError> {
+        self.record_activity_at(session_id, kind, target_name, backend, now_unix_secs())
+    }
+
+    /// Records one local developer activity event at an explicit Unix timestamp.
+    pub fn record_activity_at(
+        &self,
+        session_id: &str,
+        kind: ActivityKind,
+        target_name: &str,
+        backend: BackendKind,
+        created_at: i64,
+    ) -> Result<(), CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let workspace_id: String = tx
+            .query_row(
+                "SELECT workspace_id FROM sessions WHERE id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::SessionNotFound(session_id.to_string()))?;
+
+        let day_bucket: String = tx.query_row(
+            "SELECT date(?1, 'unixepoch', 'localtime')",
+            params![created_at],
+            |row| row.get(0),
+        )?;
+        let id = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO activity_events (
+                id, session_id, workspace_id, kind, target_name, agent_backend, day_bucket, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id,
+                session_id,
+                workspace_id,
+                kind.as_str(),
+                target_name,
+                backend.as_str(),
+                day_bucket,
+                created_at,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Persists the enabled/disabled toggle for a skill.
+    ///
+    /// Global and plugin skills use `workspace_id = None` (stored as `""`);
+    /// project skills pass their canonical workspace key so toggles are isolated
+    /// per workspace.
+    pub fn set_skill_enabled(
+        &self,
+        skill_id: &str,
+        scope: &str,
+        workspace_id: Option<&str>,
+        source_path: &str,
+        enabled: bool,
+    ) -> Result<(), CoreError> {
+        let ws = workspace_id.unwrap_or("");
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO skills_state (skill_id, scope, workspace_id, source_path, enabled)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(skill_id, workspace_id) DO UPDATE SET
+                 scope = excluded.scope,
+                 source_path = excluded.source_path,
+                 enabled = excluded.enabled",
+            params![skill_id, scope, ws, source_path, i64::from(enabled)],
+        )?;
+        Ok(())
+    }
+
+    /// Returns whether `skill_id` (optionally scoped to `workspace_id`) is enabled.
+    /// Defaults to `true` when no row has been persisted yet.
+    pub fn is_skill_enabled(
+        &self,
+        skill_id: &str,
+        workspace_id: Option<&str>,
+    ) -> Result<bool, CoreError> {
+        let ws = workspace_id.unwrap_or("");
+        let conn = self.lock_conn()?;
+        let enabled: Option<i64> = conn
+            .query_row(
+                "SELECT enabled FROM skills_state WHERE skill_id = ?1 AND workspace_id = ?2",
+                params![skill_id, ws],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(enabled.is_none_or(|v| v != 0))
+    }
+
+    /// Returns all disabled `(scope, skill_id)` entries applicable to `workspace_key`
+    /// (global/plugin entries with `workspace_id = ''`, plus project entries for `workspace_key`).
+    pub fn disabled_skills_for_workspace(
+        &self,
+        workspace_key: Option<&str>,
+    ) -> Result<std::collections::HashSet<(String, String)>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut disabled = std::collections::HashSet::new();
+        if let Some(ws_key) = workspace_key {
+            let mut stmt = conn.prepare(
+                "SELECT scope, skill_id FROM skills_state
+                 WHERE enabled = 0 AND (workspace_id = '' OR workspace_id = ?1)",
+            )?;
+            let rows = stmt.query_map(params![ws_key], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                disabled.insert(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT scope, skill_id FROM skills_state
+                 WHERE enabled = 0 AND workspace_id = ''",
+            )?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                disabled.insert(row?);
+            }
+        }
+        Ok(disabled)
+    }
+
+    /// Queries recent permission audit entries (newest first), optionally filtered by `session_id`.
+    pub fn list_audit_log(
+        &self,
+        session_id: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<AuditLogEntry>, CoreError> {
+        let cap = i64::from(if limit == 0 { 100 } else { limit.min(500) });
+        let conn = self.lock_conn()?;
+        let mut entries = Vec::new();
+        if let Some(sid) = session_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, backend, tool_name, args_json,
+                        decision, rule_matched, decided_by, created_at
+                 FROM permission_audit
+                 WHERE session_id = ?1
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![sid, cap], read_audit_log_entry)?;
+            for row in rows {
+                entries.push(audit_log_entry_from_raw(row?)?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, backend, tool_name, args_json,
+                        decision, rule_matched, decided_by, created_at
+                 FROM permission_audit
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![cap], read_audit_log_entry)?;
+            for row in rows {
+                entries.push(audit_log_entry_from_raw(row?)?);
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Lists all persisted worktree records belonging to sessions in `workspace_root`,
+    /// however those sessions spelled its path.
+    pub fn list_worktrees_for_workspace(
+        &self,
+        workspace_root: &str,
+    ) -> Result<Vec<WorktreeRecord>, CoreError> {
+        let key = crate::trust::workspace_key(Path::new(workspace_root)).ok();
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT w.id, w.session_id, w.path, w.branch, w.base_oid, w.status, w.created_at
+             FROM worktrees w
+             INNER JOIN sessions s ON s.id = w.session_id
+             INNER JOIN workspaces ws ON ws.id = s.workspace_id
+             WHERE ws.root_path = ?1 OR ws.canonical_key = ?2
+             ORDER BY w.created_at ASC, w.id ASC",
+        )?;
+        let rows = stmt.query_map(params![workspace_root, key], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, session_id, path, branch, base_oid, status_str, created_at) = row?;
+            out.push(WorktreeRecord {
+                id,
+                session_id,
+                path,
+                branch,
+                base_oid,
+                status: worktree_status_from_str(&status_str)?,
+                created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Checks whether `worktree_id` is currently referenced by any active background
+    /// task (`queued`, `running`, `parked`), pending/running cross-review, or
+    /// running delegated subagent. Returns the human-readable reason if in use.
+    pub fn worktree_active_use_reason(
+        &self,
+        worktree_id: &str,
+        worktree_path: &str,
+    ) -> Result<Option<&'static str>, CoreError> {
+        let conn = self.lock_conn()?;
+        let active_task: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM tasks
+                 WHERE worktree_id = ?1 AND status IN ('queued', 'running', 'parked')
+                 LIMIT 1",
+                params![worktree_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if active_task.is_some() {
+            return Ok(Some("in use by active task"));
+        }
+
+        let active_review: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM cross_reviews
+                 WHERE worktree_id = ?1 AND status IN ('pending', 'running')
+                 LIMIT 1",
+                params![worktree_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if active_review.is_some() {
+            return Ok(Some("in use by active review"));
+        }
+
+        let active_agent: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM agents
+                 WHERE (worktree_id = ?1 OR worktree_path = ?2) AND status = 'running'
+                 LIMIT 1",
+                params![worktree_id, worktree_path],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if active_agent.is_some() {
+            return Ok(Some("in use by active subagent"));
+        }
+
+        Ok(None)
+    }
+
     pub(crate) fn with_conn<T>(
         &self,
         op: impl FnOnce(&mut Connection) -> Result<T, CoreError>,
@@ -2594,6 +2896,57 @@ fn worktree_status_from_str(s: &str) -> Result<WorktreeStatus, CoreError> {
     }
 }
 
+type RawAuditLogEntry = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+);
+
+fn read_audit_log_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawAuditLogEntry> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+    ))
+}
+
+fn audit_log_entry_from_raw(raw: RawAuditLogEntry) -> Result<AuditLogEntry, CoreError> {
+    let (
+        id,
+        session_id,
+        backend,
+        tool_name,
+        args_json,
+        decision_str,
+        rule_matched,
+        decided_by,
+        created_at,
+    ) = raw;
+    Ok(AuditLogEntry {
+        id,
+        session_id,
+        backend,
+        tool_name,
+        args_json,
+        decision: permission_decision_from_str(&decision_str)?,
+        rule_matched,
+        decided_by,
+        created_at,
+    })
+}
+
 fn ensure_column(
     conn: &Connection,
     table: &str,
@@ -2753,5 +3106,13 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::TerminalStarted { .. } => "terminal_started",
         ServerEvent::TerminalOutput { .. } => "terminal_output",
         ServerEvent::TerminalExited { .. } => "terminal_exited",
+        ServerEvent::SettingsSnapshot { .. } => "settings_snapshot",
+        ServerEvent::SettingsReloaded { .. } => "settings_reloaded",
+        ServerEvent::ProfileStatsReport { .. } => "profile_stats_report",
+        ServerEvent::SkillSaved { .. } => "skill_saved",
+        ServerEvent::SkillContent { .. } => "skill_content",
+        ServerEvent::AuditLogReport { .. } => "audit_log_report",
+        ServerEvent::DiskUsageReportEvent { .. } => "disk_usage_report",
+        ServerEvent::OrphanWorktreesCleaned { .. } => "orphan_worktrees_cleaned",
     }
 }

@@ -605,6 +605,9 @@ impl StdioClient {
 
             if probe_open && init_open {
                 tokio::select! {
+                    // A server that starts slowly answers both at once, the probe first. Its
+                    // answer counts, or a modern server would be spoken to like an old one.
+                    biased;
                     res = tokio::time::timeout(rem, &mut probe_rx) => {
                         probe_open = false;
                         match res {
