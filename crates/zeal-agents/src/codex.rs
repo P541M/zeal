@@ -895,7 +895,11 @@ fn build_turn_start_request(tid: &str, req: &BackendTurnRequest) -> Value {
 mod tests {
     use super::*;
 
-    fn mk_req(model: Option<&str>, effort: Option<&str>, ext_id: Option<&str>) -> BackendTurnRequest {
+    fn mk_req(
+        model: Option<&str>,
+        effort: Option<&str>,
+        ext_id: Option<&str>,
+    ) -> BackendTurnRequest {
         BackendTurnRequest {
             session_id: "s1".to_string(),
             workspace_root: PathBuf::from("."),
