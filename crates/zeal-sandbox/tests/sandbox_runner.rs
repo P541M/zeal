@@ -92,6 +92,19 @@ fn rejects_empty_or_nonexistent_workspace_policy_fail_closed() {
         SandboxRunner::validate_policy(&bad_extra),
         Err(SandboxError::InvalidPolicy(_))
     ));
+
+    let mut bad_always = SandboxPolicy::for_workspace(
+        SandboxMode::WorkspaceWrite,
+        tmp.path().to_path_buf(),
+        tmp.path().join("sbx-tmp"),
+    );
+    bad_always
+        .always_writable_roots
+        .push(PathBuf::from("/tmp/evil\n(allow default)"));
+    assert!(matches!(
+        SandboxRunner::validate_policy(&bad_always),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
 }
 
 #[test]
@@ -142,6 +155,124 @@ fn build_env_scrubs_zeal_vars_and_isolates_temp_dir() {
         get("TEMP").is_some_and(|v| !v.starts_with(r"\\?\")),
         "TEMP must not contain Windows verbatim prefix"
     );
+}
+
+#[test]
+fn a_denied_path_around_the_workspace_stays_hidden() {
+    let mut policy = SandboxPolicy::for_workspace(
+        SandboxMode::WorkspaceWrite,
+        PathBuf::from("/state/trees/one"),
+        PathBuf::from("/tmp/one"),
+    );
+    policy.denied_read_paths = vec![
+        PathBuf::from("/state/trees/one/secret"),
+        PathBuf::from("/state"),
+    ];
+
+    let bwrap = SandboxRunner::build_bwrap_args(&policy, "/bin/sh", &[]);
+    let at = |args: &[&str]| {
+        bwrap
+            .windows(args.len())
+            .position(|w| w == args)
+            .unwrap_or_else(|| panic!("{args:?} missing in {bwrap:?}"))
+    };
+    let workspace = at(&["--bind", "/state/trees/one", "/state/trees/one"]);
+    assert!(at(&["--tmpfs", "/state"]) < workspace);
+    assert!(workspace < at(&["--tmpfs", "/state/trees/one/secret"]));
+
+    let seatbelt = SandboxRunner::build_seatbelt_profile(&policy);
+    let at = |rule: &str| {
+        seatbelt
+            .find(rule)
+            .unwrap_or_else(|| panic!("{rule} missing in {seatbelt}"))
+    };
+    let workspace = at(r#"(allow file-read* (subpath "/state/trees/one"))"#);
+    assert!(at(r#"(deny file-read* (subpath "/state"))"#) < workspace);
+    assert!(workspace < at(r#"(deny file-read* (subpath "/state/trees/one/secret"))"#));
+    assert!(seatbelt.contains(r#"(allow file-read-metadata (literal "/state"))"#));
+    assert!(!seatbelt.contains(r#"(allow file-read-metadata (literal "/"))"#));
+}
+
+#[test]
+fn a_session_reaches_only_its_own_folder_below_a_denied_one() {
+    let mut policy = SandboxPolicy::for_workspace(
+        SandboxMode::WorkspaceWrite,
+        PathBuf::from("/work/repo"),
+        PathBuf::from("/data/zeal-tmp/one"),
+    );
+    policy.denied_read_paths = vec![
+        PathBuf::from("/data/zeal-tmp"),
+        PathBuf::from("/data/state"),
+    ];
+    // A root around a denied path does not open it, and neither does one inside.
+    policy.extra_writable_roots =
+        vec![PathBuf::from("/data"), PathBuf::from("/data/state/plugins")];
+
+    let bwrap = SandboxRunner::build_bwrap_args(&policy, "/bin/sh", &[]);
+    let at = |args: &[&str]| {
+        bwrap
+            .windows(args.len())
+            .position(|w| w == args)
+            .unwrap_or_else(|| panic!("{args:?} missing in {bwrap:?}"))
+    };
+    let data = at(&["--bind", "/data", "/data"]);
+    let temp_root = at(&["--tmpfs", "/data/zeal-tmp"]);
+    assert!(data < temp_root);
+    assert!(data < at(&["--tmpfs", "/data/state"]));
+    assert!(temp_root < at(&["--bind", "/data/zeal-tmp/one", "/data/zeal-tmp/one"]));
+    assert!(!bwrap.iter().any(|arg| arg == "/data/state/plugins"));
+
+    let seatbelt = SandboxRunner::build_seatbelt_profile(&policy);
+    let at = |rule: &str| {
+        seatbelt
+            .find(rule)
+            .unwrap_or_else(|| panic!("{rule} missing in {seatbelt}"))
+    };
+    let data = at(r#"(allow file-write* (subpath "/data"))"#);
+    let temp_root = at(r#"(deny file-read* (subpath "/data/zeal-tmp"))"#);
+    assert!(data < temp_root);
+    assert!(data < at(r#"(deny file-write* (subpath "/data/state"))"#));
+    assert!(temp_root < at(r#"(allow file-read* (subpath "/data/zeal-tmp/one"))"#));
+    assert!(temp_root < at(r#"(allow file-write* (subpath "/data/zeal-tmp/one"))"#));
+    assert!(!seatbelt.contains("/data/state/plugins"));
+}
+
+#[test]
+fn seatbelt_folders_that_rules_depend_on_cannot_be_moved() {
+    let mut policy = SandboxPolicy::for_workspace(
+        SandboxMode::WorkspaceWrite,
+        PathBuf::from("/work/repo"),
+        PathBuf::from("/tmp/one"),
+    );
+    policy.denied_read_paths = vec![PathBuf::from("/work/repo/a/secret")];
+    let seatbelt = SandboxRunner::build_seatbelt_profile(&policy);
+    let last_allow = seatbelt.rfind("(allow file-write*").expect("allow");
+    for path in ["/work/repo", "/work/repo/a", "/tmp/one"] {
+        let rule = format!(r#"(deny file-write-unlink (literal "{path}"))"#);
+        let at = seatbelt.find(&rule).unwrap_or_else(|| panic!("{rule}"));
+        assert!(last_allow < at);
+    }
+}
+
+#[test]
+fn seatbelt_lets_a_writable_file_be_replaced_but_not_by_a_link() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let file = dir.path().join("state.json");
+    std::fs::write(&file, "{}").expect("write");
+    let mut policy = SandboxPolicy::for_workspace(
+        SandboxMode::WorkspaceWrite,
+        PathBuf::from("/work/repo"),
+        PathBuf::from("/tmp/one"),
+    );
+    policy.always_writable_roots = vec![file.clone()];
+    let seatbelt = SandboxRunner::build_seatbelt_profile(&policy);
+    let path = file.to_string_lossy().replace('\\', "\\\\");
+    let rule = format!(
+        r#"(deny file-write-create (require-all (literal "{path}") (vnode-type SYMLINK)))"#
+    );
+    let at = seatbelt.find(&rule).unwrap_or_else(|| panic!("{rule}"));
+    assert!(seatbelt.rfind("(allow file-write*").expect("allow") < at);
+    assert!(!seatbelt.contains(&format!(r#"(deny file-write-unlink (literal "{path}"))"#)));
 }
 
 #[test]
@@ -224,6 +355,63 @@ fn seatbelt_and_bwrap_generators_scope_writes_and_deny_secret_paths() {
         "temp_dir bind must come after workspace_root bind so nested temp dirs stay writable: {ro_bwrap:?}"
     );
     assert!(!ro_bwrap.contains(&"--unshare-net".to_string()));
+}
+
+#[test]
+fn always_writable_roots_stay_writable_in_read_only_except_as_denied() {
+    let mut policy = SandboxPolicy::for_workspace(
+        SandboxMode::ReadOnly,
+        PathBuf::from("/work/repo"),
+        PathBuf::from("/work/tmp"),
+    );
+    policy
+        .extra_writable_roots
+        .push(PathBuf::from("/home/alice/.cache"));
+    policy
+        .always_writable_roots
+        .push(PathBuf::from("/home/alice/.claude"));
+    policy
+        .denied_read_paths
+        .push(PathBuf::from("/home/alice/.claude/denied"));
+    policy
+        .denied_read_paths
+        .push(PathBuf::from("/home/alice/.ssh"));
+
+    let bwrap = SandboxRunner::build_bwrap_args(&policy, "/bin/sh", &[]);
+    let at = |args: &[&str]| {
+        bwrap
+            .windows(args.len())
+            .position(|w| w == args)
+            .unwrap_or_else(|| panic!("{args:?} missing in {bwrap:?}"))
+    };
+    let ws = at(&["--ro-bind", "/work/repo", "/work/repo"]);
+    let always = at(&["--bind", "/home/alice/.claude", "/home/alice/.claude"]);
+    let denied_inside = at(&["--tmpfs", "/home/alice/.claude/denied"]);
+    assert!(ws < always);
+    assert!(always < denied_inside);
+    assert!(
+        !bwrap
+            .windows(3)
+            .any(|w| w == ["--bind", "/home/alice/.cache", "/home/alice/.cache"]),
+        "extra_writable_roots must not be writable in ReadOnly mode: {bwrap:?}"
+    );
+
+    let seatbelt = SandboxRunner::build_seatbelt_profile(&policy);
+    let at = |rule: &str| {
+        seatbelt
+            .find(rule)
+            .unwrap_or_else(|| panic!("{rule} missing in {seatbelt}"))
+    };
+    let allow_write = at("(allow file-write*");
+    assert!(seatbelt.contains(r#"(subpath "/home/alice/.claude")"#));
+    assert!(
+        !seatbelt.contains(r#"(subpath "/home/alice/.cache")"#),
+        "extra_writable_roots must not be writable in ReadOnly mode: {seatbelt}"
+    );
+    let deny_read_inside = at(r#"(deny file-read* (subpath "/home/alice/.claude/denied"))"#);
+    let deny_write_inside = at(r#"(deny file-write* (subpath "/home/alice/.claude/denied"))"#);
+    assert!(allow_write < deny_read_inside);
+    assert!(allow_write < deny_write_inside);
 }
 
 #[tokio::test]

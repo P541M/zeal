@@ -41,6 +41,7 @@ fn http_spec(name: &str, url: &str, ws: &Path) -> ServerSpec {
         origin: Origin::Global,
         workspace_root: ws.to_path_buf(),
         cwd: ws.to_path_buf(),
+        sandbox_policy: None,
     }
 }
 

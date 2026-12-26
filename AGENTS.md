@@ -21,7 +21,7 @@ Respect strict one-way dependencies across the workspace:
 - `zeal-process` — Child processes: environment scrubbing, program lookup, process-tree cleanup. Depends on no other Zeal crate.
 - `zeal-sandbox` — Limits for process trees (job objects, Seatbelt, `bwrap`), isolated temp directories. Depends only on `zeal-protocol`.
 - `zeal-tools`, `zeal-agents` — depend only on `zeal-protocol`, `zeal-process`, and `zeal-sandbox`.
-- `zeal-mcp` — MCP client (`stdio` and HTTP), server lifecycle. Depends only on `zeal-protocol` and `zeal-process`.
+- `zeal-mcp` — MCP client (`stdio` and HTTP), server lifecycle. Depends only on `zeal-protocol`, `zeal-process`, and `zeal-sandbox`.
 - `zeal-plugins` — Plugin manifests, built-in presets, and plugin mentions. Depends only on `zeal-mcp` and `zeal-protocol`.
 - `zeal-core` — Session state machine, SQLite event store, config loader, permission broker, orchestrator, native agent loop. Depends on `zeal-protocol`, `zeal-llm`, `zeal-tools`, `zeal-workspace`, `zeal-agents`, `zeal-sandbox`, `zeal-mcp`, and `zeal-plugins`. Never depends on `zeal-daemon`, `zeal-tui`, or `zeal-gui`.
 - `zeal-workspace` — Shadow Git checkpoints: snapshot, restore, and the isolated `git` runner. Depends on no other Zeal crate.

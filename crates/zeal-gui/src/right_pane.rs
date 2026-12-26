@@ -1,12 +1,24 @@
 //! Pure headless-testable state models for the Left and Right Mission Control panes.
 
+use crate::actions::{reveal_hidden_characters, sanitize_single_line, wrap_columns};
 use crate::terminal_model::TerminalScreen;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use zeal_protocol::{
     CheckpointSummary, ClientCommand, CrossReviewSummary, DiffHunk, DiffLineKind, FileDiff,
-    ProviderHealthEntry, ReviewFinding, SessionSummary, SubagentSummary, TaskSummary,
-    WorkspaceFileEntry,
+    FileDiffStatus, ProviderHealthEntry, ReviewFinding, ReviewSeverity, SessionSummary,
+    SubagentSummary, TaskStatus, TaskSummary, WorkspaceFileEntry,
 };
+
+/// Lines of a file that are requested at once.
+pub const FILE_PAGE_LINES: usize = 800;
+
+/// Most entries that the daemon returns for a directory.
+pub const MAX_LISTED_ENTRIES: usize = 1000;
+
+/// Terminal output shown at once; the rest waits for
+/// [`RightPaneState::process_queued_output`].
+const TERMINAL_OUTPUT_AT_ONCE: usize = 2048;
 
 const DEFAULT_TERMINAL_ROWS: u16 = 24;
 const DEFAULT_TERMINAL_COLS: u16 = 80;
@@ -134,6 +146,27 @@ impl SideChatPanelState {
     }
 }
 
+/// One row of the diff, which fits into the width it was made for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffRow {
+    Finding {
+        severity: ReviewSeverity,
+        text: String,
+    },
+    FileHeader(String),
+    HunkHeader {
+        hunk_id: String,
+        header: String,
+    },
+    Line {
+        kind: DiffLineKind,
+        text: String,
+    },
+}
+
+/// Rows of the last width, until what they show changes.
+type CachedRows<T> = Option<(usize, Arc<Vec<T>>)>;
+
 /// Pure state for the Diffs & Worktrees tab with inline cross-review findings.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DiffPanelState {
@@ -143,11 +176,18 @@ pub struct DiffPanelState {
     pub accepted_hunks: HashSet<String>,
     pub review: Option<CrossReviewSummary>,
     pub last_merge_report: Option<String>,
+    /// Hunks that were merged, for each worktree. A diff still contains them, because it
+    /// always starts at the commit that the worktree was made from.
+    merged_hunks: HashMap<String, HashSet<String>>,
+    /// The connection ended, so the diff can be out of date and no requested one arrives.
+    outdated: bool,
+    rows: CachedRows<DiffRow>,
 }
 
 impl DiffPanelState {
-    /// Clears all diff and review state (used on session switch).
+    /// Clears all diff and review state (used on session switch), but remembers merged hunks.
     pub fn reset(&mut self) {
+        self.rows = None;
         self.worktree_id = None;
         self.requested_worktree_id = None;
         self.files.clear();
@@ -159,6 +199,7 @@ impl DiffPanelState {
     /// Records the worktree the user is requesting a diff for so late responses
     /// for a previously viewed worktree are ignored.
     pub fn expect_worktree(&mut self, worktree_id: Option<String>) {
+        self.rows = None;
         if self.worktree_id != worktree_id {
             self.worktree_id = None;
             self.files.clear();
@@ -166,15 +207,24 @@ impl DiffPanelState {
             self.review = None;
         }
         self.requested_worktree_id = worktree_id;
+        self.outdated = false;
+    }
+
+    /// Makes the shown diff count as not loaded, but keeps the selection for the next one.
+    pub fn mark_outdated(&mut self) {
+        self.requested_worktree_id = None;
+        self.outdated = true;
     }
 
     /// Whether a diff of `worktree_id` was requested or is shown.
     #[must_use]
     pub fn awaits(&self, worktree_id: &str) -> bool {
-        self.requested_worktree_id
-            .as_deref()
-            .or(self.worktree_id.as_deref())
-            == Some(worktree_id)
+        !self.outdated
+            && self
+                .requested_worktree_id
+                .as_deref()
+                .or(self.worktree_id.as_deref())
+                == Some(worktree_id)
     }
 
     /// Applies a `DiffUpdated` event.
@@ -189,6 +239,7 @@ impl DiffPanelState {
             return;
         }
         self.requested_worktree_id = None;
+        self.rows = None;
 
         if self
             .review
@@ -199,10 +250,12 @@ impl DiffPanelState {
         }
 
         let is_refresh = self.worktree_id.as_deref() == Some(worktree_id.as_str());
+        let merged = self.merged_hunks.get(&worktree_id);
         self.accepted_hunks = files
             .iter()
             .flat_map(|f| f.hunks.iter().map(|h| h.id.clone()))
             .filter(|id| !is_refresh || self.accepted_hunks.contains(id))
+            .filter(|id| merged.is_none_or(|merged| !merged.contains(id)))
             .collect();
         self.worktree_id = Some(worktree_id);
         self.files = files;
@@ -216,16 +269,25 @@ impl DiffPanelState {
             && self.requested_worktree_id.as_deref() == Some(review.worktree_id.as_str());
         if matches_active || matches_expected {
             self.review = Some(review);
+            self.rows = None;
         }
     }
 
-    /// Records a completed hunk merge report for the active worktree.
+    /// Records a completed merge of `hunk_ids`, which cannot be selected again.
     pub fn record_merged(
         &mut self,
         worktree_id: &str,
+        hunk_ids: Vec<String>,
         applied_files: &[String],
         applied_hunks: usize,
     ) {
+        for id in &hunk_ids {
+            self.accepted_hunks.remove(id);
+        }
+        self.merged_hunks
+            .entry(worktree_id.to_string())
+            .or_default()
+            .extend(hunk_ids);
         if self.worktree_id.as_deref() == Some(worktree_id) {
             self.last_merge_report = Some(format!(
                 "Merged {applied_hunks} hunk(s) across {} file(s)",
@@ -234,9 +296,117 @@ impl DiffPanelState {
         }
     }
 
+    /// Returns `true` if `hunk_id` of the shown worktree was merged before.
+    #[must_use]
+    pub fn is_hunk_merged(&self, hunk_id: &str) -> bool {
+        self.worktree_id
+            .as_ref()
+            .and_then(|id| self.merged_hunks.get(id))
+            .is_some_and(|merged| merged.contains(hunk_id))
+    }
+
+    /// The diff with its review findings, in rows of at most `cols` columns.
+    pub fn rows(&mut self, cols: usize) -> Arc<Vec<DiffRow>> {
+        if let Some((shown, rows)) = &self.rows
+            && *shown == cols
+        {
+            return Arc::clone(rows);
+        }
+        let rows = Arc::new(self.build_rows(cols));
+        self.rows = Some((cols, Arc::clone(&rows)));
+        rows
+    }
+
+    fn build_rows(&self, cols: usize) -> Vec<DiffRow> {
+        fn push_finding(
+            rows: &mut Vec<DiffRow>,
+            finding: &ReviewFinding,
+            place: &str,
+            cols: usize,
+        ) {
+            let tag = match finding.severity {
+                ReviewSeverity::Critical => "CRITICAL",
+                ReviewSeverity::Warning => "WARN",
+                ReviewSeverity::Info => "INFO",
+            };
+            let text = format!(
+                "[{tag}] {}{}",
+                sanitize_single_line(place),
+                sanitize_single_line(&finding.comment)
+            );
+            rows.extend(
+                wrap_columns(&text, cols)
+                    .into_iter()
+                    .map(|text| DiffRow::Finding {
+                        severity: finding.severity,
+                        text,
+                    }),
+            );
+        }
+
+        let mut rows = Vec::new();
+        for finding in self.findings_for_unknown_files() {
+            push_finding(&mut rows, finding, &format!("{}: ", finding.file), cols);
+        }
+        for file in &self.files {
+            let status = match file.status {
+                FileDiffStatus::Added => "A",
+                FileDiffStatus::Modified => "M",
+                FileDiffStatus::Deleted => "D",
+            };
+            let header = format!("[{status}] {}", reveal_hidden_characters(&file.path));
+            rows.extend(
+                wrap_columns(&header, cols)
+                    .into_iter()
+                    .map(DiffRow::FileHeader),
+            );
+            for finding in self.findings_for_file(&file.path) {
+                push_finding(&mut rows, finding, "", cols);
+            }
+            for hunk in &file.hunks {
+                rows.push(DiffRow::HunkHeader {
+                    hunk_id: hunk.id.clone(),
+                    header: format!(
+                        "@@ -{},{} +{},{} @@",
+                        hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
+                    ),
+                });
+                let findings = self.findings_for_hunk(&file.path, hunk);
+                let mut new_line_no = hunk.new_start;
+                for line in &hunk.lines {
+                    let sign = match line.kind {
+                        DiffLineKind::Context => ' ',
+                        DiffLineKind::Add => '+',
+                        DiffLineKind::Remove => '-',
+                    };
+                    let text = reveal_hidden_characters(&line.content);
+                    let parts = wrap_columns(&text, cols.saturating_sub(1));
+                    rows.extend(parts.into_iter().enumerate().map(|(idx, part)| {
+                        let sign = if idx == 0 { sign } else { '…' };
+                        DiffRow::Line {
+                            kind: line.kind,
+                            text: format!("{sign}{part}"),
+                        }
+                    }));
+                    if line.kind != DiffLineKind::Remove {
+                        for finding in findings
+                            .iter()
+                            .filter(|f| f.line.map(|n| n as usize) == Some(new_line_no))
+                        {
+                            let place = format!("L{new_line_no}: ");
+                            push_finding(&mut rows, finding, &place, cols);
+                        }
+                        new_line_no += 1;
+                    }
+                }
+            }
+        }
+        rows
+    }
+
     /// Toggles accept/reject for `hunk_id` if it belongs to the current diff.
     pub fn toggle_hunk(&mut self, hunk_id: &str) {
-        if !self.has_hunk(hunk_id) {
+        if !self.has_hunk(hunk_id) || self.is_hunk_merged(hunk_id) {
             return;
         }
         if !self.accepted_hunks.remove(hunk_id) {
@@ -246,7 +416,7 @@ impl DiffPanelState {
 
     /// Explicitly sets whether `hunk_id` is accepted.
     pub fn set_hunk_accepted(&mut self, hunk_id: &str, accepted: bool) {
-        if !self.has_hunk(hunk_id) {
+        if !self.has_hunk(hunk_id) || self.is_hunk_merged(hunk_id) {
             return;
         }
         if accepted {
@@ -389,6 +559,15 @@ fn hunk_new_line_numbers(hunk: &DiffHunk) -> HashSet<usize> {
     lines
 }
 
+/// One row of the open file, which fits into the width it was made for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRow {
+    pub line: usize,
+    /// Whether the row continues the line of the row above.
+    pub continued: bool,
+    pub text: String,
+}
+
 /// Pure state for the Files viewer tab with line-range `@` mention formatting.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FileViewerState {
@@ -402,6 +581,7 @@ pub struct FileViewerState {
     pub truncated: bool,
     pub content: String,
     pub selected_lines: Option<(usize, usize)>,
+    rows: CachedRows<FileRow>,
 }
 
 impl FileViewerState {
@@ -417,6 +597,73 @@ impl FileViewerState {
         self.truncated = false;
         self.content.clear();
         self.selected_lines = None;
+        self.rows = None;
+    }
+
+    /// Builds the command that reads one page of `path`, starting at `start_line`.
+    pub fn read_page(
+        &mut self,
+        session_id: &str,
+        path: String,
+        start_line: usize,
+    ) -> ClientCommand {
+        self.expect_file(path.clone());
+        let start_line = start_line.max(1);
+        ClientCommand::ReadWorkspaceFile {
+            session_id: session_id.to_string(),
+            path,
+            start_line: Some(start_line),
+            end_line: Some(start_line + FILE_PAGE_LINES - 1),
+        }
+    }
+
+    /// First and last shown line, or `None` for an empty file.
+    #[must_use]
+    pub fn shown_lines(&self) -> Option<(usize, usize)> {
+        let count = self.content.lines().count();
+        let start = self.start_line.max(1);
+        (count > 0).then(|| (start, start + count - 1))
+    }
+
+    /// First line of the page before the shown one.
+    #[must_use]
+    pub fn previous_page(&self) -> Option<usize> {
+        (self.start_line > 1).then(|| self.start_line.saturating_sub(FILE_PAGE_LINES).max(1))
+    }
+
+    /// First line of the page after the shown one.
+    #[must_use]
+    pub fn next_page(&self) -> Option<usize> {
+        let (_, end) = self.shown_lines()?;
+        (end < self.total_lines).then_some(end + 1)
+    }
+
+    /// Whether the directory has more entries than are listed.
+    #[must_use]
+    pub fn may_miss_entries(&self) -> bool {
+        self.entries.len() >= MAX_LISTED_ENTRIES
+    }
+
+    /// The shown lines, in rows of at most `cols` columns.
+    pub fn rows(&mut self, cols: usize) -> Arc<Vec<FileRow>> {
+        if let Some((shown, rows)) = &self.rows
+            && *shown == cols
+        {
+            return Arc::clone(rows);
+        }
+        let start = self.start_line.max(1);
+        let mut rows = Vec::new();
+        for (idx, line) in self.content.lines().enumerate() {
+            let parts = wrap_columns(&reveal_hidden_characters(line), cols);
+            rows.extend(parts.into_iter().enumerate().map(|(part, text)| FileRow {
+                line: start + idx,
+                continued: part > 0,
+                text,
+            }));
+        }
+        let rows = Arc::new(rows);
+        self.rows = Some((cols, Arc::clone(&rows)));
+        rows
     }
 
     /// Records the directory currently requested so late responses for earlier
@@ -463,6 +710,7 @@ impl FileViewerState {
         self.total_lines = total_lines;
         self.truncated = truncated;
         self.content = content;
+        self.rows = None;
         self.selected_lines = None;
         self.requested_file = None;
     }
@@ -567,9 +815,35 @@ pub struct LeftPaneState {
     pub tasks: Vec<TaskSummary>,
     pub subagents: Vec<SubagentSummary>,
     pub providers: Vec<ProviderHealthEntry>,
+    /// Shows only threads whose title or workspace contains this text.
+    pub thread_filter: String,
 }
 
 impl LeftPaneState {
+    /// Tasks that still need attention first, and then the newest.
+    #[must_use]
+    pub fn ordered_tasks(&self) -> Vec<&TaskSummary> {
+        let mut tasks: Vec<&TaskSummary> = self.tasks.iter().collect();
+        tasks.sort_by_key(|task| {
+            let rank = match task.status {
+                TaskStatus::Running => 0,
+                TaskStatus::Parked => 1,
+                TaskStatus::Queued => 2,
+                TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled => 3,
+            };
+            (rank, std::cmp::Reverse(task.created_at))
+        });
+        tasks
+    }
+
+    /// Running subagents first, and then the latest.
+    #[must_use]
+    pub fn ordered_subagents(&self) -> Vec<&SubagentSummary> {
+        let mut agents: Vec<&SubagentSummary> = self.subagents.iter().rev().collect();
+        agents.sort_by_key(|agent| !is_running(agent));
+        agents
+    }
+
     /// Replaces the background task queue list.
     pub fn set_tasks(&mut self, tasks: Vec<TaskSummary>) {
         self.tasks = tasks;
@@ -593,7 +867,8 @@ impl LeftPaneState {
         self.providers = providers;
     }
 
-    /// Groups `sessions` by workspace root in deterministic first-seen order.
+    /// Groups `sessions` that match [`Self::thread_filter`] by workspace root in deterministic
+    /// first-seen order.
     #[must_use]
     pub fn sessions_by_workspace<'a>(
         &self,
@@ -601,7 +876,11 @@ impl LeftPaneState {
     ) -> Vec<(String, Vec<&'a SessionSummary>)> {
         let mut groups: Vec<(String, Vec<&'a SessionSummary>)> = Vec::new();
         let mut index_by_key: HashMap<String, usize> = HashMap::new();
-        for session in sessions {
+        let filter = self.thread_filter.trim().to_lowercase();
+        for session in sessions.iter().filter(|session| {
+            session.title.to_lowercase().contains(&filter)
+                || session.workspace_root.to_lowercase().contains(&filter)
+        }) {
             let key = normalize_workspace_key(&session.workspace_root);
             if let Some(&idx) = index_by_key.get(&key) {
                 groups[idx].1.push(session);
@@ -621,6 +900,12 @@ impl LeftPaneState {
             task_id: task_id.to_string(),
         }
     }
+}
+
+/// Whether a subagent is still at work.
+#[must_use]
+pub fn is_running(agent: &SubagentSummary) -> bool {
+    agent.status == "running"
 }
 
 fn normalize_workspace_key(path: &str) -> String {
@@ -685,6 +970,23 @@ impl RightPaneState {
         entry
     }
 
+    /// Forgets all terminals, which can have changed while there was no connection.
+    pub fn forget_terminals(&mut self) {
+        self.terminals.clear();
+        self.terminal_positions.clear();
+    }
+
+    /// Shows up to `max_bytes` of the output that is still waiting. Returns `true` if some is
+    /// left.
+    pub fn process_queued_output(&mut self, max_bytes: usize) -> bool {
+        let mut left = false;
+        // Every terminal gets its share, so none waits for the output of another.
+        for screen in self.terminals.values_mut() {
+            left |= screen.process_queued(max_bytes);
+        }
+        left
+    }
+
     /// Shows the recent output of a terminal that was started, opened again, or lost output.
     pub fn apply_terminal_started(
         &mut self,
@@ -693,12 +995,14 @@ impl RightPaneState {
         output_seq: u64,
         tail: &str,
     ) {
-        self.restart_screen(session_id, terminal_id, output_seq)
-            .process_bytes(tail.as_bytes());
+        let screen = self.restart_screen(session_id, terminal_id, output_seq);
+        screen.queue_bytes(tail.as_bytes());
+        screen.process_queued(TERMINAL_OUTPUT_AT_ONCE);
     }
 
     /// Feeds live `TerminalOutput` bytes into `session_id`'s terminal screen. Skips output
-    /// that the screen already shows, and output of earlier terminals.
+    /// that the screen already shows, and output of earlier terminals. Also skips terminals
+    /// that were never opened here: opening one then loads its earlier output too.
     pub fn apply_terminal_output(
         &mut self,
         session_id: &str,
@@ -706,6 +1010,9 @@ impl RightPaneState {
         output_seq: u64,
         data: &str,
     ) {
+        if !self.terminals.contains_key(session_id) {
+            return;
+        }
         match self.terminal_positions.get_mut(session_id) {
             Some(shown) if terminal_id < shown.terminal_id => return,
             Some(shown) if terminal_id == shown.terminal_id => {
@@ -719,20 +1026,23 @@ impl RightPaneState {
                 self.restart_screen(session_id, terminal_id, output_seq);
             }
         }
-        self.terminals
-            .entry(session_id.to_string())
-            .or_insert_with(|| TerminalScreen::new(DEFAULT_TERMINAL_ROWS, DEFAULT_TERMINAL_COLS))
-            .process_bytes(data.as_bytes());
+        if let Some(screen) = self.terminals.get_mut(session_id) {
+            screen.queue_bytes(data.as_bytes());
+            screen.process_queued(TERMINAL_OUTPUT_AT_ONCE);
+        }
     }
 
     /// Marks `session_id`'s terminal screen as exited with `exit_code`, unless it shows a
-    /// newer terminal.
+    /// newer terminal or none was opened here.
     pub fn apply_terminal_exit(
         &mut self,
         session_id: &str,
         terminal_id: u64,
         exit_code: Option<i32>,
     ) {
+        if !self.terminals.contains_key(session_id) {
+            return;
+        }
         let shown = self.terminal_positions.get(session_id);
         if shown.is_some_and(|shown| terminal_id < shown.terminal_id) {
             return;

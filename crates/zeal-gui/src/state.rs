@@ -1,15 +1,16 @@
 //! Headless-testable UI state reducer for `zeal-gui`.
 
+use crate::actions::{InputFocus, KeyTarget, PendingConfirmation};
 use crate::palette::CommandPaletteState;
-use crate::right_pane::{LeftPaneState, RightPaneState};
+use crate::right_pane::{LeftPaneState, RightPaneState, RightPaneTab};
 use crate::terminal_model::TerminalScreen;
 use crate::theme::{SurfaceStyle, ThemeMode};
 use std::collections::VecDeque;
 use std::time::Instant;
 use zeal_protocol::{
-    AutonomyMode, BackendKind, CheckoutMode, EventEnvelope, MentionSuggestion, PermissionDecision,
-    ProjectConfigFile, ServerEvent, SessionSearchMatch, SessionSummary, WorkspaceTrustState,
-    WorktreeStatus,
+    AutonomyMode, BackendKind, CheckoutMode, ClientCommand, EventEnvelope, MentionSuggestion,
+    MentionSuggestionKind, PermissionDecision, ProjectConfigFile, ServerEvent, SessionSearchMatch,
+    SessionSummary, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
 };
 
 /// Default context window budget assumed by the composer gauge ring before
@@ -354,6 +355,12 @@ pub struct GuiState {
     pub right_pane: RightPaneState,
     pub left_pane_open: bool,
     pub right_pane_open: bool,
+    pub saved_panes_before_focus: Option<(bool, bool)>,
+    pub input_focus: InputFocus,
+    pub side_chat_input: String,
+    pub pending_confirmation: Option<PendingConfirmation>,
+    /// Confirmed action whose result is not known yet.
+    pub in_flight: Option<PendingConfirmation>,
     pub theme_mode: ThemeMode,
     pub surface_style: SurfaceStyle,
     pub last_seq: u64,
@@ -402,6 +409,11 @@ impl GuiState {
             right_pane: RightPaneState::default(),
             left_pane_open: false,
             right_pane_open: false,
+            saved_panes_before_focus: None,
+            input_focus: InputFocus::Composer,
+            side_chat_input: String::new(),
+            pending_confirmation: None,
+            in_flight: None,
             theme_mode: ThemeMode::Dark,
             surface_style: SurfaceStyle::Solid,
             last_seq: 0,
@@ -424,6 +436,7 @@ impl GuiState {
             self.back_stack.push(current);
         }
         self.forward_stack.clear();
+        self.leave_session();
         self.awaiting_session_create = true;
         self.session_title = "New chat".to_string();
         self.blocks.clear();
@@ -447,6 +460,7 @@ impl GuiState {
 
     /// Switches the active session and records history for `←` / `→` buttons.
     pub fn select_session(&mut self, session_id: String) {
+        self.focus_composer();
         if self.active_session_id.as_deref() == Some(session_id.as_str()) {
             return;
         }
@@ -477,7 +491,62 @@ impl GuiState {
         Some(next)
     }
 
+    /// Keys must not reach the terminal or side chat of the next session, which gets no
+    /// result of an action in this one either.
+    fn leave_session(&mut self) {
+        self.focus_composer();
+        self.pending_confirmation = None;
+        self.in_flight = None;
+    }
+
+    /// Sends keys to the composer.
+    pub fn focus_composer(&mut self) {
+        self.input_focus = InputFocus::Composer;
+        self.search_open = false;
+    }
+
+    /// Opens or closes the thread search, which takes the keys while it is open.
+    pub fn toggle_search(&mut self) {
+        if self.search_open {
+            self.focus_composer();
+        } else {
+            self.search_open = true;
+            self.input_focus = InputFocus::Search;
+        }
+    }
+
+    /// Where the next key goes. A focused input that is not visible gets none.
+    #[must_use]
+    pub fn key_target(&self) -> KeyTarget {
+        let shows = |tab| self.right_pane_open && self.right_pane.active_tab == tab;
+        if self.pending_confirmation.is_some() {
+            return KeyTarget::Confirmation;
+        }
+        if self.palette.is_open() {
+            return KeyTarget::Palette;
+        }
+        match self.input_focus {
+            InputFocus::Terminal if shows(RightPaneTab::Terminal) => KeyTarget::Terminal,
+            InputFocus::SideChatInput if shows(RightPaneTab::SideChat) => KeyTarget::SideChat,
+            InputFocus::Search if self.search_open => KeyTarget::Search,
+            InputFocus::ThreadFilter if self.left_pane_open => KeyTarget::ThreadFilter,
+            _ => KeyTarget::Composer,
+        }
+    }
+
+    /// Records the end of the connection. No result arrives for anything that was sent.
+    pub fn disconnect(&mut self, reason: String) {
+        self.disconnected = Some(reason);
+        self.streaming = false;
+        self.thinking_started_at = None;
+        self.pending_confirmation = None;
+        self.in_flight = None;
+        self.worktree_pending = false;
+        self.mention_query_in_flight = None;
+    }
+
     fn reset_for_session(&mut self, session_id: String) {
+        self.leave_session();
         let prev_workspace = self.workspace_root.clone();
         if let Some(summary) = self
             .sessions
@@ -523,11 +592,88 @@ impl GuiState {
     /// Toggles the left sidebar pane state.
     pub fn toggle_left_pane(&mut self) {
         self.left_pane_open = !self.left_pane_open;
+        if self.left_pane_open {
+            self.saved_panes_before_focus = None;
+        }
     }
 
     /// Toggles the right inspector pane state.
     pub fn toggle_right_pane(&mut self) {
         self.right_pane_open = !self.right_pane_open;
+        if self.right_pane_open {
+            self.saved_panes_before_focus = None;
+        } else if self.input_focus == InputFocus::Terminal
+            || self.input_focus == InputFocus::SideChatInput
+        {
+            self.input_focus = InputFocus::Composer;
+        }
+    }
+
+    /// Returns `true` when both Left and Right panes are collapsed.
+    #[must_use]
+    pub const fn is_focus_mode(&self) -> bool {
+        !self.left_pane_open && !self.right_pane_open
+    }
+
+    /// Collapses both panes into Focus Mode (remembering which panes were open),
+    /// or restores the previously open panes when already in Focus Mode.
+    pub fn toggle_focus_mode(&mut self) {
+        if self.left_pane_open || self.right_pane_open {
+            self.saved_panes_before_focus = Some((self.left_pane_open, self.right_pane_open));
+            self.left_pane_open = false;
+            self.right_pane_open = false;
+            if self.input_focus == InputFocus::Terminal
+                || self.input_focus == InputFocus::SideChatInput
+            {
+                self.input_focus = InputFocus::Composer;
+            }
+        } else {
+            let (left, right) = self.saved_panes_before_focus.take().unwrap_or((true, true));
+            if !left && !right {
+                self.left_pane_open = true;
+            } else {
+                self.left_pane_open = left;
+                self.right_pane_open = right;
+            }
+        }
+    }
+
+    /// Opens an in-window confirmation prompt unless a mutating action is already in flight.
+    pub fn request_confirmation(&mut self, confirmation: PendingConfirmation) {
+        if !self.action_in_flight() {
+            self.pending_confirmation = Some(confirmation);
+        }
+    }
+
+    /// Dismisses any open in-window confirmation prompt.
+    pub fn cancel_confirmation(&mut self) {
+        self.pending_confirmation = None;
+    }
+
+    /// Whether the result of a confirmed action is still to come.
+    #[must_use]
+    pub const fn action_in_flight(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    /// Confirms the pending action, and returns its commands. An action that changes files
+    /// blocks others until its result arrives, so it cannot be triggered twice.
+    pub fn confirm_pending_action(&mut self) -> Vec<ClientCommand> {
+        if self.action_in_flight() {
+            return Vec::new();
+        }
+        let Some(confirmed) = self.pending_confirmation.take() else {
+            return Vec::new();
+        };
+        if confirmed.reports_completion() {
+            self.in_flight = Some(confirmed.clone());
+        }
+        if let PendingConfirmation::CloseTerminal { session_id } = &confirmed
+            && let Some(screen) = self.right_pane.terminal_for_session_mut(session_id)
+        {
+            screen.set_exited(None);
+        }
+        confirmed.into_commands()
     }
 
     /// Returns the embedded terminal screen for the active session, if any.
@@ -628,7 +774,12 @@ impl GuiState {
                     self.thinking_started_at = None;
                     self.pending_approvals.clear();
                     self.context_gauge = ContextGauge::default();
-                    self.right_pane.reset_session_views();
+                    if matches_active {
+                        // A replay. Only the side chat comes again with it.
+                        self.right_pane.side_chat.clear();
+                    } else {
+                        self.right_pane.reset_session_views();
+                    }
                     self.last_seq = envelope.seq;
                     if !title.is_empty() {
                         self.session_title = title;
@@ -841,12 +992,14 @@ impl GuiState {
                 self.auto_fold_trailing_tool_groups();
             }
             ServerEvent::Error { message } => {
+                self.in_flight = None;
                 self.streaming = false;
                 self.thinking_started_at = None;
                 self.finish_streaming_assistant();
                 self.blocks.push(ChatBlock::SystemNotice(message));
             }
             ServerEvent::CommandRejected { reason } => {
+                self.in_flight = None;
                 self.worktree_pending = false;
                 self.status_message = Some(format!("Rejected: {reason}"));
             }
@@ -868,6 +1021,14 @@ impl GuiState {
                 }
             }
             ServerEvent::WorktreeStatusChanged { worktree } => {
+                if matches!(&self.in_flight, Some(PendingConfirmation::DiscardWorktree { worktree_id }) if *worktree_id == worktree.id)
+                {
+                    self.in_flight = None;
+                }
+                // The event does not say who asked, and the user can have left that session.
+                if self.active_session_id.as_deref() != Some(worktree.session_id.as_str()) {
+                    return;
+                }
                 self.worktree_pending = false;
                 if worktree.status == WorktreeStatus::Active {
                     self.active_worktree_id = Some(worktree.id);
@@ -881,11 +1042,21 @@ impl GuiState {
                 }
             }
             ServerEvent::WorktreeList { worktrees } => {
-                self.worktree_pending = false;
+                let active = self.active_session_id.as_deref();
+                let of_session = |w: &WorktreeSummary| active == Some(w.session_id.as_str());
+                // The list of a session that was left. The one of this session follows.
+                if !worktrees.is_empty() && !worktrees.iter().any(of_session) {
+                    return;
+                }
                 self.active_worktree_id = worktrees
-                    .into_iter()
-                    .find(|w| w.status == WorktreeStatus::Active)
-                    .map(|w| w.id);
+                    .iter()
+                    .find(|w| of_session(w) && w.status == WorktreeStatus::Active)
+                    .map(|w| w.id.clone());
+                self.worktree_pending = false;
+                let shown = &self.right_pane.diffs.worktree_id;
+                if shown.is_some() && *shown != self.active_worktree_id {
+                    self.right_pane.diffs.reset();
+                }
             }
             ServerEvent::HandoffCreated {
                 from_backend,
@@ -907,6 +1078,14 @@ impl GuiState {
                 }
             }
             ServerEvent::MentionSuggestions { query, items } => {
+                if self.palette.is_open() && self.palette.query() == query {
+                    self.palette.set_files(
+                        items
+                            .iter()
+                            .filter(|item| item.kind == MentionSuggestionKind::File)
+                            .map(|item| item.label.clone()),
+                    );
+                }
                 if self.active_mention_prefix() == Some(query.as_str()) {
                     self.mention_suggestions = items;
                     self.mention_selected = 0;
@@ -958,6 +1137,12 @@ impl GuiState {
                 skipped,
                 ..
             } => {
+                if matches!(
+                    self.in_flight,
+                    Some(PendingConfirmation::RewindCheckpoint { .. })
+                ) {
+                    self.in_flight = None;
+                }
                 self.right_pane.checkpoints.record_restored(
                     &checkpoint_id,
                     restored_files,
@@ -1042,10 +1227,18 @@ impl GuiState {
                 worktree_id,
                 applied_files,
                 applied_hunks,
+                applied_hunk_ids,
             } => {
-                self.right_pane
-                    .diffs
-                    .record_merged(&worktree_id, &applied_files, applied_hunks);
+                if matches!(&self.in_flight, Some(PendingConfirmation::MergeWorktreeHunks { worktree_id: merged, .. }) if *merged == worktree_id)
+                {
+                    self.in_flight = None;
+                }
+                self.right_pane.diffs.record_merged(
+                    &worktree_id,
+                    applied_hunk_ids,
+                    &applied_files,
+                    applied_hunks,
+                );
                 self.status_message = Some(format!(
                     "Merged {applied_hunks} hunk(s) across {} file(s)",
                     applied_files.len()

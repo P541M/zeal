@@ -1,10 +1,11 @@
 //! MCP servers and plugins as tools of the native agent and as targets of mentions.
 
-use crate::config::ZealConfig;
+use crate::config::{SandboxSettings, ZealConfig};
 use crate::permissions::{
     BrokerVerdict, MAX_TOOL_NAME_LEN, PermissionBroker, ToolActionKind, ToolPermissionRequest,
     hashed_tool_name, provider_safe_name,
 };
+use crate::sandbox::{build_mcp_sandbox_policy, prepare_mcp_server_dir};
 use crate::trust::WorkspaceTrust;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -43,6 +44,8 @@ pub struct Extensions {
     /// Working directory of global and plugin servers: `npx` in the workspace would run
     /// programs from the repository.
     server_dir: PathBuf,
+    state_dir: PathBuf,
+    sandbox: SandboxSettings,
     turn_wait: Duration,
     /// Problems already reported, by workspace, as server and kind of problem.
     reported: Mutex<HashMap<String, HashSet<(String, Problem)>>>,
@@ -80,16 +83,15 @@ impl Extensions {
         hooks: ManagerHooks,
         limits: Limits,
     ) -> Self {
-        let server_dir = state_dir.join("mcp");
-        if let Err(err) = std::fs::create_dir_all(&server_dir) {
-            tracing::warn!(error = %err, "failed to create the working directory of MCP servers");
-        }
+        let server_dir = prepare_mcp_server_dir(state_dir);
         let turn_wait = TURN_WAIT.min(limits.start_timeout);
         Self {
             catalog,
             manager: McpManager::new(hooks, value_resolver(secrets), limits),
             servers: config.mcp.servers.clone(),
             server_dir,
+            state_dir: state_dir.to_path_buf(),
+            sandbox: config.sandbox.clone(),
             turn_wait,
             reported: Mutex::new(HashMap::new()),
         }
@@ -120,15 +122,21 @@ impl Extensions {
             .chain(plugins)
             .chain(project)
             .filter(|(name, _, _)| !trust.policy.mcp.disabled.contains(name))
-            .map(|(name, config, origin)| ServerSpec {
-                name,
-                config: config.clone(),
-                cwd: match origin {
-                    Origin::Project => root.clone(),
-                    Origin::Global | Origin::Plugin => self.server_dir.clone(),
-                },
-                origin,
-                workspace_root: root.clone(),
+            .map(|(name, config, origin)| {
+                let sandbox_policy = (!config.command.is_empty()).then(|| {
+                    build_mcp_sandbox_policy(&self.sandbox, &root, &self.state_dir, &name, origin)
+                });
+                ServerSpec {
+                    name,
+                    config: config.clone(),
+                    cwd: match origin {
+                        Origin::Project => root.clone(),
+                        Origin::Global | Origin::Plugin => self.server_dir.clone(),
+                    },
+                    origin,
+                    workspace_root: root.clone(),
+                    sandbox_policy,
+                }
             })
             .collect()
     }

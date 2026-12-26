@@ -1,5 +1,7 @@
+#[path = "../../zeal-workspace/tests/support/git.rs"]
+mod git;
+
 use rusqlite::Connection;
-use std::process::Command;
 use std::sync::Arc;
 use tempfile::TempDir;
 use zeal_core::{BackendRegistry, CommandOutcome, CoreEngine, EventStore, ZealConfig};
@@ -248,16 +250,7 @@ async fn get_workspace_info_returns_hostname_and_git_branch() {
     let repo_dir = TempDir::new().expect("repo dir");
     let (engine, _store) = echo_engine(&state_dir);
 
-    let init = Command::new("git")
-        .args(["init", "-b", "feature-gui"])
-        .current_dir(repo_dir.path())
-        .output()
-        .expect("git init");
-    assert!(
-        init.status.success(),
-        "git init failed: {}",
-        String::from_utf8_lossy(&init.stderr)
-    );
+    git::run_git(repo_dir.path(), &["init", "-b", "feature-gui"]);
 
     let repo_res = engine
         .handle_command(

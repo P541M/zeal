@@ -13,8 +13,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use zeal_agents::ChildPidCallback;
-use zeal_agents::process::{ManagedChild, apply_scrubbed_env};
 use zeal_protocol::HookStage;
+use zeal_sandbox::{SandboxPolicy, SandboxRunner};
 
 const MAX_HOOKS_PER_STAGE: usize = 16;
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
@@ -215,9 +215,22 @@ pub struct HookOutcome {
 ///
 /// The event is written to stdin as one JSON object. The program is started
 /// directly, never through a shell, without `ZEAL_*` variables.
+///
+/// Hooks are the user's own programs and run without a sandbox; see [`run_hook_in`].
 pub async fn run_hook(
     hook: &Hook,
     context: HookContext<'_>,
+    on_spawn: Option<&ChildPidCallback>,
+    cancel: &CancellationToken,
+) -> HookOutcome {
+    run_hook_in(hook, context, &SandboxPolicy::off(), on_spawn, cancel).await
+}
+
+/// Like [`run_hook`], within the limits of `sandbox`.
+pub(crate) async fn run_hook_in(
+    hook: &Hook,
+    context: HookContext<'_>,
+    sandbox: &SandboxPolicy,
     on_spawn: Option<&ChildPidCallback>,
     cancel: &CancellationToken,
 ) -> HookOutcome {
@@ -234,17 +247,17 @@ pub async fn run_hook(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    apply_scrubbed_env(&mut cmd);
     #[cfg(windows)]
     {
         // The daemon has no console, so every console program would open a window.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = match ManagedChild::spawn(&mut cmd) {
-        Ok(child) => child,
-        Err(err) => return failed(format!("could not start '{program}': {err}")),
-    };
+    let mut child =
+        match SandboxRunner::spawn_with_env_os(&mut cmd, std::env::vars_os().collect(), sandbox) {
+            Ok(child) => child,
+            Err(err) => return failed(format!("could not start '{program}': {err}")),
+        };
     // Registered before the hook receives any input (D18).
     if let (Some(on_spawn), Some(pid)) = (on_spawn, child.id()) {
         on_spawn(pid);
@@ -416,6 +429,59 @@ fn resolve_program(program: &str, workspace_root: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_hook_in_a_sandbox_gets_its_limits() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let temp = dir.path().join("private-temp");
+        let policy = SandboxPolicy::for_workspace(
+            zeal_protocol::SandboxMode::WorkspaceWrite,
+            dir.path().to_path_buf(),
+            temp,
+        );
+        let command = if cfg!(windows) {
+            vec!["cmd", "/C", "echo %TEMP%"]
+        } else {
+            vec!["sh", "-c", "echo $TMPDIR"]
+        };
+        let mut hook = Hook {
+            stage: HookStage::OnStop,
+            source: HookSource::Project,
+            name: "gate".to_string(),
+            command: command.into_iter().map(str::to_string).collect(),
+            tools: Vec::new(),
+            timeout: Duration::from_secs(30),
+            max_attempts: 1,
+        };
+        let context = HookContext {
+            session_id: "s1",
+            workspace_root: dir.path(),
+            tool: None,
+        };
+        let cancel = CancellationToken::new();
+        let outcome = run_hook_in(&hook, context, &policy, None, &cancel).await;
+        assert!(outcome.ok, "{}", outcome.detail);
+        assert!(
+            outcome.detail.contains("private-temp"),
+            "{}",
+            outcome.detail
+        );
+
+        // A sandbox that cannot be set up stops the program from starting.
+        let marker = dir.path().join("started");
+        hook.command = if cfg!(windows) {
+            vec!["cmd".into(), "/C".into(), "mkdir started".into()]
+        } else {
+            vec!["mkdir".into(), "started".into()]
+        };
+        let missing = SandboxPolicy {
+            workspace_root: dir.path().join("missing"),
+            ..policy
+        };
+        let outcome = run_hook_in(&hook, context, &missing, None, &cancel).await;
+        assert!(!outcome.ok);
+        assert!(!marker.exists());
+    }
 
     #[test]
     fn output_tail_redacts_secrets_crossing_chunk_and_cut_boundaries() {

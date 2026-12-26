@@ -52,6 +52,36 @@ fn create_list_edit_and_remove_worktree_isolated_from_primary() {
 }
 
 #[test]
+fn create_refuses_a_worktree_directory_that_is_a_link() {
+    for linked in [".zeal", ".zeal/worktrees"] {
+        let dir = TempDir::new().expect("tempdir");
+        let outside = TempDir::new().expect("outside");
+        init_repo_with_commit(dir.path());
+        let link = dir.path().join(linked);
+        std::fs::create_dir_all(link.parent().expect("parent")).expect("mkdir");
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link.components().collect::<std::path::PathBuf>())
+            .arg(outside.path())
+            .output()
+            .is_ok_and(|out| out.status.success());
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(outside.path(), &link).is_ok();
+        assert!(made, "failed to create a link");
+
+        let git = find_git(None, dir.path()).expect("find git");
+        let mgr = WorktreeManager::new(git, dir.path().to_path_buf()).expect("manager");
+        assert!(matches!(
+            mgr.create("sess1", "wt-1"),
+            Err(WorkspaceError::Unsupported(_))
+        ));
+        let created = std::fs::read_dir(outside.path()).expect("read").count();
+        assert_eq!(created, 0);
+    }
+}
+
+#[test]
 fn create_rejects_invalid_id_traversal() {
     let dir = TempDir::new().expect("tempdir");
     init_repo_with_commit(dir.path());

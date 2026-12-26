@@ -18,7 +18,6 @@ pub enum PaletteAction {
     SwitchBackendHandoff,
     SetAutonomyMode(AutonomyMode),
     CompactSession,
-    OpenSettings,
     OpenFile(String),
 }
 
@@ -108,11 +107,35 @@ impl CommandPaletteState {
         self.selected_index
     }
 
-    /// Updates the filter query, recomputes ranked matches, and clamps
-    /// `selected_index` safely within bounds.
+    /// Updates the filter query, recomputes ranked matches, and selects the best one.
     pub fn set_query(&mut self, q: String) {
         self.query = q;
+        self.selected_index = 0;
         self.recompute_filtered();
+    }
+
+    /// Replaces the workspace files among the items with the ones found for the query, and
+    /// highlights the best match, unless the user chose another item.
+    pub fn set_files(&mut self, files: impl IntoIterator<Item = String>) {
+        let selected = self
+            .filtered_indices
+            .get(self.selected_index)
+            .filter(|_| self.selected_index > 0)
+            .and_then(|&idx| self.items.get(idx))
+            .map(|indexed| indexed.item.action.clone());
+        self.items
+            .retain(|indexed| !matches!(indexed.item.action, PaletteAction::OpenFile(_)));
+        self.items.extend(
+            files
+                .into_iter()
+                .map(|path| IndexedItem::new(file_item(path))),
+        );
+        self.recompute_filtered();
+        self.selected_index = self
+            .filtered_items()
+            .iter()
+            .position(|item| Some(&item.action) == selected.as_ref())
+            .unwrap_or(0);
     }
 
     /// Returns the currently matching palette items ordered by relevance score.
@@ -345,6 +368,15 @@ fn score_subsequence_unicode(needle: &[char], haystack: &str) -> Option<i64> {
     }
 }
 
+fn file_item(path: String) -> PaletteItem {
+    PaletteItem {
+        label: path.clone(),
+        category: "File".to_string(),
+        shortcut: None,
+        action: PaletteAction::OpenFile(path),
+    }
+}
+
 /// Builds the default static Command Palette items plus live sessions and
 /// workspace file entries.
 #[must_use]
@@ -441,12 +473,6 @@ pub fn build_palette_items(sessions: &[SessionSummary], files: &[String]) -> Vec
             shortcut: None,
             action: PaletteAction::CompactSession,
         },
-        PaletteItem {
-            label: "Open Settings".to_string(),
-            category: "App".to_string(),
-            shortcut: None,
-            action: PaletteAction::OpenSettings,
-        },
     ]);
 
     for session in sessions {
@@ -458,14 +484,7 @@ pub fn build_palette_items(sessions: &[SessionSummary], files: &[String]) -> Vec
         });
     }
 
-    for path in files {
-        items.push(PaletteItem {
-            label: path.clone(),
-            category: "File".to_string(),
-            shortcut: None,
-            action: PaletteAction::OpenFile(path.clone()),
-        });
-    }
+    items.extend(files.iter().cloned().map(file_item));
 
     items
 }
@@ -540,6 +559,22 @@ mod tests {
     }
 
     #[test]
+    fn found_files_take_the_highlight_only_until_the_user_moves_it() {
+        let mut palette = CommandPaletteState::new();
+        palette.open(sample_items());
+        palette.set_query("open".to_string());
+        assert!(palette.filtered_items().len() > 1);
+        palette.set_files(["open".to_string()]);
+        assert_eq!(palette.selected_index(), 0);
+        assert_eq!(palette.filtered_items()[0].label, "open");
+
+        palette.move_down();
+        let chosen = palette.filtered_items()[1].action.clone();
+        palette.set_files(["open".to_string(), "open2".to_string()]);
+        assert_eq!(palette.confirm(), Some(chosen));
+    }
+
+    #[test]
     fn palette_matches_case_insensitively_and_handles_non_ascii_text() {
         let mut palette = CommandPaletteState::new();
         palette.open(vec![
@@ -598,12 +633,35 @@ mod tests {
         palette.set_query("open".to_string());
         let count = palette.filtered_items().len();
         assert_eq!(count, 2);
-        assert!(palette.selected_index() < count);
+        assert_eq!(palette.selected_index(), 0, "the best match is selected");
 
         for _ in 0..20 {
             palette.move_up();
         }
         assert_eq!(palette.selected_index(), 0);
+    }
+
+    #[test]
+    fn found_files_replace_earlier_ones_and_keep_the_selection() {
+        let mut palette = CommandPaletteState::new();
+        palette.open(sample_items());
+        palette.set_query("open".to_string());
+        palette.move_down();
+        let selected = palette.filtered_items()[1].clone();
+        palette.set_files(["src/open_files.rs".to_string()]);
+        let items = palette.filtered_items();
+        assert!(items.iter().any(|item| item.label == "src/open_files.rs"));
+        assert_eq!(items[palette.selected_index()], &selected);
+
+        palette.set_query(String::new());
+        palette.set_files(["b.rs".to_string()]);
+        let files: Vec<&str> = palette
+            .filtered_items()
+            .iter()
+            .filter(|item| item.category == "File")
+            .map(|item| item.label.as_str())
+            .collect();
+        assert_eq!(files, ["b.rs"]);
     }
 
     #[test]

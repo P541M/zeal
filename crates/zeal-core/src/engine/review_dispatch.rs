@@ -12,6 +12,7 @@ use crate::review::{
     MAX_REVIEW_DIFF_BYTES, build_address_findings_prompt, build_review_prompt,
     parse_review_findings, render_unified_diff_for_review, select_reviewer_backend,
 };
+use crate::sandbox::build_review_sandbox_policy;
 use crate::store::{CrossReviewRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
 use sha2::{Digest, Sha256};
@@ -26,9 +27,8 @@ use zeal_agents::{
     BridgeEndpointConfig, ChildPidCallback, PermissionCallback,
 };
 use zeal_protocol::{
-    AutonomyMode, BackendKind, HookStage, ReviewSeverity, SandboxMode, ServerEvent, WorktreeStatus,
+    AutonomyMode, BackendKind, HookStage, ReviewSeverity, ServerEvent, WorktreeStatus,
 };
-use zeal_sandbox::SandboxPolicy;
 use zeal_workspace::{compute_worktree_diff, find_git};
 
 const CROSS_REVIEW_TIMEOUT: Duration = Duration::from_secs(300);
@@ -273,25 +273,13 @@ impl CoreEngine {
                 bearer_token: token.as_str().to_string(),
             });
 
-        let sandbox_mode = if zeal_sandbox::SandboxRunner::capabilities().fs_write_isolation {
-            SandboxMode::ReadOnly
-        } else {
-            SandboxMode::WorkspaceWrite
-        };
-        let sandbox_policy = SandboxPolicy {
-            mode: sandbox_mode,
-            workspace_root: wt_path.clone(),
-            temp_dir: self.state_dir.join("sandbox-tmp").join(&reviewer_agent_id),
-            extra_writable_roots: self.config.sandbox.extra_writable_roots.clone(),
-            denied_read_paths: vec![self.state_dir.clone()],
-            allow_network: self.config.sandbox.allow_network,
-            max_memory_bytes: self
-                .config
-                .sandbox
-                .max_memory_mb
-                .map(|mb| mb.saturating_mul(1024 * 1024)),
-            max_processes: self.config.sandbox.max_processes,
-        };
+        let sandbox_policy = build_review_sandbox_policy(
+            &self.config.sandbox,
+            chosen_kind,
+            &wt_path,
+            &self.state_dir,
+            &reviewer_agent_id,
+        );
 
         let protected_globs: Vec<String> = self
             .broker

@@ -41,6 +41,7 @@ fn stdio_spec(name: &str, command: Vec<String>, ws: &Path) -> ServerSpec {
         origin: Origin::Global,
         workspace_root: ws.to_path_buf(),
         cwd: ws.to_path_buf(),
+        sandbox_policy: None,
     }
 }
 

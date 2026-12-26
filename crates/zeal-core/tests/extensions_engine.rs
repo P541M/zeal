@@ -158,10 +158,16 @@ impl Setup {
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(ws.join(".zeal")).expect("ws");
         std::fs::create_dir_all(dir.path().join("config")).expect("config");
+        let mut config = ZealConfig::default();
+        // The servers write their logs there.
+        config
+            .sandbox
+            .extra_writable_roots
+            .push(dir.path().to_path_buf());
         Self {
             dir,
             ws,
-            config: ZealConfig::default(),
+            config,
             secrets: InMemorySecretStore::new(),
             limits: Limits {
                 start_timeout: Duration::from_secs(20),

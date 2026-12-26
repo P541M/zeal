@@ -40,10 +40,55 @@ impl From<vt100::Color> for TermColor {
     }
 }
 
+/// Text of one cell. Kept in place, because terminals fill cells faster than strings can be
+/// allocated.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct CellText {
+    len: u8,
+    bytes: [u8; Self::CAPACITY],
+}
+
+impl CellText {
+    const CAPACITY: usize = 22;
+
+    fn new(text: &str) -> Self {
+        let mut len = text.len().min(Self::CAPACITY);
+        while !text.is_char_boundary(len) {
+            len -= 1;
+        }
+        let mut bytes = [0; Self::CAPACITY];
+        bytes[..len].copy_from_slice(&text.as_bytes()[..len]);
+        Self {
+            len: len as u8,
+            bytes,
+        }
+    }
+}
+
+impl std::ops::Deref for CellText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or_default()
+    }
+}
+
+impl fmt::Debug for CellText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl PartialEq<&str> for CellText {
+    fn eq(&self, other: &&str) -> bool {
+        **self == **other
+    }
+}
+
 /// One rendered cell in the visible terminal grid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalCell {
-    pub ch: String,
+    pub ch: CellText,
     pub fg: TermColor,
     pub bg: TermColor,
     pub bold: bool,
@@ -57,7 +102,7 @@ pub struct TerminalCell {
 impl Default for TerminalCell {
     fn default() -> Self {
         Self {
-            ch: String::new(),
+            ch: CellText::default(),
             fg: TermColor::Default,
             bg: TermColor::Default,
             bold: false,
@@ -95,12 +140,6 @@ pub struct TerminalInputModes {
     pub bracketed_paste: bool,
 }
 
-#[derive(Debug, Clone)]
-struct ScrollbackRow {
-    text: String,
-    cells: Vec<TerminalCell>,
-}
-
 /// Headless-testable VT100/ANSI screen state wrapping `vt100::Parser`.
 ///
 /// Terminal output is treated as untrusted: this model only updates its cell
@@ -110,9 +149,11 @@ pub struct TerminalScreen {
     parser: vt100::Parser,
     display_rows: u16,
     display_cols: u16,
-    scrollback: VecDeque<ScrollbackRow>,
+    scrollback: VecDeque<Vec<TerminalCell>>,
     scroll_offset: usize,
     exit_state: Option<Option<i32>>,
+    /// Output that is not on the screen yet.
+    queued: VecDeque<u8>,
 }
 
 impl fmt::Debug for TerminalScreen {
@@ -144,7 +185,23 @@ impl TerminalScreen {
             scrollback: VecDeque::new(),
             scroll_offset: 0,
             exit_state: None,
+            queued: VecDeque::new(),
         }
+    }
+
+    /// Adds output for [`Self::process_queued`], which can stop after a part of it.
+    pub fn queue_bytes(&mut self, bytes: &[u8]) {
+        self.queued.extend(bytes);
+    }
+
+    /// Shows up to `max_bytes` of the queued output. Returns `true` if some is left.
+    pub fn process_queued(&mut self, max_bytes: usize) -> bool {
+        let part: Vec<u8> = self
+            .queued
+            .drain(..max_bytes.min(self.queued.len()))
+            .collect();
+        self.process_bytes(&part);
+        !self.queued.is_empty()
     }
 
     /// Feeds raw PTY output bytes into the VT100 parser.
@@ -186,18 +243,16 @@ impl TerminalScreen {
         };
 
         if scrolled > 0 && !self.parser.screen().alternate_screen() {
-            let (vt_rows, vt_cols) = self.parser.screen().size();
+            let (vt_rows, _) = self.parser.screen().size();
             let capture = scrolled.min(usize::from(vt_rows.get()));
             self.parser.screen_mut().set_scrollback(capture);
             let screen = self.parser.screen();
-            let row_texts: Vec<String> = screen.rows(0, vt_cols.get()).take(capture).collect();
-            for (idx, text) in row_texts.into_iter().enumerate() {
-                let row_idx = idx as u16;
-                let cells = extract_row_cells(screen, row_idx, self.display_cols);
-                self.scrollback.push_back(ScrollbackRow { text, cells });
-                while self.scrollback.len() > DEFAULT_SCROLLBACK_LEN {
-                    self.scrollback.pop_front();
-                }
+            for row in 0..capture as u16 {
+                self.scrollback
+                    .push_back(extract_row_cells(screen, row, self.display_cols));
+            }
+            while self.scrollback.len() > DEFAULT_SCROLLBACK_LEN {
+                self.scrollback.pop_front();
             }
             if self.scroll_offset > 0 {
                 self.scroll_offset = self
@@ -243,7 +298,7 @@ impl TerminalScreen {
 
         let mut out = Vec::with_capacity(rows);
         for sb_row in self.scrollback.iter().skip(sb_start).take(sb_take) {
-            out.push(sb_row.text.clone());
+            out.push(row_text(sb_row));
         }
         for live_row in screen.rows(0, self.display_cols).take(live_take) {
             out.push(live_row);
@@ -274,7 +329,7 @@ impl TerminalScreen {
 
         let mut grid = Vec::with_capacity(rows);
         for sb_row in self.scrollback.iter().skip(sb_start).take(sb_take) {
-            let mut line = sb_row.cells.clone();
+            let mut line = sb_row.clone();
             line.resize(cols, TerminalCell::default());
             grid.push(line);
         }
@@ -366,13 +421,30 @@ impl TerminalScreen {
     }
 }
 
+/// Text of a row without the empty cells at its end.
+fn row_text(cells: &[TerminalCell]) -> String {
+    let used = cells
+        .iter()
+        .rposition(|cell| !cell.ch.is_empty())
+        .map_or(0, |last| last + 1);
+    let mut text = String::with_capacity(used);
+    for cell in &cells[..used] {
+        if cell.ch.is_empty() && !cell.wide_continuation {
+            text.push(' ');
+        } else {
+            text.push_str(&cell.ch);
+        }
+    }
+    text
+}
+
 fn extract_row_cells(screen: &vt100::Screen, row: u16, cols: u16) -> Vec<TerminalCell> {
     let mut line = Vec::with_capacity(usize::from(cols));
     for col in 0..cols {
         let cell = screen
             .cell(row, col)
             .map(|c| TerminalCell {
-                ch: c.contents().to_string(),
+                ch: CellText::new(c.contents()),
                 fg: TermColor::from(c.fgcolor()),
                 bg: TermColor::from(c.bgcolor()),
                 bold: c.bold(),
@@ -439,6 +511,19 @@ pub fn encode_terminal_key(
         "pageup" | "page_up" => return Some(encode_tilde_key(5, mods)),
         "pagedown" | "page_down" => return Some(encode_tilde_key(6, mods)),
         "delete" | "del" => return Some(encode_tilde_key(3, mods)),
+        "insert" | "ins" => return Some(encode_tilde_key(2, mods)),
+        "f1" => return Some(encode_function_key(b'P', mods)),
+        "f2" => return Some(encode_function_key(b'Q', mods)),
+        "f3" => return Some(encode_function_key(b'R', mods)),
+        "f4" => return Some(encode_function_key(b'S', mods)),
+        "f5" => return Some(encode_tilde_key(15, mods)),
+        "f6" => return Some(encode_tilde_key(17, mods)),
+        "f7" => return Some(encode_tilde_key(18, mods)),
+        "f8" => return Some(encode_tilde_key(19, mods)),
+        "f9" => return Some(encode_tilde_key(20, mods)),
+        "f10" => return Some(encode_tilde_key(21, mods)),
+        "f11" => return Some(encode_tilde_key(23, mods)),
+        "f12" => return Some(encode_tilde_key(24, mods)),
         "shift" | "control" | "ctrl" | "alt" | "meta" | "super" | "command" | "capslock" => {
             return None;
         }
@@ -523,6 +608,11 @@ fn encode_cursor_key(letter: u8, mods: TerminalModifiers, application_cursor: bo
     }
 }
 
+/// `F1` to `F4`, which use the same form as cursor keys in application mode.
+fn encode_function_key(letter: u8, mods: TerminalModifiers) -> Vec<u8> {
+    encode_cursor_key(letter, mods, true)
+}
+
 fn encode_tilde_key(code: u8, mods: TerminalModifiers) -> Vec<u8> {
     if let Some(param) = mods.xterm_param() {
         format!("\x1b[{code};{param}~").into_bytes()
@@ -531,24 +621,28 @@ fn encode_tilde_key(code: u8, mods: TerminalModifiers) -> Vec<u8> {
     }
 }
 
-/// Encodes pasted text, wrapping in bracketed paste markers when enabled and
-/// stripping ESC (`\x1b`) and C1 CSI (`\u{9b}`) bytes so pasted text can never
-/// terminate bracketed paste early or inject escape sequences.
+/// Encodes pasted text without control characters, so that it can neither send escape
+/// sequences nor end a bracketed paste early. Without bracketed paste, line ends are sent as
+/// the Enter key.
 #[must_use]
 pub fn encode_terminal_paste(text: &str, bracketed_paste: bool) -> Vec<u8> {
-    if !bracketed_paste {
-        return text.as_bytes().to_vec();
+    let line_end = if bracketed_paste { "\n" } else { "\r" };
+    let mut out = String::with_capacity(text.len() + 12);
+    if bracketed_paste {
+        out.push_str("\x1b[200~");
     }
-    let mut out = Vec::with_capacity(text.len() + 12);
-    out.extend_from_slice(b"\x1b[200~");
-    for ch in text.chars() {
-        if ch != '\x1b' && ch != '\u{9b}' {
-            let mut buf = [0u8; 4];
-            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+    for ch in text.replace("\r\n", "\n").chars() {
+        match ch {
+            '\n' | '\r' => out.push_str(line_end),
+            '\t' => out.push(ch),
+            _ if ch.is_control() => {}
+            _ => out.push(ch),
         }
     }
-    out.extend_from_slice(b"\x1b[201~");
-    out
+    if bracketed_paste {
+        out.push_str("\x1b[201~");
+    }
+    out.into_bytes()
 }
 
 #[cfg(test)]
@@ -867,8 +961,40 @@ mod tests {
     }
 
     #[test]
+    fn function_keys_are_forwarded() {
+        let none = TerminalModifiers::default();
+        let shift = TerminalModifiers {
+            shift: true,
+            ..none
+        };
+        let encode = |key, mods| encode_terminal_key(key, mods, None, Default::default());
+        assert_eq!(encode("f1", none), Some(b"\x1bOP".to_vec()));
+        assert_eq!(encode("f4", shift), Some(b"\x1b[1;2S".to_vec()));
+        assert_eq!(encode("f5", none), Some(b"\x1b[15~".to_vec()));
+        assert_eq!(encode("f12", none), Some(b"\x1b[24~".to_vec()));
+        assert_eq!(encode("insert", none), Some(b"\x1b[2~".to_vec()));
+    }
+
+    #[test]
+    fn queued_output_is_shown_in_parts() {
+        let mut screen = TerminalScreen::new(4, 20);
+        screen.queue_bytes("one\r\ntwé".as_bytes());
+        assert!(screen.process_queued(3));
+        assert_eq!(screen.visible_lines()[0], "one");
+        // Splits the last character.
+        assert!(screen.process_queued(5));
+        assert!(!screen.process_queued(100));
+        assert_eq!(screen.visible_lines()[1], "twé");
+        assert!(!screen.process_queued(1));
+    }
+
+    #[test]
     fn encode_terminal_paste_wraps_and_blocks_early_termination() {
         assert_eq!(encode_terminal_paste("hello", false), b"hello".to_vec());
+        assert_eq!(
+            encode_terminal_paste("a\r\nb\n\tc\x1b[A\x03", false),
+            b"a\rb\r\tc[A".to_vec()
+        );
         assert_eq!(
             encode_terminal_paste("hello\nworld", true),
             b"\x1b[200~hello\nworld\x1b[201~".to_vec()

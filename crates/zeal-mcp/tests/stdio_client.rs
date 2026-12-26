@@ -14,7 +14,8 @@ use zeal_mcp::{
     Limits, ManagerHooks, McpError, McpManager, McpServerConfig, Origin, Resolver, ServerSpec,
     ValueRef, build_child_env,
 };
-use zeal_protocol::McpServerState;
+use zeal_protocol::{McpServerState, SandboxMode};
+use zeal_sandbox::{SandboxPolicy, clean_temp_path};
 
 fn test_limits() -> Limits {
     Limits {
@@ -45,6 +46,7 @@ fn stdio_spec(name: &str, scenario: &str, log: &Path, ws: &Path) -> ServerSpec {
         origin: Origin::Global,
         workspace_root: ws.to_path_buf(),
         cwd: ws.to_path_buf(),
+        sandbox_policy: None,
     }
 }
 
@@ -528,6 +530,7 @@ async fn secrets_never_leave() {
         origin: Origin::Global,
         workspace_root: ws.path().to_path_buf(),
         cwd: ws.path().to_path_buf(),
+        sandbox_policy: None,
     };
 
     // Debug output of ServerSpec must never contain secrets.
@@ -776,6 +779,7 @@ async fn stderr_tail_drops_partial_first_line_and_keeps_end() {
         origin: Origin::Global,
         workspace_root: ws.path().to_path_buf(),
         cwd: ws.path().to_path_buf(),
+        sandbox_policy: None,
     };
 
     let statuses = tokio::time::timeout(
@@ -816,6 +820,7 @@ async fn plain_sensitive_env_values_are_scrubbed() {
         origin: Origin::Global,
         workspace_root: ws.path().to_path_buf(),
         cwd: ws.path().to_path_buf(),
+        sandbox_policy: None,
     };
 
     let statuses = tokio::time::timeout(
@@ -860,4 +865,212 @@ async fn tool_whose_name_changes_on_cleaning_is_dropped() {
     assert_eq!(statuses[0].left_out, 2);
 
     mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn sandboxed_server_runs_answers_calls_and_preserves_env() {
+    let ws = TempDir::new().expect("ws");
+    let sbx_tmp = TempDir::new().expect("sbx_tmp");
+    let log_dir = TempDir::new().expect("logs");
+    let secret_val = "mcp-sandbox-secret-token-424242";
+    let resolver: Resolver = Arc::new(move |vref| match vref {
+        ValueRef::Secret(name) if name == "sbx-secret" => Ok(secret_val.to_string()),
+        other => Err(format!("missing {other}")),
+    });
+    let mgr = McpManager::new(ManagerHooks::default(), resolver, test_limits());
+
+    let mut policy = SandboxPolicy::for_workspace(
+        SandboxMode::WorkspaceWrite,
+        ws.path().to_path_buf(),
+        sbx_tmp.path().join("srv-tmp"),
+    );
+    policy.max_memory_bytes = Some(512 * 1024 * 1024);
+    policy.max_processes = Some(16);
+    policy
+        .extra_writable_roots
+        .push(log_dir.path().to_path_buf());
+
+    let log = log_dir.path().join("sandboxed.jsonl");
+    let spec = ServerSpec {
+        name: "sandboxed".to_string(),
+        config: McpServerConfig {
+            command: fake_mcp::command("modern", &log),
+            env_from: BTreeMap::from([(
+                "MY_SECRET".to_string(),
+                ValueRef::Secret("sbx-secret".to_string()),
+            )]),
+            ..Default::default()
+        },
+        origin: Origin::Global,
+        workspace_root: ws.path().to_path_buf(),
+        cwd: ws.path().to_path_buf(),
+        sandbox_policy: Some(policy.clone()),
+    };
+
+    let statuses = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.ensure(ws.path(), vec![spec], Duration::from_secs(8)),
+    )
+    .await
+    .expect("ensure");
+    assert_eq!(
+        statuses[0].state,
+        McpServerState::Ready,
+        "detail: {:?}",
+        statuses[0].detail
+    );
+
+    let cancel = CancellationToken::new();
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        mgr.call(
+            ws.path(),
+            "sandboxed",
+            "echo",
+            json!({"text": "hi"}),
+            &cancel,
+        ),
+    )
+    .await
+    .expect("call timeout")
+    .expect("call ok");
+    assert_eq!(res.text, "echo:hi");
+
+    let entries = fake_mcp::read_log(&log);
+    let start = entries
+        .iter()
+        .find(|e| e["event"] == "start")
+        .expect("start entry");
+    let expected_tmp = clean_temp_path(&policy.temp_dir);
+    assert_eq!(start["temp"].as_str(), Some(expected_tmp.as_str()));
+    assert_eq!(start["tmpdir"].as_str(), Some(expected_tmp.as_str()));
+    assert_eq!(start["my_secret"].as_str(), Some(secret_val));
+    let args = start["args"].as_array().expect("args array");
+    assert!(
+        args.iter()
+            .all(|a| !a.as_str().unwrap_or("").contains(secret_val)),
+        "secret must never appear on command line: {args:?}"
+    );
+    let env_names = start["env_names"].as_array().expect("env_names");
+    assert!(
+        env_names.iter().all(|n| !n
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_uppercase()
+            .starts_with("ZEAL_")),
+        "ZEAL_* leaked into MCP server env"
+    );
+    #[cfg(windows)]
+    assert_eq!(start["no_default_cwd"].as_str(), Some("1"));
+
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn sandboxed_server_kills_process_tree_in_workspace_write_and_off_modes() {
+    for mode in [SandboxMode::WorkspaceWrite, SandboxMode::Off] {
+        let ws = TempDir::new().expect("ws");
+        let sbx_tmp = TempDir::new().expect("sbx_tmp");
+        let log_dir = TempDir::new().expect("logs");
+        let mgr = McpManager::new(ManagerHooks::default(), empty_resolver(), test_limits());
+
+        let policy = if mode == SandboxMode::Off {
+            SandboxPolicy::off()
+        } else {
+            SandboxPolicy {
+                extra_writable_roots: vec![log_dir.path().to_path_buf()],
+                ..SandboxPolicy::for_workspace(
+                    SandboxMode::WorkspaceWrite,
+                    ws.path().to_path_buf(),
+                    sbx_tmp.path().join("child-tmp"),
+                )
+            }
+        };
+
+        let log = log_dir.path().join("child.jsonl");
+        let mut spec = stdio_spec("child-srv", "child", &log, ws.path());
+        spec.sandbox_policy = Some(policy);
+
+        let statuses = tokio::time::timeout(
+            Duration::from_secs(10),
+            mgr.ensure(ws.path(), vec![spec], Duration::from_secs(8)),
+        )
+        .await
+        .expect("ensure");
+        assert_eq!(statuses[0].state, McpServerState::Ready);
+
+        let entries = fake_mcp::read_log(&log);
+        let child_pid = entries
+            .iter()
+            .find(|e| e["event"] == "child")
+            .and_then(|e| e["pid"].as_u64())
+            .expect("grandchild pid logged") as u32;
+
+        mgr.shutdown().await;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && pid_is_alive(child_pid) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !pid_is_alive(child_pid),
+            "grandchild pid={child_pid} survived server shutdown in mode={mode:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_sandbox_policy_fails_closed_without_starting_server() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("logs");
+    let mgr = McpManager::new(ManagerHooks::default(), empty_resolver(), test_limits());
+
+    let bad_policy = SandboxPolicy::for_workspace(
+        SandboxMode::WorkspaceWrite,
+        ws.path().join("nonexistent-root"),
+        ws.path().join("tmp"),
+    );
+
+    let log = log_dir.path().join("never-started.jsonl");
+    let mut spec = stdio_spec("bad-sbx", "modern", &log, ws.path());
+    spec.sandbox_policy = Some(bad_policy);
+
+    let statuses = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.ensure(ws.path(), vec![spec], Duration::from_secs(8)),
+    )
+    .await
+    .expect("ensure");
+    assert_eq!(statuses[0].state, McpServerState::Failed);
+    let detail = statuses[0].detail.as_deref().unwrap_or("");
+    assert!(
+        detail.contains("workspace_root") || detail.contains("invalid sandbox policy"),
+        "expected policy failure reason in detail, got: {detail}"
+    );
+    assert!(
+        !log.exists(),
+        "server must not start when sandbox policy is invalid"
+    );
+
+    mgr.shutdown().await;
+}
+
+#[cfg(windows)]
+fn pid_is_alive(pid: u32) -> bool {
+    let out = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output();
+    match out {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()),
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(windows))]
+fn pid_is_alive(pid: u32) -> bool {
+    let Ok(p) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: kill(pid, 0) checks process existence without sending a signal.
+    unsafe { libc::kill(p, 0) == 0 }
 }

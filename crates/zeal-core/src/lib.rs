@@ -23,6 +23,7 @@ pub mod profile;
 pub mod queue;
 pub mod review;
 pub mod routing;
+pub mod sandbox;
 pub mod side_chat;
 pub mod store;
 pub mod terminal;

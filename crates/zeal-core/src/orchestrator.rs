@@ -7,10 +7,11 @@ use crate::bridge::{AgentCapability, CapabilityRegistry};
 use crate::config::{AcpSettings, SandboxSettings};
 use crate::engine::{BackendRegistry, resolve_acp_agent_config};
 use crate::permissions::{BrokerVerdict, PermissionBroker, ToolPermissionRequest, redact_secrets};
+use crate::sandbox::build_child_sandbox_policy;
 use crate::store::{AgentRecord, EventStore, WorktreeRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -21,10 +22,9 @@ use zeal_agents::{
     BackendTurnRequest, BridgeEndpointConfig, PermissionCallback,
 };
 use zeal_protocol::{
-    ActivityKind, AutonomyMode, BackendKind, EventEnvelope, SandboxMode, ServerEvent,
-    SubagentSummary, WorktreeStatus,
+    ActivityKind, AutonomyMode, BackendKind, EventEnvelope, ServerEvent, SubagentSummary,
+    WorktreeStatus,
 };
-use zeal_sandbox::SandboxPolicy;
 use zeal_workspace::{WorktreeManager, diff_stat, find_git};
 
 /// Request to spawn a delegated child subagent.
@@ -441,6 +441,7 @@ impl Orchestrator {
 
         let sandbox_policy = build_child_sandbox_policy(
             &self.sandbox,
+            backend_kind,
             &work_dir,
             &self.state_dir,
             &child_agent_id,
@@ -631,40 +632,6 @@ fn short_id(raw: &str) -> String {
         "sub".to_string()
     } else {
         cleaned
-    }
-}
-
-fn build_child_sandbox_policy(
-    settings: &SandboxSettings,
-    work_dir: &Path,
-    state_dir: &Path,
-    child_agent_id: &str,
-    read_only: bool,
-) -> SandboxPolicy {
-    let mode = if read_only && zeal_sandbox::SandboxRunner::capabilities().fs_write_isolation {
-        SandboxMode::ReadOnly
-    } else if settings.mode == SandboxMode::Off {
-        SandboxMode::WorkspaceWrite
-    } else {
-        settings.mode
-    };
-    let mut denied_read_paths = vec![state_dir.to_path_buf()];
-    if let Some(home) = dirs::home_dir() {
-        for rel in [".ssh", ".aws", ".gnupg"] {
-            denied_read_paths.push(home.join(rel));
-        }
-    }
-    SandboxPolicy {
-        mode,
-        workspace_root: work_dir.to_path_buf(),
-        temp_dir: state_dir.join("sandbox-tmp").join(child_agent_id),
-        extra_writable_roots: settings.extra_writable_roots.clone(),
-        denied_read_paths,
-        allow_network: settings.allow_network,
-        max_memory_bytes: settings
-            .max_memory_mb
-            .map(|mb| mb.saturating_mul(1024 * 1024)),
-        max_processes: settings.max_processes,
     }
 }
 

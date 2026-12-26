@@ -26,7 +26,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
-use zeal_process::{ManagedChild, resolve_outside_workspace, scrubbed_child_env};
+use zeal_process::{resolve_outside_workspace, scrubbed_child_env};
+use zeal_sandbox::{SandboxPolicy, SandboxRunner};
 
 const STDERR_TAIL_BYTES: usize = 2048;
 /// Longest wait for the rest of stderr after a server ended.
@@ -205,8 +206,6 @@ impl StdioClient {
         let mut cmd = Command::new(&resolved);
         cmd.args(&spec.config.command[1..]);
         cmd.current_dir(&spec.cwd);
-        cmd.env_clear();
-        cmd.envs(env_vars);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -216,7 +215,9 @@ impl StdioClient {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let mut child = ManagedChild::spawn(&mut cmd)
+        let default_policy = SandboxPolicy::off();
+        let policy = spec.sandbox_policy.as_ref().unwrap_or(&default_policy);
+        let mut child = SandboxRunner::spawn_with_env_os(&mut cmd, env_vars, policy)
             .map_err(|e| McpError::Start(cleaner.clean_detail(&e.to_string())))?;
 
         let pid = child.id().unwrap_or(0);

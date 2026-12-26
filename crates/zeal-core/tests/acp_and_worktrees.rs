@@ -263,8 +263,10 @@ async fn core_engine_worktree_create_diff_selective_apply_and_remove() {
         CommandOutcome::Direct(ServerEvent::WorktreeMerged {
             applied_files,
             applied_hunks,
+            applied_hunk_ids,
             ..
         }) => {
+            assert_eq!(applied_hunk_ids, vec![files[0].hunks[0].id.clone()]);
             assert_eq!(applied_files, vec!["main.rs".to_string()]);
             assert_eq!(applied_hunks, 1);
         }
@@ -365,6 +367,22 @@ async fn core_engine_worktree_create_diff_selective_apply_and_remove() {
         list_done[0].status,
         WorktreeStatus::Active,
         "partial sequential merge keeps worktree active (never strands unmerged hunks)"
+    );
+
+    // Everything was merged, so nothing is merged a second time.
+    let again = engine
+        .handle_command(
+            ClientCommand::ApplyWorktreeHunks {
+                worktree_id: wt.id.clone(),
+                selected_hunk_ids: vec![files2[0].hunks[0].id.clone()],
+            },
+            true,
+        )
+        .await
+        .expect("apply again");
+    assert!(
+        matches!(again, CommandOutcome::Rejected { .. }),
+        "{again:?}"
     );
 
     // Remove worktree cleanly.
