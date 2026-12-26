@@ -81,6 +81,10 @@ mod tests {
             Icon::Send,
             Icon::Image,
             Icon::FileText,
+            Icon::FileDiff,
+            Icon::SquareTerminal,
+            Icon::MessageSquarePlus,
+            Icon::Clock,
             Icon::Trash,
         ];
         for icon in used {

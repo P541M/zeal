@@ -610,7 +610,7 @@ impl GuiState {
     /// Where the next key goes. A focused input that is not visible gets none.
     #[must_use]
     pub fn key_target(&self) -> KeyTarget {
-        let shows = |tab| self.right_pane_open && self.right_pane.active_tab == tab;
+        let shows = |tab| self.right_pane_open && self.right_pane.is_showing_tab(tab);
         if self.pending_confirmation.is_some() {
             return KeyTarget::Confirmation;
         }

@@ -584,8 +584,10 @@ pub fn commands_for_session(
         ClientCommand::ListWorktrees { session_id },
     ];
     // The diff follows once the worktrees are known.
-    if state.right_pane_open && state.right_pane.active_tab != RightPaneTab::Diffs {
-        let tab = state.right_pane.active_tab;
+    if state.right_pane_open
+        && let Some(tab) = state.right_pane.visible_tab()
+        && tab != RightPaneTab::Diffs
+    {
         commands.extend(commands_for_right_tab(state, tab, term_rows, term_cols));
     }
     if state.settings.open {
@@ -634,35 +636,35 @@ pub fn apply_palette_action(
         PaletteAction::OpenSideChat => {
             state.right_pane_open = true;
             state.saved_panes_before_focus = None;
-            state.right_pane.active_tab = RightPaneTab::SideChat;
+            state.right_pane.open_tab(RightPaneTab::SideChat);
             dispatch.commands =
                 commands_for_right_tab(state, RightPaneTab::SideChat, term_rows, term_cols);
         }
         PaletteAction::OpenDiffs => {
             state.right_pane_open = true;
             state.saved_panes_before_focus = None;
-            state.right_pane.active_tab = RightPaneTab::Diffs;
+            state.right_pane.open_tab(RightPaneTab::Diffs);
             dispatch.commands =
                 commands_for_right_tab(state, RightPaneTab::Diffs, term_rows, term_cols);
         }
         PaletteAction::OpenFiles => {
             state.right_pane_open = true;
             state.saved_panes_before_focus = None;
-            state.right_pane.active_tab = RightPaneTab::Files;
+            state.right_pane.open_tab(RightPaneTab::Files);
             dispatch.commands =
                 commands_for_right_tab(state, RightPaneTab::Files, term_rows, term_cols);
         }
         PaletteAction::OpenCheckpoints => {
             state.right_pane_open = true;
             state.saved_panes_before_focus = None;
-            state.right_pane.active_tab = RightPaneTab::Checkpoints;
+            state.right_pane.open_tab(RightPaneTab::Checkpoints);
             dispatch.commands =
                 commands_for_right_tab(state, RightPaneTab::Checkpoints, term_rows, term_cols);
         }
         PaletteAction::OpenTerminal => {
             state.right_pane_open = true;
             state.saved_panes_before_focus = None;
-            state.right_pane.active_tab = RightPaneTab::Terminal;
+            state.right_pane.open_tab(RightPaneTab::Terminal);
             dispatch.focus_terminal = true;
             dispatch.commands =
                 commands_for_right_tab(state, RightPaneTab::Terminal, term_rows, term_cols);
@@ -675,8 +677,9 @@ pub fn apply_palette_action(
         }
         PaletteAction::ToggleRightPane => {
             state.toggle_right_pane();
-            if state.right_pane_open {
-                let tab = state.right_pane.active_tab;
+            if state.right_pane_open
+                && let Some(tab) = state.right_pane.visible_tab()
+            {
                 dispatch.commands = commands_for_right_tab(state, tab, term_rows, term_cols);
             }
         }
@@ -685,8 +688,9 @@ pub fn apply_palette_action(
             if state.left_pane_open {
                 dispatch.commands.extend(commands_for_left_pane_open(state));
             }
-            if state.right_pane_open {
-                let tab = state.right_pane.active_tab;
+            if state.right_pane_open
+                && let Some(tab) = state.right_pane.visible_tab()
+            {
                 dispatch
                     .commands
                     .extend(commands_for_right_tab(state, tab, term_rows, term_cols));

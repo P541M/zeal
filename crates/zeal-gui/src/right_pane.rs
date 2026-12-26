@@ -1036,9 +1036,14 @@ fn normalize_workspace_key(path: &str) -> String {
 }
 
 /// Aggregate state for the tabbed Right Pane, including per-session terminals.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RightPaneState {
     pub active_tab: RightPaneTab,
+    /// Tabs currently opened by the user in the right pane's tab strip.
+    pub open_tabs: Vec<RightPaneTab>,
+    /// Whether the right pane is showing the centered tool launcher list instead
+    /// of an open tab's view (e.g. on initial open or after clicking `+`).
+    pub launcher_open: bool,
     pub side_chat: SideChatPanelState,
     pub diffs: DiffPanelState,
     pub files: FileViewerState,
@@ -1048,6 +1053,22 @@ pub struct RightPaneState {
     terminal_positions: HashMap<String, TerminalPosition>,
 }
 
+impl Default for RightPaneState {
+    fn default() -> Self {
+        Self {
+            active_tab: RightPaneTab::default(),
+            open_tabs: Vec::new(),
+            launcher_open: true,
+            side_chat: SideChatPanelState::default(),
+            diffs: DiffPanelState::default(),
+            files: FileViewerState::default(),
+            checkpoints: CheckpointsPanelState::default(),
+            terminals: HashMap::new(),
+            terminal_positions: HashMap::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TerminalPosition {
     terminal_id: u64,
@@ -1055,6 +1076,52 @@ struct TerminalPosition {
 }
 
 impl RightPaneState {
+    /// Opens `tab` in the right pane's tab strip (without duplicating it) and
+    /// switches away from the launcher view to display it.
+    pub fn open_tab(&mut self, tab: RightPaneTab) {
+        if !self.open_tabs.contains(&tab) {
+            self.open_tabs.push(tab);
+        }
+        self.active_tab = tab;
+        self.launcher_open = false;
+    }
+
+    /// Shows the tool launcher list while keeping any currently open tabs intact.
+    pub fn show_launcher(&mut self) {
+        self.launcher_open = true;
+    }
+
+    /// Closes `tab` from the tab strip, falling back to an adjacent open tab or
+    /// returning to the launcher list when the last tab is closed.
+    pub fn close_tab(&mut self, tab: RightPaneTab) {
+        let Some(pos) = self.open_tabs.iter().position(|t| *t == tab) else {
+            return;
+        };
+        self.open_tabs.remove(pos);
+        if self.open_tabs.is_empty() {
+            self.launcher_open = true;
+        } else if !self.launcher_open && self.active_tab == tab {
+            self.active_tab = self.open_tabs[pos.min(self.open_tabs.len() - 1)];
+        }
+    }
+
+    /// Returns `true` when `tab` is currently active and visible (not hidden
+    /// behind the launcher list).
+    #[must_use]
+    pub fn is_showing_tab(&self, tab: RightPaneTab) -> bool {
+        !self.launcher_open && self.active_tab == tab && self.open_tabs.contains(&tab)
+    }
+
+    /// Returns the currently visible tab, or `None` when the launcher is shown.
+    #[must_use]
+    pub fn visible_tab(&self) -> Option<RightPaneTab> {
+        if self.launcher_open || self.open_tabs.is_empty() {
+            None
+        } else {
+            Some(self.active_tab)
+        }
+    }
+
     /// Clears session-scoped panel views when switching sessions while keeping
     /// per-session [`TerminalScreen`] buffers intact.
     pub fn reset_session_views(&mut self) {
@@ -1268,5 +1335,47 @@ mod tests {
             .map(|s| s.session_id.as_str())
             .collect();
         assert_eq!(archived_ids, ["arch-1"]);
+    }
+
+    #[test]
+    fn right_pane_launcher_and_dynamic_tabs_lifecycle() {
+        let mut right = RightPaneState::default();
+        assert!(right.launcher_open);
+        assert!(right.open_tabs.is_empty());
+        assert_eq!(right.visible_tab(), None);
+
+        right.open_tab(RightPaneTab::Files);
+        assert!(!right.launcher_open);
+        assert_eq!(right.open_tabs, vec![RightPaneTab::Files]);
+        assert_eq!(right.visible_tab(), Some(RightPaneTab::Files));
+        assert!(right.is_showing_tab(RightPaneTab::Files));
+
+        // Opening an already-open tab focuses it without duplicating.
+        right.open_tab(RightPaneTab::Terminal);
+        right.open_tab(RightPaneTab::Files);
+        assert_eq!(
+            right.open_tabs,
+            vec![RightPaneTab::Files, RightPaneTab::Terminal]
+        );
+        assert_eq!(right.visible_tab(), Some(RightPaneTab::Files));
+
+        // Showing launcher keeps open tabs intact.
+        right.show_launcher();
+        assert!(right.launcher_open);
+        assert_eq!(right.visible_tab(), None);
+        assert!(!right.is_showing_tab(RightPaneTab::Files));
+        assert_eq!(right.open_tabs.len(), 2);
+
+        // Returning to Terminal then closing it falls back to Files.
+        right.open_tab(RightPaneTab::Terminal);
+        right.close_tab(RightPaneTab::Terminal);
+        assert_eq!(right.open_tabs, vec![RightPaneTab::Files]);
+        assert_eq!(right.visible_tab(), Some(RightPaneTab::Files));
+
+        // Closing the final tab returns cleanly to the launcher.
+        right.close_tab(RightPaneTab::Files);
+        assert!(right.open_tabs.is_empty());
+        assert!(right.launcher_open);
+        assert_eq!(right.visible_tab(), None);
     }
 }

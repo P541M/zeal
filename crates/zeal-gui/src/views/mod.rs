@@ -393,7 +393,7 @@ impl ZealGuiApp {
         }
         // The worktree was found while its tab is open.
         if self.state.right_pane_open
-            && self.state.right_pane.active_tab == RightPaneTab::Diffs
+            && self.state.right_pane.is_showing_tab(RightPaneTab::Diffs)
             && let Some(worktree_id) = self.state.active_worktree_id.clone()
             && !self.state.right_pane.diffs.awaits(&worktree_id)
         {
@@ -991,9 +991,10 @@ impl ZealGuiApp {
 
     pub(crate) fn toggle_right_pane(&mut self, cx: &mut Context<Self>) {
         self.state.toggle_right_pane();
-        if self.state.right_pane_open {
+        if self.state.right_pane_open
+            && let Some(tab) = self.state.right_pane.visible_tab()
+        {
             let (rows, cols) = self.terminal_grid();
-            let tab = self.state.right_pane.active_tab;
             let cmds = commands_for_right_tab(&mut self.state, tab, rows, cols);
             self.send_commands(cmds);
         }
@@ -1003,7 +1004,7 @@ impl ZealGuiApp {
     pub(crate) fn select_right_tab(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {
         self.state.right_pane_open = true;
         self.state.saved_panes_before_focus = None;
-        self.state.right_pane.active_tab = tab;
+        self.state.right_pane.open_tab(tab);
         if tab == RightPaneTab::Terminal {
             self.state.input_focus = InputFocus::Terminal;
         } else if self.state.input_focus == InputFocus::Terminal {
@@ -1013,6 +1014,51 @@ impl ZealGuiApp {
         let cmds = commands_for_right_tab(&mut self.state, tab, rows, cols);
         self.send_commands(cmds);
         cx.notify();
+    }
+
+    pub(crate) fn close_right_tab(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {
+        self.state.right_pane.close_tab(tab);
+        match self.state.right_pane.visible_tab() {
+            Some(RightPaneTab::Terminal) => {
+                self.state.input_focus = InputFocus::Terminal;
+            }
+            Some(next) => {
+                if self.state.input_focus == InputFocus::Terminal
+                    || (self.state.input_focus == InputFocus::SideChatInput
+                        && next != RightPaneTab::SideChat)
+                {
+                    self.state.input_focus = InputFocus::Composer;
+                }
+                let (rows, cols) = self.terminal_grid();
+                let cmds = commands_for_right_tab(&mut self.state, next, rows, cols);
+                self.send_commands(cmds);
+            }
+            None => {
+                if matches!(
+                    self.state.input_focus,
+                    InputFocus::Terminal | InputFocus::SideChatInput
+                ) {
+                    self.state.input_focus = InputFocus::Composer;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_right_launcher(&mut self, cx: &mut Context<Self>) {
+        if self.state.right_pane.launcher_open && !self.state.right_pane.open_tabs.is_empty() {
+            let tab = self.state.right_pane.active_tab;
+            self.select_right_tab(tab, cx);
+        } else {
+            self.state.right_pane.show_launcher();
+            if matches!(
+                self.state.input_focus,
+                InputFocus::Terminal | InputFocus::SideChatInput
+            ) {
+                self.state.input_focus = InputFocus::Composer;
+            }
+            cx.notify();
+        }
     }
 
     pub(crate) fn restart_terminal(&mut self, cx: &mut Context<Self>) {
