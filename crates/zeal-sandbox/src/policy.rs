@@ -127,6 +127,12 @@ pub fn validate_policy(policy: &SandboxPolicy) -> Result<(), SandboxError> {
             policy.workspace_root.display()
         )));
     }
+    if is_replaced_worktree(&policy.workspace_root) {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "worktree '{}' leads through a link",
+            policy.workspace_root.display()
+        )));
+    }
 
     if policy.temp_dir.as_os_str().is_empty() {
         return Err(SandboxError::InvalidPolicy(
@@ -180,6 +186,19 @@ pub fn check_enforceable(
         ));
     }
     Ok(())
+}
+
+/// Whether `root` is a worktree that Zeal made, but a link by now. An agent that works in the
+/// repository can write there, and could choose what the agent in the worktree may change.
+fn is_replaced_worktree(root: &Path) -> bool {
+    let is_link = |path: &Path| {
+        // Without the separator at the end, which would follow the link.
+        std::fs::symlink_metadata(path.components().collect::<PathBuf>())
+            .is_ok_and(|meta| meta.is_symlink())
+    };
+    root.parent()
+        .filter(|dir| dir.ends_with(Path::new(".zeal").join("worktrees")))
+        .is_some_and(|dir| is_link(root) || is_link(dir) || dir.parent().is_some_and(is_link))
 }
 
 fn validate_path_chars(field: &str, path: &Path) -> Result<(), SandboxError> {
@@ -550,6 +569,51 @@ mod tests {
         }
     }
 
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(clean_temp_path(link))
+            .arg(clean_temp_path(target))
+            .output()
+            .is_ok_and(|out| out.status.success());
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(target, link).is_ok();
+        assert!(linked, "failed to create a link");
+    }
+
+    #[test]
+    fn a_worktree_that_became_a_link_is_refused() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let base = std::fs::canonicalize(dir.path()).expect("base");
+        let policy = |root: &Path| {
+            SandboxPolicy::for_workspace(
+                SandboxMode::WorkspaceWrite,
+                root.to_path_buf(),
+                base.join("tmp"),
+            )
+        };
+        let outside = base.join("outside");
+        std::fs::create_dir_all(outside.join("worktrees").join("w1")).expect("outside");
+        let worktrees = base.join("repo").join(".zeal").join("worktrees");
+        std::fs::create_dir_all(worktrees.join("real")).expect("worktree");
+        assert!(validate_policy(&policy(&worktrees.join("real"))).is_ok());
+
+        link_dir(&outside, &worktrees.join("linked"));
+        assert!(validate_policy(&policy(&worktrees.join("linked"))).is_err());
+        assert!(validate_policy(&policy(&worktrees.join("linked").join(""))).is_err());
+
+        let other = base.join("other");
+        std::fs::create_dir(&other).expect("other");
+        link_dir(&outside, &other.join(".zeal"));
+        let below = other.join(".zeal").join("worktrees").join("w1");
+        assert!(validate_policy(&policy(&below)).is_err());
+
+        // A workspace that the user opened through a link is their choice.
+        link_dir(&outside, &base.join("workspace"));
+        assert!(validate_policy(&policy(&base.join("workspace"))).is_ok());
+    }
+
     #[test]
     fn a_fixed_root_is_left_out_once_it_became_a_link() {
         let dir = tempfile::TempDir::new().expect("tempdir");
@@ -570,16 +634,7 @@ mod tests {
         );
 
         std::fs::remove_dir(&state).expect("remove");
-        #[cfg(windows)]
-        let linked = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(clean_temp_path(&state))
-            .arg(clean_temp_path(&outside))
-            .output()
-            .is_ok_and(|out| out.status.success());
-        #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(&outside, &state).is_ok();
-        assert!(linked, "failed to create a link");
+        link_dir(&outside, &state);
         assert!(policy.resolved().always_writable_roots.is_empty());
         // The user can still name a link in the settings.
         policy.fixed_roots.clear();
