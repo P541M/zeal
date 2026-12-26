@@ -121,9 +121,9 @@ pub(crate) fn render_left_pane(
             .text_xs()
             .text_color(ThemeTokens::color(tokens.text_muted))
             .child(if state.sessions.is_empty() {
-                "No threads yet"
+                "No chats yet"
             } else {
-                "No matching threads"
+                "No matching chats"
             })
             .into_any_element()
     } else {
@@ -562,84 +562,102 @@ pub(crate) fn render_left_pane(
         .flex_col()
         .gap_2()
         .bg(ThemeTokens::color(tokens.bg_surface))
-        // Threads header + New Chat button
+        // Top action list: New chat + Filter chats
         .child(
             div()
+                .px_2()
+                .pt_1()
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .px_3()
-                .pt_2p5()
-                .pb_1()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child("Workspaces & Threads"),
-                )
+                .flex_col()
+                .gap_1()
                 .child(
                     div()
                         .id("left-new-session")
                         .cursor_pointer()
-                        .flex_shrink_0()
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_xl()
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
                         .flex()
                         .items_center()
-                        .gap_1()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_lg()
-                        .bg(ThemeTokens::color(tokens.bg_pill))
-                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(lucide_icon(Icon::Plus, 12.0, tokens.text_secondary))
-                        .child("New")
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(lucide_icon(Icon::Plus, 14.0, tokens.text_secondary))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(ThemeTokens::color(tokens.text_primary))
+                                        .truncate()
+                                        .child("New chat"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child(state.shortcuts.label(ShortcutAction::NewSession)),
+                        )
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.create_new_session(cx);
                         })),
+                )
+                .child(
+                    div()
+                        .id("thread-filter")
+                        .cursor_text()
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_xl()
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border_hairline))
+                        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(ThemeTokens::color(if filter.is_empty() {
+                            tokens.text_muted
+                        } else {
+                            tokens.text_primary
+                        }))
+                        .child(lucide_icon(Icon::Search, 13.0, tokens.text_muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .when(
+                                    state.key_target() == KeyTarget::ThreadFilter
+                                        && filter.is_empty(),
+                                    |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
+                                )
+                                .child(div().min_w_0().truncate().child(if filter.is_empty() {
+                                    "Filter chats…".to_string()
+                                } else {
+                                    filter.clone()
+                                }))
+                                .when(
+                                    state.key_target() == KeyTarget::ThreadFilter
+                                        && !filter.is_empty(),
+                                    |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
+                                ),
+                        )
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.state.search_open = false;
+                            app.state.input_focus = InputFocus::ThreadFilter;
+                            cx.notify();
+                        })),
                 ),
-        )
-        .child(
-            div()
-                .id("thread-filter")
-                .cursor_text()
-                .mx_2()
-                .mt_1()
-                .px_2()
-                .py_1()
-                .rounded_lg()
-                .border_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
-                .flex()
-                .items_center()
-                .text_xs()
-                .text_color(ThemeTokens::color(if filter.is_empty() {
-                    tokens.text_muted
-                } else {
-                    tokens.text_primary
-                }))
-                .when(
-                    state.key_target() == KeyTarget::ThreadFilter && filter.is_empty(),
-                    |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
-                )
-                .child(div().min_w_0().truncate().child(if filter.is_empty() {
-                    "Filter threads…".to_string()
-                } else {
-                    filter.clone()
-                }))
-                .when(
-                    state.key_target() == KeyTarget::ThreadFilter && !filter.is_empty(),
-                    |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
-                )
-                .on_click(cx.listener(|app, _ev, _w, cx| {
-                    app.state.search_open = false;
-                    app.state.input_focus = InputFocus::ThreadFilter;
-                    cx.notify();
-                })),
         )
         .child(
             div()

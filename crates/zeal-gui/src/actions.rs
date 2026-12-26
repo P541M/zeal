@@ -166,7 +166,7 @@ impl PendingConfirmation {
             Self::DeleteMemory { .. } => {
                 "Permanently delete this persisted memory entry.".to_string()
             }
-            Self::EnableAutoMode { .. } => "In Auto mode, Zeal can edit workspace files and run allowlisted commands automatically without asking for approval each time. Only enable this in trusted repositories where you can review or revert changes with Git.\n\nYou only need to confirm this once for all current and future threads.".to_string(),
+            Self::EnableAutoMode { .. } => "In Auto mode, Zeal can edit workspace files and run allowlisted commands automatically without asking for approval each time. Only enable this in trusted repositories where you can review or revert changes with Git.\n\nYou only need to confirm this once for all current and future chats.".to_string(),
             Self::DiscardSettingsChanges => {
                 "You have unsaved edits in Settings. Close and discard them?".to_string()
             }

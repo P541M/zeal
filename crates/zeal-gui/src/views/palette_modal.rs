@@ -43,7 +43,7 @@ pub(crate) fn render_palette_modal(
     let palette = &app.state.palette;
     let query = palette.query();
     let query_display = if query.is_empty() {
-        "Search threads, settings, commands, or files…".to_string()
+        "Search chats, settings, commands, or files…".to_string()
     } else {
         query.to_string()
     };
@@ -53,7 +53,7 @@ pub(crate) fn render_palette_modal(
         .into_iter()
         .map(|item| {
             let category = match &item.action {
-                PaletteAction::SwitchSession(_) => "Thread".to_string(),
+                PaletteAction::SwitchSession(_) => "Chat".to_string(),
                 _ => sanitize_single_line(&item.category),
             };
             (
@@ -76,7 +76,7 @@ pub(crate) fn render_palette_modal(
             .justify_center()
             .text_xs()
             .text_color(ThemeTokens::color(tokens.text_muted))
-            .child("No matching threads, settings, commands, or files.")
+            .child("No matching chats, settings, commands, or files.")
             .into_any_element()
     } else {
         uniform_list(

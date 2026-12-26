@@ -497,7 +497,7 @@ pub fn build_palette_items(sessions: &[SessionSummary], files: &[String]) -> Vec
             "Toggle Left Pane",
             "View",
             None,
-            "sidebar threads workspaces",
+            "sidebar chats threads workspaces",
             PaletteAction::ToggleLeftPane,
         ),
         item(
