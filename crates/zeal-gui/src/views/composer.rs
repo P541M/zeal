@@ -199,9 +199,9 @@ pub(crate) fn render_composer(
                             .w_full()
                             .min_w_0()
                             .flex()
-                            .items_start()
+                            .items_center()
                             .when(focused, |row| {
-                                row.child(caret_bar(app.caret_visible, 16.0, tokens))
+                                row.child(caret_bar(app.caret_visible, 15.0, tokens))
                             })
                             .child(div().flex_1().min_w_0().child(text_display))
                             .into_any_element()
@@ -228,7 +228,7 @@ pub(crate) fn render_composer(
                             .flex_wrap()
                             .child(div().min_w_0().child(styled))
                             .when(focused && selection.is_none(), |row| {
-                                row.child(caret_bar(app.caret_visible, 16.0, tokens))
+                                row.child(caret_bar(app.caret_visible, 15.0, tokens))
                             })
                             .into_any_element()
                     };
