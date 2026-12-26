@@ -1,7 +1,7 @@
 # Phase 5C Design — Packaging, Signed Updates, Performance, Keybindings and Themes
 
 **Date:** 2026-12-26
-**Status:** Proposed
+**Status:** Approved
 **Architecture Spec:** `docs/ARCHITECTURE_SPEC.md` (§9.2 budgets, §10.1 rows 2, 3 and 15, §12 Phase 5)
 **Depends On:** Phase 4C; protocol 13 from plan 5A Task 1.
 

@@ -1,7 +1,7 @@
 # Phase 5A Design — Browser Tools, Isolated Profile, Live View and Take Control
 
 **Date:** 2026-12-26
-**Status:** Proposed
+**Status:** Approved
 **Architecture Spec:** `docs/ARCHITECTURE_SPEC.md` (§5.6, §7.3, §8.1, §10.1 row 13, §12 Phase 5)
 **Depends On:** Phase 4C (`PROTOCOL_VERSION = 12`, `SCHEMA_VERSION = 10`) and the forward proxy of Phase 5B (`zeal-sandbox::{net_policy, proxy}`, plan 5B Task 1).
 

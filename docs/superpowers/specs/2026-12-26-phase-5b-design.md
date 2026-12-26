@@ -1,7 +1,7 @@
 # Phase 5B Design — Network Allowlist, System Call Filter and AppContainer
 
 **Date:** 2026-12-26
-**Status:** Proposed
+**Status:** Approved
 **Architecture Spec:** `docs/ARCHITECTURE_SPEC.md` (§8.3, §12 Phase 5)
 **Depends On:** Phase 4C (`zeal-sandbox` with Job Objects, Seatbelt and `bwrap`).
 
