@@ -44,10 +44,12 @@ pub(crate) fn render_settings_overlay(
     let mut rail = div()
         .id("settings-nav-rail")
         .w(px(192.0))
-        .h_full()
+        .min_h_0()
+        .mb_2()
         .overflow_y_scroll()
-        .bg(ThemeTokens::color(tokens.bg_surface))
-        .p_2()
+        .px_2()
+        .pt_1()
+        .pb_2()
         .flex()
         .flex_col()
         .gap_0p5();
@@ -62,11 +64,7 @@ pub(crate) fn render_settings_overlay(
                 .py(px(if compact { 4.0 } else { 6.0 }))
                 .rounded_lg()
                 .text_xs()
-                .bg(ThemeTokens::color(if selected {
-                    tokens.accent_soft
-                } else {
-                    tokens.bg_surface
-                }))
+                .when(selected, |el| el.bg(ThemeTokens::color(tokens.accent_soft)))
                 .text_color(ThemeTokens::color(if selected {
                     tokens.text_primary
                 } else {
@@ -168,7 +166,6 @@ pub(crate) fn render_settings_overlay(
                         .justify_between()
                         .px_4()
                         .py_3()
-                        .bg(ThemeTokens::color(tokens.bg_surface))
                         .child(
                             div()
                                 .flex()
