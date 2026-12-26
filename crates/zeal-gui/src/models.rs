@@ -1,0 +1,776 @@
+//! Curated model catalog, connected-provider filtering, and adaptive reasoning-level clamping.
+
+use zeal_protocol::{
+    ApiKeySource, BackendAvailability, BackendKind, LlmProviderKind, ProviderKeyStatus,
+};
+
+/// Visual provider brand shown in the chat-pane pill and model selector headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProviderBrand {
+    Anthropic,
+    Gemini,
+    OpenAi,
+    ClaudeCode,
+    Codex,
+    Acp,
+}
+
+impl ProviderBrand {
+    /// Human-readable provider display name.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Anthropic => "Anthropic",
+            Self::Gemini => "Gemini",
+            Self::OpenAi => "OpenAI",
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Acp => "ACP",
+        }
+    }
+
+    /// Uppercase section header title inside the model selector popup.
+    #[must_use]
+    pub const fn section_title(self) -> &'static str {
+        match self {
+            Self::Anthropic => "ANTHROPIC",
+            Self::Gemini => "GEMINI",
+            Self::OpenAi => "OPENAI",
+            Self::ClaudeCode => "CLAUDE CODE",
+            Self::Codex => "CODEX",
+            Self::Acp => "ACP",
+        }
+    }
+
+    /// Embedded SVG asset path served by [`crate::icons::LucideAssets`].
+    #[must_use]
+    pub const fn logo_asset_path(self) -> &'static str {
+        match self {
+            Self::Anthropic => "providers/anthropic.svg",
+            Self::Gemini => "providers/gemini.svg",
+            Self::OpenAi => "providers/openai.svg",
+            Self::ClaudeCode => "providers/claude.svg",
+            Self::Codex => "providers/codex.svg",
+            Self::Acp => "providers/acp.svg",
+        }
+    }
+
+    /// Canonical display order for provider groups in the model selector popup.
+    pub const ORDER: [Self; 6] = [
+        Self::Anthropic,
+        Self::Gemini,
+        Self::OpenAi,
+        Self::ClaudeCode,
+        Self::Codex,
+        Self::Acp,
+    ];
+}
+
+/// Ordered reasoning effort stops supported by models in the selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReasoningLevel {
+    Off = 0,
+    Low = 1,
+    Medium = 2,
+    High = 3,
+    XHigh = 4,
+}
+
+impl ReasoningLevel {
+    /// Canonical lowercase wire string persisted in SQLite and sent to backends.
+    #[must_use]
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+        }
+    }
+
+    /// Parses a wire string (`"off"`, `"low"`, `"medium"`, `"high"`, `"xhigh"` / `"max"`).
+    #[must_use]
+    pub fn from_wire_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Some(Self::Off),
+            "low" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" | "extra_high" | "extra-high" | "max" => Some(Self::XHigh),
+            _ => None,
+        }
+    }
+
+    /// Clean display label shown on the right of the reasoning slider header.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::XHigh => "Extra High",
+        }
+    }
+
+    /// Compact label shown under each detent stop and in the chat-pane pill.
+    #[must_use]
+    pub const fn tick_label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Low => "Low",
+            Self::Medium => "Med",
+            Self::High => "High",
+            Self::XHigh => "XHigh",
+        }
+    }
+
+    /// Normalized thermal intensity in `0.0..=1.0` driving slider color & glow.
+    #[must_use]
+    pub const fn thermal_intensity(self) -> f32 {
+        match self {
+            Self::Off => 0.0,
+            Self::Low => 0.25,
+            Self::Medium => 0.50,
+            Self::High => 0.78,
+            Self::XHigh => 1.0,
+        }
+    }
+}
+
+/// Metadata for a single selectable model entry in the popup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSpec {
+    pub id: String,
+    pub display_name: String,
+    pub provider: ProviderBrand,
+    pub backend: BackendKind,
+    pub acp_agent: Option<String>,
+    pub supported_reasoning: Vec<ReasoningLevel>,
+    /// Eagerly sent on the wire when a user picks this model without a compatible active level.
+    pub default_reasoning: Option<ReasoningLevel>,
+    /// Accurately reflects provider behavior when a session arrives with `reasoning_effort == None`.
+    pub unset_display_reasoning: Option<ReasoningLevel>,
+    pub context_window_tokens: u64,
+}
+
+/// Group of selectable models belonging to a single provider brand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderGroup {
+    pub brand: ProviderBrand,
+    pub models: Vec<ModelSpec>,
+}
+
+/// Returns the full curated model catalog including any available ACP agents.
+#[must_use]
+pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelSpec> {
+    use ReasoningLevel as R;
+
+    let mut models = vec![
+        // Anthropic (Direct API — BackendKind::Native)
+        ModelSpec {
+            id: "anthropic/claude-opus-4-6".to_string(),
+            display_name: "Claude Opus 4.6".to_string(),
+            provider: ProviderBrand::Anthropic,
+            backend: BackendKind::Native,
+            acp_agent: None,
+            supported_reasoning: vec![R::Off, R::Low, R::Medium, R::High, R::XHigh],
+            default_reasoning: Some(R::Medium),
+            unset_display_reasoning: Some(R::Off),
+            context_window_tokens: 200_000,
+        },
+        ModelSpec {
+            id: "anthropic/claude-sonnet-4-6".to_string(),
+            display_name: "Claude Sonnet 4.6".to_string(),
+            provider: ProviderBrand::Anthropic,
+            backend: BackendKind::Native,
+            acp_agent: None,
+            supported_reasoning: vec![R::Off, R::Low, R::Medium, R::High],
+            default_reasoning: Some(R::Medium),
+            unset_display_reasoning: Some(R::Off),
+            context_window_tokens: 200_000,
+        },
+        ModelSpec {
+            id: "anthropic/claude-haiku-4-5".to_string(),
+            display_name: "Claude Haiku 4.5".to_string(),
+            provider: ProviderBrand::Anthropic,
+            backend: BackendKind::Native,
+            acp_agent: None,
+            supported_reasoning: vec![R::Off, R::Low, R::Medium, R::High],
+            default_reasoning: Some(R::Off),
+            unset_display_reasoning: Some(R::Off),
+            context_window_tokens: 200_000,
+        },
+        // Gemini (Direct API — BackendKind::Native)
+        ModelSpec {
+            id: "gemini/gemini-3.1-pro-preview".to_string(),
+            display_name: "Gemini 3.1 Pro".to_string(),
+            provider: ProviderBrand::Gemini,
+            backend: BackendKind::Native,
+            acp_agent: None,
+            supported_reasoning: vec![R::Low, R::Medium, R::High, R::XHigh],
+            default_reasoning: Some(R::Medium),
+            unset_display_reasoning: Some(R::Medium),
+            context_window_tokens: 1_000_000,
+        },
+        ModelSpec {
+            id: "gemini/gemini-2.5-pro".to_string(),
+            display_name: "Gemini 2.5 Pro".to_string(),
+            provider: ProviderBrand::Gemini,
+            backend: BackendKind::Native,
+            acp_agent: None,
+            supported_reasoning: vec![R::Low, R::Medium, R::High, R::XHigh],
+            default_reasoning: Some(R::Medium),
+            unset_display_reasoning: Some(R::Medium),
+            context_window_tokens: 1_000_000,
+        },
+        ModelSpec {
+            id: "gemini/gemini-2.5-flash".to_string(),
+            display_name: "Gemini 2.5 Flash".to_string(),
+            provider: ProviderBrand::Gemini,
+            backend: BackendKind::Native,
+            acp_agent: None,
+            supported_reasoning: vec![R::Off, R::Low, R::Medium, R::High],
+            default_reasoning: Some(R::Low),
+            unset_display_reasoning: Some(R::Low),
+            context_window_tokens: 1_000_000,
+        },
+        // OpenAI (Direct API — BackendKind::Native)
+        ModelSpec {
+            id: "openai/gpt-5.4".to_string(),
+            display_name: "GPT-5.4".to_string(),
+            provider: ProviderBrand::OpenAi,
+            backend: BackendKind::Native,
+            acp_agent: None,
+            supported_reasoning: vec![R::Low, R::Medium, R::High, R::XHigh],
+            default_reasoning: Some(R::Medium),
+            unset_display_reasoning: Some(R::Medium),
+            context_window_tokens: 200_000,
+        },
+        ModelSpec {
+            id: "openai/gpt-5.3-codex".to_string(),
+            display_name: "GPT-5.3 Codex".to_string(),
+            provider: ProviderBrand::OpenAi,
+            backend: BackendKind::Native,
+            acp_agent: None,
+            supported_reasoning: vec![R::Low, R::Medium, R::High, R::XHigh],
+            default_reasoning: Some(R::Medium),
+            unset_display_reasoning: Some(R::Medium),
+            context_window_tokens: 200_000,
+        },
+        ModelSpec {
+            id: "openai/o4-mini".to_string(),
+            display_name: "o4-mini".to_string(),
+            provider: ProviderBrand::OpenAi,
+            backend: BackendKind::Native,
+            acp_agent: None,
+            supported_reasoning: vec![R::Low, R::Medium, R::High],
+            default_reasoning: Some(R::Medium),
+            unset_display_reasoning: Some(R::Medium),
+            context_window_tokens: 200_000,
+        },
+        ModelSpec {
+            id: "openai/gpt-4o".to_string(),
+            display_name: "GPT-4o".to_string(),
+            provider: ProviderBrand::OpenAi,
+            backend: BackendKind::Native,
+            acp_agent: None,
+            supported_reasoning: Vec::new(),
+            default_reasoning: None,
+            unset_display_reasoning: None,
+            context_window_tokens: 128_000,
+        },
+        // Claude Code (CLI — BackendKind::Claude)
+        ModelSpec {
+            id: "claude-opus-4-6".to_string(),
+            display_name: "Claude Opus 4.6".to_string(),
+            provider: ProviderBrand::ClaudeCode,
+            backend: BackendKind::Claude,
+            acp_agent: None,
+            supported_reasoning: vec![R::Low, R::Medium, R::High, R::XHigh],
+            default_reasoning: Some(R::Medium),
+            unset_display_reasoning: Some(R::Medium),
+            context_window_tokens: 200_000,
+        },
+        ModelSpec {
+            id: "claude-sonnet-4-6".to_string(),
+            display_name: "Claude Sonnet 4.6".to_string(),
+            provider: ProviderBrand::ClaudeCode,
+            backend: BackendKind::Claude,
+            acp_agent: None,
+            supported_reasoning: vec![R::Low, R::Medium, R::High],
+            default_reasoning: Some(R::Medium),
+            unset_display_reasoning: Some(R::Medium),
+            context_window_tokens: 200_000,
+        },
+        ModelSpec {
+            id: "claude-haiku-4-5".to_string(),
+            display_name: "Claude Haiku 4.5".to_string(),
+            provider: ProviderBrand::ClaudeCode,
+            backend: BackendKind::Claude,
+            acp_agent: None,
+            supported_reasoning: vec![R::Off, R::Low, R::Medium],
+            default_reasoning: Some(R::Off),
+            unset_display_reasoning: Some(R::Off),
+            context_window_tokens: 200_000,
+        },
+        // Codex (CLI — BackendKind::Codex)
+        ModelSpec {
+            id: "gpt-5.3-codex".to_string(),
+            display_name: "GPT-5.3 Codex".to_string(),
+            provider: ProviderBrand::Codex,
+            backend: BackendKind::Codex,
+            acp_agent: None,
+            supported_reasoning: vec![R::Low, R::Medium, R::High, R::XHigh],
+            default_reasoning: Some(R::Medium),
+            unset_display_reasoning: Some(R::Medium),
+            context_window_tokens: 200_000,
+        },
+        ModelSpec {
+            id: "gpt-5.4".to_string(),
+            display_name: "GPT-5.4".to_string(),
+            provider: ProviderBrand::Codex,
+            backend: BackendKind::Codex,
+            acp_agent: None,
+            supported_reasoning: vec![R::Low, R::Medium, R::High, R::XHigh],
+            default_reasoning: Some(R::Medium),
+            unset_display_reasoning: Some(R::Medium),
+            context_window_tokens: 200_000,
+        },
+        ModelSpec {
+            id: "o4-mini".to_string(),
+            display_name: "o4-mini".to_string(),
+            provider: ProviderBrand::Codex,
+            backend: BackendKind::Codex,
+            acp_agent: None,
+            supported_reasoning: vec![R::Low, R::Medium, R::High],
+            default_reasoning: Some(R::Medium),
+            unset_display_reasoning: Some(R::Medium),
+            context_window_tokens: 200_000,
+        },
+    ];
+
+    // Dynamic ACP entries for installed/available ACP agents.
+    for entry in available_backends {
+        if entry.backend == BackendKind::Acp
+            && entry.available
+            && let Some(agent_name) = entry.acp_agent.as_deref().filter(|s| !s.trim().is_empty())
+        {
+            models.push(ModelSpec {
+                id: agent_name.to_string(),
+                display_name: acp_agent_display_name(agent_name),
+                provider: ProviderBrand::Acp,
+                backend: BackendKind::Acp,
+                acp_agent: Some(agent_name.to_string()),
+                supported_reasoning: Vec::new(),
+                default_reasoning: None,
+                unset_display_reasoning: None,
+                context_window_tokens: 200_000,
+            });
+        }
+    }
+
+    models
+}
+
+fn acp_agent_display_name(agent: &str) -> String {
+    match agent {
+        "agy" => "Antigravity (agy)".to_string(),
+        "gemini" => "Gemini CLI".to_string(),
+        "opencode" => "OpenCode".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn api_provider_connected(keys: &[ProviderKeyStatus], provider: LlmProviderKind) -> bool {
+    keys.iter()
+        .any(|k| k.provider == provider && k.source != ApiKeySource::None)
+}
+
+fn cli_backend_available(available: &[BackendAvailability], backend: BackendKind) -> bool {
+    available
+        .iter()
+        .any(|b| b.backend == backend && b.available)
+}
+
+/// Returns `true` if at least one direct API key or external CLI/ACP backend is connected.
+#[must_use]
+pub fn has_any_connected_provider(
+    provider_keys: &[ProviderKeyStatus],
+    available_backends: &[BackendAvailability],
+) -> bool {
+    provider_keys.iter().any(|k| k.source != ApiKeySource::None)
+        || available_backends.iter().any(|b| b.available)
+}
+
+fn model_matches_active(
+    spec: &ModelSpec,
+    active_backend: BackendKind,
+    active_model: Option<&str>,
+    active_acp_agent: Option<&str>,
+) -> bool {
+    if spec.backend != active_backend {
+        return false;
+    }
+    if active_backend == BackendKind::Acp {
+        return spec.acp_agent.as_deref() == active_acp_agent;
+    }
+    let Some(raw) = active_model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if spec.id.eq_ignore_ascii_case(raw) {
+        return true;
+    }
+    // Match bare model names against prefixed Native catalog IDs (e.g. "claude-opus-4-6" == "anthropic/claude-opus-4-6").
+    spec.id
+        .split_once('/')
+        .is_some_and(|(_, bare)| bare.eq_ignore_ascii_case(raw))
+}
+
+fn synthesize_fallback_spec(
+    active_backend: BackendKind,
+    active_model: Option<&str>,
+    active_acp_agent: Option<&str>,
+) -> ModelSpec {
+    let trimmed_model = active_model.map(str::trim).filter(|s| !s.is_empty());
+    let (provider, display_name, id) = match active_backend {
+        BackendKind::Native => {
+            let model_id = trimmed_model.unwrap_or("default").to_string();
+            let lower = model_id.to_ascii_lowercase();
+            let brand = if lower.starts_with("gemini") || lower.starts_with("gemini/") {
+                ProviderBrand::Gemini
+            } else if lower.starts_with("openai/")
+                || lower.starts_with("gpt")
+                || lower.starts_with("o1")
+                || lower.starts_with("o3")
+                || lower.starts_with("o4")
+                || lower.starts_with("codex")
+            {
+                ProviderBrand::OpenAi
+            } else {
+                ProviderBrand::Anthropic
+            };
+            let bare = model_id
+                .split_once('/')
+                .map_or(model_id.as_str(), |(_, rest)| rest);
+            (brand, bare.to_string(), model_id)
+        }
+        BackendKind::Claude => (
+            ProviderBrand::ClaudeCode,
+            trimmed_model
+                .map(str::to_string)
+                .unwrap_or_else(|| "Claude (default)".to_string()),
+            trimmed_model.unwrap_or("").to_string(),
+        ),
+        BackendKind::Codex => (
+            ProviderBrand::Codex,
+            trimmed_model
+                .map(str::to_string)
+                .unwrap_or_else(|| "Codex (default)".to_string()),
+            trimmed_model.unwrap_or("").to_string(),
+        ),
+        BackendKind::Acp => {
+            let agent = active_acp_agent.unwrap_or("acp");
+            (
+                ProviderBrand::Acp,
+                acp_agent_display_name(agent),
+                agent.to_string(),
+            )
+        }
+        BackendKind::Echo => (
+            ProviderBrand::Acp,
+            trimmed_model
+                .map(str::to_string)
+                .unwrap_or_else(|| "Echo".to_string()),
+            trimmed_model.unwrap_or("echo").to_string(),
+        ),
+    };
+
+    ModelSpec {
+        id,
+        display_name,
+        provider,
+        backend: active_backend,
+        acp_agent: active_acp_agent.map(str::to_string),
+        supported_reasoning: Vec::new(),
+        default_reasoning: None,
+        unset_display_reasoning: None,
+        context_window_tokens: 200_000,
+    }
+}
+
+/// Filters the curated catalog to connected providers and synthesizes a fallback entry
+/// when the active session's backend/model is not otherwise visible.
+#[must_use]
+pub fn visible_provider_groups(
+    provider_keys: &[ProviderKeyStatus],
+    available_backends: &[BackendAvailability],
+    active_backend: BackendKind,
+    active_model: Option<&str>,
+    active_acp_agent: Option<&str>,
+) -> Vec<ProviderGroup> {
+    let catalog = curated_catalog(available_backends);
+    let mut groups: Vec<ProviderGroup> = Vec::new();
+
+    for brand in ProviderBrand::ORDER {
+        let connected = match brand {
+            ProviderBrand::Anthropic => api_provider_connected(provider_keys, LlmProviderKind::Anthropic),
+            ProviderBrand::Gemini => api_provider_connected(provider_keys, LlmProviderKind::Gemini),
+            ProviderBrand::OpenAi => api_provider_connected(provider_keys, LlmProviderKind::OpenAi),
+            ProviderBrand::ClaudeCode => cli_backend_available(available_backends, BackendKind::Claude),
+            ProviderBrand::Codex => cli_backend_available(available_backends, BackendKind::Codex),
+            ProviderBrand::Acp => cli_backend_available(available_backends, BackendKind::Acp),
+        };
+        if !connected {
+            continue;
+        }
+        let models: Vec<ModelSpec> = catalog
+            .iter()
+            .filter(|m| m.provider == brand)
+            .cloned()
+            .collect();
+        if !models.is_empty() {
+            groups.push(ProviderGroup { brand, models });
+        }
+    }
+
+    let active_present = groups.iter().any(|g| {
+        g.models
+            .iter()
+            .any(|m| model_matches_active(m, active_backend, active_model, active_acp_agent))
+    });
+
+    if !active_present {
+        // Check if active matches a catalog entry whose provider wasn't marked connected yet,
+        // otherwise synthesize a clean fallback entry.
+        let fallback = catalog
+            .iter()
+            .find(|m| model_matches_active(m, active_backend, active_model, active_acp_agent))
+            .cloned()
+            .unwrap_or_else(|| {
+                synthesize_fallback_spec(active_backend, active_model, active_acp_agent)
+            });
+        if let Some(group) = groups.iter_mut().find(|g| g.brand == fallback.provider) {
+            group.models.insert(0, fallback);
+        } else {
+            groups.insert(
+                0,
+                ProviderGroup {
+                    brand: fallback.provider,
+                    models: vec![fallback],
+                },
+            );
+        }
+    }
+
+    groups
+}
+
+/// Resolves the [`ModelSpec`] matching the session's active backend/model/acp_agent.
+#[must_use]
+pub fn resolve_active_model(
+    groups: &[ProviderGroup],
+    active_backend: BackendKind,
+    active_model: Option<&str>,
+    active_acp_agent: Option<&str>,
+) -> ModelSpec {
+    for group in groups {
+        if let Some(found) = group
+            .models
+            .iter()
+            .find(|m| model_matches_active(m, active_backend, active_model, active_acp_agent))
+        {
+            return found.clone();
+        }
+    }
+    // If active_model is None on a known CLI backend, match its first visible entry if present.
+    if active_model.is_none_or(|s| s.trim().is_empty()) {
+        for group in groups {
+            if let Some(first) = group.models.iter().find(|m| {
+                m.backend == active_backend
+                    && (active_backend != BackendKind::Acp
+                        || m.acp_agent.as_deref() == active_acp_agent)
+            }) {
+                return first.clone();
+            }
+        }
+    }
+    synthesize_fallback_spec(active_backend, active_model, active_acp_agent)
+}
+
+/// Returns the effective [`ReasoningLevel`] to display for `spec` given the session's wire `effort`.
+#[must_use]
+pub fn effective_reasoning_level(
+    spec: &ModelSpec,
+    wire_effort: Option<&str>,
+) -> Option<ReasoningLevel> {
+    if spec.supported_reasoning.is_empty() {
+        return None;
+    }
+    match wire_effort.and_then(ReasoningLevel::from_wire_str) {
+        Some(parsed) => clamp_reasoning_for_switch(spec, Some(parsed)),
+        None => spec
+            .unset_display_reasoning
+            .or(spec.default_reasoning)
+            .and_then(|lvl| clamp_reasoning_for_switch(spec, Some(lvl))),
+    }
+}
+
+/// Clamps `current` onto `target`'s supported reasoning stops when switching models.
+#[must_use]
+pub fn clamp_reasoning_for_switch(
+    target: &ModelSpec,
+    current: Option<ReasoningLevel>,
+) -> Option<ReasoningLevel> {
+    if target.supported_reasoning.is_empty() {
+        return None;
+    }
+    let Some(cur) = current else {
+        return target
+            .default_reasoning
+            .filter(|d| target.supported_reasoning.contains(d))
+            .or_else(|| target.supported_reasoning.first().copied());
+    };
+    if target.supported_reasoning.contains(&cur) {
+        return Some(cur);
+    }
+    // Prefer clamping downward to the highest supported stop <= cur; otherwise pick lowest >= cur.
+    target
+        .supported_reasoning
+        .iter()
+        .copied()
+        .rev()
+        .find(|&lvl| lvl <= cur)
+        .or_else(|| target.supported_reasoning.first().copied())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(provider: LlmProviderKind, source: ApiKeySource) -> ProviderKeyStatus {
+        ProviderKeyStatus { provider, source }
+    }
+
+    fn cli(backend: BackendKind, acp_agent: Option<&str>, available: bool) -> BackendAvailability {
+        BackendAvailability {
+            backend,
+            acp_agent: acp_agent.map(str::to_string),
+            available,
+        }
+    }
+
+    #[test]
+    fn filters_to_connected_api_providers_and_available_clis() {
+        let keys = vec![
+            key(LlmProviderKind::Anthropic, ApiKeySource::Keychain),
+            key(LlmProviderKind::OpenAi, ApiKeySource::None),
+            key(LlmProviderKind::Gemini, ApiKeySource::None),
+        ];
+        let clis = vec![
+            cli(BackendKind::Claude, None, false),
+            cli(BackendKind::Codex, None, true),
+            cli(BackendKind::Acp, Some("agy"), false),
+        ];
+        assert!(has_any_connected_provider(&keys, &clis));
+        let groups = visible_provider_groups(
+            &keys,
+            &clis,
+            BackendKind::Native,
+            Some("anthropic/claude-opus-4-6"),
+            None,
+        );
+        let brands: Vec<ProviderBrand> = groups.iter().map(|g| g.brand).collect();
+        assert_eq!(brands, vec![ProviderBrand::Anthropic, ProviderBrand::Codex]);
+    }
+
+    #[test]
+    fn synthesizes_fallback_when_zero_providers_connected() {
+        let keys = vec![
+            key(LlmProviderKind::Anthropic, ApiKeySource::None),
+            key(LlmProviderKind::OpenAi, ApiKeySource::None),
+            key(LlmProviderKind::Gemini, ApiKeySource::None),
+        ];
+        let clis = vec![
+            cli(BackendKind::Claude, None, false),
+            cli(BackendKind::Codex, None, false),
+        ];
+        assert!(!has_any_connected_provider(&keys, &clis));
+        let groups = visible_provider_groups(&keys, &clis, BackendKind::Claude, None, None);
+        assert!(!groups.is_empty(), "popup must never be empty");
+        let active = resolve_active_model(&groups, BackendKind::Claude, None, None);
+        assert_eq!(active.provider, ProviderBrand::ClaudeCode);
+    }
+
+    #[test]
+    fn clamps_xhigh_down_to_high_and_clears_for_gpt4o() {
+        let catalog = curated_catalog(&[]);
+        let flash = catalog
+            .iter()
+            .find(|m| m.id == "gemini/gemini-2.5-flash")
+            .expect("gemini flash");
+        let gpt4o = catalog
+            .iter()
+            .find(|m| m.id == "openai/gpt-4o")
+            .expect("gpt-4o");
+        let opus = catalog
+            .iter()
+            .find(|m| m.id == "anthropic/claude-opus-4-6")
+            .expect("opus");
+
+        assert_eq!(
+            clamp_reasoning_for_switch(flash, Some(ReasoningLevel::XHigh)),
+            Some(ReasoningLevel::High)
+        );
+        assert_eq!(
+            clamp_reasoning_for_switch(gpt4o, Some(ReasoningLevel::XHigh)),
+            None
+        );
+        assert_eq!(
+            clamp_reasoning_for_switch(opus, None),
+            Some(ReasoningLevel::Medium)
+        );
+    }
+
+    #[test]
+    fn effective_reasoning_respects_unset_provider_defaults() {
+        let catalog = curated_catalog(&[]);
+        let opus = catalog
+            .iter()
+            .find(|m| m.id == "anthropic/claude-opus-4-6")
+            .expect("opus");
+        let pro = catalog
+            .iter()
+            .find(|m| m.id == "gemini/gemini-2.5-pro")
+            .expect("gemini pro");
+
+        assert_eq!(effective_reasoning_level(opus, None), Some(ReasoningLevel::Off));
+        assert_eq!(effective_reasoning_level(pro, None), Some(ReasoningLevel::Medium));
+        assert_eq!(
+            effective_reasoning_level(opus, Some("high")),
+            Some(ReasoningLevel::High)
+        );
+    }
+
+    #[test]
+    fn dynamic_acp_agents_appear_when_available() {
+        let clis = vec![
+            cli(BackendKind::Acp, Some("agy"), true),
+            cli(BackendKind::Acp, Some("my-agent"), true),
+            cli(BackendKind::Acp, Some("opencode"), false),
+        ];
+        let groups = visible_provider_groups(&[], &clis, BackendKind::Acp, None, Some("agy"));
+        let acp_group = groups
+            .iter()
+            .find(|g| g.brand == ProviderBrand::Acp)
+            .expect("ACP group");
+        let names: Vec<Option<&str>> = acp_group
+            .models
+            .iter()
+            .map(|m| m.acp_agent.as_deref())
+            .collect();
+        assert_eq!(names, vec![Some("agy"), Some("my-agent")]);
+        assert!(acp_group.models.iter().all(|m| m.supported_reasoning.is_empty()));
+    }
+}
