@@ -263,8 +263,10 @@ async fn core_engine_worktree_create_diff_selective_apply_and_remove() {
         CommandOutcome::Direct(ServerEvent::WorktreeMerged {
             applied_files,
             applied_hunks,
+            applied_hunk_ids,
             ..
         }) => {
+            assert_eq!(applied_hunk_ids, vec![files[0].hunks[0].id.clone()]);
             assert_eq!(applied_files, vec!["main.rs".to_string()]);
             assert_eq!(applied_hunks, 1);
         }

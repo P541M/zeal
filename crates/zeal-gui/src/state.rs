@@ -1227,21 +1227,15 @@ impl GuiState {
                 worktree_id,
                 applied_files,
                 applied_hunks,
+                applied_hunk_ids,
             } => {
-                let hunk_ids = match self.in_flight.take() {
-                    Some(PendingConfirmation::MergeWorktreeHunks {
-                        worktree_id: merged,
-                        hunk_ids,
-                        ..
-                    }) if merged == worktree_id => hunk_ids,
-                    other => {
-                        self.in_flight = other;
-                        Vec::new()
-                    }
-                };
+                if matches!(&self.in_flight, Some(PendingConfirmation::MergeWorktreeHunks { worktree_id: merged, .. }) if *merged == worktree_id)
+                {
+                    self.in_flight = None;
+                }
                 self.right_pane.diffs.record_merged(
                     &worktree_id,
-                    hunk_ids,
+                    applied_hunk_ids,
                     &applied_files,
                     applied_hunks,
                 );

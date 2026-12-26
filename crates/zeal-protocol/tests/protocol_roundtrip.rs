@@ -519,7 +519,7 @@ async fn roundtrip_phase_3a_acp_and_worktree_types() {
         path: "src/lib.rs".to_string(),
         status: FileDiffStatus::Modified,
         hunks: vec![DiffHunk {
-            id: "src/lib.rs#0:deadbeef".to_string(),
+            id: "src/lib.rs#deadbeef".to_string(),
             old_start: 1,
             old_lines: 2,
             new_start: 1,
@@ -568,7 +568,7 @@ async fn roundtrip_phase_3a_acp_and_worktree_types() {
         },
         ClientCommand::ApplyWorktreeHunks {
             worktree_id: "wt-1".to_string(),
-            selected_hunk_ids: vec!["src/lib.rs#0:deadbeef".to_string()],
+            selected_hunk_ids: vec!["src/lib.rs#deadbeef".to_string()],
         },
         ClientCommand::RemoveWorktree {
             worktree_id: "wt-1".to_string(),
@@ -636,6 +636,7 @@ async fn roundtrip_phase_3a_acp_and_worktree_types() {
             worktree_id: "wt-1".to_string(),
             applied_files: vec!["src/lib.rs".to_string()],
             applied_hunks: 1,
+            applied_hunk_ids: vec!["src/lib.rs#deadbeef".to_string()],
         },
     ];
     for (idx, event) in events.into_iter().enumerate() {

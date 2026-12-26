@@ -1004,6 +1004,7 @@ impl TuiApp {
                 worktree_id,
                 applied_files,
                 applied_hunks,
+                ..
             } => {
                 self.push_system(format!(
                     "merged {applied_hunks} hunk(s) from {worktree_id} ({})",

@@ -600,7 +600,7 @@ fn build_hunks(
     let groups = diff.grouped_ops(CONTEXT_RADIUS);
     let mut hunks = Vec::new();
 
-    for (idx, group) in groups.into_iter().enumerate() {
+    for group in groups {
         let mut lines = Vec::new();
         let mut old_start = usize::MAX;
         let mut old_end = 0usize;
@@ -632,7 +632,7 @@ fn build_hunks(
         if new_start == usize::MAX {
             new_start = 0;
         }
-        let id = hunk_id(rel, status, idx, old_start, &lines);
+        let id = hunk_id(rel, status, old_start, &lines);
         hunks.push(WorkspaceDiffHunk {
             id,
             old_start: old_start + 1,
@@ -651,7 +651,7 @@ fn build_hunks(
         )
     {
         hunks.push(WorkspaceDiffHunk {
-            id: hunk_id(rel, status, 0, 0, &[]),
+            id: hunk_id(rel, status, 0, &[]),
             old_start: 0,
             old_lines: 0,
             new_start: 0,
@@ -663,11 +663,11 @@ fn build_hunks(
     hunks
 }
 
-/// Identifies what the user reviews: the change itself, and where in the file it is made.
+/// Identifies what the user reviews: the change itself, and where in the original file it is
+/// made. Other changes to the file do not alter it.
 fn hunk_id(
     rel: &str,
     status: WorkspaceFileDiffStatus,
-    idx: usize,
     old_start: usize,
     lines: &[WorkspaceDiffLine],
 ) -> String {
@@ -693,7 +693,7 @@ fn hunk_id(
     let digest = hasher.finalize();
     // Complete, so that nobody can prepare another hunk with the ID of a reviewed one.
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    format!("{rel}#{idx}:{hex}")
+    format!("{rel}#{hex}")
 }
 
 fn split_lines_preserving_trailing(norm: &str) -> (Vec<String>, bool) {

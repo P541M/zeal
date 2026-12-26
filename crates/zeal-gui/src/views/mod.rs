@@ -325,6 +325,7 @@ impl ZealGuiApp {
                 self.state.status_message = Some("Reconnected to daemon".to_string());
                 self._poller = Self::spawn_event_loop(wake, cx);
                 self.state.right_pane.forget_terminals();
+                self.state.right_pane.diffs.mark_outdated();
                 self.send(ClientCommand::ListSessions);
                 if let Some(session_id) = self.state.active_session_id.clone() {
                     self.load_session(&session_id);

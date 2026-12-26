@@ -179,6 +179,8 @@ pub struct DiffPanelState {
     /// Hunks that were merged, for each worktree. A diff still contains them, because it
     /// always starts at the commit that the worktree was made from.
     merged_hunks: HashMap<String, HashSet<String>>,
+    /// The connection ended, so the diff can be out of date and no requested one arrives.
+    outdated: bool,
     rows: CachedRows<DiffRow>,
 }
 
@@ -205,15 +207,24 @@ impl DiffPanelState {
             self.review = None;
         }
         self.requested_worktree_id = worktree_id;
+        self.outdated = false;
+    }
+
+    /// Makes the shown diff count as not loaded, but keeps the selection for the next one.
+    pub fn mark_outdated(&mut self) {
+        self.requested_worktree_id = None;
+        self.outdated = true;
     }
 
     /// Whether a diff of `worktree_id` was requested or is shown.
     #[must_use]
     pub fn awaits(&self, worktree_id: &str) -> bool {
-        self.requested_worktree_id
-            .as_deref()
-            .or(self.worktree_id.as_deref())
-            == Some(worktree_id)
+        !self.outdated
+            && self
+                .requested_worktree_id
+                .as_deref()
+                .or(self.worktree_id.as_deref())
+                == Some(worktree_id)
     }
 
     /// Applies a `DiffUpdated` event.
@@ -990,7 +1001,8 @@ impl RightPaneState {
     }
 
     /// Feeds live `TerminalOutput` bytes into `session_id`'s terminal screen. Skips output
-    /// that the screen already shows, and output of earlier terminals.
+    /// that the screen already shows, and output of earlier terminals. Also skips terminals
+    /// that were never opened here: opening one then loads its earlier output too.
     pub fn apply_terminal_output(
         &mut self,
         session_id: &str,
@@ -998,6 +1010,9 @@ impl RightPaneState {
         output_seq: u64,
         data: &str,
     ) {
+        if !self.terminals.contains_key(session_id) {
+            return;
+        }
         match self.terminal_positions.get_mut(session_id) {
             Some(shown) if terminal_id < shown.terminal_id => return,
             Some(shown) if terminal_id == shown.terminal_id => {
@@ -1011,22 +1026,23 @@ impl RightPaneState {
                 self.restart_screen(session_id, terminal_id, output_seq);
             }
         }
-        let screen = self
-            .terminals
-            .entry(session_id.to_string())
-            .or_insert_with(|| TerminalScreen::new(DEFAULT_TERMINAL_ROWS, DEFAULT_TERMINAL_COLS));
-        screen.queue_bytes(data.as_bytes());
-        screen.process_queued(TERMINAL_OUTPUT_AT_ONCE);
+        if let Some(screen) = self.terminals.get_mut(session_id) {
+            screen.queue_bytes(data.as_bytes());
+            screen.process_queued(TERMINAL_OUTPUT_AT_ONCE);
+        }
     }
 
     /// Marks `session_id`'s terminal screen as exited with `exit_code`, unless it shows a
-    /// newer terminal.
+    /// newer terminal or none was opened here.
     pub fn apply_terminal_exit(
         &mut self,
         session_id: &str,
         terminal_id: u64,
         exit_code: Option<i32>,
     ) {
+        if !self.terminals.contains_key(session_id) {
+            return;
+        }
         let shown = self.terminal_positions.get(session_id);
         if shown.is_some_and(|shown| terminal_id < shown.terminal_id) {
             return;

@@ -1,9 +1,12 @@
 use zeal_gui::actions::{
-    InputFocus, KeyTarget, PendingConfirmation, apply_palette_action, commands_for_session,
-    compute_pane_widths, compute_terminal_grid, sanitize_single_line, sanitize_untrusted_text,
+    InputFocus, KeyTarget, PendingConfirmation, apply_palette_action, commands_for_right_tab,
+    commands_for_session, compute_pane_widths, compute_terminal_grid, sanitize_single_line,
+    sanitize_untrusted_text,
 };
 use zeal_gui::palette::PaletteAction;
-use zeal_gui::right_pane::{DiffRow, FILE_PAGE_LINES, RightPaneTab, build_terminal_input_command};
+use zeal_gui::right_pane::{
+    DiffPanelState, DiffRow, FILE_PAGE_LINES, RightPaneTab, build_terminal_input_command,
+};
 use zeal_gui::state::GuiState;
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, ClientCommand,
@@ -438,6 +441,7 @@ fn terminal_events_route_per_session_and_reset_on_reopen() {
     let mut state = GuiState::new("E:\\repo".to_string());
     state.select_session("s1".to_string());
     state.right_pane.open_terminal("s1", 10, 40);
+    state.right_pane.open_terminal("s2", 10, 40);
 
     // TerminalOutput arrives with empty envelope session_id and seq 0
     state.apply_event(global_env(ServerEvent::TerminalOutput {
@@ -546,6 +550,70 @@ fn terminal_screens_show_every_output_once_and_ignore_earlier_terminals() {
     state.apply_event(output(7, 1, "other"));
     assert_eq!(first_line(&state), "other");
     assert!(!state.active_terminal().expect("terminal").is_exited());
+}
+
+#[test]
+fn a_terminal_that_ran_before_it_was_opened_is_started_with_its_history() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+    let output = |output_seq, data: &str| {
+        global_env(ServerEvent::TerminalOutput {
+            session_id: "s1".to_string(),
+            terminal_id: 5,
+            output_seq,
+            data: data.to_string(),
+        })
+    };
+    state.apply_event(output(500, "late"));
+    assert!(state.active_terminal().is_none());
+
+    let commands = commands_for_right_tab(&mut state, RightPaneTab::Terminal, 10, 40);
+    assert!(matches!(
+        commands.as_slice(),
+        [ClientCommand::StartTerminal { .. }]
+    ));
+    state.apply_event(global_env(ServerEvent::TerminalStarted {
+        session_id: "s1".to_string(),
+        terminal_id: 5,
+        output_seq: 501,
+        tail: "early late".to_string(),
+    }));
+    state.apply_event(output(502, "!"));
+    let screen = state.active_terminal().expect("terminal");
+    assert_eq!(screen.visible_lines()[0], "early late!");
+
+    // The same goes for one that ended.
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+    state.apply_event(global_env(ServerEvent::TerminalExited {
+        session_id: "s1".to_string(),
+        terminal_id: 5,
+        exit_code: Some(0),
+    }));
+    assert!(state.active_terminal().is_none());
+}
+
+#[test]
+fn a_diff_is_requested_again_after_a_reconnect_and_keeps_the_selection() {
+    let mut diffs = DiffPanelState::default();
+    let files = sample_diff_files("h1", "h2");
+    diffs.expect_worktree(Some("wt-1".to_string()));
+    // The connection ends before the answer.
+    diffs.mark_outdated();
+    assert!(!diffs.awaits("wt-1"));
+
+    diffs.expect_worktree(Some("wt-1".to_string()));
+    assert!(diffs.awaits("wt-1"));
+    diffs.apply_diff("wt-1".to_string(), files.clone());
+    diffs.set_hunk_accepted("h2", false);
+    diffs.mark_outdated();
+    assert!(!diffs.awaits("wt-1"));
+
+    diffs.expect_worktree(Some("wt-1".to_string()));
+    diffs.apply_diff("wt-1".to_string(), files);
+    assert!(diffs.awaits("wt-1"));
+    assert!(diffs.is_hunk_accepted("h1"));
+    assert!(!diffs.is_hunk_accepted("h2"));
 }
 
 #[test]
@@ -839,6 +907,7 @@ fn an_action_is_done_only_when_its_own_result_arrives() {
             worktree_id: "wt-2".to_string(),
             applied_files: Vec::new(),
             applied_hunks: 0,
+            applied_hunk_ids: Vec::new(),
         },
     ));
     state.apply_event(env(
@@ -857,6 +926,7 @@ fn an_action_is_done_only_when_its_own_result_arrives() {
             worktree_id: "wt-1".to_string(),
             applied_files: vec!["src/lib.rs".to_string()],
             applied_hunks: 1,
+            applied_hunk_ids: vec!["h1".to_string()],
         },
     ));
     assert!(!state.action_in_flight());
@@ -897,6 +967,10 @@ fn merged_hunks_cannot_be_selected_again() {
         file_count: 1,
     });
     let _ = state.confirm_pending_action();
+    // The rejection of an unrelated command.
+    state.apply_event(global_env(ServerEvent::CommandRejected {
+        reason: "no terminal is running".to_string(),
+    }));
     state.apply_event(env(
         "s1",
         1,
@@ -904,6 +978,7 @@ fn merged_hunks_cannot_be_selected_again() {
             worktree_id: "wt-1".to_string(),
             applied_files: vec!["src/lib.rs".to_string()],
             applied_hunks: 1,
+            applied_hunk_ids: vec!["h1".to_string()],
         },
     ));
 

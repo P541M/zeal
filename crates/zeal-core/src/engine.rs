@@ -1955,6 +1955,12 @@ impl CoreEngine {
                 let _wl_guard = write_lock.lock().await;
                 blocking(move || {
                     let _guards = (pause, turn_guard);
+                    // Another client can have merged it while this one waited for the lock.
+                    if store.get_worktree(&worktree_id)?.status != WorktreeStatus::Active {
+                        return Ok(CommandOutcome::Rejected {
+                            reason: format!("worktree {worktree_id} was already merged or removed"),
+                        });
+                    }
                     let target_root = Path::new(&session.workspace_root);
                     let wt_path = Path::new(&rec.path);
                     let git = match find_git(git_bin.as_deref(), wt_path) {
@@ -1988,6 +1994,9 @@ impl CoreEngine {
                         .flat_map(|d| d.hunks.iter().map(|h| h.id.clone()))
                         .collect();
                     let remaining_hunks = all_hunk_ids.difference(&selected).count();
+                    let mut applied_hunk_ids: Vec<String> =
+                        all_hunk_ids.intersection(&selected).cloned().collect();
+                    applied_hunk_ids.sort_unstable();
                     if report.applied_hunks > 0 && remaining_hunks == 0 {
                         store.update_worktree_status(&worktree_id, WorktreeStatus::Merged)?;
                     }
@@ -1995,6 +2004,7 @@ impl CoreEngine {
                         worktree_id,
                         applied_files: report.applied_files,
                         applied_hunks: report.applied_hunks,
+                        applied_hunk_ids,
                     }))
                 })
                 .await

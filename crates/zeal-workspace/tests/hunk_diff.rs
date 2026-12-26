@@ -273,11 +273,20 @@ fn the_same_change_at_another_place_is_another_hunk() {
     for text in [
         format!("{changed}{gap}{block}"),
         format!("{block}{gap}{changed}"),
+        format!("{changed}{gap}{changed}"),
     ] {
         std::fs::write(wt.path.join("file.txt"), text).expect("write");
         let diffs = compute_worktree_diff(&git, &wt.path, &wt.base_oid).expect("diff");
-        assert_eq!(diffs[0].hunks.len(), 1);
-        ids.push(diffs[0].hunks[0].id.clone());
+        ids.push(
+            diffs[0]
+                .hunks
+                .iter()
+                .map(|h| h.id.clone())
+                .collect::<Vec<_>>(),
+        );
     }
+    assert_eq!((ids[0].len(), ids[1].len()), (1, 1));
     assert_ne!(ids[0], ids[1]);
+    // A change above it does not make a hunk look like a new one.
+    assert_eq!(ids[2], [ids[0].clone(), ids[1].clone()].concat());
 }

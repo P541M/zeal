@@ -1134,6 +1134,7 @@ pub enum ServerEvent {
         worktree_id: String,
         applied_files: Vec<String>,
         applied_hunks: usize,
+        applied_hunk_ids: Vec<String>,
     },
     HandoffCreated {
         handoff_id: String,
