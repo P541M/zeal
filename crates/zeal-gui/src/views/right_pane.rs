@@ -9,7 +9,7 @@ use crate::icons::{Icon, lucide_icon};
 use crate::right_pane::{DiffRow, FileRow, MAX_LISTED_ENTRIES, RightPaneTab};
 use crate::terminal_model::TerminalCell;
 use crate::theme::ThemeTokens;
-use crate::views::{MONO_FONT, TERM_PADDING_PX, ZealGuiApp};
+use crate::views::{MONO_FONT, TERM_PADDING_PX, ZealGuiApp, caret_bar};
 use gpui::{
     Context, FontWeight, IntoElement, ParentElement, ScrollDelta, Styled, canvas, div, prelude::*,
     px, uniform_list,
@@ -239,14 +239,13 @@ fn render_side_chat_tab(
                         .cursor_text()
                         .min_h(px(34.0))
                         .p_2()
-                        .rounded_md()
+                        .rounded_lg()
                         .border_1()
-                        .border_color(ThemeTokens::color(if focused {
-                            tokens.accent
-                        } else {
-                            tokens.border_hairline
-                        }))
+                        .border_color(ThemeTokens::color(tokens.border_hairline))
                         .bg(ThemeTokens::color(tokens.bg_canvas))
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
                         .text_xs()
                         .text_color(ThemeTokens::color(
                             if app.state.side_chat_input.is_empty() {
@@ -255,7 +254,13 @@ fn render_side_chat_tab(
                                 tokens.text_primary
                             },
                         ))
+                        .when(focused && app.state.side_chat_input.is_empty(), |row| {
+                            row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                        })
                         .child(input_display)
+                        .when(focused && !app.state.side_chat_input.is_empty(), |row| {
+                            row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                        })
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.state.input_focus = InputFocus::SideChatInput;
                             cx.notify();

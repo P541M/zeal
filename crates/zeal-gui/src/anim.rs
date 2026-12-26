@@ -9,6 +9,8 @@ pub const PANE_SLIDE_DURATION: Duration = Duration::from_millis(200);
 pub const POPUP_ENTER_DURATION: Duration = Duration::from_millis(160);
 /// Standard duration for dynamic context-window ring fill transitions.
 pub const CONTEXT_RING_DURATION: Duration = Duration::from_millis(320);
+/// Standard text-caret blink half-period (visible for 530ms, hidden for 530ms).
+pub const CARET_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 
 /// Stateful cubic ease-out tween for continuous GPUI animations (pane slides,
 /// dynamic progress rings, etc.) that support mid-flight retargeting.
@@ -121,6 +123,19 @@ pub fn context_ring_color(fill_fraction: f32, tokens: &ThemeTokens) -> u32 {
     }
 }
 
+/// Returns whether the blinking text caret should be visible at `now` given
+/// `last_activity` (always stays solid immediately after a keystroke and when
+/// `reduced_motion` is enabled).
+#[must_use]
+pub fn caret_is_visible(last_activity: Instant, now: Instant, reduced_motion: bool) -> bool {
+    if reduced_motion {
+        return true;
+    }
+    let period_ms = CARET_BLINK_INTERVAL.as_millis().max(1);
+    let elapsed_ms = now.saturating_duration_since(last_activity).as_millis();
+    (elapsed_ms / period_ms) % 2 == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,5 +178,15 @@ mod tests {
         assert_eq!(context_ring_color(0.94, &tokens), tokens.warning);
         assert_eq!(context_ring_color(0.95, &tokens), tokens.danger);
         assert_eq!(context_ring_color(1.0, &tokens), tokens.danger);
+    }
+
+    #[test]
+    fn caret_blinks_on_interval_and_stays_solid_under_reduced_motion() {
+        let t0 = Instant::now();
+        assert!(caret_is_visible(t0, t0, false));
+        assert!(caret_is_visible(t0, t0 + Duration::from_millis(200), false));
+        assert!(!caret_is_visible(t0, t0 + CARET_BLINK_INTERVAL, false));
+        assert!(caret_is_visible(t0, t0 + CARET_BLINK_INTERVAL * 2, false));
+        assert!(caret_is_visible(t0, t0 + CARET_BLINK_INTERVAL, true));
     }
 }

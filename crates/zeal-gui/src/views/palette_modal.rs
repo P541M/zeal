@@ -4,7 +4,7 @@
 use crate::actions::sanitize_single_line;
 use crate::anim::{ease_out_cubic, popup_duration};
 use crate::theme::ThemeTokens;
-use crate::views::ZealGuiApp;
+use crate::views::{ZealGuiApp, caret_bar};
 use gpui::{
     Animation, AnimationExt, Context, IntoElement, ParentElement, Styled, div, prelude::*, px,
     uniform_list,
@@ -160,15 +160,27 @@ pub(crate) fn render_palette_modal(
                         .py_2()
                         .rounded_lg()
                         .border_1()
-                        .border_color(ThemeTokens::color(tokens.accent))
+                        .border_color(ThemeTokens::color(tokens.border_hairline))
                         .bg(ThemeTokens::color(tokens.bg_surface))
+                        .flex()
+                        .items_center()
                         .text_sm()
                         .text_color(ThemeTokens::color(if query.is_empty() {
                             tokens.text_muted
                         } else {
                             tokens.text_primary
                         }))
-                        .child(query_display),
+                        .when(query.is_empty(), |row| {
+                            row.child(caret_bar(app.caret_visible, 15.0, tokens))
+                                .child(query_display.clone())
+                        })
+                        .when(!query.is_empty(), |row| {
+                            row.child(query_display).child(caret_bar(
+                                app.caret_visible,
+                                15.0,
+                                tokens,
+                            ))
+                        }),
                 )
                 .child(list_el)
                 .with_animation(

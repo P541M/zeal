@@ -18,7 +18,9 @@ use crate::actions::{
     commands_for_session, compute_pane_widths_with_overrides, compute_terminal_grid,
     route_terminal_key, sanitize_single_line,
 };
-use crate::anim::{CONTEXT_RING_DURATION, PANE_SLIDE_DURATION, SmoothValue};
+use crate::anim::{
+    CARET_BLINK_INTERVAL, CONTEXT_RING_DURATION, PANE_SLIDE_DURATION, SmoothValue, caret_is_visible,
+};
 use crate::bridge::{BridgeEvent, GuiBridge};
 use crate::icons::{Icon, lucide_icon};
 use crate::palette::{PaletteAction, build_palette_items};
@@ -30,11 +32,14 @@ use crate::terminal_model::TerminalModifiers;
 use crate::text_cursor::{CursorStep, TextCursor};
 use crate::theme::{SurfaceStyle, ThemeTokens, parse_hex_rgb};
 use gpui::{
-    Context, CursorStyle, FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ParentElement, Pixels, Render, ScrollHandle, Size, Styled, Window,
-    WindowAppearance, div, font, prelude::*, px,
+    ClipboardItem, Context, CursorStyle, FocusHandle, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render, ScrollHandle, Size,
+    Styled, TextLayout, Window, WindowAppearance, div, font, prelude::*, px,
 };
+use std::cell::RefCell;
+use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 use zeal_core::ZealPaths;
 use zeal_protocol::{
@@ -63,6 +68,17 @@ pub(crate) const MONO_FONT: &str = "Consolas";
 pub(crate) const MONO_FONT: &str = "Menlo";
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub(crate) const MONO_FONT: &str = "DejaVu Sans Mono";
+
+/// Renders a crisp, blinking accent-colored vertical text caret.
+pub(crate) fn caret_bar(visible: bool, height_px: f32, tokens: &ThemeTokens) -> impl IntoElement {
+    div()
+        .w(px(1.5))
+        .h(px(height_px))
+        .rounded_full()
+        .flex_shrink_0()
+        .bg(ThemeTokens::color(tokens.accent))
+        .opacity(if visible { 1.0 } else { 0.0 })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaneResizeSide {
@@ -101,6 +117,11 @@ pub struct ZealGuiApp {
     left_pane_width_override: Option<f32>,
     right_pane_width_override: Option<f32>,
     resizing_pane: Option<PaneResizeSide>,
+    pub(crate) last_caret_activity: Instant,
+    pub(crate) caret_visible: bool,
+    pub(crate) composer_layout: Rc<RefCell<Option<TextLayout>>>,
+    pub(crate) composer_selection: Option<(usize, usize)>,
+    pub(crate) composer_selecting: bool,
     _poller: gpui::Task<()>,
 }
 
@@ -192,6 +213,11 @@ impl ZealGuiApp {
             left_pane_width_override: None,
             right_pane_width_override: None,
             resizing_pane: None,
+            last_caret_activity: Instant::now(),
+            caret_visible: true,
+            composer_layout: Rc::new(RefCell::new(None)),
+            composer_selection: None,
+            composer_selecting: false,
             _poller: poller,
         }
     }
@@ -230,6 +256,13 @@ impl ZealGuiApp {
                             } else {
                                 ACTIVE_TICK_TIMEOUT
                             }
+                        } else if !app.state.appearance.reduced_motion
+                            && !matches!(
+                                app.state.key_target(),
+                                KeyTarget::Terminal | KeyTarget::Confirmation
+                            )
+                        {
+                            CARET_BLINK_INTERVAL
                         } else {
                             IDLE_WAKE_TIMEOUT
                         }
@@ -256,6 +289,15 @@ impl ZealGuiApp {
                 let drained = this.update(cx, |app, cx| {
                     let unfinished = app.drain_bridge_events(false, cx);
                     app.flush_debounced_queries();
+                    let next_caret = caret_is_visible(
+                        app.last_caret_activity,
+                        Instant::now(),
+                        app.state.appearance.reduced_motion,
+                    );
+                    if next_caret != app.caret_visible {
+                        app.caret_visible = next_caret;
+                        cx.notify();
+                    }
                     unfinished
                 });
                 let Ok(more) = drained else {
@@ -675,6 +717,45 @@ impl ZealGuiApp {
         }
     }
 
+    /// Returns the normalized non-empty selected byte range in `composer_text`.
+    pub(crate) fn composer_selected_range(&self) -> Option<Range<usize>> {
+        let (a, b) = self.composer_selection?;
+        let len = self.state.composer_text.len();
+        let a = clamp_char_boundary(&self.state.composer_text, a.min(len));
+        let b = clamp_char_boundary(&self.state.composer_text, b.min(len));
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        (start < end).then_some(start..end)
+    }
+
+    /// Maps a window pixel point into a valid UTF-8 byte offset in `composer_text`.
+    pub(crate) fn composer_index_for_position(&self, pos: Point<Pixels>) -> usize {
+        let len = self.state.composer_text.len();
+        if len == 0 {
+            return 0;
+        }
+        let raw = self
+            .composer_layout
+            .borrow()
+            .as_ref()
+            .map(|layout| match layout.index_for_position(pos) {
+                Ok(ix) | Err(ix) => ix,
+            })
+            .unwrap_or(len);
+        clamp_char_boundary(&self.state.composer_text, raw.min(len))
+    }
+
+    /// Replaces any selected range in `composer_text` with `replacement`.
+    /// Returns `true` if a non-empty selection was replaced.
+    fn replace_composer_selection(&mut self, replacement: &str) -> bool {
+        let Some(range) = self.composer_selected_range() else {
+            return false;
+        };
+        self.state.composer_text.replace_range(range, replacement);
+        self.composer_selection = None;
+        self.schedule_mention_refresh();
+        true
+    }
+
     pub(crate) fn submit_composer(&mut self, cx: &mut Context<Self>) {
         let content = self.state.composer_text.trim().to_string();
         if content.is_empty() {
@@ -710,6 +791,7 @@ impl ZealGuiApp {
             return;
         }
         self.state.composer_text.clear();
+        self.composer_selection = None;
         self.state.mention_suggestions.clear();
         self.state.mention_selected = 0;
         self.state.slash_open = false;
@@ -1200,6 +1282,8 @@ impl ZealGuiApp {
         let shift = ks.modifiers.shift;
         let primary_mod = ks.modifiers.control || ks.modifiers.platform;
         let target = self.state.key_target();
+        self.last_caret_activity = Instant::now();
+        self.caret_visible = true;
 
         if target == KeyTarget::Confirmation {
             if key == "escape" {
@@ -1226,6 +1310,31 @@ impl ZealGuiApp {
             return;
         }
 
+        if target == KeyTarget::Composer && primary_mod {
+            if key.eq_ignore_ascii_case("a") {
+                let len = self.state.composer_text.len();
+                self.composer_selection = (len > 0).then_some((0, len));
+                cx.notify();
+                return;
+            }
+            if key.eq_ignore_ascii_case("c")
+                && let Some(range) = self.composer_selected_range()
+            {
+                let selected = self.state.composer_text[range].to_string();
+                cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                return;
+            }
+            if key.eq_ignore_ascii_case("x")
+                && let Some(range) = self.composer_selected_range()
+            {
+                let selected = self.state.composer_text[range].to_string();
+                cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                self.replace_composer_selection("");
+                cx.notify();
+                return;
+            }
+        }
+
         if key.eq_ignore_ascii_case("v") && primary_mod {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 let multi_line = matches!(target, KeyTarget::Composer | KeyTarget::SideChat);
@@ -1234,6 +1343,10 @@ impl ZealGuiApp {
                 } else {
                     sanitize_single_line(&text)
                 };
+                if target == KeyTarget::Composer && self.replace_composer_selection(&text) {
+                    cx.notify();
+                    return;
+                }
                 self.edit_text(target, cx, |input| input.push_str(&text));
             }
             return;
@@ -1243,20 +1356,37 @@ impl ZealGuiApp {
         }
         match key {
             "escape" => {
+                self.composer_selection = None;
                 self.state.focus_composer();
                 self.state.mention_suggestions.clear();
                 self.state.slash_open = false;
                 cx.notify();
             }
-            "backspace" => self.edit_text(target, cx, |input| {
-                input.pop();
-            }),
+            "backspace" => {
+                if target == KeyTarget::Composer && self.replace_composer_selection("") {
+                    cx.notify();
+                    return;
+                }
+                self.edit_text(target, cx, |input| {
+                    input.pop();
+                });
+            }
             "enter" | "tab" => {}
-            "space" if !primary_mod => self.edit_text(target, cx, |input| input.push(' ')),
+            "space" if !primary_mod => {
+                if target == KeyTarget::Composer && self.replace_composer_selection(" ") {
+                    cx.notify();
+                    return;
+                }
+                self.edit_text(target, cx, |input| input.push(' '));
+            }
             _ => {
                 if let Some(text) = ks.key_char.as_deref()
                     && !primary_mod
                 {
+                    if target == KeyTarget::Composer && self.replace_composer_selection(text) {
+                        cx.notify();
+                        return;
+                    }
                     self.edit_text(target, cx, |input| input.push_str(text));
                 }
             }
@@ -1419,6 +1549,7 @@ impl Render for ZealGuiApp {
 
         let now = Instant::now();
         let reduced_motion = self.state.appearance.reduced_motion;
+        self.caret_visible = caret_is_visible(self.last_caret_activity, now, reduced_motion);
         self.left_pane_anim.set_target_at(
             if self.state.left_pane_open { 1.0 } else { 0.0 },
             now,
@@ -1484,6 +1615,16 @@ impl Render for ZealGuiApp {
             .when(is_resizing, |el| el.cursor(CursorStyle::ResizeColumn))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_move(cx.listener(|app, ev: &MouseMoveEvent, window, cx| {
+                if app.composer_selecting {
+                    if !ev.dragging() {
+                        app.composer_selecting = false;
+                    } else if let Some((anchor, _)) = app.composer_selection {
+                        let head = app.composer_index_for_position(ev.position);
+                        app.composer_selection = Some((anchor, head));
+                    }
+                    cx.notify();
+                    return;
+                }
                 let Some(side) = app.resizing_pane else {
                     return;
                 };
@@ -1516,7 +1657,12 @@ impl Render for ZealGuiApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|app, _ev, _w, cx| {
-                    if app.resizing_pane.take().is_some() {
+                    let mut changed = app.resizing_pane.take().is_some();
+                    if app.composer_selecting {
+                        app.composer_selecting = false;
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 }),
@@ -1524,7 +1670,12 @@ impl Render for ZealGuiApp {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|app, _ev, _w, cx| {
-                    if app.resizing_pane.take().is_some() {
+                    let mut changed = app.resizing_pane.take().is_some();
+                    if app.composer_selecting {
+                        app.composer_selecting = false;
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 }),
@@ -1771,4 +1922,12 @@ impl Render for ZealGuiApp {
                 |el, modal| el.child(modal),
             )
     }
+}
+
+fn clamp_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }

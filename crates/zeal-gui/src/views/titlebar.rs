@@ -7,7 +7,7 @@ use crate::anim::{ease_out_cubic, popup_duration};
 use crate::icons::{Icon, lucide_icon};
 use crate::shortcuts::ShortcutAction;
 use crate::theme::ThemeTokens;
-use crate::views::ZealGuiApp;
+use crate::views::{ZealGuiApp, caret_bar};
 use gpui::{
     Animation, AnimationExt, Context, Decorations, IntoElement, ParentElement, Styled, Window,
     WindowControlArea, div, prelude::*, px, rgba,
@@ -459,15 +459,24 @@ fn render_search_popover(
                 .py_1p5()
                 .rounded_lg()
                 .border_1()
-                .border_color(ThemeTokens::color(tokens.accent))
+                .border_color(ThemeTokens::color(tokens.border_hairline))
                 .bg(ThemeTokens::color(tokens.bg_surface))
+                .flex()
+                .items_center()
                 .text_xs()
                 .text_color(ThemeTokens::color(if app.state.search_query.is_empty() {
                     tokens.text_muted
                 } else {
                     tokens.text_primary
                 }))
-                .child(query_display),
+                .when(app.state.search_query.is_empty(), |row| {
+                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                        .child(query_display.clone())
+                })
+                .when(!app.state.search_query.is_empty(), |row| {
+                    row.child(query_display)
+                        .child(caret_bar(app.caret_visible, 13.0, tokens))
+                }),
         )
         .child(list)
         .with_animation(

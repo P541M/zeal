@@ -7,12 +7,14 @@ use crate::actions::{KeyTarget, sanitize_single_line};
 use crate::anim::{context_ring_color, ease_out_cubic, popup_duration};
 use crate::icons::{Icon, lucide_icon};
 use crate::theme::ThemeTokens;
-use crate::views::ZealGuiApp;
+use crate::views::{ZealGuiApp, caret_bar};
 use gpui::{
-    Animation, AnimationExt, Bounds, Context, FontWeight, IntoElement, ParentElement, PathBuilder,
-    Pixels, Point, Styled, canvas, div, point, prelude::*, px,
+    Animation, AnimationExt, Bounds, Context, FontWeight, HighlightStyle, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, PathBuilder, Pixels, Point, Styled, StyledText, canvas, div,
+    point, prelude::*, px,
 };
 use std::f32::consts::{FRAC_PI_2, TAU};
+use std::time::Instant;
 use zeal_protocol::{AutonomyMode, CheckoutMode};
 
 const SLASH_COMMANDS: &[(&str, &str)] = &[
@@ -125,33 +127,90 @@ pub(crate) fn render_composer(
                 .p(px(if compact { 8.0 } else { 12.0 }))
                 .rounded_2xl()
                 .border_1()
-                .border_color(ThemeTokens::color(
-                    if state.key_target() == KeyTarget::Composer {
-                        tokens.accent
-                    } else {
-                        tokens.border_hairline
-                    },
-                ))
+                .border_color(ThemeTokens::color(tokens.border_hairline))
                 .bg(ThemeTokens::color(tokens.bg_surface))
-                .child(
+                .child({
+                    let focused = state.key_target() == KeyTarget::Composer;
+                    let is_empty = state.composer_text.is_empty();
+                    let selection = app.composer_selected_range();
+                    let input_content = if is_empty {
+                        *app.composer_layout.borrow_mut() = None;
+                        div()
+                            .flex()
+                            .items_center()
+                            .when(focused, |row| {
+                                row.child(caret_bar(app.caret_visible, 16.0, tokens))
+                            })
+                            .child(text_display)
+                            .into_any_element()
+                    } else {
+                        let styled = if let Some(range) = selection.clone() {
+                            StyledText::new(text_display).with_highlights([(
+                                range,
+                                HighlightStyle {
+                                    background_color: Some(
+                                        ThemeTokens::color(tokens.selection_bg()).into(),
+                                    ),
+                                    ..Default::default()
+                                },
+                            )])
+                        } else {
+                            StyledText::new(text_display)
+                        };
+                        *app.composer_layout.borrow_mut() = Some(styled.layout().clone());
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .child(styled)
+                            .when(focused && selection.is_none(), |row| {
+                                row.child(caret_bar(app.caret_visible, 16.0, tokens))
+                            })
+                            .into_any_element()
+                    };
+
                     div()
                         .id("composer-input")
                         .cursor_text()
                         .flex_1()
                         .min_w_0()
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            app.state.focus_composer();
-                            cx.notify();
-                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
+                                app.state.focus_composer();
+                                app.last_caret_activity = Instant::now();
+                                app.caret_visible = true;
+                                let len = app.state.composer_text.len();
+                                if len == 0 {
+                                    app.composer_selection = None;
+                                    app.composer_selecting = false;
+                                } else if ev.click_count >= 3 {
+                                    app.composer_selection = Some((0, len));
+                                    app.composer_selecting = false;
+                                } else {
+                                    let idx = app.composer_index_for_position(ev.position);
+                                    if ev.click_count == 2 {
+                                        let (start, end) =
+                                            word_bounds_at(&app.state.composer_text, idx);
+                                        app.composer_selection = Some((start, end));
+                                        app.composer_selecting = false;
+                                    } else {
+                                        app.composer_selection = Some((idx, idx));
+                                        app.composer_selecting = true;
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        )
                         .min_h(px(if compact { 32.0 } else { 44.0 }))
                         .text_sm()
-                        .text_color(ThemeTokens::color(if state.composer_text.is_empty() {
+                        .text_color(ThemeTokens::color(if is_empty {
                             tokens.text_muted
                         } else {
                             tokens.text_primary
                         }))
-                        .child(text_display),
-                )
+                        .child(input_content)
+                })
                 .child(
                     div()
                         .id("send-btn")
@@ -648,4 +707,32 @@ fn render_slash_popover(
         Animation::new(dur).with_easing(ease_out_cubic),
         |el, delta| el.opacity(delta).bottom(px(110.0 - (1.0 - delta) * 6.0)),
     )
+}
+
+fn word_bounds_at(text: &str, index: usize) -> (usize, usize) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return (0, 0);
+    }
+    let mut start = index.min(len);
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = start;
+    while start > 0 {
+        let prev = text[..start].chars().next_back().unwrap_or(' ');
+        if prev.is_whitespace() {
+            break;
+        }
+        start -= prev.len_utf8();
+    }
+    while end < len {
+        let next = text[end..].chars().next().unwrap_or(' ');
+        if next.is_whitespace() {
+            break;
+        }
+        end += next.len_utf8();
+    }
+    (start, end)
 }

@@ -365,6 +365,13 @@ impl ThemeTokens {
         }
     }
 
+    /// Returns a translucent accent tint for highlighted / selected text.
+    #[must_use]
+    pub const fn selection_bg(self) -> u32 {
+        let (r, g, b) = unpack_rgb(self.accent);
+        pack_rgba(r, g, b, 0x59)
+    }
+
     /// Converts a packed `0xRRGGBBAA` token into a GPUI [`Rgba`] color.
     #[must_use]
     pub fn color(packed: u32) -> Rgba {

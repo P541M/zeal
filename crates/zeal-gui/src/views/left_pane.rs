@@ -7,7 +7,7 @@ use crate::icons::{Icon, lucide_icon};
 use crate::right_pane::{LeftPaneState, format_relative_time, is_running, session_activity_ts};
 use crate::shortcuts::ShortcutAction;
 use crate::theme::ThemeTokens;
-use crate::views::ZealGuiApp;
+use crate::views::{ZealGuiApp, caret_bar};
 use gpui::{
     Animation, AnimationExt, ClickEvent, Context, IntoElement, ParentElement, Styled, div,
     prelude::*, px, uniform_list,
@@ -105,6 +105,7 @@ pub(crate) fn render_left_pane(
     let open_menu_sid = state.left_pane.thread_menu_session_id.clone();
     let renaming_sid = state.left_pane.renaming_session_id.clone();
     let rename_draft = state.left_pane.rename_draft.clone();
+    let caret_visible = app.caret_visible;
     let row_h = if state.appearance.density.is_compact() {
         24.0
     } else {
@@ -215,8 +216,12 @@ pub(crate) fn render_left_pane(
                                             .py_0p5()
                                             .rounded_lg()
                                             .border_1()
-                                            .border_color(ThemeTokens::color(tokens_copy.accent))
+                                            .border_color(ThemeTokens::color(
+                                                tokens_copy.border_hairline,
+                                            ))
                                             .bg(ThemeTokens::color(tokens_copy.bg_canvas))
+                                            .flex()
+                                            .items_center()
                                             .text_xs()
                                             .text_color(ThemeTokens::color(
                                                 if rename_draft.is_empty() {
@@ -225,8 +230,20 @@ pub(crate) fn render_left_pane(
                                                     tokens_copy.text_primary
                                                 },
                                             ))
-                                            .truncate()
-                                            .child(draft_display),
+                                            .when(rename_draft.is_empty(), |row| {
+                                                row.child(caret_bar(
+                                                    caret_visible,
+                                                    13.0,
+                                                    &tokens_copy,
+                                                ))
+                                                .child(draft_display.clone())
+                                            })
+                                            .when(!rename_draft.is_empty(), |row| {
+                                                row.child(
+                                                    div().min_w_0().truncate().child(draft_display),
+                                                )
+                                                .child(caret_bar(caret_visible, 13.0, &tokens_copy))
+                                            }),
                                     )
                                     .into_any_element();
                             }
@@ -645,25 +662,28 @@ pub(crate) fn render_left_pane(
                 .py_1()
                 .rounded_lg()
                 .border_1()
-                .border_color(ThemeTokens::color(
-                    if state.key_target() == KeyTarget::ThreadFilter {
-                        tokens.accent
-                    } else {
-                        tokens.border_hairline
-                    },
-                ))
+                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .flex()
+                .items_center()
                 .text_xs()
-                .truncate()
                 .text_color(ThemeTokens::color(if filter.is_empty() {
                     tokens.text_muted
                 } else {
                     tokens.text_primary
                 }))
-                .child(if filter.is_empty() {
+                .when(
+                    state.key_target() == KeyTarget::ThreadFilter && filter.is_empty(),
+                    |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
+                )
+                .child(div().min_w_0().truncate().child(if filter.is_empty() {
                     "Filter threads…".to_string()
                 } else {
                     filter.clone()
-                })
+                }))
+                .when(
+                    state.key_target() == KeyTarget::ThreadFilter && !filter.is_empty(),
+                    |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
+                )
                 .on_click(cx.listener(|app, _ev, _w, cx| {
                     app.state.search_open = false;
                     app.state.input_focus = InputFocus::ThreadFilter;
