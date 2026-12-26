@@ -5,7 +5,6 @@
 use crate::actions::sanitize_single_line;
 use crate::anim::{ease_out_cubic, popup_duration};
 use crate::icons::{Icon, lucide_icon};
-use crate::shortcuts::ShortcutAction;
 use crate::theme::ThemeTokens;
 use crate::views::{ZealGuiApp, caret_bar};
 use gpui::{
@@ -200,37 +199,14 @@ pub(crate) fn render_titlebar(
                         .child(sanitize_single_line(&repo_slug)),
                 ),
         )
-        // Right cluster: Command Palette trigger + PanelRight toggle
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .flex_shrink_0()
-                .gap_1p5()
-                .child(
-                    div()
-                        .id("open-palette-btn")
-                        .cursor_pointer()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .bg(ThemeTokens::color(tokens.bg_pill))
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(state.shortcuts.label(ShortcutAction::Palette))
-                        .on_click(cx.listener(|app, _ev, window, cx| {
-                            app.focus_handle.focus(window);
-                            app.toggle_palette(cx);
-                        })),
-                )
-                .child(
-                    title_icon_btn("toggle-right", Icon::PanelRight, true, tokens).on_click(
-                        cx.listener(|app, _ev, _w, cx| {
-                            app.toggle_right_pane(cx);
-                        }),
-                    ),
-                ),
-        )
+        // Right cluster: PanelRight toggle
+        .child(div().flex().items_center().flex_shrink_0().gap_1().child(
+            title_icon_btn("toggle-right", Icon::PanelRight, true, tokens).on_click(cx.listener(
+                |app, _ev, _w, cx| {
+                    app.toggle_right_pane(cx);
+                },
+            )),
+        ))
         // Integrated OS window controls (Windows & Linux client-side decorations).
         .when(chrome.show_window_controls, |el| {
             el.child(render_window_controls(is_maximized, tokens))
