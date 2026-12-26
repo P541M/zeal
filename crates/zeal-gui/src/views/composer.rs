@@ -11,9 +11,9 @@ use crate::anim::{
 };
 use crate::icons::{Icon, lucide_icon, provider_brand_color, provider_logo};
 use crate::models::{ReasoningLevel, has_any_connected_provider};
-use crate::settings_model::SettingsSection;
+use crate::settings_model::{SettingsSection, format_compact_number};
 use crate::theme::ThemeTokens;
-use crate::views::{ZealGuiApp, caret_bar};
+use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
     Animation, AnimationExt, Bounds, Context, Corners, Edges, FontWeight, HighlightStyle,
     IntoElement, MouseButton, MouseDownEvent, ParentElement, PathBuilder, Pixels, Point, Styled,
@@ -180,6 +180,7 @@ pub(crate) fn render_composer(
                                         .items_center()
                                         .justify_center()
                                         .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
+                                        .tooltip(text_tooltip("Remove attachment", tokens))
                                         .on_click(cx.listener(move |app, _ev, _w, cx| {
                                             app.state.remove_attached_file(idx);
                                             cx.notify();
@@ -295,6 +296,7 @@ pub(crate) fn render_composer(
                                 .items_center()
                                 .justify_center()
                                 .child(lucide_icon(Icon::Plus, 15.0, tokens.text_secondary))
+                                .tooltip(text_tooltip("Attach files or images", tokens))
                                 .on_click(cx.listener(|app, _ev, _w, cx| {
                                     app.open_attach_file_picker(cx);
                                 })),
@@ -311,6 +313,7 @@ pub(crate) fn render_composer(
                                 .items_center()
                                 .justify_center()
                                 .child(lucide_icon(Icon::Send, 14.0, tokens.bg_canvas))
+                                .tooltip(text_tooltip("Send message (Enter)", tokens))
                                 .on_click(cx.listener(|app, _ev, _w, cx| {
                                     app.submit_composer(cx);
                                 })),
@@ -403,6 +406,7 @@ pub(crate) fn render_composer(
                                     12.0,
                                     tokens.text_muted,
                                 ))
+                                .tooltip(text_tooltip("Select model & reasoning mode", tokens))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|app, _ev: &MouseDownEvent, _w, cx| {
@@ -432,6 +436,10 @@ pub(crate) fn render_composer(
                                 .text_xs()
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
                                 .child(checkout_label)
+                                .tooltip(text_tooltip(
+                                    "Toggle between local checkout and isolated Git worktree",
+                                    tokens,
+                                ))
                                 .on_click(cx.listener(|app, _ev, _w, cx| {
                                     let next = match app.state.checkout_mode {
                                         CheckoutMode::Local => CheckoutMode::Worktree,
@@ -486,6 +494,10 @@ pub(crate) fn render_composer(
                                     ))
                                 })
                                 .child(lucide_icon(Icon::ChevronDown, 12.0, tokens.text_muted))
+                                .tooltip(text_tooltip(
+                                    "Change autonomy mode & workspace trust",
+                                    tokens,
+                                ))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|app, _ev: &MouseDownEvent, _w, cx| {
@@ -505,7 +517,15 @@ pub(crate) fn render_composer(
                                 ),
                         )
                         // Dynamic animated circular context-window ring
-                        .child(render_context_ring(ring_fill, tokens)),
+                        .child(render_context_ring(
+                            ring_fill,
+                            state
+                                .context_gauge
+                                .input_tokens
+                                .saturating_add(state.context_gauge.output_tokens),
+                            state.context_gauge.window_tokens,
+                            tokens,
+                        )),
                 ),
         )
         // Floating popovers painted last so they always appear on top of the chat box.
@@ -1063,16 +1083,28 @@ fn render_thermal_reasoning_bar(
 /// Renders a dynamic circular progress ring for the token context window:
 /// green until the last 20% (`< 0.80`), yellow in the last 20% (`0.80..0.95`),
 /// and red in the last 5% (`>= 0.95`).
-fn render_context_ring(fill_fraction: f32, tokens: &ThemeTokens) -> impl IntoElement {
+fn render_context_ring(
+    fill_fraction: f32,
+    used_tokens: u64,
+    window_tokens: u64,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
     let clamped = fill_fraction.clamp(0.0, 1.0);
     let track_color = ThemeTokens::color(tokens.bg_pill);
     let fill_color = ThemeTokens::color(context_ring_color(clamped, tokens));
+    let pct = (clamped * 100.0).round() as u32;
+    let tip = format!(
+        "Context window: {pct}% ({} / {} tokens)",
+        format_compact_number(used_tokens),
+        format_compact_number(window_tokens)
+    );
 
     div()
         .id("context-usage-ring")
         .w(px(18.0))
         .h(px(18.0))
         .flex_shrink_0()
+        .tooltip(text_tooltip(tip, tokens))
         .child(
             canvas(
                 |_bounds, _window, _cx| {},

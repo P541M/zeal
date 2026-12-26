@@ -73,6 +73,51 @@ pub(crate) const MONO_FONT: &str = "Menlo";
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub(crate) const MONO_FONT: &str = "DejaVu Sans Mono";
 
+/// Small GPUI view rendered inside hover tooltips across the Zeal UI.
+struct HoverTextTooltip {
+    text: String,
+    bg: u32,
+    border: u32,
+    fg: u32,
+}
+
+impl Render for HoverTextTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2p5()
+            .py_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(ThemeTokens::color(self.border))
+            .bg(ThemeTokens::color(self.bg))
+            .shadow_md()
+            .text_xs()
+            .text_color(ThemeTokens::color(self.fg))
+            .child(self.text.clone())
+    }
+}
+
+/// Builds a GPUI hover tooltip builder matching Zeal's popover theme tokens.
+pub(crate) fn text_tooltip(
+    text: impl Into<String>,
+    tokens: &ThemeTokens,
+) -> impl Fn(&mut Window, &mut gpui::App) -> gpui::AnyView + 'static {
+    let text = text.into();
+    let bg = tokens.popover_bg();
+    let border = tokens.border_hairline;
+    let fg = tokens.text_primary;
+    move |_w, cx| {
+        let text = text.clone();
+        cx.new(|_| HoverTextTooltip {
+            text,
+            bg,
+            border,
+            fg,
+        })
+        .into()
+    }
+}
+
 /// Renders a crisp, blinking accent-colored vertical text caret with zero
 /// layout width so focusing or blurring an input never shifts placeholder text.
 pub(crate) fn caret_bar(visible: bool, height_px: f32, tokens: &ThemeTokens) -> impl IntoElement {

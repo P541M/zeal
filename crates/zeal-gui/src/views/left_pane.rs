@@ -7,7 +7,7 @@ use crate::icons::{Icon, lucide_icon};
 use crate::right_pane::{LeftPaneState, format_relative_time, is_running, session_activity_ts};
 use crate::shortcuts::ShortcutAction;
 use crate::theme::ThemeTokens;
-use crate::views::{ZealGuiApp, caret_bar};
+use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
     Animation, AnimationExt, ClickEvent, Context, IntoElement, ParentElement, Styled, div,
     prelude::*, px, uniform_list,
@@ -305,6 +305,7 @@ pub(crate) fn render_left_pane(
                                                 .cursor_pointer()
                                                 .p_0p5()
                                                 .rounded_md()
+                                                .tooltip(text_tooltip("Chat options", &tokens_copy))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
@@ -429,6 +430,7 @@ pub(crate) fn render_left_pane(
                                                 .cursor_pointer()
                                                 .px_1()
                                                 .rounded_sm()
+                                                .tooltip(text_tooltip("Open task session", tokens))
                                                 .bg(ThemeTokens::color(tokens.bg_pill))
                                                 .text_xs()
                                                 .text_color(ThemeTokens::color(
@@ -447,6 +449,10 @@ pub(crate) fn render_left_pane(
                                                 .cursor_pointer()
                                                 .p_0p5()
                                                 .rounded_sm()
+                                                .tooltip(text_tooltip(
+                                                    "Cancel background task",
+                                                    tokens,
+                                                ))
                                                 .bg(ThemeTokens::color(tokens.bg_pill))
                                                 .flex()
                                                 .items_center()
@@ -629,6 +635,7 @@ pub(crate) fn render_left_pane(
                                 .truncate()
                                 .child("New project"),
                         )
+                        .tooltip(text_tooltip("Open or create a project folder", tokens))
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.open_new_project_modal(cx);
                         })),

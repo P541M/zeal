@@ -5,7 +5,7 @@
 use crate::actions::sanitize_single_line;
 use crate::icons::{Icon, lucide_icon};
 use crate::theme::ThemeTokens;
-use crate::views::{ZealGuiApp, caret_bar};
+use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
     Context, Decorations, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window,
     WindowControlArea, div, prelude::*, px, rgba,
@@ -125,39 +125,40 @@ pub(crate) fn render_titlebar(
                         .flex_shrink_0()
                         .gap_1()
                         .child(
-                            title_icon_btn("toggle-left", Icon::PanelLeft, true, tokens).on_click(
-                                cx.listener(|app, _ev, _w, cx| {
+                            title_icon_btn("toggle-left", Icon::PanelLeft, true, tokens)
+                                .tooltip(text_tooltip("Toggle sidebar", tokens))
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
                                     app.toggle_left_pane(cx);
-                                }),
-                            ),
+                                })),
                         )
                         .child(
-                            title_icon_btn("nav-back", Icon::ArrowLeft, can_back, tokens).on_click(
-                                cx.listener(|app, _ev, _w, cx| {
+                            title_icon_btn("nav-back", Icon::ArrowLeft, can_back, tokens)
+                                .tooltip(text_tooltip("Previous chat", tokens))
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
                                     app.navigate_back(cx);
-                                }),
-                            ),
+                                })),
                         )
                         .child(
                             title_icon_btn("nav-forward", Icon::ArrowRight, can_forward, tokens)
+                                .tooltip(text_tooltip("Next chat", tokens))
                                 .on_click(cx.listener(|app, _ev, _w, cx| {
                                     app.navigate_forward(cx);
                                 })),
                         )
                         .child(
-                            title_icon_btn("new-chat", Icon::Plus, true, tokens).on_click(
-                                cx.listener(|app, _ev, _w, cx| {
+                            title_icon_btn("new-chat", Icon::Plus, true, tokens)
+                                .tooltip(text_tooltip("New chat (Ctrl+N)", tokens))
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
                                     app.create_new_session(cx);
-                                }),
-                            ),
+                                })),
                         )
                         .child(
-                            title_icon_btn("toggle-search", Icon::Search, true, tokens).on_click(
-                                cx.listener(|app, _ev, window, cx| {
+                            title_icon_btn("toggle-search", Icon::Search, true, tokens)
+                                .tooltip(text_tooltip("Command palette (Ctrl+K)", tokens))
+                                .on_click(cx.listener(|app, _ev, window, cx| {
                                     app.focus_handle.focus(window);
                                     app.toggle_palette(cx);
-                                }),
-                            ),
+                                })),
                         ),
                 )
                 .child(
@@ -244,6 +245,7 @@ pub(crate) fn render_titlebar(
                             .when(can_rename, |el| {
                                 el.cursor_pointer()
                                     .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                    .tooltip(text_tooltip("Double-click to rename chat", tokens))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|app, ev: &MouseDownEvent, window, cx| {
@@ -273,13 +275,15 @@ pub(crate) fn render_titlebar(
                 ),
         )
         // Right cluster: PanelRight toggle
-        .child(div().flex().items_center().flex_shrink_0().gap_1().child(
-            title_icon_btn("toggle-right", Icon::PanelRight, true, tokens).on_click(cx.listener(
-                |app, _ev, _w, cx| {
-                    app.toggle_right_pane(cx);
-                },
-            )),
-        ))
+        .child(
+            div().flex().items_center().flex_shrink_0().gap_1().child(
+                title_icon_btn("toggle-right", Icon::PanelRight, true, tokens)
+                    .tooltip(text_tooltip("Toggle inspector pane", tokens))
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        app.toggle_right_pane(cx);
+                    })),
+            ),
+        )
         // Integrated OS window controls (Windows & Linux client-side decorations).
         .when(chrome.show_window_controls, |el| {
             el.child(render_window_controls(is_maximized, tokens))

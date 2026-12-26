@@ -10,7 +10,7 @@ use crate::icons::{Icon, lucide_icon};
 use crate::right_pane::{DiffRow, FileRow, MAX_LISTED_ENTRIES, RightPaneTab};
 use crate::terminal_model::TerminalCell;
 use crate::theme::ThemeTokens;
-use crate::views::{MONO_FONT, TERM_PADDING_PX, ZealGuiApp, caret_bar};
+use crate::views::{MONO_FONT, TERM_PADDING_PX, ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
     Animation, AnimationExt, Context, FontWeight, IntoElement, ParentElement, ScrollDelta, Styled,
     canvas, div, prelude::*, px, uniform_list,
@@ -158,6 +158,7 @@ pub(crate) fn render_right_pane(
                             .items_center()
                             .justify_center()
                             .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                            .tooltip(text_tooltip("Close tab", tokens))
                             .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
                                 cx.stop_propagation();
@@ -196,6 +197,7 @@ pub(crate) fn render_right_pane(
                         tokens.text_secondary
                     },
                 ))
+                .tooltip(text_tooltip("Open tool tab", tokens))
                 .on_click(cx.listener(|app, _ev, _w, cx| {
                     app.toggle_right_launcher(cx);
                 })),
@@ -994,6 +996,7 @@ fn render_files_tab(
                             div()
                                 .id("attach-mention-main")
                                 .cursor_pointer()
+                                .tooltip(text_tooltip("Attach selected lines to main chat", tokens))
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded_sm()
@@ -1017,6 +1020,7 @@ fn render_files_tab(
                             div()
                                 .id("attach-mention-side")
                                 .cursor_pointer()
+                                .tooltip(text_tooltip("Attach selected lines to side chat", tokens))
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded_sm()
@@ -1251,6 +1255,10 @@ fn render_checkpoints_tab(
                     .child(
                         action_pill("cp-rewind", "Rewind", !busy, tokens.warning, tokens)
                             .id(("cp-rewind", idx))
+                            .tooltip(text_tooltip(
+                                "Rewind workspace and chat to this checkpoint",
+                                tokens,
+                            ))
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
                                 if let Some(sid) = app.state.active_session_id.clone() {
                                     app.state.request_confirmation(
