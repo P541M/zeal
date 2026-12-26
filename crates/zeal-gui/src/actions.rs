@@ -15,7 +15,8 @@ use zeal_protocol::{BackendKind, ClientCommand, LlmProviderKind, WorkspaceRef};
 /// Documented shortcut that always leaves terminal focus back to the composer.
 pub const LEAVE_TERMINAL_KEY: &str = "f6";
 
-const MIN_CENTER_WIDTH: f32 = 360.0;
+const MIN_CENTER_WIDTH: f32 = 440.0;
+const PANE_HANDLE_WIDTH: f32 = 6.0;
 const MIN_LEFT_WIDTH: f32 = 180.0;
 const DEFAULT_LEFT_WIDTH: f32 = 232.0;
 const MAX_LEFT_WIDTH: f32 = 380.0;
@@ -429,16 +430,31 @@ pub fn compute_pane_widths_with_overrides(
         0.0
     };
 
-    let available_for_panes = (window_width - MIN_CENTER_WIDTH).max(0.0);
+    let handle_overhead = if left_open { PANE_HANDLE_WIDTH } else { 0.0 }
+        + if right_open { PANE_HANDLE_WIDTH } else { 0.0 };
+    let available_for_panes = (window_width - MIN_CENTER_WIDTH - handle_overhead).max(0.0);
     let total = left + right;
     if total > available_for_panes && total > 0.0 {
         if left_open && right_open {
-            let scale = available_for_panes / total;
-            left = (left * scale).max(MIN_LEFT_WIDTH.min(available_for_panes * 0.42));
-            right = (available_for_panes - left).max(0.0);
-            if right < MIN_RIGHT_WIDTH && available_for_panes >= MIN_LEFT_WIDTH + MIN_RIGHT_WIDTH {
-                right = MIN_RIGHT_WIDTH;
-                left = available_for_panes - right;
+            // Shrink the right pane down toward its minimum first so a wide
+            // right pane does not squish the chat canvas or left sidebar when
+            // the window is unmaximized or narrowed.
+            let right_shrink = (right - MIN_RIGHT_WIDTH)
+                .max(0.0)
+                .min(total - available_for_panes);
+            right -= right_shrink;
+
+            let remaining_excess = (left + right - available_for_panes).max(0.0);
+            if remaining_excess > 0.0 {
+                let left_shrink = (left - MIN_LEFT_WIDTH).max(0.0).min(remaining_excess);
+                left -= left_shrink;
+            }
+
+            let still_over = (left + right - available_for_panes).max(0.0);
+            if still_over > 0.0 && (left + right) > 0.0 {
+                let scale = available_for_panes / (left + right);
+                left *= scale;
+                right = (available_for_panes - left).max(0.0);
             }
         } else if left_open {
             left = available_for_panes.min(left);
@@ -867,7 +883,7 @@ mod tests {
             MAX_LEFT_WIDTH
         );
         // Narrow window caps left pane so center retains MIN_CENTER_WIDTH.
-        assert_eq!(clamp_dragged_left_width(350.0, 900.0, 300.0), 240.0);
+        assert_eq!(clamp_dragged_left_width(350.0, 960.0, 300.0), 220.0);
 
         assert_eq!(
             clamp_dragged_right_width(1350.0, 1400.0, 232.0),
@@ -877,11 +893,19 @@ mod tests {
             clamp_dragged_right_width(500.0, 1400.0, 232.0),
             MAX_RIGHT_WIDTH
         );
-        assert_eq!(clamp_dragged_right_width(200.0, 900.0, 232.0), 308.0);
+        assert_eq!(clamp_dragged_right_width(200.0, 960.0, 232.0), 288.0);
 
         let (left, right) =
             compute_pane_widths_with_overrides(1400.0, true, true, Some(310.0), Some(520.0));
         assert_eq!(left, 310.0);
         assert_eq!(right, 520.0);
+
+        // When unmaximizing a window with a wide right pane, shrink the right
+        // pane first and always preserve MIN_CENTER_WIDTH for the chat canvas.
+        let (narrow_left, narrow_right) =
+            compute_pane_widths_with_overrides(1000.0, true, true, Some(232.0), Some(640.0));
+        assert_eq!(narrow_left, 232.0);
+        assert_eq!(narrow_right, 316.0);
+        assert!(1000.0 - narrow_left - narrow_right - 12.0 >= MIN_CENTER_WIDTH);
     }
 }

@@ -104,6 +104,7 @@ pub(crate) fn render_composer(
     div()
         .relative()
         .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap_1p5()
@@ -112,6 +113,7 @@ pub(crate) fn render_composer(
         .child(
             div()
                 .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -185,12 +187,14 @@ pub(crate) fn render_composer(
                     let input_content = if is_empty {
                         *app.composer_layout.borrow_mut() = None;
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
-                            .items_center()
+                            .items_start()
                             .when(focused, |row| {
                                 row.child(caret_bar(app.caret_visible, 16.0, tokens))
                             })
-                            .child(text_display)
+                            .child(div().flex_1().min_w_0().child(text_display))
                             .into_any_element()
                     } else {
                         let styled = if let Some(range) = selection.clone() {
@@ -208,10 +212,12 @@ pub(crate) fn render_composer(
                         };
                         *app.composer_layout.borrow_mut() = Some(styled.layout().clone());
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .flex_wrap()
-                            .child(styled)
+                            .child(div().min_w_0().child(styled))
                             .when(focused && selection.is_none(), |row| {
                                 row.child(caret_bar(app.caret_visible, 16.0, tokens))
                             })
@@ -222,6 +228,8 @@ pub(crate) fn render_composer(
                         .id("composer-input")
                         .cursor_text()
                         .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
