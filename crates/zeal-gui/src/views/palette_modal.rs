@@ -19,7 +19,7 @@ pub(crate) fn render_palette_modal(
     let palette = &app.state.palette;
     let query = palette.query();
     let query_display = if query.is_empty() {
-        "Search threads, commands, or files…".to_string()
+        "Search threads, settings, commands, or files…".to_string()
     } else {
         query.to_string()
     };
@@ -44,7 +44,7 @@ pub(crate) fn render_palette_modal(
             .p_3()
             .text_xs()
             .text_color(ThemeTokens::color(tokens.text_muted))
-            .child("No matching commands, sessions, or files.")
+            .child("No matching threads, settings, commands, or files.")
             .into_any_element()
     } else {
         uniform_list(

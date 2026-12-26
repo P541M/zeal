@@ -734,16 +734,27 @@ pub fn apply_palette_action(
             let section = state.settings.section;
             dispatch.commands = state.open_settings(section);
         }
+        PaletteAction::OpenSettingsSection(section) => {
+            state.settings.raw_editor_open = false;
+            dispatch.commands = state.open_settings(section);
+        }
+        PaletteAction::OpenRawConfig => {
+            let section = state.settings.section;
+            dispatch.commands = state.open_settings(section);
+            state.settings.open_raw_editor();
+        }
         PaletteAction::OpenProfile => {
+            state.settings.raw_editor_open = false;
             dispatch.commands = state.open_settings(SettingsSection::Profile);
         }
         PaletteAction::OpenSkillsHub => {
+            state.settings.raw_editor_open = false;
             dispatch.commands = state.open_settings(SettingsSection::SkillsHub);
         }
         PaletteAction::OpenFile(path) => {
             state.right_pane_open = true;
             state.saved_panes_before_focus = None;
-            state.right_pane.active_tab = RightPaneTab::Files;
+            state.right_pane.open_tab(RightPaneTab::Files);
             if let Some(session_id) = state.active_session_id.clone() {
                 let command = state.right_pane.files.read_page(&session_id, path, 1);
                 dispatch.commands.push(command);
