@@ -1664,6 +1664,8 @@ fn render_models_section(
                             .gap_2()
                             .child(
                                 div()
+                                    .id(("api-key-input", idx))
+                                    .cursor_text()
                                     .flex_1()
                                     .px_2p5()
                                     .py_1p5()
@@ -1689,7 +1691,11 @@ fn render_models_section(
                                     })
                                     .when(count > 0, |row| {
                                         row.child(caret_bar(app.caret_visible, 13.0, tokens))
-                                    }),
+                                    })
+                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                        app.state.settings.focus = SettingsFocus::ApiKey(provider);
+                                        cx.notify();
+                                    })),
                             )
                             .child(
                                 option_pill(("save-key", idx), "Save", true, tokens).on_click(

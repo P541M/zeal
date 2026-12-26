@@ -195,25 +195,6 @@ pub fn thermal_color_at_fraction(
     lerp_packed_rgba(ca, cb, local_t)
 }
 
-/// Computes the concentric thermal halo `(radius_px, alpha)` behind the slider thumb
-/// given normalized `intensity ∈ 0.0..=1.0` and cyclic `shimmer_phase ∈ 0.0..1.0`.
-#[must_use]
-pub fn thermal_halo_params(intensity: f32, shimmer_phase: f32, reduced_motion: bool) -> (f32, f32) {
-    let w = intensity.clamp(0.0, 1.0);
-    if w <= 0.05 {
-        return (0.0, 0.0);
-    }
-    let base_radius = 7.5 + w * 8.5;
-    let base_alpha = 0.10 + w * 0.24;
-    if reduced_motion || w < 0.75 {
-        return (base_radius, base_alpha);
-    }
-    let breath = (shimmer_phase * TAU).sin() * 0.14;
-    let radius = base_radius * (1.0 + breath * 0.4);
-    let alpha = (base_alpha * (1.0 + breath)).clamp(0.0, 0.45);
-    (radius, alpha)
-}
-
 /// Computes the opacity (`0.0..=1.0`, `0.0` = unlit) for a single cell `(col, row)`
 /// inside Zeal's compact 3-row OLED compute-core dot-matrix reasoning slider.
 ///
@@ -413,23 +394,6 @@ mod tests {
         let e_high = energy(0.78);
         let e_xhigh = energy(1.0);
         assert!(e_low < e_med && e_med < e_high && e_high < e_xhigh);
-    }
-
-    #[test]
-    fn thermal_halo_scales_with_intensity_and_respects_reduced_motion() {
-        let (r_off, a_off) = thermal_halo_params(0.0, 0.3, false);
-        assert_eq!(r_off, 0.0);
-        assert_eq!(a_off, 0.0);
-
-        let (r_med, _) = thermal_halo_params(0.50, 0.0, false);
-        let (r_high, _) = thermal_halo_params(0.78, 0.0, false);
-        let (r_xhigh, _) = thermal_halo_params(1.0, 0.0, false);
-        assert!(r_xhigh > r_high && r_high > r_med && r_med > 0.0);
-
-        assert_eq!(
-            thermal_halo_params(1.0, 0.1, true),
-            thermal_halo_params(1.0, 0.7, true)
-        );
     }
 
     #[test]

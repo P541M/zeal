@@ -1107,9 +1107,9 @@ fn render_model_popover(
 
 /// Zeal's compact OLED Compute-Core Dot-Matrix reasoning slider:
 /// single-line header, sleek 20px recessed groove filled with a 3-row glowing
-/// micro-cell matrix that densifies and heats up from left to right, ghost hover
-/// preview, subtle stop detents, high-contrast framed thumb with a center notch,
-/// and compact clickable stop labels below.
+/// micro-cell matrix that densifies and heats up from left to right, subtle
+/// stop detents, high-contrast framed thumb with a center notch, and compact
+/// clickable stop labels below.
 fn render_thermal_matrix_slider(
     app: &ZealGuiApp,
     active_spec: &crate::models::ModelSpec,
@@ -1369,7 +1369,7 @@ fn render_thermal_matrix_slider(
                                 ));
                             }
 
-                            // 4. 3-row OLED compute-core micro-cell dot-matrix inside active fill
+                            // 3. 3-row OLED compute-core micro-cell dot-matrix inside active fill
                             let grid_start = inner_left + 3.0;
                             let grid_end = (thumb_cx - thumb_w * 0.5 - 1.5).max(grid_start);
                             let grid_h = (ROWS as f32 - 1.0) * CELL_PITCH + CELL_SZ;
@@ -1407,7 +1407,7 @@ fn render_thermal_matrix_slider(
                                 col += 1;
                             }
 
-                            // 5. Recessed stop notches along the rail
+                            // 4. Recessed stop notches along the rail
                             for i in 1..stops_for_canvas.len().saturating_sub(1) {
                                 let sf = stop_fraction(i, stops_for_canvas.len());
                                 let tx = rail_left + rail_w * sf;
@@ -1433,7 +1433,7 @@ fn render_thermal_matrix_slider(
                                 ));
                             }
 
-                            // 6. Crisp compact framed thumb (thermal bezel + bright tactile cap + dark notch)
+                            // 5. Crisp compact framed thumb (thermal bezel + bright tactile cap + dark notch)
                             let tx = thumb_cx - thumb_w * 0.5;
                             let ty = cy - thumb_h * 0.5;
                             window.paint_quad(quad(

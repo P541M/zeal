@@ -209,7 +209,7 @@ pub(crate) fn render_titlebar(
                 )
                 .child({
                     let can_rename = state.active_session_id.is_some();
-                    if state.titlebar_renaming {
+                    if state.titlebar_renaming && state.left_pane.renaming_session_id.is_some() {
                         let draft = sanitize_single_line(&state.left_pane.rename_draft);
                         div()
                             .id("titlebar-rename-input")

@@ -2014,6 +2014,7 @@ impl ZealGuiApp {
             }
             (KeyTarget::ThreadRename, "escape") => {
                 self.state.left_pane.cancel_rename();
+                self.state.titlebar_renaming = false;
                 self.state.focus_composer();
             }
             (KeyTarget::ThreadRename, "enter") => {
@@ -2111,6 +2112,7 @@ impl Render for ZealGuiApp {
         }
 
         if !self.state.model_menu_open {
+            self.state.model_search_query.clear();
             self.reasoning_dragging = false;
             self.reasoning_drag_fraction = None;
             self.reasoning_drag_preview_level = None;
