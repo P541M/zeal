@@ -522,9 +522,10 @@ impl Default for NotificationConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeybindingsConfig {
-    /// `standard`, `vim`, or `emacs`.
+    /// `standard`, `vim`, or `emacs`. All have the same shortcuts so far.
     pub preset: String,
-    /// Shortcuts by action name, which replace those of the preset.
+    /// Shortcuts by action name, such as `palette = "ctrl+shift+p"`, which replace those of
+    /// the preset.
     pub bindings: BTreeMap<String, String>,
 }
 

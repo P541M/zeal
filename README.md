@@ -5,7 +5,7 @@
 
 A fast, native Rust coding agent workspace (interactive `ratatui` TUI, headless CLI, and native `gpui` desktop app) that treats its own native Rust agent engine and subscribed CLI agents (**Claude Code**, **Codex CLI**, **Gemini CLI**, **OpenCode**, and custom ACP agents) as equal, first-class peers.
 
-> **Status:** Early development — **Phases 0–3, 4A & 4B complete**, next up **Phase 4C (Settings hot-reload, Profile 90-day heatmap, Skills Hub & TUI Settings/heatmap parity)**.
+> **Status:** Early development — **Phases 0–4 complete**, next up **Phase 5 (browser automation, network policies, packaging & release)**.
 
 ## Why Zeal?
 
@@ -49,7 +49,7 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI, headless 
 | **Phase 3C** | Internal MCP Bridge (D18), hierarchical delegation, background task queue, cross-agent review | Complete |
 | **Phase 4A** | GPUI desktop shell (`zeal-gui`), daemon bridge, launchpad & streaming Markdown chat, FTS5 search, `@` autocomplete, Solid/Frosted themes | Complete |
 | **Phase 4B** | GPUI 3-pane Mission Control (Left Pane, Right Pane Side Chat/Diffs/Files/Checkpoints/Terminal), Focus Mode & Command Palette (`Ctrl+K`) | Complete |
-| **Phase 4C** | Settings hot-reload (`Ctrl+,`), Profile 90-day heatmap, Skills Hub, full Settings UI & TUI Settings/heatmap parity | Planned |
+| **Phase 4C** | Settings hot-reload (`Ctrl+,`), Profile 90-day heatmap, Skills Hub, full Settings UI & TUI Settings/heatmap parity | Complete |
 | **Phase 5** | CDP browser automation (`zeal-browser`), advanced sandbox network policies, packaging & release | Planned |
 
 ## Desktop App (`zeal gui`)
@@ -111,6 +111,15 @@ zeal gui --no-daemon --backend native
 ## Safety Net
 
 **Rewind.** Zeal snapshots the workspace before every turn and before shell commands, in a shadow repository that never touches your own `.git`. Press `Ctrl+R` in the TUI, pick a point, and both files and conversation go back to it. The state before the rewind is saved first, so a rewind can be undone the same way. Credential files, ignored files, files over 10 MiB, and nested repositories are not covered. Requires Git 2.32 or newer; settings are in `config.toml` under `[checkpoints]` (`enabled`, `git_binary`, `max_file_mb`).
+
+**Settings.** Press `Ctrl+,` in the TUI or the desktop app, or type `/settings` or `/profile` in the TUI. The page shows your activity of the last 90 days, turns skills on and off, stores API keys in the keychain of your system, edits `config.toml`, and removes worktrees that hold no work of their own. The desktop app also has controls for the common settings, an editor for your own skills, the audit log, and your memories. The daemon refuses a file that is invalid, contains a secret, or was changed elsewhere since you opened it. An accepted change reaches every attached client at once and applies to the next turn; the few settings that need a restart are named.
+
+The shortcuts of the desktop app can be changed in `config.toml`. The names are `settings`, `palette`, `new_session`, `left_pane`, `right_pane`, and `focus_mode`:
+
+```toml
+[keybindings.bindings]
+palette = "ctrl+shift+p"
+```
 
 **Workspace Trust.** A repository can carry its own `.zeal/config.toml`, `.zeal/hooks.toml`, and `.zeal/skills`, as well as external CLI configuration (`.claude/settings.json`, `.claude/settings.local.json`, `.claude/commands/**/*.md`, `.claude/skills/**/SKILL.md`, `.codex/config.toml`, `.codex/hooks.json`, `.codex/rules/**`, and `.mcp.json`). They stay inactive, and agents stay read-only, until you have reviewed and trusted them: `Ctrl+T` in the TUI, or `zeal trust status` and `zeal trust grant --sha256 <hash>`. Any change to the files needs a new review. Project `.zeal/config.toml` can only tighten your own settings.
 

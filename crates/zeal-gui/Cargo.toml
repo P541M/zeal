@@ -11,8 +11,11 @@ zeal-core.workspace = true
 zeal-daemon.workspace = true
 zeal-protocol.workspace = true
 gpui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
+toml.workspace = true
 tracing.workspace = true
 vt100.workspace = true
 
@@ -21,6 +24,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 tokio-util.workspace = true
 uuid.workspace = true
+zeal-llm.workspace = true
 
 [lints]
 workspace = true

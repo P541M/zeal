@@ -4,12 +4,13 @@
 
 use crate::palette::PaletteAction;
 use crate::right_pane::{RightPaneTab, build_terminal_input_command};
+use crate::settings_model::{SettingsSection, provider_label};
 use crate::state::GuiState;
 use crate::terminal_model::{
     TermColor, TerminalInputModes, TerminalModifiers, encode_terminal_key, encode_terminal_paste,
 };
 use crate::theme::ThemeTokens;
-use zeal_protocol::{BackendKind, ClientCommand, WorkspaceRef};
+use zeal_protocol::{BackendKind, ClientCommand, LlmProviderKind, WorkspaceRef};
 
 /// Documented shortcut that always leaves terminal focus back to the composer.
 pub const LEAVE_TERMINAL_KEY: &str = "f6";
@@ -35,6 +36,7 @@ pub enum InputFocus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyTarget {
     Confirmation,
+    Settings,
     Palette,
     Terminal,
     Search,
@@ -70,6 +72,17 @@ pub enum PendingConfirmation {
     StopAgents {
         session_id: String,
     },
+    DeleteProviderApiKey {
+        provider: LlmProviderKind,
+    },
+    CleanupOrphanWorktrees {
+        workspace_root: String,
+    },
+    DeleteMemory {
+        session_id: String,
+        memory_id: String,
+    },
+    DiscardSettingsChanges,
 }
 
 impl PendingConfirmation {
@@ -83,6 +96,10 @@ impl PendingConfirmation {
             Self::CloseTerminal { .. } => "Close Terminal",
             Self::RestartTerminal { .. } => "Restart Terminal",
             Self::StopAgents { .. } => "Stop Subagents",
+            Self::DeleteProviderApiKey { .. } => "Delete API Key",
+            Self::CleanupOrphanWorktrees { .. } => "Clean Up Orphan Worktrees",
+            Self::DeleteMemory { .. } => "Delete Memory",
+            Self::DiscardSettingsChanges => "Discard Unsaved Changes",
         }
     }
 
@@ -119,6 +136,20 @@ impl PendingConfirmation {
             }
             Self::StopAgents { .. } => {
                 "Stops the current turn of the session and all of its subagents.".to_string()
+            }
+            Self::DeleteProviderApiKey { provider } => format!(
+                "Remove the stored {} API key from the OS keychain.",
+                provider_label(*provider)
+            ),
+            Self::CleanupOrphanWorktrees { workspace_root } => format!(
+                "Remove unused, clean Zeal worktrees under {}. Dirty or active worktrees are kept.",
+                sanitize_single_line(workspace_root)
+            ),
+            Self::DeleteMemory { .. } => {
+                "Permanently delete this persisted memory entry.".to_string()
+            }
+            Self::DiscardSettingsChanges => {
+                "You have unsaved edits in Settings. Close and discard them?".to_string()
             }
         }
     }
@@ -177,6 +208,25 @@ impl PendingConfirmation {
                 ];
             }
             Self::StopAgents { session_id } => ClientCommand::CancelTurn { session_id },
+            Self::DeleteProviderApiKey { provider } => {
+                ClientCommand::DeleteProviderApiKey { provider }
+            }
+            Self::CleanupOrphanWorktrees { workspace_root } => {
+                return vec![
+                    ClientCommand::CleanupOrphanWorktrees {
+                        workspace_root: workspace_root.clone(),
+                    },
+                    ClientCommand::GetDiskUsage { workspace_root },
+                ];
+            }
+            Self::DeleteMemory {
+                session_id,
+                memory_id,
+            } => ClientCommand::DeleteMemory {
+                session_id,
+                memory_id,
+            },
+            Self::DiscardSettingsChanges => return Vec::new(),
         };
         vec![command]
     }
@@ -605,6 +655,16 @@ pub fn apply_palette_action(
                     .commands
                     .push(ClientCommand::CompactSession { session_id });
             }
+        }
+        PaletteAction::OpenSettings => {
+            let section = state.settings.section;
+            dispatch.commands = state.open_settings(section);
+        }
+        PaletteAction::OpenProfile => {
+            dispatch.commands = state.open_settings(SettingsSection::Profile);
+        }
+        PaletteAction::OpenSkillsHub => {
+            dispatch.commands = state.open_settings(SettingsSection::SkillsHub);
         }
         PaletteAction::OpenFile(path) => {
             state.right_pane_open = true;

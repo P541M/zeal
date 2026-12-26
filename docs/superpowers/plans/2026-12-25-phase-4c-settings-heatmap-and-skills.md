@@ -141,7 +141,7 @@ git commit -m "feat(core): add activity_events/skills_state schema v7 and 90-day
   - `AppearanceConfig { pub theme_mode: String, pub surface_style: String, pub accent_color: String, pub ui_font_size: u16, pub mono_font_size: u16, pub density: String, pub reduced_motion: bool }`
   - `CoreEngine` live hot-reloadable config & full Phase 4C command handling
 
-- [ ] **Step 1: Write failing hot-reload, secret-rejection, skill-validation & disk-usage tests**
+- [x] **Step 1: Write failing hot-reload, secret-rejection, skill-validation & disk-usage tests**
 
 In `crates/zeal-core/tests/settings_and_skills_hub.rs`, write tests:
 - `update_settings_validates_rejects_secrets_and_broadcasts_reloaded`:
@@ -151,22 +151,22 @@ In `crates/zeal-core/tests/settings_and_skills_hub.rs`, write tests:
 - `save_skill_validates_name_frontmatter_and_blocks_traversal`: rejects `"../escape"` and body missing YAML frontmatter; accepts valid `SKILL.md` and saves under `<config_dir>/skills/<name>/SKILL.md`.
 - `disk_usage_and_orphan_worktree_cleanup_report_accurate_counts`: measures `zeal.db` + shadow repo bytes and cleans orphaned worktrees safely.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-core --test settings_and_skills_hub`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement settings hot-reload, Skills Hub persistence, Keychain commands & disk usage**
+- [x] **Step 3: Implement settings hot-reload, Skills Hub persistence, Keychain commands & disk usage**
 
 - Write `config.toml` via temp file + atomic rename in `config_dir` (respecting owner-only ACLs).
 - Broadcast `SettingsReloaded` across all connected clients in `DaemonServer` so both GPUI and TUI hot-reload live!
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-core crates/zeal-daemon
@@ -190,28 +190,28 @@ git commit -m "feat(core,daemon): add hot-reloading UpdateSettings, Skills Hub C
   - `pub struct HeatmapGrid { pub weeks: Vec<[Option<DailyActivityBucket>; 7]> }` (`from_buckets(buckets: &[DailyActivityBucket]) -> Self` organizing 90 days into Mon–Sun rows × 13 columns!)
   - `pub struct SettingsViewState`: tracks active section, `ProfileStats`, selected heatmap day filter, `raw_toml` editor buffer, Skills Hub list + split `SKILL.md` editor + New Skill wizard state, `AuditLogEntry` list, `DiskUsageReport`, and CSV/JSON usage export helpers (`export_usage_csv`, `export_usage_json`)
 
-- [ ] **Step 1: Write failing Settings, Heatmap grid, Skills Hub & export tests**
+- [x] **Step 1: Write failing Settings, Heatmap grid, Skills Hub & export tests**
 
 In `crates/zeal-gui/tests/settings_and_profile.rs`, write tests:
 - `heatmap_grid_builds_7x13_calendar_and_filters_clicked_day`: feeds 90 `DailyActivityBucket` entries, asserts `weeks.len() >= 13`, clicking a day selects its breakdown, and intensity values stay in `0..=4`.
 - `settings_reloaded_updates_gui_theme_and_surface_live`: feeds `ServerEvent::SettingsReloaded` changing `appearance.theme_mode = "light"` and `appearance.surface_style = "frosted"`, asserts `GuiState` updates live to `ThemeMode::Light` + `SurfaceStyle::Frosted`.
 - `usage_export_produces_valid_csv_and_json`: verifies `export_usage_csv` and `export_usage_json` output well-formed rows.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-gui --test settings_and_profile`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `crates/zeal-gui/src/settings_model.rs` and wire `SettingsReloaded` into `GuiState`**
+- [x] **Step 3: Implement `crates/zeal-gui/src/settings_model.rs` and wire `SettingsReloaded` into `GuiState`**
 
 - Keep every calculation pure and headless-testable.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-gui
@@ -237,25 +237,25 @@ git commit -m "feat(gui): add Settings, 7x13 Profile Heatmap, Skills Hub, and us
     - **Appearance:** Live Solid vs. Frosted Glass (`WindowBackgroundAppearance::Blurred`) & Light/Dark switcher + font/density/reduced-motion controls.
     - **Models & Keychain, Agents/Health, Plugins, MCP Servers, Permissions & Audit Log, Hooks, Context/Memory Browser/LSP, Usage/Export, Keybindings, Data & Storage (disk breakdown + orphan worktree cleanup), Browser (Phase 5 placeholder).**
 
-- [ ] **Step 1: Write failing Settings section command-dispatch tests**
+- [x] **Step 1: Write failing Settings section command-dispatch tests**
 
 In `crates/zeal-gui/tests/settings_and_profile.rs`, add tests verifying opening `Profile`, `SkillsHub`, `Permissions`, and `DataStorage` sections produces the expected `GetProfileStats`, `ListExtensions`, `GetAuditLog`, and `GetDiskUsage` commands.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-gui --test settings_and_profile`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `views/profile.rs` and `views/settings.rs` in GPUI**
+- [x] **Step 3: Implement `views/profile.rs` and `views/settings.rs` in GPUI**
 
 - Wire `Ctrl+,` / `Cmd+,` and Left Pane `⚙ Settings` button; update window background appearance dynamically on `SettingsReloaded`.
 
-- [ ] **Step 4: Run full workspace checks**
+- [x] **Step 4: Run full workspace checks**
 
 Run: `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-gui
@@ -276,21 +276,21 @@ git commit -m "feat(gui): render GPUI Settings UI, 90-day Profile Heatmap, and S
 - Produces:
   - `zeal-tui`: `SettingsModalState` with tabs `[Profile]` (7×13 ASCII heatmap using `░ ▒ ▓ █` + streak + Skill/Subagent/MCP counters + By-Backend bars), `[Skills]` (toggle enable/disable), `[Config]` (inspect/edit), and `[Storage]` (disk usage + cleanup); responds to `SettingsReloaded` live!
 
-- [ ] **Step 1: Write failing TUI ASCII heatmap & GPUI-TUI hot-reload parity tests**
+- [x] **Step 1: Write failing TUI ASCII heatmap & GPUI-TUI hot-reload parity tests**
 
 - In `crates/zeal-tui/src/settings_view.rs`: `tui_settings_renders_ascii_90_day_heatmap_and_counters` renders `ProfileStats` onto `ratatui::backend::TestBackend::new(100, 30)` and asserts `"Tokens Used"`, `"Skill Calls"`, `"Subagent Calls"`, `"MCP Tool Calls"`, and heatmap shade glyphs (`░`, `▒`, `▓`, `█`) appear cleanly.
 - In `crates/zeal-gui/tests/daemon_bridge.rs`: `settings_update_from_gui_hot_reloads_attached_tui_client` sends `UpdateSettings` from `GuiBridge` and asserts both `GuiBridge` and a sibling `DaemonClient` (`ClientKind::Tui`) receive `ServerEvent::SettingsReloaded`!
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cargo test -p zeal-tui -p zeal-gui`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `crates/zeal-tui/src/settings_view.rs` and wire `/settings`, `/profile`, and `SettingsReloaded`**
+- [x] **Step 3: Implement `crates/zeal-tui/src/settings_view.rs` and wire `/settings`, `/profile`, and `SettingsReloaded`**
 
 - Keep `zeal-tui` thin over `zeal-protocol` with zero direct config file writes.
 
-- [ ] **Step 4: Run full workspace verification**
+- [x] **Step 4: Run full workspace verification**
 
 Run:
 ```powershell
@@ -300,7 +300,7 @@ cargo test --workspace
 ```
 Expected: All tests pass, 0 clippy warnings, formatting clean.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/zeal-tui crates/zeal-gui
@@ -311,8 +311,8 @@ git commit -m "feat(tui,gui): add TUI Settings modal, ASCII 90-day heatmap, and 
 
 ## Phase 4C Exit Checklist
 
-- [ ] `UpdateSettings` validates TOML, rejects plaintext secrets, writes `config.toml` atomically, and hot-reloads all attached GPUI and TUI clients via `SettingsReloaded`.
-- [ ] SQLite `activity_events` + `usage_ledger` power the local 90-day token contribution heatmap (including tokenless ACP turn fallback), streak counter, and Skill/Subagent/MCP invocation counters.
-- [ ] GPUI Settings (`Ctrl/Cmd+,`) covers all sections including Profile & Activity, Solid/Frosted Appearance, OS Keychain API keys, Skills Hub (`SKILL.md` editor + New Skill wizard), Audit Log, Memory Browser, and Data & Storage cleanup.
-- [ ] TUI `/settings` & `/profile` modal renders the ASCII 90-day heatmap (`░ ▒ ▓ █`), counters, and hot-reloads in lockstep with GPUI.
+- [x] `UpdateSettings` validates TOML, rejects plaintext secrets, writes `config.toml` atomically, and hot-reloads all attached GPUI and TUI clients via `SettingsReloaded`.
+- [x] SQLite `activity_events` + `usage_ledger` power the local 90-day token contribution heatmap (including tokenless ACP turn fallback), streak counter, and Skill/Subagent/MCP invocation counters.
+- [x] GPUI Settings (`Ctrl/Cmd+,`) covers all sections including Profile & Activity, Solid/Frosted Appearance, OS Keychain API keys, Skills Hub (`SKILL.md` editor + New Skill wizard), Audit Log, Memory Browser, and Data & Storage cleanup.
+- [x] TUI `/settings` & `/profile` modal renders the ASCII 90-day heatmap (`░ ▒ ▓ █`), counters, and hot-reloads in lockstep with GPUI.
 - [ ] All workspace checks (`fmt`, `clippy -D warnings`, `test`) pass cleanly on Windows CI.

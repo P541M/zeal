@@ -2,6 +2,7 @@
 //! active session slug, and Light/Dark + Solid/Frosted surface toggles.
 
 use crate::actions::sanitize_single_line;
+use crate::shortcuts::ShortcutAction;
 use crate::theme::{SurfaceStyle, ThemeMode, ThemeTokens};
 use crate::views::ZealGuiApp;
 use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px};
@@ -36,12 +37,18 @@ pub(crate) fn render_titlebar(
         SurfaceStyle::Frosted => "Frosted",
     };
 
+    let bar_height = if state.appearance.density.is_compact() {
+        34.0
+    } else {
+        42.0
+    };
+
     div()
         .relative()
         .flex()
         .items_center()
         .justify_between()
-        .h(px(42.0))
+        .h(px(bar_height))
         .px_3()
         .border_b_1()
         .border_color(ThemeTokens::color(tokens.border_hairline))
@@ -142,7 +149,7 @@ pub(crate) fn render_titlebar(
                         .bg(ThemeTokens::color(tokens.bg_pill))
                         .text_xs()
                         .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child("Ctrl+K")
+                        .child(state.shortcuts.label(ShortcutAction::Palette))
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.toggle_palette(cx);
                         })),

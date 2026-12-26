@@ -48,13 +48,15 @@ pub(crate) fn render_composer(
         state.composer_text.clone()
     };
 
+    let compact = state.appearance.density.is_compact();
+
     div()
         .relative()
         .w_full()
         .flex()
         .flex_col()
-        .gap_2()
-        .p_3()
+        .gap(px(if compact { 6.0 } else { 8.0 }))
+        .p(px(if compact { 8.0 } else { 12.0 }))
         .rounded_xl()
         .border_1()
         .border_color(ThemeTokens::color(
@@ -80,7 +82,7 @@ pub(crate) fn render_composer(
                     app.state.focus_composer();
                     cx.notify();
                 }))
-                .min_h(px(44.0))
+                .min_h(px(if compact { 32.0 } else { 44.0 }))
                 .text_sm()
                 .text_color(ThemeTokens::color(if state.composer_text.is_empty() {
                     tokens.text_muted

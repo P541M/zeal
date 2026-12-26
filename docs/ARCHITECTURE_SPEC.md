@@ -477,6 +477,8 @@ When starting a fresh session (before the first message is sent), the center can
 
 Settings are accessible via `Ctrl/Cmd+,` (GPUI full settings view or TUI settings modal), persisted cleanly to `~/.config/zeal/config.toml` (global) and `<repo>/.zeal/config.toml` (project overrides), with **instant hot-reload** broadcast from `zeal-daemon` to all attached clients.
 
+> **Status (Phase 4C):** Only the global `config.toml` is edited here. Settings that are read at start (such as `logging.level` and `daemon.*`) are named as needing a restart. Hooks are shown but edited in `hooks.toml`. The keybinding presets have the same shortcuts so far; single shortcuts of the desktop app can be changed. Usage is copied to the clipboard as CSV or JSON. Session export, retention limits, a visual hook editor, and the browser section come later.
+
 ### 10.1 Settings Sections
 
 | Section | What You Can Configure & Inspect |

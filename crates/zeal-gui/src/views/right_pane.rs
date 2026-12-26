@@ -8,15 +8,13 @@ use crate::actions::{
 use crate::right_pane::{DiffRow, FileRow, MAX_LISTED_ENTRIES, RightPaneTab};
 use crate::terminal_model::TerminalCell;
 use crate::theme::ThemeTokens;
-use crate::views::{MONO_FONT, TERM_CELL_HEIGHT_PX, TERM_PADDING_PX, ZealGuiApp};
+use crate::views::{MONO_FONT, TERM_PADDING_PX, ZealGuiApp};
 use gpui::{
     Context, FontWeight, IntoElement, ParentElement, ScrollDelta, Styled, canvas, div, prelude::*,
     px, uniform_list,
 };
 use zeal_protocol::{CheckpointKind, ClientCommand, DiffLineKind, ReviewSeverity};
 
-/// Height of a line of code. A list needs the same height for all of its rows.
-const CODE_ROW_HEIGHT: f32 = 20.0;
 /// Space at the left and right of code, and the border of the pane.
 const CODE_ROW_PADDING: f32 = 17.0;
 const LINE_NUMBER_WIDTH: f32 = 44.0;
@@ -358,17 +356,19 @@ fn render_diffs_tab(
             cx.processor(
                 move |app: &mut ZealGuiApp, range: std::ops::Range<usize>, _w, cx| {
                     let diffs = &app.state.right_pane.diffs;
+                    let code_row_height = app.state.appearance.mono_row_height_px();
+                    let mono_px = app.state.appearance.mono_px();
                     let code_row = |bg: u32, color: u32, text: String| {
                         div()
                             .w_full()
-                            .h(px(CODE_ROW_HEIGHT))
+                            .h(px(code_row_height))
                             .px_2()
                             .flex()
                             .items_center()
                             .font_family(MONO_FONT)
                             .whitespace_nowrap()
                             .overflow_hidden()
-                            .text_xs()
+                            .text_size(px(mono_px))
                             .bg(ThemeTokens::color(bg))
                             .text_color(ThemeTokens::color(color))
                             .child(text)
@@ -670,7 +670,9 @@ fn render_files_tab(
         let content_list = uniform_list(
             "file-content-list",
             line_count,
-            cx.processor(move |_app, range: std::ops::Range<usize>, _window, cx| {
+            cx.processor(move |app, range: std::ops::Range<usize>, _window, cx| {
+                let code_row_height = app.state.appearance.mono_row_height_px();
+                let mono_px = app.state.appearance.mono_px();
                 range
                     .filter_map(|idx| rows.get(idx).cloned().map(|row| (idx, row)))
                     .map(|(idx, row)| {
@@ -684,11 +686,12 @@ fn render_files_tab(
                             .id(("file-line", idx))
                             .cursor_pointer()
                             .w_full()
-                            .h(px(CODE_ROW_HEIGHT))
+                            .h(px(code_row_height))
                             .px_2()
                             .flex()
                             .items_center()
                             .font_family(MONO_FONT)
+                            .text_size(px(mono_px))
                             .bg(ThemeTokens::color(if is_sel {
                                 tokens_copy.accent_soft
                             } else {
@@ -1149,6 +1152,8 @@ fn render_terminal_tab(
         .size_full(),
     );
 
+    let mono_px = app.state.appearance.mono_px();
+    let row_height_px = app.state.appearance.mono_row_height_px();
     if let Some(screen) = screen_opt {
         let grid = screen.cells();
         let cursor = screen.cursor_position();
@@ -1157,7 +1162,13 @@ fn render_terminal_tab(
         for (r_idx, row_cells) in grid.iter().enumerate() {
             let row_u16 = r_idx as u16;
             let cursor_col = (show_cursor && cursor.0 == row_u16).then_some(usize::from(cursor.1));
-            grid_el = grid_el.child(render_terminal_row(row_cells, cursor_col, tokens));
+            grid_el = grid_el.child(render_terminal_row(
+                row_cells,
+                cursor_col,
+                mono_px,
+                row_height_px,
+                tokens,
+            ));
         }
     } else {
         grid_el = grid_el.child(
@@ -1289,19 +1300,17 @@ struct RunStyle {
 fn render_terminal_row(
     cells: &[TerminalCell],
     cursor_col: Option<usize>,
+    mono_px: f32,
+    row_height_px: f32,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let mut row = div()
-        .flex()
-        .flex_row()
-        .h(px(TERM_CELL_HEIGHT_PX))
-        .items_center();
+    let mut row = div().flex().flex_row().h(px(row_height_px)).items_center();
     let mut current_style: Option<RunStyle> = None;
     let mut current_text = String::new();
 
     let flush = |row: gpui::Div, style: RunStyle, text: String| {
         let mut span = div()
-            .text_xs()
+            .text_size(px(mono_px))
             .text_color(ThemeTokens::color(style.fg))
             .bg(ThemeTokens::color(style.bg))
             .whitespace_nowrap()

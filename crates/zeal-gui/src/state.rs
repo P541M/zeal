@@ -3,14 +3,19 @@
 use crate::actions::{InputFocus, KeyTarget, PendingConfirmation};
 use crate::palette::CommandPaletteState;
 use crate::right_pane::{LeftPaneState, RightPaneState, RightPaneTab};
+use crate::settings_model::{SettingsSection, SettingsViewState};
+use crate::shortcuts::Shortcuts;
 use crate::terminal_model::TerminalScreen;
-use crate::theme::{SurfaceStyle, ThemeMode};
+use crate::theme::{
+    GuiAppearance, SurfaceStyle, ThemeMode, ThemePreference, ThemeTokens, UiDensity,
+};
 use std::collections::VecDeque;
 use std::time::Instant;
+use zeal_core::AppearanceConfig;
 use zeal_protocol::{
-    AutonomyMode, BackendKind, CheckoutMode, ClientCommand, EventEnvelope, MentionSuggestion,
-    MentionSuggestionKind, PermissionDecision, ProjectConfigFile, ServerEvent, SessionSearchMatch,
-    SessionSummary, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
+    AutonomyMode, BackendKind, CheckoutMode, ClientCommand, EventEnvelope, MemoryChange,
+    MentionSuggestion, MentionSuggestionKind, PermissionDecision, ProjectConfigFile, ServerEvent,
+    SessionSearchMatch, SessionSummary, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
 };
 
 /// Default context window budget assumed by the composer gauge ring before
@@ -361,8 +366,13 @@ pub struct GuiState {
     pub pending_confirmation: Option<PendingConfirmation>,
     /// Confirmed action whose result is not known yet.
     pub in_flight: Option<PendingConfirmation>,
+    pub settings: SettingsViewState,
+    pub theme_preference: ThemePreference,
+    pub system_dark: bool,
     pub theme_mode: ThemeMode,
     pub surface_style: SurfaceStyle,
+    pub appearance: GuiAppearance,
+    pub shortcuts: Shortcuts,
     pub last_seq: u64,
     pub replaying: bool,
     pub disconnected: Option<String>,
@@ -414,8 +424,13 @@ impl GuiState {
             side_chat_input: String::new(),
             pending_confirmation: None,
             in_flight: None,
+            settings: SettingsViewState::default(),
+            theme_preference: ThemePreference::Dark,
+            system_dark: true,
             theme_mode: ThemeMode::Dark,
             surface_style: SurfaceStyle::Solid,
+            appearance: GuiAppearance::default(),
+            shortcuts: Shortcuts::default(),
             last_seq: 0,
             replaying: false,
             disconnected: None,
@@ -453,6 +468,7 @@ impl GuiState {
         self.slash_open = false;
         self.search_open = false;
         self.right_pane.reset_session_views();
+        self.settings.reset_for_session(false);
         self.last_seq = 0;
         self.replaying = false;
         self.status_message = None;
@@ -522,6 +538,9 @@ impl GuiState {
         if self.pending_confirmation.is_some() {
             return KeyTarget::Confirmation;
         }
+        if self.settings.open {
+            return KeyTarget::Settings;
+        }
         if self.palette.is_open() {
             return KeyTarget::Palette;
         }
@@ -543,6 +562,7 @@ impl GuiState {
         self.in_flight = None;
         self.worktree_pending = false;
         self.mention_query_in_flight = None;
+        self.settings.apply_disconnect();
     }
 
     fn reset_for_session(&mut self, session_id: String) {
@@ -563,7 +583,8 @@ impl GuiState {
         } else {
             self.session_title = "Session".to_string();
         }
-        if !same_workspace(&prev_workspace, &self.workspace_root) {
+        let workspace_changed = !same_workspace(&prev_workspace, &self.workspace_root);
+        if workspace_changed {
             self.workspace_info = None;
             self.trust_banner = None;
         }
@@ -577,6 +598,7 @@ impl GuiState {
         self.pending_approvals.clear();
         self.context_gauge = ContextGauge::default();
         self.right_pane.reset_session_views();
+        self.settings.reset_for_session(workspace_changed);
         self.last_seq = 0;
         self.replaying = true;
         self.status_message = None;
@@ -668,10 +690,22 @@ impl GuiState {
         if confirmed.reports_completion() {
             self.in_flight = Some(confirmed.clone());
         }
-        if let PendingConfirmation::CloseTerminal { session_id } = &confirmed
-            && let Some(screen) = self.right_pane.terminal_for_session_mut(session_id)
-        {
-            screen.set_exited(None);
+        match &confirmed {
+            PendingConfirmation::CloseTerminal { session_id } => {
+                if let Some(screen) = self.right_pane.terminal_for_session_mut(session_id) {
+                    screen.set_exited(None);
+                }
+            }
+            PendingConfirmation::DiscardSettingsChanges => {
+                self.close_settings_force();
+            }
+            PendingConfirmation::DeleteProviderApiKey { .. } => {
+                self.settings.saving_api_key = true;
+            }
+            PendingConfirmation::CleanupOrphanWorktrees { .. } => {
+                self.settings.cleaning_worktrees = true;
+            }
+            _ => {}
         }
         confirmed.into_commands()
     }
@@ -692,8 +726,88 @@ impl GuiState {
 
     /// Updates the active theme polarity and surface style.
     pub fn set_theme(&mut self, mode: ThemeMode, surface: SurfaceStyle) {
+        self.theme_preference = match mode {
+            ThemeMode::Light => ThemePreference::Light,
+            ThemeMode::Dark => ThemePreference::Dark,
+        };
         self.theme_mode = mode;
         self.surface_style = surface;
+    }
+
+    /// Updates OS dark/light polarity; resolves `theme_mode` live when `System` is selected.
+    pub fn set_system_dark(&mut self, dark: bool) {
+        self.system_dark = dark;
+        if self.theme_preference == ThemePreference::System {
+            self.theme_mode = self.theme_preference.resolve(dark);
+        }
+    }
+
+    /// Applies an [`AppearanceConfig`] from `config.toml` live.
+    pub fn apply_appearance_config(&mut self, cfg: &AppearanceConfig) {
+        self.theme_preference = ThemePreference::from_config_str(&cfg.theme_mode);
+        self.theme_mode = self.theme_preference.resolve(self.system_dark);
+        self.surface_style = SurfaceStyle::from_config_str(&cfg.surface_style);
+        self.appearance = GuiAppearance {
+            accent_color: cfg.accent_color.clone(),
+            ui_font_size: cfg.ui_font_size.clamp(8, 32),
+            mono_font_size: cfg.mono_font_size.clamp(8, 32),
+            density: UiDensity::from_config_str(&cfg.density),
+            reduced_motion: cfg.reduced_motion,
+        };
+    }
+
+    /// Returns the resolved [`ThemeTokens`] including any configured accent override.
+    #[must_use]
+    pub fn resolved_theme_tokens(&self) -> ThemeTokens {
+        ThemeTokens::for_mode(self.theme_mode, self.surface_style).with_accent(
+            &self.appearance.accent_color,
+            self.theme_mode,
+            self.surface_style,
+        )
+    }
+
+    /// Opens the Settings overlay on `section` and returns commands to load its data.
+    #[must_use]
+    pub fn open_settings(&mut self, section: SettingsSection) -> Vec<ClientCommand> {
+        self.palette.close();
+        self.search_open = false;
+        self.settings.open = true;
+        self.settings.feedback_message = None;
+        self.settings.feedback_is_error = false;
+        let mut cmds = self.select_settings_section(section);
+        if !cmds.iter().any(|c| matches!(c, ClientCommand::GetSettings)) {
+            cmds.push(ClientCommand::GetSettings);
+        }
+        cmds
+    }
+
+    /// Switches the active Settings section and returns commands to load its data.
+    #[must_use]
+    pub fn select_settings_section(&mut self, section: SettingsSection) -> Vec<ClientCommand> {
+        let sid = self.active_session_id.clone();
+        let ws = self.workspace_root.clone();
+        self.settings
+            .commands_for_section(section, sid.as_deref(), &ws)
+    }
+
+    /// Attempts to close Settings. Cancels an active API key entry first; asks for
+    /// confirmation when unsaved edits exist. Returns `true` if Settings closed immediately.
+    pub fn request_close_settings(&mut self) -> bool {
+        if self.settings.api_key_entry.is_some() {
+            self.settings.cancel_api_key_entry();
+            return false;
+        }
+        if self.settings.has_unsaved_changes() {
+            self.request_confirmation(PendingConfirmation::DiscardSettingsChanges);
+            return false;
+        }
+        self.close_settings_force();
+        true
+    }
+
+    /// Closes Settings immediately, discarding any unsaved edits and wiping transient keys.
+    pub fn close_settings_force(&mut self) {
+        self.settings.close_and_discard();
     }
 
     /// Updates the preferred checkout mode (`Local` or `Worktree`).
@@ -747,6 +861,15 @@ impl GuiState {
                 | ServerEvent::TerminalStarted { .. }
                 | ServerEvent::TerminalOutput { .. }
                 | ServerEvent::TerminalExited { .. }
+                | ServerEvent::SettingsSnapshot { .. }
+                | ServerEvent::SettingsReloaded { .. }
+                | ServerEvent::ProfileStatsReport { .. }
+                | ServerEvent::SkillSaved { .. }
+                | ServerEvent::SkillContent { .. }
+                | ServerEvent::AuditLogReport { .. }
+                | ServerEvent::DiskUsageReportEvent { .. }
+                | ServerEvent::OrphanWorktreesCleaned { .. }
+                | ServerEvent::UsageReport { .. }
         );
 
         if !is_global
@@ -1001,6 +1124,7 @@ impl GuiState {
             ServerEvent::CommandRejected { reason } => {
                 self.in_flight = None;
                 self.worktree_pending = false;
+                self.settings.apply_rejection(&reason);
                 self.status_message = Some(format!("Rejected: {reason}"));
             }
             ServerEvent::WorkspaceTrustStatus {
@@ -1311,22 +1435,123 @@ impl GuiState {
             ServerEvent::ProviderHealthUpdated { providers } => {
                 self.left_pane.set_providers(providers);
             }
+            ServerEvent::SettingsSnapshot {
+                raw_toml,
+                sha256,
+                provider_keys,
+                restart_required,
+            } => {
+                let has_appearance_section = toml::from_str::<toml::Table>(raw_toml.expose())
+                    .ok()
+                    .is_some_and(|tbl| tbl.contains_key("appearance"));
+                if let Some(cfg) = self.settings.apply_settings_update(
+                    raw_toml,
+                    sha256,
+                    provider_keys,
+                    restart_required,
+                    false,
+                ) {
+                    self.shortcuts = Shortcuts::from_bindings(&cfg.keybindings.bindings);
+                    if has_appearance_section {
+                        self.apply_appearance_config(&cfg.appearance);
+                    }
+                }
+            }
+            ServerEvent::SettingsReloaded {
+                raw_toml,
+                sha256,
+                provider_keys,
+                restart_required,
+            } => {
+                if let Some(cfg) = self.settings.apply_settings_update(
+                    raw_toml,
+                    sha256,
+                    provider_keys,
+                    restart_required,
+                    true,
+                ) {
+                    self.shortcuts = Shortcuts::from_bindings(&cfg.keybindings.bindings);
+                    self.apply_appearance_config(&cfg.appearance);
+                }
+            }
+            ServerEvent::ProfileStatsReport { stats } => {
+                self.settings.apply_profile_stats(stats);
+            }
+            ServerEvent::UsageReport { days, rows } => {
+                self.settings.apply_usage_report(days, rows);
+            }
+            ServerEvent::ExtensionList {
+                servers,
+                plugins,
+                skills,
+            } => {
+                self.settings.apply_extension_list(servers, plugins, skills);
+            }
+            ServerEvent::SkillContent {
+                name,
+                scope,
+                path,
+                content,
+            } => {
+                self.settings
+                    .apply_skill_content(name, scope, path, content);
+            }
+            ServerEvent::SkillSaved { name, path } => {
+                self.settings.apply_skill_saved(name, path);
+            }
+            ServerEvent::AuditLogReport { entries } => {
+                self.settings.apply_audit_log(entries);
+            }
+            ServerEvent::MemoryList { memories } => {
+                self.settings.apply_memory_list(memories);
+            }
+            ServerEvent::MemoryChanged { change, memory } => match change {
+                MemoryChange::Saved => {
+                    if let Some(existing) = self
+                        .settings
+                        .memories
+                        .iter_mut()
+                        .find(|m| m.id == memory.id)
+                    {
+                        *existing = memory;
+                    } else {
+                        self.settings.memories.push(memory);
+                    }
+                }
+                MemoryChange::Approved => {
+                    if let Some(existing) = self
+                        .settings
+                        .memories
+                        .iter_mut()
+                        .find(|m| m.id == memory.id)
+                    {
+                        *existing = memory;
+                    }
+                }
+                MemoryChange::Deleted => {
+                    self.settings.memories.retain(|m| m.id != memory.id);
+                }
+            },
+            ServerEvent::DiskUsageReportEvent { report } => {
+                if let Some(req_ws) = self.settings.requested_storage_workspace()
+                    && !same_workspace(req_ws, &self.workspace_root)
+                {
+                    return;
+                }
+                self.settings.apply_disk_usage(report);
+            }
+            ServerEvent::OrphanWorktreesCleaned { removed, kept } => {
+                if let Some(req_ws) = self.settings.requested_storage_workspace()
+                    && !same_workspace(req_ws, &self.workspace_root)
+                {
+                    return;
+                }
+                self.settings.apply_orphan_cleanup(removed, kept);
+            }
             ServerEvent::CheckpointFailed { .. }
             | ServerEvent::ContextTainted { .. }
             | ServerEvent::PinnedContext { .. }
-            | ServerEvent::MemoryList { .. }
-            | ServerEvent::MemoryChanged { .. }
-            | ServerEvent::UsageReport { .. }
-            | ServerEvent::ContextAttached { .. }
-            | ServerEvent::ExtensionList { .. }
-            | ServerEvent::SettingsSnapshot { .. }
-            | ServerEvent::SettingsReloaded { .. }
-            | ServerEvent::ProfileStatsReport { .. }
-            | ServerEvent::SkillSaved { .. }
-            | ServerEvent::SkillContent { .. }
-            | ServerEvent::AuditLogReport { .. }
-            | ServerEvent::DiskUsageReportEvent { .. }
-            | ServerEvent::OrphanWorktreesCleaned { .. } => {}
+            | ServerEvent::ContextAttached { .. } => {}
         }
     }
 

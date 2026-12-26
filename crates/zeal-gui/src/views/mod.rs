@@ -5,7 +5,9 @@ mod composer;
 mod launchpad;
 mod left_pane;
 mod palette_modal;
+mod profile;
 mod right_pane;
+mod settings;
 mod titlebar;
 
 use crate::GuiLaunchOptions;
@@ -18,12 +20,15 @@ use crate::actions::{
 use crate::bridge::{BridgeEvent, GuiBridge};
 use crate::palette::{PaletteAction, build_palette_items};
 use crate::right_pane::RightPaneTab;
+use crate::settings_model::{SettingsFocus, SettingsSection};
+use crate::shortcuts::ShortcutAction;
 use crate::state::GuiState;
 use crate::terminal_model::TerminalModifiers;
-use crate::theme::{SurfaceStyle, ThemeMode, ThemeTokens};
+use crate::text_cursor::{CursorStep, TextCursor};
+use crate::theme::{SurfaceStyle, ThemeMode, ThemeTokens, parse_hex_rgb};
 use gpui::{
-    Context, FocusHandle, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, Size, Styled,
-    Window, div, font, prelude::*, px,
+    Context, FocusHandle, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, ScrollHandle,
+    Size, Styled, Window, WindowAppearance, div, font, prelude::*, px,
 };
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -36,19 +41,17 @@ use zeal_protocol::{
 const MENTION_DEBOUNCE: Duration = Duration::from_millis(120);
 const IDLE_WAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const ACTIVE_TICK_TIMEOUT: Duration = Duration::from_millis(50);
+const REDUCED_MOTION_TICK_TIMEOUT: Duration = Duration::from_secs(1);
 /// Longest time that events are processed at once, so that the window keeps up with input.
 const DRAIN_BUDGET: Duration = Duration::from_millis(8);
 /// Time for input and painting between two rounds of a long backlog.
 const DRAIN_PAUSE: Duration = Duration::from_millis(4);
 /// Terminal output that is processed between two looks at the clock.
 const TERMINAL_SLICE_BYTES: usize = 2048;
-const TERM_CELL_HEIGHT_PX: f32 = 16.0;
-const TERM_PADDING_PX: f32 = 8.0;
+pub(crate) const TERM_PADDING_PX: f32 = 8.0;
 /// Files that the palette shows for a query.
 const PALETTE_FILE_LIMIT: u32 = 50;
 const DEFAULT_TERMINAL_GRID: (u16, u16) = (24, 80);
-/// Size of `text_xs`, in which all code is shown.
-const CODE_FONT_SIZE: Pixels = px(12.0);
 
 #[cfg(target_os = "windows")]
 pub(crate) const MONO_FONT: &str = "Consolas";
@@ -77,6 +80,10 @@ pub struct ZealGuiApp {
     terminal_area: Option<Size<Pixels>>,
     /// Width of one column of code.
     pub(crate) code_cell_width: f32,
+    /// Scroll position of the text editor in Settings.
+    pub(crate) editor_scroll: ScrollHandle,
+    last_applied_surface: SurfaceStyle,
+    last_applied_rem_size: f32,
     _poller: gpui::Task<()>,
 }
 
@@ -111,6 +118,7 @@ impl ZealGuiApp {
                 workspace_root: opts.workspace_root.clone(),
             },
         });
+        let _ = bridge.send(ClientCommand::GetSettings);
 
         let initial_list_requested = if let Some(sid) = opts.session_id.clone() {
             state.select_session(sid.clone());
@@ -133,6 +141,8 @@ impl ZealGuiApp {
             false
         };
 
+        let last_applied_surface = state.surface_style;
+        let last_applied_rem_size = state.appearance.rem_size_px();
         let poller = Self::spawn_event_loop(bridge.wake_handle(), cx);
 
         Self {
@@ -152,6 +162,9 @@ impl ZealGuiApp {
             pending_file_query: None,
             terminal_area: None,
             code_cell_width: 7.0,
+            editor_scroll: ScrollHandle::new(),
+            last_applied_surface,
+            last_applied_rem_size,
             _poller: poller,
         }
     }
@@ -182,9 +195,14 @@ impl ZealGuiApp {
                         if app.pending_mention_query.is_some()
                             || app.pending_search_query.is_some()
                             || app.pending_file_query.is_some()
-                            || app.state.thinking_started_at.is_some()
                         {
                             ACTIVE_TICK_TIMEOUT
+                        } else if app.state.thinking_started_at.is_some() {
+                            if app.state.appearance.reduced_motion {
+                                REDUCED_MOTION_TICK_TIMEOUT
+                            } else {
+                                ACTIVE_TICK_TIMEOUT
+                            }
                         } else {
                             IDLE_WAKE_TIMEOUT
                         }
@@ -259,9 +277,19 @@ impl ZealGuiApp {
         let previous = self.state.active_session_id.clone();
         let merged = matches!(envelope.event, ServerEvent::WorktreeMerged { .. });
         let created = matches!(envelope.event, ServerEvent::SessionCreated { .. });
+        let extensions_changed = matches!(envelope.event, ServerEvent::SkillSaved { .. })
+            || (matches!(envelope.event, ServerEvent::SettingsReloaded { .. })
+                && self.state.settings.shows_extensions());
         self.state.apply_event(envelope);
 
         let active = self.state.active_session_id.clone();
+        if extensions_changed && let Some(session_id) = active.clone() {
+            let cmd = self
+                .state
+                .settings
+                .build_refresh_extensions_command(&session_id);
+            self.send(cmd);
+        }
         if created
             && active != previous
             && let Some(session_id) = active.clone()
@@ -571,6 +599,11 @@ impl ZealGuiApp {
             ThemeMode::Dark => ThemeMode::Light,
         };
         self.state.set_theme(next, self.state.surface_style);
+        let value = match next {
+            ThemeMode::Light => "\"light\"",
+            ThemeMode::Dark => "\"dark\"",
+        };
+        self.keep_appearance("theme_mode", value, cx);
         cx.notify();
     }
 
@@ -579,13 +612,130 @@ impl ZealGuiApp {
             SurfaceStyle::Solid => SurfaceStyle::Frosted,
             SurfaceStyle::Frosted => SurfaceStyle::Solid,
         };
-        self.state.set_theme(self.state.theme_mode, next);
+        self.state.surface_style = next;
         window.set_background_appearance(ThemeTokens::window_background(next));
+        let value = match next {
+            SurfaceStyle::Solid => "\"solid\"",
+            SurfaceStyle::Frosted => "\"frosted\"",
+        };
+        self.keep_appearance("surface_style", value, cx);
         cx.notify();
     }
 
-    fn send_commands(&mut self, commands: Vec<ClientCommand>) -> bool {
+    /// Saves a choice from the title bar, which else ends with the next settings change.
+    fn keep_appearance(&mut self, key: &str, value: &str, cx: &mut Context<Self>) {
+        if self.state.settings.config_loaded && self.state.disconnected.is_none() {
+            self.set_config_value("appearance", key, value, cx);
+        }
+    }
+
+    pub(crate) fn send_commands(&mut self, commands: Vec<ClientCommand>) -> bool {
         commands.into_iter().all(|command| self.send(command))
+    }
+
+    pub(crate) fn open_settings(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        let cmds = self.state.open_settings(section);
+        self.send_commands(cmds);
+        cx.notify();
+    }
+
+    pub(crate) fn select_settings_section(
+        &mut self,
+        section: SettingsSection,
+        cx: &mut Context<Self>,
+    ) {
+        let cmds = self.state.select_settings_section(section);
+        self.send_commands(cmds);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+        if self.state.settings.open {
+            self.request_close_settings(cx);
+        } else {
+            let section = self.state.settings.section;
+            self.open_settings(section, cx);
+        }
+    }
+
+    pub(crate) fn request_close_settings(&mut self, cx: &mut Context<Self>) {
+        let _ = self.state.request_close_settings();
+        cx.notify();
+    }
+
+    pub(crate) fn set_config_value(
+        &mut self,
+        table: &str,
+        key: &str,
+        value_literal: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cmd) =
+            self.state
+                .settings
+                .build_set_config_value_command(table, key, value_literal)
+            && !self.send(cmd)
+        {
+            self.state.settings.saving_config = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn remove_config_key(&mut self, table: &str, key: &str, cx: &mut Context<Self>) {
+        if let Some(cmd) = self
+            .state
+            .settings
+            .build_remove_config_key_command(table, key)
+            && !self.send(cmd)
+        {
+            self.state.settings.saving_config = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn apply_accent_input(&mut self, cx: &mut Context<Self>) {
+        let raw = self.state.settings.accent_input.trim().to_string();
+        if !raw.is_empty() && parse_hex_rgb(&raw).is_none() {
+            self.state.settings.feedback_message =
+                Some("Accent color must be empty or #rrggbb.".to_string());
+            self.state.settings.feedback_is_error = true;
+            cx.notify();
+            return;
+        }
+        let lit = format!("\"{raw}\"");
+        self.set_config_value("appearance", "accent_color", &lit, cx);
+    }
+
+    pub(crate) fn apply_default_model_input(&mut self, cx: &mut Context<Self>) {
+        let raw = self.state.settings.default_model_input.trim().to_string();
+        if raw.is_empty() {
+            self.state.settings.feedback_message =
+                Some("Default model cannot be empty.".to_string());
+            self.state.settings.feedback_is_error = true;
+            cx.notify();
+            return;
+        }
+        let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
+        let lit = format!("\"{escaped}\"");
+        self.set_config_value("llm", "default_model", &lit, cx);
+    }
+
+    pub(crate) fn submit_api_key(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.settings.submit_api_key_entry()
+            && !self.send(cmd)
+        {
+            self.state.settings.saving_api_key = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn save_raw_settings_editor(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.settings.build_save_raw_editor_command()
+            && !self.send(cmd)
+        {
+            self.state.settings.saving_config = false;
+        }
+        cx.notify();
     }
 
     /// Rows and columns that fit into the terminal tab.
@@ -597,7 +747,7 @@ impl ZealGuiApp {
             f32::from(area.width) - 2.0 * TERM_PADDING_PX,
             f32::from(area.height) - 2.0 * TERM_PADDING_PX,
             self.code_cell_width,
-            TERM_CELL_HEIGHT_PX,
+            self.state.appearance.mono_row_height_px(),
         )
     }
 
@@ -724,7 +874,12 @@ impl ZealGuiApp {
         if self.state.search_open {
             self.state.focus_composer();
         }
-        let items = build_palette_items(&self.state.sessions, &[]);
+        let mut items = build_palette_items(&self.state.sessions, &[]);
+        for item in &mut items {
+            if let Some(action) = ShortcutAction::for_palette(&item.action) {
+                item.shortcut = Some(self.state.shortcuts.label(action));
+            }
+        }
         self.state.palette.open(items);
         cx.notify();
     }
@@ -820,9 +975,130 @@ impl ZealGuiApp {
                 edit(&mut self.state.composer_text);
                 self.schedule_mention_refresh();
             }
+            KeyTarget::Settings => self.edit_settings_text(edit),
             KeyTarget::Confirmation | KeyTarget::Terminal => return,
         }
         cx.notify();
+    }
+
+    fn edit_settings_text(&mut self, edit: impl FnOnce(&mut String)) {
+        match self.state.settings.focus {
+            SettingsFocus::None => {}
+            SettingsFocus::RawToml | SettingsFocus::SkillEditor | SettingsFocus::NewSkillBody => {}
+            SettingsFocus::ApiKey(_) => self.state.settings.edit_api_key(edit),
+            SettingsFocus::NewSkillName => edit(&mut self.state.settings.new_skill_form.name),
+            SettingsFocus::NewSkillDescription => {
+                edit(&mut self.state.settings.new_skill_form.description)
+            }
+            SettingsFocus::AccentHex => edit(&mut self.state.settings.accent_input),
+            SettingsFocus::DefaultModel => edit(&mut self.state.settings.default_model_input),
+            SettingsFocus::MemoryFilter => edit(&mut self.state.settings.memory_filter),
+            SettingsFocus::AuditFilter => edit(&mut self.state.settings.audit_filter),
+        }
+    }
+
+    /// Edits the multi-line editor with the focus. Returns `false` if there is none.
+    fn edit_at_cursor(
+        &mut self,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut TextCursor, &mut String),
+    ) -> bool {
+        let Some(line) = self.state.settings.edit_at_cursor(edit) else {
+            return false;
+        };
+        if self.state.settings.focus != SettingsFocus::NewSkillBody {
+            self.editor_scroll.scroll_to_item(line);
+        }
+        cx.notify();
+        true
+    }
+
+    fn handle_settings_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+        let primary_mod = ks.modifiers.control || ks.modifiers.platform;
+
+        if primary_mod && !ks.modifiers.alt {
+            if self.state.shortcuts.action_for(key, ks.modifiers.shift)
+                == Some(ShortcutAction::Settings)
+            {
+                self.request_close_settings(cx);
+                return;
+            }
+            if key.eq_ignore_ascii_case("s") {
+                if self.state.settings.raw_editor_open {
+                    self.save_raw_settings_editor(cx);
+                } else if self.state.settings.focus == SettingsFocus::SkillEditor {
+                    if let Some(cmd) = self.state.settings.build_save_selected_skill_command()
+                        && !self.send(cmd)
+                    {
+                        self.state.settings.saving_skill = false;
+                    }
+                    cx.notify();
+                }
+                return;
+            }
+            if key.eq_ignore_ascii_case("v") {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    if self.edit_at_cursor(cx, |cursor, input| cursor.insert(input, &text)) {
+                        return;
+                    }
+                    let text = sanitize_single_line(&text);
+                    self.edit_text(KeyTarget::Settings, cx, |input| input.push_str(&text));
+                }
+                return;
+            }
+            return;
+        }
+
+        let step = match key {
+            "left" => Some(CursorStep::Left),
+            "right" => Some(CursorStep::Right),
+            "up" => Some(CursorStep::Up),
+            "down" => Some(CursorStep::Down),
+            "home" => Some(CursorStep::LineStart),
+            "end" => Some(CursorStep::LineEnd),
+            _ => None,
+        };
+        let edited = self.edit_at_cursor(cx, |cursor, input| match (key, step) {
+            (_, Some(step)) => cursor.step(input, step),
+            ("backspace", _) => cursor.backspace(input),
+            ("delete", _) => cursor.delete(input),
+            ("enter", _) => cursor.insert(input, "\n"),
+            ("space", _) => cursor.insert(input, " "),
+            ("tab", _) => cursor.insert(input, "    "),
+            ("escape", _) => {}
+            _ => cursor.insert(input, ks.key_char.as_deref().unwrap_or_default()),
+        });
+        if edited && key != "escape" {
+            return;
+        }
+
+        match key {
+            "escape" => self.request_close_settings(cx),
+            "backspace" => self.edit_text(KeyTarget::Settings, cx, |input| {
+                input.pop();
+            }),
+            "enter" => match self.state.settings.focus {
+                SettingsFocus::ApiKey(_) => self.submit_api_key(cx),
+                SettingsFocus::AccentHex => self.apply_accent_input(cx),
+                SettingsFocus::DefaultModel => self.apply_default_model_input(cx),
+                SettingsFocus::MemoryFilter => {
+                    if let Some(sid) = self.state.active_session_id.clone() {
+                        let cmd = self.state.settings.build_list_memories_command(&sid);
+                        self.send(cmd);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            },
+            "space" => self.edit_text(KeyTarget::Settings, cx, |input| input.push(' ')),
+            _ => {
+                if let Some(text) = ks.key_char.as_deref() {
+                    self.edit_text(KeyTarget::Settings, cx, |input| input.push_str(text));
+                }
+            }
+        }
     }
 
     fn handle_key_down(
@@ -844,6 +1120,11 @@ impl ZealGuiApp {
             } else if key == "enter" && !event.is_held {
                 self.confirm_pending_action(cx);
             }
+            return;
+        }
+        // Keys typed in Settings never reach the terminal, side chat, or composer.
+        if target == KeyTarget::Settings {
+            self.handle_settings_key(event, cx);
             return;
         }
         // The terminal gets all other keys, also Ctrl+C, Ctrl+K, Tab and Escape.
@@ -942,16 +1223,19 @@ impl ZealGuiApp {
 
     /// Shortcuts with Ctrl or Cmd that work in every input except the terminal.
     fn handle_global_shortcut(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) -> bool {
-        match (key.to_ascii_lowercase().as_str(), shift) {
-            ("k", false) => self.toggle_palette(cx),
-            ("n", false) => {
+        let Some(action) = self.state.shortcuts.action_for(key, shift) else {
+            return false;
+        };
+        match action {
+            ShortcutAction::Settings => self.toggle_settings(cx),
+            ShortcutAction::Palette => self.toggle_palette(cx),
+            ShortcutAction::NewSession => {
                 self.close_palette(cx);
                 self.create_new_session(cx);
             }
-            ("f", true) => self.toggle_focus_mode(cx),
-            ("b", false) => self.toggle_left_pane(cx),
-            ("j", false) => self.toggle_right_pane(cx),
-            _ => return false,
+            ShortcutAction::FocusMode => self.toggle_focus_mode(cx),
+            ShortcutAction::LeftPane => self.toggle_left_pane(cx),
+            ShortcutAction::RightPane => self.toggle_right_pane(cx),
         }
         true
     }
@@ -1018,7 +1302,26 @@ impl ZealGuiApp {
 
 impl Render for ZealGuiApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = ThemeTokens::for_mode(self.state.theme_mode, self.state.surface_style);
+        let is_system_dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        self.state.set_system_dark(is_system_dark);
+
+        if self.state.surface_style != self.last_applied_surface {
+            self.last_applied_surface = self.state.surface_style;
+            window.set_background_appearance(ThemeTokens::window_background(
+                self.state.surface_style,
+            ));
+        }
+
+        let target_rem = self.state.appearance.rem_size_px();
+        if (target_rem - self.last_applied_rem_size).abs() > 0.01 {
+            self.last_applied_rem_size = target_rem;
+            window.set_rem_size(px(target_rem));
+        }
+
+        let tokens = self.state.resolved_theme_tokens();
         let vp = window.viewport_size();
         let (left_w, right_w) = compute_pane_widths(
             f32::from(vp.width),
@@ -1028,7 +1331,8 @@ impl Render for ZealGuiApp {
 
         let text_system = window.text_system();
         let mono = text_system.resolve_font(&font(MONO_FONT));
-        if let Ok(width) = text_system.ch_advance(mono, CODE_FONT_SIZE) {
+        let mono_size = px(self.state.appearance.mono_px());
+        if let Ok(width) = text_system.ch_advance(mono, mono_size) {
             self.code_cell_width = f32::from(width).max(1.0);
         }
 
@@ -1151,6 +1455,9 @@ impl Render for ZealGuiApp {
             )
             .when(self.state.palette.is_open(), |el| {
                 el.child(palette_modal::render_palette_modal(self, &tokens, cx))
+            })
+            .when(self.state.settings.open, |el| {
+                el.child(settings::render_settings_overlay(self, &tokens, cx))
             })
             .when_some(
                 palette_modal::render_confirmation_modal(self, &tokens, cx),

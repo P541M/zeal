@@ -18,6 +18,9 @@ pub enum PaletteAction {
     SwitchBackendHandoff,
     SetAutonomyMode(AutonomyMode),
     CompactSession,
+    OpenSettings,
+    OpenProfile,
+    OpenSkillsHub,
     OpenFile(String),
 }
 
@@ -472,6 +475,24 @@ pub fn build_palette_items(sessions: &[SessionSummary], files: &[String]) -> Vec
             category: "Session".to_string(),
             shortcut: None,
             action: PaletteAction::CompactSession,
+        },
+        PaletteItem {
+            label: "Open Settings".to_string(),
+            category: "Settings".to_string(),
+            shortcut: Some("Ctrl+,".to_string()),
+            action: PaletteAction::OpenSettings,
+        },
+        PaletteItem {
+            label: "Open Profile & Activity Heatmap".to_string(),
+            category: "Settings".to_string(),
+            shortcut: None,
+            action: PaletteAction::OpenProfile,
+        },
+        PaletteItem {
+            label: "Open Skills Hub".to_string(),
+            category: "Settings".to_string(),
+            shortcut: None,
+            action: PaletteAction::OpenSkillsHub,
         },
     ]);
 
