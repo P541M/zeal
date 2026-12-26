@@ -320,7 +320,7 @@ pub fn apply_selected_hunks(
                 let (mut lines, mut trailing_nl) = split_lines_preserving_trailing(&orig_norm);
                 let mut line_offset: isize = 0;
 
-                for hunk in &selected {
+                for hunk in &diff.hunks {
                     let expected_old: Vec<&str> = hunk
                         .lines
                         .iter()
@@ -333,6 +333,23 @@ pub fn apply_selected_hunks(
                         .filter(|l| l.kind != WorkspaceDiffLineKind::Remove)
                         .map(|l| l.content.clone())
                         .collect();
+                    if !selected_hunk_ids.contains(&hunk.id) {
+                        // Moves the hunks after it, if it was applied before.
+                        let start = usize::try_from(
+                            (hunk.old_start.saturating_sub(1) as isize) + line_offset,
+                        );
+                        let found = start.ok().and_then(|start| lines.get(start..));
+                        if found.is_some_and(|found| {
+                            found.starts_with(&replacement_new)
+                                && !expected_old
+                                    .iter()
+                                    .eq(found.iter().take(expected_old.len()))
+                        }) {
+                            line_offset +=
+                                (replacement_new.len() as isize) - (expected_old.len() as isize);
+                        }
+                        continue;
+                    }
 
                     let base_idx = hunk.old_start.saturating_sub(1);
                     let shifted = (base_idx as isize) + line_offset;
@@ -361,6 +378,20 @@ pub fn apply_selected_hunks(
                     }
 
                     let was_at_end = end_idx == lines.len();
+                    // With less context than usual, the hunk reached the end of the file it was
+                    // made for. Elsewhere it does not belong, or it was applied before.
+                    let context_after = hunk
+                        .lines
+                        .iter()
+                        .rev()
+                        .take_while(|l| l.kind == WorkspaceDiffLineKind::Context)
+                        .count();
+                    if context_after < CONTEXT_RADIUS && !was_at_end {
+                        return Err(WorkspaceError::Conflict(format!(
+                            "hunk '{}' in '{}' belongs at the end of the file, but the target has more lines there; it may already be applied",
+                            hunk.id, diff.path
+                        )));
+                    }
                     lines.splice(start_idx..end_idx, replacement_new.iter().cloned());
                     if !replacement_new.is_empty() && was_at_end && orig_norm.ends_with('\n') {
                         trailing_nl = true;
@@ -647,8 +678,9 @@ fn hunk_id(rel: &str, idx: usize, lines: &[WorkspaceDiffLine]) -> String {
         hasher.update(b"\n");
     }
     let digest = hasher.finalize();
-    let short_hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
-    format!("{rel}#{idx}:{short_hex}")
+    // Complete, so that nobody can prepare another hunk with the ID of a reviewed one.
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{rel}#{idx}:{hex}")
 }
 
 fn split_lines_preserving_trailing(norm: &str) -> (Vec<String>, bool) {

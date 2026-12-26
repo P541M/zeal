@@ -2,20 +2,24 @@
 //! timeline, and Embedded PTY Terminal.
 
 use crate::actions::{
-    InputFocus, PendingConfirmation, sanitize_single_line, sanitize_untrusted_text,
+    InputFocus, KeyTarget, PendingConfirmation, sanitize_single_line, sanitize_untrusted_text,
     term_color_packed,
 };
-use crate::right_pane::RightPaneTab;
+use crate::right_pane::{DiffRow, FileRow, MAX_LISTED_ENTRIES, RightPaneTab};
 use crate::terminal_model::TerminalCell;
 use crate::theme::ThemeTokens;
-use crate::views::ZealGuiApp;
+use crate::views::{MONO_FONT, TERM_CELL_HEIGHT_PX, TERM_PADDING_PX, ZealGuiApp};
 use gpui::{
-    Context, FontWeight, IntoElement, ParentElement, ScrollDelta, Styled, div, prelude::*, px,
-    uniform_list,
+    Context, FontWeight, IntoElement, ParentElement, ScrollDelta, Styled, canvas, div, prelude::*,
+    px, uniform_list,
 };
-use zeal_protocol::{
-    CheckpointKind, ClientCommand, DiffLineKind, FileDiffStatus, ReviewFinding, ReviewSeverity,
-};
+use zeal_protocol::{CheckpointKind, ClientCommand, DiffLineKind, ReviewSeverity};
+
+/// Height of a line of code. A list needs the same height for all of its rows.
+const CODE_ROW_HEIGHT: f32 = 20.0;
+/// Space at the left and right of code, and the border of the pane.
+const CODE_ROW_PADDING: f32 = 17.0;
+const LINE_NUMBER_WIDTH: f32 = 44.0;
 
 const TABS: &[(RightPaneTab, &str)] = &[
     (RightPaneTab::SideChat, "Side"),
@@ -26,12 +30,15 @@ const TABS: &[(RightPaneTab, &str)] = &[
 ];
 
 pub(crate) fn render_right_pane(
-    app: &ZealGuiApp,
+    app: &mut ZealGuiApp,
     width: f32,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let active_tab = app.state.right_pane.active_tab;
+    let code_cols = |other: f32| ((width - other).max(0.0) / app.code_cell_width) as usize;
+    let diff_cols = code_cols(CODE_ROW_PADDING);
+    let file_cols = code_cols(CODE_ROW_PADDING + LINE_NUMBER_WIDTH);
 
     let mut tab_bar = div()
         .flex()
@@ -65,16 +72,16 @@ pub(crate) fn render_right_pane(
                 }))
                 .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
                 .child(label)
-                .on_click(cx.listener(move |app, _ev, window, cx| {
-                    app.select_right_tab(tab, window, cx);
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    app.select_right_tab(tab, cx);
                 })),
         );
     }
 
     let body = match active_tab {
         RightPaneTab::SideChat => render_side_chat_tab(app, tokens, cx).into_any_element(),
-        RightPaneTab::Diffs => render_diffs_tab(app, tokens, cx).into_any_element(),
-        RightPaneTab::Files => render_files_tab(app, tokens, cx).into_any_element(),
+        RightPaneTab::Diffs => render_diffs_tab(app, diff_cols, tokens, cx).into_any_element(),
+        RightPaneTab::Files => render_files_tab(app, file_cols, tokens, cx).into_any_element(),
         RightPaneTab::Checkpoints => render_checkpoints_tab(app, tokens, cx).into_any_element(),
         RightPaneTab::Terminal => render_terminal_tab(app, tokens, cx).into_any_element(),
     };
@@ -107,7 +114,7 @@ fn render_side_chat_tab(
 ) -> impl IntoElement {
     let side = &app.state.right_pane.side_chat;
     let streaming = side.is_streaming();
-    let focused = app.state.input_focus == InputFocus::SideChatInput;
+    let focused = app.state.key_target() == KeyTarget::SideChat;
 
     let mut entries_el = div()
         .id("side-chat-scroll")
@@ -187,7 +194,7 @@ fn render_side_chat_tab(
                                                 .right_pane
                                                 .side_chat
                                                 .build_promote_command(sid, Some(q_seq));
-                                            let _ = app.bridge.send(cmd);
+                                            app.send(cmd);
                                             cx.notify();
                                         }
                                     }))
@@ -281,7 +288,7 @@ fn render_side_chat_tab(
                                                 .right_pane
                                                 .side_chat
                                                 .build_cancel_command(sid);
-                                            let _ = app.bridge.send(cmd);
+                                            app.send(cmd);
                                             cx.notify();
                                         }
                                     })),
@@ -306,32 +313,14 @@ fn render_side_chat_tab(
         )
 }
 
-#[derive(Clone)]
-enum DiffRow {
-    Finding {
-        severity: ReviewSeverity,
-        text: String,
-    },
-    FileHeader {
-        status: &'static str,
-        path: String,
-    },
-    HunkHeader {
-        hunk_id: String,
-        header: String,
-        accepted: bool,
-    },
-    Line {
-        kind: DiffLineKind,
-        text: String,
-    },
-}
-
 fn render_diffs_tab(
-    app: &ZealGuiApp,
+    app: &mut ZealGuiApp,
+    cols: usize,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
+    let rows = app.state.right_pane.diffs.rows(cols);
+    let app = &*app;
     let diffs = &app.state.right_pane.diffs;
     let has_wt = diffs.worktree_id.is_some();
     let accepted_count = diffs
@@ -341,71 +330,7 @@ fn render_diffs_tab(
         .filter(|h| diffs.is_hunk_accepted(&h.id))
         .count();
     let has_review = diffs.review.is_some();
-    let busy = app.state.action_in_flight;
-
-    let mut rows: Vec<DiffRow> = Vec::new();
-    for f in diffs.findings_for_unknown_files() {
-        rows.push(DiffRow::Finding {
-            severity: f.severity,
-            text: format!(
-                "{}: {}",
-                sanitize_single_line(&f.file),
-                sanitize_single_line(&f.comment)
-            ),
-        });
-    }
-    for file in &diffs.files {
-        let status = match file.status {
-            FileDiffStatus::Added => "A",
-            FileDiffStatus::Modified => "M",
-            FileDiffStatus::Deleted => "D",
-        };
-        rows.push(DiffRow::FileHeader {
-            status,
-            path: sanitize_single_line(&file.path),
-        });
-        for f in diffs.findings_for_file(&file.path) {
-            rows.push(DiffRow::Finding {
-                severity: f.severity,
-                text: sanitize_single_line(&f.comment),
-            });
-        }
-        for hunk in &file.hunks {
-            rows.push(DiffRow::HunkHeader {
-                hunk_id: hunk.id.clone(),
-                header: format!(
-                    "@@ -{},{} +{},{} @@",
-                    hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
-                ),
-                accepted: diffs.is_hunk_accepted(&hunk.id),
-            });
-            let hunk_findings: Vec<&ReviewFinding> = diffs.findings_for_hunk(&file.path, hunk);
-            let mut new_line_no = hunk.new_start;
-            for line in &hunk.lines {
-                let prefix = match line.kind {
-                    DiffLineKind::Context => " ",
-                    DiffLineKind::Add => "+",
-                    DiffLineKind::Remove => "-",
-                };
-                rows.push(DiffRow::Line {
-                    kind: line.kind,
-                    text: format!("{prefix}{}", sanitize_single_line(&line.content)),
-                });
-                if line.kind != DiffLineKind::Remove {
-                    for f in hunk_findings
-                        .iter()
-                        .filter(|f| f.line.map(|n| n as usize) == Some(new_line_no))
-                    {
-                        rows.push(DiffRow::Finding {
-                            severity: f.severity,
-                            text: format!("L{new_line_no}: {}", sanitize_single_line(&f.comment)),
-                        });
-                    }
-                    new_line_no += 1;
-                }
-            }
-        }
-    }
+    let busy = app.state.action_in_flight();
 
     let tokens_copy = *tokens;
     let row_count = rows.len();
@@ -430,92 +355,73 @@ fn render_diffs_tab(
         uniform_list(
             "diff-lines-list",
             row_count,
-            cx.processor(move |_app, range: std::ops::Range<usize>, _window, cx| {
-                range
-                    .map(|idx| match &rows[idx] {
-                        DiffRow::FileHeader { status, path } => div()
-                            .id(("diff-file", idx))
-                            .h(px(24.0))
+            cx.processor(
+                move |app: &mut ZealGuiApp, range: std::ops::Range<usize>, _w, cx| {
+                    let diffs = &app.state.right_pane.diffs;
+                    let code_row = |bg: u32, color: u32, text: String| {
+                        div()
+                            .w_full()
+                            .h(px(CODE_ROW_HEIGHT))
                             .px_2()
                             .flex()
                             .items_center()
-                            .gap_1p5()
-                            .bg(ThemeTokens::color(tokens_copy.bg_surface_elevated))
+                            .font_family(MONO_FONT)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
                             .text_xs()
-                            .text_color(ThemeTokens::color(tokens_copy.text_primary))
-                            .truncate()
-                            .child(format!("[{status}] {path}"))
+                            .bg(ThemeTokens::color(bg))
+                            .text_color(ThemeTokens::color(color))
+                            .child(text)
+                    };
+                    range
+                        .filter_map(|idx| rows.get(idx).map(|row| (idx, row)))
+                        .map(|(idx, row)| match row {
+                            DiffRow::FileHeader(text) => code_row(
+                                tokens_copy.bg_surface_elevated,
+                                tokens_copy.text_primary,
+                                text.clone(),
+                            )
                             .into_any_element(),
-                        DiffRow::HunkHeader {
-                            hunk_id,
-                            header,
-                            accepted,
-                        } => {
-                            let hid = hunk_id.clone();
-                            let box_lbl = if *accepted { "[x]" } else { "[ ]" };
-                            div()
-                                .id(("diff-hunk", idx))
-                                .cursor_pointer()
-                                .h(px(22.0))
-                                .px_2()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .bg(ThemeTokens::color(tokens_copy.bg_pill))
-                                .text_xs()
-                                .text_color(ThemeTokens::color(if *accepted {
-                                    tokens_copy.accent
+                            DiffRow::HunkHeader { hunk_id, header } => {
+                                let hunk_id = hunk_id.clone();
+                                let (mark, color) = if diffs.is_hunk_merged(&hunk_id) {
+                                    ("merged", tokens_copy.success)
+                                } else if diffs.is_hunk_accepted(&hunk_id) {
+                                    ("[x]", tokens_copy.accent)
                                 } else {
-                                    tokens_copy.text_muted
-                                }))
-                                .child(format!("{box_lbl} {header}"))
-                                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                    app.state.right_pane.diffs.toggle_hunk(&hid);
-                                    cx.notify();
-                                }))
-                                .into_any_element()
-                        }
-                        DiffRow::Line { kind, text } => {
-                            let color = match kind {
-                                DiffLineKind::Add => tokens_copy.success,
-                                DiffLineKind::Remove => tokens_copy.danger,
-                                DiffLineKind::Context => tokens_copy.text_secondary,
-                            };
-                            div()
-                                .id(("diff-line", idx))
-                                .h(px(19.0))
-                                .px_2()
-                                .flex()
-                                .items_center()
-                                .bg(ThemeTokens::color(tokens_copy.bg_code))
-                                .text_xs()
-                                .text_color(ThemeTokens::color(color))
-                                .truncate()
-                                .child(text.clone())
-                                .into_any_element()
-                        }
-                        DiffRow::Finding { severity, text } => {
-                            let (tag, color) = match severity {
-                                ReviewSeverity::Critical => ("CRITICAL", tokens_copy.danger),
-                                ReviewSeverity::Warning => ("WARN", tokens_copy.warning),
-                                ReviewSeverity::Info => ("INFO", tokens_copy.accent),
-                            };
-                            div()
-                                .id(("diff-finding", idx))
-                                .h(px(22.0))
-                                .px_3()
-                                .flex()
-                                .items_center()
-                                .bg(ThemeTokens::color(tokens_copy.bg_surface_elevated))
-                                .text_xs()
-                                .text_color(ThemeTokens::color(color))
-                                .truncate()
-                                .child(format!("↳ [{tag}] {text}"))
-                                .into_any_element()
-                        }
-                    })
-                    .collect()
-            }),
+                                    ("[ ]", tokens_copy.text_muted)
+                                };
+                                code_row(tokens_copy.bg_pill, color, format!("{mark} {header}"))
+                                    .id(("diff-hunk", idx))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                        app.state.right_pane.diffs.toggle_hunk(&hunk_id);
+                                        cx.notify();
+                                    }))
+                                    .into_any_element()
+                            }
+                            DiffRow::Line { kind, text } => {
+                                let color = match kind {
+                                    DiffLineKind::Add => tokens_copy.success,
+                                    DiffLineKind::Remove => tokens_copy.danger,
+                                    DiffLineKind::Context => tokens_copy.text_secondary,
+                                };
+                                code_row(tokens_copy.bg_code, color, text.clone())
+                                    .into_any_element()
+                            }
+                            DiffRow::Finding { severity, text } => {
+                                let color = match severity {
+                                    ReviewSeverity::Critical => tokens_copy.danger,
+                                    ReviewSeverity::Warning => tokens_copy.warning,
+                                    ReviewSeverity::Info => tokens_copy.accent,
+                                };
+                                code_row(tokens_copy.bg_surface_elevated, color, text.clone())
+                                    .into_any_element()
+                            }
+                        })
+                        .collect()
+                },
+            ),
         )
         .flex_1()
         .min_h_0()
@@ -546,8 +452,8 @@ fn render_diffs_tab(
                         tokens.text_secondary,
                         tokens,
                     )
-                    .on_click(cx.listener(|app, _ev, window, cx| {
-                        app.select_right_tab(RightPaneTab::Diffs, window, cx);
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        app.select_right_tab(RightPaneTab::Diffs, cx);
                     })),
                 )
                 .child(
@@ -563,7 +469,7 @@ fn render_diffs_tab(
                             && let Some(cmd) =
                                 app.state.right_pane.diffs.build_request_review_command(sid)
                         {
-                            let _ = app.bridge.send(cmd);
+                            app.send(cmd);
                             cx.notify();
                         }
                     })),
@@ -579,7 +485,7 @@ fn render_diffs_tab(
                                         .diffs
                                         .build_address_findings_command(sid)
                                 {
-                                    let _ = app.bridge.send(cmd);
+                                    app.send(cmd);
                                     cx.notify();
                                 }
                             })),
@@ -654,10 +560,13 @@ fn render_diffs_tab(
 }
 
 fn render_files_tab(
-    app: &ZealGuiApp,
+    app: &mut ZealGuiApp,
+    cols: usize,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
+    let rows = app.state.right_pane.files.rows(cols);
+    let app = &*app;
     let files = &app.state.right_pane.files;
     let tokens_copy = *tokens;
 
@@ -693,6 +602,7 @@ fn render_files_tab(
                         div()
                             .id(("file-entry", idx))
                             .cursor_pointer()
+                            .w_full()
                             .h(px(22.0))
                             .px_2()
                             .flex()
@@ -711,19 +621,17 @@ fn render_files_tab(
                                 if let Some(sid) = app.state.active_session_id.clone() {
                                     if is_dir {
                                         app.state.right_pane.files.expect_dir(Some(path.clone()));
-                                        let _ =
-                                            app.bridge.send(ClientCommand::ListWorkspaceFiles {
-                                                session_id: sid,
-                                                path: Some(path.clone()),
-                                            });
-                                    } else {
-                                        app.state.right_pane.files.expect_file(path.clone());
-                                        let _ = app.bridge.send(ClientCommand::ReadWorkspaceFile {
+                                        app.send(ClientCommand::ListWorkspaceFiles {
                                             session_id: sid,
-                                            path: path.clone(),
-                                            start_line: Some(1),
-                                            end_line: Some(800),
+                                            path: Some(path.clone()),
                                         });
+                                    } else {
+                                        let command = app.state.right_pane.files.read_page(
+                                            &sid,
+                                            path.clone(),
+                                            1,
+                                        );
+                                        app.send(command);
                                     }
                                     cx.notify();
                                 }
@@ -740,14 +648,23 @@ fn render_files_tab(
 
     let mention_preview = files.format_line_range_mention();
     let open_path = files.open_path.clone();
-    let start_line = files.start_line.max(1);
     let selected = files.selected_lines;
-    let file_lines: Vec<String> = if open_path.is_some() {
-        files.content.lines().map(sanitize_single_line).collect()
-    } else {
-        Vec::new()
+    let line_count = rows.len();
+    let lines_label = match files.shown_lines() {
+        Some((first, last)) => format!(
+            "Lines {first}–{last} of {}{}",
+            files.total_lines,
+            if files.truncated {
+                " · incomplete, file is too large"
+            } else {
+                ""
+            }
+        ),
+        None => "Empty file".to_string(),
     };
-    let line_count = file_lines.len();
+    let previous_page = files.previous_page();
+    let next_page = files.next_page();
+    let more_entries = files.may_miss_entries();
 
     let viewer_el = if let Some(path) = open_path {
         let content_list = uniform_list(
@@ -755,18 +672,23 @@ fn render_files_tab(
             line_count,
             cx.processor(move |_app, range: std::ops::Range<usize>, _window, cx| {
                 range
-                    .map(|idx| {
-                        let line_no = start_line + idx;
+                    .filter_map(|idx| rows.get(idx).cloned().map(|row| (idx, row)))
+                    .map(|(idx, row)| {
+                        let FileRow {
+                            line: line_no,
+                            continued,
+                            text,
+                        } = row;
                         let is_sel = selected.is_some_and(|(s, e)| line_no >= s && line_no <= e);
-                        let text = file_lines[idx].clone();
                         div()
                             .id(("file-line", idx))
                             .cursor_pointer()
-                            .h(px(19.0))
+                            .w_full()
+                            .h(px(CODE_ROW_HEIGHT))
                             .px_2()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .font_family(MONO_FONT)
                             .bg(ThemeTokens::color(if is_sel {
                                 tokens_copy.accent_soft
                             } else {
@@ -785,10 +707,15 @@ fn render_files_tab(
                             }))
                             .child(
                                 div()
-                                    .w(px(32.0))
+                                    .flex_none()
+                                    .w(px(LINE_NUMBER_WIDTH))
                                     .text_xs()
                                     .text_color(ThemeTokens::color(tokens_copy.text_muted))
-                                    .child(format!("{line_no:>4}")),
+                                    .child(if continued {
+                                        String::new()
+                                    } else {
+                                        format!("{line_no:>5}")
+                                    }),
                             )
                             .child(
                                 div()
@@ -796,7 +723,8 @@ fn render_files_tab(
                                     .min_w_0()
                                     .text_xs()
                                     .text_color(ThemeTokens::color(tokens_copy.text_primary))
-                                    .truncate()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
                                     .child(text),
                             )
                             .into_any_element()
@@ -855,7 +783,7 @@ fn render_files_tab(
                                     }
                                     app.state.composer_text.push_str(&m_main);
                                     app.state.composer_text.push(' ');
-                                    app.state.input_focus = InputFocus::Composer;
+                                    app.state.focus_composer();
                                     cx.notify();
                                 })),
                         )
@@ -883,6 +811,22 @@ fn render_files_tab(
                                     cx.notify();
                                 })),
                         )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child(div().flex_1().min_w_0().truncate().child(lines_label))
+                    .when(previous_page.is_some() || next_page.is_some(), |row| {
+                        row.child(page_pill("file-prev", "Prev", previous_page, tokens, cx))
+                            .child(page_pill("file-next", "Next", next_page, tokens, cx))
                     }),
             )
             .child(content_list)
@@ -933,12 +877,10 @@ fn render_files_tab(
                                                 .map(|(dir, _)| dir.to_string())
                                                 .filter(|s| !s.is_empty());
                                             app.state.right_pane.files.expect_dir(parent.clone());
-                                            let _ = app.bridge.send(
-                                                ClientCommand::ListWorkspaceFiles {
-                                                    session_id: sid,
-                                                    path: parent,
-                                                },
-                                            );
+                                            app.send(ClientCommand::ListWorkspaceFiles {
+                                                session_id: sid,
+                                                path: parent,
+                                            });
                                             cx.notify();
                                         }
                                     })),
@@ -960,13 +902,56 @@ fn render_files_tab(
                         tokens.text_secondary,
                         tokens,
                     )
-                    .on_click(cx.listener(|app, _ev, window, cx| {
-                        app.select_right_tab(RightPaneTab::Files, window, cx);
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        app.select_right_tab(RightPaneTab::Files, cx);
                     })),
                 ),
         )
         .child(tree_el)
+        .when(more_entries, |el| {
+            el.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.warning))
+                    .child(format!(
+                        "Only the first {MAX_LISTED_ENTRIES} entries. Ctrl+K finds the others."
+                    )),
+            )
+        })
         .child(viewer_el)
+}
+
+/// Button that shows another page of the open file.
+fn page_pill(
+    id: &'static str,
+    label: &'static str,
+    start_line: Option<usize>,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    action_pill(
+        id,
+        label,
+        start_line.is_some(),
+        tokens.text_secondary,
+        tokens,
+    )
+    .on_click(cx.listener(move |app, _ev, _w, cx| {
+        if let Some(start_line) = start_line
+            && let Some(session_id) = app.state.active_session_id.clone()
+            && let Some(path) = app.state.right_pane.files.open_path.clone()
+        {
+            let command = app
+                .state
+                .right_pane
+                .files
+                .read_page(&session_id, path, start_line);
+            app.send(command);
+            cx.notify();
+        }
+    }))
 }
 
 fn render_checkpoints_tab(
@@ -975,7 +960,7 @@ fn render_checkpoints_tab(
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let cp_state = &app.state.right_pane.checkpoints;
-    let busy = app.state.action_in_flight;
+    let busy = app.state.action_in_flight();
 
     let mut list = div()
         .id("checkpoints-scroll")
@@ -1081,8 +1066,8 @@ fn render_checkpoints_tab(
                 )
                 .child(
                     action_pill("cp-refresh", "Refresh", true, tokens.text_secondary, tokens)
-                        .on_click(cx.listener(|app, _ev, window, cx| {
-                            app.select_right_tab(RightPaneTab::Checkpoints, window, cx);
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.select_right_tab(RightPaneTab::Checkpoints, cx);
                         })),
                 ),
         )
@@ -1105,7 +1090,7 @@ fn render_terminal_tab(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let focused = app.state.input_focus == InputFocus::Terminal;
+    let focused = app.state.key_target() == KeyTarget::Terminal;
     let screen_opt = app.state.active_terminal();
     let scroll_offset = screen_opt.map_or(0, |s| s.scroll_offset());
     let is_exited = screen_opt.is_some_and(|s| s.is_exited());
@@ -1114,13 +1099,14 @@ fn render_terminal_tab(
 
     let mut grid_el = div()
         .id("terminal-viewport")
+        .relative()
         .cursor_text()
         .flex_1()
         .min_h_0()
         .w_full()
-        .p_2()
+        .p(px(TERM_PADDING_PX))
         .bg(ThemeTokens::color(tokens.bg_code))
-        .font_family("Consolas")
+        .font_family(MONO_FONT)
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -1142,6 +1128,26 @@ fn render_terminal_tab(
                 cx.notify();
             }
         }));
+
+    let entity = cx.entity();
+    grid_el = grid_el.child(
+        canvas(
+            move |bounds, _window, cx| {
+                let area = bounds.size;
+                if entity.read(cx).terminal_needs_resize(area) {
+                    let entity = entity.clone();
+                    cx.defer(move |cx| {
+                        entity.update(cx, |app, cx| app.resize_terminal(area, cx));
+                    });
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full(),
+    );
 
     if let Some(screen) = screen_opt {
         let grid = screen.cells();
@@ -1209,6 +1215,16 @@ fn render_terminal_tab(
                         })
                         .child(
                             action_pill(
+                                "term-close",
+                                "Close",
+                                app.is_shell_running(),
+                                tokens.text_secondary,
+                                tokens,
+                            )
+                            .on_click(cx.listener(|app, _ev, _w, cx| app.close_terminal(cx))),
+                        )
+                        .child(
+                            action_pill(
                                 "term-restart",
                                 "Restart",
                                 true,
@@ -1216,8 +1232,8 @@ fn render_terminal_tab(
                                 tokens,
                             )
                             .on_click(cx.listener(
-                                |app, _ev, window, cx| {
-                                    app.restart_terminal(window, cx);
+                                |app, _ev, _w, cx| {
+                                    app.restart_terminal(cx);
                                 },
                             )),
                         ),
@@ -1252,8 +1268,8 @@ fn render_terminal_tab(
                             tokens.accent,
                             tokens,
                         )
-                        .on_click(cx.listener(|app, _ev, window, cx| {
-                            app.restart_terminal(window, cx);
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.restart_terminal(cx);
                         })),
                     ),
             )
@@ -1275,7 +1291,11 @@ fn render_terminal_row(
     cursor_col: Option<usize>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let mut row = div().flex().flex_row().h(px(16.0)).items_center();
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .h(px(TERM_CELL_HEIGHT_PX))
+        .items_center();
     let mut current_style: Option<RunStyle> = None;
     let mut current_text = String::new();
 

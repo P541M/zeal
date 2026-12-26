@@ -1,13 +1,16 @@
 //! Collapsible Left Pane: Workspaces & Threads (virtualized), Background Tasks,
 //! Delegated Subagents, and live Provider/ACP health badges.
 
-use crate::actions::sanitize_single_line;
-use crate::right_pane::LeftPaneState;
+use crate::actions::{InputFocus, KeyTarget, PendingConfirmation, sanitize_single_line};
+use crate::right_pane::{LeftPaneState, is_running};
 use crate::theme::ThemeTokens;
 use crate::views::ZealGuiApp;
 use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px, uniform_list};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeal_protocol::{ProviderHealthStatus, TaskStatus};
+
+/// Most tasks and subagents that are drawn.
+const MAX_ROWS: usize = 50;
 
 #[derive(Clone)]
 enum ThreadListRow {
@@ -27,6 +30,7 @@ pub(crate) fn render_left_pane(
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let state = &app.state;
+    let filter = &state.left_pane.thread_filter;
     let grouped = state.left_pane.sessions_by_workspace(&state.sessions);
     let mut rows: Vec<ThreadListRow> = Vec::new();
     for (ws_root, sessions) in grouped {
@@ -59,7 +63,11 @@ pub(crate) fn render_left_pane(
             .py_2()
             .text_xs()
             .text_color(ThemeTokens::color(tokens.text_muted))
-            .child("No threads yet")
+            .child(if state.sessions.is_empty() {
+                "No threads yet"
+            } else {
+                "No matching threads"
+            })
             .into_any_element()
     } else {
         uniform_list(
@@ -70,7 +78,8 @@ pub(crate) fn render_left_pane(
                     .map(|idx| match &rows[idx] {
                         ThreadListRow::WorkspaceHeader(name) => div()
                             .id(("ws-hdr", idx))
-                            .h(px(24.0))
+                            .w_full()
+                            .h(px(28.0))
                             .px_2()
                             .flex()
                             .items_center()
@@ -89,6 +98,7 @@ pub(crate) fn render_left_pane(
                             div()
                                 .id(("thread-row", idx))
                                 .cursor_pointer()
+                                .w_full()
                                 .h(px(28.0))
                                 .px_2()
                                 .rounded_md()
@@ -142,16 +152,28 @@ pub(crate) fn render_left_pane(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
-    let mut tasks_list = div().flex().flex_col().gap_1();
+    let mut tasks_list = div()
+        .id("left-tasks-scroll")
+        .max_h(px(220.0))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap_1();
     if state.left_pane.tasks.is_empty() && state.left_pane.subagents.is_empty() {
         tasks_list = tasks_list.child(
             div()
                 .text_xs()
                 .text_color(ThemeTokens::color(tokens.text_muted))
-                .child("No active tasks"),
+                .child("No tasks or subagents"),
         );
     } else {
-        for (idx, task) in state.left_pane.tasks.iter().take(8).enumerate() {
+        for (idx, task) in state
+            .left_pane
+            .ordered_tasks()
+            .into_iter()
+            .take(MAX_ROWS)
+            .enumerate()
+        {
             let status_color = match task.status {
                 TaskStatus::Running => tokens.accent,
                 TaskStatus::Parked => tokens.warning,
@@ -223,7 +245,7 @@ pub(crate) fn render_left_pane(
                                                 .text_color(ThemeTokens::color(tokens.danger))
                                                 .child("×")
                                                 .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                                    let _ = app.bridge.send(
+                                                    app.send(
                                                         LeftPaneState::build_cancel_task_command(
                                                             &task_id,
                                                         ),
@@ -244,7 +266,15 @@ pub(crate) fn render_left_pane(
             );
         }
 
-        for (idx, agent) in state.left_pane.subagents.iter().take(6).enumerate() {
+        for (idx, agent) in state
+            .left_pane
+            .ordered_subagents()
+            .into_iter()
+            .take(MAX_ROWS)
+            .enumerate()
+        {
+            let open_sid = agent.session_id.clone();
+            let stop_sid = agent.session_id.clone();
             tasks_list = tasks_list.child(
                 div()
                     .id(("left-subagent", idx))
@@ -258,6 +288,8 @@ pub(crate) fn render_left_pane(
                     .bg(ThemeTokens::color(tokens.bg_surface_elevated))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_xs()
                             .text_color(ThemeTokens::color(tokens.text_secondary))
                             .truncate()
@@ -269,9 +301,46 @@ pub(crate) fn render_left_pane(
                     )
                     .child(
                         div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_1()
                             .text_xs()
                             .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child(sanitize_single_line(&agent.status)),
+                            .child(sanitize_single_line(&agent.status))
+                            .child(
+                                div()
+                                    .id(("subagent-open", idx))
+                                    .cursor_pointer()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(ThemeTokens::color(tokens.bg_pill))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("Open")
+                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                        app.switch_to_session(open_sid.clone(), cx);
+                                    })),
+                            )
+                            .when(is_running(agent), |row| {
+                                row.child(
+                                    div()
+                                        .id(("subagent-stop", idx))
+                                        .cursor_pointer()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(ThemeTokens::color(tokens.bg_pill))
+                                        .text_color(ThemeTokens::color(tokens.danger))
+                                        .child("Stop")
+                                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                            app.state.request_confirmation(
+                                                PendingConfirmation::StopAgents {
+                                                    session_id: stop_sid.clone(),
+                                                },
+                                            );
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     ),
             );
         }
@@ -376,6 +445,41 @@ pub(crate) fn render_left_pane(
                             app.create_new_session(cx);
                         })),
                 ),
+        )
+        .child(
+            div()
+                .id("thread-filter")
+                .cursor_text()
+                .mx_2()
+                .mt_1()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(ThemeTokens::color(
+                    if state.key_target() == KeyTarget::ThreadFilter {
+                        tokens.accent
+                    } else {
+                        tokens.border_hairline
+                    },
+                ))
+                .text_xs()
+                .truncate()
+                .text_color(ThemeTokens::color(if filter.is_empty() {
+                    tokens.text_muted
+                } else {
+                    tokens.text_primary
+                }))
+                .child(if filter.is_empty() {
+                    "Filter threads…".to_string()
+                } else {
+                    filter.clone()
+                })
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    app.state.search_open = false;
+                    app.state.input_focus = InputFocus::ThreadFilter;
+                    cx.notify();
+                })),
         )
         .child(
             div()

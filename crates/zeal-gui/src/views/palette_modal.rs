@@ -67,8 +67,8 @@ pub(crate) fn render_palette_modal(
                                 tokens_copy.bg_surface_elevated
                             }))
                             .hover(|s| s.bg(ThemeTokens::color(tokens_copy.bg_pill)))
-                            .on_click(cx.listener(move |app, _ev, window, cx| {
-                                app.confirm_palette_index(idx, window, cx);
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                app.confirm_palette_index(idx, cx);
                             }))
                             .child(
                                 div()
@@ -119,6 +119,7 @@ pub(crate) fn render_palette_modal(
 
     div()
         .id("palette-backdrop")
+        .occlude()
         .absolute()
         .top_0()
         .left_0()
@@ -179,6 +180,7 @@ pub(crate) fn render_confirmation_modal(
     Some(
         div()
             .id("confirm-backdrop")
+            .occlude()
             .absolute()
             .top_0()
             .left_0()

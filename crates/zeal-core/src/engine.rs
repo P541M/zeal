@@ -1912,6 +1912,9 @@ impl CoreEngine {
                         Ok(r) => r,
                         Err(err) => return Ok(Err(err.to_string())),
                     };
+                    if rec.status != WorktreeStatus::Active {
+                        return Ok(Err(format!("worktree {id} was already merged or removed")));
+                    }
                     let session = claims.get_session(&rec.session_id)?;
                     // Coordinate with active turns and rewinds in the target workspace.
                     let turn_guard = match checkpoints.as_ref() {

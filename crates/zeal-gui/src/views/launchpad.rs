@@ -1,5 +1,6 @@
 //! Centered ~720px New-Chat launchpad canvas shown before the first message.
 
+use crate::actions::sanitize_single_line;
 use crate::theme::ThemeTokens;
 use crate::views::{ZealGuiApp, composer};
 use gpui::{Context, IntoElement, ParentElement, Styled, div, px};
@@ -46,16 +47,17 @@ pub(crate) fn render_launchpad(
                             div()
                                 .text_xl()
                                 .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(format!("{repo_name} @ {hostname}")),
+                                .child(sanitize_single_line(&format!("{repo_name} @ {hostname}"))),
                         )
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap_2()
                                 .text_xs()
                                 .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child(format!("Branch: {branch_label}"))
+                                .child(format!("Branch: {}", sanitize_single_line(&branch_label)))
                                 .child("·")
                                 .child("Press Enter to start, @ to mention files/symbols, / for commands"),
                         ),

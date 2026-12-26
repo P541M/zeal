@@ -1,15 +1,16 @@
 use zeal_gui::actions::{
-    PendingConfirmation, apply_palette_action, compute_pane_widths, compute_terminal_grid,
-    sanitize_single_line, sanitize_untrusted_text,
+    InputFocus, KeyTarget, PendingConfirmation, apply_palette_action, commands_for_session,
+    compute_pane_widths, compute_terminal_grid, sanitize_single_line, sanitize_untrusted_text,
 };
 use zeal_gui::palette::PaletteAction;
-use zeal_gui::right_pane::{RightPaneTab, build_terminal_input_command};
+use zeal_gui::right_pane::{DiffRow, FILE_PAGE_LINES, RightPaneTab, build_terminal_input_command};
 use zeal_gui::state::GuiState;
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, ClientCommand,
     CrossReviewSummary, DiffHunk, DiffLine, DiffLineKind, EventEnvelope, FileDiff, FileDiffStatus,
-    ProviderHealthEntry, ProviderHealthStatus, ReviewFinding, ReviewSeverity, ServerEvent,
-    SessionSummary, SubagentSummary, TaskIsolation, TaskStatus, TaskSummary, WorkspaceFileEntry,
+    MentionSuggestion, MentionSuggestionKind, ProviderHealthEntry, ProviderHealthStatus,
+    ReviewFinding, ReviewSeverity, ServerEvent, SessionSummary, SubagentSummary, TaskIsolation,
+    TaskStatus, TaskSummary, WorkspaceFileEntry, WorktreeStatus, WorktreeSummary,
 };
 
 fn env(session_id: &str, seq: u64, event: ServerEvent) -> EventEnvelope {
@@ -703,15 +704,15 @@ fn destructive_actions_require_confirmation_and_block_double_trigger() {
     let cmd1 = state.confirm_pending_action();
     assert_eq!(
         cmd1,
-        Some(ClientCommand::RestoreCheckpoint {
+        [ClientCommand::RestoreCheckpoint {
             session_id: "s1".to_string(),
             checkpoint_id: "cp-1".to_string(),
-        })
+        }]
     );
-    assert!(state.action_in_flight);
+    assert!(state.action_in_flight());
 
     // Second confirm or new request while in-flight is blocked
-    assert_eq!(state.confirm_pending_action(), None);
+    assert_eq!(state.confirm_pending_action(), []);
     state.request_confirmation(PendingConfirmation::DiscardWorktree {
         worktree_id: "wt-1".to_string(),
     });
@@ -721,7 +722,7 @@ fn destructive_actions_require_confirmation_and_block_double_trigger() {
     state.apply_event(global_env(ServerEvent::CommandRejected {
         reason: "pre_merge hook failed".to_string(),
     }));
-    assert!(!state.action_in_flight);
+    assert!(!state.action_in_flight());
     assert_eq!(
         state.status_message.as_deref(),
         Some("Rejected: pre_merge hook failed")
@@ -752,4 +753,463 @@ fn untrusted_text_sanitizer_and_responsive_layout_math() {
     assert_eq!((rows, cols), (20, 50));
     let (min_r, min_c) = compute_terminal_grid(0.0, 0.0, 8.0, 16.0);
     assert!(min_r >= 2 && min_c >= 2);
+}
+
+fn worktree(id: &str, session_id: &str, status: WorktreeStatus) -> WorktreeSummary {
+    WorktreeSummary {
+        id: id.to_string(),
+        session_id: session_id.to_string(),
+        path: format!("E:\\repo\\.zeal\\worktrees\\{id}"),
+        branch: format!("zeal/{id}"),
+        base_oid: "abc".to_string(),
+        changed_files: 1,
+        status,
+        created_at: 1,
+    }
+}
+
+fn session_state() -> GuiState {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+    state
+}
+
+#[test]
+fn keys_go_to_the_visible_input_and_to_open_modals_first() {
+    let mut state = session_state();
+    state.right_pane_open = true;
+    state.left_pane_open = true;
+    state.right_pane.active_tab = RightPaneTab::Terminal;
+    state.input_focus = InputFocus::Terminal;
+    assert_eq!(state.key_target(), KeyTarget::Terminal);
+
+    state.palette.open(Vec::new());
+    assert_eq!(state.key_target(), KeyTarget::Palette);
+    state.request_confirmation(PendingConfirmation::CloseTerminal {
+        session_id: "s1".to_string(),
+    });
+    assert_eq!(state.key_target(), KeyTarget::Confirmation);
+    state.cancel_confirmation();
+    state.palette.close();
+
+    // A focused input that is hidden gets no keys.
+    state.right_pane.active_tab = RightPaneTab::Diffs;
+    assert_eq!(state.key_target(), KeyTarget::Composer);
+    state.right_pane.active_tab = RightPaneTab::SideChat;
+    state.input_focus = InputFocus::SideChatInput;
+    assert_eq!(state.key_target(), KeyTarget::SideChat);
+    state.input_focus = InputFocus::ThreadFilter;
+    assert_eq!(state.key_target(), KeyTarget::ThreadFilter);
+    state.left_pane_open = false;
+    assert_eq!(state.key_target(), KeyTarget::Composer);
+
+    state.toggle_search();
+    assert_eq!(state.key_target(), KeyTarget::Search);
+    state.toggle_search();
+    assert_eq!(state.key_target(), KeyTarget::Composer);
+
+    // What is typed next must not run in the shell of another session.
+    for session in ["s2", "s2"] {
+        state.right_pane.active_tab = RightPaneTab::Terminal;
+        state.input_focus = InputFocus::Terminal;
+        state.select_session(session.to_string());
+        assert_eq!(state.key_target(), KeyTarget::Composer);
+    }
+    state.input_focus = InputFocus::Terminal;
+    state.begin_new_session();
+    assert_eq!(state.key_target(), KeyTarget::Composer);
+}
+
+#[test]
+fn an_action_is_done_only_when_its_own_result_arrives() {
+    let mut state = session_state();
+    let merge = PendingConfirmation::MergeWorktreeHunks {
+        worktree_id: "wt-1".to_string(),
+        hunk_ids: vec!["h1".to_string()],
+        file_count: 1,
+    };
+    state.request_confirmation(merge.clone());
+    assert_eq!(state.confirm_pending_action().len(), 1);
+
+    // Results of other worktrees and actions.
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::WorktreeMerged {
+            worktree_id: "wt-2".to_string(),
+            applied_files: Vec::new(),
+            applied_hunks: 0,
+        },
+    ));
+    state.apply_event(env(
+        "s1",
+        2,
+        ServerEvent::WorktreeStatusChanged {
+            worktree: worktree("wt-1", "s1", WorktreeStatus::Active),
+        },
+    ));
+    assert_eq!(state.in_flight, Some(merge.clone()));
+
+    state.apply_event(env(
+        "s1",
+        3,
+        ServerEvent::WorktreeMerged {
+            worktree_id: "wt-1".to_string(),
+            applied_files: vec!["src/lib.rs".to_string()],
+            applied_hunks: 1,
+        },
+    ));
+    assert!(!state.action_in_flight());
+
+    // No result can arrive any more.
+    state.request_confirmation(merge.clone());
+    let _ = state.confirm_pending_action();
+    state.worktree_pending = true;
+    state.disconnect("daemon ended".to_string());
+    assert!(!state.action_in_flight());
+    assert!(!state.worktree_pending);
+
+    state.request_confirmation(merge);
+    let _ = state.confirm_pending_action();
+    state.select_session("s2".to_string());
+    assert!(!state.action_in_flight());
+}
+
+#[test]
+fn merged_hunks_cannot_be_selected_again() {
+    let mut state = session_state();
+    let files = sample_diff_files("h1", "h2");
+    let show = |state: &mut GuiState| {
+        state
+            .right_pane
+            .diffs
+            .expect_worktree(Some("wt-1".to_string()));
+        state.apply_event(global_env(ServerEvent::DiffUpdated {
+            worktree_id: "wt-1".to_string(),
+            files: files.clone(),
+        }));
+    };
+    show(&mut state);
+    state.right_pane.diffs.set_hunk_accepted("h2", false);
+    state.request_confirmation(PendingConfirmation::MergeWorktreeHunks {
+        worktree_id: "wt-1".to_string(),
+        hunk_ids: vec!["h1".to_string()],
+        file_count: 1,
+    });
+    let _ = state.confirm_pending_action();
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::WorktreeMerged {
+            worktree_id: "wt-1".to_string(),
+            applied_files: vec!["src/lib.rs".to_string()],
+            applied_hunks: 1,
+        },
+    ));
+
+    // The diff still contains the hunk, also after a visit to another session.
+    state.select_session("s2".to_string());
+    state.select_session("s1".to_string());
+    show(&mut state);
+    let diffs = &mut state.right_pane.diffs;
+    assert!(diffs.is_hunk_merged("h1"));
+    assert!(!diffs.is_hunk_accepted("h1"));
+    diffs.toggle_hunk("h1");
+    diffs.set_hunk_accepted("h1", true);
+    assert!(!diffs.is_hunk_accepted("h1"));
+    assert!(diffs.is_hunk_accepted("h2"));
+    assert_eq!(
+        diffs.build_apply_command(),
+        Some(ClientCommand::ApplyWorktreeHunks {
+            worktree_id: "wt-1".to_string(),
+            selected_hunk_ids: vec!["h2".to_string()],
+        })
+    );
+}
+
+#[test]
+fn worktrees_of_other_sessions_are_not_shown() {
+    let mut state = session_state();
+    let list = |worktrees| global_env(ServerEvent::WorktreeList { worktrees });
+    state.apply_event(list(vec![worktree("wt-1", "s1", WorktreeStatus::Active)]));
+    assert_eq!(state.active_worktree_id.as_deref(), Some("wt-1"));
+    state
+        .right_pane
+        .diffs
+        .expect_worktree(Some("wt-1".to_string()));
+    state.apply_event(global_env(ServerEvent::DiffUpdated {
+        worktree_id: "wt-1".to_string(),
+        files: sample_diff_files("h1", "h2"),
+    }));
+
+    state.apply_event(list(vec![worktree("wt-9", "s9", WorktreeStatus::Active)]));
+    state.apply_event(global_env(ServerEvent::WorktreeStatusChanged {
+        worktree: worktree("wt-9", "s9", WorktreeStatus::Active),
+    }));
+    assert_eq!(state.active_worktree_id.as_deref(), Some("wt-1"));
+    assert_eq!(state.right_pane.diffs.files.len(), 1);
+
+    state.apply_event(list(vec![worktree("wt-1", "s1", WorktreeStatus::Merged)]));
+    assert_eq!(state.active_worktree_id, None);
+    assert!(state.right_pane.diffs.files.is_empty());
+}
+
+#[test]
+fn a_diff_shows_hidden_characters_and_whole_lines() {
+    let mut state = session_state();
+    let mut files = sample_diff_files("h1", "h2");
+    let long = format!("    let path = \"{}\"; // \u{202E}end", "x".repeat(60));
+    files[0].hunks[1].lines[1].content = long.clone();
+    state
+        .right_pane
+        .diffs
+        .expect_worktree(Some("wt-1".to_string()));
+    state.apply_event(global_env(ServerEvent::DiffUpdated {
+        worktree_id: "wt-1".to_string(),
+        files,
+    }));
+
+    let rows = state.right_pane.diffs.rows(30);
+    let mut added = String::new();
+    for row in &rows[rows.len() - 4..] {
+        let DiffRow::Line { kind, text } = row else {
+            panic!("expected a line, got {row:?}");
+        };
+        assert!(text.chars().count() <= 30, "{text}");
+        if *kind == DiffLineKind::Add {
+            added.extend(text.chars().skip(1));
+        }
+    }
+    assert_eq!(added, long.replace('\u{202E}', "<U+202E>"));
+
+    // A selection changes no row, so the list keeps its place.
+    state.right_pane.diffs.toggle_hunk("h1");
+    assert_eq!(state.right_pane.diffs.rows(30), rows);
+    assert!(state.right_pane.diffs.rows(200).len() < rows.len());
+}
+
+#[test]
+fn opening_a_session_loads_what_the_panes_show() {
+    let mut state = session_state();
+    state.right_pane_open = false;
+    let base = commands_for_session(&mut state, "s1", 24, 80);
+    assert!(matches!(base[0], ClientCommand::ResyncSession { .. }));
+    assert!(
+        base.iter()
+            .any(|c| matches!(c, ClientCommand::GetWorkspaceTrust { .. }))
+    );
+    assert!(
+        base.iter()
+            .any(|c| matches!(c, ClientCommand::ListWorktrees { .. }))
+    );
+
+    state.right_pane_open = true;
+    state.right_pane.active_tab = RightPaneTab::Terminal;
+    let start = ClientCommand::StartTerminal {
+        session_id: "s1".to_string(),
+        cols: 80,
+        rows: 24,
+    };
+    assert_eq!(
+        commands_for_session(&mut state, "s1", 24, 80).last(),
+        Some(&start)
+    );
+    // Attached already, until the connection is lost.
+    assert_ne!(
+        commands_for_session(&mut state, "s1", 24, 80).last(),
+        Some(&start)
+    );
+    state.right_pane.forget_terminals();
+    assert_eq!(
+        commands_for_session(&mut state, "s1", 24, 80).last(),
+        Some(&start)
+    );
+
+    // The replay of the session must not drop what was requested with it.
+    state.right_pane.active_tab = RightPaneTab::Files;
+    let _ = commands_for_session(&mut state, "s1", 24, 80);
+    state.right_pane.files.entries = vec![WorkspaceFileEntry {
+        path: "a.rs".to_string(),
+        is_dir: false,
+        size_bytes: None,
+    }];
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::SessionCreated {
+            session_id: "s1".to_string(),
+            title: "First".to_string(),
+        },
+    ));
+    assert_eq!(state.right_pane.files.entries.len(), 1);
+}
+
+#[test]
+fn ending_a_running_shell_needs_a_confirmation() {
+    let mut state = session_state();
+    state.right_pane.open_terminal("s1", 24, 80);
+    state.request_confirmation(PendingConfirmation::RestartTerminal {
+        session_id: "s1".to_string(),
+        rows: 30,
+        cols: 90,
+    });
+    assert_eq!(
+        state.confirm_pending_action(),
+        [
+            ClientCommand::CloseTerminal {
+                session_id: "s1".to_string(),
+            },
+            ClientCommand::StartTerminal {
+                session_id: "s1".to_string(),
+                cols: 90,
+                rows: 30,
+            },
+        ]
+    );
+    assert!(!state.action_in_flight());
+
+    state.request_confirmation(PendingConfirmation::CloseTerminal {
+        session_id: "s1".to_string(),
+    });
+    assert_eq!(state.confirm_pending_action().len(), 1);
+    assert!(state.active_terminal().is_some_and(|s| s.is_exited()));
+}
+
+#[test]
+fn palette_shows_the_files_found_for_its_query() {
+    let mut state = session_state();
+    state.palette.open(Vec::new());
+    state.palette.set_query("widget".to_string());
+    let found = |query: &str, label: &str| {
+        global_env(ServerEvent::MentionSuggestions {
+            query: query.to_string(),
+            items: vec![MentionSuggestion {
+                kind: MentionSuggestionKind::File,
+                label: label.to_string(),
+                detail: String::new(),
+                insert_text: format!("@{label}"),
+            }],
+        })
+    };
+    state.apply_event(found("widg", "src/widget_old.rs"));
+    assert!(state.palette.filtered_items().is_empty());
+    state.apply_event(found("widget", "src/widget.rs"));
+    assert_eq!(
+        state.palette.confirm(),
+        Some(PaletteAction::OpenFile("src/widget.rs".to_string()))
+    );
+}
+
+#[test]
+fn file_viewer_pages_through_long_files() {
+    let mut state = session_state();
+    let files = &mut state.right_pane.files;
+    let total = 2 * FILE_PAGE_LINES + 5;
+    let mut show = |start: usize| {
+        let command = files.read_page("s1", "a.rs".to_string(), start);
+        let ClientCommand::ReadWorkspaceFile {
+            start_line: Some(first),
+            end_line: Some(last),
+            ..
+        } = command
+        else {
+            panic!("expected a page, got {command:?}");
+        };
+        let last = last.min(total);
+        let content = "x\n".repeat(last + 1 - first);
+        files.apply_file_content("a.rs".to_string(), first, total, false, content);
+        (
+            files.shown_lines(),
+            files.previous_page(),
+            files.next_page(),
+        )
+    };
+    let page = FILE_PAGE_LINES;
+    assert_eq!(show(1), (Some((1, page)), None, Some(page + 1)));
+    assert_eq!(
+        show(page + 1),
+        (Some((page + 1, 2 * page)), Some(1), Some(2 * page + 1))
+    );
+    assert_eq!(
+        show(2 * page + 1),
+        (Some((2 * page + 1, total)), Some(page + 1), None)
+    );
+    assert_eq!(files.rows(40).last().map(|row| row.line), Some(total));
+}
+
+#[test]
+fn left_pane_puts_running_work_first_and_filters_threads() {
+    let mut state = session_state();
+    let task = |id: &str, status, created_at| TaskSummary {
+        id: id.to_string(),
+        workspace_root: "E:\\repo".to_string(),
+        prompt: id.to_string(),
+        backend: None,
+        acp_agent: None,
+        isolation: TaskIsolation::Worktree,
+        autonomy_mode: AutonomyMode::Supervised,
+        status,
+        session_id: None,
+        worktree_id: None,
+        error: None,
+        created_at,
+        finished_at: None,
+    };
+    state.left_pane.set_tasks(vec![
+        task("done-old", TaskStatus::Done, 1),
+        task("queued", TaskStatus::Queued, 2),
+        task("done-new", TaskStatus::Failed, 9),
+        task("running", TaskStatus::Running, 3),
+    ]);
+    let order: Vec<&str> = state
+        .left_pane
+        .ordered_tasks()
+        .iter()
+        .map(|t| t.id.as_str())
+        .collect();
+    assert_eq!(order, ["running", "queued", "done-new", "done-old"]);
+
+    for (id, status) in [("a", "completed"), ("b", "running"), ("c", "completed")] {
+        state.left_pane.upsert_subagent(SubagentSummary {
+            agent_id: id.to_string(),
+            parent_agent_id: None,
+            session_id: id.to_string(),
+            backend: BackendKind::Claude,
+            worktree_id: None,
+            branch: None,
+            autonomy_mode: AutonomyMode::Supervised,
+            status: status.to_string(),
+        });
+    }
+    let order: Vec<&str> = state
+        .left_pane
+        .ordered_subagents()
+        .iter()
+        .map(|a| a.agent_id.as_str())
+        .collect();
+    assert_eq!(order, ["b", "c", "a"]);
+
+    let session = |id: &str, title: &str, root: &str| SessionSummary {
+        session_id: id.to_string(),
+        title: title.to_string(),
+        workspace_root: root.to_string(),
+        active_backend: BackendKind::Claude,
+        model: None,
+        acp_agent: None,
+        autonomy_mode: AutonomyMode::Supervised,
+        created_at: 1,
+    };
+    let sessions = [
+        session("s1", "Fix the Parser", "E:\\one"),
+        session("s2", "Docs", "E:\\parser-tools"),
+        session("s3", "Other", "E:\\two"),
+    ];
+    state.left_pane.thread_filter = " PARSER ".to_string();
+    let found: usize = state
+        .left_pane
+        .sessions_by_workspace(&sessions)
+        .iter()
+        .map(|(_, sessions)| sessions.len())
+        .sum();
+    assert_eq!(found, 2);
 }

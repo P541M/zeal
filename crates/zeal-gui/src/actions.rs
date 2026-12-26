@@ -28,7 +28,19 @@ pub enum InputFocus {
     SideChatInput,
     Terminal,
     Search,
+    ThreadFilter,
+}
+
+/// Where the next key goes. An open modal takes keys from every other target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyTarget {
+    Confirmation,
     Palette,
+    Terminal,
+    Search,
+    SideChat,
+    ThreadFilter,
+    Composer,
 }
 
 /// Destructive or mutating action awaiting explicit in-window user confirmation.
@@ -47,6 +59,17 @@ pub enum PendingConfirmation {
         hunk_ids: Vec<String>,
         file_count: usize,
     },
+    CloseTerminal {
+        session_id: String,
+    },
+    RestartTerminal {
+        session_id: String,
+        rows: u16,
+        cols: u16,
+    },
+    StopAgents {
+        session_id: String,
+    },
 }
 
 impl PendingConfirmation {
@@ -57,6 +80,9 @@ impl PendingConfirmation {
             Self::RewindCheckpoint { .. } => "Confirm Rewind",
             Self::DiscardWorktree { .. } => "Confirm Discard Worktree",
             Self::MergeWorktreeHunks { .. } => "Confirm Merge Hunks",
+            Self::CloseTerminal { .. } => "Close Terminal",
+            Self::RestartTerminal { .. } => "Restart Terminal",
+            Self::StopAgents { .. } => "Stop Subagents",
         }
     }
 
@@ -87,13 +113,32 @@ impl PendingConfirmation {
                 file_count,
                 sanitize_single_line(worktree_id)
             ),
+            Self::CloseTerminal { .. } | Self::RestartTerminal { .. } => {
+                "A shell is running in this terminal. It ends, with everything it started."
+                    .to_string()
+            }
+            Self::StopAgents { .. } => {
+                "Stops the current turn of the session and all of its subagents.".to_string()
+            }
         }
     }
 
-    /// Converts the confirmed action into its wire [`ClientCommand`].
+    /// Whether an event reports the end of this action, so that nothing else that changes
+    /// files can start before.
     #[must_use]
-    pub fn into_command(self) -> ClientCommand {
-        match self {
+    pub const fn reports_completion(&self) -> bool {
+        matches!(
+            self,
+            Self::RewindCheckpoint { .. }
+                | Self::DiscardWorktree { .. }
+                | Self::MergeWorktreeHunks { .. }
+        )
+    }
+
+    /// Converts the confirmed action into its wire [`ClientCommand`]s.
+    #[must_use]
+    pub fn into_commands(self) -> Vec<ClientCommand> {
+        let command = match self {
             Self::RewindCheckpoint {
                 session_id,
                 checkpoint_id,
@@ -114,7 +159,26 @@ impl PendingConfirmation {
                 worktree_id,
                 selected_hunk_ids: hunk_ids,
             },
-        }
+            Self::CloseTerminal { session_id } => ClientCommand::CloseTerminal { session_id },
+            Self::RestartTerminal {
+                session_id,
+                rows,
+                cols,
+            } => {
+                return vec![
+                    ClientCommand::CloseTerminal {
+                        session_id: session_id.clone(),
+                    },
+                    ClientCommand::StartTerminal {
+                        session_id,
+                        cols,
+                        rows,
+                    },
+                ];
+            }
+            Self::StopAgents { session_id } => ClientCommand::CancelTurn { session_id },
+        };
+        vec![command]
     }
 }
 
@@ -207,6 +271,70 @@ pub fn sanitize_single_line(input: &str) -> String {
         }
     }
     out
+}
+
+/// Whether `ch` changes how text looks without being visible itself.
+fn is_hidden(ch: char) -> bool {
+    is_bidi_control(ch)
+        || ch.is_control()
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{115F}'
+                | '\u{1160}'
+                | '\u{17B4}'
+                | '\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200D}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{2060}'..='\u{2065}'
+                | '\u{206A}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
+}
+
+/// One line of code for a review: characters that cannot be seen are written out, such as
+/// `<U+202E>`, because the file gets them all the same.
+#[must_use]
+pub fn reveal_hidden_characters(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for ch in line.chars() {
+        if ch == '\t' {
+            out.push_str("    ");
+        } else if is_hidden(ch) {
+            out.push_str(&format!("<U+{:04X}>", u32::from(ch)));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Splits `line` so that every part fits into `cols` columns of a monospace font. Counts
+/// characters outside ASCII as wide.
+#[must_use]
+pub fn wrap_columns(line: &str, cols: usize) -> Vec<String> {
+    let cols = cols.max(2);
+    let mut parts = Vec::new();
+    let mut part = String::new();
+    let mut used = 0;
+    for ch in line.chars() {
+        let width = if ch.is_ascii() { 1 } else { 2 };
+        if used + width > cols {
+            parts.push(std::mem::take(&mut part));
+            used = 0;
+        }
+        part.push(ch);
+        used += width;
+    }
+    parts.push(part);
+    parts
 }
 
 /// Computes `(left_width, right_width)` in logical pixels so the centered chat
@@ -314,6 +442,39 @@ pub fn commands_for_right_tab(
     }
 }
 
+/// Returns the commands that load everything shown for `session_id`, which was just opened or
+/// connected to again.
+#[must_use]
+pub fn commands_for_session(
+    state: &mut GuiState,
+    session_id: &str,
+    term_rows: u16,
+    term_cols: u16,
+) -> Vec<ClientCommand> {
+    let session_id = session_id.to_string();
+    let mut commands = vec![
+        // From the start, so returning to a session on the same connection shows its history.
+        ClientCommand::ResyncSession {
+            session_id: session_id.clone(),
+        },
+        ClientCommand::GetWorkspaceTrust {
+            workspace: WorkspaceRef::Session {
+                session_id: session_id.clone(),
+            },
+        },
+        ClientCommand::GetWorkspaceInfo {
+            workspace_root: state.workspace_root.clone(),
+        },
+        ClientCommand::ListWorktrees { session_id },
+    ];
+    // The diff follows once the worktrees are known.
+    if state.right_pane_open && state.right_pane.active_tab != RightPaneTab::Diffs {
+        let tab = state.right_pane.active_tab;
+        commands.extend(commands_for_right_tab(state, tab, term_rows, term_cols));
+    }
+    commands
+}
+
 /// Applies a [`PaletteAction`] to `state` and returns the [`ClientCommand`]s to
 /// send over `GuiBridge`.
 #[must_use]
@@ -344,20 +505,7 @@ pub fn apply_palette_action(
         PaletteAction::SwitchSession(session_id) => {
             state.search_open = false;
             state.select_session(session_id.clone());
-            dispatch.commands.push(ClientCommand::ResyncSession {
-                session_id: session_id.clone(),
-            });
-            dispatch.commands.push(ClientCommand::GetWorkspaceTrust {
-                workspace: WorkspaceRef::Session {
-                    session_id: session_id.clone(),
-                },
-            });
-            dispatch.commands.push(ClientCommand::GetWorkspaceInfo {
-                workspace_root: state.workspace_root.clone(),
-            });
-            dispatch
-                .commands
-                .push(ClientCommand::ListWorktrees { session_id });
+            dispatch.commands = commands_for_session(state, &session_id, term_rows, term_cols);
         }
         PaletteAction::OpenSideChat => {
             state.right_pane_open = true;
@@ -459,13 +607,8 @@ pub fn apply_palette_action(
             state.saved_panes_before_focus = None;
             state.right_pane.active_tab = RightPaneTab::Files;
             if let Some(session_id) = state.active_session_id.clone() {
-                state.right_pane.files.expect_file(path.clone());
-                dispatch.commands.push(ClientCommand::ReadWorkspaceFile {
-                    session_id,
-                    path,
-                    start_line: Some(1),
-                    end_line: Some(800),
-                });
+                let command = state.right_pane.files.read_page(&session_id, path, 1);
+                dispatch.commands.push(command);
             }
         }
     }
@@ -564,5 +707,17 @@ mod tests {
             route_terminal_key("escape", none, None, "s1", modes),
             TerminalKeyDecision::Send(ClientCommand::RunTerminalInput { .. })
         ));
+    }
+
+    #[test]
+    fn code_shows_what_is_hidden_and_wraps() {
+        assert_eq!(
+            reveal_hidden_characters("a\u{202E}b\u{200B}\tc\x1b"),
+            "a<U+202E>b<U+200B>    c<U+001B>"
+        );
+        assert_eq!(wrap_columns("abcdef", 4), ["abcd", "ef"]);
+        assert_eq!(wrap_columns("ab漢c", 4), ["ab漢", "c"]);
+        assert_eq!(wrap_columns("", 4), [""]);
+        assert_eq!(wrap_columns("漢", 0), ["漢"]);
     }
 }

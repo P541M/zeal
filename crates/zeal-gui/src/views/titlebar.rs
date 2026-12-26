@@ -1,6 +1,7 @@
 //! Minimal titlebar with pane toggles, thread history nav, FTS5 search popover,
 //! active session slug, and Light/Dark + Solid/Frosted surface toggles.
 
+use crate::actions::sanitize_single_line;
 use crate::theme::{SurfaceStyle, ThemeMode, ThemeTokens};
 use crate::views::ZealGuiApp;
 use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px};
@@ -82,9 +83,9 @@ pub(crate) fn render_titlebar(
                 .child(
                     title_btn("toggle-search", "🔍", true, tokens).on_click(cx.listener(
                         |app, _ev, _w, cx| {
-                            app.state.search_open = !app.state.search_open;
+                            app.state.toggle_search();
                             if app.state.search_open {
-                                let _ = app.bridge.send(ClientCommand::SearchSessions {
+                                app.send(ClientCommand::SearchSessions {
                                     query: app.state.search_query.clone(),
                                     limit: 15,
                                 });
@@ -106,7 +107,7 @@ pub(crate) fn render_titlebar(
                         .text_sm()
                         .text_color(ThemeTokens::color(tokens.text_primary))
                         .truncate()
-                        .child(state.session_title.clone()),
+                        .child(sanitize_single_line(&state.session_title)),
                 )
                 .child(
                     div()
@@ -122,7 +123,7 @@ pub(crate) fn render_titlebar(
                     div()
                         .text_xs()
                         .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child(repo_slug),
+                        .child(sanitize_single_line(&repo_slug)),
                 ),
         )
         // Right cluster: Palette, Focus Mode, Theme/Surface pills + [◨]
@@ -161,8 +162,8 @@ pub(crate) fn render_titlebar(
                         .text_xs()
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child("Focus")
-                        .on_click(cx.listener(|app, _ev, window, cx| {
-                            app.toggle_focus_mode(window, cx);
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.toggle_focus_mode(cx);
                         })),
                 )
                 .child(
@@ -197,8 +198,8 @@ pub(crate) fn render_titlebar(
                 )
                 .child(
                     title_btn("toggle-right", "◨", true, tokens).on_click(cx.listener(
-                        |app, _ev, window, cx| {
-                            app.toggle_right_pane(window, cx);
+                        |app, _ev, _w, cx| {
+                            app.toggle_right_pane(cx);
                         },
                     )),
                 ),
@@ -282,7 +283,7 @@ fn render_search_popover(
                         div()
                             .text_xs()
                             .text_color(ThemeTokens::color(tokens.text_primary))
-                            .child(item.title.clone()),
+                            .child(sanitize_single_line(&item.title)),
                     )
                     .when(!item.snippet.is_empty(), |el| {
                         el.child(
@@ -290,7 +291,7 @@ fn render_search_popover(
                                 .text_xs()
                                 .text_color(ThemeTokens::color(tokens.text_muted))
                                 .truncate()
-                                .child(item.snippet.clone()),
+                                .child(sanitize_single_line(&item.snippet)),
                         )
                     }),
             );
@@ -298,6 +299,7 @@ fn render_search_popover(
     }
 
     div()
+        .occlude()
         .absolute()
         .top(px(46.0))
         .left(px(12.0))

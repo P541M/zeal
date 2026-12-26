@@ -219,3 +219,41 @@ fn excludes_control_paths_and_handles_staged_renames_cleanly() {
         .expect_err("control path apply must be rejected");
     assert!(matches!(err, WorkspaceError::Unsupported(_)), "got {err:?}");
 }
+
+#[test]
+fn hunks_can_be_merged_one_after_another_but_never_twice() {
+    let base: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+    let primary = TempDir::new().expect("primary");
+    init_repo(primary.path(), &[("a.txt", &base)]);
+    let git = find_git(None, primary.path()).expect("git");
+    let mgr = WorktreeManager::new(git.clone(), primary.path().to_path_buf()).expect("manager");
+    let info = mgr.create("sess", "wt-twice").expect("worktree");
+    // Adds two lines near the start, and one at the end.
+    let edited = base.replacen("line 2\n", "line 2\nnew a\nnew b\n", 1) + "last\n";
+    std::fs::write(info.path.join("a.txt"), &edited).expect("edit");
+
+    let diffs = compute_worktree_diff(&git, &info.path, &info.base_oid).expect("diff");
+    let ids: Vec<String> = diffs[0].hunks.iter().map(|h| h.id.clone()).collect();
+    assert_eq!(ids.len(), 2);
+    let apply = |id: &String| {
+        apply_selected_hunks(
+            primary.path(),
+            &info.path,
+            &diffs,
+            &HashSet::from([id.clone()]),
+        )
+    };
+    let merged = || {
+        std::fs::read_to_string(primary.path().join("a.txt"))
+            .expect("read")
+            .replace("\r\n", "\n")
+    };
+    apply(&ids[0]).expect("first hunk");
+    apply(&ids[1]).expect("second hunk, which moved");
+    assert_eq!(merged(), edited);
+    for id in &ids {
+        assert!(apply(id).is_err(), "{id} was applied twice");
+        assert_eq!(merged(), edited);
+    }
+    mgr.remove("wt-twice", true).expect("remove worktree");
+}

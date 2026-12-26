@@ -2,6 +2,7 @@
 //! backend/model/mode selector pill, Local/Worktree toggle, Git branch badge,
 //! and `◔` context window gauge ring.
 
+use crate::actions::{KeyTarget, sanitize_single_line};
 use crate::theme::ThemeTokens;
 use crate::views::ZealGuiApp;
 use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px};
@@ -56,7 +57,13 @@ pub(crate) fn render_composer(
         .p_3()
         .rounded_xl()
         .border_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .border_color(ThemeTokens::color(
+            if state.key_target() == KeyTarget::Composer {
+                tokens.accent
+            } else {
+                tokens.border_hairline
+            },
+        ))
         .bg(ThemeTokens::color(tokens.bg_surface))
         .when(!state.mention_suggestions.is_empty(), |el| {
             el.child(render_mention_popover(app, tokens, cx))
@@ -67,6 +74,12 @@ pub(crate) fn render_composer(
         )
         .child(
             div()
+                .id("composer-input")
+                .cursor_text()
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    app.state.focus_composer();
+                    cx.notify();
+                }))
                 .min_h(px(44.0))
                 .text_sm()
                 .text_color(ThemeTokens::color(if state.composer_text.is_empty() {
@@ -134,7 +147,7 @@ pub(crate) fn render_composer(
                             div()
                                 .text_xs()
                                 .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child(format!("⎇ {branch_label}")),
+                                .child(format!("⎇ {}", sanitize_single_line(&branch_label))),
                         ),
                 )
                 .child(
@@ -176,6 +189,7 @@ fn render_mention_popover(
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let mut list = div()
+        .occlude()
         .absolute()
         .bottom(px(110.0))
         .left(px(0.0))
@@ -218,13 +232,13 @@ fn render_mention_popover(
                         .text_xs()
                         .text_color(ThemeTokens::color(tokens.text_primary))
                         .truncate()
-                        .child(item.label.clone()),
+                        .child(sanitize_single_line(&item.label)),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child(item.detail.clone()),
+                        .child(sanitize_single_line(&item.detail)),
                 ),
         );
     }
@@ -234,6 +248,7 @@ fn render_mention_popover(
 
 fn render_slash_popover(tokens: &ThemeTokens, cx: &mut Context<ZealGuiApp>) -> impl IntoElement {
     let mut list = div()
+        .occlude()
         .absolute()
         .bottom(px(110.0))
         .left(px(0.0))

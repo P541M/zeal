@@ -367,6 +367,22 @@ async fn core_engine_worktree_create_diff_selective_apply_and_remove() {
         "partial sequential merge keeps worktree active (never strands unmerged hunks)"
     );
 
+    // Everything was merged, so nothing is merged a second time.
+    let again = engine
+        .handle_command(
+            ClientCommand::ApplyWorktreeHunks {
+                worktree_id: wt.id.clone(),
+                selected_hunk_ids: vec![files2[0].hunks[0].id.clone()],
+            },
+            true,
+        )
+        .await
+        .expect("apply again");
+    assert!(
+        matches!(again, CommandOutcome::Rejected { .. }),
+        "{again:?}"
+    );
+
     // Remove worktree cleanly.
     let removed = engine
         .handle_command(

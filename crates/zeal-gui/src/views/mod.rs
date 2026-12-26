@@ -10,34 +10,52 @@ mod titlebar;
 
 use crate::GuiLaunchOptions;
 use crate::actions::{
-    InputFocus, TerminalKeyDecision, apply_palette_action, build_terminal_paste_command,
-    commands_for_left_pane_open, commands_for_right_tab, compute_pane_widths,
-    compute_terminal_grid, route_terminal_key, sanitize_single_line,
+    InputFocus, KeyTarget, LEAVE_TERMINAL_KEY, PendingConfirmation, TerminalKeyDecision,
+    apply_palette_action, build_terminal_paste_command, commands_for_left_pane_open,
+    commands_for_right_tab, commands_for_session, compute_pane_widths, compute_terminal_grid,
+    route_terminal_key, sanitize_single_line,
 };
 use crate::bridge::{BridgeEvent, GuiBridge};
-use crate::palette::build_palette_items;
+use crate::palette::{PaletteAction, build_palette_items};
 use crate::right_pane::RightPaneTab;
 use crate::state::GuiState;
 use crate::terminal_model::TerminalModifiers;
 use crate::theme::{SurfaceStyle, ThemeMode, ThemeTokens};
 use gpui::{
-    Context, FocusHandle, IntoElement, KeyDownEvent, ParentElement, Render, Styled, Window, div,
-    prelude::*,
+    Context, FocusHandle, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, Size, Styled,
+    Window, div, font, prelude::*, px,
 };
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use zeal_core::ZealPaths;
 use zeal_protocol::{
-    AutonomyMode, BackendKind, CheckoutMode, ClientCommand, ServerEvent, WorkspaceRef,
+    AutonomyMode, BackendKind, CheckoutMode, ClientCommand, EventEnvelope, ServerEvent,
+    WorkspaceRef,
 };
 
 const MENTION_DEBOUNCE: Duration = Duration::from_millis(120);
 const IDLE_WAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const ACTIVE_TICK_TIMEOUT: Duration = Duration::from_millis(50);
-const TERM_CELL_WIDTH_PX: f32 = 7.4;
+/// Longest time that events are processed at once, so that the window keeps up with input.
+const DRAIN_BUDGET: Duration = Duration::from_millis(8);
+/// Time for input and painting between two rounds of a long backlog.
+const DRAIN_PAUSE: Duration = Duration::from_millis(4);
+/// Terminal output that is processed between two looks at the clock.
+const TERMINAL_SLICE_BYTES: usize = 2048;
 const TERM_CELL_HEIGHT_PX: f32 = 16.0;
-const TERM_CHROME_HEIGHT_PX: f32 = 128.0;
-const TERM_HORIZONTAL_PAD_PX: f32 = 18.0;
+const TERM_PADDING_PX: f32 = 8.0;
+/// Files that the palette shows for a query.
+const PALETTE_FILE_LIMIT: u32 = 50;
+const DEFAULT_TERMINAL_GRID: (u16, u16) = (24, 80);
+/// Size of `text_xs`, in which all code is shown.
+const CODE_FONT_SIZE: Pixels = px(12.0);
+
+#[cfg(target_os = "windows")]
+pub(crate) const MONO_FONT: &str = "Consolas";
+#[cfg(target_os = "macos")]
+pub(crate) const MONO_FONT: &str = "Menlo";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub(crate) const MONO_FONT: &str = "DejaVu Sans Mono";
 
 /// Root GPUI view binding [`GuiState`] to [`GuiBridge`].
 pub struct ZealGuiApp {
@@ -54,7 +72,11 @@ pub struct ZealGuiApp {
     pending_mention_query: Option<(String, Instant)>,
     pending_search_query: Option<(String, Instant)>,
     initial_list_requested: bool,
-    last_terminal_size: Option<(u16, u16)>,
+    pending_file_query: Option<(String, Instant)>,
+    /// Space for the terminal, once it was laid out.
+    terminal_area: Option<Size<Pixels>>,
+    /// Width of one column of code.
+    pub(crate) code_cell_width: f32,
     _poller: gpui::Task<()>,
 }
 
@@ -93,10 +115,10 @@ impl ZealGuiApp {
         let initial_list_requested = if let Some(sid) = opts.session_id.clone() {
             state.select_session(sid.clone());
             let _ = bridge.send(ClientCommand::ListSessions);
-            let _ = bridge.send(ClientCommand::ResyncSession {
-                session_id: sid.clone(),
-            });
-            let _ = bridge.send(ClientCommand::ListWorktrees { session_id: sid });
+            let (rows, cols) = DEFAULT_TERMINAL_GRID;
+            for command in commands_for_session(&mut state, &sid, rows, cols) {
+                let _ = bridge.send(command);
+            }
             true
         } else {
             state.awaiting_session_create = true;
@@ -127,7 +149,9 @@ impl ZealGuiApp {
             pending_mention_query: None,
             pending_search_query: None,
             initial_list_requested,
-            last_terminal_size: None,
+            pending_file_query: None,
+            terminal_area: None,
+            code_cell_width: 7.0,
             _poller: poller,
         }
     }
@@ -138,11 +162,26 @@ impl ZealGuiApp {
     ) -> gpui::Task<()> {
         cx.spawn(async move |this, cx| {
             let mut last_wake = 0u64;
+            let mut unfinished = false;
             loop {
+                if unfinished {
+                    cx.background_executor().timer(DRAIN_PAUSE).await;
+                    let drained = this.update(cx, |app, cx| {
+                        let unfinished = app.drain_bridge_events(true, cx);
+                        app.flush_debounced_queries();
+                        unfinished
+                    });
+                    let Ok(more) = drained else {
+                        break;
+                    };
+                    unfinished = more;
+                    continue;
+                }
                 let wait_timeout = this
                     .read_with(cx, |app, _| {
                         if app.pending_mention_query.is_some()
                             || app.pending_search_query.is_some()
+                            || app.pending_file_query.is_some()
                             || app.state.thinking_started_at.is_some()
                         {
                             ACTIVE_TICK_TIMEOUT
@@ -169,72 +208,106 @@ impl ZealGuiApp {
                     .await;
                 last_wake = next_wake;
 
-                let keep_going = this
-                    .update(cx, |app, cx| {
-                        app.drain_bridge_events(cx);
-                        app.flush_debounced_queries();
-                    })
-                    .is_ok();
-                if !keep_going {
+                let drained = this.update(cx, |app, cx| {
+                    let unfinished = app.drain_bridge_events(false, cx);
+                    app.flush_debounced_queries();
+                    unfinished
+                });
+                let Ok(more) = drained else {
                     break;
-                }
+                };
+                unfinished = more;
             }
         })
     }
 
-    fn drain_bridge_events(&mut self, cx: &mut Context<Self>) {
-        let mut changed = false;
-        while let Some(ev) = self.bridge.try_recv_bridge_event() {
-            changed = true;
-            match ev {
-                BridgeEvent::Disconnected(reason) => {
-                    self.state.disconnected = Some(reason);
-                    self.state.streaming = false;
-                    self.state.thinking_started_at = None;
-                }
-                BridgeEvent::Envelope(envelope) => {
-                    if let ServerEvent::SessionCreated { ref session_id, .. } = envelope.event {
-                        let will_adopt = self.state.awaiting_session_create
-                            || self.state.active_session_id.is_none()
-                            || self.state.active_session_id.as_deref() == Some(session_id.as_str());
-                        if will_adopt {
-                            let _ = self.bridge.send(ClientCommand::SubscribeSession {
-                                session_id: session_id.clone(),
-                                last_seen_seq: envelope.seq,
-                            });
-                            let _ = self.bridge.send(ClientCommand::GetWorkspaceTrust {
-                                workspace: WorkspaceRef::Session {
-                                    session_id: session_id.clone(),
-                                },
-                            });
-                            if !self.initial_list_requested {
-                                self.initial_list_requested = true;
-                                let _ = self.bridge.send(ClientCommand::ListSessions);
-                            }
-                        }
-                    }
-                    self.state.apply_event(envelope);
-                    // If WorktreeList discovered an active worktree while Diffs tab is open,
-                    // fetch its diff automatically.
-                    if self.state.right_pane_open
-                        && self.state.right_pane.active_tab == RightPaneTab::Diffs
-                        && let Some(wt) = self.state.active_worktree_id.clone()
-                        && !self.state.right_pane.diffs.awaits(&wt)
-                    {
-                        self.state
-                            .right_pane
-                            .diffs
-                            .expect_worktree(Some(wt.clone()));
-                        let _ = self
-                            .bridge
-                            .send(ClientCommand::GetWorktreeDiff { worktree_id: wt });
-                    }
-                }
+    /// Processes events for a short time. Returns `true` if some are left. `unfinished` is
+    /// what the call before returned.
+    fn drain_bridge_events(&mut self, unfinished: bool, cx: &mut Context<Self>) -> bool {
+        let started = Instant::now();
+        let mut changed = unfinished;
+        let left = loop {
+            if started.elapsed() >= DRAIN_BUDGET {
+                break true;
             }
-        }
+            // Before the next event, so that output does not pile up faster than it is shown.
+            if self
+                .state
+                .right_pane
+                .process_queued_output(TERMINAL_SLICE_BYTES)
+            {
+                changed = true;
+                continue;
+            }
+            let Some(event) = self.bridge.try_recv_bridge_event() else {
+                break false;
+            };
+            changed = true;
+            match event {
+                BridgeEvent::Disconnected(reason) => self.state.disconnect(reason),
+                BridgeEvent::Envelope(envelope) => self.apply_envelope(envelope),
+            }
+        };
         if changed || self.state.thinking_started_at.is_some() {
             cx.notify();
         }
+        left
+    }
+
+    fn apply_envelope(&mut self, envelope: EventEnvelope) {
+        let seq = envelope.seq;
+        let previous = self.state.active_session_id.clone();
+        let merged = matches!(envelope.event, ServerEvent::WorktreeMerged { .. });
+        let created = matches!(envelope.event, ServerEvent::SessionCreated { .. });
+        self.state.apply_event(envelope);
+
+        let active = self.state.active_session_id.clone();
+        if created
+            && active != previous
+            && let Some(session_id) = active.clone()
+        {
+            self.send(ClientCommand::SubscribeSession {
+                session_id: session_id.clone(),
+                last_seen_seq: seq,
+            });
+            let (rows, cols) = self.terminal_grid();
+            let mut commands = commands_for_session(&mut self.state, &session_id, rows, cols);
+            // A new session has no history to send again.
+            commands.retain(|command| !matches!(command, ClientCommand::ResyncSession { .. }));
+            self.send_commands(commands);
+            if !self.initial_list_requested {
+                self.initial_list_requested = true;
+                self.send(ClientCommand::ListSessions);
+            }
+        }
+        if merged && let Some(session_id) = active {
+            self.send(ClientCommand::ListWorktrees { session_id });
+        }
+        // The worktree was found while its tab is open.
+        if self.state.right_pane_open
+            && self.state.right_pane.active_tab == RightPaneTab::Diffs
+            && let Some(worktree_id) = self.state.active_worktree_id.clone()
+            && !self.state.right_pane.diffs.awaits(&worktree_id)
+        {
+            self.state
+                .right_pane
+                .diffs
+                .expect_worktree(Some(worktree_id.clone()));
+            self.send(ClientCommand::GetWorktreeDiff { worktree_id });
+        }
+    }
+
+    /// Sends `command`, or tells the user that it could not be sent.
+    pub(crate) fn send(&mut self, command: ClientCommand) -> bool {
+        let result = if self.state.disconnected.is_some() {
+            Err("not connected".to_string())
+        } else {
+            self.bridge.send(command).map_err(|err| err.to_string())
+        };
+        if let Err(reason) = &result {
+            self.state.status_message = Some(format!("Rejected: could not send ({reason})"));
+        }
+        result.is_ok()
     }
 
     pub(crate) fn reconnect_daemon(&mut self, cx: &mut Context<Self>) {
@@ -251,12 +324,12 @@ impl ZealGuiApp {
                 self.state.disconnected = None;
                 self.state.status_message = Some("Reconnected to daemon".to_string());
                 self._poller = Self::spawn_event_loop(wake, cx);
-                let _ = self.bridge.send(ClientCommand::ListSessions);
-                let _ = self.bridge.send(ClientCommand::GetWorkspaceInfo {
-                    workspace_root: self.state.workspace_root.clone(),
-                });
-                if let Some(sid) = self.state.active_session_id.clone() {
-                    self.request_session_sync(sid);
+                self.state.right_pane.forget_terminals();
+                self.send(ClientCommand::ListSessions);
+                if let Some(session_id) = self.state.active_session_id.clone() {
+                    self.load_session(&session_id);
+                } else {
+                    self.create_new_session(cx);
                 }
             }
             Err(err) => {
@@ -288,6 +361,20 @@ impl ZealGuiApp {
             let _ = self
                 .bridge
                 .send(ClientCommand::SearchSessions { query, limit: 15 });
+        }
+        if let Some((query, due)) = self.pending_file_query.clone()
+            && now >= due
+        {
+            self.pending_file_query = None;
+            if self.state.palette.is_open()
+                && let Some(session_id) = self.state.active_session_id.clone()
+            {
+                let _ = self.bridge.send(ClientCommand::ResolveMentionQuery {
+                    session_id,
+                    query,
+                    limit: PALETTE_FILE_LIMIT,
+                });
+            }
         }
     }
 
@@ -329,7 +416,7 @@ impl ZealGuiApp {
 
         self.state.begin_new_session();
         self.initial_list_requested = false;
-        let _ = self.bridge.send(ClientCommand::CreateSession {
+        self.send(ClientCommand::CreateSession {
             workspace_root: self.state.workspace_root.clone(),
             title: None,
             backend,
@@ -341,43 +428,29 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn switch_to_session(&mut self, session_id: String, cx: &mut Context<Self>) {
-        self.state.search_open = false;
         self.state.select_session(session_id.clone());
-        self.request_session_sync(session_id);
+        self.load_session(&session_id);
         cx.notify();
     }
 
     pub(crate) fn navigate_back(&mut self, cx: &mut Context<Self>) {
         if let Some(sid) = self.state.navigate_back() {
-            self.request_session_sync(sid);
+            self.load_session(&sid);
             cx.notify();
         }
     }
 
     pub(crate) fn navigate_forward(&mut self, cx: &mut Context<Self>) {
         if let Some(sid) = self.state.navigate_forward() {
-            self.request_session_sync(sid);
+            self.load_session(&sid);
             cx.notify();
         }
     }
 
-    fn request_session_sync(&self, session_id: String) {
-        // Use `ResyncSession` (from_start = true) so returning to a previously
-        // visited session on the same connection replays full history (C1).
-        let _ = self.bridge.send(ClientCommand::ResyncSession {
-            session_id: session_id.clone(),
-        });
-        let _ = self.bridge.send(ClientCommand::GetWorkspaceTrust {
-            workspace: WorkspaceRef::Session {
-                session_id: session_id.clone(),
-            },
-        });
-        let _ = self.bridge.send(ClientCommand::GetWorkspaceInfo {
-            workspace_root: self.state.workspace_root.clone(),
-        });
-        let _ = self
-            .bridge
-            .send(ClientCommand::ListWorktrees { session_id });
+    fn load_session(&mut self, session_id: &str) {
+        let (rows, cols) = self.terminal_grid();
+        let commands = commands_for_session(&mut self.state, session_id, rows, cols);
+        self.send_commands(commands);
     }
 
     pub(crate) fn cycle_autonomy_mode(&mut self, cx: &mut Context<Self>) {
@@ -387,7 +460,7 @@ impl ZealGuiApp {
             AutonomyMode::AutoWorkspace | AutonomyMode::Yolo => AutonomyMode::Plan,
         };
         if let Some(session_id) = self.state.active_session_id.clone() {
-            let _ = self.bridge.send(ClientCommand::SetAutonomyMode {
+            self.send(ClientCommand::SetAutonomyMode {
                 session_id,
                 mode: next,
             });
@@ -404,13 +477,13 @@ impl ZealGuiApp {
         };
         match cmd {
             "/compact" => {
-                let _ = self.bridge.send(ClientCommand::CompactSession {
+                self.send(ClientCommand::CompactSession {
                     session_id: session_id.to_string(),
                 });
                 true
             }
             "/rewind" => {
-                let _ = self.bridge.send(ClientCommand::ListCheckpoints {
+                self.send(ClientCommand::ListCheckpoints {
                     session_id: session_id.to_string(),
                 });
                 true
@@ -419,7 +492,7 @@ impl ZealGuiApp {
                 self.state.set_checkout_mode(CheckoutMode::Worktree);
                 if self.state.active_worktree_id.is_none() && !self.state.worktree_pending {
                     self.state.worktree_pending = true;
-                    let _ = self.bridge.send(ClientCommand::CreateWorktree {
+                    self.send(ClientCommand::CreateWorktree {
                         session_id: session_id.to_string(),
                         label: None,
                     });
@@ -436,7 +509,7 @@ impl ZealGuiApp {
                     _ => None,
                 };
                 if let Some(mode) = target {
-                    let _ = self.bridge.send(ClientCommand::SetAutonomyMode {
+                    self.send(ClientCommand::SetAutonomyMode {
                         session_id: session_id.to_string(),
                         mode,
                     });
@@ -471,15 +544,19 @@ impl ZealGuiApp {
             && !self.state.worktree_pending
         {
             self.state.worktree_pending = true;
-            let _ = self.bridge.send(ClientCommand::CreateWorktree {
+            self.send(ClientCommand::CreateWorktree {
                 session_id: session_id.clone(),
                 label: None,
             });
         }
-        let _ = self.bridge.send(ClientCommand::SendPrompt {
+        if !self.send(ClientCommand::SendPrompt {
             session_id,
             content,
-        });
+        }) {
+            // The text stays, so that it can be sent again.
+            cx.notify();
+            return;
+        }
         self.state.composer_text.clear();
         self.state.mention_suggestions.clear();
         self.state.mention_selected = 0;
@@ -506,19 +583,54 @@ impl ZealGuiApp {
         cx.notify();
     }
 
-    fn send_commands(&self, commands: Vec<ClientCommand>) {
-        for cmd in commands {
-            let _ = self.bridge.send(cmd);
-        }
+    fn send_commands(&mut self, commands: Vec<ClientCommand>) -> bool {
+        commands.into_iter().all(|command| self.send(command))
     }
 
-    fn current_terminal_grid(&self, window: &Window) -> (u16, u16) {
-        let vp = window.viewport_size();
-        let (_, right_w) =
-            compute_pane_widths(f32::from(vp.width), self.state.left_pane_open, true);
-        let pane_w = (right_w - TERM_HORIZONTAL_PAD_PX).max(40.0);
-        let pane_h = (f32::from(vp.height) - TERM_CHROME_HEIGHT_PX).max(40.0);
-        compute_terminal_grid(pane_w, pane_h, TERM_CELL_WIDTH_PX, TERM_CELL_HEIGHT_PX)
+    /// Rows and columns that fit into the terminal tab.
+    fn terminal_grid(&self) -> (u16, u16) {
+        let Some(area) = self.terminal_area else {
+            return DEFAULT_TERMINAL_GRID;
+        };
+        compute_terminal_grid(
+            f32::from(area.width) - 2.0 * TERM_PADDING_PX,
+            f32::from(area.height) - 2.0 * TERM_PADDING_PX,
+            self.code_cell_width,
+            TERM_CELL_HEIGHT_PX,
+        )
+    }
+
+    /// Whether the terminal has another size than `area` has space for.
+    pub(crate) fn terminal_needs_resize(&self, area: Size<Pixels>) -> bool {
+        self.terminal_area != Some(area)
+            || self
+                .state
+                .active_terminal()
+                .is_some_and(|screen| screen.size() != self.terminal_grid())
+    }
+
+    /// Fits the terminal into `area`.
+    pub(crate) fn resize_terminal(&mut self, area: Size<Pixels>, cx: &mut Context<Self>) {
+        self.terminal_area = Some(area);
+        let (rows, cols) = self.terminal_grid();
+        let Some(session_id) = self.state.active_session_id.clone() else {
+            return;
+        };
+        let Some(screen) = self.state.active_terminal_mut() else {
+            return;
+        };
+        if screen.size() == (rows, cols) {
+            return;
+        }
+        screen.resize(rows, cols);
+        if !screen.is_exited() {
+            let _ = self.bridge.send(ClientCommand::ResizeTerminal {
+                session_id,
+                cols,
+                rows,
+            });
+        }
+        cx.notify();
     }
 
     pub(crate) fn toggle_left_pane(&mut self, cx: &mut Context<Self>) {
@@ -529,10 +641,10 @@ impl ZealGuiApp {
         cx.notify();
     }
 
-    pub(crate) fn toggle_right_pane(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_right_pane(&mut self, cx: &mut Context<Self>) {
         self.state.toggle_right_pane();
         if self.state.right_pane_open {
-            let (rows, cols) = self.current_terminal_grid(window);
+            let (rows, cols) = self.terminal_grid();
             let tab = self.state.right_pane.active_tab;
             let cmds = commands_for_right_tab(&mut self.state, tab, rows, cols);
             self.send_commands(cmds);
@@ -540,12 +652,7 @@ impl ZealGuiApp {
         cx.notify();
     }
 
-    pub(crate) fn select_right_tab(
-        &mut self,
-        tab: RightPaneTab,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn select_right_tab(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {
         self.state.right_pane_open = true;
         self.state.saved_panes_before_focus = None;
         self.state.right_pane.active_tab = tab;
@@ -554,36 +661,56 @@ impl ZealGuiApp {
         } else if self.state.input_focus == InputFocus::Terminal {
             self.state.input_focus = InputFocus::Composer;
         }
-        let (rows, cols) = self.current_terminal_grid(window);
+        let (rows, cols) = self.terminal_grid();
         let cmds = commands_for_right_tab(&mut self.state, tab, rows, cols);
         self.send_commands(cmds);
         cx.notify();
     }
 
-    pub(crate) fn restart_terminal(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(crate) fn restart_terminal(&mut self, cx: &mut Context<Self>) {
         let Some(session_id) = self.state.active_session_id.clone() else {
             return;
         };
-        let (rows, cols) = self.current_terminal_grid(window);
-        self.state.right_pane.open_terminal(&session_id, rows, cols);
-        self.last_terminal_size = Some((rows, cols));
-        let _ = self.bridge.send(ClientCommand::StartTerminal {
-            session_id,
-            cols,
-            rows,
-        });
+        let (rows, cols) = self.terminal_grid();
         self.state.input_focus = InputFocus::Terminal;
+        if self.is_shell_running() {
+            self.state
+                .request_confirmation(PendingConfirmation::RestartTerminal {
+                    session_id,
+                    rows,
+                    cols,
+                });
+        } else {
+            self.state.right_pane.open_terminal(&session_id, rows, cols);
+            self.send(ClientCommand::StartTerminal {
+                session_id,
+                cols,
+                rows,
+            });
+        }
         cx.notify();
     }
 
-    pub(crate) fn toggle_focus_mode(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let (rows, cols) = self.current_terminal_grid(window);
-        let dispatch = apply_palette_action(
-            &mut self.state,
-            crate::palette::PaletteAction::ToggleFocusMode,
-            rows,
-            cols,
-        );
+    pub(crate) fn close_terminal(&mut self, cx: &mut Context<Self>) {
+        if self.is_shell_running()
+            && let Some(session_id) = self.state.active_session_id.clone()
+        {
+            self.state
+                .request_confirmation(PendingConfirmation::CloseTerminal { session_id });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn is_shell_running(&self) -> bool {
+        self.state
+            .active_terminal()
+            .is_some_and(|screen| !screen.is_exited())
+    }
+
+    pub(crate) fn toggle_focus_mode(&mut self, cx: &mut Context<Self>) {
+        let (rows, cols) = self.terminal_grid();
+        let dispatch =
+            apply_palette_action(&mut self.state, PaletteAction::ToggleFocusMode, rows, cols);
         self.send_commands(dispatch.commands);
         cx.notify();
     }
@@ -593,45 +720,21 @@ impl ZealGuiApp {
             self.close_palette(cx);
             return;
         }
-        self.state.search_open = false;
-        let files: Vec<String> = self
-            .state
-            .right_pane
-            .files
-            .entries
-            .iter()
-            .filter(|e| !e.is_dir)
-            .map(|e| e.path.clone())
-            .collect();
-        let items = build_palette_items(&self.state.sessions, &files);
-        self.state.palette.open(items);
-        self.state.input_focus = InputFocus::Palette;
-        if self.state.right_pane.files.entries.is_empty()
-            && let Some(sid) = self.state.active_session_id.clone()
-        {
-            self.state.right_pane.files.expect_dir(None);
-            let _ = self.bridge.send(ClientCommand::ListWorkspaceFiles {
-                session_id: sid,
-                path: None,
-            });
+        if self.state.search_open {
+            self.state.focus_composer();
         }
+        let items = build_palette_items(&self.state.sessions, &[]);
+        self.state.palette.open(items);
         cx.notify();
     }
 
     pub(crate) fn close_palette(&mut self, cx: &mut Context<Self>) {
         self.state.palette.close();
-        if self.state.input_focus == InputFocus::Palette {
-            self.state.input_focus = InputFocus::Composer;
-        }
+        self.pending_file_query = None;
         cx.notify();
     }
 
-    pub(crate) fn confirm_palette_index(
-        &mut self,
-        index: usize,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn confirm_palette_index(&mut self, index: usize, cx: &mut Context<Self>) {
         let action = self
             .state
             .palette
@@ -639,20 +742,19 @@ impl ZealGuiApp {
             .get(index)
             .map(|item| item.action.clone());
         self.state.palette.close();
-        self.state.input_focus = InputFocus::Composer;
         if let Some(action) = action {
-            self.dispatch_palette_action(action, window, cx);
+            self.dispatch_palette_action(action, cx);
         }
         cx.notify();
     }
 
-    fn dispatch_palette_action(
-        &mut self,
-        action: crate::palette::PaletteAction,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (rows, cols) = self.current_terminal_grid(window);
+    fn dispatch_palette_action(&mut self, action: PaletteAction, cx: &mut Context<Self>) {
+        self.state.focus_composer();
+        if action == PaletteAction::NewSession {
+            self.create_new_session(cx);
+            return;
+        }
+        let (rows, cols) = self.terminal_grid();
         let dispatch = apply_palette_action(&mut self.state, action, rows, cols);
         if dispatch.focus_terminal {
             self.state.input_focus = InputFocus::Terminal;
@@ -662,8 +764,9 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn confirm_pending_action(&mut self, cx: &mut Context<Self>) {
-        if let Some(cmd) = self.state.confirm_pending_action() {
-            let _ = self.bridge.send(cmd);
+        let commands = self.state.confirm_pending_action();
+        if !self.send_commands(commands) {
+            self.state.in_flight = None;
         }
         cx.notify();
     }
@@ -681,314 +784,234 @@ impl ZealGuiApp {
             .right_pane
             .side_chat
             .build_send_command(sid, content, false);
-        let _ = self.bridge.send(cmd);
-        self.state.side_chat_input.clear();
+        if self.send(cmd) {
+            self.state.side_chat_input.clear();
+        }
+        cx.notify();
+    }
+
+    /// Changes the text of the input that has the keys.
+    fn edit_text(
+        &mut self,
+        target: KeyTarget,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut String),
+    ) {
+        match target {
+            KeyTarget::Palette => {
+                let mut query = self.state.palette.query().to_string();
+                edit(&mut query);
+                self.state.palette.set_query(query.clone());
+                if query.trim().is_empty() {
+                    self.pending_file_query = None;
+                    self.state.palette.set_files([]);
+                } else {
+                    self.pending_file_query = Some((query, Instant::now() + MENTION_DEBOUNCE));
+                }
+            }
+            KeyTarget::Search => {
+                edit(&mut self.state.search_query);
+                self.schedule_search_refresh();
+            }
+            KeyTarget::SideChat => edit(&mut self.state.side_chat_input),
+            KeyTarget::ThreadFilter => edit(&mut self.state.left_pane.thread_filter),
+            KeyTarget::Composer => {
+                edit(&mut self.state.composer_text);
+                self.schedule_mention_refresh();
+            }
+            KeyTarget::Confirmation | KeyTarget::Terminal => return,
+        }
         cx.notify();
     }
 
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
         let key = ks.key.as_str();
+        let shift = ks.modifiers.shift;
         let primary_mod = ks.modifiers.control || ks.modifiers.platform;
+        let target = self.state.key_target();
 
-        // 1. In-window destructive confirmation modal takes top priority.
-        if self.state.pending_confirmation.is_some() {
+        if target == KeyTarget::Confirmation {
             if key == "escape" {
                 self.state.cancel_confirmation();
                 cx.notify();
-            } else if key == "enter" {
+            } else if key == "enter" && !event.is_held {
                 self.confirm_pending_action(cx);
             }
             return;
         }
-
-        // 2. Focused terminal captures all keys (including Ctrl+C, Ctrl+K, Tab, Escape)
-        //    except the documented F6 leave-terminal shortcut and clipboard paste.
-        if self.state.input_focus == InputFocus::Terminal
-            && self.state.right_pane_open
-            && self.state.right_pane.active_tab == RightPaneTab::Terminal
-        {
-            if key.eq_ignore_ascii_case("v")
-                && ((ks.modifiers.control && ks.modifiers.shift) || ks.modifiers.platform)
-            {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
-                    && let Some(sid) = self.state.active_session_id.as_deref()
-                {
-                    let bracketed = self
-                        .state
-                        .active_terminal()
-                        .is_some_and(|s| s.bracketed_paste());
-                    let _ = self
-                        .bridge
-                        .send(build_terminal_paste_command(sid, &text, bracketed));
-                }
-                return;
-            }
-            if let Some(sid) = self.state.active_session_id.as_deref() {
-                let modes = self
-                    .state
-                    .active_terminal()
-                    .map(|s| s.input_modes())
-                    .unwrap_or_default();
-                let mods = TerminalModifiers {
-                    ctrl: ks.modifiers.control,
-                    alt: ks.modifiers.alt,
-                    shift: ks.modifiers.shift,
-                };
-                match route_terminal_key(key, mods, ks.key_char.as_deref(), sid, modes) {
-                    TerminalKeyDecision::LeaveTerminal => {
-                        self.state.input_focus = InputFocus::Composer;
-                        cx.notify();
-                    }
-                    TerminalKeyDecision::Send(cmd) => {
-                        let _ = self.bridge.send(cmd);
-                    }
-                    TerminalKeyDecision::Ignore => {}
-                }
-            }
+        // The terminal gets all other keys, also Ctrl+C, Ctrl+K, Tab and Escape.
+        if target == KeyTarget::Terminal && self.handle_terminal_key(event, cx) {
+            return;
+        }
+        if primary_mod && !ks.modifiers.alt && self.handle_global_shortcut(key, shift, cx) {
+            return;
+        }
+        if target == KeyTarget::Terminal {
             return;
         }
 
-        // 3. Global modifier shortcuts (never capture bare typing keys).
-        if primary_mod && !ks.modifiers.alt {
-            if key.eq_ignore_ascii_case("k") && !ks.modifiers.shift {
-                self.toggle_palette(cx);
-                return;
-            }
-            if key.eq_ignore_ascii_case("f") && ks.modifiers.shift {
-                self.toggle_focus_mode(window, cx);
-                return;
-            }
-            if key.eq_ignore_ascii_case("b") && !ks.modifiers.shift {
-                self.toggle_left_pane(cx);
-                return;
-            }
-            if key.eq_ignore_ascii_case("j") && !ks.modifiers.shift {
-                self.toggle_right_pane(window, cx);
-                return;
-            }
-        }
-
-        // 4. Command Palette modal input.
-        if self.state.palette.is_open() {
-            if key.eq_ignore_ascii_case("v") && primary_mod {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    let mut q = self.state.palette.query().to_string();
-                    q.push_str(&text);
-                    self.state.palette.set_query(q);
-                    cx.notify();
-                }
-                return;
-            }
-            match key {
-                "escape" => self.close_palette(cx),
-                "down" => {
-                    self.state.palette.move_down();
-                    cx.notify();
-                }
-                "up" => {
-                    self.state.palette.move_up();
-                    cx.notify();
-                }
-                "enter" => {
-                    if let Some(action) = self.state.palette.confirm() {
-                        self.state.input_focus = InputFocus::Composer;
-                        self.dispatch_palette_action(action, window, cx);
-                    }
-                }
-                "backspace" => {
-                    let mut q = self.state.palette.query().to_string();
-                    q.pop();
-                    self.state.palette.set_query(q);
-                    cx.notify();
-                }
-                "space" if !primary_mod => {
-                    let mut q = self.state.palette.query().to_string();
-                    q.push(' ');
-                    self.state.palette.set_query(q);
-                    cx.notify();
-                }
-                _ => {
-                    if let Some(text) = ks.key_char.as_deref()
-                        && !primary_mod
-                    {
-                        let mut q = self.state.palette.query().to_string();
-                        q.push_str(text);
-                        self.state.palette.set_query(q);
-                        cx.notify();
-                    }
-                }
-            }
-            return;
-        }
-
-        if key == "escape" {
-            self.state.search_open = false;
-            self.state.mention_suggestions.clear();
-            self.state.slash_open = false;
-            self.state.input_focus = InputFocus::Composer;
-            cx.notify();
-            return;
-        }
-
-        // Clipboard paste (`Ctrl+V` / `Cmd+V`).
         if key.eq_ignore_ascii_case("v") && primary_mod {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                if self.state.search_open {
-                    self.state.search_query.push_str(&text);
-                    self.schedule_search_refresh();
-                } else if self.state.input_focus == InputFocus::SideChatInput {
-                    self.state.side_chat_input.push_str(&text);
+                let multi_line = matches!(target, KeyTarget::Composer | KeyTarget::SideChat);
+                let text = if multi_line {
+                    text
                 } else {
-                    self.state.composer_text.push_str(&text);
-                    self.schedule_mention_refresh();
-                }
-                cx.notify();
+                    sanitize_single_line(&text)
+                };
+                self.edit_text(target, cx, |input| input.push_str(&text));
             }
             return;
         }
-
-        // Side Chat input focus.
-        if self.state.input_focus == InputFocus::SideChatInput
-            && self.state.right_pane_open
-            && self.state.right_pane.active_tab == RightPaneTab::SideChat
-        {
-            match key {
-                "backspace" => {
-                    self.state.side_chat_input.pop();
-                    cx.notify();
-                }
-                "enter" if ks.modifiers.shift => {
-                    self.state.side_chat_input.push('\n');
-                    cx.notify();
-                }
-                "enter" => {
-                    self.submit_side_chat(cx);
-                }
-                "space" if !primary_mod => {
-                    self.state.side_chat_input.push(' ');
-                    cx.notify();
-                }
-                _ => {
-                    if let Some(text) = ks.key_char.as_deref()
-                        && !primary_mod
-                    {
-                        self.state.side_chat_input.push_str(text);
-                        cx.notify();
-                    }
-                }
-            }
+        if self.handle_target_key(target, key, shift, cx) {
             return;
         }
-
-        if self.state.search_open {
-            match key {
-                "backspace" => {
-                    self.state.search_query.pop();
-                    self.schedule_search_refresh();
-                    cx.notify();
-                }
-                "down" => {
-                    if !self.state.search_results.is_empty() {
-                        self.state.search_selected = (self.state.search_selected + 1)
-                            .min(self.state.search_results.len() - 1);
-                        cx.notify();
-                    }
-                }
-                "up" => {
-                    self.state.search_selected = self.state.search_selected.saturating_sub(1);
-                    cx.notify();
-                }
-                "enter" => {
-                    if let Some(item) = self.state.search_results.get(self.state.search_selected) {
-                        let sid = item.session_id.clone();
-                        self.switch_to_session(sid, cx);
-                    }
-                }
-                "space" if !ks.modifiers.control && !ks.modifiers.platform => {
-                    self.state.search_query.push(' ');
-                    self.schedule_search_refresh();
-                    cx.notify();
-                }
-                _ => {
-                    if let Some(text) = ks.key_char.as_deref()
-                        && !ks.modifiers.control
-                        && !ks.modifiers.platform
-                    {
-                        self.state.search_query.push_str(text);
-                        self.schedule_search_refresh();
-                        cx.notify();
-                    }
-                }
-            }
-            return;
-        }
-
-        // Composer keyboard handling.
-        if !self.state.mention_suggestions.is_empty() {
-            match key {
-                "down" => {
-                    self.state.mention_selected = (self.state.mention_selected + 1)
-                        .min(self.state.mention_suggestions.len() - 1);
-                    cx.notify();
-                    return;
-                }
-                "up" => {
-                    self.state.mention_selected = self.state.mention_selected.saturating_sub(1);
-                    cx.notify();
-                    return;
-                }
-                "tab" | "enter" => {
-                    if let Some(item) = self
-                        .state
-                        .mention_suggestions
-                        .get(self.state.mention_selected)
-                        .cloned()
-                    {
-                        self.state.accept_mention(&item.insert_text);
-                        cx.notify();
-                        return;
-                    }
-                }
-                _ => {}
-            }
-        }
-
         match key {
-            "backspace" => {
-                self.state.composer_text.pop();
-                self.schedule_mention_refresh();
+            "escape" => {
+                self.state.focus_composer();
+                self.state.mention_suggestions.clear();
+                self.state.slash_open = false;
                 cx.notify();
             }
-            "enter" if ks.modifiers.shift => {
-                self.state.composer_text.push('\n');
-                self.schedule_mention_refresh();
-                cx.notify();
-            }
-            "enter" => {
-                self.submit_composer(cx);
-            }
-            "space" if !ks.modifiers.control && !ks.modifiers.platform => {
-                self.state.composer_text.push(' ');
-                self.schedule_mention_refresh();
-                cx.notify();
-            }
+            "backspace" => self.edit_text(target, cx, |input| {
+                input.pop();
+            }),
+            "enter" | "tab" => {}
+            "space" if !primary_mod => self.edit_text(target, cx, |input| input.push(' ')),
             _ => {
                 if let Some(text) = ks.key_char.as_deref()
-                    && !ks.modifiers.control
-                    && !ks.modifiers.platform
+                    && !primary_mod
                 {
-                    self.state.composer_text.push_str(text);
-                    self.schedule_mention_refresh();
-                    cx.notify();
+                    self.edit_text(target, cx, |input| input.push_str(text));
                 }
             }
         }
+    }
+
+    /// Returns `false` for keys that are not for the shell.
+    fn handle_terminal_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+        // Always possible, also without a session.
+        if key.eq_ignore_ascii_case(LEAVE_TERMINAL_KEY) {
+            self.state.focus_composer();
+            cx.notify();
+            return true;
+        }
+        let paste = key.eq_ignore_ascii_case("v")
+            && ((ks.modifiers.control && ks.modifiers.shift) || ks.modifiers.platform);
+        if ks.modifiers.platform && !paste {
+            return false;
+        }
+        let Some(session_id) = self.state.active_session_id.clone() else {
+            return true;
+        };
+        let modes = self
+            .state
+            .active_terminal()
+            .map(|screen| screen.input_modes())
+            .unwrap_or_default();
+        if paste {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let bracketed = self
+                    .state
+                    .active_terminal()
+                    .is_some_and(|screen| screen.bracketed_paste());
+                self.send(build_terminal_paste_command(&session_id, &text, bracketed));
+            }
+            return true;
+        }
+        let modifiers = TerminalModifiers {
+            ctrl: ks.modifiers.control,
+            alt: ks.modifiers.alt,
+            shift: ks.modifiers.shift,
+        };
+        if let TerminalKeyDecision::Send(command) =
+            route_terminal_key(key, modifiers, ks.key_char.as_deref(), &session_id, modes)
+        {
+            self.send(command);
+        }
+        true
+    }
+
+    /// Shortcuts with Ctrl or Cmd that work in every input except the terminal.
+    fn handle_global_shortcut(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) -> bool {
+        match (key.to_ascii_lowercase().as_str(), shift) {
+            ("k", false) => self.toggle_palette(cx),
+            ("n", false) => {
+                self.close_palette(cx);
+                self.create_new_session(cx);
+            }
+            ("f", true) => self.toggle_focus_mode(cx),
+            ("b", false) => self.toggle_left_pane(cx),
+            ("j", false) => self.toggle_right_pane(cx),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Keys with a meaning of their own in `target`.
+    fn handle_target_key(
+        &mut self,
+        target: KeyTarget,
+        key: &str,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match (target, key) {
+            (KeyTarget::Palette, "escape") => self.close_palette(cx),
+            (KeyTarget::Palette, "down") => self.state.palette.move_down(),
+            (KeyTarget::Palette, "up") => self.state.palette.move_up(),
+            (KeyTarget::Palette, "enter") => {
+                if let Some(action) = self.state.palette.confirm() {
+                    self.dispatch_palette_action(action, cx);
+                }
+            }
+            (KeyTarget::Search, "down") => {
+                let last = self.state.search_results.len().saturating_sub(1);
+                self.state.search_selected = (self.state.search_selected + 1).min(last);
+            }
+            (KeyTarget::Search, "up") => {
+                self.state.search_selected = self.state.search_selected.saturating_sub(1);
+            }
+            (KeyTarget::Search, "enter") => {
+                if let Some(item) = self.state.search_results.get(self.state.search_selected) {
+                    let session_id = item.session_id.clone();
+                    self.switch_to_session(session_id, cx);
+                }
+            }
+            (KeyTarget::ThreadFilter, "escape") => {
+                self.state.left_pane.thread_filter.clear();
+                self.state.focus_composer();
+            }
+            (KeyTarget::SideChat, "enter") if !shift => self.submit_side_chat(cx),
+            (KeyTarget::SideChat | KeyTarget::Composer, "enter") if shift => {
+                self.edit_text(target, cx, |input| input.push('\n'));
+            }
+            (KeyTarget::Composer, "down" | "up" | "tab" | "enter")
+                if !self.state.mention_suggestions.is_empty() =>
+            {
+                let last = self.state.mention_suggestions.len() - 1;
+                let selected = self.state.mention_selected.min(last);
+                match key {
+                    "down" => self.state.mention_selected = (selected + 1).min(last),
+                    "up" => self.state.mention_selected = selected.saturating_sub(1),
+                    _ => {
+                        let insert = self.state.mention_suggestions[selected].insert_text.clone();
+                        self.state.accept_mention(&insert);
+                    }
+                }
+            }
+            (KeyTarget::Composer, "enter") => self.submit_composer(cx),
+            _ => return false,
+        }
+        cx.notify();
+        true
     }
 }
 
@@ -1002,24 +1025,10 @@ impl Render for ZealGuiApp {
             self.state.right_pane_open,
         );
 
-        // Resize active PTY terminal only when computed rows/cols actually change.
-        if self.state.right_pane_open && self.state.right_pane.active_tab == RightPaneTab::Terminal
-        {
-            let (rows, cols) = self.current_terminal_grid(window);
-            if self.last_terminal_size != Some((rows, cols))
-                && let Some(sid) = self.state.active_session_id.clone()
-                && self.state.right_pane.terminal_for_session(&sid).is_some()
-            {
-                self.last_terminal_size = Some((rows, cols));
-                if let Some(screen) = self.state.right_pane.terminal_for_session_mut(&sid) {
-                    screen.resize(rows, cols);
-                }
-                let _ = self.bridge.send(ClientCommand::ResizeTerminal {
-                    session_id: sid,
-                    cols,
-                    rows,
-                });
-            }
+        let text_system = window.text_system();
+        let mono = text_system.resolve_font(&font(MONO_FONT));
+        if let Ok(width) = text_system.ch_advance(mono, CODE_FONT_SIZE) {
+            self.code_cell_width = f32::from(width).max(1.0);
         }
 
         let body = if self.state.is_launchpad() {

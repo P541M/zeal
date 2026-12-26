@@ -126,6 +126,16 @@ struct ProcessInfo {
     parent: u32,
     /// Process group and session; `0` where the system has none.
     groups: [u32; 2],
+    /// Only to be compared with the value of other processes.
+    started: Option<u64>,
+}
+
+impl ProcessInfo {
+    /// Whether this process cannot have started `child`, because it is younger: the parent
+    /// of `child` ended and its ID was given to this process.
+    fn is_younger_than(&self, child: &Self) -> bool {
+        matches!((self.started, child.started), (Some(own), Some(other)) if own > other)
+    }
 }
 
 fn descends_from(
@@ -139,9 +149,14 @@ fn descends_from(
     let mut current = peer_pid;
     let mut visited = HashSet::from([peer_pid]);
     for _ in 0..MAX_ANCESTOR_DEPTH {
-        if registered.contains(&info.parent)
-            || info.groups.iter().any(|group| registered.contains(group))
-        {
+        if info.groups.iter().any(|group| registered.contains(group)) {
+            return true;
+        }
+        let parent = lookup(info.parent);
+        if parent.is_some_and(|parent| parent.is_younger_than(&info)) {
+            return false;
+        }
+        if registered.contains(&info.parent) {
             return true;
         }
         if info.parent == 0 || info.parent == current || !visited.insert(info.parent) {
@@ -149,7 +164,7 @@ fn descends_from(
         }
         current = info.parent;
         // A parent that ended says nothing about the process: this is normal for clients.
-        let Some(parent) = lookup(current) else {
+        let Some(parent) = parent else {
             return false;
         };
         info = parent;
@@ -288,8 +303,27 @@ impl ProcessTable {
         self.0.get(&pid).map(|&parent| ProcessInfo {
             parent,
             groups: [0; 2],
+            started: start_time(pid),
         })
     }
+}
+
+#[cfg(windows)]
+fn start_time(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let mut times = [FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    }; 4];
+    let [created, exited, kernel, user] = &mut times;
+    // SAFETY: the handle is valid and all four values are writable.
+    let ok = unsafe { GetProcessTimes(process.0, created, exited, kernel, user) } != 0;
+    ok.then(|| (u64::from(times[0].dwHighDateTime) << 32) | u64::from(times[0].dwLowDateTime))
 }
 
 #[cfg(target_os = "linux")]
@@ -304,12 +338,15 @@ impl ProcessTable {
     fn get(&self, pid: u32) -> Option<ProcessInfo> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         // The comm field is enclosed in parentheses and may contain spaces or parens, so
-        // locate the last `')'` before parsing: `<state> <ppid> <pgrp> <session> ...`.
+        // locate the last `')'` before parsing: `<state> <ppid> <pgrp> <session> ...`. The
+        // start time is the 18th field after `<ppid>`.
         let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_whitespace().skip(1);
         let mut next = || fields.next()?.parse::<u32>().ok();
+        let (parent, groups) = (next()?, [next()?, next()?]);
         Some(ProcessInfo {
-            parent: next()?,
-            groups: [next()?, next()?],
+            parent,
+            groups,
+            started: fields.nth(15).and_then(|ticks| ticks.parse().ok()),
         })
     }
 }
@@ -365,6 +402,7 @@ mod tests {
         let info = |parent, group, session| ProcessInfo {
             parent,
             groups: [group, session],
+            started: None,
         };
         // 100 is the registered shell.
         let processes = HashMap::from([
@@ -385,6 +423,20 @@ mod tests {
         assert!(descends(777), "a peer that is gone");
         assert!(!descends(50) && !descends(51));
         assert!(!descends(52), "a client whose parent ended");
+
+        // The parent of a client ended, and the shell got its ID.
+        let aged = |parent, started| ProcessInfo {
+            started: Some(started),
+            ..info(parent, 0, 0)
+        };
+        let reused = |pid| match pid {
+            100 => Some(aged(60, 20)),
+            200 => Some(aged(100, 10)),
+            201 => Some(aged(100, 20)),
+            _ => None,
+        };
+        assert!(!descends_from(200, &registered, reused));
+        assert!(descends_from(201, &registered, reused));
 
         let chain = |pid: u32| Some(info(pid + 1, 0, 0));
         assert!(

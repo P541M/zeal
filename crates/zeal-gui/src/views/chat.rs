@@ -531,7 +531,7 @@ fn render_trust_banner(
                                     .text_color(ThemeTokens::color(tokens.bg_canvas))
                                     .child("Trust")
                                     .on_click(cx.listener(move |app, _ev, _w, _cx| {
-                                        let _ = app.bridge.send(ClientCommand::TrustWorkspace {
+                                        app.send(ClientCommand::TrustWorkspace {
                                             workspace: WorkspaceRef::Path {
                                                 workspace_root: ws.clone(),
                                             },
@@ -553,12 +553,11 @@ fn render_trust_banner(
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child("Revoke")
                                     .on_click(cx.listener(move |app, _ev, _w, _cx| {
-                                        let _ =
-                                            app.bridge.send(ClientCommand::RevokeWorkspaceTrust {
-                                                workspace: WorkspaceRef::Path {
-                                                    workspace_root: ws_revoke.clone(),
-                                                },
-                                            });
+                                        app.send(ClientCommand::RevokeWorkspaceTrust {
+                                            workspace: WorkspaceRef::Path {
+                                                workspace_root: ws_revoke.clone(),
+                                            },
+                                        });
                                     })),
                             )
                         }),
@@ -661,7 +660,7 @@ fn render_permission_card(
                         .text_color(ThemeTokens::color(tokens.bg_canvas))
                         .child("Allow once")
                         .on_click(cx.listener(move |app, _ev, _w, _cx| {
-                            let _ = app.bridge.send(ClientCommand::ApprovePermission {
+                            app.send(ClientCommand::ApprovePermission {
                                 request_id: req_once.clone(),
                                 scope: PermissionScope::Once,
                             });
@@ -679,7 +678,7 @@ fn render_permission_card(
                         .text_color(ThemeTokens::color(tokens.text_primary))
                         .child("Allow session")
                         .on_click(cx.listener(move |app, _ev, _w, _cx| {
-                            let _ = app.bridge.send(ClientCommand::ApprovePermission {
+                            app.send(ClientCommand::ApprovePermission {
                                 request_id: req_session.clone(),
                                 scope: PermissionScope::Session,
                             });
@@ -697,7 +696,7 @@ fn render_permission_card(
                         .text_color(ThemeTokens::color(tokens.bg_canvas))
                         .child("Deny")
                         .on_click(cx.listener(move |app, _ev, _w, _cx| {
-                            let _ = app.bridge.send(ClientCommand::DenyPermission {
+                            app.send(ClientCommand::DenyPermission {
                                 request_id: req_deny.clone(),
                                 reason: Some("denied in zeal-gui".to_string()),
                             });
