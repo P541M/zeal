@@ -13,24 +13,33 @@ mod titlebar;
 use crate::GuiLaunchOptions;
 use crate::actions::{
     InputFocus, KeyTarget, LEAVE_TERMINAL_KEY, PendingConfirmation, TerminalKeyDecision,
-    apply_palette_action, build_terminal_paste_command, commands_for_left_pane_open,
-    commands_for_right_tab, commands_for_session, compute_pane_widths, compute_terminal_grid,
+    apply_palette_action, build_terminal_paste_command, clamp_dragged_left_width,
+    clamp_dragged_right_width, commands_for_left_pane_open, commands_for_right_tab,
+    commands_for_session, compute_pane_widths_with_overrides, compute_terminal_grid,
     route_terminal_key, sanitize_single_line,
 };
+use crate::anim::{
+    CARET_BLINK_INTERVAL, CONTEXT_RING_DURATION, PANE_SLIDE_DURATION, SmoothValue, caret_is_visible,
+};
 use crate::bridge::{BridgeEvent, GuiBridge};
+use crate::icons::{Icon, lucide_icon};
 use crate::palette::{PaletteAction, build_palette_items};
 use crate::right_pane::RightPaneTab;
 use crate::settings_model::{SettingsFocus, SettingsSection};
 use crate::shortcuts::ShortcutAction;
-use crate::state::GuiState;
+use crate::state::{GuiState, NewProjectField, NewProjectMode, format_prompt_with_attachments};
 use crate::terminal_model::TerminalModifiers;
 use crate::text_cursor::{CursorStep, TextCursor};
-use crate::theme::{SurfaceStyle, ThemeMode, ThemeTokens, parse_hex_rgb};
+use crate::theme::{SurfaceStyle, ThemeTokens, parse_hex_rgb};
 use gpui::{
-    Context, FocusHandle, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, ScrollHandle,
-    Size, Styled, Window, WindowAppearance, div, font, prelude::*, px,
+    ClipboardItem, Context, CursorStyle, FocusHandle, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement, PathPromptOptions, Pixels, Point, Render,
+    ScrollHandle, Size, Styled, TextLayout, Window, WindowAppearance, div, font, prelude::*, px,
 };
+use std::cell::RefCell;
+use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 use zeal_core::ZealPaths;
 use zeal_protocol::{
@@ -60,6 +69,33 @@ pub(crate) const MONO_FONT: &str = "Menlo";
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub(crate) const MONO_FONT: &str = "DejaVu Sans Mono";
 
+/// Renders a crisp, blinking accent-colored vertical text caret with zero
+/// layout width so focusing or blurring an input never shifts placeholder text.
+pub(crate) fn caret_bar(visible: bool, height_px: f32, tokens: &ThemeTokens) -> impl IntoElement {
+    div()
+        .relative()
+        .w(px(0.0))
+        .h(px(height_px))
+        .flex_shrink_0()
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .w(px(1.5))
+                .h(px(height_px))
+                .rounded_full()
+                .bg(ThemeTokens::color(tokens.accent))
+                .opacity(if visible { 1.0 } else { 0.0 }),
+        )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaneResizeSide {
+    Left,
+    Right,
+}
+
 /// Root GPUI view binding [`GuiState`] to [`GuiBridge`].
 pub struct ZealGuiApp {
     pub(crate) bridge: GuiBridge,
@@ -84,6 +120,18 @@ pub struct ZealGuiApp {
     pub(crate) editor_scroll: ScrollHandle,
     last_applied_surface: SurfaceStyle,
     last_applied_rem_size: f32,
+    left_pane_anim: SmoothValue,
+    right_pane_anim: SmoothValue,
+    context_gauge_anim: SmoothValue,
+    pub(crate) context_ring_fill: f32,
+    left_pane_width_override: Option<f32>,
+    right_pane_width_override: Option<f32>,
+    resizing_pane: Option<PaneResizeSide>,
+    pub(crate) last_caret_activity: Instant,
+    pub(crate) caret_visible: bool,
+    pub(crate) composer_layout: Rc<RefCell<Option<TextLayout>>>,
+    pub(crate) composer_selection: Option<(usize, usize)>,
+    pub(crate) composer_selecting: bool,
     _poller: gpui::Task<()>,
 }
 
@@ -143,6 +191,9 @@ impl ZealGuiApp {
 
         let last_applied_surface = state.surface_style;
         let last_applied_rem_size = state.appearance.rem_size_px();
+        let left_init = if state.left_pane_open { 1.0 } else { 0.0 };
+        let right_init = if state.right_pane_open { 1.0 } else { 0.0 };
+        let gauge_init = state.context_gauge.fill_fraction();
         let poller = Self::spawn_event_loop(bridge.wake_handle(), cx);
 
         Self {
@@ -165,6 +216,18 @@ impl ZealGuiApp {
             editor_scroll: ScrollHandle::new(),
             last_applied_surface,
             last_applied_rem_size,
+            left_pane_anim: SmoothValue::new(left_init, PANE_SLIDE_DURATION),
+            right_pane_anim: SmoothValue::new(right_init, PANE_SLIDE_DURATION),
+            context_gauge_anim: SmoothValue::new(gauge_init, CONTEXT_RING_DURATION),
+            context_ring_fill: gauge_init,
+            left_pane_width_override: None,
+            right_pane_width_override: None,
+            resizing_pane: None,
+            last_caret_activity: Instant::now(),
+            caret_visible: true,
+            composer_layout: Rc::new(RefCell::new(None)),
+            composer_selection: None,
+            composer_selecting: false,
             _poller: poller,
         }
     }
@@ -203,6 +266,13 @@ impl ZealGuiApp {
                             } else {
                                 ACTIVE_TICK_TIMEOUT
                             }
+                        } else if !app.state.appearance.reduced_motion
+                            && !matches!(
+                                app.state.key_target(),
+                                KeyTarget::Terminal | KeyTarget::Confirmation
+                            )
+                        {
+                            CARET_BLINK_INTERVAL
                         } else {
                             IDLE_WAKE_TIMEOUT
                         }
@@ -229,6 +299,15 @@ impl ZealGuiApp {
                 let drained = this.update(cx, |app, cx| {
                     let unfinished = app.drain_bridge_events(false, cx);
                     app.flush_debounced_queries();
+                    let next_caret = caret_is_visible(
+                        app.last_caret_activity,
+                        Instant::now(),
+                        app.state.appearance.reduced_motion,
+                    );
+                    if next_caret != app.caret_visible {
+                        app.caret_visible = next_caret;
+                        cx.notify();
+                    }
                     unfinished
                 });
                 let Ok(more) = drained else {
@@ -324,7 +403,7 @@ impl ZealGuiApp {
         }
         // The worktree was found while its tab is open.
         if self.state.right_pane_open
-            && self.state.right_pane.active_tab == RightPaneTab::Diffs
+            && self.state.right_pane.is_showing_tab(RightPaneTab::Diffs)
             && let Some(worktree_id) = self.state.active_worktree_id.clone()
             && !self.state.right_pane.diffs.awaits(&worktree_id)
         {
@@ -473,6 +552,98 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    pub(crate) fn rename_session(
+        &mut self,
+        session_id: String,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = title.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.send(ClientCommand::RenameSession {
+            session_id,
+            title: trimmed,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn commit_thread_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.state.left_pane.renaming_session_id.take() else {
+            return;
+        };
+        let draft = std::mem::take(&mut self.state.left_pane.rename_draft);
+        self.state.input_focus = InputFocus::Composer;
+        if !draft.trim().is_empty() {
+            self.rename_session(session_id, draft, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn pin_session(&mut self, session_id: String, pinned: bool, cx: &mut Context<Self>) {
+        self.state.left_pane.close_thread_menu();
+        self.send(ClientCommand::PinSession { session_id, pinned });
+        cx.notify();
+    }
+
+    pub(crate) fn archive_session(
+        &mut self,
+        session_id: String,
+        archived: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.left_pane.close_thread_menu();
+        let archiving_active =
+            archived && self.state.active_session_id.as_deref() == Some(session_id.as_str());
+        let next_session = if archiving_active {
+            self.state
+                .sessions
+                .iter()
+                .find(|s| s.session_id != session_id && !s.archived)
+                .map(|s| s.session_id.clone())
+        } else {
+            None
+        };
+        self.send(ClientCommand::ArchiveSession {
+            session_id,
+            archived,
+        });
+        if let Some(next_id) = next_session {
+            self.switch_to_session(next_id, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn delete_session(&mut self, session_id: String, cx: &mut Context<Self>) {
+        self.state.left_pane.close_thread_menu();
+        if self.state.left_pane.renaming_session_id.as_deref() == Some(session_id.as_str()) {
+            self.state.left_pane.cancel_rename();
+        }
+        let deleting_active = self.state.active_session_id.as_deref() == Some(session_id.as_str());
+        let next_session = if deleting_active {
+            self.state
+                .sessions
+                .iter()
+                .find(|s| s.session_id != session_id)
+                .map(|s| s.session_id.clone())
+        } else {
+            None
+        };
+        self.send(ClientCommand::DeleteSession { session_id });
+        if deleting_active {
+            if let Some(next_id) = next_session {
+                self.switch_to_session(next_id, cx);
+            } else {
+                self.create_new_session(cx);
+            }
+        } else {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn navigate_back(&mut self, cx: &mut Context<Self>) {
         if let Some(sid) = self.state.navigate_back() {
             self.load_session(&sid);
@@ -493,19 +664,20 @@ impl ZealGuiApp {
         self.send_commands(commands);
     }
 
-    pub(crate) fn cycle_autonomy_mode(&mut self, cx: &mut Context<Self>) {
-        let next = match self.state.autonomy_mode {
-            AutonomyMode::Plan => AutonomyMode::Supervised,
-            AutonomyMode::Supervised => AutonomyMode::AutoWorkspace,
-            AutonomyMode::AutoWorkspace | AutonomyMode::Yolo => AutonomyMode::Plan,
-        };
+    pub(crate) fn set_autonomy_mode(&mut self, mode: AutonomyMode, cx: &mut Context<Self>) {
+        self.state.autonomy_menu_open = false;
+        if mode == AutonomyMode::AutoWorkspace && !self.state.auto_mode_acknowledged {
+            self.state
+                .request_confirmation(PendingConfirmation::EnableAutoMode {
+                    session_id: self.state.active_session_id.clone(),
+                });
+            cx.notify();
+            return;
+        }
         if let Some(session_id) = self.state.active_session_id.clone() {
-            self.send(ClientCommand::SetAutonomyMode {
-                session_id,
-                mode: next,
-            });
+            self.send(ClientCommand::SetAutonomyMode { session_id, mode });
         } else {
-            self.state.autonomy_mode = next;
+            self.state.autonomy_mode = mode;
         }
         cx.notify();
     }
@@ -563,22 +735,212 @@ impl ZealGuiApp {
         }
     }
 
+    /// Returns the normalized non-empty selected byte range in `composer_text`.
+    pub(crate) fn composer_selected_range(&self) -> Option<Range<usize>> {
+        let (a, b) = self.composer_selection?;
+        let len = self.state.composer_text.len();
+        let a = clamp_char_boundary(&self.state.composer_text, a.min(len));
+        let b = clamp_char_boundary(&self.state.composer_text, b.min(len));
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        (start < end).then_some(start..end)
+    }
+
+    /// Maps a window pixel point into a valid UTF-8 byte offset in `composer_text`.
+    pub(crate) fn composer_index_for_position(&self, pos: Point<Pixels>) -> usize {
+        let len = self.state.composer_text.len();
+        if len == 0 {
+            return 0;
+        }
+        let raw = self
+            .composer_layout
+            .borrow()
+            .as_ref()
+            .map(|layout| match layout.index_for_position(pos) {
+                Ok(ix) | Err(ix) => ix,
+            })
+            .unwrap_or(len);
+        clamp_char_boundary(&self.state.composer_text, raw.min(len))
+    }
+
+    /// Replaces any selected range in `composer_text` with `replacement`.
+    /// Returns `true` if a non-empty selection was replaced.
+    fn replace_composer_selection(&mut self, replacement: &str) -> bool {
+        let Some(range) = self.composer_selected_range() else {
+            return false;
+        };
+        self.state.composer_text.replace_range(range, replacement);
+        self.composer_selection = None;
+        self.schedule_mention_refresh();
+        true
+    }
+
+    pub(crate) fn open_attach_file_picker(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update(cx, |app, cx| {
+                    app.state.attach_files(paths);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_new_project_modal(&mut self, cx: &mut Context<Self>) {
+        self.state.palette.close();
+        self.state.search_open = false;
+        self.state.autonomy_menu_open = false;
+        self.state.left_pane.close_thread_menu();
+        self.state.left_pane.cancel_rename();
+        let current_ws = self.state.workspace_root.clone();
+        self.state.new_project_modal.open_for(&current_ws);
+        cx.notify();
+    }
+
+    pub(crate) fn browse_new_project_folder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select project folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |app, cx| {
+                    app.state.new_project_modal.set_picked_folder(&dir);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn submit_new_project(&mut self, cx: &mut Context<Self>) {
+        let mode = self.state.new_project_modal.mode;
+        let name = self.state.new_project_modal.name.trim().to_string();
+        let folder = self.state.new_project_modal.folder.trim().to_string();
+        let init_git = self.state.new_project_modal.init_git;
+
+        if folder.is_empty() {
+            self.state.new_project_modal.error =
+                Some("Please select or enter a folder path.".into());
+            cx.notify();
+            return;
+        }
+
+        let target = match mode {
+            NewProjectMode::OpenExisting => {
+                let path = std::path::PathBuf::from(&folder);
+                if !path.is_dir() {
+                    self.state.new_project_modal.error = Some(
+                        "That folder does not exist. Choose an existing folder or switch to Create New."
+                            .into(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                path
+            }
+            NewProjectMode::CreateNew => {
+                if name.is_empty() {
+                    self.state.new_project_modal.error =
+                        Some("Please enter a name for the new project.".into());
+                    cx.notify();
+                    return;
+                }
+                if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+                    self.state.new_project_modal.error =
+                        Some("Project name cannot contain path separators.".into());
+                    cx.notify();
+                    return;
+                }
+                let path = std::path::PathBuf::from(&folder).join(&name);
+                if let Err(err) = std::fs::create_dir_all(&path) {
+                    self.state.new_project_modal.error =
+                        Some(format!("Could not create folder: {err}"));
+                    cx.notify();
+                    return;
+                }
+                if init_git && !path.join(".git").exists() {
+                    let _ = std::process::Command::new("git")
+                        .arg("init")
+                        .current_dir(&path)
+                        .output();
+                }
+                path
+            }
+        };
+
+        let resolved = std::fs::canonicalize(&target).unwrap_or(target);
+        let raw_root = resolved.to_string_lossy().into_owned();
+        let workspace_root = raw_root
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&raw_root)
+            .to_string();
+
+        self.state.new_project_modal.close();
+        self.state.workspace_root = workspace_root.clone();
+        self.state.workspace_info = None;
+        self.send(ClientCommand::GetWorkspaceInfo {
+            workspace_root: workspace_root.clone(),
+        });
+
+        let title = if !name.is_empty() && mode == NewProjectMode::OpenExisting {
+            Some(name)
+        } else {
+            None
+        };
+        let backend = Some(self.state.active_backend);
+        let model = self.state.model.clone();
+        let autonomy_mode = Some(self.state.autonomy_mode);
+        let acp_agent = self.state.acp_agent.clone();
+        self.state.begin_new_session();
+        if self.send(ClientCommand::CreateSession {
+            workspace_root,
+            title,
+            backend,
+            model,
+            autonomy_mode,
+            acp_agent,
+        }) {
+            self.send(ClientCommand::ListSessions);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn submit_composer(&mut self, cx: &mut Context<Self>) {
-        let content = self.state.composer_text.trim().to_string();
-        if content.is_empty() {
+        let raw_content = self.state.composer_text.trim().to_string();
+        if raw_content.is_empty() && self.state.attached_files.is_empty() {
             return;
         }
         let Some(session_id) = self.state.active_session_id.clone() else {
             return;
         };
-        if content.starts_with('/') && self.handle_slash_command(&content, &session_id) {
+        if self.state.attached_files.is_empty()
+            && raw_content.starts_with('/')
+            && self.handle_slash_command(&raw_content, &session_id)
+        {
             self.state.composer_text.clear();
+            self.composer_selection = None;
             self.state.mention_suggestions.clear();
             self.state.mention_selected = 0;
             self.state.slash_open = false;
             cx.notify();
             return;
         }
+        let content = format_prompt_with_attachments(
+            &raw_content,
+            &self.state.attached_files,
+            &self.state.workspace_root,
+        );
         if self.state.checkout_mode == CheckoutMode::Worktree
             && self.state.active_worktree_id.is_none()
             && !self.state.worktree_pending
@@ -593,51 +955,17 @@ impl ZealGuiApp {
             session_id,
             content,
         }) {
-            // The text stays, so that it can be sent again.
+            // The text and attachments stay, so that they can be sent again.
             cx.notify();
             return;
         }
         self.state.composer_text.clear();
+        self.state.attached_files.clear();
+        self.composer_selection = None;
         self.state.mention_suggestions.clear();
         self.state.mention_selected = 0;
         self.state.slash_open = false;
         cx.notify();
-    }
-
-    pub(crate) fn toggle_theme_mode(&mut self, cx: &mut Context<Self>) {
-        let next = match self.state.theme_mode {
-            ThemeMode::Light => ThemeMode::Dark,
-            ThemeMode::Dark => ThemeMode::Light,
-        };
-        self.state.set_theme(next, self.state.surface_style);
-        let value = match next {
-            ThemeMode::Light => "\"light\"",
-            ThemeMode::Dark => "\"dark\"",
-        };
-        self.keep_appearance("theme_mode", value, cx);
-        cx.notify();
-    }
-
-    pub(crate) fn toggle_surface_style(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = match self.state.surface_style {
-            SurfaceStyle::Solid => SurfaceStyle::Frosted,
-            SurfaceStyle::Frosted => SurfaceStyle::Solid,
-        };
-        self.state.surface_style = next;
-        window.set_background_appearance(ThemeTokens::window_background(next));
-        let value = match next {
-            SurfaceStyle::Solid => "\"solid\"",
-            SurfaceStyle::Frosted => "\"frosted\"",
-        };
-        self.keep_appearance("surface_style", value, cx);
-        cx.notify();
-    }
-
-    /// Saves a choice from the title bar, which else ends with the next settings change.
-    fn keep_appearance(&mut self, key: &str, value: &str, cx: &mut Context<Self>) {
-        if self.state.settings.config_loaded && self.state.disconnected.is_none() {
-            self.set_config_value("appearance", key, value, cx);
-        }
     }
 
     pub(crate) fn send_commands(&mut self, commands: Vec<ClientCommand>) -> bool {
@@ -805,9 +1133,10 @@ impl ZealGuiApp {
 
     pub(crate) fn toggle_right_pane(&mut self, cx: &mut Context<Self>) {
         self.state.toggle_right_pane();
-        if self.state.right_pane_open {
+        if self.state.right_pane_open
+            && let Some(tab) = self.state.right_pane.visible_tab()
+        {
             let (rows, cols) = self.terminal_grid();
-            let tab = self.state.right_pane.active_tab;
             let cmds = commands_for_right_tab(&mut self.state, tab, rows, cols);
             self.send_commands(cmds);
         }
@@ -817,7 +1146,7 @@ impl ZealGuiApp {
     pub(crate) fn select_right_tab(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {
         self.state.right_pane_open = true;
         self.state.saved_panes_before_focus = None;
-        self.state.right_pane.active_tab = tab;
+        self.state.right_pane.open_tab(tab);
         if tab == RightPaneTab::Terminal {
             self.state.input_focus = InputFocus::Terminal;
         } else if self.state.input_focus == InputFocus::Terminal {
@@ -827,6 +1156,51 @@ impl ZealGuiApp {
         let cmds = commands_for_right_tab(&mut self.state, tab, rows, cols);
         self.send_commands(cmds);
         cx.notify();
+    }
+
+    pub(crate) fn close_right_tab(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {
+        self.state.right_pane.close_tab(tab);
+        match self.state.right_pane.visible_tab() {
+            Some(RightPaneTab::Terminal) => {
+                self.state.input_focus = InputFocus::Terminal;
+            }
+            Some(next) => {
+                if self.state.input_focus == InputFocus::Terminal
+                    || (self.state.input_focus == InputFocus::SideChatInput
+                        && next != RightPaneTab::SideChat)
+                {
+                    self.state.input_focus = InputFocus::Composer;
+                }
+                let (rows, cols) = self.terminal_grid();
+                let cmds = commands_for_right_tab(&mut self.state, next, rows, cols);
+                self.send_commands(cmds);
+            }
+            None => {
+                if matches!(
+                    self.state.input_focus,
+                    InputFocus::Terminal | InputFocus::SideChatInput
+                ) {
+                    self.state.input_focus = InputFocus::Composer;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_right_launcher(&mut self, cx: &mut Context<Self>) {
+        if self.state.right_pane.launcher_open && !self.state.right_pane.open_tabs.is_empty() {
+            let tab = self.state.right_pane.active_tab;
+            self.select_right_tab(tab, cx);
+        } else {
+            self.state.right_pane.show_launcher();
+            if matches!(
+                self.state.input_focus,
+                InputFocus::Terminal | InputFocus::SideChatInput
+            ) {
+                self.state.input_focus = InputFocus::Composer;
+            }
+            cx.notify();
+        }
     }
 
     pub(crate) fn restart_terminal(&mut self, cx: &mut Context<Self>) {
@@ -892,6 +1266,9 @@ impl ZealGuiApp {
             }
         }
         self.state.palette.open(items);
+        if self.state.disconnected.is_none() {
+            let _ = self.bridge.send(ClientCommand::ListSessions);
+        }
         cx.notify();
     }
 
@@ -982,12 +1359,13 @@ impl ZealGuiApp {
             }
             KeyTarget::SideChat => edit(&mut self.state.side_chat_input),
             KeyTarget::ThreadFilter => edit(&mut self.state.left_pane.thread_filter),
+            KeyTarget::ThreadRename => edit(&mut self.state.left_pane.rename_draft),
             KeyTarget::Composer => {
                 edit(&mut self.state.composer_text);
                 self.schedule_mention_refresh();
             }
             KeyTarget::Settings => self.edit_settings_text(edit),
-            KeyTarget::Confirmation | KeyTarget::Terminal => return,
+            KeyTarget::Confirmation | KeyTarget::NewProjectModal | KeyTarget::Terminal => return,
         }
         cx.notify();
     }
@@ -1005,6 +1383,7 @@ impl ZealGuiApp {
             SettingsFocus::DefaultModel => edit(&mut self.state.settings.default_model_input),
             SettingsFocus::MemoryFilter => edit(&mut self.state.settings.memory_filter),
             SettingsFocus::AuditFilter => edit(&mut self.state.settings.audit_filter),
+            SettingsFocus::SectionSearch => edit(&mut self.state.settings.section_search),
         }
     }
 
@@ -1086,11 +1465,33 @@ impl ZealGuiApp {
         }
 
         match key {
-            "escape" => self.request_close_settings(cx),
+            "escape" => {
+                if self.state.settings.focus == SettingsFocus::SectionSearch
+                    && !self.state.settings.section_search.is_empty()
+                {
+                    self.state.settings.section_search.clear();
+                    cx.notify();
+                } else {
+                    self.request_close_settings(cx);
+                }
+            }
             "backspace" => self.edit_text(KeyTarget::Settings, cx, |input| {
                 input.pop();
             }),
             "enter" => match self.state.settings.focus {
+                SettingsFocus::SectionSearch => {
+                    let q = self.state.settings.section_search.clone();
+                    if let Some(section) = SettingsSection::ALL
+                        .into_iter()
+                        .find(|s| s.matches_query(&q))
+                    {
+                        self.select_settings_section(section, cx);
+                    } else if q.to_lowercase().contains("toml") || q.to_lowercase().contains("raw")
+                    {
+                        self.state.settings.open_raw_editor();
+                        cx.notify();
+                    }
+                }
                 SettingsFocus::ApiKey(_) => self.submit_api_key(cx),
                 SettingsFocus::AccentHex => self.apply_accent_input(cx),
                 SettingsFocus::DefaultModel => self.apply_default_model_input(cx),
@@ -1123,6 +1524,12 @@ impl ZealGuiApp {
         let shift = ks.modifiers.shift;
         let primary_mod = ks.modifiers.control || ks.modifiers.platform;
         let target = self.state.key_target();
+        self.last_caret_activity = Instant::now();
+        self.caret_visible = true;
+        if self.state.autonomy_menu_open {
+            self.state.autonomy_menu_open = false;
+            cx.notify();
+        }
 
         if target == KeyTarget::Confirmation {
             if key == "escape" {
@@ -1130,6 +1537,45 @@ impl ZealGuiApp {
                 cx.notify();
             } else if key == "enter" && !event.is_held {
                 self.confirm_pending_action(cx);
+            }
+            return;
+        }
+        if target == KeyTarget::NewProjectModal {
+            if key == "escape" {
+                self.state.new_project_modal.close();
+                cx.notify();
+            } else if key == "enter" && !event.is_held {
+                self.submit_new_project(cx);
+            } else if key == "tab" {
+                self.state.new_project_modal.focus = match self.state.new_project_modal.focus {
+                    NewProjectField::Name => NewProjectField::Folder,
+                    NewProjectField::Folder => NewProjectField::Name,
+                };
+                cx.notify();
+            } else if key == "backspace" {
+                self.state.new_project_modal.active_field_mut().pop();
+                self.state.new_project_modal.error = None;
+                cx.notify();
+            } else if key.eq_ignore_ascii_case("v") && primary_mod {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    let clean: String =
+                        text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+                    self.state
+                        .new_project_modal
+                        .active_field_mut()
+                        .push_str(&clean);
+                    self.state.new_project_modal.error = None;
+                    cx.notify();
+                }
+            } else if !primary_mod
+                && !ks.modifiers.alt
+                && let Some(ch) = ks.key_char.as_deref()
+                && !ch.is_empty()
+                && !ch.chars().all(char::is_control)
+            {
+                self.state.new_project_modal.active_field_mut().push_str(ch);
+                self.state.new_project_modal.error = None;
+                cx.notify();
             }
             return;
         }
@@ -1149,6 +1595,31 @@ impl ZealGuiApp {
             return;
         }
 
+        if target == KeyTarget::Composer && primary_mod {
+            if key.eq_ignore_ascii_case("a") {
+                let len = self.state.composer_text.len();
+                self.composer_selection = (len > 0).then_some((0, len));
+                cx.notify();
+                return;
+            }
+            if key.eq_ignore_ascii_case("c")
+                && let Some(range) = self.composer_selected_range()
+            {
+                let selected = self.state.composer_text[range].to_string();
+                cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                return;
+            }
+            if key.eq_ignore_ascii_case("x")
+                && let Some(range) = self.composer_selected_range()
+            {
+                let selected = self.state.composer_text[range].to_string();
+                cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                self.replace_composer_selection("");
+                cx.notify();
+                return;
+            }
+        }
+
         if key.eq_ignore_ascii_case("v") && primary_mod {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 let multi_line = matches!(target, KeyTarget::Composer | KeyTarget::SideChat);
@@ -1157,6 +1628,10 @@ impl ZealGuiApp {
                 } else {
                     sanitize_single_line(&text)
                 };
+                if target == KeyTarget::Composer && self.replace_composer_selection(&text) {
+                    cx.notify();
+                    return;
+                }
                 self.edit_text(target, cx, |input| input.push_str(&text));
             }
             return;
@@ -1166,20 +1641,37 @@ impl ZealGuiApp {
         }
         match key {
             "escape" => {
+                self.composer_selection = None;
                 self.state.focus_composer();
                 self.state.mention_suggestions.clear();
                 self.state.slash_open = false;
                 cx.notify();
             }
-            "backspace" => self.edit_text(target, cx, |input| {
-                input.pop();
-            }),
+            "backspace" => {
+                if target == KeyTarget::Composer && self.replace_composer_selection("") {
+                    cx.notify();
+                    return;
+                }
+                self.edit_text(target, cx, |input| {
+                    input.pop();
+                });
+            }
             "enter" | "tab" => {}
-            "space" if !primary_mod => self.edit_text(target, cx, |input| input.push(' ')),
+            "space" if !primary_mod => {
+                if target == KeyTarget::Composer && self.replace_composer_selection(" ") {
+                    cx.notify();
+                    return;
+                }
+                self.edit_text(target, cx, |input| input.push(' '));
+            }
             _ => {
                 if let Some(text) = ks.key_char.as_deref()
                     && !primary_mod
                 {
+                    if target == KeyTarget::Composer && self.replace_composer_selection(text) {
+                        cx.notify();
+                        return;
+                    }
                     self.edit_text(target, cx, |input| input.push_str(text));
                 }
             }
@@ -1285,6 +1777,14 @@ impl ZealGuiApp {
                 self.state.left_pane.thread_filter.clear();
                 self.state.focus_composer();
             }
+            (KeyTarget::ThreadRename, "escape") => {
+                self.state.left_pane.cancel_rename();
+                self.state.focus_composer();
+            }
+            (KeyTarget::ThreadRename, "enter") => {
+                self.commit_thread_rename(cx);
+                return true;
+            }
             (KeyTarget::SideChat, "enter") if !shift => self.submit_side_chat(cx),
             (KeyTarget::SideChat | KeyTarget::Composer, "enter") if shift => {
                 self.edit_text(target, cx, |input| input.push('\n'));
@@ -1332,13 +1832,64 @@ impl Render for ZealGuiApp {
             window.set_rem_size(px(target_rem));
         }
 
+        let now = Instant::now();
+        let reduced_motion = self.state.appearance.reduced_motion;
+        self.caret_visible = caret_is_visible(self.last_caret_activity, now, reduced_motion);
+        self.left_pane_anim.set_target_at(
+            if self.state.left_pane_open { 1.0 } else { 0.0 },
+            now,
+            reduced_motion,
+        );
+        self.right_pane_anim.set_target_at(
+            if self.state.right_pane_open { 1.0 } else { 0.0 },
+            now,
+            reduced_motion,
+        );
+        self.context_gauge_anim.set_target_at(
+            self.state.context_gauge.fill_fraction(),
+            now,
+            reduced_motion,
+        );
+        let left_progress = self.left_pane_anim.value_at(now);
+        let right_progress = self.right_pane_anim.value_at(now);
+        self.context_ring_fill = self.context_gauge_anim.value_at(now);
+
+        let any_animating = self.left_pane_anim.is_animating(now)
+            || self.right_pane_anim.is_animating(now)
+            || self.context_gauge_anim.is_animating(now);
+        self.left_pane_anim.settle_if_done(now);
+        self.right_pane_anim.settle_if_done(now);
+        self.context_gauge_anim.settle_if_done(now);
+        if any_animating {
+            window.request_animation_frame();
+        }
+
         let tokens = self.state.resolved_theme_tokens();
         let vp = window.viewport_size();
-        let (left_w, right_w) = compute_pane_widths(
+        let left_visible = left_progress > 0.005;
+        let right_visible = right_progress > 0.005;
+        let (full_left_w, full_right_w) = compute_pane_widths_with_overrides(
             f32::from(vp.width),
-            self.state.left_pane_open,
-            self.state.right_pane_open,
+            left_visible,
+            right_visible,
+            self.left_pane_width_override,
+            self.right_pane_width_override,
         );
+        let rendered_left_w = (full_left_w * left_progress).round();
+        let rendered_right_w = (full_right_w * right_progress).round();
+        let left_handle_w = if self.state.left_pane_open && left_progress >= 0.95 {
+            6.0
+        } else {
+            0.0
+        };
+        let chat_left_offset_px = if left_visible {
+            rendered_left_w + left_handle_w
+        } else {
+            0.0
+        };
+        let is_resizing = self.resizing_pane.is_some();
+        let resizing_left = self.resizing_pane == Some(PaneResizeSide::Left);
+        let resizing_right = self.resizing_pane == Some(PaneResizeSide::Right);
 
         let text_system = window.text_system();
         let mono = text_system.resolve_font(&font(MONO_FONT));
@@ -1356,113 +1907,325 @@ impl Render for ZealGuiApp {
         div()
             .id("zeal-root")
             .relative()
-            .track_focus(&self.focus_handle)
+            .when(is_resizing, |el| el.cursor(CursorStyle::ResizeColumn))
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, _ev: &MouseDownEvent, _w, cx| {
+                    if app.state.autonomy_menu_open {
+                        app.state.autonomy_menu_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|app, ev: &MouseMoveEvent, window, cx| {
+                if app.composer_selecting {
+                    if !ev.dragging() {
+                        app.composer_selecting = false;
+                    } else if let Some((anchor, _)) = app.composer_selection {
+                        let head = app.composer_index_for_position(ev.position);
+                        app.composer_selection = Some((anchor, head));
+                    }
+                    cx.notify();
+                    return;
+                }
+                let Some(side) = app.resizing_pane else {
+                    return;
+                };
+                if !ev.dragging() {
+                    app.resizing_pane = None;
+                    cx.notify();
+                    return;
+                }
+                let vp_w = f32::from(window.viewport_size().width);
+                let (cur_left, cur_right) = compute_pane_widths_with_overrides(
+                    vp_w,
+                    app.state.left_pane_open,
+                    app.state.right_pane_open,
+                    app.left_pane_width_override,
+                    app.right_pane_width_override,
+                );
+                let pointer_x = f32::from(ev.position.x);
+                match side {
+                    PaneResizeSide::Left => {
+                        app.left_pane_width_override =
+                            Some(clamp_dragged_left_width(pointer_x, vp_w, cur_right));
+                    }
+                    PaneResizeSide::Right => {
+                        app.right_pane_width_override =
+                            Some(clamp_dragged_right_width(pointer_x, vp_w, cur_left));
+                    }
+                }
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|app, _ev, _w, cx| {
+                    let mut changed = app.resizing_pane.take().is_some();
+                    if app.composer_selecting {
+                        app.composer_selecting = false;
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|app, _ev, _w, cx| {
+                    let mut changed = app.resizing_pane.take().is_some();
+                    if app.composer_selecting {
+                        app.composer_selecting = false;
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                }),
+            )
             .flex()
             .flex_col()
             .size_full()
-            .bg(ThemeTokens::color(tokens.bg_canvas))
+            .bg(ThemeTokens::color(tokens.bg_surface))
             .text_color(ThemeTokens::color(tokens.text_primary))
-            .child(titlebar::render_titlebar(self, &tokens, cx))
-            .when_some(self.state.disconnected.clone(), |el, reason| {
-                let can_reconnect = !self.no_daemon;
-                el.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_3()
-                        .py_1p5()
-                        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                        .border_b_1()
-                        .border_color(ThemeTokens::color(tokens.danger))
-                        .text_xs()
-                        .child(
-                            div()
-                                .text_color(ThemeTokens::color(tokens.danger))
-                                .child(format!("Disconnected: {}", sanitize_single_line(&reason))),
-                        )
-                        .when(can_reconnect, |row| {
-                            row.child(
-                                div()
-                                    .id("reconnect-btn")
-                                    .cursor_pointer()
-                                    .px_2p5()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .bg(ThemeTokens::color(tokens.accent))
-                                    .text_color(ThemeTokens::color(tokens.bg_canvas))
-                                    .child("Reconnect")
-                                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                                        app.reconnect_daemon(cx);
-                                    })),
-                            )
-                        }),
-                )
-            })
-            .when_some(self.state.status_message.clone(), |el, msg| {
-                let is_rejection = msg.starts_with("Rejected:");
-                el.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_3()
-                        .py_1()
-                        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                        .border_b_1()
-                        .border_color(ThemeTokens::color(if is_rejection {
-                            tokens.danger
-                        } else {
-                            tokens.border_hairline
-                        }))
-                        .text_xs()
-                        .child(
-                            div()
-                                .text_color(ThemeTokens::color(if is_rejection {
-                                    tokens.danger
-                                } else {
-                                    tokens.text_secondary
-                                }))
-                                .truncate()
-                                .child(sanitize_single_line(&msg)),
-                        )
-                        .child(
-                            div()
-                                .id("dismiss-status")
-                                .cursor_pointer()
-                                .px_1p5()
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child("×")
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
-                                    app.state.status_message = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
+            .child(titlebar::render_titlebar(
+                self,
+                window,
+                chat_left_offset_px,
+                &tokens,
+                cx,
+            ))
             .child(
                 div()
+                    .id("zeal-body")
+                    .track_focus(&self.focus_handle)
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .flex()
-                    .flex_row()
-                    .when(self.state.left_pane_open && left_w > 0.0, |el| {
-                        el.child(left_pane::render_left_pane(self, left_w, &tokens, cx))
+                    .flex_col()
+                    .when_some(self.state.disconnected.clone(), |el, reason| {
+                        let can_reconnect = !self.no_daemon;
+                        el.child(
+                            div()
+                                .mx_2()
+                                .mb_1p5()
+                                .rounded_lg()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_3()
+                                .py_1p5()
+                                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                                .text_xs()
+                                .child(div().text_color(ThemeTokens::color(tokens.danger)).child(
+                                    format!("Disconnected: {}", sanitize_single_line(&reason)),
+                                ))
+                                .when(can_reconnect, |row| {
+                                    row.child(
+                                        div()
+                                            .id("reconnect-btn")
+                                            .cursor_pointer()
+                                            .px_2p5()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(ThemeTokens::color(tokens.accent))
+                                            .text_color(ThemeTokens::color(tokens.bg_canvas))
+                                            .child("Reconnect")
+                                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                                app.reconnect_daemon(cx);
+                                            })),
+                                    )
+                                }),
+                        )
+                    })
+                    .when_some(self.state.status_message.clone(), |el, msg| {
+                        let is_rejection = msg.starts_with("Rejected:");
+                        el.child(
+                            div()
+                                .mx_2()
+                                .mb_1p5()
+                                .rounded_lg()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_3()
+                                .py_1()
+                                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .text_color(ThemeTokens::color(if is_rejection {
+                                            tokens.danger
+                                        } else {
+                                            tokens.text_secondary
+                                        }))
+                                        .truncate()
+                                        .child(sanitize_single_line(&msg)),
+                                )
+                                .child(
+                                    div()
+                                        .id("dismiss-status")
+                                        .cursor_pointer()
+                                        .px_1p5()
+                                        .flex()
+                                        .items_center()
+                                        .child(lucide_icon(Icon::X, 13.0, tokens.text_muted))
+                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            app.state.status_message = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
                     })
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
                             .min_h_0()
+                            .w_full()
                             .flex()
-                            .flex_col()
-                            .child(body),
-                    )
-                    .when(self.state.right_pane_open && right_w > 0.0, |el| {
-                        el.child(right_pane::render_right_pane(self, right_w, &tokens, cx))
-                    }),
+                            .flex_row()
+                            .when(left_visible && rendered_left_w > 0.0, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(rendered_left_w))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .overflow_hidden()
+                                        .opacity(left_progress.clamp(0.0, 1.0))
+                                        .flex()
+                                        .justify_end()
+                                        .child(left_pane::render_left_pane(
+                                            self,
+                                            full_left_w,
+                                            &tokens,
+                                            cx,
+                                        )),
+                                )
+                            })
+                            .when(self.state.left_pane_open && left_progress >= 0.95, |el| {
+                                el.child(
+                                    div()
+                                        .id("left-pane-resize-handle")
+                                        .group("left-resize")
+                                        .cursor(CursorStyle::ResizeColumn)
+                                        .w(px(6.0))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
+                                                if ev.click_count >= 2 {
+                                                    app.left_pane_width_override = None;
+                                                    app.resizing_pane = None;
+                                                } else {
+                                                    app.resizing_pane = Some(PaneResizeSide::Left);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(2.0))
+                                                .h(px(36.0))
+                                                .rounded_full()
+                                                .bg(ThemeTokens::color(if resizing_left {
+                                                    tokens.accent
+                                                } else {
+                                                    tokens.bg_pill
+                                                }))
+                                                .opacity(if resizing_left { 1.0 } else { 0.0 })
+                                                .group_hover("left-resize", |s| s.opacity(1.0)),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .mb_1p5()
+                                    .when(!left_visible, |el| el.ml_1p5())
+                                    .when(!right_visible, |el| el.mr_1p5())
+                                    .rounded_xl()
+                                    .overflow_hidden()
+                                    .bg(ThemeTokens::color(tokens.bg_canvas))
+                                    .flex()
+                                    .flex_col()
+                                    .child(body),
+                            )
+                            .when(self.state.right_pane_open && right_progress >= 0.95, |el| {
+                                el.child(
+                                    div()
+                                        .id("right-pane-resize-handle")
+                                        .group("right-resize")
+                                        .cursor(CursorStyle::ResizeColumn)
+                                        .w(px(6.0))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
+                                                if ev.click_count >= 2 {
+                                                    app.right_pane_width_override = None;
+                                                    app.resizing_pane = None;
+                                                } else {
+                                                    app.resizing_pane = Some(PaneResizeSide::Right);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(2.0))
+                                                .h(px(36.0))
+                                                .rounded_full()
+                                                .bg(ThemeTokens::color(if resizing_right {
+                                                    tokens.accent
+                                                } else {
+                                                    tokens.bg_pill
+                                                }))
+                                                .opacity(if resizing_right { 1.0 } else { 0.0 })
+                                                .group_hover("right-resize", |s| s.opacity(1.0)),
+                                        ),
+                                )
+                            })
+                            .when(right_visible && rendered_right_w > 0.0, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(rendered_right_w))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .overflow_hidden()
+                                        .opacity(right_progress.clamp(0.0, 1.0))
+                                        .flex()
+                                        .justify_start()
+                                        .child(right_pane::render_right_pane(
+                                            self,
+                                            full_right_w,
+                                            &tokens,
+                                            cx,
+                                        )),
+                                )
+                            }),
+                    ),
+            )
+            .when_some(
+                left_pane::render_thread_menu_overlay(
+                    self,
+                    f32::from(vp.width),
+                    f32::from(vp.height),
+                    &tokens,
+                    cx,
+                ),
+                |el, menu| el.child(menu),
             )
             .when(self.state.palette.is_open(), |el| {
                 el.child(palette_modal::render_palette_modal(self, &tokens, cx))
@@ -1471,8 +2234,20 @@ impl Render for ZealGuiApp {
                 el.child(settings::render_settings_overlay(self, &tokens, cx))
             })
             .when_some(
+                palette_modal::render_new_project_modal(self, &tokens, cx),
+                |el, modal| el.child(modal),
+            )
+            .when_some(
                 palette_modal::render_confirmation_modal(self, &tokens, cx),
                 |el, modal| el.child(modal),
             )
     }
+}
+
+fn clamp_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }

@@ -1,5 +1,6 @@
 //! Keyboard-first Command Palette (`Ctrl/Cmd+K`) state and fuzzy matcher.
 
+use crate::settings_model::SettingsSection;
 use zeal_protocol::{AutonomyMode, SessionSummary};
 
 /// Action dispatched when the user confirms a Command Palette entry.
@@ -19,6 +20,8 @@ pub enum PaletteAction {
     SetAutonomyMode(AutonomyMode),
     CompactSession,
     OpenSettings,
+    OpenSettingsSection(SettingsSection),
+    OpenRawConfig,
     OpenProfile,
     OpenSkillsHub,
     OpenFile(String),
@@ -30,6 +33,9 @@ pub struct PaletteItem {
     pub label: String,
     pub category: String,
     pub shortcut: Option<String>,
+    /// Additional searchable terms (e.g. individual setting names inside a
+    /// Settings section) matched when the query does not hit `label`/`category`.
+    pub keywords: String,
     pub action: PaletteAction,
 }
 
@@ -38,22 +44,28 @@ struct IndexedItem {
     item: PaletteItem,
     label_lower: String,
     category_lower: String,
+    keywords_lower: String,
     label_is_ascii: bool,
     category_is_ascii: bool,
+    keywords_is_ascii: bool,
 }
 
 impl IndexedItem {
     fn new(item: PaletteItem) -> Self {
         let label_lower = item.label.to_lowercase();
         let category_lower = item.category.to_lowercase();
+        let keywords_lower = item.keywords.to_lowercase();
         let label_is_ascii = label_lower.is_ascii();
         let category_is_ascii = category_lower.is_ascii();
+        let keywords_is_ascii = keywords_lower.is_ascii();
         Self {
             item,
             label_lower,
             category_lower,
+            keywords_lower,
             label_is_ascii,
             category_is_ascii,
+            keywords_is_ascii,
         }
     }
 }
@@ -244,12 +256,18 @@ impl QueryToken {
 fn score_item(indexed: &IndexedItem, tokens: &[QueryToken]) -> Option<i64> {
     let mut total_score = 0i64;
     for token in tokens {
-        let label_score = score_field(token, &indexed.label_lower, indexed.label_is_ascii);
-        if let Some(s) = label_score {
+        if let Some(s) = score_field(token, &indexed.label_lower, indexed.label_is_ascii) {
             total_score += s;
-        } else {
-            let s = score_field(token, &indexed.category_lower, indexed.category_is_ascii)?;
+        } else if let Some(s) =
+            score_field(token, &indexed.category_lower, indexed.category_is_ascii)
+        {
             total_score += (s / 2) - 40;
+        } else if !indexed.keywords_lower.is_empty()
+            && let Some(s) = score_field(token, &indexed.keywords_lower, indexed.keywords_is_ascii)
+        {
+            total_score += (s / 2) - 60;
+        } else {
+            return None;
         }
     }
     Some(total_score)
@@ -371,138 +389,178 @@ fn score_subsequence_unicode(needle: &[char], haystack: &str) -> Option<i64> {
     }
 }
 
-fn file_item(path: String) -> PaletteItem {
+fn item(
+    label: impl Into<String>,
+    category: impl Into<String>,
+    shortcut: Option<&str>,
+    keywords: impl Into<String>,
+    action: PaletteAction,
+) -> PaletteItem {
     PaletteItem {
-        label: path.clone(),
-        category: "File".to_string(),
-        shortcut: None,
-        action: PaletteAction::OpenFile(path),
+        label: label.into(),
+        category: category.into(),
+        shortcut: shortcut.map(str::to_string),
+        keywords: keywords.into(),
+        action,
     }
 }
 
-/// Builds the default static Command Palette items plus live sessions and
-/// workspace file entries.
+fn file_item(path: String) -> PaletteItem {
+    item(
+        path.clone(),
+        "File",
+        None,
+        "",
+        PaletteAction::OpenFile(path),
+    )
+}
+
+/// Builds the default static Command Palette items plus all searchable
+/// Settings sections, live sessions, and workspace file entries.
 #[must_use]
 pub fn build_palette_items(sessions: &[SessionSummary], files: &[String]) -> Vec<PaletteItem> {
-    let mut items = Vec::with_capacity(16 + sessions.len() + files.len());
+    let mut items =
+        Vec::with_capacity(17 + SettingsSection::ALL.len() + sessions.len() + files.len());
     items.extend([
-        PaletteItem {
-            label: "New Session".to_string(),
-            category: "Session".to_string(),
-            shortcut: Some("Ctrl+N".to_string()),
-            action: PaletteAction::NewSession,
-        },
-        PaletteItem {
-            label: "Open Side Chat".to_string(),
-            category: "Panel".to_string(),
-            shortcut: None,
-            action: PaletteAction::OpenSideChat,
-        },
-        PaletteItem {
-            label: "Open Diffs & Worktrees".to_string(),
-            category: "Panel".to_string(),
-            shortcut: None,
-            action: PaletteAction::OpenDiffs,
-        },
-        PaletteItem {
-            label: "Open Files".to_string(),
-            category: "Panel".to_string(),
-            shortcut: None,
-            action: PaletteAction::OpenFiles,
-        },
-        PaletteItem {
-            label: "Open Checkpoints".to_string(),
-            category: "Panel".to_string(),
-            shortcut: None,
-            action: PaletteAction::OpenCheckpoints,
-        },
-        PaletteItem {
-            label: "Open Terminal".to_string(),
-            category: "Panel".to_string(),
-            shortcut: None,
-            action: PaletteAction::OpenTerminal,
-        },
-        PaletteItem {
-            label: "Toggle Left Pane".to_string(),
-            category: "View".to_string(),
-            shortcut: None,
-            action: PaletteAction::ToggleLeftPane,
-        },
-        PaletteItem {
-            label: "Toggle Right Pane".to_string(),
-            category: "View".to_string(),
-            shortcut: None,
-            action: PaletteAction::ToggleRightPane,
-        },
-        PaletteItem {
-            label: "Toggle Focus Mode".to_string(),
-            category: "View".to_string(),
-            shortcut: None,
-            action: PaletteAction::ToggleFocusMode,
-        },
-        PaletteItem {
-            label: "Switch Backend / Handoff".to_string(),
-            category: "Session".to_string(),
-            shortcut: None,
-            action: PaletteAction::SwitchBackendHandoff,
-        },
-        PaletteItem {
-            label: "Set Autonomy Mode: Plan".to_string(),
-            category: "Mode".to_string(),
-            shortcut: None,
-            action: PaletteAction::SetAutonomyMode(AutonomyMode::Plan),
-        },
-        PaletteItem {
-            label: "Set Autonomy Mode: Supervised".to_string(),
-            category: "Mode".to_string(),
-            shortcut: None,
-            action: PaletteAction::SetAutonomyMode(AutonomyMode::Supervised),
-        },
-        PaletteItem {
-            label: "Set Autonomy Mode: Auto Workspace".to_string(),
-            category: "Mode".to_string(),
-            shortcut: None,
-            action: PaletteAction::SetAutonomyMode(AutonomyMode::AutoWorkspace),
-        },
-        PaletteItem {
-            label: "Set Autonomy Mode: YOLO".to_string(),
-            category: "Mode".to_string(),
-            shortcut: None,
-            action: PaletteAction::SetAutonomyMode(AutonomyMode::Yolo),
-        },
-        PaletteItem {
-            label: "Compact Session".to_string(),
-            category: "Session".to_string(),
-            shortcut: None,
-            action: PaletteAction::CompactSession,
-        },
-        PaletteItem {
-            label: "Open Settings".to_string(),
-            category: "Settings".to_string(),
-            shortcut: Some("Ctrl+,".to_string()),
-            action: PaletteAction::OpenSettings,
-        },
-        PaletteItem {
-            label: "Open Profile & Activity Heatmap".to_string(),
-            category: "Settings".to_string(),
-            shortcut: None,
-            action: PaletteAction::OpenProfile,
-        },
-        PaletteItem {
-            label: "Open Skills Hub".to_string(),
-            category: "Settings".to_string(),
-            shortcut: None,
-            action: PaletteAction::OpenSkillsHub,
-        },
+        item(
+            "New Session",
+            "Session",
+            Some("Ctrl+N"),
+            "new thread chat conversation",
+            PaletteAction::NewSession,
+        ),
+        item(
+            "Open Side Chat",
+            "Panel",
+            None,
+            "side question right pane",
+            PaletteAction::OpenSideChat,
+        ),
+        item(
+            "Open Diffs & Worktrees",
+            "Panel",
+            None,
+            "review changes diff git hunks",
+            PaletteAction::OpenDiffs,
+        ),
+        item(
+            "Open Files",
+            "Panel",
+            None,
+            "file explorer tree browse",
+            PaletteAction::OpenFiles,
+        ),
+        item(
+            "Open Checkpoints",
+            "Panel",
+            None,
+            "history rewind snapshot restore",
+            PaletteAction::OpenCheckpoints,
+        ),
+        item(
+            "Open Terminal",
+            "Panel",
+            None,
+            "shell pty console command line",
+            PaletteAction::OpenTerminal,
+        ),
+        item(
+            "Toggle Left Pane",
+            "View",
+            None,
+            "sidebar chats threads workspaces",
+            PaletteAction::ToggleLeftPane,
+        ),
+        item(
+            "Toggle Right Pane",
+            "View",
+            None,
+            "panel tools inspector",
+            PaletteAction::ToggleRightPane,
+        ),
+        item(
+            "Toggle Focus Mode",
+            "View",
+            None,
+            "zen hide panes",
+            PaletteAction::ToggleFocusMode,
+        ),
+        item(
+            "Switch Backend / Handoff",
+            "Session",
+            None,
+            "claude codex native provider model",
+            PaletteAction::SwitchBackendHandoff,
+        ),
+        item(
+            "Set Autonomy Mode: Plan",
+            "Mode",
+            None,
+            "workspace trust read-only",
+            PaletteAction::SetAutonomyMode(AutonomyMode::Plan),
+        ),
+        item(
+            "Set Autonomy Mode: Supervised",
+            "Mode",
+            None,
+            "workspace trust ask approval",
+            PaletteAction::SetAutonomyMode(AutonomyMode::Supervised),
+        ),
+        item(
+            "Set Autonomy Mode: Auto Workspace",
+            "Mode",
+            None,
+            "workspace trust automatic",
+            PaletteAction::SetAutonomyMode(AutonomyMode::AutoWorkspace),
+        ),
+        item(
+            "Set Autonomy Mode: YOLO",
+            "Mode",
+            None,
+            "workspace trust unrestricted",
+            PaletteAction::SetAutonomyMode(AutonomyMode::Yolo),
+        ),
+        item(
+            "Compact Session",
+            "Session",
+            None,
+            "summarize context window tokens",
+            PaletteAction::CompactSession,
+        ),
+        item(
+            "Open Settings",
+            "Settings",
+            Some("Ctrl+,"),
+            "preferences configuration options",
+            PaletteAction::OpenSettings,
+        ),
     ]);
 
+    for section in SettingsSection::ALL {
+        items.push(item(
+            section.label(),
+            "Settings",
+            None,
+            section.keywords(),
+            PaletteAction::OpenSettingsSection(section),
+        ));
+    }
+    items.push(item(
+        "Raw config.toml",
+        "Settings",
+        None,
+        "raw config toml editor configuration file",
+        PaletteAction::OpenRawConfig,
+    ));
+
     for session in sessions {
-        items.push(PaletteItem {
-            label: session.title.clone(),
-            category: "Session".to_string(),
-            shortcut: None,
-            action: PaletteAction::SwitchSession(session.session_id.clone()),
-        });
+        items.push(item(
+            session.title.clone(),
+            "Session",
+            None,
+            session.workspace_root.clone(),
+            PaletteAction::SwitchSession(session.session_id.clone()),
+        ));
     }
 
     items.extend(files.iter().cloned().map(file_item));
@@ -517,36 +575,29 @@ mod tests {
 
     fn sample_items() -> Vec<PaletteItem> {
         vec![
-            PaletteItem {
-                label: "New Session".to_string(),
-                category: "Session".to_string(),
-                shortcut: Some("Ctrl+N".to_string()),
-                action: PaletteAction::NewSession,
-            },
-            PaletteItem {
-                label: "Open Side Chat".to_string(),
-                category: "Panel".to_string(),
-                shortcut: None,
-                action: PaletteAction::OpenSideChat,
-            },
-            PaletteItem {
-                label: "Open Diffs".to_string(),
-                category: "Panel".to_string(),
-                shortcut: None,
-                action: PaletteAction::OpenDiffs,
-            },
-            PaletteItem {
-                label: "Toggle Focus Mode".to_string(),
-                category: "View".to_string(),
-                shortcut: None,
-                action: PaletteAction::ToggleFocusMode,
-            },
-            PaletteItem {
-                label: "crates/zeal-gui/src/state.rs".to_string(),
-                category: "File".to_string(),
-                shortcut: None,
-                action: PaletteAction::OpenFile("crates/zeal-gui/src/state.rs".to_string()),
-            },
+            item(
+                "New Session",
+                "Session",
+                Some("Ctrl+N"),
+                "",
+                PaletteAction::NewSession,
+            ),
+            item(
+                "Open Side Chat",
+                "Panel",
+                None,
+                "",
+                PaletteAction::OpenSideChat,
+            ),
+            item("Open Diffs", "Panel", None, "", PaletteAction::OpenDiffs),
+            item(
+                "Toggle Focus Mode",
+                "View",
+                None,
+                "",
+                PaletteAction::ToggleFocusMode,
+            ),
+            file_item("crates/zeal-gui/src/state.rs".to_string()),
         ]
     }
 
@@ -599,24 +650,21 @@ mod tests {
     fn palette_matches_case_insensitively_and_handles_non_ascii_text() {
         let mut palette = CommandPaletteState::new();
         palette.open(vec![
-            PaletteItem {
-                label: "docs/Café_Über_Notes.md".to_string(),
-                category: "File".to_string(),
-                shortcut: None,
-                action: PaletteAction::OpenFile("docs/Café_Über_Notes.md".to_string()),
-            },
-            PaletteItem {
-                label: "日本語セッション".to_string(),
-                category: "Session".to_string(),
-                shortcut: None,
-                action: PaletteAction::SwitchSession("jp-1".to_string()),
-            },
-            PaletteItem {
-                label: "Привет Мир".to_string(),
-                category: "Session".to_string(),
-                shortcut: None,
-                action: PaletteAction::SwitchSession("ru-1".to_string()),
-            },
+            file_item("docs/Café_Über_Notes.md".to_string()),
+            item(
+                "日本語セッション",
+                "Session",
+                None,
+                "",
+                PaletteAction::SwitchSession("jp-1".to_string()),
+            ),
+            item(
+                "Привет Мир",
+                "Session",
+                None,
+                "",
+                PaletteAction::SwitchSession("ru-1".to_string()),
+            ),
         ]);
 
         palette.set_query("CAFÉ üb".to_string());
@@ -689,23 +737,13 @@ mod tests {
     fn palette_handles_20000_items_quickly() {
         let mut items = Vec::with_capacity(20_000);
         for i in 0..19_999 {
-            items.push(PaletteItem {
-                label: format!("crates/module_{}/src/component_{}.rs", i / 100, i),
-                category: "File".to_string(),
-                shortcut: None,
-                action: PaletteAction::OpenFile(format!(
-                    "crates/module_{}/src/component_{}.rs",
-                    i / 100,
-                    i
-                )),
-            });
+            items.push(file_item(format!(
+                "crates/module_{}/src/component_{}.rs",
+                i / 100,
+                i
+            )));
         }
-        items.push(PaletteItem {
-            label: "crates/zeal-gui/src/palette.rs".to_string(),
-            category: "File".to_string(),
-            shortcut: None,
-            action: PaletteAction::OpenFile("crates/zeal-gui/src/palette.rs".to_string()),
-        });
+        items.push(file_item("crates/zeal-gui/src/palette.rs".to_string()));
 
         let mut palette = CommandPaletteState::new();
         palette.open(items);
@@ -721,6 +759,44 @@ mod tests {
             elapsed.as_millis() < 500,
             "filtering 20,000 items took {}ms",
             elapsed.as_millis()
+        );
+    }
+
+    #[test]
+    fn palette_searches_all_settings_sections_and_inner_keywords() {
+        let mut palette = CommandPaletteState::new();
+        palette.open(build_palette_items(&[], &[]));
+
+        // Direct Settings section name match
+        palette.set_query("appearance".to_string());
+        assert_eq!(
+            palette.filtered_items().first().map(|i| &i.action),
+            Some(&PaletteAction::OpenSettingsSection(
+                SettingsSection::Appearance
+            ))
+        );
+
+        // Inner setting keyword match ("frosted" -> Appearance)
+        palette.set_query("frosted".to_string());
+        assert_eq!(
+            palette.filtered_items().first().map(|i| &i.action),
+            Some(&PaletteAction::OpenSettingsSection(
+                SettingsSection::Appearance
+            ))
+        );
+
+        // Inner setting keyword match ("keychain" -> Models & Keys)
+        palette.set_query("keychain".to_string());
+        assert_eq!(
+            palette.filtered_items().first().map(|i| &i.action),
+            Some(&PaletteAction::OpenSettingsSection(SettingsSection::Models))
+        );
+
+        // Raw config.toml editor match
+        palette.set_query("config.toml".to_string());
+        assert_eq!(
+            palette.filtered_items().first().map(|i| &i.action),
+            Some(&PaletteAction::OpenRawConfig)
         );
     }
 }

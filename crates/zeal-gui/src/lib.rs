@@ -1,7 +1,9 @@
 //! Native GPUI desktop thin client for Zeal.
 
 pub mod actions;
+pub mod anim;
 pub mod bridge;
+pub mod icons;
 pub mod markdown;
 pub mod palette;
 pub mod right_pane;
@@ -18,7 +20,8 @@ pub use theme::{GuiAppearance, SurfaceStyle, ThemeMode, ThemePreference, ThemeTo
 pub use zeal_protocol::PROTOCOL_VERSION;
 
 use gpui::{
-    App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px,
+    size,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -84,32 +87,35 @@ pub fn run_gui(opts: GuiLaunchOptions) -> Result<(), GuiError> {
     let opts = Arc::new(opts);
     let opts_cb = Arc::clone(&opts);
 
-    Application::new().run(move |cx: &mut App| {
-        let Some(bridge) = bridge_slot.take() else {
-            return;
-        };
-        let bounds = Bounds::centered(None, size(px(1080.0), px(760.0)), cx);
-        let result = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_background: ThemeTokens::window_background(opts_cb.surface_style),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Zeal".into()),
+    Application::new()
+        .with_assets(icons::LucideAssets)
+        .run(move |cx: &mut App| {
+            let Some(bridge) = bridge_slot.take() else {
+                return;
+            };
+            let bounds = Bounds::centered(None, size(px(1080.0), px(760.0)), cx);
+            let result = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_background: ThemeTokens::window_background(opts_cb.surface_style),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Zeal".into()),
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(px(12.0), px(12.0))),
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            },
-            |window, cx| cx.new(|cx| views::ZealGuiApp::new(bridge, &opts_cb, window, cx)),
-        );
-        if let Err(err) = result {
-            if let Ok(mut guard) = open_err_cb.lock() {
-                *guard = Some(GuiError::Window(err.to_string()));
+                },
+                |window, cx| cx.new(|cx| views::ZealGuiApp::new(bridge, &opts_cb, window, cx)),
+            );
+            if let Err(err) = result {
+                if let Ok(mut guard) = open_err_cb.lock() {
+                    *guard = Some(GuiError::Window(err.to_string()));
+                }
+                cx.quit();
+                return;
             }
-            cx.quit();
-            return;
-        }
-        cx.activate(true);
-    });
+            cx.activate(true);
+        });
 
     if let Ok(mut guard) = open_err.lock()
         && let Some(err) = guard.take()

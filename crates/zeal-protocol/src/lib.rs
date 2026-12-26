@@ -133,6 +133,12 @@ pub struct SessionSummary {
     pub model: Option<String>,
     #[serde(default)]
     pub acp_agent: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub last_message_at: i64,
     pub created_at: i64,
 }
 
@@ -798,6 +804,21 @@ pub enum ClientCommand {
         acp_agent: Option<String>,
     },
     ListSessions,
+    RenameSession {
+        session_id: String,
+        title: String,
+    },
+    PinSession {
+        session_id: String,
+        pinned: bool,
+    },
+    ArchiveSession {
+        session_id: String,
+        archived: bool,
+    },
+    DeleteSession {
+        session_id: String,
+    },
     SubscribeSession {
         session_id: String,
         last_seen_seq: u64,
@@ -1152,6 +1173,10 @@ impl ClientCommand {
                 | Self::CancelTask { .. }
                 | Self::RequestCrossReview { .. }
                 | Self::AddressReviewFindings { .. }
+                | Self::RenameSession { .. }
+                | Self::PinSession { .. }
+                | Self::ArchiveSession { .. }
+                | Self::DeleteSession { .. }
                 | Self::StartTerminal { .. }
                 | Self::RunTerminalInput { .. }
                 | Self::ResizeTerminal { .. }

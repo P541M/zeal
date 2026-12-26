@@ -15,14 +15,20 @@ use zeal_protocol::{
 /// Longest time that the daemon reports usage for.
 const MAX_USAGE_DAYS: u32 = 3650;
 
-/// Minimum number of week columns rendered in the Profile activity heatmap.
-pub const MIN_HEATMAP_WEEKS: usize = 13;
+/// Minimum number of week columns rendered in the Profile activity heatmap (~180 days).
+pub const MIN_HEATMAP_WEEKS: usize = 26;
 
 /// Weekday row labels ordered Monday through Sunday.
 pub const WEEKDAY_LABELS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 /// Supported Profile / Usage lookback windows (`0` means all time).
-pub const PROFILE_RANGES: [(u32, &str); 4] = [(7, "7d"), (30, "30d"), (90, "90d"), (0, "All")];
+pub const PROFILE_RANGES: [(u32, &str); 5] = [
+    (7, "7d"),
+    (30, "30d"),
+    (90, "90d"),
+    (180, "180d"),
+    (0, "All"),
+];
 
 /// Maximum accepted size of a single `SKILL.md` file (matches `zeal-core`).
 const MAX_SKILL_BYTES: usize = 64 * 1024;
@@ -94,6 +100,51 @@ impl SettingsSection {
             Self::DataStorage => "Data & Storage",
         }
     }
+
+    /// Additional searchable setting keywords inside this section.
+    #[must_use]
+    pub const fn keywords(self) -> &'static str {
+        match self {
+            Self::Profile => "profile activity heatmap tokens sessions chats streak stats",
+            Self::General => {
+                "general default backend autonomy workspace checkout worktree logging daemon"
+            }
+            Self::Appearance => {
+                "appearance theme mode dark light system window surface solid frosted glass accent color font size monospace density compact comfortable reduced motion"
+            }
+            Self::Notifications => "notifications alerts sound desktop toast",
+            Self::Models => {
+                "models api keys keychain anthropic openai gemini claude codex provider default model"
+            }
+            Self::Agents => "agents subagents acp parallel concurrency",
+            Self::SkillsHub => "skills hub skill.md custom prompt new skill",
+            Self::Plugins => "plugins extensions marketplace",
+            Self::McpServers => "mcp model context protocol servers stdio http restart",
+            Self::Permissions => "permissions sandbox workspace trust audit log policy allow deny",
+            Self::Hooks => "hooks pre post tool lifecycle",
+            Self::ContextMemory => "context memory compaction pin memories",
+            Self::BrowserPreview => "browser preview web automation",
+            Self::Usage => "usage export csv json cost tokens analytics spend",
+            Self::Keybindings => "keybindings shortcuts hotkeys keyboard",
+            Self::DataStorage => "data storage disk cleanup orphan worktrees database sqlite",
+        }
+    }
+
+    /// Returns `true` if every whitespace-separated token in `query` matches
+    /// either this section's display label or its searchable setting keywords.
+    #[must_use]
+    pub fn matches_query(self, query: &str) -> bool {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let label_lower = self.label().to_lowercase();
+        let kw_lower = self.keywords();
+        trimmed.split_whitespace().all(|tok| {
+            let tok = tok.to_lowercase();
+            label_lower.contains(&tok) || kw_lower.contains(&tok)
+        })
+    }
 }
 
 /// Active text field focus inside the Settings overlay.
@@ -101,6 +152,7 @@ impl SettingsSection {
 pub enum SettingsFocus {
     #[default]
     None,
+    SectionSearch,
     RawToml,
     ApiKey(LlmProviderKind),
     SkillEditor,
@@ -1115,6 +1167,8 @@ pub struct SettingsViewState {
     pub open: bool,
     pub section: SettingsSection,
     pub focus: SettingsFocus,
+    /// Live filter query in the Settings navigation rail search box.
+    pub section_search: String,
     /// Cursor of the multi-line editor with the focus.
     pub cursor: TextCursor,
 
@@ -1210,8 +1264,9 @@ impl Default for SettingsViewState {
             open: false,
             section: SettingsSection::Profile,
             focus: SettingsFocus::None,
+            section_search: String::new(),
             cursor: TextCursor::default(),
-            profile_days: 90,
+            profile_days: 180,
             profile_stats: None,
             selected_day: None,
             profile_show_by_model: false,

@@ -4,6 +4,8 @@
 //! Data & Storage cleanup, and comment-preserving raw `config.toml` editor.
 
 use crate::actions::{PendingConfirmation, sanitize_single_line, sanitize_untrusted_text};
+use crate::anim::{ease_out_cubic, popup_duration};
+use crate::icons::{Icon, lucide_icon};
 use crate::settings_model::{
     PROFILE_RANGES, SettingsFocus, SettingsSection, api_key_source_label, can_edit_skill,
     editor_lines, export_usage_csv, export_usage_json, format_bytes, format_compact_number,
@@ -11,9 +13,10 @@ use crate::settings_model::{
 };
 use crate::shortcuts::ShortcutAction;
 use crate::theme::{SurfaceStyle, ThemePreference, ThemeTokens, UiDensity, parse_hex_rgb};
-use crate::views::{MONO_FONT, ZealGuiApp, profile};
+use crate::views::{MONO_FONT, ZealGuiApp, caret_bar, profile};
 use gpui::{
-    ClipboardItem, Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px,
+    Animation, AnimationExt, ClipboardItem, Context, FontWeight, IntoElement, ParentElement,
+    Styled, div, prelude::*, px,
 };
 use zeal_protocol::{
     ApiKeySource, AutonomyMode, ClientCommand, ExtensionScope, LlmProviderKind, McpServerState,
@@ -21,14 +24,35 @@ use zeal_protocol::{
     SkillState,
 };
 
-const ACCENT_PRESETS: [(&str, &str); 6] = [
-    ("Default", ""),
-    ("Teal", "#4cc09d"),
-    ("Blue", "#4c8bf5"),
-    ("Amber", "#e0a243"),
-    ("Coral", "#e86a60"),
-    ("Violet", "#9b72f2"),
+const ACCENT_PRESETS: [(&str, &str, u32); 6] = [
+    ("Default", "", 0xFFB380FF),
+    ("Teal", "#4cc09d", 0x4CC09DFF),
+    ("Blue", "#4c8bf5", 0x4C8BF5FF),
+    ("Amber", "#e0a243", 0xE0A243FF),
+    ("Coral", "#e86a60", 0xE86A60FF),
+    ("Violet", "#9b72f2", 0x9B72F2FF),
 ];
+
+fn section_icon(section: SettingsSection) -> Icon {
+    match section {
+        SettingsSection::Profile => Icon::Activity,
+        SettingsSection::General => Icon::SlidersHorizontal,
+        SettingsSection::Appearance => Icon::Palette,
+        SettingsSection::Notifications => Icon::Bell,
+        SettingsSection::Models => Icon::KeyRound,
+        SettingsSection::Agents => Icon::Bot,
+        SettingsSection::SkillsHub => Icon::Sparkles,
+        SettingsSection::Plugins => Icon::Puzzle,
+        SettingsSection::McpServers => Icon::Plug,
+        SettingsSection::Permissions => Icon::ShieldCheck,
+        SettingsSection::Hooks => Icon::Webhook,
+        SettingsSection::ContextMemory => Icon::Brain,
+        SettingsSection::BrowserPreview => Icon::Globe,
+        SettingsSection::Usage => Icon::ChartColumn,
+        SettingsSection::Keybindings => Icon::Keyboard,
+        SettingsSection::DataStorage => Icon::HardDrive,
+    }
+}
 
 pub(crate) fn render_settings_overlay(
     app: &ZealGuiApp,
@@ -38,46 +62,188 @@ pub(crate) fn render_settings_overlay(
     let settings = &app.state.settings;
     let compact = app.state.appearance.density.is_compact();
 
-    let mut rail = div()
-        .id("settings-nav-rail")
-        .w(px(192.0))
-        .h_full()
-        .overflow_y_scroll()
-        .border_r_1()
+    let search_query = &settings.section_search;
+    let search_focused = settings.focus == SettingsFocus::SectionSearch;
+    let search_trimmed = search_query.trim();
+    let matching_sections: Vec<SettingsSection> = SettingsSection::ALL
+        .into_iter()
+        .filter(|section| section.matches_query(search_query))
+        .collect();
+    let show_raw_match = !search_trimmed.is_empty()
+        && ("raw config.toml toml editor configuration".contains(&search_trimmed.to_lowercase())
+            || search_trimmed
+                .split_whitespace()
+                .all(|t| "raw config.toml editor configuration".contains(&t.to_lowercase())));
+
+    let search_box = div()
+        .id("settings-section-search")
+        .cursor_text()
+        .mx_2p5()
+        .mb_1p5()
+        .px_2p5()
+        .py_1p5()
+        .rounded_xl()
+        .border_1()
         .border_color(ThemeTokens::color(tokens.border_hairline))
-        .bg(ThemeTokens::color(tokens.bg_surface))
-        .p_2()
+        .bg(ThemeTokens::color(tokens.bg_canvas))
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .text_xs()
+        .text_color(ThemeTokens::color(if search_query.is_empty() {
+            tokens.text_muted
+        } else {
+            tokens.text_primary
+        }))
+        .child(lucide_icon(Icon::Search, 13.0, tokens.text_muted))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .when(search_focused && search_query.is_empty(), |row| {
+                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(if search_query.is_empty() {
+                            "Search settings…".to_string()
+                        } else {
+                            sanitize_single_line(search_query)
+                        }),
+                )
+                .when(search_focused && !search_query.is_empty(), |row| {
+                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                }),
+        )
+        .when(!search_query.is_empty(), |row| {
+            row.child(
+                div()
+                    .id("settings-search-clear")
+                    .cursor_pointer()
+                    .p_0p5()
+                    .rounded_full()
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        cx.stop_propagation();
+                        app.state.settings.section_search.clear();
+                        cx.notify();
+                    })),
+            )
+        })
+        .on_click(cx.listener(|app, _ev, _w, cx| {
+            app.state.settings.focus = SettingsFocus::SectionSearch;
+            cx.notify();
+        }));
+
+    let mut rail_list = div()
+        .id("settings-nav-rail")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .px_2p5()
+        .pb_2()
         .flex()
         .flex_col()
         .gap_0p5();
 
-    for (idx, section) in SettingsSection::ALL.iter().copied().enumerate() {
+    for (idx, section) in matching_sections.iter().copied().enumerate() {
         let selected = !settings.raw_editor_open && settings.section == section;
-        rail = rail.child(
+        let icon_color = if selected {
+            tokens.accent
+        } else {
+            tokens.text_muted
+        };
+        rail_list = rail_list.child(
             div()
                 .id(("settings-nav", idx))
                 .cursor_pointer()
                 .px_2p5()
-                .py(px(if compact { 4.0 } else { 6.0 }))
-                .rounded_md()
+                .py(px(if compact { 5.0 } else { 7.0 }))
+                .rounded_xl()
+                .flex()
+                .items_center()
+                .gap_2p5()
                 .text_xs()
-                .bg(ThemeTokens::color(if selected {
-                    tokens.accent_soft
-                } else {
-                    tokens.bg_surface
-                }))
+                .when(selected, |el| el.bg(ThemeTokens::color(tokens.accent_soft)))
                 .text_color(ThemeTokens::color(if selected {
                     tokens.text_primary
                 } else {
                     tokens.text_secondary
                 }))
                 .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
-                .child(section.label())
+                .child(lucide_icon(section_icon(section), 14.0, icon_color))
+                .child(div().min_w_0().truncate().child(section.label()))
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                     app.select_settings_section(section, cx);
                 })),
         );
     }
+
+    if show_raw_match {
+        let selected = settings.raw_editor_open;
+        rail_list = rail_list.child(
+            div()
+                .id("settings-nav-raw-match")
+                .cursor_pointer()
+                .px_2p5()
+                .py(px(if compact { 5.0 } else { 7.0 }))
+                .rounded_xl()
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .text_xs()
+                .when(selected, |el| el.bg(ThemeTokens::color(tokens.accent_soft)))
+                .text_color(ThemeTokens::color(if selected {
+                    tokens.text_primary
+                } else {
+                    tokens.text_secondary
+                }))
+                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                .child(lucide_icon(
+                    Icon::FileText,
+                    14.0,
+                    if selected {
+                        tokens.accent
+                    } else {
+                        tokens.text_muted
+                    },
+                ))
+                .child(div().min_w_0().truncate().child("Raw config.toml"))
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    app.state.settings.open_raw_editor();
+                    cx.notify();
+                })),
+        );
+    }
+
+    if matching_sections.is_empty() && !show_raw_match {
+        rail_list = rail_list.child(
+            div()
+                .px_2p5()
+                .py_3()
+                .text_xs()
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child("No matching settings"),
+        );
+    }
+
+    let rail = div()
+        .w(px(210.0))
+        .min_h_0()
+        .mb_2p5()
+        .pt_1()
+        .flex()
+        .flex_col()
+        .child(search_box)
+        .child(rail_list);
 
     let body_content = if settings.raw_editor_open {
         render_raw_toml_editor(app, tokens, cx).into_any_element()
@@ -125,6 +291,8 @@ pub(crate) fn render_settings_overlay(
         || settings.saving_api_key
         || settings.cleaning_worktrees;
 
+    let dur = popup_duration(app.state.appearance.reduced_motion);
+
     div()
         .id("settings-backdrop")
         .occlude()
@@ -144,13 +312,14 @@ pub(crate) fn render_settings_overlay(
             div()
                 .id("settings-modal")
                 .w_full()
-                .max_w(px(980.0))
+                .max_w(px(1060.0))
                 .h_full()
-                .max_h(px(680.0))
-                .rounded_xl()
+                .max_h(px(720.0))
+                .rounded_2xl()
                 .border_1()
                 .border_color(ThemeTokens::color(tokens.border_hairline))
-                .bg(ThemeTokens::color(tokens.bg_canvas))
+                .bg(ThemeTokens::color(tokens.bg_surface))
+                .shadow_lg()
                 .overflow_hidden()
                 .flex()
                 .flex_col()
@@ -163,16 +332,13 @@ pub(crate) fn render_settings_overlay(
                         .flex()
                         .items_center()
                         .justify_between()
-                        .px_4()
-                        .py_2p5()
-                        .border_b_1()
-                        .border_color(ThemeTokens::color(tokens.border_hairline))
-                        .bg(ThemeTokens::color(tokens.bg_surface))
+                        .px_5()
+                        .py_3()
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_2()
+                                .gap_1p5()
                                 .child(
                                     div()
                                         .text_sm()
@@ -184,6 +350,12 @@ pub(crate) fn render_settings_overlay(
                                     div()
                                         .text_xs()
                                         .text_color(ThemeTokens::color(tokens.text_muted))
+                                        .child("/"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .child(if settings.raw_editor_open {
                                             "Raw config.toml"
                                         } else {
@@ -193,13 +365,14 @@ pub(crate) fn render_settings_overlay(
                                 .when(any_saving, |row| {
                                     row.child(
                                         div()
-                                            .px_1p5()
+                                            .ml_1()
+                                            .px_2()
                                             .py_0p5()
-                                            .rounded_sm()
+                                            .rounded_full()
                                             .bg(ThemeTokens::color(tokens.accent_soft))
                                             .text_xs()
                                             .text_color(ThemeTokens::color(tokens.accent))
-                                            .child("Working…"),
+                                            .child("Saving…"),
                                     )
                                 }),
                         )
@@ -207,25 +380,44 @@ pub(crate) fn render_settings_overlay(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_2()
                                 .child(
                                     div()
                                         .id("toggle-raw-toml-btn")
                                         .cursor_pointer()
                                         .px_2p5()
                                         .py_1()
-                                        .rounded_md()
+                                        .rounded_xl()
                                         .bg(ThemeTokens::color(if settings.raw_editor_open {
                                             tokens.accent_soft
                                         } else {
-                                            tokens.bg_pill
+                                            tokens.bg_surface_elevated
                                         }))
+                                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
                                         .text_xs()
-                                        .text_color(ThemeTokens::color(tokens.text_primary))
+                                        .text_color(ThemeTokens::color(
+                                            if settings.raw_editor_open {
+                                                tokens.accent
+                                            } else {
+                                                tokens.text_secondary
+                                            },
+                                        ))
+                                        .child(lucide_icon(
+                                            Icon::FileText,
+                                            13.0,
+                                            if settings.raw_editor_open {
+                                                tokens.accent
+                                            } else {
+                                                tokens.text_muted
+                                            },
+                                        ))
                                         .child(if settings.raw_editor_open {
                                             "Back to Controls"
                                         } else {
-                                            "Raw config.toml"
+                                            "config.toml"
                                         })
                                         .on_click(cx.listener(|app, _ev, _w, cx| {
                                             if app.state.settings.raw_editor_open {
@@ -241,13 +433,15 @@ pub(crate) fn render_settings_overlay(
                                     div()
                                         .id("close-settings-btn")
                                         .cursor_pointer()
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded_md()
-                                        .bg(ThemeTokens::color(tokens.bg_pill))
-                                        .text_xs()
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child("Esc · Close")
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .rounded_full()
+                                        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(lucide_icon(Icon::X, 14.0, tokens.text_secondary))
                                         .on_click(cx.listener(|app, _ev, _w, cx| {
                                             app.request_close_settings(cx);
                                         })),
@@ -259,11 +453,12 @@ pub(crate) fn render_settings_overlay(
                     let keys = sanitize_single_line(&settings.restart_required.join(", "));
                     el.child(
                         div()
-                            .px_4()
+                            .mx_3()
+                            .mb_1p5()
+                            .rounded_lg()
+                            .px_3()
                             .py_1p5()
                             .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.warning))
                             .text_xs()
                             .text_color(ThemeTokens::color(tokens.warning))
                             .child(format!("Takes effect after restarting Zeal: {keys}")),
@@ -272,11 +467,12 @@ pub(crate) fn render_settings_overlay(
                 .when_some(settings.config_problem.as_deref(), |el, problem| {
                     el.child(
                         div()
-                            .px_4()
+                            .mx_3()
+                            .mb_1p5()
+                            .rounded_lg()
+                            .px_3()
                             .py_1p5()
                             .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.danger))
                             .text_xs()
                             .text_color(ThemeTokens::color(tokens.danger))
                             .child(format!("config.toml: {}", sanitize_single_line(problem))),
@@ -287,18 +483,15 @@ pub(crate) fn render_settings_overlay(
                     let is_err = settings.feedback_is_error;
                     el.child(
                         div()
+                            .mx_3()
+                            .mb_1p5()
+                            .rounded_lg()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .px_4()
+                            .px_3()
                             .py_1p5()
                             .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(if is_err {
-                                tokens.danger
-                            } else {
-                                tokens.border_hairline
-                            }))
                             .text_xs()
                             .child(
                                 div()
@@ -316,8 +509,9 @@ pub(crate) fn render_settings_overlay(
                                     .id("dismiss-settings-feedback")
                                     .cursor_pointer()
                                     .px_1p5()
-                                    .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child("×")
+                                    .flex()
+                                    .items_center()
+                                    .child(lucide_icon(Icon::X, 13.0, tokens.text_muted))
                                     .on_click(cx.listener(|app, _ev, _w, cx| {
                                         app.state.settings.feedback_message = None;
                                         app.state.settings.feedback_is_error = false;
@@ -341,11 +535,25 @@ pub(crate) fn render_settings_overlay(
                                 .flex_1()
                                 .min_w_0()
                                 .min_h_0()
+                                .mr_2p5()
+                                .mb_2p5()
+                                .rounded_2xl()
+                                .bg(ThemeTokens::color(tokens.bg_canvas))
                                 .overflow_y_scroll()
-                                .p_4()
+                                .p_6()
                                 .child(body_content),
                         ),
+                )
+                .with_animation(
+                    "settings-modal-enter",
+                    Animation::new(dur).with_easing(ease_out_cubic),
+                    |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 12.0)),
                 ),
+        )
+        .with_animation(
+            "settings-backdrop-enter",
+            Animation::new(dur).with_easing(ease_out_cubic),
+            |el, delta| el.opacity(delta),
         )
 }
 
@@ -354,10 +562,10 @@ fn section_heading(title: &str, subtitle: &str, tokens: &ThemeTokens) -> impl In
         .flex()
         .flex_col()
         .gap_0p5()
-        .pb_1()
+        .pb_2()
         .child(
             div()
-                .text_base()
+                .text_lg()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(ThemeTokens::color(tokens.text_primary))
                 .child(title.to_string()),
@@ -372,14 +580,68 @@ fn section_heading(title: &str, subtitle: &str, tokens: &ThemeTokens) -> impl In
 
 fn setting_card(tokens: &ThemeTokens) -> gpui::Div {
     div()
-        .p_3()
-        .rounded_lg()
-        .border_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .w_full()
+        .p_4()
+        .rounded_2xl()
         .bg(ThemeTokens::color(tokens.bg_surface))
         .flex()
         .flex_col()
-        .gap_2()
+        .gap_3()
+}
+
+fn segmented_group(tokens: &ThemeTokens) -> gpui::Div {
+    div()
+        .p_0p5()
+        .rounded_xl()
+        .bg(ThemeTokens::color(tokens.bg_canvas))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_0p5()
+}
+
+fn segment_pill(
+    id: (&'static str, usize),
+    label: &str,
+    active: bool,
+    tokens: &ThemeTokens,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px_2p5()
+        .py_1()
+        .rounded_lg()
+        .text_xs()
+        .when(active, |el| el.bg(ThemeTokens::color(tokens.accent)))
+        .when(!active, |el| {
+            el.hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+        })
+        .text_color(ThemeTokens::color(if active {
+            tokens.bg_canvas
+        } else {
+            tokens.text_secondary
+        }))
+        .child(label.to_string())
+}
+
+fn icon_pill(
+    id: (&'static str, usize),
+    icon: Icon,
+    tokens: &ThemeTokens,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .w(px(28.0))
+        .h(px(28.0))
+        .rounded_lg()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(ThemeTokens::color(tokens.bg_canvas))
+        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+        .child(lucide_icon(icon, 13.0, tokens.text_secondary))
 }
 
 fn option_pill(
@@ -393,13 +655,16 @@ fn option_pill(
         .cursor_pointer()
         .px_2p5()
         .py_1()
-        .rounded_md()
+        .rounded_lg()
         .text_xs()
         .bg(ThemeTokens::color(if active {
             tokens.accent
         } else {
-            tokens.bg_pill
+            tokens.bg_canvas
         }))
+        .when(!active, |el| {
+            el.hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+        })
         .text_color(ThemeTokens::color(if active {
             tokens.bg_canvas
         } else {
@@ -415,12 +680,12 @@ fn render_general_section(
 ) -> impl IntoElement {
     let cfg = &app.state.settings.parsed_config;
     let levels = ["error", "warn", "info", "debug", "trace"];
-    let mut level_row = div().flex().flex_wrap().gap_1();
+    let mut level_row = segmented_group(tokens);
     for (idx, level) in levels.iter().enumerate() {
         let active = cfg.logging.level.eq_ignore_ascii_case(level);
         let lit = format!("\"{level}\"");
         level_row = level_row.child(
-            option_pill(("log-level", idx), level, active, tokens).on_click(cx.listener(
+            segment_pill(("log-level", idx), level, active, tokens).on_click(cx.listener(
                 move |app, _ev, _w, cx| {
                     app.set_config_value("logging", "level", &lit, cx);
                 },
@@ -434,11 +699,11 @@ fn render_general_section(
         ("15m (900s)", Some(900)),
         ("30m (1800s)", Some(1800)),
     ];
-    let mut idle_row = div().flex().flex_wrap().gap_1();
+    let mut idle_row = segmented_group(tokens);
     for (idx, (label, secs)) in idle_presets.iter().copied().enumerate() {
         let active = cfg.daemon.idle_shutdown_secs == secs;
         idle_row = idle_row.child(
-            option_pill(("daemon-idle", idx), label, active, tokens).on_click(cx.listener(
+            segment_pill(("daemon-idle", idx), label, active, tokens).on_click(cx.listener(
                 move |app, _ev, _w, cx| match secs {
                     Some(v) => {
                         app.set_config_value("daemon", "idle_shutdown_secs", &v.to_string(), cx)
@@ -527,7 +792,7 @@ fn render_general_section(
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .child(option_pill(("cp-mb", 0), "−", false, tokens).on_click(
+                                .child(icon_pill(("cp-mb", 0), Icon::Minus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(cp_mb, -1, 1..=u64::MAX) else {
                                             return;
@@ -540,7 +805,7 @@ fn render_general_section(
                                         );
                                     }),
                                 ))
-                                .child(option_pill(("cp-mb", 1), "+", false, tokens).on_click(
+                                .child(icon_pill(("cp-mb", 1), Icon::Plus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(cp_mb, 1, 0..=100) else {
                                             return;
@@ -570,7 +835,7 @@ fn render_appearance_section(
     let accent_focused = app.state.settings.focus == SettingsFocus::AccentHex;
     let accent_valid = accent_input.trim().is_empty() || parse_hex_rgb(accent_input).is_some();
 
-    let mut theme_row = div().flex().gap_1();
+    let mut theme_row = segmented_group(tokens);
     for (idx, (label, val, is_active)) in [
         ("Dark", "dark", pref == ThemePreference::Dark),
         ("Light", "light", pref == ThemePreference::Light),
@@ -581,7 +846,7 @@ fn render_appearance_section(
     {
         let lit = format!("\"{val}\"");
         theme_row = theme_row.child(
-            option_pill(("app-theme", idx), label, is_active, tokens).on_click(cx.listener(
+            segment_pill(("app-theme", idx), label, is_active, tokens).on_click(cx.listener(
                 move |app, _ev, _w, cx| {
                     app.set_config_value("appearance", "theme_mode", &lit, cx);
                 },
@@ -589,7 +854,7 @@ fn render_appearance_section(
         );
     }
 
-    let mut surface_row = div().flex().gap_1();
+    let mut surface_row = segmented_group(tokens);
     for (idx, (label, val, is_active)) in [
         ("Solid", "solid", surface == SurfaceStyle::Solid),
         ("Frosted Glass", "frosted", surface == SurfaceStyle::Frosted),
@@ -599,7 +864,7 @@ fn render_appearance_section(
     {
         let lit = format!("\"{val}\"");
         surface_row = surface_row.child(
-            option_pill(("app-surface", idx), label, is_active, tokens).on_click(cx.listener(
+            segment_pill(("app-surface", idx), label, is_active, tokens).on_click(cx.listener(
                 move |app, _ev, _w, cx| {
                     app.set_config_value("appearance", "surface_style", &lit, cx);
                 },
@@ -607,17 +872,46 @@ fn render_appearance_section(
         );
     }
 
-    let mut accent_row = div().flex().flex_wrap().items_center().gap_1p5();
-    for (idx, (label, hex)) in ACCENT_PRESETS.iter().enumerate() {
+    let mut accent_row = div().flex().flex_wrap().items_center().gap_2();
+    for (idx, (label, hex, swatch)) in ACCENT_PRESETS.iter().enumerate() {
         let active = appearance.accent_color.eq_ignore_ascii_case(hex);
         let lit = format!("\"{hex}\"");
         accent_row = accent_row.child(
-            option_pill(("app-accent", idx), label, active, tokens).on_click(cx.listener(
-                move |app, _ev, _w, cx| {
+            div()
+                .id(("app-accent", idx))
+                .cursor_pointer()
+                .px_2p5()
+                .py_1p5()
+                .rounded_xl()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_xs()
+                .bg(ThemeTokens::color(if active {
+                    tokens.accent_soft
+                } else {
+                    tokens.bg_canvas
+                }))
+                .when(!active, |el| {
+                    el.hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                })
+                .text_color(ThemeTokens::color(if active {
+                    tokens.text_primary
+                } else {
+                    tokens.text_secondary
+                }))
+                .child(
+                    div()
+                        .w(px(10.0))
+                        .h(px(10.0))
+                        .rounded_full()
+                        .bg(ThemeTokens::color(*swatch)),
+                )
+                .child(*label)
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
                     app.state.settings.accent_input = (*hex).to_string();
                     app.set_config_value("appearance", "accent_color", &lit, cx);
-                },
-            )),
+                })),
         );
     }
 
@@ -683,29 +977,35 @@ fn render_appearance_section(
                             div()
                                 .id("accent-hex-input")
                                 .cursor_text()
-                                .w(px(200.0))
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
+                                .w(px(210.0))
+                                .px_3()
+                                .py_1p5()
+                                .rounded_xl()
                                 .border_1()
                                 .border_color(ThemeTokens::color(if !accent_valid {
                                     tokens.danger
-                                } else if accent_focused {
-                                    tokens.accent
                                 } else {
                                     tokens.border_hairline
                                 }))
                                 .bg(ThemeTokens::color(tokens.bg_canvas))
+                                .flex()
+                                .items_center()
                                 .text_xs()
                                 .text_color(ThemeTokens::color(if accent_input.is_empty() {
                                     tokens.text_muted
                                 } else {
                                     tokens.text_primary
                                 }))
+                                .when(accent_focused && accent_input.is_empty(), |row| {
+                                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                                })
                                 .child(if accent_input.is_empty() {
                                     "#rrggbb (empty = default)".to_string()
                                 } else {
                                     sanitize_single_line(accent_input)
+                                })
+                                .when(accent_focused && !accent_input.is_empty(), |row| {
+                                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
                                 })
                                 .on_click(cx.listener(|app, _ev, _w, cx| {
                                     app.state.settings.focus = SettingsFocus::AccentHex;
@@ -738,7 +1038,7 @@ fn render_appearance_section(
                             div()
                                 .flex()
                                 .gap_1()
-                                .child(option_pill(("ui-fs", 0), "−", false, tokens).on_click(
+                                .child(icon_pill(("ui-fs", 0), Icon::Minus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(ui_sz, -1, 8..=u64::MAX) else {
                                             return;
@@ -751,7 +1051,7 @@ fn render_appearance_section(
                                         );
                                     }),
                                 ))
-                                .child(option_pill(("ui-fs", 1), "+", false, tokens).on_click(
+                                .child(icon_pill(("ui-fs", 1), Icon::Plus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(ui_sz, 1, 0..=32) else {
                                             return;
@@ -781,7 +1081,7 @@ fn render_appearance_section(
                             div()
                                 .flex()
                                 .gap_1()
-                                .child(option_pill(("mono-fs", 0), "−", false, tokens).on_click(
+                                .child(icon_pill(("mono-fs", 0), Icon::Minus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(mono_sz, -1, 8..=u64::MAX)
                                         else {
@@ -795,7 +1095,7 @@ fn render_appearance_section(
                                         );
                                     }),
                                 ))
-                                .child(option_pill(("mono-fs", 1), "+", false, tokens).on_click(
+                                .child(icon_pill(("mono-fs", 1), Icon::Plus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(mono_sz, 1, 0..=32) else {
                                             return;
@@ -822,11 +1122,9 @@ fn render_appearance_section(
                                 .child("UI Density"),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .gap_1()
+                            segmented_group(tokens)
                                 .child(
-                                    option_pill(
+                                    segment_pill(
                                         ("density", 0),
                                         "Comfortable",
                                         density == UiDensity::Comfortable,
@@ -844,7 +1142,7 @@ fn render_appearance_section(
                                     )),
                                 )
                                 .child(
-                                    option_pill(
+                                    segment_pill(
                                         ("density", 1),
                                         "Compact",
                                         density == UiDensity::Compact,
@@ -1111,22 +1409,30 @@ fn render_models_section(
                             .child(
                                 div()
                                     .flex_1()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_xl()
                                     .border_1()
-                                    .border_color(ThemeTokens::color(tokens.accent))
+                                    .border_color(ThemeTokens::color(tokens.border_hairline))
                                     .bg(ThemeTokens::color(tokens.bg_canvas))
+                                    .flex()
+                                    .items_center()
                                     .text_xs()
                                     .text_color(ThemeTokens::color(if count == 0 {
                                         tokens.text_muted
                                     } else {
                                         tokens.text_primary
                                     }))
+                                    .when(count == 0, |row| {
+                                        row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                                    })
                                     .child(if count == 0 {
                                         "Type or paste API key (masked)…".to_string()
                                     } else {
                                         format!("{masked} ({count} chars)")
+                                    })
+                                    .when(count > 0, |row| {
+                                        row.child(caret_bar(app.caret_visible, 13.0, tokens))
                                     }),
                             )
                             .child(
@@ -1199,19 +1505,20 @@ fn render_models_section(
                                 .id("default-model-input")
                                 .cursor_text()
                                 .flex_1()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
+                                .px_3()
+                                .py_1p5()
+                                .rounded_xl()
                                 .border_1()
-                                .border_color(ThemeTokens::color(if model_focused {
-                                    tokens.accent
-                                } else {
-                                    tokens.border_hairline
-                                }))
+                                .border_color(ThemeTokens::color(tokens.border_hairline))
                                 .bg(ThemeTokens::color(tokens.bg_canvas))
+                                .flex()
+                                .items_center()
                                 .text_xs()
                                 .text_color(ThemeTokens::color(tokens.text_primary))
                                 .child(sanitize_single_line(&settings.default_model_input))
+                                .when(model_focused, |row| {
+                                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                                })
                                 .on_click(cx.listener(|app, _ev, _w, cx| {
                                     app.state.settings.focus = SettingsFocus::DefaultModel;
                                     cx.notify();
@@ -1278,7 +1585,7 @@ fn render_models_section(
                             div()
                                 .flex()
                                 .gap_1()
-                                .child(option_pill(("llm-steps", 0), "−", false, tokens).on_click(
+                                .child(icon_pill(("llm-steps", 0), Icon::Minus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(max_steps, -5, 5..=u64::MAX)
                                         else {
@@ -1292,7 +1599,7 @@ fn render_models_section(
                                         );
                                     }),
                                 ))
-                                .child(option_pill(("llm-steps", 1), "+", false, tokens).on_click(
+                                .child(icon_pill(("llm-steps", 1), Icon::Plus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(max_steps, 5, 0..=100) else {
                                             return;
@@ -1422,7 +1729,7 @@ fn render_agents_section(
                             div()
                                 .flex()
                                 .gap_1()
-                                .child(option_pill(("q-conc", 0), "−", false, tokens).on_click(
+                                .child(icon_pill(("q-conc", 0), Icon::Minus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(max_conc, -1, 1..=u64::MAX) else { return; };
                                         app.set_config_value(
@@ -1433,7 +1740,7 @@ fn render_agents_section(
                                         );
                                     }),
                                 ))
-                                .child(option_pill(("q-conc", 1), "+", false, tokens).on_click(
+                                .child(icon_pill(("q-conc", 1), Icon::Plus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(max_conc, 1, 0..=8) else { return; };
                                         app.set_config_value(
@@ -1461,7 +1768,7 @@ fn render_agents_section(
                             div()
                                 .flex()
                                 .gap_1()
-                                .child(option_pill(("q-per", 0), "−", false, tokens).on_click(
+                                .child(icon_pill(("q-per", 0), Icon::Minus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(max_per, -1, 1..=u64::MAX) else { return; };
                                         app.set_config_value(
@@ -1472,7 +1779,7 @@ fn render_agents_section(
                                         );
                                     }),
                                 ))
-                                .child(option_pill(("q-per", 1), "+", false, tokens).on_click(
+                                .child(icon_pill(("q-per", 1), Icon::Plus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(max_per, 1, 0..=4) else { return; };
                                         app.set_config_value(
@@ -1601,29 +1908,33 @@ fn render_skills_hub_section(
                 div()
                     .id("new-skill-name")
                     .cursor_text()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
+                    .px_3()
+                    .py_1p5()
+                    .rounded_xl()
                     .border_1()
-                    .border_color(ThemeTokens::color(
-                        if settings.focus == SettingsFocus::NewSkillName {
-                            tokens.accent
-                        } else {
-                            tokens.border_hairline
-                        },
-                    ))
+                    .border_color(ThemeTokens::color(tokens.border_hairline))
                     .bg(ThemeTokens::color(tokens.bg_canvas))
+                    .flex()
+                    .items_center()
                     .text_xs()
                     .text_color(ThemeTokens::color(if form.name.is_empty() {
                         tokens.text_muted
                     } else {
                         tokens.text_primary
                     }))
+                    .when(
+                        settings.focus == SettingsFocus::NewSkillName && form.name.is_empty(),
+                        |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
+                    )
                     .child(if form.name.is_empty() {
                         "Skill name (a-z, 0-9, '-', '_')…".to_string()
                     } else {
                         sanitize_single_line(&form.name)
                     })
+                    .when(
+                        settings.focus == SettingsFocus::NewSkillName && !form.name.is_empty(),
+                        |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
+                    )
                     .on_click(cx.listener(|app, _ev, _w, cx| {
                         app.state.settings.focus = SettingsFocus::NewSkillName;
                         cx.notify();
@@ -1633,29 +1944,35 @@ fn render_skills_hub_section(
                 div()
                     .id("new-skill-desc")
                     .cursor_text()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
+                    .px_3()
+                    .py_1p5()
+                    .rounded_xl()
                     .border_1()
-                    .border_color(ThemeTokens::color(
-                        if settings.focus == SettingsFocus::NewSkillDescription {
-                            tokens.accent
-                        } else {
-                            tokens.border_hairline
-                        },
-                    ))
+                    .border_color(ThemeTokens::color(tokens.border_hairline))
                     .bg(ThemeTokens::color(tokens.bg_canvas))
+                    .flex()
+                    .items_center()
                     .text_xs()
                     .text_color(ThemeTokens::color(if form.description.is_empty() {
                         tokens.text_muted
                     } else {
                         tokens.text_primary
                     }))
+                    .when(
+                        settings.focus == SettingsFocus::NewSkillDescription
+                            && form.description.is_empty(),
+                        |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
+                    )
                     .child(if form.description.is_empty() {
                         "Single-line trigger description…".to_string()
                     } else {
                         sanitize_single_line(&form.description)
                     })
+                    .when(
+                        settings.focus == SettingsFocus::NewSkillDescription
+                            && !form.description.is_empty(),
+                        |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
+                    )
                     .on_click(cx.listener(|app, _ev, _w, cx| {
                         app.state.settings.focus = SettingsFocus::NewSkillDescription;
                         cx.notify();
@@ -1666,16 +1983,10 @@ fn render_skills_hub_section(
                     .id("new-skill-body")
                     .cursor_text()
                     .min_h(px(72.0))
-                    .p_2()
-                    .rounded_md()
+                    .p_2p5()
+                    .rounded_xl()
                     .border_1()
-                    .border_color(ThemeTokens::color(
-                        if settings.focus == SettingsFocus::NewSkillBody {
-                            tokens.accent
-                        } else {
-                            tokens.border_hairline
-                        },
-                    ))
+                    .border_color(ThemeTokens::color(tokens.border_hairline))
                     .bg(ThemeTokens::color(tokens.bg_code))
                     .font_family(MONO_FONT)
                     .text_size(px(mono_px))
@@ -1988,16 +2299,10 @@ fn render_skills_hub_section(
                     .min_h(px(140.0))
                     .max_h(px(260.0))
                     .overflow_y_scroll()
-                    .p_2()
-                    .rounded_md()
+                    .p_2p5()
+                    .rounded_xl()
                     .border_1()
-                    .border_color(ThemeTokens::color(
-                        if editable && settings.focus == SettingsFocus::SkillEditor {
-                            tokens.accent
-                        } else {
-                            tokens.border_hairline
-                        },
-                    ))
+                    .border_color(ThemeTokens::color(tokens.border_hairline))
                     .bg(ThemeTokens::color(tokens.bg_code))
                     .font_family(MONO_FONT)
                     .text_size(px(mono_px))
@@ -2359,26 +2664,30 @@ fn render_permissions_section(
             div()
                 .id("audit-filter-input")
                 .cursor_text()
-                .px_2()
-                .py_1()
-                .rounded_md()
+                .px_3()
+                .py_1p5()
+                .rounded_xl()
                 .border_1()
-                .border_color(ThemeTokens::color(if audit_focused {
-                    tokens.accent
-                } else {
-                    tokens.border_hairline
-                }))
+                .border_color(ThemeTokens::color(tokens.border_hairline))
                 .bg(ThemeTokens::color(tokens.bg_canvas))
+                .flex()
+                .items_center()
                 .text_xs()
                 .text_color(ThemeTokens::color(if settings.audit_filter.is_empty() {
                     tokens.text_muted
                 } else {
                     tokens.text_primary
                 }))
+                .when(audit_focused && settings.audit_filter.is_empty(), |row| {
+                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                })
                 .child(if settings.audit_filter.is_empty() {
                     "Filter audit log by tool, backend, or rule…".to_string()
                 } else {
                     sanitize_single_line(&settings.audit_filter)
+                })
+                .when(audit_focused && !settings.audit_filter.is_empty(), |row| {
+                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
                 })
                 .on_click(cx.listener(|app, _ev, _w, cx| {
                     app.state.settings.focus = SettingsFocus::AuditFilter;
@@ -2627,26 +2936,30 @@ fn render_context_memory_section(
             div()
                 .id("memory-filter-input")
                 .cursor_text()
-                .px_2()
-                .py_1()
-                .rounded_md()
+                .px_3()
+                .py_1p5()
+                .rounded_xl()
                 .border_1()
-                .border_color(ThemeTokens::color(if mem_focused {
-                    tokens.accent
-                } else {
-                    tokens.border_hairline
-                }))
+                .border_color(ThemeTokens::color(tokens.border_hairline))
                 .bg(ThemeTokens::color(tokens.bg_canvas))
+                .flex()
+                .items_center()
                 .text_xs()
                 .text_color(ThemeTokens::color(if settings.memory_filter.is_empty() {
                     tokens.text_muted
                 } else {
                     tokens.text_primary
                 }))
+                .when(mem_focused && settings.memory_filter.is_empty(), |row| {
+                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                })
                 .child(if settings.memory_filter.is_empty() {
                     "Filter memories (press Enter to search)…".to_string()
                 } else {
                     sanitize_single_line(&settings.memory_filter)
+                })
+                .when(mem_focused && !settings.memory_filter.is_empty(), |row| {
+                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
                 })
                 .on_click(cx.listener(|app, _ev, _w, cx| {
                     app.state.settings.focus = SettingsFocus::MemoryFilter;
@@ -2994,10 +3307,10 @@ fn render_usage_section(
     let settings = &app.state.settings;
     let active_days = settings.usage_days;
 
-    let mut range_bar = div().flex().gap_1();
+    let mut range_bar = segmented_group(tokens);
     for (idx, &(days, label)) in PROFILE_RANGES.iter().enumerate() {
         range_bar = range_bar.child(
-            option_pill(("usage-range", idx), label, active_days == days, tokens).on_click(
+            segment_pill(("usage-range", idx), label, active_days == days, tokens).on_click(
                 cx.listener(move |app, _ev, _w, cx| {
                     app.state.settings.usage_days = days;
                     app.send(ClientCommand::GetUsage {
@@ -3137,12 +3450,14 @@ fn render_keybindings_section(
                 .flex()
                 .items_center()
                 .justify_between()
+                .py_1()
                 .text_xs()
                 .child(
                     div()
                         .flex()
+                        .items_center()
                         .gap_2()
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .text_color(ThemeTokens::color(tokens.text_primary))
                         .child(label)
                         .child(
                             div()
@@ -3152,11 +3467,11 @@ fn render_keybindings_section(
                 )
                 .child(
                     div()
-                        .px_1p5()
+                        .px_2()
                         .py_0p5()
-                        .rounded_sm()
-                        .bg(ThemeTokens::color(tokens.bg_pill))
-                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .rounded_md()
+                        .bg(ThemeTokens::color(tokens.bg_canvas))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(keys),
                 ),
         );
@@ -3306,9 +3621,7 @@ fn render_data_storage_section(
                 .flex()
                 .flex_col()
                 .gap_1()
-                .pt_2()
-                .border_t_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .pt_3()
                 .child(
                     div()
                         .text_xs()
@@ -3392,7 +3705,6 @@ fn render_raw_toml_editor(
 ) -> impl IntoElement {
     let settings = &app.state.settings;
     let mono_px = app.state.appearance.mono_px();
-    let focused = settings.focus == SettingsFocus::RawToml;
 
     div()
         .flex()
@@ -3471,13 +3783,9 @@ fn render_raw_toml_editor(
                 .max_h(px(460.0))
                 .overflow_y_scroll()
                 .p_3()
-                .rounded_lg()
+                .rounded_2xl()
                 .border_1()
-                .border_color(ThemeTokens::color(if focused {
-                    tokens.accent
-                } else {
-                    tokens.border_hairline
-                }))
+                .border_color(ThemeTokens::color(tokens.border_hairline))
                 .bg(ThemeTokens::color(tokens.bg_code))
                 .font_family(MONO_FONT)
                 .text_size(px(mono_px))

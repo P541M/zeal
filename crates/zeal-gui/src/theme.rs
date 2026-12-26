@@ -239,15 +239,15 @@ impl ThemeTokens {
                 bg_canvas: 0xF7F7F5FF,
                 bg_surface: 0xFFFFFFFF,
                 bg_surface_elevated: 0xF0F0ECFF,
-                bg_user_bubble: 0xE7EFEAFF,
+                bg_user_bubble: 0xFAF0E8FF,
                 bg_pill: 0xECECE8FF,
                 bg_code: 0xF1F3F5FF,
                 border_hairline: 0xDCDDDAFF,
                 text_primary: 0x1A1B1EFF,
                 text_secondary: 0x4A4E57FF,
                 text_muted: 0x7A808AFF,
-                accent: 0x1F6F5CFF,
-                accent_soft: 0xDCECE7FF,
+                accent: 0xE8894FFF,
+                accent_soft: 0xFCECE0FF,
                 success: 0x1E7E4EFF,
                 warning: 0xB4690EFF,
                 danger: 0xC0392BFF,
@@ -256,49 +256,49 @@ impl ThemeTokens {
                 bg_canvas: 0xF4F5F3C8,
                 bg_surface: 0xFFFFFFCC,
                 bg_surface_elevated: 0xF2F3F0D6,
-                bg_user_bubble: 0xDCEBE4DC,
+                bg_user_bubble: 0xF7EBDFDC,
                 bg_pill: 0xE9EAE6CC,
                 bg_code: 0xEFF2F5D9,
                 border_hairline: 0xC8CCC699,
                 text_primary: 0x18191CFF,
                 text_secondary: 0x444852FF,
                 text_muted: 0x6F7580FF,
-                accent: 0x1A6B57FF,
-                accent_soft: 0xD3E8E1CC,
+                accent: 0xE28247FF,
+                accent_soft: 0xF9E6D8CC,
                 success: 0x1B7849FF,
                 warning: 0xAA620CFF,
                 danger: 0xB93426FF,
             },
             (ThemeMode::Dark, SurfaceStyle::Solid) => Self {
-                bg_canvas: 0x111214FF,
-                bg_surface: 0x181A1EFF,
-                bg_surface_elevated: 0x202329FF,
-                bg_user_bubble: 0x1E2F2BFF,
-                bg_pill: 0x242830FF,
-                bg_code: 0x0C0E11FF,
-                border_hairline: 0x2A2E37FF,
-                text_primary: 0xECEEF2FF,
-                text_secondary: 0xA8B0BDFF,
-                text_muted: 0x6F7785FF,
-                accent: 0x4CC09DFF,
-                accent_soft: 0x1B352EFF,
+                bg_canvas: 0x0A0A0BFF,
+                bg_surface: 0x111113FF,
+                bg_surface_elevated: 0x19191CFF,
+                bg_user_bubble: 0x241B16FF,
+                bg_pill: 0x1D1D21FF,
+                bg_code: 0x070708FF,
+                border_hairline: 0x232327FF,
+                text_primary: 0xEDEDEEFF,
+                text_secondary: 0xA1A1AAFF,
+                text_muted: 0x6B6B73FF,
+                accent: 0xFFB380FF,
+                accent_soft: 0x2E2018FF,
                 success: 0x52C480FF,
                 warning: 0xE0A243FF,
                 danger: 0xE86A60FF,
             },
             (ThemeMode::Dark, SurfaceStyle::Frosted) => Self {
-                bg_canvas: 0x121418C4,
-                bg_surface: 0x1A1D23CC,
-                bg_surface_elevated: 0x232730D6,
-                bg_user_bubble: 0x1D332ED8,
-                bg_pill: 0x272C36C8,
-                bg_code: 0x0D1014D6,
-                border_hairline: 0xFFFFFF22,
-                text_primary: 0xF1F3F7FF,
-                text_secondary: 0xB4BCC9FF,
-                text_muted: 0x7D8696FF,
-                accent: 0x5AD0ACFF,
-                accent_soft: 0x1D3E36C8,
+                bg_canvas: 0x0A0A0BC8,
+                bg_surface: 0x111113D0,
+                bg_surface_elevated: 0x1A1A1DDA,
+                bg_user_bubble: 0x281E18DC,
+                bg_pill: 0x1F1F23CC,
+                bg_code: 0x070708DC,
+                border_hairline: 0xFFFFFF1C,
+                text_primary: 0xF0F0F2FF,
+                text_secondary: 0xACABB5FF,
+                text_muted: 0x767680FF,
+                accent: 0xFFBE92FF,
+                accent_soft: 0x35251CCC,
                 success: 0x5CD08AFF,
                 warning: 0xEBB053FF,
                 danger: 0xF0776EFF,
@@ -344,6 +344,32 @@ impl ThemeTokens {
             SurfaceStyle::Solid => WindowBackgroundAppearance::Opaque,
             SurfaceStyle::Frosted => WindowBackgroundAppearance::Blurred,
         }
+    }
+
+    /// Returns a 100% opaque, high-contrast background for floating popovers so
+    /// underlying chat text never bleeds through (even in Frosted mode).
+    #[must_use]
+    pub const fn popover_bg(self) -> u32 {
+        let (r, g, b) = unpack_rgb(self.bg_surface);
+        let is_dark = (r as u16 + g as u16 + b as u16) < 384;
+        if is_dark {
+            // Solid slightly lifted dark card for crisp contrast over the deep canvas.
+            pack_rgba(
+                r.saturating_add(4),
+                g.saturating_add(4),
+                b.saturating_add(4),
+                0xFF,
+            )
+        } else {
+            pack_rgba(r, g, b, 0xFF)
+        }
+    }
+
+    /// Returns a translucent accent tint for highlighted / selected text.
+    #[must_use]
+    pub const fn selection_bg(self) -> u32 {
+        let (r, g, b) = unpack_rgb(self.accent);
+        pack_rgba(r, g, b, 0x59)
     }
 
     /// Converts a packed `0xRRGGBBAA` token into a GPUI [`Rgba`] color.

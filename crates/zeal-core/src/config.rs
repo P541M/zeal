@@ -51,6 +51,9 @@ impl Default for LoggingConfig {
 pub struct PermissionsConfig {
     /// Default autonomy mode assigned to newly created sessions when not specified.
     pub default_mode: AutonomyMode,
+    /// Whether the user has completed the one-time safety acknowledgment for
+    /// switching into `AutoWorkspace` mode.
+    pub auto_mode_acknowledged: bool,
     /// Command prefixes auto-allowed in `AutoWorkspace` mode (unless chained/redirected
     /// or matching `shell_denylist`).
     pub shell_allowlist: Vec<String>,
@@ -70,6 +73,7 @@ impl Default for PermissionsConfig {
     fn default() -> Self {
         Self {
             default_mode: AutonomyMode::Supervised,
+            auto_mode_acknowledged: false,
             shell_allowlist: vec![
                 "cargo test".to_string(),
                 "cargo check".to_string(),

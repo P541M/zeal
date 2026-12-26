@@ -419,6 +419,9 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
             model: None,
             acp_agent: None,
             autonomy_mode: AutonomyMode::Supervised,
+            pinned: false,
+            archived: false,
+            last_message_at: 100,
             created_at: 100,
         },
         SessionSummary {
@@ -429,6 +432,9 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
             model: None,
             acp_agent: None,
             autonomy_mode: AutonomyMode::Plan,
+            pinned: false,
+            archived: false,
+            last_message_at: 200,
             created_at: 200,
         },
     ];
@@ -847,7 +853,7 @@ fn keys_go_to_the_visible_input_and_to_open_modals_first() {
     let mut state = session_state();
     state.right_pane_open = true;
     state.left_pane_open = true;
-    state.right_pane.active_tab = RightPaneTab::Terminal;
+    state.right_pane.open_tab(RightPaneTab::Terminal);
     state.input_focus = InputFocus::Terminal;
     assert_eq!(state.key_target(), KeyTarget::Terminal);
 
@@ -861,9 +867,9 @@ fn keys_go_to_the_visible_input_and_to_open_modals_first() {
     state.palette.close();
 
     // A focused input that is hidden gets no keys.
-    state.right_pane.active_tab = RightPaneTab::Diffs;
+    state.right_pane.open_tab(RightPaneTab::Diffs);
     assert_eq!(state.key_target(), KeyTarget::Composer);
-    state.right_pane.active_tab = RightPaneTab::SideChat;
+    state.right_pane.open_tab(RightPaneTab::SideChat);
     state.input_focus = InputFocus::SideChatInput;
     assert_eq!(state.key_target(), KeyTarget::SideChat);
     state.input_focus = InputFocus::ThreadFilter;
@@ -878,7 +884,7 @@ fn keys_go_to_the_visible_input_and_to_open_modals_first() {
 
     // What is typed next must not run in the shell of another session.
     for session in ["s2", "s2"] {
-        state.right_pane.active_tab = RightPaneTab::Terminal;
+        state.right_pane.open_tab(RightPaneTab::Terminal);
         state.input_focus = InputFocus::Terminal;
         state.select_session(session.to_string());
         assert_eq!(state.key_target(), KeyTarget::Composer);
@@ -1079,7 +1085,7 @@ fn opening_a_session_loads_what_the_panes_show() {
     );
 
     state.right_pane_open = true;
-    state.right_pane.active_tab = RightPaneTab::Terminal;
+    state.right_pane.open_tab(RightPaneTab::Terminal);
     let start = ClientCommand::StartTerminal {
         session_id: "s1".to_string(),
         cols: 80,
@@ -1101,7 +1107,7 @@ fn opening_a_session_loads_what_the_panes_show() {
     );
 
     // The replay of the session must not drop what was requested with it.
-    state.right_pane.active_tab = RightPaneTab::Files;
+    state.right_pane.open_tab(RightPaneTab::Files);
     let _ = commands_for_session(&mut state, "s1", 24, 80);
     state.right_pane.files.entries = vec![WorkspaceFileEntry {
         path: "a.rs".to_string(),
@@ -1272,6 +1278,9 @@ fn left_pane_puts_running_work_first_and_filters_threads() {
         model: None,
         acp_agent: None,
         autonomy_mode: AutonomyMode::Supervised,
+        pinned: false,
+        archived: false,
+        last_message_at: 1,
         created_at: 1,
     };
     let sessions = [

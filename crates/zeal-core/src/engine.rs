@@ -1680,6 +1680,91 @@ impl CoreEngine {
                 Ok(CommandOutcome::Sessions(summaries))
             }
 
+            ClientCommand::RenameSession { session_id, title } => {
+                let store = Arc::clone(&self.store);
+                let summaries = tokio::task::spawn_blocking(move || {
+                    store.rename_session(&session_id, &title)?;
+                    store.list_session_summaries()
+                })
+                .await
+                .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))??;
+                let _ = self.tx.send(EventEnvelope {
+                    session_id: String::new(),
+                    seq: 0,
+                    event: ServerEvent::SessionList {
+                        sessions: summaries.clone(),
+                    },
+                });
+                Ok(CommandOutcome::Sessions(summaries))
+            }
+
+            ClientCommand::PinSession { session_id, pinned } => {
+                let store = Arc::clone(&self.store);
+                let summaries = tokio::task::spawn_blocking(move || {
+                    store.pin_session(&session_id, pinned)?;
+                    store.list_session_summaries()
+                })
+                .await
+                .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))??;
+                let _ = self.tx.send(EventEnvelope {
+                    session_id: String::new(),
+                    seq: 0,
+                    event: ServerEvent::SessionList {
+                        sessions: summaries.clone(),
+                    },
+                });
+                Ok(CommandOutcome::Sessions(summaries))
+            }
+
+            ClientCommand::ArchiveSession {
+                session_id,
+                archived,
+            } => {
+                let store = Arc::clone(&self.store);
+                let summaries = tokio::task::spawn_blocking(move || {
+                    store.archive_session(&session_id, archived)?;
+                    store.list_session_summaries()
+                })
+                .await
+                .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))??;
+                let _ = self.tx.send(EventEnvelope {
+                    session_id: String::new(),
+                    seq: 0,
+                    event: ServerEvent::SessionList {
+                        sessions: summaries.clone(),
+                    },
+                });
+                Ok(CommandOutcome::Sessions(summaries))
+            }
+
+            ClientCommand::DeleteSession { session_id } => {
+                let maybe_cancel = {
+                    let turns = self.session_turns.lock().await;
+                    turns.get(&session_id).and_then(|s| s.active_cancel.clone())
+                };
+                if let Some(cancel) = maybe_cancel {
+                    cancel.cancel();
+                }
+                self.orchestrator.cancel_children(&session_id);
+                self.queue.cancel_by_session(&session_id).await;
+                let store = Arc::clone(&self.store);
+                let sid = session_id.clone();
+                let summaries = tokio::task::spawn_blocking(move || {
+                    store.delete_session(&sid)?;
+                    store.list_session_summaries()
+                })
+                .await
+                .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))??;
+                let _ = self.tx.send(EventEnvelope {
+                    session_id: String::new(),
+                    seq: 0,
+                    event: ServerEvent::SessionList {
+                        sessions: summaries.clone(),
+                    },
+                });
+                Ok(CommandOutcome::Sessions(summaries))
+            }
+
             ClientCommand::SubscribeSession {
                 session_id,
                 last_seen_seq,

@@ -5,13 +5,15 @@ use crate::actions::{
     InputFocus, KeyTarget, PendingConfirmation, sanitize_single_line, sanitize_untrusted_text,
     term_color_packed,
 };
+use crate::anim::{ease_out_cubic, popup_duration};
+use crate::icons::{Icon, lucide_icon};
 use crate::right_pane::{DiffRow, FileRow, MAX_LISTED_ENTRIES, RightPaneTab};
 use crate::terminal_model::TerminalCell;
 use crate::theme::ThemeTokens;
-use crate::views::{MONO_FONT, TERM_PADDING_PX, ZealGuiApp};
+use crate::views::{MONO_FONT, TERM_PADDING_PX, ZealGuiApp, caret_bar};
 use gpui::{
-    Context, FontWeight, IntoElement, ParentElement, ScrollDelta, Styled, canvas, div, prelude::*,
-    px, uniform_list,
+    Animation, AnimationExt, Context, FontWeight, IntoElement, ParentElement, ScrollDelta, Styled,
+    canvas, div, prelude::*, px, uniform_list,
 };
 use zeal_protocol::{CheckpointKind, ClientCommand, DiffLineKind, ReviewSeverity};
 
@@ -19,13 +21,67 @@ use zeal_protocol::{CheckpointKind, ClientCommand, DiffLineKind, ReviewSeverity}
 const CODE_ROW_PADDING: f32 = 17.0;
 const LINE_NUMBER_WIDTH: f32 = 44.0;
 
-const TABS: &[(RightPaneTab, &str)] = &[
-    (RightPaneTab::SideChat, "Side"),
-    (RightPaneTab::Diffs, "Diffs"),
-    (RightPaneTab::Files, "Files"),
-    (RightPaneTab::Checkpoints, "History"),
-    (RightPaneTab::Terminal, "Term"),
+struct RightPaneOptionMeta {
+    tab: RightPaneTab,
+    icon: Icon,
+    launcher_label: &'static str,
+    tab_label: &'static str,
+}
+
+const RIGHT_PANE_OPTIONS: &[RightPaneOptionMeta] = &[
+    RightPaneOptionMeta {
+        tab: RightPaneTab::Diffs,
+        icon: Icon::FileDiff,
+        launcher_label: "Review",
+        tab_label: "Review",
+    },
+    RightPaneOptionMeta {
+        tab: RightPaneTab::Files,
+        icon: Icon::File,
+        launcher_label: "Files",
+        tab_label: "Files",
+    },
+    RightPaneOptionMeta {
+        tab: RightPaneTab::Terminal,
+        icon: Icon::SquareTerminal,
+        launcher_label: "Terminal",
+        tab_label: "Terminal",
+    },
+    RightPaneOptionMeta {
+        tab: RightPaneTab::SideChat,
+        icon: Icon::MessageSquarePlus,
+        launcher_label: "Side Question",
+        tab_label: "Side Chat",
+    },
+    RightPaneOptionMeta {
+        tab: RightPaneTab::Checkpoints,
+        icon: Icon::Clock,
+        launcher_label: "History",
+        tab_label: "History",
+    },
 ];
+
+fn tab_meta(tab: RightPaneTab) -> &'static RightPaneOptionMeta {
+    RIGHT_PANE_OPTIONS
+        .iter()
+        .find(|meta| meta.tab == tab)
+        .unwrap_or(&RIGHT_PANE_OPTIONS[0])
+}
+
+fn dynamic_tab_title(app: &ZealGuiApp, tab: RightPaneTab) -> String {
+    if tab == RightPaneTab::Files
+        && let Some(path) = app.state.right_pane.files.open_path.as_deref()
+    {
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty());
+        if let Some(name) = name {
+            return sanitize_single_line(&name);
+        }
+    }
+    tab_meta(tab).tab_label.to_string()
+}
 
 pub(crate) fn render_right_pane(
     app: &mut ZealGuiApp,
@@ -33,55 +89,135 @@ pub(crate) fn render_right_pane(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let active_tab = app.state.right_pane.active_tab;
+    let open_tabs = app.state.right_pane.open_tabs.clone();
+    let visible_tab = app.state.right_pane.visible_tab();
+    let launcher_open = visible_tab.is_none();
+    let has_tabs = !open_tabs.is_empty();
     let code_cols = |other: f32| ((width - other).max(0.0) / app.code_cell_width) as usize;
     let diff_cols = code_cols(CODE_ROW_PADDING);
     let file_cols = code_cols(CODE_ROW_PADDING + LINE_NUMBER_WIDTH);
 
-    let mut tab_bar = div()
-        .flex()
-        .items_center()
-        .gap_1()
-        .px_2()
-        .py_1p5()
-        .border_b_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
-        .bg(ThemeTokens::color(tokens.bg_surface));
+    let tab_bar = if has_tabs {
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1p5()
+            .overflow_hidden()
+            .bg(ThemeTokens::color(tokens.bg_surface));
 
-    for (idx, &(tab, label)) in TABS.iter().enumerate() {
-        let is_active = tab == active_tab;
-        tab_bar = tab_bar.child(
+        for (idx, tab) in open_tabs.iter().copied().enumerate() {
+            let meta = tab_meta(tab);
+            let title = dynamic_tab_title(app, tab);
+            let is_active = visible_tab == Some(tab);
+            let icon_color = if is_active {
+                tokens.text_primary
+            } else {
+                tokens.text_secondary
+            };
+
+            bar = bar.child(
+                div()
+                    .id(("right-tab", idx))
+                    .cursor_pointer()
+                    .min_w_0()
+                    .px_2()
+                    .py_1()
+                    .rounded_xl()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .bg(ThemeTokens::color(if is_active {
+                        tokens.bg_surface_elevated
+                    } else {
+                        tokens.bg_surface
+                    }))
+                    .text_color(ThemeTokens::color(if is_active {
+                        tokens.text_primary
+                    } else {
+                        tokens.text_secondary
+                    }))
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                    .child(lucide_icon(meta.icon, 13.0, icon_color))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(px(136.0))
+                            .truncate()
+                            .text_xs()
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .id(("right-tab-close", idx))
+                            .cursor_pointer()
+                            .p_0p5()
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                            .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                cx.stop_propagation();
+                                app.close_right_tab(tab, cx);
+                            })),
+                    )
+                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                        app.select_right_tab(tab, cx);
+                    })),
+            );
+        }
+
+        bar = bar.child(
             div()
-                .id(("right-tab", idx))
+                .id("right-pane-new-tab-btn")
                 .cursor_pointer()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .text_xs()
-                .bg(ThemeTokens::color(if is_active {
+                .w(px(24.0))
+                .h(px(24.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(ThemeTokens::color(if launcher_open {
                     tokens.accent_soft
                 } else {
-                    tokens.bg_surface
+                    tokens.bg_pill
                 }))
-                .text_color(ThemeTokens::color(if is_active {
-                    tokens.text_primary
-                } else {
-                    tokens.text_secondary
-                }))
-                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
-                .child(label)
-                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                    app.select_right_tab(tab, cx);
+                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(lucide_icon(
+                    Icon::Plus,
+                    13.0,
+                    if launcher_open {
+                        tokens.accent
+                    } else {
+                        tokens.text_secondary
+                    },
+                ))
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    app.toggle_right_launcher(cx);
                 })),
         );
-    }
+        Some(bar)
+    } else {
+        None
+    };
 
-    let body = match active_tab {
-        RightPaneTab::SideChat => render_side_chat_tab(app, tokens, cx).into_any_element(),
-        RightPaneTab::Diffs => render_diffs_tab(app, diff_cols, tokens, cx).into_any_element(),
-        RightPaneTab::Files => render_files_tab(app, file_cols, tokens, cx).into_any_element(),
-        RightPaneTab::Checkpoints => render_checkpoints_tab(app, tokens, cx).into_any_element(),
-        RightPaneTab::Terminal => render_terminal_tab(app, tokens, cx).into_any_element(),
+    let body = match visible_tab {
+        None => render_right_pane_launcher(app, tokens, cx).into_any_element(),
+        Some(RightPaneTab::SideChat) => render_side_chat_tab(app, tokens, cx).into_any_element(),
+        Some(RightPaneTab::Diffs) => {
+            render_diffs_tab(app, diff_cols, tokens, cx).into_any_element()
+        }
+        Some(RightPaneTab::Files) => {
+            render_files_tab(app, file_cols, tokens, cx).into_any_element()
+        }
+        Some(RightPaneTab::Checkpoints) => {
+            render_checkpoints_tab(app, tokens, cx).into_any_element()
+        }
+        Some(RightPaneTab::Terminal) => render_terminal_tab(app, tokens, cx).into_any_element(),
     };
 
     div()
@@ -90,18 +226,98 @@ pub(crate) fn render_right_pane(
         .h_full()
         .flex()
         .flex_col()
-        .border_l_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
         .bg(ThemeTokens::color(tokens.bg_surface))
-        .child(tab_bar)
+        .when_some(tab_bar, |pane, bar| pane.child(bar))
         .child(
             div()
                 .flex_1()
                 .min_h_0()
-                .w_full()
+                .mr_1p5()
+                .mb_1p5()
+                .rounded_xl()
+                .overflow_hidden()
+                .bg(ThemeTokens::color(tokens.bg_canvas))
                 .flex()
                 .flex_col()
                 .child(body),
+        )
+}
+
+fn render_right_pane_launcher(
+    app: &ZealGuiApp,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let open_tabs = &app.state.right_pane.open_tabs;
+    let dur = popup_duration(app.state.appearance.reduced_motion);
+
+    let mut list = div().w_full().max_w(px(260.0)).flex().flex_col().gap_1();
+
+    for (idx, opt) in RIGHT_PANE_OPTIONS.iter().enumerate() {
+        let tab = opt.tab;
+        let already_open = open_tabs.contains(&tab);
+        list = list.child(
+            div()
+                .id(("right-launcher-item", idx))
+                .cursor_pointer()
+                .w_full()
+                .px_3()
+                .py_2()
+                .rounded_xl()
+                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .min_w_0()
+                        .child(lucide_icon(opt.icon, 16.0, tokens.text_secondary))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .truncate()
+                                .child(opt.launcher_label),
+                        ),
+                )
+                .when(already_open, |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(ThemeTokens::color(tokens.bg_pill))
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child("Open"),
+                    )
+                })
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    app.select_right_tab(tab, cx);
+                })),
+        );
+    }
+
+    div()
+        .id("right-pane-launcher")
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .p_6()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .child(list)
+        .with_animation(
+            "right-launcher-enter",
+            Animation::new(dur).with_easing(ease_out_cubic),
+            |el, delta| el.opacity(delta),
         )
 }
 
@@ -228,8 +444,7 @@ fn render_side_chat_tab(
         .child(
             div()
                 .p_2()
-                .border_t_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .pt_3()
                 .flex()
                 .flex_col()
                 .gap_1p5()
@@ -239,14 +454,13 @@ fn render_side_chat_tab(
                         .cursor_text()
                         .min_h(px(34.0))
                         .p_2()
-                        .rounded_md()
+                        .rounded_lg()
                         .border_1()
-                        .border_color(ThemeTokens::color(if focused {
-                            tokens.accent
-                        } else {
-                            tokens.border_hairline
-                        }))
+                        .border_color(ThemeTokens::color(tokens.border_hairline))
                         .bg(ThemeTokens::color(tokens.bg_canvas))
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
                         .text_xs()
                         .text_color(ThemeTokens::color(
                             if app.state.side_chat_input.is_empty() {
@@ -255,7 +469,13 @@ fn render_side_chat_tab(
                                 tokens.text_primary
                             },
                         ))
+                        .when(focused && app.state.side_chat_input.is_empty(), |row| {
+                            row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                        })
                         .child(input_display)
+                        .when(focused && !app.state.side_chat_input.is_empty(), |row| {
+                            row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                        })
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.state.input_focus = InputFocus::SideChatInput;
                             cx.notify();
@@ -442,8 +662,7 @@ fn render_diffs_tab(
                 .items_center()
                 .gap_1()
                 .p_2()
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .pb_2p5()
                 .child(
                     action_pill(
                         "diff-refresh",
@@ -597,7 +816,12 @@ fn render_files_tab(
                         let entry = &entries[idx];
                         let path = entry.path.clone();
                         let is_dir = entry.is_dir;
-                        let icon = if is_dir { "▸" } else { "·" };
+                        let icon = if is_dir { Icon::Folder } else { Icon::File };
+                        let icon_color = if is_dir {
+                            tokens_copy.accent
+                        } else {
+                            tokens_copy.text_muted
+                        };
                         let display = sanitize_single_line(&entry.path);
                         div()
                             .id(("file-entry", idx))
@@ -607,7 +831,7 @@ fn render_files_tab(
                             .px_2()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .hover(|s| s.bg(ThemeTokens::color(tokens_copy.bg_surface_elevated)))
                             .text_xs()
                             .text_color(ThemeTokens::color(if is_dir {
@@ -615,8 +839,8 @@ fn render_files_tab(
                             } else {
                                 tokens_copy.text_primary
                             }))
-                            .truncate()
-                            .child(format!("{icon} {display}"))
+                            .child(lucide_icon(icon, 13.0, icon_color))
+                            .child(div().min_w_0().truncate().child(display))
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
                                 if let Some(sid) = app.state.active_session_id.clone() {
                                     if is_dir {
@@ -744,8 +968,7 @@ fn render_files_tab(
             .min_h_0()
             .flex()
             .flex_col()
-            .border_t_1()
-            .border_color(ThemeTokens::color(tokens.border_hairline))
+            .pt_2()
             .child(
                 div()
                     .flex()
@@ -809,7 +1032,7 @@ fn render_files_tab(
                                     }
                                     app.state.side_chat_input.push_str(&m_side);
                                     app.state.side_chat_input.push(' ');
-                                    app.state.right_pane.active_tab = RightPaneTab::SideChat;
+                                    app.state.right_pane.open_tab(RightPaneTab::SideChat);
                                     app.state.input_focus = InputFocus::SideChatInput;
                                     cx.notify();
                                 })),
@@ -856,9 +1079,7 @@ fn render_files_tab(
                 .justify_between()
                 .gap_1()
                 .px_2()
-                .py_1p5()
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .py_2()
                 .child(
                     div()
                         .flex()
@@ -1058,9 +1279,7 @@ fn render_checkpoints_tab(
                 .items_center()
                 .justify_between()
                 .px_2()
-                .py_1p5()
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .py_2()
                 .child(
                     div()
                         .text_xs()
@@ -1191,9 +1410,7 @@ fn render_terminal_tab(
                 .justify_between()
                 .gap_1()
                 .px_2()
-                .py_1()
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .py_1p5()
                 .child(
                     div()
                         .text_xs()
@@ -1261,10 +1478,9 @@ fn render_terminal_tab(
                     .items_center()
                     .justify_between()
                     .px_2()
-                    .py_1()
+                    .py_1p5()
+                    .mb_1()
                     .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                    .border_b_1()
-                    .border_color(ThemeTokens::color(tokens.warning))
                     .child(
                         div()
                             .text_xs()

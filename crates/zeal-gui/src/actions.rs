@@ -15,11 +15,14 @@ use zeal_protocol::{BackendKind, ClientCommand, LlmProviderKind, WorkspaceRef};
 /// Documented shortcut that always leaves terminal focus back to the composer.
 pub const LEAVE_TERMINAL_KEY: &str = "f6";
 
-const MIN_CENTER_WIDTH: f32 = 360.0;
+const MIN_CENTER_WIDTH: f32 = 440.0;
+const PANE_HANDLE_WIDTH: f32 = 6.0;
 const MIN_LEFT_WIDTH: f32 = 180.0;
 const DEFAULT_LEFT_WIDTH: f32 = 232.0;
+const MAX_LEFT_WIDTH: f32 = 380.0;
 const MIN_RIGHT_WIDTH: f32 = 240.0;
-const MAX_RIGHT_WIDTH: f32 = 440.0;
+const DEFAULT_MAX_RIGHT_WIDTH: f32 = 440.0;
+const MAX_RIGHT_WIDTH: f32 = 640.0;
 
 /// Which input target currently owns keyboard events.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -30,18 +33,21 @@ pub enum InputFocus {
     Terminal,
     Search,
     ThreadFilter,
+    ThreadRename,
 }
 
 /// Where the next key goes. An open modal takes keys from every other target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyTarget {
     Confirmation,
+    NewProjectModal,
     Settings,
     Palette,
     Terminal,
     Search,
     SideChat,
     ThreadFilter,
+    ThreadRename,
     Composer,
 }
 
@@ -82,6 +88,9 @@ pub enum PendingConfirmation {
         session_id: String,
         memory_id: String,
     },
+    EnableAutoMode {
+        session_id: Option<String>,
+    },
     DiscardSettingsChanges,
 }
 
@@ -99,7 +108,17 @@ impl PendingConfirmation {
             Self::DeleteProviderApiKey { .. } => "Delete API Key",
             Self::CleanupOrphanWorktrees { .. } => "Clean Up Orphan Worktrees",
             Self::DeleteMemory { .. } => "Delete Memory",
+            Self::EnableAutoMode { .. } => "Enable Auto Workspace Mode?",
             Self::DiscardSettingsChanges => "Discard Unsaved Changes",
+        }
+    }
+
+    /// Label for the primary confirmation button in the modal.
+    #[must_use]
+    pub const fn confirm_label(&self) -> &'static str {
+        match self {
+            Self::EnableAutoMode { .. } => "I Understand, Enable Auto",
+            _ => "Confirm",
         }
     }
 
@@ -148,6 +167,7 @@ impl PendingConfirmation {
             Self::DeleteMemory { .. } => {
                 "Permanently delete this persisted memory entry.".to_string()
             }
+            Self::EnableAutoMode { .. } => "In Auto mode, Zeal can edit workspace files and run allowlisted commands automatically without asking for approval each time. Only enable this in trusted repositories where you can review or revert changes with Git.\n\nYou only need to confirm this once for all current and future chats.".to_string(),
             Self::DiscardSettingsChanges => {
                 "You have unsaved edits in Settings. Close and discard them?".to_string()
             }
@@ -226,6 +246,15 @@ impl PendingConfirmation {
                 session_id,
                 memory_id,
             },
+            Self::EnableAutoMode { session_id } => {
+                return session_id
+                    .map(|session_id| ClientCommand::SetAutonomyMode {
+                        session_id,
+                        mode: zeal_protocol::AutonomyMode::AutoWorkspace,
+                    })
+                    .into_iter()
+                    .collect();
+            }
             Self::DiscardSettingsChanges => return Vec::new(),
         };
         vec![command]
@@ -395,31 +424,88 @@ pub fn wrap_columns(line: &str, cols: usize) -> Vec<String> {
 /// canvas always keeps a usable minimum width even at 900 px window width.
 #[must_use]
 pub fn compute_pane_widths(window_width: f32, left_open: bool, right_open: bool) -> (f32, f32) {
-    let mut left = if left_open { DEFAULT_LEFT_WIDTH } else { 0.0 };
+    compute_pane_widths_with_overrides(window_width, left_open, right_open, None, None)
+}
+
+/// Computes `(left_width, right_width)` honoring optional user-dragged width
+/// overrides while preserving each pane's min/max bounds and the minimum
+/// center canvas width.
+#[must_use]
+pub fn compute_pane_widths_with_overrides(
+    window_width: f32,
+    left_open: bool,
+    right_open: bool,
+    left_override: Option<f32>,
+    right_override: Option<f32>,
+) -> (f32, f32) {
+    let mut left = if left_open {
+        left_override
+            .unwrap_or(DEFAULT_LEFT_WIDTH)
+            .clamp(MIN_LEFT_WIDTH, MAX_LEFT_WIDTH)
+    } else {
+        0.0
+    };
     let mut right = if right_open {
-        (window_width * 0.34).clamp(MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH)
+        let desired = right_override.unwrap_or_else(|| {
+            (window_width * 0.34).clamp(MIN_RIGHT_WIDTH, DEFAULT_MAX_RIGHT_WIDTH)
+        });
+        desired.clamp(MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH)
     } else {
         0.0
     };
 
-    let available_for_panes = (window_width - MIN_CENTER_WIDTH).max(0.0);
+    let handle_overhead = if left_open { PANE_HANDLE_WIDTH } else { 0.0 }
+        + if right_open { PANE_HANDLE_WIDTH } else { 0.0 };
+    let available_for_panes = (window_width - MIN_CENTER_WIDTH - handle_overhead).max(0.0);
     let total = left + right;
     if total > available_for_panes && total > 0.0 {
         if left_open && right_open {
-            let scale = available_for_panes / total;
-            left = (left * scale).max(MIN_LEFT_WIDTH.min(available_for_panes * 0.42));
-            right = (available_for_panes - left).max(0.0);
-            if right < MIN_RIGHT_WIDTH && available_for_panes >= MIN_LEFT_WIDTH + MIN_RIGHT_WIDTH {
-                right = MIN_RIGHT_WIDTH;
-                left = available_for_panes - right;
+            // Shrink the right pane down toward its minimum first so a wide
+            // right pane does not squish the chat canvas or left sidebar when
+            // the window is unmaximized or narrowed.
+            let right_shrink = (right - MIN_RIGHT_WIDTH)
+                .max(0.0)
+                .min(total - available_for_panes);
+            right -= right_shrink;
+
+            let remaining_excess = (left + right - available_for_panes).max(0.0);
+            if remaining_excess > 0.0 {
+                let left_shrink = (left - MIN_LEFT_WIDTH).max(0.0).min(remaining_excess);
+                left -= left_shrink;
+            }
+
+            let still_over = (left + right - available_for_panes).max(0.0);
+            if still_over > 0.0 && (left + right) > 0.0 {
+                let scale = available_for_panes / (left + right);
+                left *= scale;
+                right = (available_for_panes - left).max(0.0);
             }
         } else if left_open {
-            left = available_for_panes.min(DEFAULT_LEFT_WIDTH);
+            left = available_for_panes.min(left);
         } else if right_open {
-            right = available_for_panes.min(MAX_RIGHT_WIDTH);
+            right = available_for_panes.min(right);
         }
     }
     (left.floor(), right.floor())
+}
+
+/// Clamps a dragged left-pane width given the pointer's X coordinate, window
+/// width, and current right-pane width so the center canvas stays usable.
+#[must_use]
+pub fn clamp_dragged_left_width(pointer_x: f32, window_width: f32, right_width: f32) -> f32 {
+    let max_for_window = (window_width - MIN_CENTER_WIDTH - right_width).max(MIN_LEFT_WIDTH);
+    let upper = MAX_LEFT_WIDTH.min(max_for_window).max(MIN_LEFT_WIDTH);
+    pointer_x.clamp(MIN_LEFT_WIDTH, upper).floor()
+}
+
+/// Clamps a dragged right-pane width given the pointer's X coordinate, window
+/// width, and current left-pane width so the center canvas stays usable.
+#[must_use]
+pub fn clamp_dragged_right_width(pointer_x: f32, window_width: f32, left_width: f32) -> f32 {
+    let desired = window_width - pointer_x;
+    let max_for_window = (window_width - MIN_CENTER_WIDTH - left_width).max(MIN_RIGHT_WIDTH);
+    let upper = MAX_RIGHT_WIDTH.min(max_for_window).max(MIN_RIGHT_WIDTH);
+    desired.clamp(MIN_RIGHT_WIDTH, upper).floor()
 }
 
 /// Computes terminal `(rows, cols)` from the available pane pixel dimensions
@@ -522,8 +608,10 @@ pub fn commands_for_session(
         ClientCommand::ListWorktrees { session_id },
     ];
     // The diff follows once the worktrees are known.
-    if state.right_pane_open && state.right_pane.active_tab != RightPaneTab::Diffs {
-        let tab = state.right_pane.active_tab;
+    if state.right_pane_open
+        && let Some(tab) = state.right_pane.visible_tab()
+        && tab != RightPaneTab::Diffs
+    {
         commands.extend(commands_for_right_tab(state, tab, term_rows, term_cols));
     }
     if state.settings.open {
@@ -572,35 +660,35 @@ pub fn apply_palette_action(
         PaletteAction::OpenSideChat => {
             state.right_pane_open = true;
             state.saved_panes_before_focus = None;
-            state.right_pane.active_tab = RightPaneTab::SideChat;
+            state.right_pane.open_tab(RightPaneTab::SideChat);
             dispatch.commands =
                 commands_for_right_tab(state, RightPaneTab::SideChat, term_rows, term_cols);
         }
         PaletteAction::OpenDiffs => {
             state.right_pane_open = true;
             state.saved_panes_before_focus = None;
-            state.right_pane.active_tab = RightPaneTab::Diffs;
+            state.right_pane.open_tab(RightPaneTab::Diffs);
             dispatch.commands =
                 commands_for_right_tab(state, RightPaneTab::Diffs, term_rows, term_cols);
         }
         PaletteAction::OpenFiles => {
             state.right_pane_open = true;
             state.saved_panes_before_focus = None;
-            state.right_pane.active_tab = RightPaneTab::Files;
+            state.right_pane.open_tab(RightPaneTab::Files);
             dispatch.commands =
                 commands_for_right_tab(state, RightPaneTab::Files, term_rows, term_cols);
         }
         PaletteAction::OpenCheckpoints => {
             state.right_pane_open = true;
             state.saved_panes_before_focus = None;
-            state.right_pane.active_tab = RightPaneTab::Checkpoints;
+            state.right_pane.open_tab(RightPaneTab::Checkpoints);
             dispatch.commands =
                 commands_for_right_tab(state, RightPaneTab::Checkpoints, term_rows, term_cols);
         }
         PaletteAction::OpenTerminal => {
             state.right_pane_open = true;
             state.saved_panes_before_focus = None;
-            state.right_pane.active_tab = RightPaneTab::Terminal;
+            state.right_pane.open_tab(RightPaneTab::Terminal);
             dispatch.focus_terminal = true;
             dispatch.commands =
                 commands_for_right_tab(state, RightPaneTab::Terminal, term_rows, term_cols);
@@ -613,8 +701,9 @@ pub fn apply_palette_action(
         }
         PaletteAction::ToggleRightPane => {
             state.toggle_right_pane();
-            if state.right_pane_open {
-                let tab = state.right_pane.active_tab;
+            if state.right_pane_open
+                && let Some(tab) = state.right_pane.visible_tab()
+            {
                 dispatch.commands = commands_for_right_tab(state, tab, term_rows, term_cols);
             }
         }
@@ -623,8 +712,9 @@ pub fn apply_palette_action(
             if state.left_pane_open {
                 dispatch.commands.extend(commands_for_left_pane_open(state));
             }
-            if state.right_pane_open {
-                let tab = state.right_pane.active_tab;
+            if state.right_pane_open
+                && let Some(tab) = state.right_pane.visible_tab()
+            {
                 dispatch
                     .commands
                     .extend(commands_for_right_tab(state, tab, term_rows, term_cols));
@@ -649,7 +739,11 @@ pub fn apply_palette_action(
             }
         }
         PaletteAction::SetAutonomyMode(mode) => {
-            if let Some(session_id) = state.active_session_id.clone() {
+            if mode == zeal_protocol::AutonomyMode::AutoWorkspace && !state.auto_mode_acknowledged {
+                state.request_confirmation(PendingConfirmation::EnableAutoMode {
+                    session_id: state.active_session_id.clone(),
+                });
+            } else if let Some(session_id) = state.active_session_id.clone() {
                 dispatch
                     .commands
                     .push(ClientCommand::SetAutonomyMode { session_id, mode });
@@ -668,16 +762,27 @@ pub fn apply_palette_action(
             let section = state.settings.section;
             dispatch.commands = state.open_settings(section);
         }
+        PaletteAction::OpenSettingsSection(section) => {
+            state.settings.raw_editor_open = false;
+            dispatch.commands = state.open_settings(section);
+        }
+        PaletteAction::OpenRawConfig => {
+            let section = state.settings.section;
+            dispatch.commands = state.open_settings(section);
+            state.settings.open_raw_editor();
+        }
         PaletteAction::OpenProfile => {
+            state.settings.raw_editor_open = false;
             dispatch.commands = state.open_settings(SettingsSection::Profile);
         }
         PaletteAction::OpenSkillsHub => {
+            state.settings.raw_editor_open = false;
             dispatch.commands = state.open_settings(SettingsSection::SkillsHub);
         }
         PaletteAction::OpenFile(path) => {
             state.right_pane_open = true;
             state.saved_panes_before_focus = None;
-            state.right_pane.active_tab = RightPaneTab::Files;
+            state.right_pane.open_tab(RightPaneTab::Files);
             if let Some(session_id) = state.active_session_id.clone() {
                 let command = state.right_pane.files.read_page(&session_id, path, 1);
                 dispatch.commands.push(command);
@@ -808,5 +913,92 @@ mod tests {
         assert_eq!(wrap_columns("ab漢c", 4), ["ab漢", "c"]);
         assert_eq!(wrap_columns("", 4), [""]);
         assert_eq!(wrap_columns("漢", 0), ["漢"]);
+    }
+
+    #[test]
+    fn dragged_pane_widths_respect_min_max_and_center_canvas() {
+        assert_eq!(
+            clamp_dragged_left_width(50.0, 1400.0, 320.0),
+            MIN_LEFT_WIDTH
+        );
+        assert_eq!(
+            clamp_dragged_left_width(600.0, 1400.0, 320.0),
+            MAX_LEFT_WIDTH
+        );
+        // Narrow window caps left pane so center retains MIN_CENTER_WIDTH.
+        assert_eq!(clamp_dragged_left_width(350.0, 960.0, 300.0), 220.0);
+
+        assert_eq!(
+            clamp_dragged_right_width(1350.0, 1400.0, 232.0),
+            MIN_RIGHT_WIDTH
+        );
+        assert_eq!(
+            clamp_dragged_right_width(500.0, 1400.0, 232.0),
+            MAX_RIGHT_WIDTH
+        );
+        assert_eq!(clamp_dragged_right_width(200.0, 960.0, 232.0), 288.0);
+
+        let (left, right) =
+            compute_pane_widths_with_overrides(1400.0, true, true, Some(310.0), Some(520.0));
+        assert_eq!(left, 310.0);
+        assert_eq!(right, 520.0);
+
+        // When unmaximizing a window with a wide right pane, shrink the right
+        // pane first and always preserve MIN_CENTER_WIDTH for the chat canvas.
+        let (narrow_left, narrow_right) =
+            compute_pane_widths_with_overrides(1000.0, true, true, Some(232.0), Some(640.0));
+        assert_eq!(narrow_left, 232.0);
+        assert_eq!(narrow_right, 316.0);
+        assert!(1000.0 - narrow_left - narrow_right - 12.0 >= MIN_CENTER_WIDTH);
+    }
+
+    #[test]
+    fn auto_mode_requires_one_time_confirmation_then_applies_immediately() {
+        let mut state = GuiState::new("C:\\repo".to_string());
+        state.select_session("s1".to_string());
+        assert!(!state.auto_mode_acknowledged);
+
+        // First switch to Auto opens the one-time warning modal instead of sending immediately.
+        let first = apply_palette_action(
+            &mut state,
+            PaletteAction::SetAutonomyMode(zeal_protocol::AutonomyMode::AutoWorkspace),
+            24,
+            80,
+        );
+        assert!(first.commands.is_empty());
+        assert_eq!(
+            state.pending_confirmation,
+            Some(PendingConfirmation::EnableAutoMode {
+                session_id: Some("s1".to_string()),
+            })
+        );
+
+        // Confirming marks acknowledgment and dispatches SetAutonomyMode.
+        let confirmed_cmds = state.confirm_pending_action();
+        assert!(state.auto_mode_acknowledged);
+        assert!(confirmed_cmds.iter().any(|c| matches!(
+            c,
+            ClientCommand::SetAutonomyMode {
+                session_id,
+                mode: zeal_protocol::AutonomyMode::AutoWorkspace,
+            } if session_id == "s1"
+        )));
+
+        // Switching another thread to Auto no longer prompts.
+        state.select_session("s2".to_string());
+        let second = apply_palette_action(
+            &mut state,
+            PaletteAction::SetAutonomyMode(zeal_protocol::AutonomyMode::AutoWorkspace),
+            24,
+            80,
+        );
+        assert!(state.pending_confirmation.is_none());
+        assert!(second.commands.iter().any(|c| matches!(
+            c,
+            ClientCommand::SetAutonomyMode {
+                session_id,
+                mode: zeal_protocol::AutonomyMode::AutoWorkspace,
+            } if session_id == "s2"
+        )));
     }
 }

@@ -327,7 +327,7 @@ fn opening_settings_sections_dispatches_expected_commands() {
     assert!(
         profile_cmds
             .iter()
-            .any(|c| matches!(c, ClientCommand::GetProfileStats { days: 90 }))
+            .any(|c| matches!(c, ClientCommand::GetProfileStats { days: 180 }))
     );
     assert!(
         profile_cmds

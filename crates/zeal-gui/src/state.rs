@@ -322,6 +322,165 @@ impl ContextGauge {
     }
 }
 
+/// File attached to the chat composer awaiting submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachedFile {
+    pub path: std::path::PathBuf,
+    pub name: String,
+    pub size_bytes: Option<u64>,
+    pub is_image: bool,
+}
+
+impl AttachedFile {
+    /// Builds an [`AttachedFile`] from a local filesystem path.
+    #[must_use]
+    pub fn from_path(path: std::path::PathBuf) -> Self {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let size_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        let is_image = matches!(
+            ext.as_deref(),
+            Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" | "ico")
+        );
+        Self {
+            path,
+            name,
+            size_bytes,
+            is_image,
+        }
+    }
+}
+
+/// Formats a user prompt together with any attached files. Files inside
+/// `workspace_root` are emitted as `@relative/path` mentions; external files
+/// are referenced with their full path.
+#[must_use]
+pub fn format_prompt_with_attachments(
+    text: &str,
+    attachments: &[AttachedFile],
+    workspace_root: &str,
+) -> String {
+    let trimmed = text.trim();
+    if attachments.is_empty() {
+        return trimmed.to_string();
+    }
+    let root = std::path::Path::new(workspace_root);
+    let mut refs = Vec::with_capacity(attachments.len());
+    for file in attachments {
+        if let Ok(rel) = file.path.strip_prefix(root) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            refs.push(format!("@{rel_str}"));
+        } else {
+            refs.push(format!("[Attached file: {}]", file.path.to_string_lossy()));
+        }
+    }
+    if trimmed.is_empty() {
+        refs.join("\n")
+    } else {
+        format!("{}\n\n{trimmed}", refs.join("\n"))
+    }
+}
+
+/// Whether the New Project modal opens an existing folder or creates a new one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NewProjectMode {
+    #[default]
+    OpenExisting,
+    CreateNew,
+}
+
+/// Active text field inside the New Project modal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NewProjectField {
+    #[default]
+    Name,
+    Folder,
+}
+
+/// State for the centered New Project / Add Project modal popup.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewProjectModalState {
+    pub open: bool,
+    pub mode: NewProjectMode,
+    pub focus: NewProjectField,
+    pub name: String,
+    pub folder: String,
+    pub init_git: bool,
+    pub error: Option<String>,
+}
+
+impl NewProjectModalState {
+    /// Opens the modal, seeding the folder field from `current_workspace`.
+    pub fn open_for(&mut self, current_workspace: &str) {
+        self.open = true;
+        self.mode = NewProjectMode::OpenExisting;
+        self.focus = NewProjectField::Folder;
+        self.name.clear();
+        self.init_git = true;
+        self.error = None;
+        let current = std::path::Path::new(current_workspace);
+        self.folder = current
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(current)
+            .to_string_lossy()
+            .into_owned();
+    }
+
+    /// Closes the modal and clears transient validation errors.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.error = None;
+    }
+
+    /// Updates the folder field after choosing a directory in the native picker.
+    pub fn set_picked_folder(&mut self, path: &std::path::Path) {
+        self.folder = path.to_string_lossy().into_owned();
+        if self.mode == NewProjectMode::OpenExisting
+            && self.name.trim().is_empty()
+            && let Some(basename) = path.file_name().map(|n| n.to_string_lossy().into_owned())
+        {
+            self.name = basename;
+        }
+        self.error = None;
+    }
+
+    /// Returns the resolved project directory path for the current mode and inputs.
+    #[must_use]
+    pub fn target_path(&self) -> Option<std::path::PathBuf> {
+        let folder = self.folder.trim();
+        if folder.is_empty() {
+            return None;
+        }
+        match self.mode {
+            NewProjectMode::OpenExisting => Some(std::path::PathBuf::from(folder)),
+            NewProjectMode::CreateNew => {
+                let name = self.name.trim();
+                if name.is_empty() {
+                    None
+                } else {
+                    Some(std::path::PathBuf::from(folder).join(name))
+                }
+            }
+        }
+    }
+
+    /// Mutable reference to whichever text field currently has focus.
+    pub fn active_field_mut(&mut self) -> &mut String {
+        match self.focus {
+            NewProjectField::Name => &mut self.name,
+            NewProjectField::Folder => &mut self.folder,
+        }
+    }
+}
+
 /// Complete pure UI state for the GPUI desktop shell.
 #[derive(Debug)]
 pub struct GuiState {
@@ -347,10 +506,15 @@ pub struct GuiState {
     pub trust_banner: Option<WorkspaceTrustBanner>,
     pub context_gauge: ContextGauge,
     pub composer_text: String,
+    pub attached_files: Vec<AttachedFile>,
     pub mention_suggestions: Vec<MentionSuggestion>,
     pub mention_selected: usize,
     pub mention_query_in_flight: Option<String>,
     pub slash_open: bool,
+    pub autonomy_menu_open: bool,
+    /// Whether the user has completed the one-time safety acknowledgment for
+    /// switching into `AutonomyMode::AutoWorkspace`.
+    pub auto_mode_acknowledged: bool,
     pub search_open: bool,
     pub search_query: String,
     pub search_results: Vec<SessionSearchMatch>,
@@ -366,6 +530,7 @@ pub struct GuiState {
     pub pending_confirmation: Option<PendingConfirmation>,
     /// Confirmed action whose result is not known yet.
     pub in_flight: Option<PendingConfirmation>,
+    pub new_project_modal: NewProjectModalState,
     pub settings: SettingsViewState,
     pub theme_preference: ThemePreference,
     pub system_dark: bool,
@@ -406,10 +571,13 @@ impl GuiState {
             trust_banner: None,
             context_gauge: ContextGauge::default(),
             composer_text: String::new(),
+            attached_files: Vec::new(),
             mention_suggestions: Vec::new(),
             mention_selected: 0,
             mention_query_in_flight: None,
             slash_open: false,
+            autonomy_menu_open: false,
+            auto_mode_acknowledged: false,
             search_open: false,
             search_query: String::new(),
             search_results: Vec::new(),
@@ -424,6 +592,7 @@ impl GuiState {
             side_chat_input: String::new(),
             pending_confirmation: None,
             in_flight: None,
+            new_project_modal: NewProjectModalState::default(),
             settings: SettingsViewState::default(),
             theme_preference: ThemePreference::Dark,
             system_dark: true,
@@ -462,10 +631,12 @@ impl GuiState {
         self.worktree_pending = false;
         self.context_gauge = ContextGauge::default();
         self.composer_text.clear();
+        self.attached_files.clear();
         self.mention_suggestions.clear();
         self.mention_selected = 0;
         self.mention_query_in_flight = None;
         self.slash_open = false;
+        self.autonomy_menu_open = false;
         self.search_open = false;
         self.right_pane.reset_session_views();
         self.settings.reset_for_session(false);
@@ -519,6 +690,9 @@ impl GuiState {
     pub fn focus_composer(&mut self) {
         self.input_focus = InputFocus::Composer;
         self.search_open = false;
+        self.autonomy_menu_open = false;
+        self.left_pane.close_thread_menu();
+        self.left_pane.cancel_rename();
     }
 
     /// Opens or closes the thread search, which takes the keys while it is open.
@@ -527,6 +701,7 @@ impl GuiState {
             self.focus_composer();
         } else {
             self.search_open = true;
+            self.autonomy_menu_open = false;
             self.input_focus = InputFocus::Search;
         }
     }
@@ -534,9 +709,12 @@ impl GuiState {
     /// Where the next key goes. A focused input that is not visible gets none.
     #[must_use]
     pub fn key_target(&self) -> KeyTarget {
-        let shows = |tab| self.right_pane_open && self.right_pane.active_tab == tab;
+        let shows = |tab| self.right_pane_open && self.right_pane.is_showing_tab(tab);
         if self.pending_confirmation.is_some() {
             return KeyTarget::Confirmation;
+        }
+        if self.new_project_modal.open {
+            return KeyTarget::NewProjectModal;
         }
         if self.settings.open {
             return KeyTarget::Settings;
@@ -549,6 +727,11 @@ impl GuiState {
             InputFocus::SideChatInput if shows(RightPaneTab::SideChat) => KeyTarget::SideChat,
             InputFocus::Search if self.search_open => KeyTarget::Search,
             InputFocus::ThreadFilter if self.left_pane_open => KeyTarget::ThreadFilter,
+            InputFocus::ThreadRename
+                if self.left_pane_open && self.left_pane.renaming_session_id.is_some() =>
+            {
+                KeyTarget::ThreadRename
+            }
             _ => KeyTarget::Composer,
         }
     }
@@ -705,6 +888,19 @@ impl GuiState {
             PendingConfirmation::CleanupOrphanWorktrees { .. } => {
                 self.settings.cleaning_worktrees = true;
             }
+            PendingConfirmation::EnableAutoMode { .. } => {
+                self.auto_mode_acknowledged = true;
+                self.autonomy_mode = AutonomyMode::AutoWorkspace;
+                let mut cmds = confirmed.into_commands();
+                if let Some(save_cmd) = self.settings.build_set_config_value_command(
+                    "permissions",
+                    "auto_mode_acknowledged",
+                    "true",
+                ) {
+                    cmds.push(save_cmd);
+                }
+                return cmds;
+            }
             _ => {}
         }
         confirmed.into_commands()
@@ -722,6 +918,22 @@ impl GuiState {
     pub fn active_terminal_mut(&mut self) -> Option<&mut TerminalScreen> {
         let id = self.active_session_id.as_deref()?;
         self.right_pane.terminal_for_session_mut(id)
+    }
+
+    /// Appends local file paths to the composer attachment list, deduplicating by path.
+    pub fn attach_files(&mut self, paths: Vec<std::path::PathBuf>) {
+        for path in paths {
+            if !self.attached_files.iter().any(|f| f.path == path) {
+                self.attached_files.push(AttachedFile::from_path(path));
+            }
+        }
+    }
+
+    /// Removes the attached file at `index` if present.
+    pub fn remove_attached_file(&mut self, index: usize) {
+        if index < self.attached_files.len() {
+            self.attached_files.remove(index);
+        }
     }
 
     /// Updates the active theme polarity and surface style.
@@ -771,6 +983,9 @@ impl GuiState {
     pub fn open_settings(&mut self, section: SettingsSection) -> Vec<ClientCommand> {
         self.palette.close();
         self.search_open = false;
+        self.autonomy_menu_open = false;
+        self.left_pane.close_thread_menu();
+        self.left_pane.cancel_rename();
         self.settings.open = true;
         self.settings.feedback_message = None;
         self.settings.feedback_is_error = false;
@@ -1453,6 +1668,7 @@ impl GuiState {
                     problem,
                     false,
                 ) {
+                    self.auto_mode_acknowledged |= cfg.permissions.auto_mode_acknowledged;
                     self.shortcuts = Shortcuts::from_bindings(&cfg.keybindings.bindings);
                     if has_appearance_section {
                         self.apply_appearance_config(&cfg.appearance);
@@ -1474,6 +1690,7 @@ impl GuiState {
                     problem,
                     true,
                 ) {
+                    self.auto_mode_acknowledged |= cfg.permissions.auto_mode_acknowledged;
                     self.shortcuts = Shortcuts::from_bindings(&cfg.keybindings.bindings);
                     self.apply_appearance_config(&cfg.appearance);
                 }

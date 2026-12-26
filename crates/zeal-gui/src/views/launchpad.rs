@@ -34,32 +34,37 @@ pub(crate) fn render_launchpad(
         .child(
             div()
                 .w_full()
+                .min_w_0()
                 .max_w(px(720.0))
                 .flex()
                 .flex_col()
                 .gap_4()
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap_1()
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
                                 .text_xl()
                                 .text_color(ThemeTokens::color(tokens.text_primary))
                                 .child(sanitize_single_line(&format!("{repo_name} @ {hostname}"))),
                         )
                         .child(
                             div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
+                                .w_full()
+                                .min_w_0()
                                 .text_xs()
                                 .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child(format!("Branch: {}", sanitize_single_line(&branch_label)))
-                                .child("·")
-                                .child("Press Enter to start, @ to mention files/symbols, / for commands"),
+                                .child(format!(
+                                    "Branch: {} · Press Enter to start, @ to mention files/symbols, / for commands",
+                                    sanitize_single_line(&branch_label)
+                                )),
                         ),
                 )
                 .child(composer::render_composer(app, tokens, cx)),

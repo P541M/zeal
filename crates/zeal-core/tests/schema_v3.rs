@@ -89,7 +89,7 @@ fn v2_database_keeps_its_rows() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("user_version");
-    assert_eq!(ver, 7);
+    assert_eq!(ver, 9);
 
     for table in [
         "memories",
@@ -144,7 +144,7 @@ fn reopening_changes_nothing() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("version");
-    assert_eq!(ver, 7);
+    assert_eq!(ver, 9);
 }
 
 #[test]
