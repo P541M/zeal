@@ -1390,3 +1390,56 @@ fn model_menu_closes_on_overlay_transitions() {
     state.select_session("s2".to_string());
     assert!(!state.model_menu_open);
 }
+
+#[test]
+fn select_session_and_new_session_sync_reasoning_effort_and_context_window() {
+    use zeal_gui::models::ReasoningLevel;
+
+    let mut state = session_state();
+    state.apply_event(global_env(ServerEvent::SessionList {
+        sessions: vec![
+            SessionSummary {
+                session_id: "s1".to_string(),
+                title: "Gemini".to_string(),
+                workspace_root: "E:\\repo".to_string(),
+                autonomy_mode: AutonomyMode::Supervised,
+                active_backend: BackendKind::Native,
+                model: Some("gemini/gemini-2.5-pro".to_string()),
+                acp_agent: None,
+                reasoning_effort: Some("high".to_string()),
+                pinned: false,
+                archived: false,
+                last_message_at: 2,
+                created_at: 2,
+            },
+            SessionSummary {
+                session_id: "s2".to_string(),
+                title: "GPT-4o".to_string(),
+                workspace_root: "E:\\repo".to_string(),
+                autonomy_mode: AutonomyMode::Supervised,
+                active_backend: BackendKind::Native,
+                model: Some("openai/gpt-4o".to_string()),
+                acp_agent: None,
+                reasoning_effort: None,
+                pinned: false,
+                archived: false,
+                last_message_at: 1,
+                created_at: 1,
+            },
+        ],
+    }));
+    assert_eq!(state.active_reasoning_level(), Some(ReasoningLevel::High));
+    assert_eq!(state.context_gauge.window_tokens, 1_000_000);
+
+    state.select_session("s2".to_string());
+    assert_eq!(state.reasoning_effort, None);
+    assert_eq!(state.active_reasoning_level(), None);
+    assert_eq!(state.context_gauge.window_tokens, 128_000);
+
+    state.select_session("s1".to_string());
+    assert_eq!(state.active_reasoning_level(), Some(ReasoningLevel::High));
+    assert_eq!(state.context_gauge.window_tokens, 1_000_000);
+
+    state.begin_new_session();
+    assert_eq!(state.context_gauge.window_tokens, 1_000_000);
+}

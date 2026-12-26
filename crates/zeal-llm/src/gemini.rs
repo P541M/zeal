@@ -257,8 +257,7 @@ fn build_request_body(req: &LlmRequest) -> Value {
             let level = match lower_effort.as_str() {
                 "low" => Some("LOW"),
                 "medium" => Some("MEDIUM"),
-                "high" => Some("HIGH"),
-                "xhigh" | "max" => Some("MAX"),
+                "high" | "xhigh" | "max" => Some("HIGH"),
                 _ => None,
             };
             if let Some(lvl) = level {
@@ -269,37 +268,28 @@ fn build_request_body(req: &LlmRequest) -> Value {
             }
         } else {
             let is_flash = lower_model.contains("flash");
-            match lower_effort.as_str() {
-                "off" if is_flash => {
+            let budget = match lower_effort.as_str() {
+                "off" if is_flash => Some((0u32, false)),
+                "low" => Some((2_048u32, true)),
+                "medium" => Some((8_192u32, true)),
+                "high" => Some((16_384u32, true)),
+                "xhigh" | "max" => Some((24_576u32, true)),
+                _ => None,
+            };
+            if let Some((budget_tokens, include_thoughts)) = budget {
+                if include_thoughts {
                     gen_config["thinkingConfig"] = json!({
-                        "thinkingBudget": 0,
-                    });
-                }
-                "low" => {
-                    gen_config["thinkingConfig"] = json!({
-                        "thinkingBudget": 2_048,
+                        "thinkingBudget": budget_tokens,
                         "includeThoughts": true,
                     });
-                }
-                "medium" => {
+                    if req.max_tokens <= budget_tokens {
+                        gen_config["maxOutputTokens"] = json!(budget_tokens.saturating_add(4_096));
+                    }
+                } else {
                     gen_config["thinkingConfig"] = json!({
-                        "thinkingBudget": 8_192,
-                        "includeThoughts": true,
+                        "thinkingBudget": budget_tokens,
                     });
                 }
-                "high" => {
-                    gen_config["thinkingConfig"] = json!({
-                        "thinkingBudget": 16_384,
-                        "includeThoughts": true,
-                    });
-                }
-                "xhigh" | "max" => {
-                    gen_config["thinkingConfig"] = json!({
-                        "thinkingBudget": 24_576,
-                        "includeThoughts": true,
-                    });
-                }
-                _ => {}
             }
         }
     }
@@ -368,6 +358,13 @@ mod tests {
             pro_high["generationConfig"]["thinkingConfig"]["includeThoughts"],
             true
         );
+        assert!(
+            pro_high["generationConfig"]["maxOutputTokens"]
+                .as_u64()
+                .unwrap()
+                >= 16384 + 4096,
+            "maxOutputTokens must exceed thinkingBudget: {pro_high}"
+        );
 
         let pro_off = build_request_body(&sample_req("gemini-2.5-pro", Some("off")));
         assert!(pro_off["generationConfig"].get("thinkingConfig").is_none());
@@ -381,7 +378,7 @@ mod tests {
         let g3_xhigh = build_request_body(&sample_req("gemini-3.1-pro-preview", Some("xhigh")));
         assert_eq!(
             g3_xhigh["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-            "MAX"
+            "HIGH"
         );
         assert_eq!(
             g3_xhigh["generationConfig"]["thinkingConfig"]["includeThoughts"],

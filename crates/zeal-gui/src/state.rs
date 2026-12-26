@@ -641,6 +641,7 @@ impl GuiState {
         self.active_worktree_id = None;
         self.worktree_pending = false;
         self.context_gauge = ContextGauge::default();
+        self.sync_context_window_for_active_model();
         self.composer_text.clear();
         self.attached_files.clear();
         self.mention_suggestions.clear();
@@ -814,10 +815,12 @@ impl GuiState {
             self.active_backend = summary.active_backend;
             self.model = summary.model;
             self.acp_agent = summary.acp_agent;
+            self.reasoning_effort = summary.reasoning_effort;
             self.autonomy_mode = summary.autonomy_mode;
             self.workspace_root = summary.workspace_root;
         } else {
             self.session_title = "Session".to_string();
+            self.reasoning_effort = None;
         }
         let workspace_changed = !same_workspace(&prev_workspace, &self.workspace_root);
         if workspace_changed {
@@ -833,6 +836,7 @@ impl GuiState {
         self.thinking_started_at = None;
         self.pending_approvals.clear();
         self.context_gauge = ContextGauge::default();
+        self.sync_context_window_for_active_model();
         self.right_pane.reset_session_views();
         self.settings.reset_for_session(workspace_changed);
         self.last_seq = 0;

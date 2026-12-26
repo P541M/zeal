@@ -209,7 +209,7 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
             provider: ProviderBrand::Gemini,
             backend: BackendKind::Native,
             acp_agent: None,
-            supported_reasoning: vec![R::Low, R::Medium, R::High, R::XHigh],
+            supported_reasoning: vec![R::Low, R::Medium, R::High],
             default_reasoning: Some(R::Medium),
             unset_display_reasoning: Some(R::Medium),
             context_window_tokens: 1_000_000,
@@ -539,10 +539,15 @@ pub fn visible_provider_groups(
         }
     }
 
+    let active_model_empty = active_model.is_none_or(|s| s.trim().is_empty());
     let active_present = groups.iter().any(|g| {
-        g.models
-            .iter()
-            .any(|m| model_matches_active(m, active_backend, active_model, active_acp_agent))
+        g.models.iter().any(|m| {
+            model_matches_active(m, active_backend, active_model, active_acp_agent)
+                || (active_model_empty
+                    && m.backend == active_backend
+                    && (active_backend != BackendKind::Acp
+                        || m.acp_agent.as_deref() == active_acp_agent))
+        })
     });
 
     if !active_present {
@@ -787,5 +792,27 @@ mod tests {
                 .iter()
                 .all(|m| m.supported_reasoning.is_empty())
         );
+    }
+
+    #[test]
+    fn available_cli_with_none_model_uses_curated_model_without_duplicate_default_row() {
+        let clis = vec![
+            cli(BackendKind::Claude, None, true),
+            cli(BackendKind::Codex, None, false),
+        ];
+        let groups = visible_provider_groups(&[], &clis, BackendKind::Claude, None, None);
+        let claude_group = groups
+            .iter()
+            .find(|g| g.brand == ProviderBrand::ClaudeCode)
+            .expect("Claude Code group");
+        assert_eq!(
+            claude_group.models.len(),
+            3,
+            "must not inject duplicate Claude (default) row: {:?}",
+            claude_group.models
+        );
+        let active = resolve_active_model(&groups, BackendKind::Claude, None, None);
+        assert_eq!(active.id, "claude-opus-4-6");
+        assert!(!active.supported_reasoning.is_empty());
     }
 }

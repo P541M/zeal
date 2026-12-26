@@ -330,7 +330,11 @@ mod tests {
 
     #[test]
     fn reasoning_effort_omits_off_and_passes_active_levels() {
-        assert!(build_request_body(&sample_req(None)).get("reasoning_effort").is_none());
+        assert!(
+            build_request_body(&sample_req(None))
+                .get("reasoning_effort")
+                .is_none()
+        );
         assert!(
             build_request_body(&sample_req(Some("off")))
                 .get("reasoning_effort")

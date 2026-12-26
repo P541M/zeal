@@ -1923,6 +1923,7 @@ impl CoreEngine {
                 acp_agent,
                 reasoning_effort,
             } => {
+                let _enqueue_guard = self.enqueue_lock.lock().await;
                 let busy = self
                     .session_turns
                     .lock()
