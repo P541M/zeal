@@ -180,7 +180,6 @@ pub struct ZealGuiApp {
     pub(crate) reasoning_drag_fraction: Option<f32>,
     pub(crate) reasoning_drag_preview_level: Option<ReasoningLevel>,
     pub(crate) reasoning_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
-    pub(crate) hovered_model_spec: Option<ModelSpec>,
     left_pane_width_override: Option<f32>,
     right_pane_width_override: Option<f32>,
     resizing_pane: Option<PaneResizeSide>,
@@ -284,7 +283,6 @@ impl ZealGuiApp {
             reasoning_drag_fraction: None,
             reasoning_drag_preview_level: None,
             reasoning_slider_bounds: Rc::new(RefCell::new(None)),
-            hovered_model_spec: None,
             left_pane_width_override: None,
             right_pane_width_override: None,
             resizing_pane: None,
@@ -1752,7 +1750,6 @@ impl ZealGuiApp {
         if self.state.model_menu_open && key == "escape" {
             self.state.model_menu_open = false;
             self.state.model_search_query.clear();
-            self.hovered_model_spec = None;
             self.reasoning_dragging = false;
             self.reasoning_drag_fraction = None;
             self.reasoning_drag_preview_level = None;
@@ -2105,7 +2102,6 @@ impl Render for ZealGuiApp {
         }
 
         if !self.state.model_menu_open {
-            self.hovered_model_spec = None;
             self.reasoning_dragging = false;
             self.reasoning_drag_fraction = None;
             self.reasoning_drag_preview_level = None;
@@ -2182,7 +2178,6 @@ impl Render for ZealGuiApp {
                     if app.state.model_menu_open {
                         app.state.model_menu_open = false;
                         app.state.model_search_query.clear();
-                        app.hovered_model_spec = None;
                         app.reasoning_dragging = false;
                         app.reasoning_drag_fraction = None;
                         app.reasoning_drag_preview_level = None;

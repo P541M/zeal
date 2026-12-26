@@ -10,9 +10,7 @@ use crate::anim::{
     with_packed_alpha,
 };
 use crate::icons::{Icon, lucide_icon, provider_brand_color, provider_logo};
-use crate::models::{
-    ModelSpec, ReasoningLevel, filter_provider_groups, has_any_connected_provider,
-};
+use crate::models::{ReasoningLevel, filter_provider_groups, has_any_connected_provider};
 use crate::settings_model::{SettingsSection, format_compact_number};
 use crate::theme::ThemeTokens;
 use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
@@ -528,11 +526,6 @@ pub(crate) fn render_composer(
         .when(state.model_menu_open, |el| {
             el.child(render_model_popover(app, tokens, cx))
         })
-        .when(state.model_menu_open, |el| {
-            el.when_some(app.hovered_model_spec.clone(), |outer, hovered| {
-                outer.child(render_model_detail_card(&hovered, state.theme_mode, tokens))
-            })
-        })
         .when(state.autonomy_menu_open, |el| {
             el.child(render_autonomy_popover(app, tokens, cx))
         })
@@ -694,7 +687,6 @@ fn render_model_popover(
                 && spec.id == active_spec.id
                 && spec.acp_agent == active_spec.acp_agent;
             let spec_for_click = spec.clone();
-            let spec_for_hover = spec.clone();
             let ctx_label = spec.context_window_label();
             let id_idx = row_uid;
             row_uid += 1;
@@ -719,19 +711,6 @@ fn render_model_popover(
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .on_hover(cx.listener(move |app, &hovered, _w, cx| {
-                        if hovered {
-                            app.hovered_model_spec = Some(spec_for_hover.clone());
-                            cx.notify();
-                        } else if app.hovered_model_spec.as_ref().is_some_and(|cur| {
-                            cur.id == spec_for_hover.id
-                                && cur.backend == spec_for_hover.backend
-                                && cur.acp_agent == spec_for_hover.acp_agent
-                        }) {
-                            app.hovered_model_spec = None;
-                            cx.notify();
-                        }
-                    }))
                     .on_click(cx.listener(move |app, _ev, _w, cx| {
                         app.select_model_spec(&spec_for_click, cx);
                     }))
@@ -882,125 +861,6 @@ fn render_model_popover(
             "model-popover-enter",
             Animation::new(dur).with_easing(ease_out_cubic),
             |el, delta| el.opacity(delta).bottom(px(24.0 + delta * 12.0)),
-        )
-}
-
-/// Floating HeroUI Pro `ModelSelector.Detail` card rendered beside the popover on row hover.
-fn render_model_detail_card(
-    spec: &ModelSpec,
-    theme_mode: crate::theme::ThemeMode,
-    tokens: &ThemeTokens,
-) -> impl IntoElement {
-    let brand_color = provider_brand_color(spec.provider, theme_mode);
-
-    let rating_dots =
-        |score: u8| {
-            let mut row = div().flex().items_center().gap(px(3.0));
-            for i in 1..=5u8 {
-                let filled = i <= score;
-                row = row.child(div().size(px(6.0)).rounded_full().bg(ThemeTokens::color(
-                    if filled {
-                        tokens.accent
-                    } else {
-                        tokens.bg_pill
-                    },
-                )));
-            }
-            row
-        };
-
-    div()
-        .id("model-detail-card")
-        .occlude()
-        .absolute()
-        .bottom(px(36.0))
-        .left(px(326.0))
-        .w(px(220.0))
-        .p_3()
-        .rounded_2xl()
-        .border_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
-        .bg(ThemeTokens::color(tokens.popover_bg()))
-        .shadow_lg()
-        .flex()
-        .flex_col()
-        .gap_2p5()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(provider_logo(spec.provider, 15.0, brand_color))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .truncate()
-                        .child(sanitize_single_line(&spec.display_name)),
-                ),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .child(sanitize_single_line(&spec.description)),
-        )
-        .child(
-            div()
-                .pt_1p5()
-                .border_t_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child("Speed"),
-                        )
-                        .child(rating_dots(spec.speed)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child("Intelligence"),
-                        )
-                        .child(rating_dots(spec.intelligence)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child("Context"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(spec.context_window_label()),
-                        ),
-                ),
         )
 }
 
