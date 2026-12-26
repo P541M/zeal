@@ -28,6 +28,10 @@ pub struct SandboxPolicy {
     /// where masked by `denied_read_paths`. Used for the active external
     /// agent's own state directory.
     pub always_writable_roots: Vec<PathBuf>,
+    /// Writable roots that had no link in their path when the policy was built. They are
+    /// left out as soon as one leads somewhere else, because a sandboxed process can have
+    /// replaced a directory with a link.
+    pub fixed_roots: Vec<PathBuf>,
     pub denied_read_paths: Vec<PathBuf>,
     pub allow_network: bool,
     pub max_memory_bytes: Option<u64>,
@@ -45,6 +49,7 @@ impl SandboxPolicy {
             temp_dir: PathBuf::new(),
             extra_writable_roots: Vec::new(),
             always_writable_roots: Vec::new(),
+            fixed_roots: Vec::new(),
             denied_read_paths: Vec::new(),
             allow_network: true,
             max_memory_bytes: None,
@@ -62,10 +67,43 @@ impl SandboxPolicy {
             temp_dir,
             extra_writable_roots: Vec::new(),
             always_writable_roots: Vec::new(),
+            fixed_roots: Vec::new(),
             denied_read_paths: Vec::new(),
             allow_network: true,
             max_memory_bytes: None,
             max_processes: None,
+        }
+    }
+
+    /// The policy with the real path of everything it names, for the process that is about
+    /// to start. Leaves out writable roots that do not exist, on which `bwrap` fails.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn resolved(&self) -> Self {
+        let canon =
+            |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let non_empty = |path: &Path| {
+            if path.as_os_str().is_empty() {
+                PathBuf::new()
+            } else {
+                canon(path)
+            }
+        };
+        let writable = |roots: &[PathBuf]| {
+            roots
+                .iter()
+                .filter_map(|root| {
+                    let real = std::fs::canonicalize(root).ok()?;
+                    (real == *root || !self.fixed_roots.contains(root)).then_some(real)
+                })
+                .collect()
+        };
+        Self {
+            workspace_root: non_empty(&self.workspace_root),
+            temp_dir: non_empty(&self.temp_dir),
+            extra_writable_roots: writable(&self.extra_writable_roots),
+            always_writable_roots: writable(&self.always_writable_roots),
+            denied_read_paths: self.denied_read_paths.iter().map(|p| canon(p)).collect(),
+            ..self.clone()
         }
     }
 }
@@ -510,5 +548,41 @@ mod tests {
                 "expected {var}=/sbx/tmp in {active_env:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_fixed_root_is_left_out_once_it_became_a_link() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let base = std::fs::canonicalize(dir.path()).expect("base");
+        let (state, outside) = (base.join("state"), base.join("outside"));
+        std::fs::create_dir(&state).expect("state");
+        std::fs::create_dir(&outside).expect("outside");
+        let mut policy = SandboxPolicy::for_workspace(
+            SandboxMode::WorkspaceWrite,
+            base.clone(),
+            base.join("missing"),
+        );
+        policy.always_writable_roots = vec![state.clone(), base.join("gone")];
+        policy.fixed_roots = vec![state.clone()];
+        assert_eq!(
+            policy.resolved().always_writable_roots,
+            std::slice::from_ref(&state)
+        );
+
+        std::fs::remove_dir(&state).expect("remove");
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(clean_temp_path(&state))
+            .arg(clean_temp_path(&outside))
+            .output()
+            .is_ok_and(|out| out.status.success());
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &state).is_ok();
+        assert!(linked, "failed to create a link");
+        assert!(policy.resolved().always_writable_roots.is_empty());
+        // The user can still name a link in the settings.
+        policy.fixed_roots.clear();
+        assert_eq!(policy.resolved().always_writable_roots, [outside]);
     }
 }

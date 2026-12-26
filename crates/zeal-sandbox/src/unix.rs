@@ -47,37 +47,6 @@ fn find_in_path(name: &str) -> Option<std::path::PathBuf> {
         .find(|p| p.is_file())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn canonicalize_policy_for_runtime(policy: &SandboxPolicy) -> SandboxPolicy {
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let mut resolved = policy.clone();
-    if !resolved.workspace_root.as_os_str().is_empty() {
-        resolved.workspace_root = canon(&resolved.workspace_root);
-    }
-    if !resolved.temp_dir.as_os_str().is_empty() {
-        resolved.temp_dir = canon(&resolved.temp_dir);
-    }
-    resolved.extra_writable_roots = resolved
-        .extra_writable_roots
-        .iter()
-        // `bwrap` fails on a path that does not exist.
-        .filter(|p| p.exists())
-        .map(|p| canon(p))
-        .collect();
-    resolved.always_writable_roots = resolved
-        .always_writable_roots
-        .iter()
-        .filter(|p| p.exists())
-        .map(|p| canon(p))
-        .collect();
-    resolved.denied_read_paths = resolved
-        .denied_read_paths
-        .iter()
-        .map(|p| canon(p))
-        .collect();
-    resolved
-}
-
 /// Wraps `(program, args)` with `sandbox-exec` (macOS) or `bwrap` (Linux) when
 /// `policy.mode != SandboxMode::Off` and the platform wrapper binary is installed.
 #[must_use]
@@ -93,7 +62,7 @@ pub fn wrap_command_argv(
     #[cfg(target_os = "macos")]
     {
         if Path::new("/usr/bin/sandbox-exec").is_file() {
-            let resolved = canonicalize_policy_for_runtime(policy);
+            let resolved = policy.resolved();
             let profile = build_seatbelt_profile(&resolved);
             let mut argv = vec!["-p".to_string(), profile, program.to_string()];
             argv.extend(args.iter().cloned());
@@ -107,7 +76,7 @@ pub fn wrap_command_argv(
     #[cfg(target_os = "linux")]
     {
         if let Some(bwrap) = find_in_path("bwrap") {
-            let mut resolved = canonicalize_policy_for_runtime(policy);
+            let mut resolved = policy.resolved();
             // Only mount --tmpfs for existing directories; mask existing files with
             // --ro-bind /dev/null and skip non-existent paths so --ro-bind / / never
             // fails with EROFS/ENOTDIR.

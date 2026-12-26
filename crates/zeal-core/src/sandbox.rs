@@ -55,7 +55,12 @@ fn agent_state_var(backend: BackendKind) -> Option<&'static str> {
 /// could have made that link, in this or any other workspace: the policy of the next session
 /// would open whatever the link leads to.
 fn directory_from(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
-    let dir = value.map(PathBuf::from).filter(|dir| dir.is_absolute())?;
+    // Drops `.` and separators at the end, which would lead through a link when it is checked.
+    let dir: PathBuf = value
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())?
+        .components()
+        .collect();
     if dir.components().any(|part| part == Component::ParentDir)
         || dir.ancestors().any(is_untrusted_link)
     {
@@ -70,8 +75,9 @@ fn directory_from(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
 
 /// Whether `path` is a link that did not come with the system, such as `/tmp` on macOS.
 fn is_untrusted_link(path: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => return err.kind() != std::io::ErrorKind::NotFound,
     };
     let in_root = path.parent().is_some_and(|dir| dir.parent().is_none());
     meta.is_symlink() && !in_root && !is_made_by_administrator(&meta)
@@ -258,6 +264,7 @@ pub(crate) fn build_sandbox_policy_with_mode(
     ];
     let mut extra_writable_roots = settings.extra_writable_roots.clone();
     let mut always_writable_roots = Vec::new();
+    let mut fixed_roots = Vec::new();
 
     if let Some(home) = dirs::home_dir() {
         for rel in SECRET_HOME_PATHS {
@@ -273,14 +280,17 @@ pub(crate) fn build_sandbox_policy_with_mode(
         if let Some(dir) = directory_from(std::env::var_os(name))
             && needs_own_root(&dir, workspace_root, &extra_writable_roots)
         {
+            fixed_roots.push(dir.clone());
             extra_writable_roots.push(dir);
         }
     }
-    always_writable_roots.extend(
-        backend
-            .and_then(agent_state_var)
-            .and_then(|name| directory_from(std::env::var_os(name))),
-    );
+    if let Some(dir) = backend
+        .and_then(agent_state_var)
+        .and_then(|name| directory_from(std::env::var_os(name)))
+    {
+        fixed_roots.push(dir.clone());
+        always_writable_roots.push(dir);
+    }
     if mode == SandboxMode::WorkspaceWrite && SandboxRunner::capabilities().fs_write_isolation {
         create_missing_caches(&extra_writable_roots[settings.extra_writable_roots.len()..]);
     }
@@ -293,6 +303,7 @@ pub(crate) fn build_sandbox_policy_with_mode(
         temp_dir,
         extra_writable_roots,
         always_writable_roots,
+        fixed_roots,
         denied_read_paths,
         allow_network: settings.allow_network,
         max_memory_bytes: settings
@@ -761,13 +772,16 @@ mod tests {
         let from = |dir: PathBuf| directory_from(Some(dir.into()));
         assert_eq!(from(link.clone()), None);
         assert_eq!(from(link.join("state")), None);
+        assert_eq!(from(link.join("")), None);
+        assert_eq!(from(link.join(".")), None);
         assert_eq!(from(link.join("missing")), None);
         assert_eq!(from(ws.join("..").join("outside")), None);
         assert_eq!(from(ws.join("state")), Some(ws.join("state")));
         assert_eq!(from(outside.join("missing")), Some(outside.join("missing")));
         // The target may be gone, and come back later.
         std::fs::remove_dir_all(&outside).expect("remove target");
-        assert_eq!(from(link), None);
+        assert_eq!(from(link.clone()), None);
+        assert_eq!(from(link.join("")), None);
     }
 
     #[test]
