@@ -1004,6 +1004,7 @@ impl TuiApp {
                 worktree_id,
                 applied_files,
                 applied_hunks,
+                ..
             } => {
                 self.push_system(format!(
                     "merged {applied_hunks} hunk(s) from {worktree_id} ({})",
@@ -1115,7 +1116,12 @@ impl TuiApp {
             }
             ServerEvent::SessionSearchResults { .. }
             | ServerEvent::MentionSuggestions { .. }
-            | ServerEvent::WorkspaceInfo { .. } => {}
+            | ServerEvent::WorkspaceInfo { .. }
+            | ServerEvent::WorkspaceFileList { .. }
+            | ServerEvent::WorkspaceFileContent { .. }
+            | ServerEvent::TerminalStarted { .. }
+            | ServerEvent::TerminalOutput { .. }
+            | ServerEvent::TerminalExited { .. } => {}
         }
     }
 

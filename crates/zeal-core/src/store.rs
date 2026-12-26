@@ -2748,5 +2748,10 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::SessionSearchResults { .. } => "session_search_results",
         ServerEvent::MentionSuggestions { .. } => "mention_suggestions",
         ServerEvent::WorkspaceInfo { .. } => "workspace_info",
+        ServerEvent::WorkspaceFileList { .. } => "workspace_file_list",
+        ServerEvent::WorkspaceFileContent { .. } => "workspace_file_content",
+        ServerEvent::TerminalStarted { .. } => "terminal_started",
+        ServerEvent::TerminalOutput { .. } => "terminal_output",
+        ServerEvent::TerminalExited { .. } => "terminal_exited",
     }
 }

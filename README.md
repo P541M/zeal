@@ -5,7 +5,7 @@
 
 A fast, native Rust coding agent workspace (interactive `ratatui` TUI, headless CLI, and native `gpui` desktop app) that treats its own native Rust agent engine and subscribed CLI agents (**Claude Code**, **Codex CLI**, **Gemini CLI**, **OpenCode**, and custom ACP agents) as equal, first-class peers.
 
-> **Status:** Early development — **Phases 0–3 & Phase 4A complete**, next up **Phase 4B (GPUI 3-Pane Mission Control, Embedded Terminal & Command Palette)**.
+> **Status:** Early development — **Phases 0–3, 4A & 4B complete**, next up **Phase 4C (Settings hot-reload, Profile 90-day heatmap, Skills Hub & TUI Settings/heatmap parity)**.
 
 ## Why Zeal?
 
@@ -30,7 +30,7 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI, headless 
 - [Phase 3B Design](docs/superpowers/specs/2026-12-23-phase-3b-design.md) & [Phase 3B Implementation Plan](docs/superpowers/plans/2026-12-23-phase-3b-sandbox-handoff-ratelimit.md) — Completed design and task-by-task plan for Phase 3B.
 - [Phase 3C Design](docs/superpowers/specs/2026-12-23-phase-3c-design.md) & [Phase 3C Implementation Plan](docs/superpowers/plans/2026-12-23-phase-3c-orchestration-and-queue.md) — Completed design and task-by-task plan for Phase 3C.
 - [Phase 4A Design](docs/superpowers/specs/2026-12-25-phase-4a-design.md) & [Phase 4A Implementation Plan](docs/superpowers/plans/2026-12-25-phase-4a-gpui-shell-and-chat.md) — Completed design and task-by-task plan for Phase 4A.
-- [Phase 4B Design](docs/superpowers/specs/2026-12-25-phase-4b-design.md) & [Phase 4B Implementation Plan](docs/superpowers/plans/2026-12-25-phase-4b-mission-control-and-palette.md) — 3-pane Mission Control, Side Chat, Diffs/Worktrees, Files viewer, Checkpoints, embedded PTY terminal & Command Palette.
+- [Phase 4B Design](docs/superpowers/specs/2026-12-25-phase-4b-design.md) & [Phase 4B Implementation Plan](docs/superpowers/plans/2026-12-25-phase-4b-mission-control-and-palette.md) — Completed design and task-by-task plan for Phase 4B (3-pane Mission Control, Side Chat, Diffs/Worktrees, Files viewer, Checkpoints, embedded PTY terminal & Command Palette).
 - [Phase 4C Design](docs/superpowers/specs/2026-12-25-phase-4c-design.md) & [Phase 4C Implementation Plan](docs/superpowers/plans/2026-12-25-phase-4c-settings-heatmap-and-skills.md) — Settings hot-reload, Profile 90-day heatmap, Skills Hub & TUI Settings/heatmap parity.
 
 ## Roadmap
@@ -48,7 +48,7 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI, headless 
 | **Phase 3B** | Baseline OS `SandboxRunner` (D20), mid-session backend handoff, rate-limit tracking | Complete |
 | **Phase 3C** | Internal MCP Bridge (D18), hierarchical delegation, background task queue, cross-agent review | Complete |
 | **Phase 4A** | GPUI desktop shell (`zeal-gui`), daemon bridge, launchpad & streaming Markdown chat, FTS5 search, `@` autocomplete, Solid/Frosted themes | Complete |
-| **Phase 4B** | GPUI 3-pane Mission Control (Left Pane, Right Pane Side Chat/Diffs/Files/Checkpoints/Terminal), Focus Mode & Command Palette (`Ctrl+K`) | Planned |
+| **Phase 4B** | GPUI 3-pane Mission Control (Left Pane, Right Pane Side Chat/Diffs/Files/Checkpoints/Terminal), Focus Mode & Command Palette (`Ctrl+K`) | Complete |
 | **Phase 4C** | Settings hot-reload (`Ctrl+,`), Profile 90-day heatmap, Skills Hub, full Settings UI & TUI Settings/heatmap parity | Planned |
 | **Phase 5** | CDP browser automation (`zeal-browser`), advanced sandbox network policies, packaging & release | Planned |
 
@@ -63,6 +63,8 @@ zeal gui --no-daemon --backend native
 ```
 
 - **Zero-Clutter Canvas:** Opens into a centered New-Chat launchpad (`workspace @ hostname`, checkout mode `Local`/`Worktree`, active Git branch, context gauge) and docks into a ~720px streaming Markdown reading column with auto-folding tool activity trees, inline permission approval cards, and Workspace Trust banners.
+- **3-Pane Mission Control & Focus Mode:** Toggle the collapsible Left Pane (`Ctrl+B` / `◧`: workspaces, virtualized threads, background tasks/subagents, live provider health) and tabbed Right Pane (`Ctrl+J` / `◨`: Side Chat, Diffs & Worktrees with hunk selection and inline cross-review findings, protected-path-safe Files viewer with `@path:start-end` line mentions, Checkpoints rewind timeline, and daemon-managed Embedded PTY Terminal). Toggle Focus Mode (`Ctrl+Shift+F`) to collapse both panes and restore them later.
+- **Command Palette & Keyboard Shortcuts:** Press `Ctrl+K` / `Cmd+K` to fuzzy-search commands, sessions, and workspace files. While the embedded terminal has focus, all keys (including `Ctrl+C`, `Ctrl+K`, `Tab`, and `Escape`) go directly to the shell; press `F6` at any time to leave terminal focus back to the composer.
 - **Search & Mentions:** Full-text FTS5 thread search (`SearchSessions`) across titles and redacted messages, plus live `@` mention autocomplete (`ResolveMentionQuery`) across workspace files, symbols, Git diffs, and connected plugins (protected secret paths excluded).
 - **Themes & Surfaces:** Supports Light and Dark modes with Solid and Frosted Glass (`WindowBackgroundAppearance::Blurred`) window surfaces.
 

@@ -161,6 +161,48 @@ fn is_foreign_device(root: &Path, raw: &str) -> bool {
     found.is_some() && (found.as_deref() == Some("") || found != prefix(root))
 }
 
+/// Returns `true` if any path segment names a Windows reserved device
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), with or without
+/// an extension or trailing dots/spaces.
+pub(crate) fn is_windows_reserved_device_name(raw: &str) -> bool {
+    for segment in raw.split(['/', '\\']) {
+        let trimmed = segment.trim_end_matches(['.', ' ']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let stem = trimmed.split('.').next().unwrap_or(trimmed);
+        let upper = stem.to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Validates that `raw_path` resolves inside `root` and is not a protected path.
 /// Returns `(posix_relative_path, canonical_path)`.
 pub(crate) fn resolve_and_validate_path(
@@ -172,7 +214,10 @@ pub(crate) fn resolve_and_validate_path(
     if trimmed.is_empty() {
         return Err("path must not be empty".to_string());
     }
-    if has_windows_ads(trimmed) || is_foreign_device(root, trimmed) {
+    if has_windows_ads(trimmed)
+        || is_foreign_device(root, trimmed)
+        || is_windows_reserved_device_name(trimmed)
+    {
         return Err(format!("'{trimmed}' is not a valid workspace path"));
     }
 
@@ -215,6 +260,58 @@ pub(crate) fn resolve_and_validate_file(
     Ok((rel_posix, canonical_target))
 }
 
+/// Whether `file` is the one at the canonical path `expected`. A path that is checked before
+/// and after opening can still have led elsewhere in between.
+pub(crate) fn is_opened_from(file: &File, expected: &Path) -> bool {
+    path_of_open_file(file).is_ok_and(|path| canonicalize_with_ancestors(&path) == expected)
+}
+
+#[cfg(windows)]
+fn path_of_open_file(file: &File) -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+    let mut buf = vec![0u16; 1024];
+    loop {
+        let capacity = u32::try_from(buf.len()).map_err(std::io::Error::other)?;
+        // SAFETY: the handle is open while `file` is borrowed, and `buf` has `capacity`
+        // elements.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), capacity, 0)
+        } as usize;
+        if len == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if len < buf.len() {
+            return Ok(std::ffi::OsString::from_wide(&buf[..len]).into());
+        }
+        // The path did not fit; `len` is the size it needs.
+        buf.resize(len + 1, 0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn path_of_open_file(file: &File) -> std::io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: the descriptor is open while `file` is borrowed, and `F_GETPATH` writes at most
+    // `PATH_MAX` bytes.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    buf.truncate(buf.iter().position(|&b| b == 0).unwrap_or(buf.len()));
+    Ok(std::ffi::OsString::from_vec(buf).into())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn path_of_open_file(file: &File) -> std::io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
 /// Re-validates `raw_path` inside `root`, reads it (or an optional 1-based
 /// inclusive line range), redacts secrets before cutting, and bounds to
 /// `max_file_bytes.min(remaining_bytes)`.
@@ -253,7 +350,10 @@ pub(crate) fn read_bounded_file(
         return Err(format!("'{rel}' is not a regular file"));
     }
     // Re-check canonical path after opening to guard against symlink/junction swaps.
-    let _ = resolve_and_validate_file(root, raw_path, globs)?;
+    let (_, rechecked) = resolve_and_validate_file(root, raw_path, globs)?;
+    if !is_opened_from(&file, &rechecked) {
+        return Err(format!("'{rel}' changed while it was opened"));
+    }
 
     let cap = max_file_bytes.min(remaining_bytes);
 

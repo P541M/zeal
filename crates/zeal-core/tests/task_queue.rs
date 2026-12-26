@@ -1,8 +1,10 @@
+#[path = "../../zeal-workspace/tests/support/git.rs"]
+mod git;
+
 use serde_json::json;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,12 +24,7 @@ use zeal_protocol::{
 
 fn init_git_repo(dir: &Path) {
     let run = |args: &[&str]| {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .status()
-            .expect("git command");
-        assert!(status.success(), "git {args:?} failed");
+        git::run_git(dir, args);
     };
     run(&["init", "-b", "main"]);
     // A watcher per repository, which some systems start by default, can block Git.

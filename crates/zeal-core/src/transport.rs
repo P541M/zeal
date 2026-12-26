@@ -1,5 +1,6 @@
 use crate::CoreError;
 use crate::engine::{CommandOutcome, CoreEngine};
+use crate::terminal::TerminalFollower;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
@@ -26,10 +27,17 @@ impl InProcessClient {
     /// task that bridges commands and deduplicated session event streams.
     pub async fn connect(engine: Arc<CoreEngine>) -> Result<Self, CoreError> {
         let broadcast_rx = engine.subscribe_broadcast();
+        let terminal_rx = engine.subscribe_terminal_events();
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
 
-        tokio::spawn(run_transport_loop(engine, broadcast_rx, cmd_rx, event_tx));
+        tokio::spawn(run_transport_loop(
+            engine,
+            broadcast_rx,
+            terminal_rx,
+            cmd_rx,
+            event_tx,
+        ));
 
         Ok(Self { cmd_tx, event_rx })
     }
@@ -63,6 +71,7 @@ async fn send_rejected(event_tx: &mpsc::Sender<EventEnvelope>, reason: String) -
 async fn run_transport_loop(
     engine: Arc<CoreEngine>,
     mut broadcast_rx: broadcast::Receiver<EventEnvelope>,
+    mut terminal_rx: broadcast::Receiver<EventEnvelope>,
     mut cmd_rx: mpsc::Receiver<ClientCommand>,
     event_tx: mpsc::Sender<EventEnvelope>,
 ) {
@@ -71,6 +80,7 @@ async fn run_transport_loop(
     // Highest sequence number already delivered to this client per session (including
     // `SessionCreated` forwarded from `CreateSession` prior to `SubscribeSession`).
     let mut delivered_seq: HashMap<String, u64> = HashMap::new();
+    let mut terminals = TerminalFollower::default();
 
     loop {
         tokio::select! {
@@ -197,6 +207,7 @@ async fn run_transport_loop(
                                 }
                             }
                             Ok(CommandOutcome::Direct(event)) => {
+                                terminals.note(&event);
                                 let env = EventEnvelope {
                                     session_id: String::new(),
                                     seq: 0,
@@ -270,6 +281,31 @@ async fn run_transport_loop(
                     Err(broadcast::error::RecvError::Closed) => {
                         break;
                     }
+                }
+            }
+
+            term_res = terminal_rx.recv() => {
+                match term_res {
+                    Ok(envelope) => {
+                        if !subscriptions.contains_key(&envelope.session_id) {
+                            continue;
+                        }
+                        terminals.note(&envelope.event);
+                        if event_tx.send(envelope).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // A slow client loses old output, but must not miss that a terminal
+                        // ended. Persisted events are on their own channel.
+                        for env in engine.catch_up_terminals(&terminals) {
+                            terminals.note(&env.event);
+                            if event_tx.send(env).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {}
                 }
             }
         }

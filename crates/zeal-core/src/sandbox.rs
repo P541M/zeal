@@ -352,6 +352,20 @@ pub(crate) fn build_turn_sandbox_policy(
     )
 }
 
+/// Builds a [`SandboxPolicy`] for the user's interactive terminal in a session.
+///
+/// Follows `settings.mode` like a turn, but no external agent runs in it, so it gets no
+/// agent's state paths.
+#[must_use]
+pub(crate) fn build_terminal_sandbox_policy(
+    settings: &SandboxSettings,
+    cwd: &Path,
+    state_dir: &Path,
+    session_id: &str,
+) -> SandboxPolicy {
+    build_sandbox_policy_with_mode(settings, settings.mode, None, cwd, state_dir, session_id)
+}
+
 /// Builds a [`SandboxPolicy`] for a delegated subagent.
 #[must_use]
 pub(crate) fn build_child_sandbox_policy(
@@ -673,6 +687,26 @@ mod tests {
                 SandboxMode::WorkspaceWrite
             }
         );
+    }
+
+    #[test]
+    fn a_terminal_follows_the_mode_and_gets_no_agent_state() {
+        let state_dir = Path::new("state/zeal");
+        for mode in [
+            SandboxMode::Off,
+            SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceWrite,
+        ] {
+            let settings = SandboxSettings {
+                mode,
+                ..SandboxSettings::default()
+            };
+            let policy =
+                build_terminal_sandbox_policy(&settings, Path::new("ws"), state_dir, "sess-1");
+            assert_eq!(policy.mode, mode);
+            assert!(policy.always_writable_roots.is_empty());
+            assert!(policy.denied_read_paths.contains(&state_dir.to_path_buf()));
+        }
     }
 
     #[test]

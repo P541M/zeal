@@ -1,0 +1,744 @@
+//! Pure, headless-testable UI decision helpers for Mission Control, Focus Mode,
+//! Command Palette dispatch, destructive-action confirmations, terminal sizing,
+//! keyboard routing, and untrusted text sanitization.
+
+use crate::palette::PaletteAction;
+use crate::right_pane::{RightPaneTab, build_terminal_input_command};
+use crate::state::GuiState;
+use crate::terminal_model::{
+    TermColor, TerminalInputModes, TerminalModifiers, encode_terminal_key, encode_terminal_paste,
+};
+use crate::theme::ThemeTokens;
+use zeal_protocol::{BackendKind, ClientCommand, WorkspaceRef};
+
+/// Documented shortcut that always leaves terminal focus back to the composer.
+pub const LEAVE_TERMINAL_KEY: &str = "f6";
+
+const MIN_CENTER_WIDTH: f32 = 360.0;
+const MIN_LEFT_WIDTH: f32 = 180.0;
+const DEFAULT_LEFT_WIDTH: f32 = 232.0;
+const MIN_RIGHT_WIDTH: f32 = 240.0;
+const MAX_RIGHT_WIDTH: f32 = 440.0;
+
+/// Which input target currently owns keyboard events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum InputFocus {
+    #[default]
+    Composer,
+    SideChatInput,
+    Terminal,
+    Search,
+    ThreadFilter,
+}
+
+/// Where the next key goes. An open modal takes keys from every other target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyTarget {
+    Confirmation,
+    Palette,
+    Terminal,
+    Search,
+    SideChat,
+    ThreadFilter,
+    Composer,
+}
+
+/// Destructive or mutating action awaiting explicit in-window user confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingConfirmation {
+    RewindCheckpoint {
+        session_id: String,
+        checkpoint_id: String,
+        summary: String,
+    },
+    DiscardWorktree {
+        worktree_id: String,
+    },
+    MergeWorktreeHunks {
+        worktree_id: String,
+        hunk_ids: Vec<String>,
+        file_count: usize,
+    },
+    CloseTerminal {
+        session_id: String,
+    },
+    RestartTerminal {
+        session_id: String,
+        rows: u16,
+        cols: u16,
+    },
+    StopAgents {
+        session_id: String,
+    },
+}
+
+impl PendingConfirmation {
+    /// Short title rendered in the confirmation modal header.
+    #[must_use]
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::RewindCheckpoint { .. } => "Confirm Rewind",
+            Self::DiscardWorktree { .. } => "Confirm Discard Worktree",
+            Self::MergeWorktreeHunks { .. } => "Confirm Merge Hunks",
+            Self::CloseTerminal { .. } => "Close Terminal",
+            Self::RestartTerminal { .. } => "Restart Terminal",
+            Self::StopAgents { .. } => "Stop Subagents",
+        }
+    }
+
+    /// Plain-text description explaining what confirming will do.
+    #[must_use]
+    pub fn description(&self) -> String {
+        match self {
+            Self::RewindCheckpoint {
+                checkpoint_id,
+                summary,
+                ..
+            } => format!(
+                "Rewind workspace files and conversation to checkpoint {} ({}). A safety snapshot will be saved first.",
+                sanitize_single_line(checkpoint_id),
+                sanitize_single_line(summary)
+            ),
+            Self::DiscardWorktree { worktree_id } => format!(
+                "Permanently discard worktree {} and all unmerged changes inside it.",
+                sanitize_single_line(worktree_id)
+            ),
+            Self::MergeWorktreeHunks {
+                worktree_id,
+                hunk_ids,
+                file_count,
+            } => format!(
+                "Apply {} selected hunk(s) across {} file(s) from worktree {} into the primary checkout.",
+                hunk_ids.len(),
+                file_count,
+                sanitize_single_line(worktree_id)
+            ),
+            Self::CloseTerminal { .. } | Self::RestartTerminal { .. } => {
+                "A shell is running in this terminal. It ends, with everything it started."
+                    .to_string()
+            }
+            Self::StopAgents { .. } => {
+                "Stops the current turn of the session and all of its subagents.".to_string()
+            }
+        }
+    }
+
+    /// Whether an event reports the end of this action, so that nothing else that changes
+    /// files can start before.
+    #[must_use]
+    pub const fn reports_completion(&self) -> bool {
+        matches!(
+            self,
+            Self::RewindCheckpoint { .. }
+                | Self::DiscardWorktree { .. }
+                | Self::MergeWorktreeHunks { .. }
+        )
+    }
+
+    /// Converts the confirmed action into its wire [`ClientCommand`]s.
+    #[must_use]
+    pub fn into_commands(self) -> Vec<ClientCommand> {
+        let command = match self {
+            Self::RewindCheckpoint {
+                session_id,
+                checkpoint_id,
+                ..
+            } => ClientCommand::RestoreCheckpoint {
+                session_id,
+                checkpoint_id,
+            },
+            Self::DiscardWorktree { worktree_id } => ClientCommand::RemoveWorktree {
+                worktree_id,
+                force: true,
+            },
+            Self::MergeWorktreeHunks {
+                worktree_id,
+                hunk_ids,
+                ..
+            } => ClientCommand::ApplyWorktreeHunks {
+                worktree_id,
+                selected_hunk_ids: hunk_ids,
+            },
+            Self::CloseTerminal { session_id } => ClientCommand::CloseTerminal { session_id },
+            Self::RestartTerminal {
+                session_id,
+                rows,
+                cols,
+            } => {
+                return vec![
+                    ClientCommand::CloseTerminal {
+                        session_id: session_id.clone(),
+                    },
+                    ClientCommand::StartTerminal {
+                        session_id,
+                        cols,
+                        rows,
+                    },
+                ];
+            }
+            Self::StopAgents { session_id } => ClientCommand::CancelTurn { session_id },
+        };
+        vec![command]
+    }
+}
+
+/// Result of dispatching a confirmed [`PaletteAction`].
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PaletteDispatch {
+    pub commands: Vec<ClientCommand>,
+    pub focus_terminal: bool,
+}
+
+/// Decision for a key event while the embedded terminal owns keyboard focus.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TerminalKeyDecision {
+    LeaveTerminal,
+    Send(ClientCommand),
+    Ignore,
+}
+
+/// Routes a key event while the terminal has focus.
+///
+/// `F6` always leaves the terminal. All other keys (including `Ctrl+C`,
+/// `Ctrl+K`, `Tab`, and `Escape`) are encoded and forwarded to the PTY.
+#[must_use]
+pub fn route_terminal_key(
+    key: &str,
+    mods: TerminalModifiers,
+    text: Option<&str>,
+    session_id: &str,
+    modes: TerminalInputModes,
+) -> TerminalKeyDecision {
+    if key.eq_ignore_ascii_case(LEAVE_TERMINAL_KEY) && !mods.ctrl && !mods.alt && !mods.shift {
+        return TerminalKeyDecision::LeaveTerminal;
+    }
+    let Some(bytes) = encode_terminal_key(key, mods, text, modes) else {
+        return TerminalKeyDecision::Ignore;
+    };
+    let data = String::from_utf8_lossy(&bytes).into_owned();
+    TerminalKeyDecision::Send(build_terminal_input_command(session_id.to_string(), data))
+}
+
+/// Encodes clipboard text for pasting into the focused terminal.
+#[must_use]
+pub fn build_terminal_paste_command(
+    session_id: &str,
+    text: &str,
+    bracketed_paste: bool,
+) -> ClientCommand {
+    let bytes = encode_terminal_paste(text, bracketed_paste);
+    let data = String::from_utf8_lossy(&bytes).into_owned();
+    build_terminal_input_command(session_id.to_string(), data)
+}
+
+#[inline]
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Strips unsafe C0/C1 control characters (preserving `\n` and `\t`) and Unicode
+/// bidirectional override/isolate characters from untrusted text.
+#[must_use]
+pub fn sanitize_untrusted_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if is_bidi_control(ch) {
+            continue;
+        }
+        if ch == '\n' || ch == '\t' || !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Sanitizes untrusted text for single-line labels (collapsing newlines/tabs to
+/// spaces and removing control and bidi characters).
+#[must_use]
+pub fn sanitize_single_line(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if is_bidi_control(ch) {
+            continue;
+        }
+        if ch == '\n' || ch == '\r' || ch == '\t' {
+            out.push(' ');
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Whether `ch` changes how text looks without being visible itself.
+fn is_hidden(ch: char) -> bool {
+    is_bidi_control(ch)
+        || ch.is_control()
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{115F}'
+                | '\u{1160}'
+                | '\u{17B4}'
+                | '\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200D}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{2060}'..='\u{2065}'
+                | '\u{206A}'..='\u{206F}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFFB}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
+}
+
+/// One line of code for a review: characters that cannot be seen are written out, such as
+/// `<U+202E>`, because the file gets them all the same.
+#[must_use]
+pub fn reveal_hidden_characters(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for ch in line.chars() {
+        if ch == '\t' {
+            out.push_str("    ");
+        } else if is_hidden(ch) {
+            out.push_str(&format!("<U+{:04X}>", u32::from(ch)));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Splits `line` so that every part fits into `cols` columns of a monospace font. Counts
+/// characters outside ASCII as wide.
+#[must_use]
+pub fn wrap_columns(line: &str, cols: usize) -> Vec<String> {
+    let cols = cols.max(2);
+    let mut parts = Vec::new();
+    let mut part = String::new();
+    let mut used = 0;
+    for ch in line.chars() {
+        let width = if ch.is_ascii() { 1 } else { 2 };
+        if used + width > cols {
+            parts.push(std::mem::take(&mut part));
+            used = 0;
+        }
+        part.push(ch);
+        used += width;
+    }
+    parts.push(part);
+    parts
+}
+
+/// Computes `(left_width, right_width)` in logical pixels so the centered chat
+/// canvas always keeps a usable minimum width even at 900 px window width.
+#[must_use]
+pub fn compute_pane_widths(window_width: f32, left_open: bool, right_open: bool) -> (f32, f32) {
+    let mut left = if left_open { DEFAULT_LEFT_WIDTH } else { 0.0 };
+    let mut right = if right_open {
+        (window_width * 0.34).clamp(MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH)
+    } else {
+        0.0
+    };
+
+    let available_for_panes = (window_width - MIN_CENTER_WIDTH).max(0.0);
+    let total = left + right;
+    if total > available_for_panes && total > 0.0 {
+        if left_open && right_open {
+            let scale = available_for_panes / total;
+            left = (left * scale).max(MIN_LEFT_WIDTH.min(available_for_panes * 0.42));
+            right = (available_for_panes - left).max(0.0);
+            if right < MIN_RIGHT_WIDTH && available_for_panes >= MIN_LEFT_WIDTH + MIN_RIGHT_WIDTH {
+                right = MIN_RIGHT_WIDTH;
+                left = available_for_panes - right;
+            }
+        } else if left_open {
+            left = available_for_panes.min(DEFAULT_LEFT_WIDTH);
+        } else if right_open {
+            right = available_for_panes.min(MAX_RIGHT_WIDTH);
+        }
+    }
+    (left.floor(), right.floor())
+}
+
+/// Computes terminal `(rows, cols)` from the available pane pixel dimensions
+/// and monospace cell metrics.
+#[must_use]
+pub fn compute_terminal_grid(
+    pane_width_px: f32,
+    pane_height_px: f32,
+    cell_width_px: f32,
+    cell_height_px: f32,
+) -> (u16, u16) {
+    let cw = cell_width_px.max(1.0);
+    let ch = cell_height_px.max(1.0);
+    let cols = (pane_width_px.max(0.0) / cw).floor().clamp(2.0, 500.0) as u16;
+    let rows = (pane_height_px.max(0.0) / ch).floor().clamp(2.0, 200.0) as u16;
+    (rows, cols)
+}
+
+/// Returns the refresh commands to send when the Left Pane is opened.
+#[must_use]
+pub fn commands_for_left_pane_open(_state: &GuiState) -> Vec<ClientCommand> {
+    vec![
+        ClientCommand::ListSessions,
+        ClientCommand::ListTasks,
+        ClientCommand::CheckProviderHealth,
+    ]
+}
+
+/// Returns the data-fetch commands to send when selecting or opening a Right
+/// Pane tab for the active session.
+#[must_use]
+pub fn commands_for_right_tab(
+    state: &mut GuiState,
+    tab: RightPaneTab,
+    term_rows: u16,
+    term_cols: u16,
+) -> Vec<ClientCommand> {
+    let Some(session_id) = state.active_session_id.clone() else {
+        return Vec::new();
+    };
+    match tab {
+        RightPaneTab::SideChat => Vec::new(),
+        RightPaneTab::Diffs => {
+            let mut cmds = vec![ClientCommand::ListWorktrees { session_id }];
+            if let Some(wt) = state.active_worktree_id.clone() {
+                state.right_pane.diffs.expect_worktree(Some(wt.clone()));
+                cmds.push(ClientCommand::GetWorktreeDiff { worktree_id: wt });
+            }
+            cmds
+        }
+        RightPaneTab::Files => {
+            let dir = state.right_pane.files.current_dir.clone();
+            state.right_pane.files.expect_dir(dir.clone());
+            vec![ClientCommand::ListWorkspaceFiles {
+                session_id,
+                path: dir,
+            }]
+        }
+        RightPaneTab::Checkpoints => vec![ClientCommand::ListCheckpoints { session_id }],
+        RightPaneTab::Terminal => {
+            if state.right_pane.terminal_for_session(&session_id).is_none() {
+                let rows = term_rows.max(2);
+                let cols = term_cols.max(2);
+                state.right_pane.open_terminal(&session_id, rows, cols);
+                vec![ClientCommand::StartTerminal {
+                    session_id,
+                    cols,
+                    rows,
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// Returns the commands that load everything shown for `session_id`, which was just opened or
+/// connected to again.
+#[must_use]
+pub fn commands_for_session(
+    state: &mut GuiState,
+    session_id: &str,
+    term_rows: u16,
+    term_cols: u16,
+) -> Vec<ClientCommand> {
+    let session_id = session_id.to_string();
+    let mut commands = vec![
+        // From the start, so returning to a session on the same connection shows its history.
+        ClientCommand::ResyncSession {
+            session_id: session_id.clone(),
+        },
+        ClientCommand::GetWorkspaceTrust {
+            workspace: WorkspaceRef::Session {
+                session_id: session_id.clone(),
+            },
+        },
+        ClientCommand::GetWorkspaceInfo {
+            workspace_root: state.workspace_root.clone(),
+        },
+        ClientCommand::ListWorktrees { session_id },
+    ];
+    // The diff follows once the worktrees are known.
+    if state.right_pane_open && state.right_pane.active_tab != RightPaneTab::Diffs {
+        let tab = state.right_pane.active_tab;
+        commands.extend(commands_for_right_tab(state, tab, term_rows, term_cols));
+    }
+    commands
+}
+
+/// Applies a [`PaletteAction`] to `state` and returns the [`ClientCommand`]s to
+/// send over `GuiBridge`.
+#[must_use]
+pub fn apply_palette_action(
+    state: &mut GuiState,
+    action: PaletteAction,
+    term_rows: u16,
+    term_cols: u16,
+) -> PaletteDispatch {
+    let mut dispatch = PaletteDispatch::default();
+    match action {
+        PaletteAction::NewSession => {
+            let backend = Some(state.active_backend);
+            let model = state.model.clone();
+            let autonomy_mode = Some(state.autonomy_mode);
+            let acp_agent = state.acp_agent.clone();
+            let workspace_root = state.workspace_root.clone();
+            state.begin_new_session();
+            dispatch.commands.push(ClientCommand::CreateSession {
+                workspace_root,
+                title: None,
+                backend,
+                model,
+                autonomy_mode,
+                acp_agent,
+            });
+        }
+        PaletteAction::SwitchSession(session_id) => {
+            state.search_open = false;
+            state.select_session(session_id.clone());
+            dispatch.commands = commands_for_session(state, &session_id, term_rows, term_cols);
+        }
+        PaletteAction::OpenSideChat => {
+            state.right_pane_open = true;
+            state.saved_panes_before_focus = None;
+            state.right_pane.active_tab = RightPaneTab::SideChat;
+            dispatch.commands =
+                commands_for_right_tab(state, RightPaneTab::SideChat, term_rows, term_cols);
+        }
+        PaletteAction::OpenDiffs => {
+            state.right_pane_open = true;
+            state.saved_panes_before_focus = None;
+            state.right_pane.active_tab = RightPaneTab::Diffs;
+            dispatch.commands =
+                commands_for_right_tab(state, RightPaneTab::Diffs, term_rows, term_cols);
+        }
+        PaletteAction::OpenFiles => {
+            state.right_pane_open = true;
+            state.saved_panes_before_focus = None;
+            state.right_pane.active_tab = RightPaneTab::Files;
+            dispatch.commands =
+                commands_for_right_tab(state, RightPaneTab::Files, term_rows, term_cols);
+        }
+        PaletteAction::OpenCheckpoints => {
+            state.right_pane_open = true;
+            state.saved_panes_before_focus = None;
+            state.right_pane.active_tab = RightPaneTab::Checkpoints;
+            dispatch.commands =
+                commands_for_right_tab(state, RightPaneTab::Checkpoints, term_rows, term_cols);
+        }
+        PaletteAction::OpenTerminal => {
+            state.right_pane_open = true;
+            state.saved_panes_before_focus = None;
+            state.right_pane.active_tab = RightPaneTab::Terminal;
+            dispatch.focus_terminal = true;
+            dispatch.commands =
+                commands_for_right_tab(state, RightPaneTab::Terminal, term_rows, term_cols);
+        }
+        PaletteAction::ToggleLeftPane => {
+            state.toggle_left_pane();
+            if state.left_pane_open {
+                dispatch.commands = commands_for_left_pane_open(state);
+            }
+        }
+        PaletteAction::ToggleRightPane => {
+            state.toggle_right_pane();
+            if state.right_pane_open {
+                let tab = state.right_pane.active_tab;
+                dispatch.commands = commands_for_right_tab(state, tab, term_rows, term_cols);
+            }
+        }
+        PaletteAction::ToggleFocusMode => {
+            state.toggle_focus_mode();
+            if state.left_pane_open {
+                dispatch.commands.extend(commands_for_left_pane_open(state));
+            }
+            if state.right_pane_open {
+                let tab = state.right_pane.active_tab;
+                dispatch
+                    .commands
+                    .extend(commands_for_right_tab(state, tab, term_rows, term_cols));
+            }
+        }
+        PaletteAction::SwitchBackendHandoff => {
+            if let Some(session_id) = state.active_session_id.clone() {
+                let target_backend = match state.active_backend {
+                    BackendKind::Claude => BackendKind::Codex,
+                    BackendKind::Codex => BackendKind::Native,
+                    BackendKind::Native | BackendKind::Acp | BackendKind::Echo => {
+                        BackendKind::Claude
+                    }
+                };
+                dispatch.commands.push(ClientCommand::SwitchBackend {
+                    session_id,
+                    target_backend,
+                    target_model: None,
+                    target_acp_agent: None,
+                    reason: Some("Switched via Command Palette".to_string()),
+                });
+            }
+        }
+        PaletteAction::SetAutonomyMode(mode) => {
+            if let Some(session_id) = state.active_session_id.clone() {
+                dispatch
+                    .commands
+                    .push(ClientCommand::SetAutonomyMode { session_id, mode });
+            } else {
+                state.autonomy_mode = mode;
+            }
+        }
+        PaletteAction::CompactSession => {
+            if let Some(session_id) = state.active_session_id.clone() {
+                dispatch
+                    .commands
+                    .push(ClientCommand::CompactSession { session_id });
+            }
+        }
+        PaletteAction::OpenFile(path) => {
+            state.right_pane_open = true;
+            state.saved_panes_before_focus = None;
+            state.right_pane.active_tab = RightPaneTab::Files;
+            if let Some(session_id) = state.active_session_id.clone() {
+                let command = state.right_pane.files.read_page(&session_id, path, 1);
+                dispatch.commands.push(command);
+            }
+        }
+    }
+    dispatch
+}
+
+/// Converts a [`TermColor`] into a packed `0xRRGGBBAA` color using `tokens`.
+#[must_use]
+pub fn term_color_packed(color: TermColor, is_fg: bool, tokens: &ThemeTokens) -> u32 {
+    match color {
+        TermColor::Default => {
+            if is_fg {
+                tokens.text_primary
+            } else {
+                tokens.bg_code
+            }
+        }
+        TermColor::Rgb(r, g, b) => pack_rgb(r, g, b),
+        TermColor::Indexed(idx) => ansi_256_packed(idx),
+    }
+}
+
+#[inline]
+const fn pack_rgb(r: u8, g: u8, b: u8) -> u32 {
+    ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | 0xFF
+}
+
+#[inline]
+const fn cube_channel(c: u8) -> u8 {
+    if c == 0 { 0 } else { 55 + c * 40 }
+}
+
+const fn ansi_256_packed(idx: u8) -> u32 {
+    match idx {
+        0 => 0x1E222AFF,
+        1 => 0xE06C75FF,
+        2 => 0x98C379FF,
+        3 => 0xE5C07BFF,
+        4 => 0x61AFEFFFu32,
+        5 => 0xC678DDFF,
+        6 => 0x56B6C2FF,
+        7 => 0xABB2BFFF,
+        8 => 0x5C6370FF,
+        9 => 0xF07178FF,
+        10 => 0xA9DC76FF,
+        11 => 0xFFD866FF,
+        12 => 0x78DCE8FF,
+        13 => 0xAB9DF2FF,
+        14 => 0x89DDFFFF,
+        15 => 0xFFFFFFFF,
+        16..=231 => {
+            let v = idx - 16;
+            let r = v / 36;
+            let g = (v % 36) / 6;
+            let b = v % 6;
+            pack_rgb(cube_channel(r), cube_channel(g), cube_channel(b))
+        }
+        232..=255 => {
+            let level = 8 + (idx - 232) * 10;
+            pack_rgb(level, level, level)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_terminal_key_leaves_on_f6_and_forwards_ctrl_c_ctrl_k_tab_escape() {
+        let modes = TerminalInputModes::default();
+        let none = TerminalModifiers::default();
+        let ctrl = TerminalModifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            route_terminal_key("f6", none, None, "s1", modes),
+            TerminalKeyDecision::LeaveTerminal
+        );
+        assert!(matches!(
+            route_terminal_key("c", ctrl, None, "s1", modes),
+            TerminalKeyDecision::Send(ClientCommand::RunTerminalInput { ref session_id, .. })
+            if session_id == "s1"
+        ));
+        assert!(matches!(
+            route_terminal_key("k", ctrl, None, "s1", modes),
+            TerminalKeyDecision::Send(ClientCommand::RunTerminalInput { .. })
+        ));
+        assert!(matches!(
+            route_terminal_key("tab", none, None, "s1", modes),
+            TerminalKeyDecision::Send(ClientCommand::RunTerminalInput { .. })
+        ));
+        assert!(matches!(
+            route_terminal_key("escape", none, None, "s1", modes),
+            TerminalKeyDecision::Send(ClientCommand::RunTerminalInput { .. })
+        ));
+    }
+
+    #[test]
+    fn code_shows_what_is_hidden_and_wraps() {
+        assert_eq!(
+            reveal_hidden_characters("a\u{202E}b\u{200B}\tc\x1b"),
+            "a<U+202E>b<U+200B>    c<U+001B>"
+        );
+        for hidden in [
+            '\u{AD}',
+            '\u{61C}',
+            '\u{2028}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{FE0F}',
+            '\u{FEFF}',
+            '\u{1D173}',
+            '\u{E0041}',
+            '\u{E0100}',
+        ] {
+            assert_eq!(
+                reveal_hidden_characters(&hidden.to_string()),
+                format!("<U+{:04X}>", u32::from(hidden))
+            );
+        }
+        assert_eq!(wrap_columns("abcdef", 4), ["abcd", "ef"]);
+        assert_eq!(wrap_columns("ab漢c", 4), ["ab漢", "c"]);
+        assert_eq!(wrap_columns("", 4), [""]);
+        assert_eq!(wrap_columns("漢", 0), ["漢"]);
+    }
+}

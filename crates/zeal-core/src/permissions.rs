@@ -851,6 +851,20 @@ impl PermissionBroker {
         match_command_prefix(&self.config.shell_allowlist, trimmed)
     }
 
+    /// Returns `true` if `canonical_target` is a hard-protected secret path or
+    /// strict control path (`.git` / `.zeal`) that must never be silently read.
+    #[must_use]
+    pub(crate) fn is_protected_read_path(
+        &self,
+        canonical_target: &Path,
+        canonical_ws: &Path,
+        overlay: &PolicyOverlay,
+    ) -> bool {
+        let canonical_state = canonicalize_with_ancestors(&self.state_dir);
+        self.is_hard_protected_secret(canonical_target, canonical_ws, &canonical_state, overlay)
+            || is_strict_control_path(canonical_target, canonical_ws)
+    }
+
     fn is_hard_protected_secret(
         &self,
         canonical_target: &Path,

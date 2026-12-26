@@ -9,7 +9,7 @@ pub use redact::{StreamRedactor, redact_secrets};
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// Kind of client connecting to `zeal-daemon`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -609,6 +609,70 @@ pub struct SkillInfo {
     pub detail: Option<String>,
 }
 
+/// One entry returned by [`ServerEvent::WorkspaceFileList`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceFileEntry {
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: Option<u64>,
+}
+
+/// Sensitive text value that serializes transparently on the wire while
+/// redacting its contents in [`std::fmt::Debug`] output.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretText(String);
+
+impl SecretText {
+    /// Creates a new [`SecretText`] from any string-like value.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Explicitly returns the underlying text.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Consumes the wrapper and returns the underlying `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+
+    /// Returns the byte length of the underlying text.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns `true` when the underlying text is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<String> for SecretText {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for SecretText {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl std::fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 /// Commands sent from a client (TUI, GUI, CLI, or test harness) to `zeal-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -848,6 +912,42 @@ pub enum ClientCommand {
     GetWorkspaceInfo {
         workspace_root: String,
     },
+    /// Lists non-excluded files and directories under `session_id`'s workspace.
+    ListWorkspaceFiles {
+        session_id: String,
+        #[serde(default)]
+        path: Option<String>,
+    },
+    /// Reads a line range from a workspace file, enforcing protected-path checks.
+    ReadWorkspaceFile {
+        session_id: String,
+        path: String,
+        #[serde(default)]
+        start_line: Option<usize>,
+        #[serde(default)]
+        end_line: Option<usize>,
+    },
+    /// Starts an interactive daemon-managed PTY terminal for `session_id`.
+    StartTerminal {
+        session_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    /// Writes interactive user keystrokes to `session_id`'s PTY terminal.
+    RunTerminalInput {
+        session_id: String,
+        data: SecretText,
+    },
+    /// Resizes `session_id`'s interactive PTY terminal.
+    ResizeTerminal {
+        session_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    /// Closes `session_id`'s interactive PTY terminal and cleans up its process tree.
+    CloseTerminal {
+        session_id: String,
+    },
 }
 
 impl ClientCommand {
@@ -883,6 +983,10 @@ impl ClientCommand {
                 | Self::CancelTask { .. }
                 | Self::RequestCrossReview { .. }
                 | Self::AddressReviewFindings { .. }
+                | Self::StartTerminal { .. }
+                | Self::RunTerminalInput { .. }
+                | Self::ResizeTerminal { .. }
+                | Self::CloseTerminal { .. }
         )
     }
 }
@@ -1030,6 +1134,7 @@ pub enum ServerEvent {
         worktree_id: String,
         applied_files: Vec<String>,
         applied_hunks: usize,
+        applied_hunk_ids: Vec<String>,
     },
     HandoffCreated {
         handoff_id: String,
@@ -1117,6 +1222,42 @@ pub enum ServerEvent {
         git_branch: Option<String>,
         is_git_repo: bool,
     },
+    WorkspaceFileList {
+        session_id: String,
+        path: Option<String>,
+        entries: Vec<WorkspaceFileEntry>,
+    },
+    WorkspaceFileContent {
+        session_id: String,
+        path: String,
+        start_line: usize,
+        total_lines: usize,
+        truncated: bool,
+        content: String,
+    },
+    /// Answers `StartTerminal`, for a new terminal and for one that was already running.
+    /// Also sent again when a client missed output.
+    TerminalStarted {
+        session_id: String,
+        /// Tells this terminal from earlier ones of the same session, which have lower ids.
+        terminal_id: u64,
+        /// Number of the last output that `tail` includes.
+        output_seq: u64,
+        /// Recent output, which replaces everything the client shows.
+        tail: String,
+    },
+    TerminalOutput {
+        session_id: String,
+        terminal_id: u64,
+        /// Counts up by one with every output of this terminal.
+        output_seq: u64,
+        data: String,
+    },
+    TerminalExited {
+        session_id: String,
+        terminal_id: u64,
+        exit_code: Option<i32>,
+    },
 }
 
 #[cfg(test)]
@@ -1125,7 +1266,7 @@ mod tests {
 
     #[test]
     fn protocol_version_is_nonzero() {
-        assert_eq!(PROTOCOL_VERSION, 10);
+        assert_eq!(PROTOCOL_VERSION, 11);
     }
 
     #[test]

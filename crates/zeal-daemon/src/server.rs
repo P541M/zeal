@@ -9,6 +9,7 @@ use tokio::io::{AsyncWriteExt, WriteHalf};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
+use zeal_core::terminal::TerminalFollower;
 use zeal_core::{CommandOutcome, CoreEngine, ZealPaths, write_owner_only_file};
 use zeal_protocol::{
     ClientCommand, EventEnvelope, Hello, HelloResponse, PROTOCOL_VERSION, ServerEvent, read_frame,
@@ -210,6 +211,7 @@ async fn handle_connection(
     // Subscribe to live broadcast before processing any commands so
     // subscribe-before-replay deduplication has zero gap.
     let mut broadcast_rx = engine.subscribe_broadcast();
+    let mut terminal_rx = engine.subscribe_terminal_events();
 
     // Dedicated cancel-safe reader task so `tokio::select!` never drops
     // `read_frame` mid-frame.
@@ -226,6 +228,7 @@ async fn handle_connection(
     let mut subscriptions: HashMap<String, u64> = HashMap::new();
     // Highest sequence number already delivered to this client per session.
     let mut delivered_seq: HashMap<String, u64> = HashMap::new();
+    let mut terminals = TerminalFollower::default();
 
     loop {
         tokio::select! {
@@ -360,6 +363,7 @@ async fn handle_connection(
                                 }
                             }
                             Ok(CommandOutcome::Direct(event)) => {
+                                terminals.note(&event);
                                 let env = EventEnvelope {
                                     session_id: String::new(),
                                     seq: 0,
@@ -440,6 +444,33 @@ async fn handle_connection(
                     Err(broadcast::error::RecvError::Closed) => {
                         break;
                     }
+                }
+            }
+
+            term_res = terminal_rx.recv(), if allow_privileged => {
+                match term_res {
+                    Ok(envelope) => {
+                        if !subscriptions.contains_key(&envelope.session_id) {
+                            continue;
+                        }
+                        terminals.note(&envelope.event);
+                        if write_frame(&mut writer, &envelope).await.is_err() {
+                            reader_task.abort();
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // A slow client loses old output, but must not miss that a terminal
+                        // ended. Persisted events are on their own channel.
+                        for env in engine.catch_up_terminals(&terminals) {
+                            terminals.note(&env.event);
+                            if write_frame(&mut writer, &env).await.is_err() {
+                                reader_task.abort();
+                                return;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {}
                 }
             }
         }

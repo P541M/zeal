@@ -22,7 +22,7 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/P541M/zeal"
-rust-version = "1.85"
+rust-version = "1.86"
 
 [workspace.dependencies]
 zeal-protocol = { path = "crates/zeal-protocol" }
@@ -66,10 +66,11 @@ tree-sitter-python = "0.23"
 tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
 url = "2"
+vt100 = "0.18.1"
 dirs = "6"
 rusqlite = { version = "0.32", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
-ratatui = "0.29"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_28", "layout-cache"] }
 crossterm = "0.28"
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"

@@ -11,7 +11,7 @@ use zeal_core::{CoreEngine, EventStore, ZealConfig, ZealPaths};
 use zeal_daemon::{DaemonClient, DaemonError, DaemonServer, ipc};
 use zeal_protocol::{
     AutonomyMode, ClientCommand, ClientKind, EventEnvelope, Hello, HelloResponse, PROTOCOL_VERSION,
-    ServerEvent, WorkspaceRef, WorkspaceTrustState, read_frame, write_frame,
+    SecretText, ServerEvent, WorkspaceRef, WorkspaceTrustState, read_frame, write_frame,
 };
 
 fn test_paths(dir: &TempDir) -> ZealPaths {
@@ -914,4 +914,218 @@ async fn mcp_child_is_registered_as_descendant() {
         .expect("server join")
         .expect("server result");
     assert!(!registry.is_descendant(pid));
+}
+
+#[tokio::test]
+async fn terminal_events_reach_only_subscribed_privileged_clients_never_descendants() {
+    let dir = TempDir::new().expect("tempdir");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+    let paths = test_paths(&dir);
+    let engine = new_test_engine(&paths);
+
+    let server = DaemonServer::bind(paths.clone(), Arc::clone(&engine)).expect("bind server");
+    let registry = server.child_registry();
+    let shutdown = CancellationToken::new();
+    let server_task = tokio::spawn(server.serve(shutdown.clone()));
+
+    // Connect two privileged clients BEFORE registering our PID as a descendant.
+    let mut priv_sub = DaemonClient::connect(&paths, ClientKind::Gui)
+        .await
+        .expect("connect priv_sub");
+    let mut priv_unsub = DaemonClient::connect(&paths, ClientKind::Tui)
+        .await
+        .expect("connect priv_unsub");
+
+    // Now simulate a child descendant connecting to the daemon.
+    registry.register_child(std::process::id());
+    let mut descendant_sub = DaemonClient::connect(&paths, ClientKind::Test)
+        .await
+        .expect("connect descendant_sub");
+
+    priv_sub
+        .send_command(ClientCommand::CreateSession {
+            workspace_root: ws.to_string_lossy().into_owned(),
+            title: Some("Terminal Isolation".to_string()),
+            backend: None,
+            model: None,
+            autonomy_mode: None,
+            acp_agent: None,
+        })
+        .await
+        .expect("create session");
+
+    let created = recv_with_timeout(&mut priv_sub).await;
+    let session_id = match created.event {
+        ServerEvent::SessionCreated { session_id, .. } => session_id,
+        other => panic!("expected SessionCreated, got {other:?}"),
+    };
+
+    // Subscribe both priv_sub and descendant_sub; leave priv_unsub unsubscribed.
+    priv_sub
+        .send_command(ClientCommand::SubscribeSession {
+            session_id: session_id.clone(),
+            last_seen_seq: 0,
+        })
+        .await
+        .expect("subscribe priv_sub");
+    let _ = recv_with_timeout(&mut priv_sub).await; // ReplayComplete
+
+    descendant_sub
+        .send_command(ClientCommand::SubscribeSession {
+            session_id: session_id.clone(),
+            last_seen_seq: 0,
+        })
+        .await
+        .expect("subscribe descendant_sub");
+    // Drain SessionCreated + ReplayComplete on descendant_sub.
+    loop {
+        let env = recv_with_timeout(&mut descendant_sub).await;
+        if matches!(env.event, ServerEvent::ReplayComplete { .. }) {
+            break;
+        }
+    }
+
+    // Descendant cannot start or write to the terminal.
+    descendant_sub
+        .send_command(ClientCommand::StartTerminal {
+            session_id: session_id.clone(),
+            cols: 80,
+            rows: 24,
+        })
+        .await
+        .expect("descendant start terminal");
+    let rej = recv_with_timeout(&mut descendant_sub).await;
+    assert!(matches!(rej.event, ServerEvent::CommandRejected { .. }));
+
+    // Privileged client starts terminal and runs an echo command.
+    priv_sub
+        .send_command(ClientCommand::StartTerminal {
+            session_id: session_id.clone(),
+            cols: 100,
+            rows: 30,
+        })
+        .await
+        .expect("priv start terminal");
+
+    #[cfg(windows)]
+    let cmd_line = "echo DAEMON_%OS%_77\r\n";
+    #[cfg(windows)]
+    let marker = "DAEMON_Windows_NT_77";
+    #[cfg(not(windows))]
+    let cmd_line = "echo DAEMON_$((70+7))\n";
+    #[cfg(not(windows))]
+    let marker = "DAEMON_77";
+
+    priv_sub
+        .send_command(ClientCommand::RunTerminalInput {
+            session_id: session_id.clone(),
+            data: SecretText::from(cmd_line),
+        })
+        .await
+        .expect("priv terminal input");
+
+    // Privileged subscribed client receives TerminalOutput containing the marker.
+    let mut output = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !output.contains(marker) {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for terminal output; got: {output:?}"
+        );
+        let env = timeout(rem, priv_sub.recv_event())
+            .await
+            .expect("timeout")
+            .expect("recv")
+            .expect("open");
+        if let ServerEvent::TerminalOutput {
+            session_id: sid,
+            data,
+            ..
+        } = env.event
+        {
+            assert_eq!(sid, session_id);
+            output.push_str(&data);
+        }
+    }
+
+    // Close terminal and verify privileged client receives TerminalExited.
+    priv_sub
+        .send_command(ClientCommand::CloseTerminal {
+            session_id: session_id.clone(),
+        })
+        .await
+        .expect("close terminal");
+    let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let rem = exit_deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for TerminalExited");
+        let env = timeout(rem, priv_sub.recv_event())
+            .await
+            .expect("timeout")
+            .expect("recv")
+            .expect("open");
+        if matches!(
+            env.event,
+            ServerEvent::TerminalExited {
+                session_id: ref sid,
+                ..
+            } if sid == &session_id
+        ) {
+            break;
+        }
+    }
+
+    // Now send a normal session message; descendant_sub must receive the session
+    // turn events with ZERO TerminalOutput or TerminalExited events before them.
+    priv_sub
+        .send_command(ClientCommand::SendMessage {
+            session_id: session_id.clone(),
+            content: "sync-barrier".to_string(),
+        })
+        .await
+        .expect("send sync barrier");
+
+    let descendant_events = collect_until_idle(&mut descendant_sub).await;
+    assert!(
+        descendant_events.iter().all(|e| !matches!(
+            e.event,
+            ServerEvent::TerminalStarted { .. }
+                | ServerEvent::TerminalOutput { .. }
+                | ServerEvent::TerminalExited { .. }
+        )),
+        "descendant must NEVER receive terminal events: {descendant_events:?}"
+    );
+
+    // Unsubscribed privileged client must also receive ZERO terminal events.
+    priv_unsub
+        .send_command(ClientCommand::ListSessions)
+        .await
+        .expect("list sessions on unsub");
+    let unsub_resp = recv_with_timeout(&mut priv_unsub).await;
+    assert!(
+        matches!(unsub_resp.event, ServerEvent::SessionList { .. }),
+        "unsubscribed client received unexpected event before SessionList: {:?}",
+        unsub_resp.event
+    );
+
+    // SQLite must contain zero terminal events.
+    let persisted = engine.events_since(&session_id, 0).await.expect("events");
+    assert!(
+        persisted.iter().all(|e| !matches!(
+            e.event,
+            ServerEvent::TerminalStarted { .. }
+                | ServerEvent::TerminalOutput { .. }
+                | ServerEvent::TerminalExited { .. }
+        )),
+        "SQLite must not persist terminal events"
+    );
+
+    shutdown.cancel();
+    timeout(Duration::from_secs(15), server_task)
+        .await
+        .expect("server end")
+        .expect("server join")
+        .expect("server result");
 }

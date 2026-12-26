@@ -6,9 +6,10 @@ use zeal_protocol::{
     MAX_FRAME_BYTES, McpServerInfo, McpServerState, MemoryChange, MemoryEntry, MemoryProvenance,
     MemoryScope, MentionSuggestion, MentionSuggestionKind, PROTOCOL_VERSION, PermissionDecision,
     PermissionScope, PinSource, PinnedItem, PluginInfo, ProjectConfigFile, ProtocolError,
-    ReviewFinding, ReviewSeverity, ServerEvent, SessionSearchMatch, SessionSummary, SkillInfo,
-    SkillState, SubagentSummary, TaskIsolation, TaskStatus, TaskSummary, UsageRow, WorkspaceRef,
-    WorkspaceTrustState, WorktreeStatus, WorktreeSummary, read_frame, write_frame,
+    ReviewFinding, ReviewSeverity, SecretText, ServerEvent, SessionSearchMatch, SessionSummary,
+    SkillInfo, SkillState, SubagentSummary, TaskIsolation, TaskStatus, TaskSummary, UsageRow,
+    WorkspaceFileEntry, WorkspaceRef, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
+    read_frame, write_frame,
 };
 
 #[tokio::test]
@@ -66,7 +67,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 10);
+    assert_eq!(PROTOCOL_VERSION, 11);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -495,7 +496,7 @@ fn restricted_trust_states() {
 async fn roundtrip_phase_3a_acp_and_worktree_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 10);
+    assert_eq!(PROTOCOL_VERSION, 11);
     assert_eq!(BackendKind::Acp.as_str(), "acp");
 
     for mode in [CheckoutMode::Local, CheckoutMode::Worktree] {
@@ -518,7 +519,7 @@ async fn roundtrip_phase_3a_acp_and_worktree_types() {
         path: "src/lib.rs".to_string(),
         status: FileDiffStatus::Modified,
         hunks: vec![DiffHunk {
-            id: "src/lib.rs#0:deadbeef".to_string(),
+            id: "src/lib.rs#deadbeef".to_string(),
             old_start: 1,
             old_lines: 2,
             new_start: 1,
@@ -567,7 +568,7 @@ async fn roundtrip_phase_3a_acp_and_worktree_types() {
         },
         ClientCommand::ApplyWorktreeHunks {
             worktree_id: "wt-1".to_string(),
-            selected_hunk_ids: vec!["src/lib.rs#0:deadbeef".to_string()],
+            selected_hunk_ids: vec!["src/lib.rs#deadbeef".to_string()],
         },
         ClientCommand::RemoveWorktree {
             worktree_id: "wt-1".to_string(),
@@ -635,6 +636,7 @@ async fn roundtrip_phase_3a_acp_and_worktree_types() {
             worktree_id: "wt-1".to_string(),
             applied_files: vec!["src/lib.rs".to_string()],
             applied_hunks: 1,
+            applied_hunk_ids: vec!["src/lib.rs#deadbeef".to_string()],
         },
     ];
     for (idx, event) in events.into_iter().enumerate() {
@@ -667,7 +669,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 10);
+    assert_eq!(PROTOCOL_VERSION, 11);
     assert_eq!(SandboxMode::default(), SandboxMode::WorkspaceWrite);
 
     for mode in [
@@ -750,7 +752,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 async fn phase_2b2_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 10);
+    assert_eq!(PROTOCOL_VERSION, 11);
 
     let commands = [
         ClientCommand::CompactSession {
@@ -920,7 +922,7 @@ async fn phase_2b2_types_round_trip() {
 async fn phase_2b3_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 10);
+    assert_eq!(PROTOCOL_VERSION, 11);
 
     let commands = [
         ClientCommand::SendPrompt {
@@ -1072,7 +1074,7 @@ fn redaction_takes_linear_time_for_repeated_markers() {
 async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 10);
+    assert_eq!(PROTOCOL_VERSION, 11);
     assert_eq!(HookStage::PreMerge.as_str(), "pre_merge");
     assert_eq!(TaskIsolation::default(), TaskIsolation::Worktree);
 
@@ -1257,7 +1259,7 @@ async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
 async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 10);
+    assert_eq!(PROTOCOL_VERSION, 11);
 
     let kinds = [
         MentionSuggestionKind::File,
@@ -1355,4 +1357,184 @@ async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
         let decoded: Option<EventEnvelope> = read_frame(&mut client).await.unwrap();
         assert_eq!(decoded, Some(env));
     }
+}
+
+#[tokio::test]
+async fn roundtrip_phase_4b_files_and_terminal_types() {
+    let (mut client, mut server) = tokio::io::duplex(32 * 1024);
+
+    assert_eq!(PROTOCOL_VERSION, 11);
+
+    let entries = vec![
+        WorkspaceFileEntry {
+            path: "src".to_string(),
+            is_dir: true,
+            size_bytes: None,
+        },
+        WorkspaceFileEntry {
+            path: "src/lib.rs".to_string(),
+            is_dir: false,
+            size_bytes: Some(2048),
+        },
+    ];
+
+    let commands = [
+        (
+            ClientCommand::ListWorkspaceFiles {
+                session_id: "sess-4b".to_string(),
+                path: Some("src".to_string()),
+            },
+            false,
+        ),
+        (
+            ClientCommand::ReadWorkspaceFile {
+                session_id: "sess-4b".to_string(),
+                path: "src/lib.rs".to_string(),
+                start_line: Some(10),
+                end_line: Some(40),
+            },
+            false,
+        ),
+        (
+            ClientCommand::StartTerminal {
+                session_id: "sess-4b".to_string(),
+                cols: 120,
+                rows: 32,
+            },
+            true,
+        ),
+        (
+            ClientCommand::RunTerminalInput {
+                session_id: "sess-4b".to_string(),
+                data: SecretText::from("echo hello\n"),
+            },
+            true,
+        ),
+        (
+            ClientCommand::ResizeTerminal {
+                session_id: "sess-4b".to_string(),
+                cols: 80,
+                rows: 24,
+            },
+            true,
+        ),
+        (
+            ClientCommand::CloseTerminal {
+                session_id: "sess-4b".to_string(),
+            },
+            true,
+        ),
+    ];
+
+    for (cmd, expected_privileged) in &commands {
+        assert_eq!(
+            cmd.is_privileged(),
+            *expected_privileged,
+            "unexpected privilege for {cmd:?}"
+        );
+        write_frame(&mut client, cmd).await.unwrap();
+        let decoded: Option<ClientCommand> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded.as_ref(), Some(cmd));
+    }
+
+    // Verify #[serde(default)] on optional fields.
+    let list_json = r#"{"type":"list_workspace_files","session_id":"sess-4b"}"#;
+    let decoded_list: ClientCommand = serde_json::from_str(list_json).unwrap();
+    assert_eq!(
+        decoded_list,
+        ClientCommand::ListWorkspaceFiles {
+            session_id: "sess-4b".to_string(),
+            path: None,
+        }
+    );
+
+    let read_json = r#"{"type":"read_workspace_file","session_id":"sess-4b","path":"Cargo.toml"}"#;
+    let decoded_read: ClientCommand = serde_json::from_str(read_json).unwrap();
+    assert_eq!(
+        decoded_read,
+        ClientCommand::ReadWorkspaceFile {
+            session_id: "sess-4b".to_string(),
+            path: "Cargo.toml".to_string(),
+            start_line: None,
+            end_line: None,
+        }
+    );
+
+    // Verify wire format of RunTerminalInput is unchanged (transparent string).
+    let input_json = r#"{"type":"run_terminal_input","session_id":"sess-4b","data":"echo hi\n"}"#;
+    let decoded_input: ClientCommand = serde_json::from_str(input_json).unwrap();
+    assert_eq!(
+        decoded_input,
+        ClientCommand::RunTerminalInput {
+            session_id: "sess-4b".to_string(),
+            data: SecretText::from("echo hi\n".to_string()),
+        }
+    );
+    assert_eq!(serde_json::to_string(&decoded_input).unwrap(), input_json);
+
+    let events = [
+        ServerEvent::WorkspaceFileList {
+            session_id: "sess-4b".to_string(),
+            path: Some("src".to_string()),
+            entries,
+        },
+        ServerEvent::WorkspaceFileContent {
+            session_id: "sess-4b".to_string(),
+            path: "src/lib.rs".to_string(),
+            start_line: 10,
+            total_lines: 120,
+            truncated: false,
+            content: "pub fn demo() {}\n".to_string(),
+        },
+        ServerEvent::TerminalStarted {
+            session_id: "sess-4b".to_string(),
+            terminal_id: 1_766_000_000_000,
+            output_seq: 3,
+            tail: "$ ".to_string(),
+        },
+        ServerEvent::TerminalOutput {
+            session_id: "sess-4b".to_string(),
+            terminal_id: 1_766_000_000_000,
+            output_seq: 4,
+            data: "\x1b[32mOK\x1b[0m\r\n".to_string(),
+        },
+        ServerEvent::TerminalExited {
+            session_id: "sess-4b".to_string(),
+            terminal_id: 1_766_000_000_000,
+            exit_code: Some(0),
+        },
+        ServerEvent::TerminalExited {
+            session_id: "sess-4b".to_string(),
+            terminal_id: 1_766_000_000_000,
+            exit_code: None,
+        },
+    ];
+
+    for (idx, event) in events.into_iter().enumerate() {
+        let env = EventEnvelope {
+            session_id: "sess-4b".to_string(),
+            seq: idx as u64 + 1,
+            event,
+        };
+        write_frame(&mut server, &env).await.unwrap();
+        let decoded: Option<EventEnvelope> = read_frame(&mut client).await.unwrap();
+        assert_eq!(decoded, Some(env));
+    }
+}
+
+#[test]
+fn run_terminal_input_debug_redacts_data() {
+    let secret = "super-secret-sudo-password-987654";
+    let text = SecretText::from(secret);
+    assert_eq!(text.expose(), secret);
+    let cmd = ClientCommand::RunTerminalInput {
+        session_id: "sess-4b".to_string(),
+        data: text,
+    };
+    let compact = format!("{cmd:?}");
+    let pretty = format!("{cmd:#?}");
+    assert!(compact.contains("<redacted>"), "compact debug: {compact}");
+    assert!(pretty.contains("<redacted>"), "pretty debug: {pretty}");
+    assert!(!compact.contains(secret), "compact debug leaked secret");
+    assert!(!pretty.contains(secret), "pretty debug leaked secret");
 }
