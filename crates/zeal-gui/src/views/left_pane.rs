@@ -568,11 +568,15 @@ pub(crate) fn render_left_pane(
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .px_3()
                 .pt_2p5()
                 .pb_1()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_xs()
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child("Workspaces & Threads"),
@@ -581,13 +585,19 @@ pub(crate) fn render_left_pane(
                     div()
                         .id("left-new-session")
                         .cursor_pointer()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
                         .px_2()
                         .py_0p5()
                         .rounded_lg()
                         .bg(ThemeTokens::color(tokens.bg_pill))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
                         .text_xs()
                         .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child("+ New")
+                        .child(lucide_icon(Icon::Plus, 12.0, tokens.text_secondary))
+                        .child("New")
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.create_new_session(cx);
                         })),
