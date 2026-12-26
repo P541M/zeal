@@ -520,6 +520,7 @@ pub struct GuiState {
     pub slash_open: bool,
     pub autonomy_menu_open: bool,
     pub model_menu_open: bool,
+    pub titlebar_renaming: bool,
     /// Whether the user has completed the one-time safety acknowledgment for
     /// switching into `AutonomyMode::AutoWorkspace`.
     pub auto_mode_acknowledged: bool,
@@ -588,6 +589,7 @@ impl GuiState {
             slash_open: false,
             autonomy_menu_open: false,
             model_menu_open: false,
+            titlebar_renaming: false,
             auto_mode_acknowledged: false,
             search_open: false,
             search_query: String::new(),
@@ -650,6 +652,7 @@ impl GuiState {
         self.slash_open = false;
         self.autonomy_menu_open = false;
         self.model_menu_open = false;
+        self.titlebar_renaming = false;
         self.search_open = false;
         self.right_pane.reset_session_views();
         self.settings.reset_for_session(false);
@@ -705,6 +708,7 @@ impl GuiState {
         self.search_open = false;
         self.autonomy_menu_open = false;
         self.model_menu_open = false;
+        self.titlebar_renaming = false;
         self.left_pane.close_thread_menu();
         self.left_pane.cancel_rename();
     }
@@ -782,7 +786,8 @@ impl GuiState {
             InputFocus::Search if self.search_open => KeyTarget::Search,
             InputFocus::ThreadFilter if self.left_pane_open => KeyTarget::ThreadFilter,
             InputFocus::ThreadRename
-                if self.left_pane_open && self.left_pane.renaming_session_id.is_some() =>
+                if (self.left_pane_open || self.titlebar_renaming)
+                    && self.left_pane.renaming_session_id.is_some() =>
             {
                 KeyTarget::ThreadRename
             }
@@ -1042,6 +1047,7 @@ impl GuiState {
         self.search_open = false;
         self.autonomy_menu_open = false;
         self.model_menu_open = false;
+        self.titlebar_renaming = false;
         self.left_pane.close_thread_menu();
         self.left_pane.cancel_rename();
         self.settings.open = true;

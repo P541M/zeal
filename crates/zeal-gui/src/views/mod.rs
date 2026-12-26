@@ -591,14 +591,36 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    pub(crate) fn start_titlebar_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session_id) = self.state.active_session_id.clone() else {
+            return;
+        };
+        let current_title = self.state.session_title.clone();
+        self.focus_handle.focus(window);
+        self.state
+            .left_pane
+            .start_rename(session_id, &current_title);
+        self.state.titlebar_renaming = true;
+        self.state.input_focus = InputFocus::ThreadRename;
+        self.last_caret_activity = Instant::now();
+        self.caret_visible = true;
+        cx.notify();
+    }
+
     pub(crate) fn commit_thread_rename(&mut self, cx: &mut Context<Self>) {
         let Some(session_id) = self.state.left_pane.renaming_session_id.take() else {
+            self.state.titlebar_renaming = false;
             return;
         };
         let draft = std::mem::take(&mut self.state.left_pane.rename_draft);
+        self.state.titlebar_renaming = false;
         self.state.input_focus = InputFocus::Composer;
-        if !draft.trim().is_empty() {
-            self.rename_session(session_id, draft, cx);
+        let trimmed = draft.trim();
+        if !trimmed.is_empty() {
+            if self.state.active_session_id.as_deref() == Some(session_id.as_str()) {
+                self.state.session_title = trimmed.to_string();
+            }
+            self.rename_session(session_id, trimmed.to_string(), cx);
         } else {
             cx.notify();
         }
@@ -2106,6 +2128,9 @@ impl Render for ZealGuiApp {
                 MouseButton::Left,
                 cx.listener(|app, _ev: &MouseDownEvent, _w, cx| {
                     let mut changed = false;
+                    if app.state.titlebar_renaming {
+                        app.commit_thread_rename(cx);
+                    }
                     if app.state.autonomy_menu_open {
                         app.state.autonomy_menu_open = false;
                         changed = true;
