@@ -322,6 +322,72 @@ impl ContextGauge {
     }
 }
 
+/// File attached to the chat composer awaiting submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachedFile {
+    pub path: std::path::PathBuf,
+    pub name: String,
+    pub size_bytes: Option<u64>,
+    pub is_image: bool,
+}
+
+impl AttachedFile {
+    /// Builds an [`AttachedFile`] from a local filesystem path.
+    #[must_use]
+    pub fn from_path(path: std::path::PathBuf) -> Self {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let size_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        let is_image = matches!(
+            ext.as_deref(),
+            Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" | "ico")
+        );
+        Self {
+            path,
+            name,
+            size_bytes,
+            is_image,
+        }
+    }
+}
+
+/// Formats a user prompt together with any attached files. Files inside
+/// `workspace_root` are emitted as `@relative/path` mentions; external files
+/// are referenced with their full path.
+#[must_use]
+pub fn format_prompt_with_attachments(
+    text: &str,
+    attachments: &[AttachedFile],
+    workspace_root: &str,
+) -> String {
+    let trimmed = text.trim();
+    if attachments.is_empty() {
+        return trimmed.to_string();
+    }
+    let root = std::path::Path::new(workspace_root);
+    let mut refs = Vec::with_capacity(attachments.len());
+    for file in attachments {
+        if let Ok(rel) = file.path.strip_prefix(root) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            refs.push(format!("@{rel_str}"));
+        } else {
+            refs.push(format!("[Attached file: {}]", file.path.to_string_lossy()));
+        }
+    }
+    if trimmed.is_empty() {
+        refs.join("\n")
+    } else {
+        format!("{}\n\n{trimmed}", refs.join("\n"))
+    }
+}
+
 /// Complete pure UI state for the GPUI desktop shell.
 #[derive(Debug)]
 pub struct GuiState {
@@ -347,6 +413,7 @@ pub struct GuiState {
     pub trust_banner: Option<WorkspaceTrustBanner>,
     pub context_gauge: ContextGauge,
     pub composer_text: String,
+    pub attached_files: Vec<AttachedFile>,
     pub mention_suggestions: Vec<MentionSuggestion>,
     pub mention_selected: usize,
     pub mention_query_in_flight: Option<String>,
@@ -407,6 +474,7 @@ impl GuiState {
             trust_banner: None,
             context_gauge: ContextGauge::default(),
             composer_text: String::new(),
+            attached_files: Vec::new(),
             mention_suggestions: Vec::new(),
             mention_selected: 0,
             mention_query_in_flight: None,
@@ -464,6 +532,7 @@ impl GuiState {
         self.worktree_pending = false;
         self.context_gauge = ContextGauge::default();
         self.composer_text.clear();
+        self.attached_files.clear();
         self.mention_suggestions.clear();
         self.mention_selected = 0;
         self.mention_query_in_flight = None;
@@ -734,6 +803,22 @@ impl GuiState {
     pub fn active_terminal_mut(&mut self) -> Option<&mut TerminalScreen> {
         let id = self.active_session_id.as_deref()?;
         self.right_pane.terminal_for_session_mut(id)
+    }
+
+    /// Appends local file paths to the composer attachment list, deduplicating by path.
+    pub fn attach_files(&mut self, paths: Vec<std::path::PathBuf>) {
+        for path in paths {
+            if !self.attached_files.iter().any(|f| f.path == path) {
+                self.attached_files.push(AttachedFile::from_path(path));
+            }
+        }
+    }
+
+    /// Removes the attached file at `index` if present.
+    pub fn remove_attached_file(&mut self, index: usize) {
+        if index < self.attached_files.len() {
+            self.attached_files.remove(index);
+        }
     }
 
     /// Updates the active theme polarity and surface style.

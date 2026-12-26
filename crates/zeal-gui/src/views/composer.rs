@@ -117,18 +117,77 @@ pub(crate) fn render_composer(
         .when(state.autonomy_menu_open, |el| {
             el.child(render_autonomy_popover(app, tokens, cx))
         })
-        // Chat input box with circular paper-airplane Send button inside bottom-right
+        // Chat input box: attached file chips on top, input in middle, circular
+        // Attach (+) and Send buttons inline along the bottom.
         .child(
             div()
                 .w_full()
                 .flex()
-                .items_end()
+                .flex_col()
                 .gap_2()
                 .p(px(if compact { 8.0 } else { 12.0 }))
                 .rounded_2xl()
                 .border_1()
                 .border_color(ThemeTokens::color(tokens.border_hairline))
                 .bg(ThemeTokens::color(tokens.bg_surface))
+                .when(!state.attached_files.is_empty(), |box_el| {
+                    let mut chips = div().flex().flex_wrap().items_center().gap_1p5();
+                    for (idx, file) in state.attached_files.iter().enumerate() {
+                        let icon = if file.is_image {
+                            Icon::Image
+                        } else {
+                            Icon::FileText
+                        };
+                        let size_label = file.size_bytes.map(format_attachment_size);
+                        chips = chips.child(
+                            div()
+                                .id(("attached-file-chip", idx))
+                                .px_2()
+                                .py_1()
+                                .rounded_xl()
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.border_hairline))
+                                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(lucide_icon(icon, 13.0, tokens.text_secondary))
+                                .child(
+                                    div()
+                                        .max_w(px(160.0))
+                                        .text_xs()
+                                        .text_color(ThemeTokens::color(tokens.text_primary))
+                                        .truncate()
+                                        .child(sanitize_single_line(&file.name)),
+                                )
+                                .when_some(size_label, |chip, sz| {
+                                    chip.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
+                                            .child(sz),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(("remove-attached-file", idx))
+                                        .cursor_pointer()
+                                        .p_0p5()
+                                        .rounded_full()
+                                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
+                                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                            app.state.remove_attached_file(idx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        );
+                    }
+                    box_el.child(chips)
+                })
                 .child({
                     let focused = state.key_target() == KeyTarget::Composer;
                     let is_empty = state.composer_text.is_empty();
@@ -172,8 +231,7 @@ pub(crate) fn render_composer(
                     div()
                         .id("composer-input")
                         .cursor_text()
-                        .flex_1()
-                        .min_w_0()
+                        .w_full()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
@@ -202,7 +260,7 @@ pub(crate) fn render_composer(
                                 cx.notify();
                             }),
                         )
-                        .min_h(px(if compact { 32.0 } else { 44.0 }))
+                        .min_h(px(if compact { 28.0 } else { 38.0 }))
                         .text_sm()
                         .text_color(ThemeTokens::color(if is_empty {
                             tokens.text_muted
@@ -213,19 +271,43 @@ pub(crate) fn render_composer(
                 })
                 .child(
                     div()
-                        .id("send-btn")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .size(px(30.0))
-                        .rounded_full()
-                        .bg(ThemeTokens::color(tokens.accent))
+                        .w_full()
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .child(lucide_icon(Icon::Send, 14.0, tokens.bg_canvas))
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            app.submit_composer(cx);
-                        })),
+                        .justify_between()
+                        .child(
+                            div()
+                                .id("attach-files-btn")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .size(px(30.0))
+                                .rounded_full()
+                                .bg(ThemeTokens::color(tokens.bg_pill))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(lucide_icon(Icon::Plus, 15.0, tokens.text_secondary))
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                    app.open_attach_file_picker(cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("send-btn")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .size(px(30.0))
+                                .rounded_full()
+                                .bg(ThemeTokens::color(tokens.accent))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(lucide_icon(Icon::Send, 14.0, tokens.bg_canvas))
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                    app.submit_composer(cx);
+                                })),
+                        ),
                 ),
         )
         // Indicators & controls bar sitting underneath the chat box
@@ -735,4 +817,14 @@ fn word_bounds_at(text: &str, index: usize) -> (usize, usize) {
         end += next.len_utf8();
     }
     (start, end)
+}
+
+fn format_attachment_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", bytes / 1024)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }

@@ -79,6 +79,8 @@ mod tests {
             Icon::Archive,
             Icon::ArchiveArrowUp,
             Icon::Send,
+            Icon::Image,
+            Icon::FileText,
             Icon::Trash,
         ];
         for icon in used {

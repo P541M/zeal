@@ -27,14 +27,14 @@ use crate::palette::{PaletteAction, build_palette_items};
 use crate::right_pane::RightPaneTab;
 use crate::settings_model::{SettingsFocus, SettingsSection};
 use crate::shortcuts::ShortcutAction;
-use crate::state::GuiState;
+use crate::state::{GuiState, format_prompt_with_attachments};
 use crate::terminal_model::TerminalModifiers;
 use crate::text_cursor::{CursorStep, TextCursor};
 use crate::theme::{SurfaceStyle, ThemeTokens, parse_hex_rgb};
 use gpui::{
     ClipboardItem, Context, CursorStyle, FocusHandle, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render, ScrollHandle, Size,
-    Styled, TextLayout, Window, WindowAppearance, div, font, prelude::*, px,
+    MouseDownEvent, MouseMoveEvent, ParentElement, PathPromptOptions, Pixels, Point, Render,
+    ScrollHandle, Size, Styled, TextLayout, Window, WindowAppearance, div, font, prelude::*, px,
 };
 use std::cell::RefCell;
 use std::ops::Range;
@@ -756,22 +756,49 @@ impl ZealGuiApp {
         true
     }
 
+    pub(crate) fn open_attach_file_picker(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update(cx, |app, cx| {
+                    app.state.attach_files(paths);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn submit_composer(&mut self, cx: &mut Context<Self>) {
-        let content = self.state.composer_text.trim().to_string();
-        if content.is_empty() {
+        let raw_content = self.state.composer_text.trim().to_string();
+        if raw_content.is_empty() && self.state.attached_files.is_empty() {
             return;
         }
         let Some(session_id) = self.state.active_session_id.clone() else {
             return;
         };
-        if content.starts_with('/') && self.handle_slash_command(&content, &session_id) {
+        if self.state.attached_files.is_empty()
+            && raw_content.starts_with('/')
+            && self.handle_slash_command(&raw_content, &session_id)
+        {
             self.state.composer_text.clear();
+            self.composer_selection = None;
             self.state.mention_suggestions.clear();
             self.state.mention_selected = 0;
             self.state.slash_open = false;
             cx.notify();
             return;
         }
+        let content = format_prompt_with_attachments(
+            &raw_content,
+            &self.state.attached_files,
+            &self.state.workspace_root,
+        );
         if self.state.checkout_mode == CheckoutMode::Worktree
             && self.state.active_worktree_id.is_none()
             && !self.state.worktree_pending
@@ -786,11 +813,12 @@ impl ZealGuiApp {
             session_id,
             content,
         }) {
-            // The text stays, so that it can be sent again.
+            // The text and attachments stay, so that they can be sent again.
             cx.notify();
             return;
         }
         self.state.composer_text.clear();
+        self.state.attached_files.clear();
         self.composer_selection = None;
         self.state.mention_suggestions.clear();
         self.state.mention_selected = 0;
