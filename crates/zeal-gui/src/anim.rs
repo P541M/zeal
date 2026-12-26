@@ -1,12 +1,20 @@
 //! Smooth UI animation helpers and context-window gauge color logic.
 
-use crate::theme::ThemeTokens;
+use crate::models::ReasoningLevel;
+use crate::theme::{ThemeMode, ThemeTokens};
+use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 
 /// Standard duration for sliding pane open/close transitions.
 pub const PANE_SLIDE_DURATION: Duration = Duration::from_millis(200);
 /// Standard duration for popup / modal entrance transitions.
 pub const POPUP_ENTER_DURATION: Duration = Duration::from_millis(160);
+/// Standard duration for the blooming model selector popup entrance.
+pub const MODEL_POPUP_DURATION: Duration = Duration::from_millis(180);
+/// Standard duration for reasoning slider thumb snap transitions.
+pub const REASONING_THUMB_DURATION: Duration = Duration::from_millis(160);
+/// Period in seconds for the subtle thermal shimmer wave at High / Extra High.
+pub const THERMAL_SHIMMER_PERIOD_SECS: f32 = 2.2;
 /// Standard duration for dynamic context-window ring fill transitions.
 pub const CONTEXT_RING_DURATION: Duration = Duration::from_millis(320);
 /// Standard text-caret blink half-period (visible for 530ms, hidden for 530ms).
@@ -123,6 +131,126 @@ pub fn context_ring_color(fill_fraction: f32, tokens: &ThemeTokens) -> u32 {
     }
 }
 
+/// Linearly interpolates two packed `0xRRGGBBAA` colors by `t ∈ 0.0..=1.0`.
+#[must_use]
+pub fn lerp_packed_rgba(a: u32, b: u32, t: f32) -> u32 {
+    let f = t.clamp(0.0, 1.0);
+    let mix = |shift: u32| -> u32 {
+        let ca = f32::from(((a >> shift) & 0xFF) as u8);
+        let cb = f32::from(((b >> shift) & 0xFF) as u8);
+        ((ca + (cb - ca) * f).round().clamp(0.0, 255.0)) as u32
+    };
+    (mix(24) << 24) | (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
+/// Returns the packed `0xRRGGBBAA` color with its alpha channel replaced by `alpha ∈ 0.0..=1.0`.
+#[must_use]
+pub fn with_packed_alpha(packed: u32, alpha: f32) -> u32 {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (packed & 0xFFFF_FF00) | (a & 0xFF)
+}
+
+/// Returns the packed `0xRRGGBBAA` thermal color for `level` in `mode`.
+/// Progresses from cool/neutral (`Off` / `Low`) through Zeal's warm accent (`Medium`)
+/// to glowing amber-orange (`High`) and luminous coral-crimson (`XHigh`).
+#[must_use]
+pub const fn thermal_reasoning_color(
+    level: ReasoningLevel,
+    mode: ThemeMode,
+    tokens: &ThemeTokens,
+) -> u32 {
+    match (level, mode) {
+        (ReasoningLevel::Off, _) => tokens.text_muted,
+        (ReasoningLevel::Low, ThemeMode::Dark) => 0x46C994FF,
+        (ReasoningLevel::Low, ThemeMode::Light) => 0x1B8A63FF,
+        (ReasoningLevel::Medium, _) => tokens.accent,
+        (ReasoningLevel::High, ThemeMode::Dark) => 0xFF8B3DFF,
+        (ReasoningLevel::High, ThemeMode::Light) => 0xD45E14FF,
+        (ReasoningLevel::XHigh, ThemeMode::Dark) => 0xFF5468FF,
+        (ReasoningLevel::XHigh, ThemeMode::Light) => 0xD12E47FF,
+    }
+}
+
+/// Smoothly interpolates the thermal color along `stops` at normalized `fraction ∈ 0.0..=1.0`.
+#[must_use]
+pub fn thermal_color_at_fraction(
+    stops: &[ReasoningLevel],
+    fraction: f32,
+    mode: ThemeMode,
+    tokens: &ThemeTokens,
+) -> u32 {
+    if stops.is_empty() {
+        return tokens.text_muted;
+    }
+    if stops.len() == 1 {
+        return thermal_reasoning_color(stops[0], mode, tokens);
+    }
+    let f = fraction.clamp(0.0, 1.0);
+    let scaled = f * ((stops.len() - 1) as f32);
+    let lo = (scaled.floor() as usize).min(stops.len() - 1);
+    let hi = (lo + 1).min(stops.len() - 1);
+    let local_t = scaled - (lo as f32);
+    let ca = thermal_reasoning_color(stops[lo], mode, tokens);
+    let cb = thermal_reasoning_color(stops[hi], mode, tokens);
+    lerp_packed_rgba(ca, cb, local_t)
+}
+
+/// Computes the concentric thermal halo `(radius_px, alpha)` behind the slider thumb
+/// given normalized `intensity ∈ 0.0..=1.0` and cyclic `shimmer_phase ∈ 0.0..1.0`.
+#[must_use]
+pub fn thermal_halo_params(intensity: f32, shimmer_phase: f32, reduced_motion: bool) -> (f32, f32) {
+    let w = intensity.clamp(0.0, 1.0);
+    if w <= 0.05 {
+        return (0.0, 0.0);
+    }
+    let base_radius = 7.5 + w * 8.5;
+    let base_alpha = 0.10 + w * 0.24;
+    if reduced_motion || w < 0.75 {
+        return (base_radius, base_alpha);
+    }
+    let breath = (shimmer_phase * TAU).sin() * 0.14;
+    let radius = base_radius * (1.0 + breath * 0.4);
+    let alpha = (base_alpha * (1.0 + breath)).clamp(0.0, 0.45);
+    (radius, alpha)
+}
+
+/// Maps a pointer X coordinate onto normalized `0.0..=1.0` along an inset slider track.
+/// Safely returns `0.0` when bounds are degenerate (`usable_width <= 0.0`).
+#[must_use]
+pub fn slider_fraction_from_x(
+    pointer_x: f32,
+    track_left: f32,
+    track_width: f32,
+    inset_px: f32,
+) -> f32 {
+    let usable = track_width - 2.0 * inset_px;
+    if !usable.is_finite() || usable <= 0.5 || !pointer_x.is_finite() {
+        return 0.0;
+    }
+    ((pointer_x - (track_left + inset_px)) / usable).clamp(0.0, 1.0)
+}
+
+/// Returns the nearest discrete stop index in `0..stop_count` for `fraction ∈ 0.0..=1.0`.
+#[must_use]
+pub fn nearest_stop_index(fraction: f32, stop_count: usize) -> usize {
+    if stop_count <= 1 {
+        return 0;
+    }
+    let f = fraction.clamp(0.0, 1.0);
+    (f * ((stop_count - 1) as f32))
+        .round()
+        .clamp(0.0, (stop_count - 1) as f32) as usize
+}
+
+/// Returns the normalized `0.0..=1.0` track position of `index` among `stop_count` stops.
+#[must_use]
+pub fn stop_fraction(index: usize, stop_count: usize) -> f32 {
+    if stop_count <= 1 {
+        return 0.0;
+    }
+    (index.min(stop_count - 1) as f32) / ((stop_count - 1) as f32)
+}
+
 /// Returns whether the blinking text caret should be visible at `now` given
 /// `last_activity` (always stays solid immediately after a keystroke and when
 /// `reduced_motion` is enabled).
@@ -188,5 +316,63 @@ mod tests {
         assert!(!caret_is_visible(t0, t0 + CARET_BLINK_INTERVAL, false));
         assert!(caret_is_visible(t0, t0 + CARET_BLINK_INTERVAL * 2, false));
         assert!(caret_is_visible(t0, t0 + CARET_BLINK_INTERVAL, true));
+    }
+
+    #[test]
+    fn thermal_colors_progress_across_levels_in_dark_and_light() {
+        use crate::models::ReasoningLevel as R;
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let tokens = ThemeTokens::for_mode(mode, SurfaceStyle::Solid);
+            let colors: Vec<u32> = [R::Off, R::Low, R::Medium, R::High, R::XHigh]
+                .into_iter()
+                .map(|lvl| thermal_reasoning_color(lvl, mode, &tokens))
+                .collect();
+            for pair in colors.windows(2) {
+                assert_ne!(pair[0], pair[1], "adjacent thermal levels must differ");
+            }
+            let stops = [R::Low, R::Medium, R::High, R::XHigh];
+            let at_start = thermal_color_at_fraction(&stops, 0.0, mode, &tokens);
+            let at_end = thermal_color_at_fraction(&stops, 1.0, mode, &tokens);
+            let at_mid = thermal_color_at_fraction(&stops, 0.5, mode, &tokens);
+            assert_eq!(at_start, colors[1]);
+            assert_eq!(at_end, colors[4]);
+            assert_ne!(at_mid, at_start);
+            assert_ne!(at_mid, at_end);
+        }
+    }
+
+    #[test]
+    fn thermal_halo_scales_with_intensity_and_respects_reduced_motion() {
+        let (r_off, a_off) = thermal_halo_params(0.0, 0.3, false);
+        assert_eq!(r_off, 0.0);
+        assert_eq!(a_off, 0.0);
+
+        let (r_med, _) = thermal_halo_params(0.50, 0.0, false);
+        let (r_high, _) = thermal_halo_params(0.78, 0.0, false);
+        let (r_xhigh, _) = thermal_halo_params(1.0, 0.0, false);
+        assert!(r_xhigh > r_high && r_high > r_med && r_med > 0.0);
+
+        assert_eq!(
+            thermal_halo_params(1.0, 0.1, true),
+            thermal_halo_params(1.0, 0.7, true)
+        );
+    }
+
+    #[test]
+    fn slider_fraction_and_snap_handle_edges_and_degenerate_bounds() {
+        assert_eq!(slider_fraction_from_x(50.0, 0.0, 0.0, 10.0), 0.0);
+        assert_eq!(slider_fraction_from_x(50.0, 0.0, 15.0, 10.0), 0.0);
+        assert_eq!(slider_fraction_from_x(-20.0, 100.0, 220.0, 10.0), 0.0);
+        assert_eq!(slider_fraction_from_x(500.0, 100.0, 220.0, 10.0), 1.0);
+        let mid = slider_fraction_from_x(210.0, 100.0, 220.0, 10.0);
+        assert!((mid - 0.5).abs() < 0.001, "expected 0.5, got {mid}");
+
+        assert_eq!(nearest_stop_index(0.0, 4), 0);
+        assert_eq!(nearest_stop_index(1.0, 4), 3);
+        assert_eq!(nearest_stop_index(0.5, 5), 2);
+        assert_eq!(nearest_stop_index(0.6, 2), 1);
+        assert_eq!(stop_fraction(0, 1), 0.0);
+        assert!((stop_fraction(1, 4) - (1.0 / 3.0)).abs() < 0.001);
     }
 }
