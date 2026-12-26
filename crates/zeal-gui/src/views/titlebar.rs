@@ -5,10 +5,10 @@
 use crate::actions::sanitize_single_line;
 use crate::icons::{Icon, lucide_icon};
 use crate::theme::ThemeTokens;
-use crate::views::ZealGuiApp;
+use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
-    Context, Decorations, IntoElement, ParentElement, Styled, Window, WindowControlArea, div,
-    prelude::*, px, rgba,
+    Context, Decorations, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window,
+    WindowControlArea, div, prelude::*, px, rgba,
 };
 
 /// Horizontal padding on macOS to clear the native traffic lights when windowed.
@@ -125,39 +125,40 @@ pub(crate) fn render_titlebar(
                         .flex_shrink_0()
                         .gap_1()
                         .child(
-                            title_icon_btn("toggle-left", Icon::PanelLeft, true, tokens).on_click(
-                                cx.listener(|app, _ev, _w, cx| {
+                            title_icon_btn("toggle-left", Icon::PanelLeft, true, tokens)
+                                .tooltip(text_tooltip("Toggle sidebar", tokens))
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
                                     app.toggle_left_pane(cx);
-                                }),
-                            ),
+                                })),
                         )
                         .child(
-                            title_icon_btn("nav-back", Icon::ArrowLeft, can_back, tokens).on_click(
-                                cx.listener(|app, _ev, _w, cx| {
+                            title_icon_btn("nav-back", Icon::ArrowLeft, can_back, tokens)
+                                .tooltip(text_tooltip("Previous chat", tokens))
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
                                     app.navigate_back(cx);
-                                }),
-                            ),
+                                })),
                         )
                         .child(
                             title_icon_btn("nav-forward", Icon::ArrowRight, can_forward, tokens)
+                                .tooltip(text_tooltip("Next chat", tokens))
                                 .on_click(cx.listener(|app, _ev, _w, cx| {
                                     app.navigate_forward(cx);
                                 })),
                         )
                         .child(
-                            title_icon_btn("new-chat", Icon::Plus, true, tokens).on_click(
-                                cx.listener(|app, _ev, _w, cx| {
+                            title_icon_btn("new-chat", Icon::Plus, true, tokens)
+                                .tooltip(text_tooltip("New chat (Ctrl+N)", tokens))
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
                                     app.create_new_session(cx);
-                                }),
-                            ),
+                                })),
                         )
                         .child(
-                            title_icon_btn("toggle-search", Icon::Search, true, tokens).on_click(
-                                cx.listener(|app, _ev, window, cx| {
+                            title_icon_btn("toggle-search", Icon::Search, true, tokens)
+                                .tooltip(text_tooltip("Command palette (Ctrl+K)", tokens))
+                                .on_click(cx.listener(|app, _ev, window, cx| {
                                     app.focus_handle.focus(window);
                                     app.toggle_palette(cx);
-                                }),
-                            ),
+                                })),
                         ),
                 )
                 .child(
@@ -169,11 +170,10 @@ pub(crate) fn render_titlebar(
                 ),
         )
         // Drag region starting at the left edge of the chat pane:
-        // "project / thread title".
+        // "project / thread title" (hover highlight + double-click inline rename).
         .child(
             div()
                 .id("titlebar-drag-region")
-                .window_control_area(WindowControlArea::Drag)
                 .flex_1()
                 .h_full()
                 .min_w_0()
@@ -181,40 +181,109 @@ pub(crate) fn render_titlebar(
                 .flex()
                 .items_center()
                 .justify_start()
-                .gap_1p5()
+                .gap_1()
                 .child(
                     div()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
                         .flex_shrink_0()
-                        .max_w(px(200.0))
-                        .truncate()
-                        .text_sm()
-                        .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child(sanitize_single_line(&project_name)),
+                        .window_control_area(WindowControlArea::Drag)
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(200.0))
+                                .truncate()
+                                .text_sm()
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child(sanitize_single_line(&project_name)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_sm()
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child("/"),
+                        ),
                 )
+                .child({
+                    let can_rename = state.active_session_id.is_some();
+                    if state.titlebar_renaming && state.left_pane.renaming_session_id.is_some() {
+                        let draft = sanitize_single_line(&state.left_pane.rename_draft);
+                        div()
+                            .id("titlebar-rename-input")
+                            .min_w(px(140.0))
+                            .max_w(px(360.0))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.accent))
+                            .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                            .flex()
+                            .items_center()
+                            .text_sm()
+                            .text_color(ThemeTokens::color(tokens.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(div().min_w_0().truncate().child(draft))
+                            .child(caret_bar(app.caret_visible, 14.0, tokens))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("titlebar-chat-title")
+                            .min_w_0()
+                            .max_w(px(360.0))
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_md()
+                            .when(can_rename, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                    .tooltip(text_tooltip("Double-click to rename chat", tokens))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|app, ev: &MouseDownEvent, window, cx| {
+                                            if ev.click_count == 2 {
+                                                cx.stop_propagation();
+                                                app.start_titlebar_rename(window, cx);
+                                            }
+                                        }),
+                                    )
+                            })
+                            .when(!can_rename, |el| {
+                                el.window_control_area(WindowControlArea::Drag)
+                            })
+                            .text_sm()
+                            .text_color(ThemeTokens::color(tokens.text_primary))
+                            .truncate()
+                            .child(sanitize_single_line(&state.session_title))
+                            .into_any_element()
+                    }
+                })
                 .child(
                     div()
-                        .flex_shrink_0()
-                        .text_sm()
-                        .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child("/"),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child(sanitize_single_line(&state.session_title)),
+                        .flex_1()
+                        .h_full()
+                        .min_w(px(16.0))
+                        .window_control_area(WindowControlArea::Drag),
                 ),
         )
         // Right cluster: PanelRight toggle
-        .child(div().flex().items_center().flex_shrink_0().gap_1().child(
-            title_icon_btn("toggle-right", Icon::PanelRight, true, tokens).on_click(cx.listener(
-                |app, _ev, _w, cx| {
-                    app.toggle_right_pane(cx);
-                },
-            )),
-        ))
+        .child(
+            div().flex().items_center().flex_shrink_0().gap_1().child(
+                title_icon_btn("toggle-right", Icon::PanelRight, true, tokens)
+                    .tooltip(text_tooltip("Toggle inspector pane", tokens))
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        app.toggle_right_pane(cx);
+                    })),
+            ),
+        )
         // Integrated OS window controls (Windows & Linux client-side decorations).
         .when(chrome.show_window_controls, |el| {
             el.child(render_window_controls(is_maximized, tokens))

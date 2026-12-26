@@ -134,6 +134,8 @@ pub struct SessionSummary {
     #[serde(default)]
     pub acp_agent: Option<String>,
     #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
     pub archived: bool,
@@ -471,6 +473,15 @@ pub struct ProviderHealthEntry {
     pub last_checked_at: i64,
 }
 
+/// Availability of an external CLI or ACP backend detected on this machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendAvailability {
+    pub backend: BackendKind,
+    #[serde(default)]
+    pub acp_agent: Option<String>,
+    pub available: bool,
+}
+
 /// Source of a context item pinned to a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -802,6 +813,8 @@ pub enum ClientCommand {
         autonomy_mode: Option<AutonomyMode>,
         #[serde(default)]
         acp_agent: Option<String>,
+        #[serde(default)]
+        reasoning_effort: Option<String>,
     },
     ListSessions,
     RenameSession {
@@ -849,6 +862,8 @@ pub enum ClientCommand {
         model: Option<String>,
         #[serde(default)]
         acp_agent: Option<String>,
+        #[serde(default)]
+        reasoning_effort: Option<String>,
     },
     CreateWorktree {
         session_id: String,
@@ -906,6 +921,8 @@ pub enum ClientCommand {
         target_model: Option<String>,
         #[serde(default)]
         target_acp_agent: Option<String>,
+        #[serde(default)]
+        target_reasoning_effort: Option<String>,
         #[serde(default)]
         reason: Option<String>,
     },
@@ -1208,6 +1225,8 @@ pub enum ServerEvent {
         model: Option<String>,
         #[serde(default)]
         acp_agent: Option<String>,
+        #[serde(default)]
+        reasoning_effort: Option<String>,
     },
     SessionList {
         sessions: Vec<SessionSummary>,
@@ -1458,6 +1477,8 @@ pub enum ServerEvent {
         #[serde(default)]
         provider_keys: Vec<ProviderKeyStatus>,
         #[serde(default)]
+        available_backends: Vec<BackendAvailability>,
+        #[serde(default)]
         restart_required: Vec<String>,
         /// Why the text is not in effect, if it is not: the last valid settings still are.
         #[serde(default)]
@@ -1468,6 +1489,8 @@ pub enum ServerEvent {
         sha256: String,
         #[serde(default)]
         provider_keys: Vec<ProviderKeyStatus>,
+        #[serde(default)]
+        available_backends: Vec<BackendAvailability>,
         #[serde(default)]
         restart_required: Vec<String>,
         /// Why the text is not in effect, if it is not: the last valid settings still are.

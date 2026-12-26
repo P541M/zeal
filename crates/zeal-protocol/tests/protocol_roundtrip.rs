@@ -1,13 +1,13 @@
 use tokio::io::AsyncWriteExt;
 use zeal_protocol::{
-    ActivityKind, ApiKeySource, AttachedItem, AuditLogEntry, AutonomyMode, BackendKind,
-    CheckoutMode, CheckpointKind, CheckpointSummary, ClientCommand, ClientKind, CrossReviewSummary,
-    DailyActivityBucket, DiffHunk, DiffLine, DiffLineKind, DiskUsageReport, EventEnvelope,
-    ExtensionScope, FileDiff, FileDiffStatus, Hello, HelloResponse, HookStage, KeptWorktree,
-    LlmProviderKind, MAX_FRAME_BYTES, McpServerInfo, McpServerState, MemoryChange, MemoryEntry,
-    MemoryProvenance, MemoryScope, MentionSuggestion, MentionSuggestionKind, NamedCount,
-    PROTOCOL_VERSION, PermissionDecision, PermissionScope, PinSource, PinnedItem, PluginInfo,
-    ProfileStats, ProjectConfigFile, ProtocolError, ProviderKeyStatus, ReviewFinding,
+    ActivityKind, ApiKeySource, AttachedItem, AuditLogEntry, AutonomyMode, BackendAvailability,
+    BackendKind, CheckoutMode, CheckpointKind, CheckpointSummary, ClientCommand, ClientKind,
+    CrossReviewSummary, DailyActivityBucket, DiffHunk, DiffLine, DiffLineKind, DiskUsageReport,
+    EventEnvelope, ExtensionScope, FileDiff, FileDiffStatus, Hello, HelloResponse, HookStage,
+    KeptWorktree, LlmProviderKind, MAX_FRAME_BYTES, McpServerInfo, McpServerState, MemoryChange,
+    MemoryEntry, MemoryProvenance, MemoryScope, MentionSuggestion, MentionSuggestionKind,
+    NamedCount, PROTOCOL_VERSION, PermissionDecision, PermissionScope, PinSource, PinnedItem,
+    PluginInfo, ProfileStats, ProjectConfigFile, ProtocolError, ProviderKeyStatus, ReviewFinding,
     ReviewSeverity, SecretText, ServerEvent, SessionSearchMatch, SessionSummary, SkillInfo,
     SkillState, SubagentSummary, TaskIsolation, TaskStatus, TaskSummary, UsageRow,
     WorkspaceFileEntry, WorkspaceRef, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
@@ -31,6 +31,7 @@ async fn roundtrip_hello_and_commands() {
         model: Some("sonnet".to_string()),
         autonomy_mode: Some(AutonomyMode::Supervised),
         acp_agent: None,
+        reasoning_effort: None,
     };
     let send_cmd = ClientCommand::SendMessage {
         session_id: "sess-1".to_string(),
@@ -86,6 +87,7 @@ async fn roundtrip_phase_1a_commands_and_events() {
             backend: BackendKind::Echo,
             model: Some("echo-1".to_string()),
             acp_agent: None,
+            reasoning_effort: None,
         },
     ];
 
@@ -105,6 +107,7 @@ async fn roundtrip_phase_1a_commands_and_events() {
                 active_backend: BackendKind::Claude,
                 model: Some("sonnet".to_string()),
                 acp_agent: None,
+                reasoning_effort: None,
                 pinned: false,
                 archived: false,
                 last_message_at: 1_700_000_000,
@@ -117,6 +120,7 @@ async fn roundtrip_phase_1a_commands_and_events() {
             active_backend: BackendKind::Claude,
             model: None,
             acp_agent: None,
+            reasoning_effort: None,
         },
         ServerEvent::ReplayComplete {
             session_id: "sess-1".to_string(),
@@ -190,6 +194,7 @@ async fn roundtrip_phase_1b_backends_and_rate_limit() {
             backend,
             model: Some("test-model".to_string()),
             acp_agent: None,
+            reasoning_effort: None,
         };
         write_frame(&mut client, &cmd).await.unwrap();
         let decoded: Option<ClientCommand> = read_frame(&mut server).await.unwrap();
@@ -232,12 +237,14 @@ fn privileged_command_classification() {
             backend: BackendKind::Claude,
             model: None,
             acp_agent: None,
+            reasoning_effort: None,
         },
         ClientCommand::SwitchBackend {
             session_id: "sess-1".to_string(),
             target_backend: BackendKind::Codex,
             target_model: None,
             target_acp_agent: None,
+            target_reasoning_effort: None,
             reason: None,
         },
         ClientCommand::ApprovePermission {
@@ -328,6 +335,7 @@ fn privileged_command_classification() {
             model: None,
             autonomy_mode: None,
             acp_agent: None,
+            reasoning_effort: None,
         },
         ClientCommand::ListSessions,
         ClientCommand::SubscribeSession {
@@ -555,12 +563,14 @@ async fn roundtrip_phase_3a_acp_and_worktree_types() {
             model: None,
             autonomy_mode: Some(AutonomyMode::Supervised),
             acp_agent: Some("agy".to_string()),
+            reasoning_effort: None,
         },
         ClientCommand::SetSessionBackend {
             session_id: "sess-3a".to_string(),
             backend: BackendKind::Acp,
             model: None,
             acp_agent: Some("gemini".to_string()),
+            reasoning_effort: None,
         },
         ClientCommand::CreateWorktree {
             session_id: "sess-3a".to_string(),
@@ -618,6 +628,7 @@ async fn roundtrip_phase_3a_acp_and_worktree_types() {
                 active_backend: BackendKind::Acp,
                 model: None,
                 acp_agent: Some("agy".to_string()),
+                reasoning_effort: None,
                 pinned: false,
                 archived: false,
                 last_message_at: 1_760_000_000,
@@ -630,6 +641,7 @@ async fn roundtrip_phase_3a_acp_and_worktree_types() {
             active_backend: BackendKind::Acp,
             model: None,
             acp_agent: Some("agy".to_string()),
+            reasoning_effort: None,
         },
         ServerEvent::WorktreeStatusChanged {
             worktree: wt.clone(),
@@ -722,6 +734,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
             target_backend: BackendKind::Codex,
             target_model: Some("o4-mini".to_string()),
             target_acp_agent: None,
+            target_reasoning_effort: None,
             reason: Some("rate limit".to_string()),
         },
         ClientCommand::CheckProviderHealth,
@@ -1749,6 +1762,7 @@ async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
                         source: ApiKeySource::None,
                     },
                 ],
+                available_backends: Vec::new(),
                 restart_required: vec!["ipc_endpoint".to_string()],
                 problem: None,
             },
@@ -1762,6 +1776,7 @@ async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
                     provider: LlmProviderKind::Anthropic,
                     source: ApiKeySource::Keychain,
                 }],
+                available_backends: Vec::new(),
                 restart_required: vec![],
                 problem: Some("line 3: invalid type".to_string()),
             },
@@ -1894,4 +1909,104 @@ fn phase_4c_sensitive_fields_are_redacted_in_debug() {
         !skill_dbg.contains(skill_secret),
         "skill debug leaked content"
     );
+}
+
+#[tokio::test]
+async fn roundtrip_reasoning_effort_and_backend_availability() {
+    let (mut client, mut server) = tokio::io::duplex(8192);
+
+    let avail = vec![
+        BackendAvailability {
+            backend: BackendKind::Claude,
+            acp_agent: None,
+            available: true,
+        },
+        BackendAvailability {
+            backend: BackendKind::Acp,
+            acp_agent: Some("agy".to_string()),
+            available: false,
+        },
+    ];
+
+    let cmds = vec![
+        ClientCommand::CreateSession {
+            workspace_root: "/tmp/ws".to_string(),
+            title: Some("t".to_string()),
+            backend: Some(BackendKind::Native),
+            model: Some("anthropic/claude-opus-4-6".to_string()),
+            autonomy_mode: None,
+            acp_agent: None,
+            reasoning_effort: Some("high".to_string()),
+        },
+        ClientCommand::SetSessionBackend {
+            session_id: "s1".to_string(),
+            backend: BackendKind::Native,
+            model: Some("gemini/gemini-2.5-pro".to_string()),
+            acp_agent: None,
+            reasoning_effort: Some("xhigh".to_string()),
+        },
+        ClientCommand::SwitchBackend {
+            session_id: "s1".to_string(),
+            target_backend: BackendKind::Codex,
+            target_model: Some("gpt-5.4".to_string()),
+            target_acp_agent: None,
+            target_reasoning_effort: Some("medium".to_string()),
+            reason: None,
+        },
+    ];
+    for cmd in cmds {
+        write_frame(&mut client, &cmd).await.unwrap();
+        let decoded: Option<ClientCommand> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(cmd));
+    }
+
+    let evs = vec![
+        ServerEvent::SessionUpdated {
+            session_id: "s1".to_string(),
+            autonomy_mode: AutonomyMode::Supervised,
+            active_backend: BackendKind::Native,
+            model: Some("gemini/gemini-2.5-pro".to_string()),
+            acp_agent: None,
+            reasoning_effort: Some("xhigh".to_string()),
+        },
+        ServerEvent::SettingsSnapshot {
+            raw_toml: SecretText::from(""),
+            sha256: "abc".to_string(),
+            provider_keys: Vec::new(),
+            available_backends: avail.clone(),
+            restart_required: Vec::new(),
+            problem: None,
+        },
+        ServerEvent::SettingsReloaded {
+            raw_toml: SecretText::from(""),
+            sha256: "abc".to_string(),
+            provider_keys: Vec::new(),
+            available_backends: avail,
+            restart_required: Vec::new(),
+            problem: None,
+        },
+    ];
+    for (idx, event) in evs.into_iter().enumerate() {
+        let env = EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: idx as u64 + 1,
+            event,
+        };
+        write_frame(&mut server, &env).await.unwrap();
+        let decoded: Option<EventEnvelope> = read_frame(&mut client).await.unwrap();
+        assert_eq!(decoded, Some(env));
+    }
+
+    // Legacy JSON without new fields must still deserialize cleanly.
+    let legacy_cmd: ClientCommand = serde_json::from_str(
+        r#"{"type":"set_session_backend","session_id":"s1","backend":"claude","model":null}"#,
+    )
+    .expect("legacy SetSessionBackend");
+    assert!(matches!(
+        legacy_cmd,
+        ClientCommand::SetSessionBackend {
+            reasoning_effort: None,
+            ..
+        }
+    ));
 }

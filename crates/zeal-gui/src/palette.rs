@@ -27,6 +27,34 @@ pub enum PaletteAction {
     OpenFile(String),
 }
 
+/// Visual row inside the grouped Command Palette list (either a section header or a selectable item).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteDisplayRow {
+    Header { title: String, has_divider: bool },
+    Item { filtered_index: usize },
+}
+
+/// Builds section-grouped display rows from an already section-ordered `filtered` slice.
+#[must_use]
+pub fn build_palette_display_rows(filtered: &[&PaletteItem]) -> Vec<PaletteDisplayRow> {
+    let mut rows = Vec::with_capacity(filtered.len() + 8);
+    let mut last_category: Option<&str> = None;
+    for (idx, item) in filtered.iter().enumerate() {
+        let cat = item.category.as_str();
+        if last_category != Some(cat) {
+            rows.push(PaletteDisplayRow::Header {
+                title: cat.to_ascii_uppercase(),
+                has_divider: last_category.is_some(),
+            });
+            last_category = Some(cat);
+        }
+        rows.push(PaletteDisplayRow::Item {
+            filtered_index: idx,
+        });
+    }
+    rows
+}
+
 /// One searchable entry displayed in the Command Palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteItem {
@@ -218,7 +246,33 @@ impl CommandPaletteState {
             }
         }
 
-        scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        // Track each category's best score and earliest item index so sections
+        // order by best match while keeping items within each section contiguous.
+        let mut category_best: std::collections::HashMap<&str, (i64, usize)> =
+            std::collections::HashMap::new();
+        for &(score, idx) in &scored {
+            let cat = self.items[idx].item.category.as_str();
+            category_best
+                .entry(cat)
+                .and_modify(|best| {
+                    if score > best.0 || (score == best.0 && idx < best.1) {
+                        *best = (score, idx);
+                    }
+                })
+                .or_insert((score, idx));
+        }
+
+        scored.sort_unstable_by(|a, b| {
+            let cat_a = self.items[a.1].item.category.as_str();
+            let cat_b = self.items[b.1].item.category.as_str();
+            let (best_a, first_a) = category_best[cat_a];
+            let (best_b, first_b) = category_best[cat_b];
+            best_b
+                .cmp(&best_a)
+                .then_with(|| first_a.cmp(&first_b))
+                .then_with(|| b.0.cmp(&a.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
         self.filtered_indices = scored.into_iter().map(|(_, idx)| idx).collect();
         self.clamp_selection();
     }
@@ -408,82 +462,27 @@ fn item(
 fn file_item(path: String) -> PaletteItem {
     item(
         path.clone(),
-        "File",
+        "Files",
         None,
         "",
         PaletteAction::OpenFile(path),
     )
 }
 
-/// Builds the default static Command Palette items plus all searchable
-/// Settings sections, live sessions, and workspace file entries.
+/// Builds the default static Command Palette items grouped by section
+/// (Session, Panels, Layout, Autonomy Mode, Settings, Chats, Files).
 #[must_use]
 pub fn build_palette_items(sessions: &[SessionSummary], files: &[String]) -> Vec<PaletteItem> {
     let mut items =
         Vec::with_capacity(17 + SettingsSection::ALL.len() + sessions.len() + files.len());
     items.extend([
+        // Session
         item(
             "New Session",
             "Session",
             Some("Ctrl+N"),
             "new thread chat conversation",
             PaletteAction::NewSession,
-        ),
-        item(
-            "Open Side Chat",
-            "Panel",
-            None,
-            "side question right pane",
-            PaletteAction::OpenSideChat,
-        ),
-        item(
-            "Open Diffs & Worktrees",
-            "Panel",
-            None,
-            "review changes diff git hunks",
-            PaletteAction::OpenDiffs,
-        ),
-        item(
-            "Open Files",
-            "Panel",
-            None,
-            "file explorer tree browse",
-            PaletteAction::OpenFiles,
-        ),
-        item(
-            "Open Checkpoints",
-            "Panel",
-            None,
-            "history rewind snapshot restore",
-            PaletteAction::OpenCheckpoints,
-        ),
-        item(
-            "Open Terminal",
-            "Panel",
-            None,
-            "shell pty console command line",
-            PaletteAction::OpenTerminal,
-        ),
-        item(
-            "Toggle Left Pane",
-            "View",
-            None,
-            "sidebar chats threads workspaces",
-            PaletteAction::ToggleLeftPane,
-        ),
-        item(
-            "Toggle Right Pane",
-            "View",
-            None,
-            "panel tools inspector",
-            PaletteAction::ToggleRightPane,
-        ),
-        item(
-            "Toggle Focus Mode",
-            "View",
-            None,
-            "zen hide panes",
-            PaletteAction::ToggleFocusMode,
         ),
         item(
             "Switch Backend / Handoff",
@@ -493,40 +492,100 @@ pub fn build_palette_items(sessions: &[SessionSummary], files: &[String]) -> Vec
             PaletteAction::SwitchBackendHandoff,
         ),
         item(
-            "Set Autonomy Mode: Plan",
-            "Mode",
-            None,
-            "workspace trust read-only",
-            PaletteAction::SetAutonomyMode(AutonomyMode::Plan),
-        ),
-        item(
-            "Set Autonomy Mode: Supervised",
-            "Mode",
-            None,
-            "workspace trust ask approval",
-            PaletteAction::SetAutonomyMode(AutonomyMode::Supervised),
-        ),
-        item(
-            "Set Autonomy Mode: Auto Workspace",
-            "Mode",
-            None,
-            "workspace trust automatic",
-            PaletteAction::SetAutonomyMode(AutonomyMode::AutoWorkspace),
-        ),
-        item(
-            "Set Autonomy Mode: YOLO",
-            "Mode",
-            None,
-            "workspace trust unrestricted",
-            PaletteAction::SetAutonomyMode(AutonomyMode::Yolo),
-        ),
-        item(
             "Compact Session",
             "Session",
             None,
             "summarize context window tokens",
             PaletteAction::CompactSession,
         ),
+        // Panels
+        item(
+            "Open Side Chat",
+            "Panels",
+            None,
+            "side question right pane",
+            PaletteAction::OpenSideChat,
+        ),
+        item(
+            "Open Diffs & Worktrees",
+            "Panels",
+            None,
+            "review changes diff git hunks",
+            PaletteAction::OpenDiffs,
+        ),
+        item(
+            "Open Files",
+            "Panels",
+            None,
+            "file explorer tree browse",
+            PaletteAction::OpenFiles,
+        ),
+        item(
+            "Open Checkpoints",
+            "Panels",
+            None,
+            "history rewind snapshot restore",
+            PaletteAction::OpenCheckpoints,
+        ),
+        item(
+            "Open Terminal",
+            "Panels",
+            None,
+            "shell pty console command line",
+            PaletteAction::OpenTerminal,
+        ),
+        // Layout
+        item(
+            "Toggle Left Pane",
+            "Layout",
+            None,
+            "sidebar chats threads workspaces",
+            PaletteAction::ToggleLeftPane,
+        ),
+        item(
+            "Toggle Right Pane",
+            "Layout",
+            None,
+            "panel tools inspector",
+            PaletteAction::ToggleRightPane,
+        ),
+        item(
+            "Toggle Focus Mode",
+            "Layout",
+            None,
+            "zen hide panes",
+            PaletteAction::ToggleFocusMode,
+        ),
+        // Autonomy Mode
+        item(
+            "Set Autonomy Mode: Plan",
+            "Autonomy Mode",
+            None,
+            "workspace trust read-only mode",
+            PaletteAction::SetAutonomyMode(AutonomyMode::Plan),
+        ),
+        item(
+            "Set Autonomy Mode: Supervised",
+            "Autonomy Mode",
+            None,
+            "workspace trust ask approval mode",
+            PaletteAction::SetAutonomyMode(AutonomyMode::Supervised),
+        ),
+        item(
+            "Set Autonomy Mode: Auto Workspace",
+            "Autonomy Mode",
+            None,
+            "workspace trust automatic mode",
+            PaletteAction::SetAutonomyMode(AutonomyMode::AutoWorkspace),
+        ),
+        item(
+            "Set Autonomy Mode: YOLO",
+            "Autonomy Mode",
+            None,
+            "workspace trust unrestricted mode",
+            PaletteAction::SetAutonomyMode(AutonomyMode::Yolo),
+        ),
+        // Settings
         item(
             "Open Settings",
             "Settings",
@@ -553,16 +612,18 @@ pub fn build_palette_items(sessions: &[SessionSummary], files: &[String]) -> Vec
         PaletteAction::OpenRawConfig,
     ));
 
+    // Chats
     for session in sessions {
         items.push(item(
             session.title.clone(),
-            "Session",
+            "Chats",
             None,
             session.workspace_root.clone(),
             PaletteAction::SwitchSession(session.session_id.clone()),
         ));
     }
 
+    // Files
     items.extend(files.iter().cloned().map(file_item));
 
     items
@@ -727,7 +788,7 @@ mod tests {
         let files: Vec<&str> = palette
             .filtered_items()
             .iter()
-            .filter(|item| item.category == "File")
+            .filter(|item| item.category == "Files")
             .map(|item| item.label.as_str())
             .collect();
         assert_eq!(files, ["b.rs"]);
@@ -797,6 +858,34 @@ mod tests {
         assert_eq!(
             palette.filtered_items().first().map(|i| &i.action),
             Some(&PaletteAction::OpenRawConfig)
+        );
+    }
+
+    #[test]
+    fn palette_groups_items_into_organized_sections_with_dividers() {
+        let mut palette = CommandPaletteState::new();
+        palette.open(build_palette_items(&[], &["src/main.rs".to_string()]));
+        let filtered = palette.filtered_items();
+        let rows = build_palette_display_rows(&filtered);
+        let headers: Vec<(&str, bool)> = rows
+            .iter()
+            .filter_map(|r| match r {
+                PaletteDisplayRow::Header { title, has_divider } => {
+                    Some((title.as_str(), *has_divider))
+                }
+                PaletteDisplayRow::Item { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            headers,
+            vec![
+                ("SESSION", false),
+                ("PANELS", true),
+                ("LAYOUT", true),
+                ("AUTONOMY MODE", true),
+                ("SETTINGS", true),
+                ("FILES", true),
+            ]
         );
     }
 }

@@ -90,6 +90,7 @@ async fn two_clients_mirror_live_echo_session_in_lockstep() {
             model: None,
             autonomy_mode: None,
             acp_agent: None,
+            reasoning_effort: None,
         })
         .await
         .expect("create session");
@@ -187,6 +188,7 @@ async fn late_client_replays_missed_events_and_joins_live() {
             model: None,
             autonomy_mode: None,
             acp_agent: None,
+            reasoning_effort: None,
         })
         .await
         .expect("create session");
@@ -358,6 +360,7 @@ async fn rejects_privileged_command_from_registered_child_descendant() {
             model: None,
             autonomy_mode: None,
             acp_agent: None,
+            reasoning_effort: None,
         })
         .await
         .expect("create session");
@@ -513,6 +516,7 @@ async fn recv_event_is_cancel_safe_across_timeout_and_select() {
             model: None,
             autonomy_mode: None,
             acp_agent: None,
+            reasoning_effort: None,
         })
         .await
         .expect("create session");
@@ -590,6 +594,7 @@ async fn subscribe_emits_replay_complete_after_backlog() {
             model: None,
             autonomy_mode: None,
             acp_agent: None,
+            reasoning_effort: None,
         })
         .await
         .expect("create");
@@ -753,6 +758,7 @@ async fn resync_replays_from_the_start_over_ipc() {
             model: None,
             autonomy_mode: None,
             acp_agent: None,
+            reasoning_effort: None,
         })
         .await
         .expect("create");
@@ -864,6 +870,7 @@ async fn mcp_child_is_registered_as_descendant() {
             model: None,
             autonomy_mode: None,
             acp_agent: None,
+            reasoning_effort: None,
         })
         .await
         .expect("create");
@@ -951,6 +958,7 @@ async fn terminal_events_reach_only_subscribed_privileged_clients_never_descenda
             model: None,
             autonomy_mode: None,
             acp_agent: None,
+            reasoning_effort: None,
         })
         .await
         .expect("create session");
@@ -1162,6 +1170,7 @@ async fn settings_reach_every_client_of_the_user_and_no_child_process() {
         model: None,
         autonomy_mode: None,
         acp_agent: None,
+        reasoning_effort: None,
     })
     .await
     .expect("create session");

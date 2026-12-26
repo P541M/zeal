@@ -5,6 +5,7 @@ pub mod anim;
 pub mod bridge;
 pub mod icons;
 pub mod markdown;
+pub mod models;
 pub mod palette;
 pub mod right_pane;
 pub mod settings_model;

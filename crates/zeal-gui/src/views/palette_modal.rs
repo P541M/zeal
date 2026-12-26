@@ -4,7 +4,7 @@
 use crate::actions::sanitize_single_line;
 use crate::anim::{ease_out_cubic, popup_duration};
 use crate::icons::{Icon, lucide_icon};
-use crate::palette::PaletteAction;
+use crate::palette::{PaletteAction, PaletteDisplayRow, build_palette_display_rows};
 use crate::state::{NewProjectField, NewProjectMode};
 use crate::theme::ThemeTokens;
 use crate::views::{ZealGuiApp, caret_bar};
@@ -49,27 +49,23 @@ pub(crate) fn render_palette_modal(
         query.to_string()
     };
 
-    let filtered: Vec<(Icon, String, String, Option<String>)> = palette
-        .filtered_items()
+    let filtered_refs = palette.filtered_items();
+    let display_rows = build_palette_display_rows(&filtered_refs);
+    let filtered: Vec<(Icon, String, Option<String>)> = filtered_refs
         .into_iter()
         .map(|item| {
-            let category = match &item.action {
-                PaletteAction::SwitchSession(_) => "Chat".to_string(),
-                _ => sanitize_single_line(&item.category),
-            };
             (
                 icon_for_palette_action(&item.action),
-                category,
                 sanitize_single_line(&item.label),
                 item.shortcut.as_deref().map(sanitize_single_line),
             )
         })
         .collect();
     let selected = palette.selected_index();
-    let count = filtered.len();
+    let row_count = display_rows.len();
     let tokens_copy = *tokens;
 
-    let list_el = if count == 0 {
+    let list_el = if filtered.is_empty() {
         div()
             .px_3()
             .py_6()
@@ -82,84 +78,107 @@ pub(crate) fn render_palette_modal(
     } else {
         uniform_list(
             "palette-items-list",
-            count,
+            row_count,
             cx.processor(move |_app, range: std::ops::Range<usize>, _window, cx| {
                 range
-                    .map(|idx| {
-                        let (icon, cat, label, shortcut) = &filtered[idx];
-                        let is_sel = idx == selected;
-                        let icon_color = if is_sel {
-                            tokens_copy.accent
-                        } else {
-                            tokens_copy.text_muted
-                        };
-                        div()
-                            .id(("palette-row", idx))
-                            .cursor_pointer()
+                    .map(|row_idx| match &display_rows[row_idx] {
+                        PaletteDisplayRow::Header { title, has_divider } => div()
+                            .id(("palette-hdr", row_idx))
                             .w_full()
                             .h(px(36.0))
                             .px_3()
-                            .rounded_xl()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .when(is_sel, |row| {
-                                row.bg(ThemeTokens::color(tokens_copy.bg_surface_elevated))
+                            .flex_col()
+                            .justify_end()
+                            .pb_1()
+                            .when(*has_divider, |el| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .h(px(1.0))
+                                        .mb_1p5()
+                                        .bg(ThemeTokens::color(tokens_copy.border_hairline)),
+                                )
                             })
-                            .hover(|s| s.bg(ThemeTokens::color(tokens_copy.bg_surface_elevated)))
-                            .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                app.confirm_palette_index(idx, cx);
-                            }))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2p5()
-                                    .child(lucide_icon(*icon, 15.0, icon_color))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_sm()
-                                            .text_color(ThemeTokens::color(
-                                                tokens_copy.text_primary,
-                                            ))
-                                            .truncate()
-                                            .child(label.clone()),
-                                    ),
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ThemeTokens::color(tokens_copy.text_muted))
+                                    .child(title.clone()),
                             )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(ThemeTokens::color(tokens_copy.text_muted))
-                                            .child(cat.clone()),
-                                    )
-                                    .when_some(shortcut.clone(), |row, sc| {
-                                        row.child(
+                            .into_any_element(),
+                        PaletteDisplayRow::Item { filtered_index } => {
+                            let idx = *filtered_index;
+                            let (icon, label, shortcut) = &filtered[idx];
+                            let is_sel = idx == selected;
+                            let icon_color = if is_sel {
+                                tokens_copy.accent
+                            } else {
+                                tokens_copy.text_muted
+                            };
+                            div()
+                                .id(("palette-row", idx))
+                                .cursor_pointer()
+                                .w_full()
+                                .h(px(36.0))
+                                .px_3()
+                                .rounded_xl()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .when(is_sel, |row| {
+                                    row.bg(ThemeTokens::color(tokens_copy.bg_surface_elevated))
+                                })
+                                .hover(|s| {
+                                    s.bg(ThemeTokens::color(tokens_copy.bg_surface_elevated))
+                                })
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    app.confirm_palette_index(idx, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .child(lucide_icon(*icon, 15.0, icon_color))
+                                        .child(
                                             div()
-                                                .text_xs()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_sm()
                                                 .text_color(ThemeTokens::color(
-                                                    tokens_copy.text_secondary,
+                                                    tokens_copy.text_primary,
                                                 ))
-                                                .child(sc),
-                                        )
-                                    }),
-                            )
-                            .into_any_element()
+                                                .truncate()
+                                                .child(label.clone()),
+                                        ),
+                                )
+                                .when_some(shortcut.clone(), |row, sc| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(ThemeTokens::color(tokens_copy.bg_pill))
+                                            .text_xs()
+                                            .text_color(ThemeTokens::color(
+                                                tokens_copy.text_secondary,
+                                            ))
+                                            .child(sc),
+                                    )
+                                })
+                                .into_any_element()
+                        }
                     })
                     .collect()
             }),
         )
-        .h(px(324.0))
+        .h(px(360.0))
         .w_full()
         .into_any_element()
     };

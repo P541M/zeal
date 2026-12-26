@@ -180,6 +180,7 @@ async fn cross_review_runs_on_different_provider_in_strict_plan_mode_and_parses_
                 model: None,
                 autonomy_mode: Some(AutonomyMode::AutoWorkspace),
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )
@@ -292,6 +293,7 @@ async fn address_review_findings_dispatches_prompt_to_author_session() {
                 model: None,
                 autonomy_mode: Some(AutonomyMode::AutoWorkspace),
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )
@@ -437,6 +439,7 @@ async fn pre_merge_hook_blocks_apply_worktree_hunks_on_nonzero_exit() {
                 model: None,
                 autonomy_mode: Some(AutonomyMode::AutoWorkspace),
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )
@@ -586,6 +589,7 @@ async fn reviewer_cannot_bypass_plan_mode_via_read_named_mutating_tool() {
                 model: None,
                 autonomy_mode: Some(AutonomyMode::AutoWorkspace),
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )
@@ -673,6 +677,7 @@ async fn pre_merge_review_gate_rejects_stale_review_and_mismatched_session() {
                     model: None,
                     autonomy_mode: Some(AutonomyMode::AutoWorkspace),
                     acp_agent: None,
+                    reasoning_effort: None,
                 },
                 true,
             )
@@ -882,6 +887,7 @@ async fn address_review_findings_executes_author_turn_inside_active_worktree() {
                 model: None,
                 autonomy_mode: Some(AutonomyMode::AutoWorkspace),
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )

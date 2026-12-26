@@ -134,6 +134,7 @@ impl Hub {
                 model: None,
                 autonomy_mode: Some(mode),
                 acp_agent: None,
+                reasoning_effort: None,
             })
             .await
         {
@@ -319,6 +320,7 @@ async fn update_settings_validates_rejects_secrets_and_broadcasts_reloaded() {
         raw_toml,
         sha256: initial_sha,
         provider_keys,
+        available_backends: _,
         restart_required,
         problem: None,
     } = hub.direct(ClientCommand::GetSettings).await

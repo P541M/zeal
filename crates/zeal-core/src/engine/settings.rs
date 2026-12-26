@@ -19,10 +19,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tracing::{info, warn};
+use zeal_agents::{builtin_acp_presets, process::resolve_cli};
 use zeal_llm::{SecretStore, SecretString};
 use zeal_protocol::{
-    ApiKeySource, EventEnvelope, LlmProviderKind, ProviderKeyStatus, SecretText, ServerEvent,
-    SkillState,
+    ApiKeySource, BackendAvailability, BackendKind, EventEnvelope, LlmProviderKind,
+    ProviderKeyStatus, SecretText, ServerEvent, SkillState,
 };
 use zeal_tools::lsp::LspManager;
 use zeal_tools::sha256_hex;
@@ -91,6 +92,7 @@ struct SettingsState {
     raw_toml: SecretText,
     sha256: String,
     provider_keys: Vec<ProviderKeyStatus>,
+    available_backends: Vec<BackendAvailability>,
     restart_required: Vec<String>,
     problem: Option<String>,
 }
@@ -104,11 +106,66 @@ impl SettingsState {
                 raw_toml: self.raw_toml,
                 sha256: self.sha256,
                 provider_keys: self.provider_keys,
+                available_backends: self.available_backends,
                 restart_required: self.restart_required,
                 problem: self.problem,
             },
         }
     }
+}
+
+fn probe_available_backends(config: &ZealConfig, probe_dir: &Path) -> Vec<BackendAvailability> {
+    let mut out = Vec::new();
+    out.push(BackendAvailability {
+        backend: BackendKind::Claude,
+        acp_agent: None,
+        available: resolve_cli(Path::new("claude"), probe_dir).is_ok(),
+    });
+    let codex_bin = config
+        .codex
+        .binary
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("codex");
+    out.push(BackendAvailability {
+        backend: BackendKind::Codex,
+        acp_agent: None,
+        available: resolve_cli(Path::new(codex_bin), probe_dir).is_ok(),
+    });
+
+    let mut seen_acp = std::collections::BTreeSet::new();
+    for preset in builtin_acp_presets() {
+        seen_acp.insert(preset.name.clone());
+        let cmd = config
+            .acp
+            .agents
+            .get(&preset.name)
+            .map(|entry| Path::new(entry.command.as_str()))
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(preset.command.as_path());
+        out.push(BackendAvailability {
+            backend: BackendKind::Acp,
+            acp_agent: Some(preset.name),
+            available: resolve_cli(cmd, probe_dir).is_ok(),
+        });
+    }
+    let mut custom_names: Vec<&String> = config.acp.agents.keys().collect();
+    custom_names.sort();
+    for name in custom_names {
+        if seen_acp.contains(name) {
+            continue;
+        }
+        if let Some(entry) = config.acp.agents.get(name) {
+            let available = !entry.command.trim().is_empty()
+                && resolve_cli(Path::new(&entry.command), probe_dir).is_ok();
+            out.push(BackendAvailability {
+                backend: BackendKind::Acp,
+                acp_agent: Some(name.clone()),
+                available,
+            });
+        }
+    }
+    out
 }
 
 impl SettingsChange {
@@ -162,14 +219,14 @@ impl SettingsChange {
                     }),
             })
             .collect();
+        let current_cfg = self.live.current();
+        let available_backends = probe_available_backends(&current_cfg, &self.source.config_dir);
         SettingsState {
             raw_toml: SecretText::new(raw),
             sha256,
             provider_keys,
-            restart_required: settings::restart_required(
-                &self.source.started,
-                &self.live.current(),
-            ),
+            available_backends,
+            restart_required: settings::restart_required(&self.source.started, &current_cfg),
             problem,
         }
     }
@@ -286,6 +343,7 @@ impl CoreEngine {
             raw_toml: state.raw_toml,
             sha256: state.sha256,
             provider_keys: state.provider_keys,
+            available_backends: state.available_backends,
             restart_required: state.restart_required,
             problem: state.problem,
         }))

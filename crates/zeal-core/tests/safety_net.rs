@@ -195,6 +195,7 @@ impl Harness {
                     model: None,
                     autonomy_mode: Some(mode),
                     acp_agent: None,
+                    reasoning_effort: None,
                 },
                 true,
             )
@@ -633,6 +634,7 @@ async fn rewind_is_refused_while_any_turn_runs_in_the_workspace() {
             model: None,
             autonomy_mode: None,
             acp_agent: None,
+            reasoning_effort: None,
         })
         .await;
     let CommandOutcome::Accepted {
@@ -1458,6 +1460,7 @@ async fn second_session_inherits_previous_workspace_globs_while_restricted() {
             model: None,
             autonomy_mode: Some(AutonomyMode::Yolo),
             acp_agent: None,
+            reasoning_effort: None,
         })
         .await;
     let CommandOutcome::Accepted {

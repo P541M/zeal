@@ -681,6 +681,7 @@ async fn bridge_repo_map_respects_protected_globs_and_lsp_rejects_traversal() {
                 model: None,
                 autonomy_mode: Some(AutonomyMode::AutoWorkspace),
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )

@@ -1158,6 +1158,7 @@ impl TuiApp {
                 raw_toml,
                 sha256,
                 provider_keys,
+                available_backends: _,
                 restart_required,
                 problem,
             } => {
@@ -1174,6 +1175,7 @@ impl TuiApp {
                 raw_toml,
                 sha256,
                 provider_keys,
+                available_backends: _,
                 restart_required,
                 problem,
             } => {
@@ -2783,6 +2785,7 @@ mod tests {
                         active_backend: zeal_protocol::BackendKind::Claude,
                         model: Some("sonnet".to_string()),
                         acp_agent: None,
+                        reasoning_effort: None,
                         pinned: false,
                         archived: false,
                         last_message_at: 1,
@@ -2796,6 +2799,7 @@ mod tests {
                         active_backend: zeal_protocol::BackendKind::Echo,
                         model: None,
                         acp_agent: None,
+                        reasoning_effort: None,
                         pinned: false,
                         archived: false,
                         last_message_at: 2,
@@ -2904,6 +2908,7 @@ mod tests {
                 backend: BackendKind::Native,
                 model: None,
                 acp_agent: None,
+                reasoning_effort: None,
             })
         );
 
@@ -3149,6 +3154,7 @@ mod tests {
             active_backend: BackendKind::Codex,
             model: Some("o4-mini".to_string()),
             acp_agent: None,
+            reasoning_effort: None,
         }));
         app.apply_event(live(ServerEvent::HandoffCreated {
             handoff_id: "ho-1".to_string(),

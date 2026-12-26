@@ -236,11 +236,13 @@ pub fn estimate_anthropic_cost_micros(
         (0.8, 0.08, 4.0)
     } else if lower.contains("gpt-5") {
         (2.5, 0.25, 10.0)
+    } else if lower.contains("o4-mini") {
+        (1.1, 0.275, 4.4)
     } else if lower.contains("gpt-4o-mini") {
         (0.15, 0.075, 0.6)
     } else if lower.contains("gpt-4o") {
         (2.5, 1.25, 10.0)
-    } else if lower.contains("gemini-2.5-pro") {
+    } else if lower.contains("gemini-3") || lower.contains("gemini-2.5-pro") {
         (1.25, 0.3125, 10.0)
     } else if lower.contains("gemini-2.5-flash") {
         (0.15, 0.0375, 0.6)

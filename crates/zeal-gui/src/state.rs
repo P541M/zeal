@@ -1,6 +1,10 @@
 //! Headless-testable UI state reducer for `zeal-gui`.
 
 use crate::actions::{InputFocus, KeyTarget, PendingConfirmation};
+use crate::models::{
+    ModelSpec, ProviderGroup, ReasoningLevel, effective_reasoning_level, resolve_active_model,
+    visible_provider_groups,
+};
 use crate::palette::CommandPaletteState;
 use crate::right_pane::{LeftPaneState, RightPaneState, RightPaneTab};
 use crate::settings_model::{SettingsSection, SettingsViewState};
@@ -13,9 +17,10 @@ use std::collections::VecDeque;
 use std::time::Instant;
 use zeal_core::AppearanceConfig;
 use zeal_protocol::{
-    AutonomyMode, BackendKind, CheckoutMode, ClientCommand, EventEnvelope, MemoryChange,
-    MentionSuggestion, MentionSuggestionKind, PermissionDecision, ProjectConfigFile, ServerEvent,
-    SessionSearchMatch, SessionSummary, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
+    AutonomyMode, BackendAvailability, BackendKind, CheckoutMode, ClientCommand, EventEnvelope,
+    MemoryChange, MentionSuggestion, MentionSuggestionKind, PermissionDecision, ProjectConfigFile,
+    ServerEvent, SessionSearchMatch, SessionSummary, WorkspaceTrustState, WorktreeStatus,
+    WorktreeSummary,
 };
 
 /// Default context window budget assumed by the composer gauge ring before
@@ -495,6 +500,8 @@ pub struct GuiState {
     pub active_backend: BackendKind,
     pub model: Option<String>,
     pub acp_agent: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub available_backends: Vec<BackendAvailability>,
     pub autonomy_mode: AutonomyMode,
     pub checkout_mode: CheckoutMode,
     pub active_worktree_id: Option<String>,
@@ -512,6 +519,9 @@ pub struct GuiState {
     pub mention_query_in_flight: Option<String>,
     pub slash_open: bool,
     pub autonomy_menu_open: bool,
+    pub model_menu_open: bool,
+    pub model_search_query: String,
+    pub titlebar_renaming: bool,
     /// Whether the user has completed the one-time safety acknowledgment for
     /// switching into `AutonomyMode::AutoWorkspace`.
     pub auto_mode_acknowledged: bool,
@@ -560,6 +570,8 @@ impl GuiState {
             active_backend: BackendKind::Claude,
             model: None,
             acp_agent: None,
+            reasoning_effort: None,
+            available_backends: Vec::new(),
             autonomy_mode: AutonomyMode::Supervised,
             checkout_mode: CheckoutMode::Local,
             active_worktree_id: None,
@@ -577,6 +589,9 @@ impl GuiState {
             mention_query_in_flight: None,
             slash_open: false,
             autonomy_menu_open: false,
+            model_menu_open: false,
+            model_search_query: String::new(),
+            titlebar_renaming: false,
             auto_mode_acknowledged: false,
             search_open: false,
             search_query: String::new(),
@@ -630,6 +645,7 @@ impl GuiState {
         self.active_worktree_id = None;
         self.worktree_pending = false;
         self.context_gauge = ContextGauge::default();
+        self.sync_context_window_for_active_model();
         self.composer_text.clear();
         self.attached_files.clear();
         self.mention_suggestions.clear();
@@ -637,6 +653,9 @@ impl GuiState {
         self.mention_query_in_flight = None;
         self.slash_open = false;
         self.autonomy_menu_open = false;
+        self.model_menu_open = false;
+        self.model_search_query.clear();
+        self.titlebar_renaming = false;
         self.search_open = false;
         self.right_pane.reset_session_views();
         self.settings.reset_for_session(false);
@@ -691,8 +710,50 @@ impl GuiState {
         self.input_focus = InputFocus::Composer;
         self.search_open = false;
         self.autonomy_menu_open = false;
+        self.model_menu_open = false;
+        self.model_search_query.clear();
+        self.titlebar_renaming = false;
         self.left_pane.close_thread_menu();
         self.left_pane.cancel_rename();
+    }
+
+    /// Returns the provider-grouped models visible in the composer model selector popup.
+    #[must_use]
+    pub fn visible_model_groups(&self) -> Vec<ProviderGroup> {
+        visible_provider_groups(
+            &self.settings.provider_keys,
+            &self.available_backends,
+            self.active_backend,
+            self.model.as_deref(),
+            self.acp_agent.as_deref(),
+        )
+    }
+
+    /// Resolves the [`ModelSpec`] for the active session's backend/model/acp_agent.
+    #[must_use]
+    pub fn active_model_spec(&self) -> ModelSpec {
+        let groups = self.visible_model_groups();
+        resolve_active_model(
+            &groups,
+            self.active_backend,
+            self.model.as_deref(),
+            self.acp_agent.as_deref(),
+        )
+    }
+
+    /// Returns the effective [`ReasoningLevel`] displayed for the active model.
+    #[must_use]
+    pub fn active_reasoning_level(&self) -> Option<ReasoningLevel> {
+        let spec = self.active_model_spec();
+        effective_reasoning_level(&spec, self.reasoning_effort.as_deref())
+    }
+
+    /// Synchronizes `context_gauge.window_tokens` with the active model's context window.
+    pub fn sync_context_window_for_active_model(&mut self) {
+        let spec = self.active_model_spec();
+        if spec.context_window_tokens > 0 {
+            self.context_gauge.window_tokens = spec.context_window_tokens;
+        }
     }
 
     /// Opens or closes the thread search, which takes the keys while it is open.
@@ -702,6 +763,7 @@ impl GuiState {
         } else {
             self.search_open = true;
             self.autonomy_menu_open = false;
+            self.model_menu_open = false;
             self.input_focus = InputFocus::Search;
         }
     }
@@ -722,13 +784,17 @@ impl GuiState {
         if self.palette.is_open() {
             return KeyTarget::Palette;
         }
+        if self.model_menu_open {
+            return KeyTarget::ModelSearch;
+        }
         match self.input_focus {
             InputFocus::Terminal if shows(RightPaneTab::Terminal) => KeyTarget::Terminal,
             InputFocus::SideChatInput if shows(RightPaneTab::SideChat) => KeyTarget::SideChat,
             InputFocus::Search if self.search_open => KeyTarget::Search,
             InputFocus::ThreadFilter if self.left_pane_open => KeyTarget::ThreadFilter,
             InputFocus::ThreadRename
-                if self.left_pane_open && self.left_pane.renaming_session_id.is_some() =>
+                if (self.left_pane_open || self.titlebar_renaming)
+                    && self.left_pane.renaming_session_id.is_some() =>
             {
                 KeyTarget::ThreadRename
             }
@@ -761,10 +827,12 @@ impl GuiState {
             self.active_backend = summary.active_backend;
             self.model = summary.model;
             self.acp_agent = summary.acp_agent;
+            self.reasoning_effort = summary.reasoning_effort;
             self.autonomy_mode = summary.autonomy_mode;
             self.workspace_root = summary.workspace_root;
         } else {
             self.session_title = "Session".to_string();
+            self.reasoning_effort = None;
         }
         let workspace_changed = !same_workspace(&prev_workspace, &self.workspace_root);
         if workspace_changed {
@@ -780,6 +848,7 @@ impl GuiState {
         self.thinking_started_at = None;
         self.pending_approvals.clear();
         self.context_gauge = ContextGauge::default();
+        self.sync_context_window_for_active_model();
         self.right_pane.reset_session_views();
         self.settings.reset_for_session(workspace_changed);
         self.last_seq = 0;
@@ -984,6 +1053,9 @@ impl GuiState {
         self.palette.close();
         self.search_open = false;
         self.autonomy_menu_open = false;
+        self.model_menu_open = false;
+        self.model_search_query.clear();
+        self.titlebar_renaming = false;
         self.left_pane.close_thread_menu();
         self.left_pane.cancel_rename();
         self.settings.open = true;
@@ -1130,12 +1202,15 @@ impl GuiState {
                 active_backend,
                 model,
                 acp_agent,
+                reasoning_effort,
             } => {
                 self.active_session_id = Some(session_id);
                 self.autonomy_mode = autonomy_mode;
                 self.active_backend = active_backend;
                 self.model = model;
                 self.acp_agent = acp_agent;
+                self.reasoning_effort = reasoning_effort;
+                self.sync_context_window_for_active_model();
                 self.finish_streaming_assistant();
             }
             ServerEvent::SessionList { sessions } => {
@@ -1146,7 +1221,9 @@ impl GuiState {
                     self.active_backend = s.active_backend;
                     self.model = s.model.clone();
                     self.acp_agent = s.acp_agent.clone();
+                    self.reasoning_effort = s.reasoning_effort.clone();
                     self.autonomy_mode = s.autonomy_mode;
+                    self.sync_context_window_for_active_model();
                 }
                 self.sessions = sessions;
             }
@@ -1654,9 +1731,11 @@ impl GuiState {
                 raw_toml,
                 sha256,
                 provider_keys,
+                available_backends,
                 restart_required,
                 problem,
             } => {
+                self.available_backends = available_backends;
                 let has_appearance_section = toml::from_str::<toml::Table>(raw_toml.expose())
                     .ok()
                     .is_some_and(|tbl| tbl.contains_key("appearance"));
@@ -1674,14 +1753,17 @@ impl GuiState {
                         self.apply_appearance_config(&cfg.appearance);
                     }
                 }
+                self.sync_context_window_for_active_model();
             }
             ServerEvent::SettingsReloaded {
                 raw_toml,
                 sha256,
                 provider_keys,
+                available_backends,
                 restart_required,
                 problem,
             } => {
+                self.available_backends = available_backends;
                 if let Some(cfg) = self.settings.apply_settings_update(
                     raw_toml,
                     sha256,
@@ -1694,6 +1776,7 @@ impl GuiState {
                     self.shortcuts = Shortcuts::from_bindings(&cfg.keybindings.bindings);
                     self.apply_appearance_config(&cfg.appearance);
                 }
+                self.sync_context_window_for_active_model();
             }
             ServerEvent::ProfileStatsReport { stats } => {
                 self.settings.apply_profile_stats(stats);

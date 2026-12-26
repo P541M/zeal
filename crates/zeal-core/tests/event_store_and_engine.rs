@@ -93,6 +93,7 @@ async fn echo_turn_persists_and_broadcasts_events() {
                 model: None,
                 autonomy_mode: None,
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )
@@ -217,6 +218,7 @@ async fn subscribe_while_appending_has_no_gaps_or_duplicates() {
                 model: None,
                 autonomy_mode: None,
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )
@@ -329,6 +331,7 @@ async fn unprivileged_caller_rejected_on_privileged_command() {
                 model: None,
                 autonomy_mode: None,
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )
@@ -398,6 +401,7 @@ async fn unprivileged_caller_rejected_on_privileged_command() {
             active_backend: zeal_protocol::BackendKind::Echo,
             model: None,
             acp_agent: None,
+            reasoning_effort: None,
         }
     );
 }

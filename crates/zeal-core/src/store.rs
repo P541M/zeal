@@ -20,7 +20,7 @@ use zeal_protocol::{
 /// Phase 3A reports version 2; Phase 2B-2 reports version 3;
 /// Phase 3B reports version 4; Phase 3C reports version 5;
 /// Phase 4A reports version 6; Phase 4C reports version 7.
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 /// Persisted metadata for a Zeal session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +33,7 @@ pub struct SessionRecord {
     pub active_backend: BackendKind,
     pub model: Option<String>,
     pub acp_agent: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub external_session_id: Option<String>,
     /// Set by a rewind: the next external CLI turn starts a fresh CLI session and
     /// must be given a summary of the surviving conversation.
@@ -58,6 +59,7 @@ impl SessionRecord {
             active_backend: self.active_backend,
             model: self.model.clone(),
             acp_agent: self.acp_agent.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
             pinned: self.pinned,
             archived: self.archived,
             last_message_at: self.last_message_at,
@@ -527,6 +529,7 @@ impl EventStore {
 
         ensure_column(&tx, "sessions", "model", "TEXT")?;
         ensure_column(&tx, "sessions", "acp_agent", "TEXT")?;
+        ensure_column(&tx, "sessions", "reasoning_effort", "TEXT")?;
         ensure_column(&tx, "sessions", "external_session_id", "TEXT")?;
         ensure_column(
             &tx,
@@ -631,6 +634,30 @@ impl EventStore {
         acp_agent: Option<&str>,
         autonomy_mode: AutonomyMode,
     ) -> Result<SessionRecord, CoreError> {
+        self.create_session_full(
+            workspace_root,
+            title,
+            active_backend,
+            model,
+            acp_agent,
+            None,
+            autonomy_mode,
+        )
+    }
+
+    /// Creates a new session with explicit backend, model, optional ACP agent name,
+    /// optional reasoning effort, and autonomy mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session_full(
+        &self,
+        workspace_root: &str,
+        title: Option<&str>,
+        active_backend: BackendKind,
+        model: Option<&str>,
+        acp_agent: Option<&str>,
+        reasoning_effort: Option<&str>,
+        autonomy_mode: AutonomyMode,
+    ) -> Result<SessionRecord, CoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now_unix_secs();
@@ -671,8 +698,9 @@ impl EventStore {
 
         tx.execute(
             "INSERT INTO sessions (
-                id, workspace_id, title, autonomy_mode, active_backend, model, acp_agent, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                id, workspace_id, title, autonomy_mode, active_backend, model, acp_agent,
+                reasoning_effort, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 session_id,
                 workspace_id,
@@ -681,6 +709,7 @@ impl EventStore {
                 active_backend.as_str(),
                 model,
                 acp_agent,
+                reasoning_effort,
                 now
             ],
         )?;
@@ -701,6 +730,7 @@ impl EventStore {
             active_backend,
             model: model.map(str::to_string),
             acp_agent: acp_agent.map(str::to_string),
+            reasoning_effort: reasoning_effort.map(str::to_string),
             external_session_id: None,
             rewind_seed_pending: false,
             handoff_seed_md: None,
@@ -717,7 +747,8 @@ impl EventStore {
         let row = conn
             .query_row(
                 "SELECT s.id, s.workspace_id, w.root_path, s.title, s.autonomy_mode,
-                        s.active_backend, s.model, s.acp_agent, s.external_session_id,
+                        s.active_backend, s.model, s.acp_agent, s.reasoning_effort,
+                        s.external_session_id,
                         s.created_at, s.rewind_seed_pending, s.handoff_seed_md, s.pinned,
                         s.archived,
                         COALESCE(
@@ -967,7 +998,8 @@ impl EventStore {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT s.id, s.workspace_id, w.root_path, s.title, s.autonomy_mode,
-                    s.active_backend, s.model, s.acp_agent, s.external_session_id,
+                    s.active_backend, s.model, s.acp_agent, s.reasoning_effort,
+                    s.external_session_id,
                     s.created_at, s.rewind_seed_pending, s.handoff_seed_md, s.pinned,
                     s.archived,
                     COALESCE(
@@ -1124,6 +1156,27 @@ impl EventStore {
         acp_agent: Option<&str>,
     ) -> Result<SessionRecord, CoreError> {
         let current = self.get_session(session_id)?;
+        self.update_session_backend_full(
+            session_id,
+            backend,
+            model,
+            acp_agent,
+            current.reasoning_effort.as_deref(),
+        )
+    }
+
+    /// Updates backend, model, optional ACP agent name, and reasoning effort for `session_id`.
+    /// Always overwrites `reasoning_effort` (`None` clears it to SQL `NULL`).
+    /// Clears `external_session_id` if either `backend` or `acp_agent` changed.
+    pub fn update_session_backend_full(
+        &self,
+        session_id: &str,
+        backend: BackendKind,
+        model: Option<&str>,
+        acp_agent: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Result<SessionRecord, CoreError> {
+        let current = self.get_session(session_id)?;
         let reset_external =
             current.active_backend != backend || current.acp_agent.as_deref() != acp_agent;
         {
@@ -1131,17 +1184,29 @@ impl EventStore {
             if reset_external {
                 conn.execute(
                     "UPDATE sessions
-                     SET active_backend = ?1, model = ?2, acp_agent = ?3, external_session_id = NULL,
-                         handoff_seed_md = NULL
-                     WHERE id = ?4",
-                    params![backend.as_str(), model, acp_agent, session_id],
+                     SET active_backend = ?1, model = ?2, acp_agent = ?3, reasoning_effort = ?4,
+                         external_session_id = NULL, handoff_seed_md = NULL
+                     WHERE id = ?5",
+                    params![
+                        backend.as_str(),
+                        model,
+                        acp_agent,
+                        reasoning_effort,
+                        session_id
+                    ],
                 )?;
             } else {
                 conn.execute(
                     "UPDATE sessions
-                     SET active_backend = ?1, model = ?2, acp_agent = ?3
-                     WHERE id = ?4",
-                    params![backend.as_str(), model, acp_agent, session_id],
+                     SET active_backend = ?1, model = ?2, acp_agent = ?3, reasoning_effort = ?4
+                     WHERE id = ?5",
+                    params![
+                        backend.as_str(),
+                        model,
+                        acp_agent,
+                        reasoning_effort,
+                        session_id
+                    ],
                 )?;
             }
         }
@@ -1230,6 +1295,7 @@ impl EventStore {
         record: &HandoffRecord,
         model: Option<&str>,
         acp_agent: Option<&str>,
+        reasoning_effort: Option<&str>,
     ) -> Result<[EventEnvelope; 2], CoreError> {
         let session = self.get_session(&record.session_id)?;
         let reason = redact_secrets(&record.reason);
@@ -1245,13 +1311,14 @@ impl EventStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE sessions
-             SET active_backend = ?1, model = ?2, acp_agent = ?3, external_session_id = NULL,
-                 handoff_seed_md = ?4
-             WHERE id = ?5",
+             SET active_backend = ?1, model = ?2, acp_agent = ?3, reasoning_effort = ?4,
+                 external_session_id = NULL, handoff_seed_md = ?5
+             WHERE id = ?6",
             params![
                 record.to_backend.as_str(),
                 model,
                 acp_agent,
+                reasoning_effort,
                 seed,
                 record.session_id
             ],
@@ -1279,6 +1346,7 @@ impl EventStore {
                 active_backend: record.to_backend,
                 model: model.map(str::to_string),
                 acp_agent: acp_agent.map(str::to_string),
+                reasoning_effort: reasoning_effort.map(str::to_string),
             },
         )?;
         let created = insert_event(
@@ -2731,6 +2799,7 @@ type RawSessionRow = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
     i64,
     bool,
     Option<String>,
@@ -2756,6 +2825,7 @@ fn read_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSessionRow> 
         row.get(12)?,
         row.get(13)?,
         row.get(14)?,
+        row.get(15)?,
     ))
 }
 
@@ -2769,6 +2839,7 @@ fn session_record_from_row(row: RawSessionRow) -> Result<SessionRecord, CoreErro
         backend_str,
         model,
         acp_agent,
+        reasoning_effort,
         external_session_id,
         created_at,
         rewind_seed_pending,
@@ -2791,6 +2862,7 @@ fn session_record_from_row(row: RawSessionRow) -> Result<SessionRecord, CoreErro
         active_backend,
         model,
         acp_agent,
+        reasoning_effort,
         external_session_id,
         rewind_seed_pending,
         handoff_seed_md,

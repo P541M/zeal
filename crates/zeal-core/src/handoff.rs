@@ -181,6 +181,7 @@ mod tests {
             active_backend: BackendKind::Claude,
             model: None,
             acp_agent: None,
+            reasoning_effort: None,
             external_session_id: None,
             rewind_seed_pending: false,
             handoff_seed_md: None,

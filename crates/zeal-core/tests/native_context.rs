@@ -308,6 +308,7 @@ impl NativeSession {
                     model: None,
                     autonomy_mode: Some(mode),
                     acp_agent: None,
+                    reasoning_effort: None,
                 },
                 true,
             )
@@ -1404,6 +1405,7 @@ async fn external_turn_taints(external: BackendKind) {
                 autonomy_mode: Some(AutonomyMode::Yolo),
                 model: None,
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )
@@ -1424,6 +1426,7 @@ async fn external_turn_taints(external: BackendKind) {
                 autonomy_mode: Some(AutonomyMode::Yolo),
                 model: None,
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )

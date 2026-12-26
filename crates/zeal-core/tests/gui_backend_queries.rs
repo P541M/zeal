@@ -348,7 +348,7 @@ fn migration_from_v5_backfills_session_messages_fts() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("version");
-    assert_eq!(ver, 9);
+    assert_eq!(ver, 10);
 
     assert_eq!(
         store.search_sessions("orbital", 10).expect("search user")[0].session_id,
@@ -550,4 +550,230 @@ fn search_sessions_redacts_titles_and_separates_tool_split_tokens() {
     // Words separated by a tool call must remain independently searchable.
     assert_eq!(store.search_sessions("omega", 10).expect("omega").len(), 1);
     assert_eq!(store.search_sessions("alpha", 10).expect("alpha").len(), 1);
+}
+
+#[tokio::test]
+async fn reasoning_effort_persists_and_clears_to_null() {
+    let state_dir = TempDir::new().expect("state dir");
+    let ws_dir = TempDir::new().expect("ws dir");
+    let ws_str = ws_dir.path().to_string_lossy().into_owned();
+    let (engine, store) = echo_engine(&state_dir);
+
+    let created = engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws_str,
+                title: Some("Effort test".to_string()),
+                backend: Some(BackendKind::Native),
+                model: Some("gemini/gemini-2.5-pro".to_string()),
+                autonomy_mode: None,
+                acp_agent: None,
+                reasoning_effort: Some("high".to_string()),
+            },
+            true,
+        )
+        .await
+        .expect("create session");
+    let CommandOutcome::Accepted {
+        session_id: Some(sid),
+    } = created
+    else {
+        panic!("expected Accepted with session_id, got {created:?}");
+    };
+    assert_eq!(
+        store
+            .get_session(&sid)
+            .expect("get")
+            .reasoning_effort
+            .as_deref(),
+        Some("high")
+    );
+
+    // Update to xhigh.
+    let updated = engine
+        .handle_command(
+            ClientCommand::SetSessionBackend {
+                session_id: sid.clone(),
+                backend: BackendKind::Native,
+                model: Some("gemini/gemini-2.5-pro".to_string()),
+                acp_agent: None,
+                reasoning_effort: Some("xhigh".to_string()),
+            },
+            true,
+        )
+        .await
+        .expect("update xhigh");
+    assert!(matches!(updated, CommandOutcome::Accepted { .. }));
+    assert_eq!(
+        store
+            .get_session(&sid)
+            .expect("get")
+            .reasoning_effort
+            .as_deref(),
+        Some("xhigh")
+    );
+
+    // Switch to non-reasoning model with None must clear to NULL.
+    let cleared = engine
+        .handle_command(
+            ClientCommand::SetSessionBackend {
+                session_id: sid.clone(),
+                backend: BackendKind::Native,
+                model: Some("openai/gpt-4o".to_string()),
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .expect("clear effort");
+    assert!(matches!(cleared, CommandOutcome::Accepted { .. }));
+    assert_eq!(store.get_session(&sid).expect("get").reasoning_effort, None);
+    let summary = store
+        .list_sessions()
+        .expect("list")
+        .into_iter()
+        .find(|s| s.id == sid)
+        .expect("summary")
+        .to_summary();
+    assert_eq!(summary.reasoning_effort, None);
+}
+
+#[tokio::test]
+async fn settings_snapshot_includes_available_backends() {
+    let state_dir = TempDir::new().expect("state dir");
+    let config_dir = TempDir::new().expect("config dir");
+    let store = Arc::new(EventStore::open(&state_dir.path().join("zeal.db")).expect("open store"));
+    let secrets = Arc::new(zeal_llm::InMemorySecretStore::new());
+    let engine = Arc::new(
+        CoreEngine::with_shared_store(
+            Arc::clone(&store),
+            ZealConfig::default(),
+            state_dir.path().to_path_buf(),
+            BackendRegistry::echo_only(),
+            BackendKind::Echo,
+        )
+        .with_extensions(config_dir.path().to_path_buf(), secrets),
+    );
+    let res = engine
+        .handle_command(ClientCommand::GetSettings, true)
+        .await
+        .expect("get settings");
+    let CommandOutcome::Direct(ServerEvent::SettingsSnapshot {
+        available_backends, ..
+    }) = res
+    else {
+        panic!("expected SettingsSnapshot, got {res:?}");
+    };
+    assert!(
+        available_backends
+            .iter()
+            .any(|b| b.backend == BackendKind::Claude && b.acp_agent.is_none()),
+        "expected Claude CLI entry in available_backends: {available_backends:?}"
+    );
+    assert!(
+        available_backends
+            .iter()
+            .any(|b| b.backend == BackendKind::Codex && b.acp_agent.is_none()),
+        "expected Codex CLI entry in available_backends: {available_backends:?}"
+    );
+    assert!(
+        available_backends
+            .iter()
+            .any(|b| b.backend == BackendKind::Acp && b.acp_agent.as_deref() == Some("agy")),
+        "expected ACP agy entry in available_backends: {available_backends:?}"
+    );
+}
+
+#[tokio::test]
+async fn set_session_backend_rejected_while_turn_running() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use tokio::sync::{Notify, mpsc};
+    use tokio_util::sync::CancellationToken;
+    use zeal_agents::{
+        AgentBackend, AgentError, BackendEvent, BackendTurnRequest, ChildPidCallback,
+        PermissionCallback,
+    };
+
+    struct BlockingBackend {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+    impl AgentBackend for BlockingBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Echo
+        }
+        fn run_turn<'a>(
+            &'a self,
+            _req: BackendTurnRequest,
+            _event_tx: mpsc::Sender<BackendEvent>,
+            _on_permission: PermissionCallback,
+            _on_spawn: Option<ChildPidCallback>,
+            cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+            let started = Arc::clone(&self.started);
+            let release = Arc::clone(&self.release);
+            Box::pin(async move {
+                started.notify_one();
+                tokio::select! {
+                    () = cancel.cancelled() => Err(AgentError::Cancelled),
+                    () = release.notified() => Ok(()),
+                }
+            })
+        }
+    }
+
+    let state_dir = TempDir::new().expect("state dir");
+    let ws_dir = TempDir::new().expect("ws dir");
+    let store = Arc::new(EventStore::open(&state_dir.path().join("zeal.db")).expect("open store"));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut reg = BackendRegistry::new();
+    reg.register(Arc::new(BlockingBackend {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+    }));
+    let engine = Arc::new(CoreEngine::with_shared_store(
+        Arc::clone(&store),
+        ZealConfig::default(),
+        state_dir.path().to_path_buf(),
+        reg,
+        BackendKind::Echo,
+    ));
+
+    let session = store
+        .create_session(&ws_dir.path().to_string_lossy(), Some("Busy"))
+        .expect("create");
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: session.id.clone(),
+                content: "work".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send");
+    started.notified().await;
+
+    let res = engine
+        .handle_command(
+            ClientCommand::SetSessionBackend {
+                session_id: session.id.clone(),
+                backend: BackendKind::Echo,
+                model: Some("other".to_string()),
+                acp_agent: None,
+                reasoning_effort: Some("high".to_string()),
+            },
+            true,
+        )
+        .await
+        .expect("set backend");
+    assert!(
+        matches!(res, CommandOutcome::Rejected { .. }),
+        "expected Rejected while turn active, got {res:?}"
+    );
+
+    release.notify_one();
 }

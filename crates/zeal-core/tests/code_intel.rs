@@ -137,6 +137,7 @@ impl NativeSession {
                     backend: Some(BackendKind::Native),
                     model: None,
                     acp_agent: None,
+                    reasoning_effort: None,
                     autonomy_mode: Some(mode),
                 },
                 true,

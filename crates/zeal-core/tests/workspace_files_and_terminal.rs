@@ -31,6 +31,7 @@ async fn create_session(engine: &CoreEngine, workspace: &std::path::Path) -> Str
                 model: None,
                 autonomy_mode: None,
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )
@@ -502,6 +503,7 @@ async fn interactive_terminal_runs_commands_and_ends_with_everything_it_started(
             model: None,
             autonomy_mode: None,
             acp_agent: None,
+            reasoning_effort: None,
         })
         .await
         .expect("create session");

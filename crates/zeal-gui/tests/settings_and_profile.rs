@@ -213,6 +213,7 @@ reduced_motion = true
         raw_toml: SecretText::new(raw.to_string()),
         sha256: "sha-1".to_string(),
         provider_keys: vec![],
+        available_backends: Vec::new(),
         restart_required: vec![],
         problem: None,
     }));
@@ -243,6 +244,7 @@ surface_style = "solid"
         raw_toml: SecretText::new(system_raw.to_string()),
         sha256: "sha-2".to_string(),
         provider_keys: vec![],
+        available_backends: Vec::new(),
         restart_required: vec![],
         problem: None,
     }));
@@ -553,6 +555,7 @@ fn settings_concurrency_unsaved_edits_rejection_and_disconnect() {
         raw_toml: SecretText::new("[logging]\nlevel = \"info\"\n".to_string()),
         sha256: "hash-1".to_string(),
         provider_keys: vec![],
+        available_backends: Vec::new(),
         restart_required: vec![],
         problem: None,
     }));
@@ -585,6 +588,7 @@ fn settings_concurrency_unsaved_edits_rejection_and_disconnect() {
         raw_toml: SecretText::new("[logging]\nlevel = \"debug\"\n".to_string()),
         sha256: "hash-2".to_string(),
         provider_keys: vec![],
+        available_backends: Vec::new(),
         restart_required: vec!["logging.level".to_string()],
         problem: None,
     }));
@@ -651,6 +655,7 @@ fn api_key_entry_is_masked_never_logged_and_cleared_on_send_and_close() {
                 source: ApiKeySource::None,
             },
         ],
+        available_backends: Vec::new(),
         restart_required: vec![],
         problem: None,
     }));
@@ -875,6 +880,7 @@ fn snapshot(raw: &str, sha: &str) -> EventEnvelope {
         raw_toml: SecretText::new(raw.to_string()),
         sha256: sha.to_string(),
         provider_keys: vec![],
+        available_backends: Vec::new(),
         restart_required: vec![],
         problem: None,
     })
@@ -949,6 +955,7 @@ fn unsaved_config_text_survives_other_pages_and_typing_while_saving() {
         raw_toml: SecretText::new("# one\na = 1\n".to_string()),
         sha256: "h2".to_string(),
         provider_keys: vec![],
+        available_backends: Vec::new(),
         restart_required: vec![],
         problem: None,
     }));
