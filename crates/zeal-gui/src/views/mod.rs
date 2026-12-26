@@ -20,11 +20,12 @@ use crate::actions::{
 };
 use crate::anim::{
     CARET_BLINK_INTERVAL, CONTEXT_RING_DURATION, PANE_SLIDE_DURATION, REASONING_THUMB_DURATION,
-    SmoothValue, caret_is_visible, nearest_stop_index, slider_fraction_from_x, stop_fraction,
+    SmoothValue, THERMAL_SHIMMER_PERIOD_SECS, caret_is_visible, nearest_stop_index,
+    slider_fraction_from_x, stop_fraction,
 };
 use crate::bridge::{BridgeEvent, GuiBridge};
 use crate::icons::{Icon, lucide_icon};
-use crate::models::{ModelSpec, ReasoningLevel, clamp_reasoning_for_switch};
+use crate::models::{ModelSpec, ProviderBrand, ReasoningLevel, clamp_reasoning_for_switch};
 use crate::palette::{PaletteAction, build_palette_items};
 use crate::right_pane::RightPaneTab;
 use crate::settings_model::{SettingsFocus, SettingsSection};
@@ -179,6 +180,10 @@ pub struct ZealGuiApp {
     pub(crate) reasoning_dragging: bool,
     pub(crate) reasoning_drag_fraction: Option<f32>,
     pub(crate) reasoning_drag_preview_level: Option<ReasoningLevel>,
+    pub(crate) reasoning_hover_stop: Option<usize>,
+    pub(crate) reasoning_wave_phase: f32,
+    reasoning_wave_epoch: Instant,
+    pub(crate) model_selected_provider: Option<ProviderBrand>,
     pub(crate) reasoning_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     left_pane_width_override: Option<f32>,
     right_pane_width_override: Option<f32>,
@@ -282,6 +287,10 @@ impl ZealGuiApp {
             reasoning_dragging: false,
             reasoning_drag_fraction: None,
             reasoning_drag_preview_level: None,
+            reasoning_hover_stop: None,
+            reasoning_wave_phase: 0.0,
+            reasoning_wave_epoch: Instant::now(),
+            model_selected_provider: None,
             reasoning_slider_bounds: Rc::new(RefCell::new(None)),
             left_pane_width_override: None,
             right_pane_width_override: None,
@@ -873,7 +882,7 @@ impl ZealGuiApp {
             f32::from(pointer_x),
             f32::from(bounds.origin.x),
             f32::from(bounds.size.width),
-            7.0,
+            10.0,
         );
         let idx = nearest_stop_index(frac, spec.supported_reasoning.len());
         self.reasoning_drag_fraction = Some(frac);
@@ -2105,12 +2114,32 @@ impl Render for ZealGuiApp {
             self.reasoning_dragging = false;
             self.reasoning_drag_fraction = None;
             self.reasoning_drag_preview_level = None;
+            self.reasoning_hover_stop = None;
+            self.model_selected_provider = None;
+        }
+
+        let display_intensity = self
+            .reasoning_drag_preview_level
+            .or(active_reasoning)
+            .map_or(0.0, ReasoningLevel::thermal_intensity);
+        let wave_active = self.state.model_menu_open
+            && !reduced_motion
+            && active_spec.supported_reasoning.len() >= 2
+            && display_intensity > 0.05;
+        if wave_active {
+            let elapsed = now
+                .saturating_duration_since(self.reasoning_wave_epoch)
+                .as_secs_f32();
+            self.reasoning_wave_phase = (elapsed / THERMAL_SHIMMER_PERIOD_SECS).rem_euclid(1.0);
+        } else {
+            self.reasoning_wave_phase = 0.0;
         }
 
         let any_animating = self.left_pane_anim.is_animating(now)
             || self.right_pane_anim.is_animating(now)
             || self.context_gauge_anim.is_animating(now)
-            || self.reasoning_thumb_anim.is_animating(now);
+            || self.reasoning_thumb_anim.is_animating(now)
+            || wave_active;
         self.left_pane_anim.settle_if_done(now);
         self.right_pane_anim.settle_if_done(now);
         self.context_gauge_anim.settle_if_done(now);

@@ -214,6 +214,42 @@ pub fn thermal_halo_params(intensity: f32, shimmer_phase: f32, reduced_motion: b
     (radius, alpha)
 }
 
+/// Computes the normalized bar height (`0.14..=1.0`) and opacity (`0.25..=1.0`)
+/// for a single vertical micro-bar inside Zeal's thermal signal-matrix slider.
+///
+/// - `col`: zero-based column index across the groove.
+/// - `col_u`: normalized position of this bar along the full track (`0.0..=1.0`).
+/// - `intensity`: active reasoning thermal intensity (`0.0..=1.0`).
+/// - `phase`: continuous cyclic phase in `0.0..1.0` (`0.0` under reduced motion).
+#[must_use]
+pub fn thermal_signal_bar(col: usize, col_u: f32, intensity: f32, phase: f32) -> (f32, f32) {
+    let w = intensity.clamp(0.0, 1.0);
+    let u = col_u.clamp(0.0, 1.0);
+    if w <= 0.05 {
+        return (0.16, 0.28);
+    }
+    // Left-to-right energy ramp so bars build smoothly toward the thumb.
+    let ramp = 0.24 + 0.76 * u.powf(0.82);
+    // Speed scales gently with intensity while staying integer-cyclic over phase ∈ [0, 1).
+    let cycles = if w >= 0.90 {
+        3.0
+    } else if w >= 0.65 {
+        2.0
+    } else {
+        1.0
+    };
+    let c = col as f32;
+    let wave_a = (c * 0.58 - phase * TAU * cycles).sin();
+    let wave_b = (c * 0.27 + phase * TAU * cycles).cos();
+    let organic = 0.5 + 0.34 * wave_a + 0.16 * wave_b;
+
+    let min_h = 0.18 + w * 0.14;
+    let max_h = 0.34 + w * 0.66;
+    let height = (min_h + (max_h - min_h) * ramp * (0.45 + 0.55 * organic)).clamp(0.14, 1.0);
+    let alpha = (0.28 + 0.72 * (0.35 * w + 0.65 * ramp * organic)).clamp(0.25, 1.0);
+    (height, alpha)
+}
+
 /// Maps a pointer X coordinate onto normalized `0.0..=1.0` along an inset slider track.
 /// Safely returns `0.0` when bounds are degenerate (`usable_width <= 0.0`).
 #[must_use]
@@ -340,6 +376,34 @@ mod tests {
             assert_ne!(at_mid, at_start);
             assert_ne!(at_mid, at_end);
         }
+    }
+
+    #[test]
+    fn thermal_signal_bar_scales_with_intensity_and_stays_in_bounds() {
+        let (h_off, a_off) = thermal_signal_bar(4, 0.5, 0.0, 0.25);
+        assert_eq!(h_off, 0.16);
+        assert_eq!(a_off, 0.28);
+
+        let avg = |intensity: f32| -> (f32, f32) {
+            let mut sh = 0.0;
+            let mut sa = 0.0;
+            for col in 0..24 {
+                let u = col as f32 / 23.0;
+                let (h, a) = thermal_signal_bar(col, u, intensity, 0.3);
+                assert!((0.14..=1.0).contains(&h), "height out of bounds: {h}");
+                assert!((0.25..=1.0).contains(&a), "alpha out of bounds: {a}");
+                sh += h;
+                sa += a;
+            }
+            (sh / 24.0, sa / 24.0)
+        };
+
+        let (h_low, a_low) = avg(0.25);
+        let (h_med, a_med) = avg(0.50);
+        let (h_high, a_high) = avg(0.78);
+        let (h_xhigh, a_xhigh) = avg(1.0);
+        assert!(h_low < h_med && h_med < h_high && h_high < h_xhigh);
+        assert!(a_low < a_med && a_med < a_high && a_high < a_xhigh);
     }
 
     #[test]
