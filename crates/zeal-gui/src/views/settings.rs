@@ -673,6 +673,50 @@ fn option_pill(
         .child(label.to_string())
 }
 
+/// Sleek, minimal pill toggle switch for boolean settings.
+fn toggle_switch(
+    id: (&'static str, usize),
+    checked: bool,
+    tokens: &ThemeTokens,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .flex_shrink_0()
+        .w(px(36.0))
+        .h(px(20.0))
+        .p(px(2.0))
+        .rounded_full()
+        .border_1()
+        .border_color(ThemeTokens::color(if checked {
+            tokens.accent
+        } else {
+            tokens.border_hairline
+        }))
+        .bg(ThemeTokens::color(if checked {
+            tokens.accent
+        } else {
+            tokens.bg_canvas
+        }))
+        .when(!checked, |el| {
+            el.hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+        })
+        .flex()
+        .items_center()
+        .when(checked, |el| el.justify_end())
+        .when(!checked, |el| el.justify_start())
+        .child(
+            div()
+                .size(px(14.0))
+                .rounded_full()
+                .bg(ThemeTokens::color(if checked {
+                    tokens.bg_canvas
+                } else {
+                    tokens.text_muted
+                })),
+        )
+}
+
 fn render_general_section(
     app: &ZealGuiApp,
     tokens: &ThemeTokens,
@@ -762,18 +806,12 @@ fn render_general_section(
                                 .child("Shadow Git Checkpoints"),
                         )
                         .child(
-                            option_pill(
-                                ("cp-enabled", 0),
-                                if cp_enabled { "Enabled" } else { "Disabled" },
-                                cp_enabled,
-                                tokens,
-                            )
-                            .on_click(cx.listener(
-                                move |app, _ev, _w, cx| {
+                            toggle_switch(("cp-enabled", 0), cp_enabled, tokens).on_click(
+                                cx.listener(move |app, _ev, _w, cx| {
                                     let next = if cp_enabled { "false" } else { "true" };
                                     app.set_config_value("checkpoints", "enabled", next, cx);
-                                },
-                            )),
+                                }),
+                            ),
                         ),
                 )
                 .child(
@@ -1173,18 +1211,12 @@ fn render_appearance_section(
                                 .child("Reduced Motion"),
                         )
                         .child(
-                            option_pill(
-                                ("reduced-motion", 0),
-                                if reduced { "On" } else { "Off" },
-                                reduced,
-                                tokens,
-                            )
-                            .on_click(cx.listener(
-                                move |app, _ev, _w, cx| {
+                            toggle_switch(("reduced-motion", 0), reduced, tokens).on_click(
+                                cx.listener(move |app, _ev, _w, cx| {
                                     let next = if reduced { "false" } else { "true" };
                                     app.set_config_value("appearance", "reduced_motion", next, cx);
-                                },
-                            )),
+                                }),
+                            ),
                         ),
                 ),
         )
@@ -1215,14 +1247,12 @@ fn render_notifications_section(
                     .text_color(ThemeTokens::color(tokens.text_primary))
                     .child(label),
             )
-            .child(
-                option_pill(id, if value { "On" } else { "Off" }, value, tokens).on_click(
-                    cx.listener(move |app, _ev, _w, cx| {
-                        let next = if value { "false" } else { "true" };
-                        app.set_config_value(table, key, next, cx);
-                    }),
-                ),
-            )
+            .child(toggle_switch(id, value, tokens).on_click(cx.listener(
+                move |app, _ev, _w, cx| {
+                    let next = if value { "false" } else { "true" };
+                    app.set_config_value(table, key, next, cx);
+                },
+            )))
     };
 
     div()
@@ -1542,20 +1572,12 @@ fn render_models_section(
                                 .text_color(ThemeTokens::color(tokens.text_primary))
                                 .child("Prompt Caching"),
                         )
-                        .child(
-                            option_pill(
-                                ("llm-cache", 0),
-                                if caching { "On" } else { "Off" },
-                                caching,
-                                tokens,
-                            )
-                            .on_click(cx.listener(
-                                move |app, _ev, _w, cx| {
-                                    let next = if caching { "false" } else { "true" };
-                                    app.set_config_value("llm", "prompt_caching", next, cx);
-                                },
-                            )),
-                        ),
+                        .child(toggle_switch(("llm-cache", 0), caching, tokens).on_click(
+                            cx.listener(move |app, _ev, _w, cx| {
+                                let next = if caching { "false" } else { "true" };
+                                app.set_config_value("llm", "prompt_caching", next, cx);
+                            }),
+                        )),
                 )
                 .child(
                     div()
@@ -2168,14 +2190,8 @@ fn render_skills_hub_section(
                     .when(can_toggle, |row| {
                         let is_on = skill.state == SkillState::Active;
                         row.child(
-                            option_pill(
-                                ("skill-toggle", idx),
-                                if is_on { "On" } else { "Off" },
-                                is_on,
-                                tokens,
-                            )
-                            .on_click(cx.listener(
-                                move |app, _ev, _w, cx| {
+                            toggle_switch(("skill-toggle", idx), is_on, tokens).on_click(
+                                cx.listener(move |app, _ev, _w, cx| {
                                     cx.stop_propagation();
                                     let sid = app.state.active_session_id.clone();
                                     let ws = (!app.state.workspace_root.is_empty())
@@ -2187,8 +2203,8 @@ fn render_skills_hub_section(
                                     );
                                     app.send_commands(cmds);
                                     cx.notify();
-                                },
-                            )),
+                                }),
+                            ),
                         )
                     }),
             );
@@ -2406,17 +2422,13 @@ fn render_plugins_section(
                             }),
                     )
                     .child(
-                        option_pill(
-                            ("plugin-toggle", idx),
-                            if enabled { "Enabled" } else { "Disabled" },
-                            enabled,
-                            tokens,
-                        )
-                        .on_click(cx.listener(move |app, _ev, _w, cx| {
-                            let table = format!("plugins.{pid}");
-                            let next = if enabled { "false" } else { "true" };
-                            app.set_config_value(&table, "enabled", next, cx);
-                        })),
+                        toggle_switch(("plugin-toggle", idx), enabled, tokens).on_click(
+                            cx.listener(move |app, _ev, _w, cx| {
+                                let table = format!("plugins.{pid}");
+                                let next = if enabled { "false" } else { "true" };
+                                app.set_config_value(&table, "enabled", next, cx);
+                            }),
+                        ),
                     ),
             );
         }
@@ -2819,12 +2831,7 @@ fn render_permissions_section(
                                 .child("Sandbox Network Access"),
                         )
                         .child(
-                            option_pill(
-                                ("sb-net", 0),
-                                if allow_net { "Allowed" } else { "Blocked" },
-                                allow_net,
-                                tokens,
-                            )
+                            toggle_switch(("sb-net", 0), allow_net, tokens)
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
                                 let next = if allow_net { "false" } else { "true" };
                                 app.set_config_value("sandbox", "allow_network", next, cx);
@@ -3121,18 +3128,12 @@ fn render_context_memory_section(
                                 .child("Auto-Compaction"),
                         )
                         .child(
-                            option_pill(
-                                ("ctx-compact", 0),
-                                if auto_compact { "Enabled" } else { "Disabled" },
-                                auto_compact,
-                                tokens,
-                            )
-                            .on_click(cx.listener(
-                                move |app, _ev, _w, cx| {
+                            toggle_switch(("ctx-compact", 0), auto_compact, tokens).on_click(
+                                cx.listener(move |app, _ev, _w, cx| {
                                     let next = if auto_compact { "false" } else { "true" };
                                     app.set_config_value("context", "auto_compact", next, cx);
-                                },
-                            )),
+                                }),
+                            ),
                         ),
                 )
                 .child(
@@ -3191,18 +3192,12 @@ fn render_context_memory_section(
                                 .child("Persistent Memory"),
                         )
                         .child(
-                            option_pill(
-                                ("mem-enabled", 0),
-                                if mem_enabled { "Enabled" } else { "Disabled" },
-                                mem_enabled,
-                                tokens,
-                            )
-                            .on_click(cx.listener(
-                                move |app, _ev, _w, cx| {
+                            toggle_switch(("mem-enabled", 0), mem_enabled, tokens).on_click(
+                                cx.listener(move |app, _ev, _w, cx| {
                                     let next = if mem_enabled { "false" } else { "true" };
                                     app.set_config_value("memory", "enabled", next, cx);
-                                },
-                            )),
+                                }),
+                            ),
                         ),
                 )
                 .child(
@@ -3216,20 +3211,12 @@ fn render_context_memory_section(
                                 .text_color(ThemeTokens::color(tokens.text_primary))
                                 .child("Tree-sitter Repo Map"),
                         )
-                        .child(
-                            option_pill(
-                                ("repo-map", 0),
-                                if repo_map { "Enabled" } else { "Disabled" },
-                                repo_map,
-                                tokens,
-                            )
-                            .on_click(cx.listener(
-                                move |app, _ev, _w, cx| {
-                                    let next = if repo_map { "false" } else { "true" };
-                                    app.set_config_value("repo_map", "enabled", next, cx);
-                                },
-                            )),
-                        ),
+                        .child(toggle_switch(("repo-map", 0), repo_map, tokens).on_click(
+                            cx.listener(move |app, _ev, _w, cx| {
+                                let next = if repo_map { "false" } else { "true" };
+                                app.set_config_value("repo_map", "enabled", next, cx);
+                            }),
+                        )),
                 )
                 .child(
                     div()
@@ -3242,20 +3229,12 @@ fn render_context_memory_section(
                                 .text_color(ThemeTokens::color(tokens.text_primary))
                                 .child("LSP Diagnostics"),
                         )
-                        .child(
-                            option_pill(
-                                ("lsp-en", 0),
-                                if lsp_enabled { "Enabled" } else { "Disabled" },
-                                lsp_enabled,
-                                tokens,
-                            )
-                            .on_click(cx.listener(
-                                move |app, _ev, _w, cx| {
-                                    let next = if lsp_enabled { "false" } else { "true" };
-                                    app.set_config_value("lsp", "enabled", next, cx);
-                                },
-                            )),
-                        ),
+                        .child(toggle_switch(("lsp-en", 0), lsp_enabled, tokens).on_click(
+                            cx.listener(move |app, _ev, _w, cx| {
+                                let next = if lsp_enabled { "false" } else { "true" };
+                                app.set_config_value("lsp", "enabled", next, cx);
+                            }),
+                        )),
                 ),
         )
         .child(mem_card)
