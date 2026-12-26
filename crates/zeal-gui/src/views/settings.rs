@@ -5,11 +5,13 @@
 
 use crate::actions::{PendingConfirmation, sanitize_single_line, sanitize_untrusted_text};
 use crate::anim::{ease_out_cubic, popup_duration};
-use crate::icons::{Icon, lucide_icon};
+use crate::icons::{Icon, lucide_icon, provider_brand_color, provider_logo};
+use crate::models::ProviderBrand;
 use crate::settings_model::{
-    PROFILE_RANGES, SettingsFocus, SettingsSection, api_key_source_label, can_edit_skill,
-    editor_lines, export_usage_csv, export_usage_json, format_bytes, format_compact_number,
-    format_cost_micros, provider_label, step_value, usage_query_days, validate_skill_markdown,
+    PROFILE_RANGES, SettingsFocus, SettingsGroup, SettingsSection, api_key_source_label,
+    can_edit_skill, editor_lines, export_usage_csv, export_usage_json, format_bytes,
+    format_compact_number, format_cost_micros, provider_label, step_value, usage_query_days,
+    validate_skill_markdown,
 };
 use crate::shortcuts::ShortcutAction;
 use crate::theme::{SurfaceStyle, ThemePreference, ThemeTokens, UiDensity, parse_hex_rgb};
@@ -148,43 +150,126 @@ pub(crate) fn render_settings_overlay(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .px_2p5()
+        .px_2()
         .pb_2()
         .flex()
         .flex_col()
         .gap_0p5();
 
-    for (idx, section) in matching_sections.iter().copied().enumerate() {
-        let selected = !settings.raw_editor_open && settings.section == section;
-        let icon_color = if selected {
-            tokens.accent
-        } else {
-            tokens.text_muted
-        };
-        rail_list = rail_list.child(
-            div()
-                .id(("settings-nav", idx))
-                .cursor_pointer()
-                .px_2p5()
-                .py(px(if compact { 5.0 } else { 7.0 }))
-                .rounded_xl()
-                .flex()
-                .items_center()
-                .gap_2p5()
-                .text_xs()
-                .when(selected, |el| el.bg(ThemeTokens::color(tokens.accent_soft)))
-                .text_color(ThemeTokens::color(if selected {
+    let mut nav_uid = 0usize;
+    let is_searching = !search_trimmed.is_empty();
+    if is_searching {
+        for section in matching_sections.iter().copied() {
+            let selected = !settings.raw_editor_open && settings.section == section;
+            let icon_color = if selected {
+                tokens.text_primary
+            } else {
+                tokens.text_muted
+            };
+            let idx = nav_uid;
+            nav_uid += 1;
+            rail_list = rail_list.child(
+                div()
+                    .id(("settings-nav", idx))
+                    .cursor_pointer()
+                    .px_2p5()
+                    .py(px(if compact { 5.0 } else { 6.5 }))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(ThemeTokens::color(if selected {
+                        tokens.border_hairline
+                    } else {
+                        0x0000_0000
+                    }))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .font_weight(if selected {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .when(selected, |el| el.bg(ThemeTokens::color(tokens.bg_pill)))
+                    .text_color(ThemeTokens::color(if selected {
+                        tokens.text_primary
+                    } else {
+                        tokens.text_secondary
+                    }))
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                    .child(lucide_icon(section_icon(section), 13.5, icon_color))
+                    .child(div().min_w_0().truncate().child(section.label()))
+                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                        app.select_settings_section(section, cx);
+                    })),
+            );
+        }
+    } else {
+        for (g_idx, group) in SettingsGroup::ALL.into_iter().enumerate() {
+            let group_sections: Vec<SettingsSection> = matching_sections
+                .iter()
+                .copied()
+                .filter(|s| s.group() == group)
+                .collect();
+            if group_sections.is_empty() {
+                continue;
+            }
+            rail_list = rail_list.child(
+                div()
+                    .px_2p5()
+                    .pt(px(if g_idx == 0 { 4.0 } else { 12.0 }))
+                    .pb_1()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child(group.label()),
+            );
+            for section in group_sections {
+                let selected = !settings.raw_editor_open && settings.section == section;
+                let icon_color = if selected {
                     tokens.text_primary
                 } else {
-                    tokens.text_secondary
-                }))
-                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
-                .child(lucide_icon(section_icon(section), 14.0, icon_color))
-                .child(div().min_w_0().truncate().child(section.label()))
-                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                    app.select_settings_section(section, cx);
-                })),
-        );
+                    tokens.text_muted
+                };
+                let idx = nav_uid;
+                nav_uid += 1;
+                rail_list = rail_list.child(
+                    div()
+                        .id(("settings-nav", idx))
+                        .cursor_pointer()
+                        .px_2p5()
+                        .py(px(if compact { 5.0 } else { 6.5 }))
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(ThemeTokens::color(if selected {
+                            tokens.border_hairline
+                        } else {
+                            0x0000_0000
+                        }))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .font_weight(if selected {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .when(selected, |el| el.bg(ThemeTokens::color(tokens.bg_pill)))
+                        .text_color(ThemeTokens::color(if selected {
+                            tokens.text_primary
+                        } else {
+                            tokens.text_secondary
+                        }))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                        .child(lucide_icon(section_icon(section), 13.5, icon_color))
+                        .child(div().min_w_0().truncate().child(section.label()))
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            app.select_settings_section(section, cx);
+                        })),
+                );
+            }
+        }
     }
 
     if show_raw_match {
@@ -194,13 +279,13 @@ pub(crate) fn render_settings_overlay(
                 .id("settings-nav-raw-match")
                 .cursor_pointer()
                 .px_2p5()
-                .py(px(if compact { 5.0 } else { 7.0 }))
-                .rounded_xl()
+                .py(px(if compact { 5.0 } else { 6.5 }))
+                .rounded_lg()
                 .flex()
                 .items_center()
-                .gap_2p5()
+                .gap_2()
                 .text_xs()
-                .when(selected, |el| el.bg(ThemeTokens::color(tokens.accent_soft)))
+                .when(selected, |el| el.bg(ThemeTokens::color(tokens.bg_pill)))
                 .text_color(ThemeTokens::color(if selected {
                     tokens.text_primary
                 } else {
@@ -209,9 +294,9 @@ pub(crate) fn render_settings_overlay(
                 .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
                 .child(lucide_icon(
                     Icon::FileText,
-                    14.0,
+                    13.5,
                     if selected {
-                        tokens.accent
+                        tokens.text_primary
                     } else {
                         tokens.text_muted
                     },
@@ -236,14 +321,82 @@ pub(crate) fn render_settings_overlay(
     }
 
     let rail = div()
-        .w(px(210.0))
+        .w(px(214.0))
+        .flex_shrink_0()
         .min_h_0()
-        .mb_2p5()
-        .pt_1()
+        .border_r_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .bg(ThemeTokens::color(tokens.bg_surface))
+        .pt_3()
+        .pb_2()
         .flex()
         .flex_col()
         .child(search_box)
-        .child(rail_list);
+        .child(rail_list)
+        .child(
+            div()
+                .px_2()
+                .pt_2()
+                .border_t_1()
+                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .child(
+                    div()
+                        .id("toggle-raw-toml-btn")
+                        .cursor_pointer()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(ThemeTokens::color(if settings.raw_editor_open {
+                            tokens.border_hairline
+                        } else {
+                            0x0000_0000
+                        }))
+                        .bg(ThemeTokens::color(if settings.raw_editor_open {
+                            tokens.bg_pill
+                        } else {
+                            0x0000_0000
+                        }))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .font_weight(if settings.raw_editor_open {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(ThemeTokens::color(if settings.raw_editor_open {
+                            tokens.text_primary
+                        } else {
+                            tokens.text_secondary
+                        }))
+                        .child(lucide_icon(
+                            Icon::FileText,
+                            13.5,
+                            if settings.raw_editor_open {
+                                tokens.text_primary
+                            } else {
+                                tokens.text_muted
+                            },
+                        ))
+                        .child(if settings.raw_editor_open {
+                            "Back to Controls"
+                        } else {
+                            "Raw config.toml"
+                        })
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            if app.state.settings.raw_editor_open {
+                                app.state.settings.raw_editor_open = false;
+                                app.state.settings.focus = SettingsFocus::None;
+                            } else {
+                                app.state.settings.open_raw_editor();
+                            }
+                            cx.notify();
+                        })),
+                ),
+        );
 
     let body_content = if settings.raw_editor_open {
         render_raw_toml_editor(app, tokens, cx).into_any_element()
@@ -326,56 +479,16 @@ pub(crate) fn render_settings_overlay(
                 .on_click(cx.listener(|_app, _ev, _w, cx| {
                     cx.stop_propagation();
                 }))
-                // Top modal header
+                // Top modal header (minimal Zeron-style chrome)
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .px_5()
-                        .py_3()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(ThemeTokens::color(tokens.text_primary))
-                                        .child("Settings"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(ThemeTokens::color(tokens.text_muted))
-                                        .child("/"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child(if settings.raw_editor_open {
-                                            "Raw config.toml"
-                                        } else {
-                                            settings.section.label()
-                                        }),
-                                )
-                                .when(any_saving, |row| {
-                                    row.child(
-                                        div()
-                                            .ml_1()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_full()
-                                            .bg(ThemeTokens::color(tokens.accent_soft))
-                                            .text_xs()
-                                            .text_color(ThemeTokens::color(tokens.accent))
-                                            .child("Saving…"),
-                                    )
-                                }),
-                        )
+                        .px_4()
+                        .py_2p5()
+                        .border_b_1()
+                        .border_color(ThemeTokens::color(tokens.border_hairline))
                         .child(
                             div()
                                 .flex()
@@ -383,69 +496,43 @@ pub(crate) fn render_settings_overlay(
                                 .gap_2()
                                 .child(
                                     div()
-                                        .id("toggle-raw-toml-btn")
-                                        .cursor_pointer()
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded_xl()
-                                        .bg(ThemeTokens::color(if settings.raw_editor_open {
-                                            tokens.accent_soft
-                                        } else {
-                                            tokens.bg_surface_elevated
-                                        }))
-                                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
                                         .text_xs()
-                                        .text_color(ThemeTokens::color(
-                                            if settings.raw_editor_open {
-                                                tokens.accent
-                                            } else {
-                                                tokens.text_secondary
-                                            },
-                                        ))
-                                        .child(lucide_icon(
-                                            Icon::FileText,
-                                            13.0,
-                                            if settings.raw_editor_open {
-                                                tokens.accent
-                                            } else {
-                                                tokens.text_muted
-                                            },
-                                        ))
-                                        .child(if settings.raw_editor_open {
-                                            "Back to Controls"
-                                        } else {
-                                            "config.toml"
-                                        })
-                                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                                            if app.state.settings.raw_editor_open {
-                                                app.state.settings.raw_editor_open = false;
-                                                app.state.settings.focus = SettingsFocus::None;
-                                            } else {
-                                                app.state.settings.open_raw_editor();
-                                            }
-                                            cx.notify();
-                                        })),
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ThemeTokens::color(tokens.text_primary))
+                                        .child("Settings"),
                                 )
-                                .child(
-                                    div()
-                                        .id("close-settings-btn")
-                                        .cursor_pointer()
-                                        .w(px(28.0))
-                                        .h(px(28.0))
-                                        .rounded_full()
-                                        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(lucide_icon(Icon::X, 14.0, tokens.text_secondary))
-                                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                                            app.request_close_settings(cx);
-                                        })),
-                                ),
+                                .when(any_saving, |row| {
+                                    row.child(
+                                        div()
+                                            .px_2()
+                                            .py(px(1.0))
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(ThemeTokens::color(
+                                                tokens.border_hairline,
+                                            ))
+                                            .bg(ThemeTokens::color(tokens.bg_pill))
+                                            .text_size(px(10.5))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child("Saving…"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("close-settings-btn")
+                                .cursor_pointer()
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .rounded_lg()
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(lucide_icon(Icon::X, 14.0, tokens.text_muted))
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                    app.request_close_settings(cx);
+                                })),
                         ),
                 )
                 // Restart-required banner
@@ -535,13 +622,17 @@ pub(crate) fn render_settings_overlay(
                                 .flex_1()
                                 .min_w_0()
                                 .min_h_0()
-                                .mr_2p5()
-                                .mb_2p5()
-                                .rounded_2xl()
                                 .bg(ThemeTokens::color(tokens.bg_canvas))
                                 .overflow_y_scroll()
-                                .p_6()
-                                .child(body_content),
+                                .px_8()
+                                .py_6()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .max_w(px(680.0))
+                                        .mx_auto()
+                                        .child(body_content),
+                                ),
                         ),
                 )
                 .with_animation(
@@ -561,8 +652,8 @@ fn section_heading(title: &str, subtitle: &str, tokens: &ThemeTokens) -> impl In
     div()
         .flex()
         .flex_col()
-        .gap_0p5()
-        .pb_2()
+        .gap_1()
+        .pb_3()
         .child(
             div()
                 .text_lg()
@@ -578,11 +669,86 @@ fn section_heading(title: &str, subtitle: &str, tokens: &ThemeTokens) -> impl In
         )
 }
 
+/// Calm muted group label placed directly above a [`grouped_card`].
+fn group_label(title: &str, tokens: &ThemeTokens) -> impl IntoElement {
+    div()
+        .px_1()
+        .pt_2()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(ThemeTokens::color(tokens.text_muted))
+        .child(title.to_string())
+}
+
+/// Unified Zeron-style rounded settings card holding hairline-separated rows.
+fn grouped_card(tokens: &ThemeTokens) -> gpui::Div {
+    div()
+        .w_full()
+        .rounded_xl()
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .bg(ThemeTokens::color(tokens.bg_surface))
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+}
+
+/// Crisp `1px` horizontal hairline separating rows inside a [`grouped_card`].
+fn row_divider(tokens: &ThemeTokens) -> gpui::Div {
+    div()
+        .w_full()
+        .h(px(1.0))
+        .bg(ThemeTokens::color(tokens.border_hairline))
+}
+
+/// Standard horizontal setting row inside a [`grouped_card`]: title + optional
+/// muted description on the left, right-aligned control on the right.
+fn setting_row(
+    title: impl Into<String>,
+    description: Option<&str>,
+    control: impl IntoElement,
+    tokens: &ThemeTokens,
+) -> gpui::Div {
+    let mut left = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(tokens.text_primary))
+                .child(title.into()),
+        );
+    if let Some(desc) = description {
+        left = left.child(
+            div()
+                .text_xs()
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child(desc.to_string()),
+        );
+    }
+    div()
+        .w_full()
+        .px_4()
+        .py_3()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .child(left)
+        .child(div().flex_shrink_0().child(control))
+}
+
 fn setting_card(tokens: &ThemeTokens) -> gpui::Div {
     div()
         .w_full()
         .p_4()
-        .rounded_2xl()
+        .rounded_xl()
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
         .bg(ThemeTokens::color(tokens.bg_surface))
         .flex()
         .flex_col()
@@ -591,13 +757,15 @@ fn setting_card(tokens: &ThemeTokens) -> gpui::Div {
 
 fn segmented_group(tokens: &ThemeTokens) -> gpui::Div {
     div()
-        .p_0p5()
-        .rounded_xl()
+        .p(px(2.0))
+        .rounded_lg()
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
         .bg(ThemeTokens::color(tokens.bg_canvas))
         .flex()
         .flex_wrap()
         .items_center()
-        .gap_0p5()
+        .gap(px(2.0))
 }
 
 fn segment_pill(
@@ -611,16 +779,27 @@ fn segment_pill(
         .cursor_pointer()
         .px_2p5()
         .py_1()
-        .rounded_lg()
+        .rounded_md()
+        .border_1()
+        .border_color(ThemeTokens::color(if active {
+            tokens.border_hairline
+        } else {
+            0x0000_0000
+        }))
         .text_xs()
-        .when(active, |el| el.bg(ThemeTokens::color(tokens.accent)))
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .when(active, |el| el.bg(ThemeTokens::color(tokens.bg_pill)))
         .when(!active, |el| {
             el.hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
         })
         .text_color(ThemeTokens::color(if active {
-            tokens.bg_canvas
+            tokens.text_primary
         } else {
-            tokens.text_secondary
+            tokens.text_muted
         }))
         .child(label.to_string())
 }
@@ -633,15 +812,17 @@ fn icon_pill(
     div()
         .id(id)
         .cursor_pointer()
-        .w(px(28.0))
-        .h(px(28.0))
-        .rounded_lg()
+        .w(px(26.0))
+        .h(px(26.0))
+        .rounded_md()
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
         .flex()
         .items_center()
         .justify_center()
         .bg(ThemeTokens::color(tokens.bg_canvas))
-        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
-        .child(lucide_icon(icon, 13.0, tokens.text_secondary))
+        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+        .child(lucide_icon(icon, 12.5, tokens.text_secondary))
 }
 
 fn option_pill(
@@ -656,9 +837,16 @@ fn option_pill(
         .px_2p5()
         .py_1()
         .rounded_lg()
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
         .text_xs()
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
         .bg(ThemeTokens::color(if active {
-            tokens.accent
+            tokens.bg_pill
         } else {
             tokens.bg_canvas
         }))
@@ -666,7 +854,7 @@ fn option_pill(
             el.hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
         })
         .text_color(ThemeTokens::color(if active {
-            tokens.bg_canvas
+            tokens.text_primary
         } else {
             tokens.text_secondary
         }))
@@ -710,9 +898,9 @@ fn toggle_switch(
                 .size(px(14.0))
                 .rounded_full()
                 .bg(ThemeTokens::color(if checked {
-                    tokens.bg_canvas
+                    0xF6F7F9FF
                 } else {
-                    tokens.text_muted
+                    tokens.text_secondary
                 })),
         )
 }
@@ -770,94 +958,88 @@ fn render_general_section(
             "Daemon lifecycle, logging, and shadow checkpoint defaults.",
             tokens,
         ))
+        .child(group_label("Daemon & logging", tokens))
         .child(
-            setting_card(tokens)
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child("Log Level (takes effect on restart)"),
-                )
-                .child(level_row),
+            grouped_card(tokens)
+                .child(setting_row(
+                    "Log level",
+                    Some("Applies after restarting Zeal."),
+                    level_row,
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    "Daemon idle shutdown",
+                    Some("Automatically stop the background daemon when idle."),
+                    idle_row,
+                    tokens,
+                )),
         )
+        .child(group_label("Checkpoints", tokens))
         .child(
-            setting_card(tokens)
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child("Daemon Idle Shutdown (takes effect on restart)"),
-                )
-                .child(idle_row),
-        )
-        .child(
-            setting_card(tokens)
-                .child(
+            grouped_card(tokens)
+                .child(setting_row(
+                    "Shadow Git checkpoints",
+                    Some("Snapshot workspace changes before each agent turn."),
+                    toggle_switch(("cp-enabled", 0), cp_enabled, tokens).on_click(cx.listener(
+                        move |app, _ev, _w, cx| {
+                            let next = if cp_enabled { "false" } else { "true" };
+                            app.set_config_value("checkpoints", "enabled", next, cx);
+                        },
+                    )),
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    "Max checkpointed file size",
+                    Some("Larger files are skipped when creating shadow snapshots."),
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
+                        .gap_1p5()
                         .child(
                             div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(ThemeTokens::color(tokens.bg_canvas))
                                 .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child("Shadow Git Checkpoints"),
-                        )
-                        .child(
-                            toggle_switch(("cp-enabled", 0), cp_enabled, tokens).on_click(
-                                cx.listener(move |app, _ev, _w, cx| {
-                                    let next = if cp_enabled { "false" } else { "true" };
-                                    app.set_config_value("checkpoints", "enabled", next, cx);
-                                }),
-                            ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
+                                .font_family(MONO_FONT)
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(format!("Max checkpointed file size: {cp_mb} MiB")),
+                                .child(format!("{cp_mb} MiB")),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(icon_pill(("cp-mb", 0), Icon::Minus, tokens).on_click(
-                                    cx.listener(move |app, _ev, _w, cx| {
-                                        let Some(next) = step_value(cp_mb, -1, 1..=u64::MAX) else {
-                                            return;
-                                        };
-                                        app.set_config_value(
-                                            "checkpoints",
-                                            "max_file_mb",
-                                            &next.to_string(),
-                                            cx,
-                                        );
-                                    }),
-                                ))
-                                .child(icon_pill(("cp-mb", 1), Icon::Plus, tokens).on_click(
-                                    cx.listener(move |app, _ev, _w, cx| {
-                                        let Some(next) = step_value(cp_mb, 1, 0..=100) else {
-                                            return;
-                                        };
-                                        app.set_config_value(
-                                            "checkpoints",
-                                            "max_file_mb",
-                                            &next.to_string(),
-                                            cx,
-                                        );
-                                    }),
-                                )),
+                            icon_pill(("cp-mb", 0), Icon::Minus, tokens).on_click(cx.listener(
+                                move |app, _ev, _w, cx| {
+                                    let Some(next) = step_value(cp_mb, -1, 1..=u64::MAX) else {
+                                        return;
+                                    };
+                                    app.set_config_value(
+                                        "checkpoints",
+                                        "max_file_mb",
+                                        &next.to_string(),
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .child(
+                            icon_pill(("cp-mb", 1), Icon::Plus, tokens).on_click(cx.listener(
+                                move |app, _ev, _w, cx| {
+                                    let Some(next) = step_value(cp_mb, 1, 0..=100) else {
+                                        return;
+                                    };
+                                    app.set_config_value(
+                                        "checkpoints",
+                                        "max_file_mb",
+                                        &next.to_string(),
+                                        cx,
+                                    );
+                                },
+                            )),
                         ),
-                ),
+                    tokens,
+                )),
         )
 }
 
@@ -967,259 +1149,262 @@ fn render_appearance_section(
             "Live theme, window surface, accent color, typography, density, and motion.",
             tokens,
         ))
+        .child(group_label("Theme & surface", tokens))
         .child(
-            setting_card(tokens)
+            grouped_card(tokens)
+                .child(setting_row(
+                    "Theme mode",
+                    Some("Follow your OS appearance or lock to dark or light."),
+                    theme_row,
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    "Window surface",
+                    Some("Choose solid opacity or subtle frosted glass."),
+                    surface_row,
+                    tokens,
+                ))
+                .child(row_divider(tokens))
                 .child(
                     div()
+                        .px_4()
+                        .py_3()
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child("Theme Mode"),
-                        )
-                        .child(theme_row),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child("Window Surface"),
-                        )
-                        .child(surface_row),
-                ),
-        )
-        .child(
-            setting_card(tokens)
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child("Accent Color"),
-                )
-                .child(accent_row)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("accent-hex-input")
-                                .cursor_text()
-                                .w(px(210.0))
-                                .px_3()
-                                .py_1p5()
-                                .rounded_xl()
-                                .border_1()
-                                .border_color(ThemeTokens::color(if !accent_valid {
-                                    tokens.danger
-                                } else {
-                                    tokens.border_hairline
-                                }))
-                                .bg(ThemeTokens::color(tokens.bg_canvas))
-                                .flex()
-                                .items_center()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(if accent_input.is_empty() {
-                                    tokens.text_muted
-                                } else {
-                                    tokens.text_primary
-                                }))
-                                .when(accent_focused && accent_input.is_empty(), |row| {
-                                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
-                                })
-                                .child(if accent_input.is_empty() {
-                                    "#rrggbb (empty = default)".to_string()
-                                } else {
-                                    sanitize_single_line(accent_input)
-                                })
-                                .when(accent_focused && !accent_input.is_empty(), |row| {
-                                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
-                                })
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
-                                    app.state.settings.focus = SettingsFocus::AccentHex;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            option_pill(("accent-apply", 0), "Apply", false, tokens).on_click(
-                                cx.listener(|app, _ev, _w, cx| {
-                                    app.apply_accent_input(cx);
-                                }),
-                            ),
-                        ),
-                ),
-        )
-        .child(
-            setting_card(tokens)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(format!("UI Font Size: {ui_sz} px")),
-                        )
+                        .flex_col()
+                        .gap_2p5()
                         .child(
                             div()
                                 .flex()
-                                .gap_1()
-                                .child(icon_pill(("ui-fs", 0), Icon::Minus, tokens).on_click(
-                                    cx.listener(move |app, _ev, _w, cx| {
-                                        let Some(next) = step_value(ui_sz, -1, 8..=u64::MAX) else {
-                                            return;
-                                        };
-                                        app.set_config_value(
-                                            "appearance",
-                                            "ui_font_size",
-                                            &next.to_string(),
-                                            cx,
-                                        );
-                                    }),
-                                ))
-                                .child(icon_pill(("ui-fs", 1), Icon::Plus, tokens).on_click(
-                                    cx.listener(move |app, _ev, _w, cx| {
-                                        let Some(next) = step_value(ui_sz, 1, 0..=32) else {
-                                            return;
-                                        };
-                                        app.set_config_value(
-                                            "appearance",
-                                            "ui_font_size",
-                                            &next.to_string(),
-                                            cx,
-                                        );
-                                    }),
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(format!("Monospace Font Size: {mono_sz} px")),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1()
-                                .child(icon_pill(("mono-fs", 0), Icon::Minus, tokens).on_click(
-                                    cx.listener(move |app, _ev, _w, cx| {
-                                        let Some(next) = step_value(mono_sz, -1, 8..=u64::MAX)
-                                        else {
-                                            return;
-                                        };
-                                        app.set_config_value(
-                                            "appearance",
-                                            "mono_font_size",
-                                            &next.to_string(),
-                                            cx,
-                                        );
-                                    }),
-                                ))
-                                .child(icon_pill(("mono-fs", 1), Icon::Plus, tokens).on_click(
-                                    cx.listener(move |app, _ev, _w, cx| {
-                                        let Some(next) = step_value(mono_sz, 1, 0..=32) else {
-                                            return;
-                                        };
-                                        app.set_config_value(
-                                            "appearance",
-                                            "mono_font_size",
-                                            &next.to_string(),
-                                            cx,
-                                        );
-                                    }),
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child("UI Density"),
-                        )
-                        .child(
-                            segmented_group(tokens)
+                                .flex_col()
+                                .gap(px(2.0))
                                 .child(
-                                    segment_pill(
-                                        ("density", 0),
-                                        "Comfortable",
-                                        density == UiDensity::Comfortable,
-                                        tokens,
-                                    )
-                                    .on_click(cx.listener(
-                                        |app, _ev, _w, cx| {
-                                            app.set_config_value(
-                                                "appearance",
-                                                "density",
-                                                "\"comfortable\"",
-                                                cx,
-                                            );
-                                        },
-                                    )),
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ThemeTokens::color(tokens.text_primary))
+                                        .child("Accent color"),
                                 )
                                 .child(
-                                    segment_pill(
-                                        ("density", 1),
-                                        "Compact",
-                                        density == UiDensity::Compact,
-                                        tokens,
-                                    )
-                                    .on_click(cx.listener(
-                                        |app, _ev, _w, cx| {
-                                            app.set_config_value(
-                                                "appearance",
-                                                "density",
-                                                "\"compact\"",
-                                                cx,
-                                            );
-                                        },
-                                    )),
+                                    div()
+                                        .text_xs()
+                                        .text_color(ThemeTokens::color(tokens.text_muted))
+                                        .child("Pick a preset or enter a custom #rrggbb hex."),
                                 ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
+                        )
+                        .child(accent_row)
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child("Reduced Motion"),
-                        )
-                        .child(
-                            toggle_switch(("reduced-motion", 0), reduced, tokens).on_click(
-                                cx.listener(move |app, _ev, _w, cx| {
-                                    let next = if reduced { "false" } else { "true" };
-                                    app.set_config_value("appearance", "reduced_motion", next, cx);
-                                }),
-                            ),
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("accent-hex-input")
+                                        .cursor_text()
+                                        .w(px(200.0))
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(if !accent_valid {
+                                            tokens.danger
+                                        } else {
+                                            tokens.border_hairline
+                                        }))
+                                        .bg(ThemeTokens::color(tokens.bg_canvas))
+                                        .flex()
+                                        .items_center()
+                                        .text_xs()
+                                        .font_family(MONO_FONT)
+                                        .text_color(ThemeTokens::color(
+                                            if accent_input.is_empty() {
+                                                tokens.text_muted
+                                            } else {
+                                                tokens.text_primary
+                                            },
+                                        ))
+                                        .when(accent_focused && accent_input.is_empty(), |row| {
+                                            row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                                        })
+                                        .child(if accent_input.is_empty() {
+                                            "#rrggbb (empty = default)".to_string()
+                                        } else {
+                                            sanitize_single_line(accent_input)
+                                        })
+                                        .when(accent_focused && !accent_input.is_empty(), |row| {
+                                            row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                                        })
+                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            app.state.settings.focus = SettingsFocus::AccentHex;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    option_pill(("accent-apply", 0), "Apply", false, tokens)
+                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            app.apply_accent_input(cx);
+                                        })),
+                                ),
                         ),
                 ),
         )
+        .child(group_label("Typography & layout", tokens))
+        .child(
+            grouped_card(tokens)
+                .child(setting_row(
+                    "Interface font size",
+                    Some("Menus, controls, and conversations."),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(ThemeTokens::color(tokens.bg_canvas))
+                                .text_xs()
+                                .font_family(MONO_FONT)
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(format!("{ui_sz} px")),
+                        )
+                        .child(
+                            icon_pill(("ui-fs", 0), Icon::Minus, tokens).on_click(cx.listener(
+                                move |app, _ev, _w, cx| {
+                                    let Some(next) = step_value(ui_sz, -1, 8..=u64::MAX) else {
+                                        return;
+                                    };
+                                    app.set_config_value(
+                                        "appearance",
+                                        "ui_font_size",
+                                        &next.to_string(),
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .child(
+                            icon_pill(("ui-fs", 1), Icon::Plus, tokens).on_click(cx.listener(
+                                move |app, _ev, _w, cx| {
+                                    let Some(next) = step_value(ui_sz, 1, 0..=32) else {
+                                        return;
+                                    };
+                                    app.set_config_value(
+                                        "appearance",
+                                        "ui_font_size",
+                                        &next.to_string(),
+                                        cx,
+                                    );
+                                },
+                            )),
+                        ),
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    "Monospace font size",
+                    Some("Code blocks, diffs, and integrated terminal."),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(ThemeTokens::color(tokens.bg_canvas))
+                                .text_xs()
+                                .font_family(MONO_FONT)
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(format!("{mono_sz} px")),
+                        )
+                        .child(icon_pill(("mono-fs", 0), Icon::Minus, tokens).on_click(
+                            cx.listener(move |app, _ev, _w, cx| {
+                                let Some(next) = step_value(mono_sz, -1, 8..=u64::MAX) else {
+                                    return;
+                                };
+                                app.set_config_value(
+                                    "appearance",
+                                    "mono_font_size",
+                                    &next.to_string(),
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(icon_pill(("mono-fs", 1), Icon::Plus, tokens).on_click(
+                            cx.listener(move |app, _ev, _w, cx| {
+                                let Some(next) = step_value(mono_sz, 1, 0..=32) else {
+                                    return;
+                                };
+                                app.set_config_value(
+                                    "appearance",
+                                    "mono_font_size",
+                                    &next.to_string(),
+                                    cx,
+                                );
+                            }),
+                        )),
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    "UI density",
+                    Some("Adjust spacing across sidebars and controls."),
+                    segmented_group(tokens)
+                        .child(
+                            segment_pill(
+                                ("density", 0),
+                                "Comfortable",
+                                density == UiDensity::Comfortable,
+                                tokens,
+                            )
+                            .on_click(cx.listener(
+                                |app, _ev, _w, cx| {
+                                    app.set_config_value(
+                                        "appearance",
+                                        "density",
+                                        "\"comfortable\"",
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .child(
+                            segment_pill(
+                                ("density", 1),
+                                "Compact",
+                                density == UiDensity::Compact,
+                                tokens,
+                            )
+                            .on_click(cx.listener(
+                                |app, _ev, _w, cx| {
+                                    app.set_config_value(
+                                        "appearance",
+                                        "density",
+                                        "\"compact\"",
+                                        cx,
+                                    );
+                                },
+                            )),
+                        ),
+                    tokens,
+                )),
+        )
+        .child(group_label("Motion", tokens))
+        .child(grouped_card(tokens).child(setting_row(
+            "Reduced motion",
+            Some("Disable panel slides, popup entrances, and slider animations."),
+            toggle_switch(("reduced-motion", 0), reduced, tokens).on_click(cx.listener(
+                move |app, _ev, _w, cx| {
+                    let next = if reduced { "false" } else { "true" };
+                    app.set_config_value("appearance", "reduced_motion", next, cx);
+                },
+            )),
+            tokens,
+        )))
 }
 
 fn render_notifications_section(
@@ -1233,26 +1418,20 @@ fn render_notifications_section(
 
     let toggle_row = |id: (&'static str, usize),
                       label: &'static str,
+                      desc: &'static str,
                       table: &'static str,
                       key: &'static str,
                       value: bool,
                       cx: &mut Context<ZealGuiApp>| {
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(ThemeTokens::color(tokens.text_primary))
-                    .child(label),
-            )
-            .child(toggle_switch(id, value, tokens).on_click(cx.listener(
-                move |app, _ev, _w, cx| {
-                    let next = if value { "false" } else { "true" };
-                    app.set_config_value(table, key, next, cx);
-                },
-            )))
+        setting_row(
+            label,
+            Some(desc),
+            toggle_switch(id, value, tokens).on_click(cx.listener(move |app, _ev, _w, cx| {
+                let next = if value { "false" } else { "true" };
+                app.set_config_value(table, key, next, cx);
+            })),
+            tokens,
+        )
     };
 
     div()
@@ -1264,35 +1443,43 @@ fn render_notifications_section(
             "Control OS desktop notifications for background tasks and approvals.",
             tokens,
         ))
+        .child(group_label("Desktop alerts", tokens))
         .child(
-            setting_card(tokens)
+            grouped_card(tokens)
                 .child(toggle_row(
                     ("notif-master", 0),
-                    "Desktop Notifications Master Switch",
+                    "Desktop notifications",
+                    "Master switch for all OS toast notifications.",
                     "queue",
                     "notifications_enabled",
                     master,
                     cx,
                 ))
+                .child(row_divider(tokens))
                 .child(toggle_row(
                     ("notif-done", 1),
-                    "Background Task Completed",
+                    "Background task completed",
+                    "Notify when a queued agent task finishes.",
                     "notifications",
                     "task_completed",
                     n.task_completed,
                     cx,
                 ))
+                .child(row_divider(tokens))
                 .child(toggle_row(
                     ("notif-fail", 2),
-                    "Background Task Failed",
+                    "Background task failed",
+                    "Notify when a background task exits with an error.",
                     "notifications",
                     "task_failed",
                     n.task_failed,
                     cx,
                 ))
+                .child(row_divider(tokens))
                 .child(toggle_row(
                     ("notif-perm", 3),
-                    "Permission Approval Required",
+                    "Permission approval required",
+                    "Alert when an agent waits for your approval.",
                     "notifications",
                     "approval_required",
                     n.approval_required,
@@ -1307,21 +1494,19 @@ fn render_models_section(
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let settings = &app.state.settings;
+    let theme_mode = app.state.theme_mode;
     let providers = [
-        LlmProviderKind::Anthropic,
-        LlmProviderKind::OpenAi,
-        LlmProviderKind::Gemini,
+        (LlmProviderKind::Anthropic, ProviderBrand::Anthropic),
+        (LlmProviderKind::OpenAi, ProviderBrand::OpenAi),
+        (LlmProviderKind::Gemini, ProviderBrand::Gemini),
     ];
 
-    let mut keys_card = setting_card(tokens).child(
-        div()
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(ThemeTokens::color(tokens.text_primary))
-            .child("Provider API Keys (OS Keychain)"),
-    );
+    let mut keys_card = grouped_card(tokens);
 
-    for (idx, provider) in providers.iter().copied().enumerate() {
+    for (idx, (provider, brand)) in providers.iter().copied().enumerate() {
+        if idx > 0 {
+            keys_card = keys_card.child(row_divider(tokens));
+        }
         let source = settings
             .provider_keys
             .iter()
@@ -1331,6 +1516,7 @@ fn render_models_section(
             ApiKeySource::None => tokens.text_muted,
             ApiKeySource::Environment | ApiKeySource::Keychain => tokens.success,
         };
+        let brand_color = provider_brand_color(brand, theme_mode);
         let entering = settings
             .api_key_entry
             .as_ref()
@@ -1338,46 +1524,60 @@ fn render_models_section(
 
         keys_card = keys_card.child(
             div()
+                .px_4()
+                .py_3()
                 .flex()
                 .flex_col()
-                .gap_1p5()
-                .p_2()
-                .rounded_md()
-                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                .gap_2()
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_3()
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_2()
+                                .gap_2p5()
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(ThemeTokens::color(tokens.text_primary))
-                                        .child(provider_label(provider)),
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(tokens.border_hairline))
+                                        .bg(ThemeTokens::color(tokens.bg_canvas))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(provider_logo(brand, 14.0, brand_color)),
                                 )
                                 .child(
                                     div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(ThemeTokens::color(tokens.bg_pill))
-                                        .text_xs()
-                                        .text_color(ThemeTokens::color(source_color))
-                                        .child(api_key_source_label(source)),
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                                .child(provider_label(provider)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(ThemeTokens::color(source_color))
+                                                .child(api_key_source_label(source)),
+                                        ),
                                 ),
                         )
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_1()
+                                .gap_1p5()
                                 .child(
                                     option_pill(
                                         ("set-key", idx),
@@ -1397,10 +1597,17 @@ fn render_models_section(
                                         div()
                                             .id(("del-key", idx))
                                             .cursor_pointer()
-                                            .px_2()
+                                            .px_2p5()
                                             .py_1()
-                                            .rounded_md()
-                                            .bg(ThemeTokens::color(tokens.bg_pill))
+                                            .rounded_lg()
+                                            .border_1()
+                                            .border_color(ThemeTokens::color(
+                                                tokens.border_hairline,
+                                            ))
+                                            .bg(ThemeTokens::color(tokens.bg_canvas))
+                                            .hover(|s| {
+                                                s.bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                                            })
                                             .text_xs()
                                             .text_color(ThemeTokens::color(tokens.danger))
                                             .child(if source == ApiKeySource::Environment {
@@ -1425,7 +1632,7 @@ fn render_models_section(
                         div()
                             .text_xs()
                             .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child("The environment variable wins over a stored key."),
+                            .child("The environment variable takes precedence over a stored key."),
                     )
                 })
                 .when_some(entering, |card, entry| {
@@ -1439,9 +1646,9 @@ fn render_models_section(
                             .child(
                                 div()
                                     .flex_1()
-                                    .px_3()
+                                    .px_2p5()
                                     .py_1p5()
-                                    .rounded_xl()
+                                    .rounded_lg()
                                     .border_1()
                                     .border_color(ThemeTokens::color(tokens.border_hairline))
                                     .bg(ThemeTokens::color(tokens.bg_canvas))
@@ -1491,10 +1698,10 @@ fn render_models_section(
     let max_steps = llm.max_steps;
     let model_focused = settings.focus == SettingsFocus::DefaultModel;
 
-    let mut tokens_row = div().flex().gap_1();
+    let mut tokens_row = segmented_group(tokens);
     for (idx, val) in [4096u32, 8192, 16384, 32768].iter().copied().enumerate() {
         tokens_row = tokens_row.child(
-            option_pill(
+            segment_pill(
                 ("llm-max-tok", idx),
                 &val.to_string(),
                 max_tokens == val,
@@ -1511,41 +1718,44 @@ fn render_models_section(
         .flex_col()
         .gap_3()
         .child(section_heading(
-            "Models & Providers",
+            "Models & Keys",
             "Keys are stored in the OS keychain and never written to config.toml.",
             tokens,
         ))
+        .child(group_label("Provider API keys", tokens))
         .child(keys_card)
+        .child(group_label("Native agent defaults", tokens))
         .child(
-            setting_card(tokens)
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child("Native Agent Defaults"),
-                )
-                .child(
+            grouped_card(tokens)
+                .child(setting_row(
+                    "Default model",
+                    Some("Used for new sessions on the native backend."),
                     div()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap_1p5()
                         .child(
                             div()
                                 .id("default-model-input")
                                 .cursor_text()
-                                .flex_1()
-                                .px_3()
-                                .py_1p5()
-                                .rounded_xl()
+                                .w(px(210.0))
+                                .px_2p5()
+                                .py_1()
+                                .rounded_lg()
                                 .border_1()
                                 .border_color(ThemeTokens::color(tokens.border_hairline))
                                 .bg(ThemeTokens::color(tokens.bg_canvas))
                                 .flex()
                                 .items_center()
                                 .text_xs()
+                                .font_family(MONO_FONT)
                                 .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(sanitize_single_line(&settings.default_model_input))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(sanitize_single_line(&settings.default_model_input)),
+                                )
                                 .when(model_focused, |row| {
                                     row.child(caret_bar(app.caret_visible, 13.0, tokens))
                                 })
@@ -1555,87 +1765,70 @@ fn render_models_section(
                                 })),
                         )
                         .child(
-                            option_pill(("save-default-model", 0), "Save Model", false, tokens)
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                            option_pill(("save-default-model", 0), "Save", false, tokens).on_click(
+                                cx.listener(|app, _ev, _w, cx| {
                                     app.apply_default_model_input(cx);
-                                })),
+                                }),
+                            ),
                         ),
-                )
-                .child(
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    "Prompt caching",
+                    Some("Cache repeated system and context prefixes when supported."),
+                    toggle_switch(("llm-cache", 0), caching, tokens).on_click(cx.listener(
+                        move |app, _ev, _w, cx| {
+                            let next = if caching { "false" } else { "true" };
+                            app.set_config_value("llm", "prompt_caching", next, cx);
+                        },
+                    )),
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    "Max output tokens",
+                    Some("Upper limit on tokens generated per assistant turn."),
+                    tokens_row,
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    "Max tool loop steps",
+                    Some("Maximum sequential tool calls per turn."),
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
+                        .gap_1p5()
                         .child(
                             div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(ThemeTokens::color(tokens.bg_canvas))
                                 .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child("Prompt Caching"),
+                                .font_family(MONO_FONT)
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(max_steps.to_string()),
                         )
-                        .child(toggle_switch(("llm-cache", 0), caching, tokens).on_click(
+                        .child(icon_pill(("llm-steps", 0), Icon::Minus, tokens).on_click(
                             cx.listener(move |app, _ev, _w, cx| {
-                                let next = if caching { "false" } else { "true" };
-                                app.set_config_value("llm", "prompt_caching", next, cx);
+                                let Some(next) = step_value(max_steps, -5, 5..=u64::MAX) else {
+                                    return;
+                                };
+                                app.set_config_value("llm", "max_steps", &next.to_string(), cx);
+                            }),
+                        ))
+                        .child(icon_pill(("llm-steps", 1), Icon::Plus, tokens).on_click(
+                            cx.listener(move |app, _ev, _w, cx| {
+                                let Some(next) = step_value(max_steps, 5, 0..=100) else {
+                                    return;
+                                };
+                                app.set_config_value("llm", "max_steps", &next.to_string(), cx);
                             }),
                         )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child("Max Output Tokens"),
-                        )
-                        .child(tokens_row),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(format!("Max Tool Loop Steps: {max_steps}")),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1()
-                                .child(icon_pill(("llm-steps", 0), Icon::Minus, tokens).on_click(
-                                    cx.listener(move |app, _ev, _w, cx| {
-                                        let Some(next) = step_value(max_steps, -5, 5..=u64::MAX)
-                                        else {
-                                            return;
-                                        };
-                                        app.set_config_value(
-                                            "llm",
-                                            "max_steps",
-                                            &next.to_string(),
-                                            cx,
-                                        );
-                                    }),
-                                ))
-                                .child(icon_pill(("llm-steps", 1), Icon::Plus, tokens).on_click(
-                                    cx.listener(move |app, _ev, _w, cx| {
-                                        let Some(next) = step_value(max_steps, 5, 0..=100) else {
-                                            return;
-                                        };
-                                        app.set_config_value(
-                                            "llm",
-                                            "max_steps",
-                                            &next.to_string(),
-                                            cx,
-                                        );
-                                    }),
-                                )),
-                        ),
-                ),
+                    tokens,
+                )),
         )
 }
 
@@ -1647,37 +1840,21 @@ fn render_agents_section(
     let providers = &app.state.left_pane.providers;
     let cfg = &app.state.settings.parsed_config;
 
-    let mut health_card = setting_card(tokens).child(
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(ThemeTokens::color(tokens.text_primary))
-                    .child("Backend & CLI Health"),
-            )
-            .child(
-                option_pill(("agents-health-refresh", 0), "Check Health", false, tokens).on_click(
-                    cx.listener(|app, _ev, _w, cx| {
-                        app.send(ClientCommand::CheckProviderHealth);
-                        cx.notify();
-                    }),
-                ),
-            ),
-    );
-
+    let mut health_card = grouped_card(tokens);
     if providers.is_empty() {
         health_card = health_card.child(
             div()
+                .px_4()
+                .py_3()
                 .text_xs()
                 .text_color(ThemeTokens::color(tokens.text_muted))
                 .child("No health probe results yet."),
         );
     } else {
-        for entry in providers {
+        for (idx, entry) in providers.iter().enumerate() {
+            if idx > 0 {
+                health_card = health_card.child(row_divider(tokens));
+            }
             let name = match entry.acp_agent.as_deref() {
                 Some(acp) => format!("{}:{}", entry.backend.as_str(), sanitize_single_line(acp)),
                 None => entry.backend.as_str().to_string(),
@@ -1694,6 +1871,8 @@ fn render_agents_section(
             };
             health_card = health_card.child(
                 div()
+                    .px_4()
+                    .py_2p5()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1701,11 +1880,18 @@ fn render_agents_section(
                     .text_xs()
                     .child(
                         div()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(ThemeTokens::color(tokens.text_primary))
                             .child(name),
                     )
                     .child(
                         div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_hairline))
+                            .bg(ThemeTokens::color(tokens.bg_canvas))
                             .text_color(ThemeTokens::color(color))
                             .truncate()
                             .child(status_text),
@@ -1733,122 +1919,151 @@ fn render_agents_section(
             "Live subscription/CLI health, task queue concurrency, and review gates.",
             tokens,
         ))
-        .child(health_card)
         .child(
-            setting_card(tokens)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(format!("Max Concurrent Tasks: {max_conc}")),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1()
-                                .child(icon_pill(("q-conc", 0), Icon::Minus, tokens).on_click(
-                                    cx.listener(move |app, _ev, _w, cx| {
-                                        let Some(next) = step_value(max_conc, -1, 1..=u64::MAX) else { return; };
-                                        app.set_config_value(
-                                            "queue",
-                                            "max_concurrent",
-                                            &next.to_string(),
-                                            cx,
-                                        );
-                                    }),
-                                ))
-                                .child(icon_pill(("q-conc", 1), Icon::Plus, tokens).on_click(
-                                    cx.listener(move |app, _ev, _w, cx| {
-                                        let Some(next) = step_value(max_conc, 1, 0..=8) else { return; };
-                                        app.set_config_value(
-                                            "queue",
-                                            "max_concurrent",
-                                            &next.to_string(),
-                                            cx,
-                                        );
-                                    }),
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(format!("Max Per Backend: {max_per}")),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1()
-                                .child(icon_pill(("q-per", 0), Icon::Minus, tokens).on_click(
-                                    cx.listener(move |app, _ev, _w, cx| {
-                                        let Some(next) = step_value(max_per, -1, 1..=u64::MAX) else { return; };
-                                        app.set_config_value(
-                                            "queue",
-                                            "max_per_backend",
-                                            &next.to_string(),
-                                            cx,
-                                        );
-                                    }),
-                                ))
-                                .child(icon_pill(("q-per", 1), Icon::Plus, tokens).on_click(
-                                    cx.listener(move |app, _ev, _w, cx| {
-                                        let Some(next) = step_value(max_per, 1, 0..=4) else { return; };
-                                        app.set_config_value(
-                                            "queue",
-                                            "max_per_backend",
-                                            &next.to_string(),
-                                            cx,
-                                        );
-                                    }),
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child("Require Pre-Merge Cross-Review"),
-                        )
-                        .child(
-                            option_pill(
-                                ("pre-merge-rev", 0),
-                                if pre_merge { "Required" } else { "Optional" },
-                                pre_merge,
-                                tokens,
-                            )
-                            .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                let next = if pre_merge { "false" } else { "true" };
-                                app.set_config_value(
-                                    "review",
-                                    "require_pre_merge_review",
-                                    next,
-                                    cx,
-                                );
-                            })),
-                        ),
-                )
+            div()
+                .px_1()
+                .pt_2()
+                .flex()
+                .items_center()
+                .justify_between()
                 .child(
                     div()
                         .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child("Backend & CLI health"),
+                )
+                .child(
+                    option_pill(("agents-health-refresh", 0), "Check Health", false, tokens)
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.send(ClientCommand::CheckProviderHealth);
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(health_card)
+        .child(group_label("Queue & review", tokens))
+        .child(
+            grouped_card(tokens)
+                .child(setting_row(
+                    "Max concurrent tasks",
+                    Some("Total parallel agent tasks running across all backends."),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(ThemeTokens::color(tokens.bg_canvas))
+                                .text_xs()
+                                .font_family(MONO_FONT)
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(max_conc.to_string()),
+                        )
+                        .child(icon_pill(("q-conc", 0), Icon::Minus, tokens).on_click(
+                            cx.listener(move |app, _ev, _w, cx| {
+                                let Some(next) = step_value(max_conc, -1, 1..=u64::MAX) else {
+                                    return;
+                                };
+                                app.set_config_value(
+                                    "queue",
+                                    "max_concurrent",
+                                    &next.to_string(),
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(icon_pill(("q-conc", 1), Icon::Plus, tokens).on_click(
+                            cx.listener(move |app, _ev, _w, cx| {
+                                let Some(next) = step_value(max_conc, 1, 0..=8) else {
+                                    return;
+                                };
+                                app.set_config_value(
+                                    "queue",
+                                    "max_concurrent",
+                                    &next.to_string(),
+                                    cx,
+                                );
+                            }),
+                        )),
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    "Max per backend",
+                    Some("Concurrency cap for any single model provider or CLI."),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(ThemeTokens::color(tokens.bg_canvas))
+                                .text_xs()
+                                .font_family(MONO_FONT)
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(max_per.to_string()),
+                        )
+                        .child(icon_pill(("q-per", 0), Icon::Minus, tokens).on_click(
+                            cx.listener(move |app, _ev, _w, cx| {
+                                let Some(next) = step_value(max_per, -1, 1..=u64::MAX) else {
+                                    return;
+                                };
+                                app.set_config_value(
+                                    "queue",
+                                    "max_per_backend",
+                                    &next.to_string(),
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(icon_pill(("q-per", 1), Icon::Plus, tokens).on_click(
+                            cx.listener(move |app, _ev, _w, cx| {
+                                let Some(next) = step_value(max_per, 1, 0..=4) else {
+                                    return;
+                                };
+                                app.set_config_value(
+                                    "queue",
+                                    "max_per_backend",
+                                    &next.to_string(),
+                                    cx,
+                                );
+                            }),
+                        )),
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    "Require pre-merge cross-review",
+                    Some("Gate worktree merges behind an automated cross-backend review."),
+                    toggle_switch(("pre-merge-rev", 0), pre_merge, tokens).on_click(cx.listener(
+                        move |app, _ev, _w, cx| {
+                            let next = if pre_merge { "false" } else { "true" };
+                            app.set_config_value(
+                                "review",
+                                "require_pre_merge_review",
+                                next,
+                                cx,
+                            );
+                        },
+                    )),
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(
+                    div()
+                        .px_4()
+                        .py_2p5()
+                        .text_xs()
                         .text_color(ThemeTokens::color(tokens.text_muted))
                         .child(format!(
-                            "Fallback order: {} · ACP default: {} (edit advanced agent entries in Raw config.toml)",
+                            "Fallback order: {} · ACP default: {} (edit advanced entries in Raw config.toml)",
                             fallback_list.join(" → "),
                             sanitize_single_line(&cfg.acp.default_agent)
                         )),
@@ -2362,49 +2577,66 @@ fn render_plugins_section(
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let plugins = &app.state.settings.plugins;
-    let mut card = setting_card(tokens);
+    let mut card = grouped_card(tokens);
     if plugins.is_empty() {
         card = card.child(
             div()
+                .px_4()
+                .py_3()
                 .text_xs()
                 .text_color(ThemeTokens::color(tokens.text_muted))
                 .child("No plugins reported for this session."),
         );
     } else {
         for (idx, plugin) in plugins.iter().enumerate() {
+            if idx > 0 {
+                card = card.child(row_divider(tokens));
+            }
             let pid = plugin.id.clone();
             let enabled = plugin.enabled;
             let mentions = if plugin.mentions.is_empty() {
-                "no mentions".to_string()
+                "No mentions".to_string()
             } else {
                 plugin.mentions.join(", ")
             };
             card = card.child(
                 div()
+                    .px_4()
+                    .py_3()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .p_2()
-                    .rounded_md()
-                    .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                    .gap_4()
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap_0p5()
+                            .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(ThemeTokens::color(tokens.text_primary))
-                                    .child(format!(
-                                        "{} ({})",
-                                        sanitize_single_line(&plugin.name),
-                                        sanitize_single_line(&plugin.id)
-                                    )),
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(ThemeTokens::color(tokens.text_primary))
+                                            .child(sanitize_single_line(&plugin.name)),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(0.5))
+                                            .rounded_md()
+                                            .bg(ThemeTokens::color(tokens.bg_canvas))
+                                            .text_size(px(10.5))
+                                            .font_family(MONO_FONT)
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
+                                            .child(sanitize_single_line(&plugin.id)),
+                                    ),
                             )
                             .child(
                                 div()
@@ -2443,6 +2675,7 @@ fn render_plugins_section(
             "Toggle installed plugin bundles; configure URLs and bearer refs in Raw config.toml.",
             tokens,
         ))
+        .child(group_label("Installed plugins", tokens))
         .child(card)
 }
 
@@ -2454,16 +2687,21 @@ fn render_mcp_section(
     let servers = &app.state.settings.mcp_servers;
     let has_session = app.state.active_session_id.is_some();
 
-    let mut card = setting_card(tokens);
+    let mut card = grouped_card(tokens);
     if servers.is_empty() {
         card = card.child(
             div()
+                .px_4()
+                .py_3()
                 .text_xs()
                 .text_color(ThemeTokens::color(tokens.text_muted))
                 .child("No MCP servers configured or discovered for this session."),
         );
     } else {
         for (idx, srv) in servers.iter().enumerate() {
+            if idx > 0 {
+                card = card.child(row_divider(tokens));
+            }
             let (st_label, st_color) = match srv.state {
                 McpServerState::Ready => ("Ready", tokens.success),
                 McpServerState::Starting => ("Starting", tokens.accent),
@@ -2480,20 +2718,19 @@ fn render_mcp_section(
             let srv_name = srv.name.clone();
             card = card.child(
                 div()
+                    .px_4()
+                    .py_3()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .p_2()
-                    .rounded_md()
-                    .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                    .gap_4()
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap_0p5()
+                            .gap(px(2.0))
                             .child(
                                 div()
                                     .flex()
@@ -2501,23 +2738,34 @@ fn render_mcp_section(
                                     .gap_1p5()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .size(px(6.0))
+                                            .rounded_full()
+                                            .bg(ThemeTokens::color(st_color)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(ThemeTokens::color(tokens.text_primary))
                                             .child(sanitize_single_line(&srv.name)),
                                     )
                                     .child(
                                         div()
                                             .px_1p5()
-                                            .rounded_sm()
-                                            .bg(ThemeTokens::color(tokens.bg_pill))
-                                            .text_xs()
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .py(px(0.5))
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(ThemeTokens::color(
+                                                tokens.border_hairline,
+                                            ))
+                                            .bg(ThemeTokens::color(tokens.bg_canvas))
+                                            .text_size(px(10.0))
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
                                             .child(scope_label),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(px(11.0))
                                             .text_color(ThemeTokens::color(st_color))
                                             .child(st_label),
                                     ),
@@ -2570,6 +2818,7 @@ fn render_mcp_section(
             "Inspect live server status, tools, and restart servers. Add or edit servers in Raw config.toml.",
             tokens,
         ))
+        .child(group_label("Configured servers", tokens))
         .child(card)
 }
 
@@ -2581,7 +2830,7 @@ fn render_permissions_section(
     let settings = &app.state.settings;
     let cfg = &settings.parsed_config;
 
-    let mut mode_row = div().flex().flex_wrap().gap_1();
+    let mut mode_row = segmented_group(tokens);
     for (idx, (label, val, is_active)) in [
         (
             "Plan",
@@ -2594,7 +2843,7 @@ fn render_permissions_section(
             cfg.permissions.default_mode == AutonomyMode::Supervised,
         ),
         (
-            "Auto-Workspace",
+            "Auto",
             "{ type = \"auto_workspace\" }",
             cfg.permissions.default_mode == AutonomyMode::AutoWorkspace,
         ),
@@ -2608,7 +2857,7 @@ fn render_permissions_section(
     .enumerate()
     {
         mode_row = mode_row.child(
-            option_pill(("perm-mode", idx), label, is_active, tokens).on_click(cx.listener(
+            segment_pill(("perm-mode", idx), label, is_active, tokens).on_click(cx.listener(
                 move |app, _ev, _w, cx| {
                     app.set_config_value("permissions", "default_mode", val, cx);
                 },
@@ -2616,7 +2865,7 @@ fn render_permissions_section(
         );
     }
 
-    let mut sandbox_row = div().flex().gap_1();
+    let mut sandbox_row = segmented_group(tokens);
     for (idx, (label, val, is_active)) in [
         ("Off", "\"off\"", cfg.sandbox.mode == SandboxMode::Off),
         (
@@ -2634,7 +2883,7 @@ fn render_permissions_section(
     .enumerate()
     {
         sandbox_row = sandbox_row.child(
-            option_pill(("sb-mode", idx), label, is_active, tokens).on_click(cx.listener(
+            segment_pill(("sb-mode", idx), label, is_active, tokens).on_click(cx.listener(
                 move |app, _ev, _w, cx| {
                     app.set_config_value("sandbox", "mode", val, cx);
                 },
@@ -2646,50 +2895,27 @@ fn render_permissions_section(
     let filter_lower = settings.audit_filter.trim().to_lowercase();
     let audit_focused = settings.focus == SettingsFocus::AuditFilter;
 
-    let mut audit_card = setting_card(tokens)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child("Permission Audit Log"),
-                )
-                .child(
-                    option_pill(("audit-refresh", 0), "Refresh", false, tokens).on_click(
-                        cx.listener(|app, _ev, _w, cx| {
-                            app.send(ClientCommand::GetAuditLog {
-                                session_id: None,
-                                limit: 100,
-                            });
-                            cx.notify();
-                        }),
-                    ),
-                ),
-        )
-        .child(
+    let mut audit_card = grouped_card(tokens).child(
+        div().px_4().py_2p5().child(
             div()
                 .id("audit-filter-input")
                 .cursor_text()
-                .px_3()
+                .px_2p5()
                 .py_1p5()
-                .rounded_xl()
+                .rounded_lg()
                 .border_1()
                 .border_color(ThemeTokens::color(tokens.border_hairline))
                 .bg(ThemeTokens::color(tokens.bg_canvas))
                 .flex()
                 .items_center()
+                .gap_1p5()
                 .text_xs()
                 .text_color(ThemeTokens::color(if settings.audit_filter.is_empty() {
                     tokens.text_muted
                 } else {
                     tokens.text_primary
                 }))
+                .child(lucide_icon(Icon::Search, 12.0, tokens.text_muted))
                 .when(audit_focused && settings.audit_filter.is_empty(), |row| {
                     row.child(caret_bar(app.caret_visible, 13.0, tokens))
                 })
@@ -2705,7 +2931,8 @@ fn render_permissions_section(
                     app.state.settings.focus = SettingsFocus::AuditFilter;
                     cx.notify();
                 })),
-        );
+        ),
+    );
 
     let filtered_audit: Vec<_> = settings
         .audit_log
@@ -2722,8 +2949,10 @@ fn render_permissions_section(
         .collect();
 
     if filtered_audit.is_empty() {
-        audit_card = audit_card.child(
+        audit_card = audit_card.child(row_divider(tokens)).child(
             div()
+                .px_4()
+                .py_3()
                 .text_xs()
                 .text_color(ThemeTokens::color(tokens.text_muted))
                 .child("No matching audit entries."),
@@ -2736,14 +2965,13 @@ fn render_permissions_section(
                 PermissionDecision::Deny => ("Deny", tokens.danger),
             };
             audit_card =
-                audit_card.child(
+                audit_card.child(row_divider(tokens)).child(
                     div()
-                        .p_2()
-                        .rounded_md()
-                        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                        .px_4()
+                        .py_2p5()
                         .flex()
                         .flex_col()
-                        .gap_0p5()
+                        .gap(px(2.0))
                         .child(
                             div()
                                 .flex()
@@ -2753,6 +2981,7 @@ fn render_permissions_section(
                                 .text_xs()
                                 .child(
                                     div()
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(ThemeTokens::color(tokens.text_primary))
                                         .child(format!(
                                             "{} · {}",
@@ -2770,6 +2999,7 @@ fn render_permissions_section(
                         .child(
                             div()
                                 .text_xs()
+                                .font_family(MONO_FONT)
                                 .text_color(ThemeTokens::color(tokens.text_muted))
                                 .truncate()
                                 .child(format!(
@@ -2787,59 +3017,43 @@ fn render_permissions_section(
         .flex_col()
         .gap_3()
         .child(section_heading(
-            "Permissions, Safety & Sandbox",
+            "Permissions & Sandbox",
             "Authoritative permission policy, OS sandbox settings, and redacted audit log.",
             tokens,
         ))
+        .child(group_label("Policy & sandbox", tokens))
         .child(
-            setting_card(tokens)
+            grouped_card(tokens)
+                .child(setting_row(
+                    "Default autonomy mode",
+                    Some("Controls whether agents ask before editing files or running commands."),
+                    mode_row,
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    "OS sandbox mode",
+                    Some("Process-level filesystem isolation for agent commands."),
+                    sandbox_row,
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    "Sandbox network access",
+                    Some("Allow outbound network requests from sandboxed shells."),
+                    toggle_switch(("sb-net", 0), allow_net, tokens).on_click(cx.listener(
+                        move |app, _ev, _w, cx| {
+                            let next = if allow_net { "false" } else { "true" };
+                            app.set_config_value("sandbox", "allow_network", next, cx);
+                        },
+                    )),
+                    tokens,
+                ))
+                .child(row_divider(tokens))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child("Default Autonomy Mode"),
-                        )
-                        .child(mode_row),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child("OS Sandbox Mode"),
-                        )
-                        .child(sandbox_row),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child("Sandbox Network Access"),
-                        )
-                        .child(
-                            toggle_switch(("sb-net", 0), allow_net, tokens)
-                            .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                let next = if allow_net { "false" } else { "true" };
-                                app.set_config_value("sandbox", "allow_network", next, cx);
-                            })),
-                        ),
-                )
-                .child(
-                    div()
+                        .px_4()
+                        .py_2p5()
                         .text_xs()
                         .text_color(ThemeTokens::color(tokens.text_muted))
                         .child(format!(
@@ -2848,6 +3062,32 @@ fn render_permissions_section(
                             cfg.permissions.shell_denylist.len(),
                             cfg.permissions.extra_protected_globs.len()
                         )),
+                ),
+        )
+        .child(
+            div()
+                .px_1()
+                .pt_2()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child("Permission audit log"),
+                )
+                .child(
+                    option_pill(("audit-refresh", 0), "Refresh", false, tokens).on_click(
+                        cx.listener(|app, _ev, _w, cx| {
+                            app.send(ClientCommand::GetAuditLog {
+                                session_id: None,
+                                limit: 100,
+                            });
+                            cx.notify();
+                        }),
+                    ),
                 ),
         )
         .child(audit_card)
@@ -2876,26 +3116,51 @@ fn render_hooks_section(
             "Lifecycle hooks run from ~/.config/zeal/hooks.toml (global) and <repo>/.zeal/hooks.toml (trusted workspaces only).",
             tokens,
         ))
+        .child(group_label("Trust & lifecycle", tokens))
         .child(
-            setting_card(tokens)
+            grouped_card(tokens)
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child("Workspace Trust Gate"),
+                        .px_4()
+                        .py_3()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child("Workspace trust gate"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(trust_desc),
+                        ),
                 )
+                .child(row_divider(tokens))
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(trust_desc),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child("Supported stages: pre_tool, post_edit, pre_merge, on_stop. Edit hooks.toml directly to configure hook commands; project hooks stay inert until hash-pinned workspace trust is granted."),
+                        .px_4()
+                        .py_3()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child("Supported stages"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child("pre_tool, post_edit, pre_merge, on_stop. Edit hooks.toml directly to configure hook commands; project hooks stay inert until hash-pinned workspace trust is granted."),
+                        ),
                 ),
         )
 }
@@ -3114,129 +3379,105 @@ fn render_context_memory_section(
             "Auto-compaction, repository map, language servers, and persistent memory management.",
             tokens,
         ))
+        .child(group_label("Context & intelligence", tokens))
         .child(
-            setting_card(tokens)
-                .child(
+            grouped_card(tokens)
+                .child(setting_row(
+                    "Auto-compaction",
+                    Some("Automatically summarize older turns before hitting the context limit."),
+                    toggle_switch(("ctx-compact", 0), auto_compact, tokens).on_click(cx.listener(
+                        move |app, _ev, _w, cx| {
+                            let next = if auto_compact { "false" } else { "true" };
+                            app.set_config_value("context", "auto_compact", next, cx);
+                        },
+                    )),
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    "Compaction threshold",
+                    Some("Trigger auto-compaction when context utilization reaches this level."),
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
+                        .gap_1p5()
                         .child(
                             div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(ThemeTokens::color(tokens.bg_canvas))
                                 .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child("Auto-Compaction"),
+                                .font_family(MONO_FONT)
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(format!("{compact_pct}%")),
                         )
-                        .child(
-                            toggle_switch(("ctx-compact", 0), auto_compact, tokens).on_click(
-                                cx.listener(move |app, _ev, _w, cx| {
-                                    let next = if auto_compact { "false" } else { "true" };
-                                    app.set_config_value("context", "auto_compact", next, cx);
-                                }),
-                            ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(format!("Compact At Context Threshold: {compact_pct}%")),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1()
-                                .child(option_pill(("ctx-pct", 0), "−5%", false, tokens).on_click(
-                                    cx.listener(move |app, _ev, _w, cx| {
-                                        let Some(next) = step_value(compact_pct, -5, 20..=u64::MAX)
-                                        else {
-                                            return;
-                                        };
-                                        app.set_config_value(
-                                            "context",
-                                            "compact_at_percent",
-                                            &next.to_string(),
-                                            cx,
-                                        );
-                                    }),
-                                ))
-                                .child(option_pill(("ctx-pct", 1), "+5%", false, tokens).on_click(
-                                    cx.listener(move |app, _ev, _w, cx| {
-                                        let Some(next) = step_value(compact_pct, 5, 0..=90) else {
-                                            return;
-                                        };
-                                        app.set_config_value(
-                                            "context",
-                                            "compact_at_percent",
-                                            &next.to_string(),
-                                            cx,
-                                        );
-                                    }),
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child("Persistent Memory"),
-                        )
-                        .child(
-                            toggle_switch(("mem-enabled", 0), mem_enabled, tokens).on_click(
-                                cx.listener(move |app, _ev, _w, cx| {
-                                    let next = if mem_enabled { "false" } else { "true" };
-                                    app.set_config_value("memory", "enabled", next, cx);
-                                }),
-                            ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child("Tree-sitter Repo Map"),
-                        )
-                        .child(toggle_switch(("repo-map", 0), repo_map, tokens).on_click(
+                        .child(icon_pill(("ctx-pct", 0), Icon::Minus, tokens).on_click(
                             cx.listener(move |app, _ev, _w, cx| {
-                                let next = if repo_map { "false" } else { "true" };
-                                app.set_config_value("repo_map", "enabled", next, cx);
+                                let Some(next) = step_value(compact_pct, -5, 20..=u64::MAX) else {
+                                    return;
+                                };
+                                app.set_config_value(
+                                    "context",
+                                    "compact_at_percent",
+                                    &next.to_string(),
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(icon_pill(("ctx-pct", 1), Icon::Plus, tokens).on_click(
+                            cx.listener(move |app, _ev, _w, cx| {
+                                let Some(next) = step_value(compact_pct, 5, 0..=90) else {
+                                    return;
+                                };
+                                app.set_config_value(
+                                    "context",
+                                    "compact_at_percent",
+                                    &next.to_string(),
+                                    cx,
+                                );
                             }),
                         )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child("LSP Diagnostics"),
-                        )
-                        .child(toggle_switch(("lsp-en", 0), lsp_enabled, tokens).on_click(
-                            cx.listener(move |app, _ev, _w, cx| {
-                                let next = if lsp_enabled { "false" } else { "true" };
-                                app.set_config_value("lsp", "enabled", next, cx);
-                            }),
-                        )),
-                ),
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    "Persistent memory",
+                    Some("Remember project conventions and user preferences across sessions."),
+                    toggle_switch(("mem-enabled", 0), mem_enabled, tokens).on_click(cx.listener(
+                        move |app, _ev, _w, cx| {
+                            let next = if mem_enabled { "false" } else { "true" };
+                            app.set_config_value("memory", "enabled", next, cx);
+                        },
+                    )),
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    "Tree-sitter repo map",
+                    Some("Index workspace symbols for fast structural code navigation."),
+                    toggle_switch(("repo-map", 0), repo_map, tokens).on_click(cx.listener(
+                        move |app, _ev, _w, cx| {
+                            let next = if repo_map { "false" } else { "true" };
+                            app.set_config_value("repo_map", "enabled", next, cx);
+                        },
+                    )),
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    "LSP diagnostics",
+                    Some("Surface language server errors and warnings to the agent."),
+                    toggle_switch(("lsp-en", 0), lsp_enabled, tokens).on_click(cx.listener(
+                        move |app, _ev, _w, cx| {
+                            let next = if lsp_enabled { "false" } else { "true" };
+                            app.set_config_value("lsp", "enabled", next, cx);
+                        },
+                    )),
+                    tokens,
+                )),
         )
+        .child(group_label("Memory browser", tokens))
         .child(mem_card)
 }
 
@@ -3250,31 +3491,24 @@ fn render_browser_placeholder(tokens: &ThemeTokens) -> impl IntoElement {
             "Integrated CDP automation and live preview.",
             tokens,
         ))
+        .child(group_label("Roadmap", tokens))
         .child(
-            setting_card(tokens)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(ThemeTokens::color(tokens.accent_soft))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ThemeTokens::color(tokens.accent))
-                                .child("Coming in Phase 5"),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child("Built-in Chromium CDP automation and live screencast preview are planned for Phase 5. In the meantime, you can attach an external browser MCP server under MCP Servers."),
-                ),
+            grouped_card(tokens).child(setting_row(
+                "Built-in Chromium CDP",
+                Some("Live screencast preview and automation are planned for Phase 5. Attach an external browser MCP server under MCP Servers in the meantime."),
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border_hairline))
+                    .bg(ThemeTokens::color(tokens.bg_canvas))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child("Phase 5"),
+                tokens,
+            )),
         )
 }
 
@@ -3302,8 +3536,10 @@ fn render_usage_section(
         );
     }
 
-    let mut table = setting_card(tokens).child(
+    let mut table = grouped_card(tokens).child(
         div()
+            .px_4()
+            .py_2p5()
             .flex()
             .items_center()
             .justify_between()
@@ -3345,8 +3581,10 @@ fn render_usage_section(
     );
 
     if settings.usage_rows.is_empty() {
-        table = table.child(
+        table = table.child(row_divider(tokens)).child(
             div()
+                .px_4()
+                .py_3()
                 .text_xs()
                 .text_color(ThemeTokens::color(tokens.text_muted))
                 .child("No usage entries recorded in this window."),
@@ -3362,24 +3600,25 @@ fn render_usage_section(
                 .input_tokens
                 .unwrap_or(0)
                 .saturating_add(row.output_tokens.unwrap_or(0));
-            table = table.child(
+            table = table.child(row_divider(tokens)).child(
                 div()
+                    .px_4()
+                    .py_2p5()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .p_2()
-                    .rounded_md()
-                    .bg(ThemeTokens::color(tokens.bg_surface_elevated))
                     .text_xs()
                     .child(
                         div()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(ThemeTokens::color(tokens.text_primary))
                             .truncate()
                             .child(format!("{} · {model}", row.backend.as_str())),
                     )
                     .child(
                         div()
+                            .font_family(MONO_FONT)
                             .text_color(ThemeTokens::color(tokens.text_secondary))
                             .child(format!(
                                 "{} tok · {} turns · {}{}",
@@ -3402,6 +3641,7 @@ fn render_usage_section(
             "Inspect local token and cost totals and copy RFC 4180 CSV or JSON directly to your clipboard.",
             tokens,
         ))
+        .child(group_label("Token & spend breakdown", tokens))
         .child(table)
 }
 
@@ -3416,30 +3656,36 @@ fn render_keybindings_section(
         .into_iter()
         .chain([("Leave the terminal", "fixed", "F6".to_string())]);
 
-    let mut table = setting_card(tokens).child(
-        div()
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(ThemeTokens::color(tokens.text_primary))
-            .child("Shortcuts"),
-    );
-    for (label, name, keys) in rows {
+    let mut table = grouped_card(tokens);
+    for (idx, (label, name, keys)) in rows.enumerate() {
+        if idx > 0 {
+            table = table.child(row_divider(tokens));
+        }
         table = table.child(
             div()
+                .px_4()
+                .py_2p5()
                 .flex()
                 .items_center()
                 .justify_between()
-                .py_1()
+                .gap_3()
                 .text_xs()
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child(label)
                         .child(
                             div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .font_family(MONO_FONT)
+                                .text_size(px(10.5))
                                 .text_color(ThemeTokens::color(tokens.text_muted))
                                 .child(name),
                         ),
@@ -3449,15 +3695,21 @@ fn render_keybindings_section(
                         .px_2()
                         .py_0p5()
                         .rounded_md()
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border_hairline))
                         .bg(ThemeTokens::color(tokens.bg_canvas))
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.0))
+                        .text_color(ThemeTokens::color(tokens.text_primary))
                         .child(keys),
                 ),
         );
     }
     for problem in shortcuts.problems() {
-        table = table.child(
+        table = table.child(row_divider(tokens)).child(
             div()
+                .px_4()
+                .py_2()
                 .text_xs()
                 .text_color(ThemeTokens::color(tokens.warning))
                 .child(format!("Not used: {}", sanitize_single_line(problem))),
@@ -3470,9 +3722,10 @@ fn render_keybindings_section(
         .gap_3()
         .child(section_heading(
             "Keybindings",
-            "To change a shortcut, add its name under [keybindings.bindings] in Raw config.toml, such as palette = \"ctrl+shift+p\". On macOS, Cmd works like Ctrl.",
+            "Override any shortcut under [keybindings.bindings] in Raw config.toml (e.g. palette = \"ctrl+shift+p\").",
             tokens,
         ))
+        .child(group_label("Keyboard shortcuts", tokens))
         .child(table)
 }
 
@@ -3484,18 +3737,134 @@ fn render_data_storage_section(
     let settings = &app.state.settings;
     let ws = app.state.workspace_root.clone();
 
-    let usage_card = setting_card(tokens)
+    let usage_card = match &settings.disk_usage {
+        Some(report) => grouped_card(tokens)
+            .child(setting_row(
+                "SQLite database",
+                Some("Sessions, events, memories, and audit history."),
+                div()
+                    .font_family(MONO_FONT)
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(format_bytes(report.db_bytes)),
+                tokens,
+            ))
+            .child(row_divider(tokens))
+            .child(setting_row(
+                "Shadow Git checkpoints",
+                Some("Local workspace snapshots for instant rewind."),
+                div()
+                    .font_family(MONO_FONT)
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(format_bytes(report.shadow_bytes)),
+                tokens,
+            ))
+            .child(row_divider(tokens))
+            .child(setting_row(
+                "Managed worktrees",
+                Some("Active and retained isolated Git worktrees."),
+                div()
+                    .font_family(MONO_FONT)
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(report.worktree_count.to_string()),
+                tokens,
+            )),
+        None => grouped_card(tokens).child(
+            div()
+                .px_4()
+                .py_3()
+                .text_xs()
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child("Loading storage usage…"),
+        ),
+    };
+
+    let ws_for_cleanup = ws.clone();
+    let cleanup_card = grouped_card(tokens)
+        .child(setting_row(
+            "Orphan worktree cleanup",
+            Some("Removes clean, unused Zeal worktrees; dirty or active worktrees are preserved."),
+            div()
+                .id("cleanup-worktrees-btn")
+                .cursor_pointer()
+                .px_3()
+                .py_1()
+                .rounded_lg()
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.danger))
+                .bg(ThemeTokens::color(tokens.bg_canvas))
+                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(tokens.danger))
+                .child("Clean Up")
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    if !ws_for_cleanup.is_empty() {
+                        app.state.request_confirmation(
+                            PendingConfirmation::CleanupOrphanWorktrees {
+                                workspace_root: ws_for_cleanup.clone(),
+                            },
+                        );
+                        cx.notify();
+                    }
+                })),
+            tokens,
+        ))
+        .when_some(settings.last_cleanup.as_ref(), |card, (removed, kept)| {
+            let mut result = div().px_4().py_3().flex().flex_col().gap_1p5().child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(format!(
+                        "Last cleanup: {removed} removed, {} kept",
+                        kept.len()
+                    )),
+            );
+            for wt in kept {
+                result = result.child(
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_lg()
+                        .bg(ThemeTokens::color(tokens.bg_canvas))
+                        .text_xs()
+                        .font_family(MONO_FONT)
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(format!(
+                            "{}: {}",
+                            sanitize_single_line(&wt.worktree_id),
+                            sanitize_single_line(&wt.reason)
+                        )),
+                );
+            }
+            card.child(row_divider(tokens)).child(result)
+        });
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(section_heading(
+            "Data & Storage",
+            "Inspect SQLite, shadow checkpoints, and safely clean up orphaned worktrees.",
+            tokens,
+        ))
         .child(
             div()
+                .px_1()
+                .pt_2()
                 .flex()
                 .items_center()
                 .justify_between()
                 .child(
                     div()
                         .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child("Local Storage Footprint"),
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child("Local storage footprint"),
                 )
                 .child(
                     option_pill(("storage-refresh", 0), "Refresh", false, tokens).on_click(
@@ -3510,135 +3879,8 @@ fn render_data_storage_section(
                     ),
                 ),
         )
-        .child(match &settings.disk_usage {
-            Some(report) => div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .text_xs()
-                .child(
-                    div()
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child(format!(
-                            "SQLite Database: {}",
-                            format_bytes(report.db_bytes)
-                        )),
-                )
-                .child(
-                    div()
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child(format!(
-                            "Shadow Git Checkpoints: {}",
-                            format_bytes(report.shadow_bytes)
-                        )),
-                )
-                .child(
-                    div()
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child(format!("Managed Worktrees: {}", report.worktree_count)),
-                )
-                .into_any_element(),
-            None => div()
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .child("Loading storage usage…")
-                .into_any_element(),
-        });
-
-    let ws_for_cleanup = ws.clone();
-    let cleanup_card = setting_card(tokens)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child("Orphan Worktree Cleanup"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child("Removes clean, unused Zeal worktrees; dirty or active worktrees are preserved."),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("cleanup-worktrees-btn")
-                        .cursor_pointer()
-                        .px_2p5()
-                        .py_1()
-                        .rounded_md()
-                        .bg(ThemeTokens::color(tokens.danger))
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.bg_canvas))
-                        .child("Clean Up")
-                        .on_click(cx.listener(move |app, _ev, _w, cx| {
-                            if !ws_for_cleanup.is_empty() {
-                                app.state.request_confirmation(
-                                    PendingConfirmation::CleanupOrphanWorktrees {
-                                        workspace_root: ws_for_cleanup.clone(),
-                                    },
-                                );
-                                cx.notify();
-                            }
-                        })),
-                ),
-        )
-        .when_some(settings.last_cleanup.as_ref(), |card, (removed, kept)| {
-            let mut result = div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .pt_3()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child(format!(
-                            "Last cleanup: {removed} removed, {} kept",
-                            kept.len()
-                        )),
-                );
-            for wt in kept {
-                result = result.child(
-                    div()
-                        .p_1p5()
-                        .rounded_sm()
-                        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(format!(
-                            "{}: {}",
-                            sanitize_single_line(&wt.worktree_id),
-                            sanitize_single_line(&wt.reason)
-                        )),
-                );
-            }
-            card.child(result)
-        });
-
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(section_heading(
-            "Data & Storage",
-            "Inspect SQLite, shadow checkpoints, and safely clean up orphaned worktrees.",
-            tokens,
-        ))
         .child(usage_card)
+        .child(group_label("Maintenance", tokens))
         .child(cleanup_card)
 }
 

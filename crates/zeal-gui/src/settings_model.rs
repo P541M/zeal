@@ -35,6 +35,39 @@ const MAX_SKILL_BYTES: usize = 64 * 1024;
 const MAX_SKILL_NAME_CHARS: usize = 64;
 const MAX_SKILL_DESC_CHARS: usize = 1024;
 
+/// Logical sidebar groups organizing the 16 Settings sections to reduce clutter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsGroup {
+    General,
+    Intelligence,
+    Extensions,
+    Safety,
+    System,
+}
+
+impl SettingsGroup {
+    /// Ordered list of all Settings sidebar groups.
+    pub const ALL: [Self; 5] = [
+        Self::General,
+        Self::Intelligence,
+        Self::Extensions,
+        Self::Safety,
+        Self::System,
+    ];
+
+    /// Calm display title rendered above each sidebar group.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Intelligence => "Intelligence",
+            Self::Extensions => "Extensions",
+            Self::Safety => "Safety",
+            Self::System => "System",
+        }
+    }
+}
+
 /// All 16 sections listed in the Settings navigation rail.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum SettingsSection {
@@ -77,6 +110,26 @@ impl SettingsSection {
         Self::Keybindings,
         Self::DataStorage,
     ];
+
+    /// Sidebar group that this section belongs to.
+    #[must_use]
+    pub const fn group(self) -> SettingsGroup {
+        match self {
+            Self::Profile
+            | Self::General
+            | Self::Appearance
+            | Self::Notifications
+            | Self::Keybindings => SettingsGroup::General,
+            Self::Models | Self::Agents | Self::ContextMemory => SettingsGroup::Intelligence,
+            Self::SkillsHub
+            | Self::Plugins
+            | Self::McpServers
+            | Self::Hooks
+            | Self::BrowserPreview => SettingsGroup::Extensions,
+            Self::Permissions => SettingsGroup::Safety,
+            Self::Usage | Self::DataStorage => SettingsGroup::System,
+        }
+    }
 
     /// Display label rendered in the Settings sidebar and header.
     #[must_use]
