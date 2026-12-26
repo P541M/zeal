@@ -2,11 +2,16 @@
 //! Delegated Subagents, and live Provider/ACP health badges.
 
 use crate::actions::{InputFocus, KeyTarget, PendingConfirmation, sanitize_single_line};
-use crate::right_pane::{LeftPaneState, is_running};
+use crate::anim::{ease_out_cubic, popup_duration};
+use crate::icons::{Icon, lucide_icon};
+use crate::right_pane::{LeftPaneState, format_relative_time, is_running, session_activity_ts};
 use crate::shortcuts::ShortcutAction;
 use crate::theme::ThemeTokens;
 use crate::views::ZealGuiApp;
-use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px, uniform_list};
+use gpui::{
+    Animation, AnimationExt, ClickEvent, Context, IntoElement, ParentElement, Styled, div,
+    prelude::*, px, uniform_list,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeal_protocol::{ProviderHealthStatus, TaskStatus};
 
@@ -15,11 +20,12 @@ const MAX_ROWS: usize = 50;
 
 #[derive(Clone)]
 enum ThreadListRow {
+    PinnedHeader,
     WorkspaceHeader(String),
     Session {
         session_id: String,
         title: String,
-        backend: String,
+        relative_time: String,
         active: bool,
     },
 }
@@ -32,8 +38,27 @@ pub(crate) fn render_left_pane(
 ) -> impl IntoElement {
     let state = &app.state;
     let filter = &state.left_pane.thread_filter;
-    let grouped = state.left_pane.sessions_by_workspace(&state.sessions);
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let pinned = state.left_pane.pinned_sessions(&state.sessions);
+    let grouped = state
+        .left_pane
+        .unpinned_sessions_by_workspace(&state.sessions);
     let mut rows: Vec<ThreadListRow> = Vec::new();
+    if !pinned.is_empty() {
+        rows.push(ThreadListRow::PinnedHeader);
+        for s in pinned {
+            rows.push(ThreadListRow::Session {
+                session_id: s.session_id.clone(),
+                title: sanitize_single_line(&s.title),
+                relative_time: format_relative_time(session_activity_ts(s), now_unix),
+                active: state.active_session_id.as_deref() == Some(s.session_id.as_str()),
+            });
+        }
+    }
     for (ws_root, sessions) in grouped {
         let ws_name = std::path::Path::new(&ws_root)
             .file_name()
@@ -47,7 +72,7 @@ pub(crate) fn render_left_pane(
             rows.push(ThreadListRow::Session {
                 session_id: s.session_id.clone(),
                 title: sanitize_single_line(&s.title),
-                backend: s.active_backend.as_str().to_string(),
+                relative_time: format_relative_time(session_activity_ts(s), now_unix),
                 active: state.active_session_id.as_deref() == Some(s.session_id.as_str()),
             });
         }
@@ -55,10 +80,13 @@ pub(crate) fn render_left_pane(
 
     let row_count = rows.len();
     let tokens_copy = *tokens;
+    let open_menu_sid = state.left_pane.thread_menu_session_id.clone();
+    let renaming_sid = state.left_pane.renaming_session_id.clone();
+    let rename_draft = state.left_pane.rename_draft.clone();
     let row_h = if state.appearance.density.is_compact() {
-        22.0
+        24.0
     } else {
-        28.0
+        30.0
     };
 
     let threads_section = if row_count == 0 {
@@ -82,6 +110,19 @@ pub(crate) fn render_left_pane(
             cx.processor(move |_app, range: std::ops::Range<usize>, _window, cx| {
                 range
                     .map(|idx| match &rows[idx] {
+                        ThreadListRow::PinnedHeader => div()
+                            .id(("pinned-hdr", idx))
+                            .w_full()
+                            .h(px(row_h))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens_copy.text_muted))
+                            .child(lucide_icon(Icon::Pin, 11.0, tokens_copy.text_muted))
+                            .child("Pinned")
+                            .into_any_element(),
                         ThreadListRow::WorkspaceHeader(name) => div()
                             .id(("ws-hdr", idx))
                             .w_full()
@@ -97,21 +138,63 @@ pub(crate) fn render_left_pane(
                         ThreadListRow::Session {
                             session_id,
                             title,
-                            backend,
+                            relative_time,
                             active,
                         } => {
+                            let is_renaming = renaming_sid.as_deref() == Some(session_id.as_str());
+                            if is_renaming {
+                                let draft_display = if rename_draft.is_empty() {
+                                    "Enter title…".to_string()
+                                } else {
+                                    sanitize_single_line(&rename_draft)
+                                };
+                                return div()
+                                    .id(("thread-rename-row", idx))
+                                    .w_full()
+                                    .h(px(row_h))
+                                    .px_1()
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_lg()
+                                            .border_1()
+                                            .border_color(ThemeTokens::color(tokens_copy.accent))
+                                            .bg(ThemeTokens::color(tokens_copy.bg_canvas))
+                                            .text_xs()
+                                            .text_color(ThemeTokens::color(
+                                                if rename_draft.is_empty() {
+                                                    tokens_copy.text_muted
+                                                } else {
+                                                    tokens_copy.text_primary
+                                                },
+                                            ))
+                                            .truncate()
+                                            .child(draft_display),
+                                    )
+                                    .into_any_element();
+                            }
+
                             let sid = session_id.clone();
+                            let menu_sid = session_id.clone();
+                            let menu_open = open_menu_sid.as_deref() == Some(session_id.as_str());
+                            let grp = format!("thread-row-grp-{idx}");
                             div()
                                 .id(("thread-row", idx))
+                                .group(grp.clone())
                                 .cursor_pointer()
                                 .w_full()
                                 .h(px(row_h))
                                 .px_2()
-                                .rounded_md()
+                                .rounded_lg()
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap_1()
+                                .gap_1p5()
                                 .bg(ThemeTokens::color(if *active {
                                     tokens_copy.accent_soft
                                 } else {
@@ -121,6 +204,7 @@ pub(crate) fn render_left_pane(
                                     s.bg(ThemeTokens::color(tokens_copy.bg_surface_elevated))
                                 })
                                 .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    app.state.left_pane.close_thread_menu();
                                     app.switch_to_session(sid.clone(), cx);
                                 }))
                                 .child(
@@ -134,12 +218,65 @@ pub(crate) fn render_left_pane(
                                 )
                                 .child(
                                     div()
-                                        .px_1p5()
-                                        .rounded_sm()
-                                        .bg(ThemeTokens::color(tokens_copy.bg_pill))
-                                        .text_xs()
-                                        .text_color(ThemeTokens::color(tokens_copy.text_muted))
-                                        .child(backend.clone()),
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(ThemeTokens::color(
+                                                    tokens_copy.text_muted,
+                                                ))
+                                                .child(relative_time.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("thread-menu-btn", idx))
+                                                .cursor_pointer()
+                                                .p_0p5()
+                                                .rounded_md()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .opacity(if menu_open { 1.0 } else { 0.0 })
+                                                .group_hover(grp, |s| s.opacity(1.0))
+                                                .hover(|s| {
+                                                    s.bg(ThemeTokens::color(tokens_copy.bg_pill))
+                                                })
+                                                .child(lucide_icon(
+                                                    Icon::Ellipsis,
+                                                    13.0,
+                                                    tokens_copy.text_secondary,
+                                                ))
+                                                .on_click(cx.listener(
+                                                    move |app, ev: &ClickEvent, _w, cx| {
+                                                        cx.stop_propagation();
+                                                        if app
+                                                            .state
+                                                            .left_pane
+                                                            .thread_menu_session_id
+                                                            .as_deref()
+                                                            == Some(menu_sid.as_str())
+                                                        {
+                                                            app.state.left_pane.close_thread_menu();
+                                                        } else {
+                                                            let pos = ev.position();
+                                                            app.state
+                                                                .left_pane
+                                                                .thread_menu_session_id =
+                                                                Some(menu_sid.clone());
+                                                            app.state
+                                                                .left_pane
+                                                                .thread_menu_anchor = Some((
+                                                                f32::from(pos.x).round() as i32,
+                                                                f32::from(pos.y).round() as i32,
+                                                            ));
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        ),
                                 )
                                 .into_any_element()
                         }
@@ -152,11 +289,6 @@ pub(crate) fn render_left_pane(
         .w_full()
         .into_any_element()
     };
-
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
 
     let mut tasks_list = div()
         .id("left-tasks-scroll")
@@ -244,12 +376,13 @@ pub(crate) fn render_left_pane(
                                             div()
                                                 .id(("task-cancel", idx))
                                                 .cursor_pointer()
-                                                .px_1()
+                                                .p_0p5()
                                                 .rounded_sm()
                                                 .bg(ThemeTokens::color(tokens.bg_pill))
-                                                .text_xs()
-                                                .text_color(ThemeTokens::color(tokens.danger))
-                                                .child("×")
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(lucide_icon(Icon::X, 12.0, tokens.danger))
                                                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                                                     app.send(
                                                         LeftPaneState::build_cancel_task_command(
@@ -417,8 +550,7 @@ pub(crate) fn render_left_pane(
         .h_full()
         .flex()
         .flex_col()
-        .border_r_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .gap_2()
         .bg(ThemeTokens::color(tokens.bg_surface))
         // Threads header + New Chat button
         .child(
@@ -427,9 +559,8 @@ pub(crate) fn render_left_pane(
                 .items_center()
                 .justify_between()
                 .px_3()
-                .py_2()
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .pt_2p5()
+                .pb_1()
                 .child(
                     div()
                         .text_xs()
@@ -440,9 +571,9 @@ pub(crate) fn render_left_pane(
                     div()
                         .id("left-new-session")
                         .cursor_pointer()
-                        .px_1p5()
+                        .px_2()
                         .py_0p5()
-                        .rounded_sm()
+                        .rounded_lg()
                         .bg(ThemeTokens::color(tokens.bg_pill))
                         .text_xs()
                         .text_color(ThemeTokens::color(tokens.text_secondary))
@@ -460,7 +591,7 @@ pub(crate) fn render_left_pane(
                 .mt_1()
                 .px_2()
                 .py_1()
-                .rounded_md()
+                .rounded_lg()
                 .border_1()
                 .border_color(ThemeTokens::color(
                     if state.key_target() == KeyTarget::ThreadFilter {
@@ -499,9 +630,8 @@ pub(crate) fn render_left_pane(
         // Tasks & Subagents
         .child(
             div()
-                .border_t_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
-                .p_2()
+                .px_2()
+                .py_1p5()
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -516,9 +646,8 @@ pub(crate) fn render_left_pane(
         // Provider health
         .child(
             div()
-                .border_t_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
-                .p_2()
+                .px_2()
+                .py_1p5()
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -532,35 +661,172 @@ pub(crate) fn render_left_pane(
         )
         // Settings gear trigger
         .child(
-            div()
-                .border_t_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
-                .p_2()
-                .child(
-                    div()
-                        .id("left-settings-btn")
-                        .cursor_pointer()
-                        .w_full()
-                        .px_2()
-                        .py_1p5()
-                        .rounded_md()
-                        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child("⚙ Settings")
-                        .child(
-                            div()
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child(state.shortcuts.label(ShortcutAction::Settings)),
-                        )
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            let section = app.state.settings.section;
-                            app.open_settings(section, cx);
-                        })),
-                ),
+            div().px_2().pb_2().pt_1().child(
+                div()
+                    .id("left-settings-btn")
+                    .cursor_pointer()
+                    .w_full()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_lg()
+                    .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(lucide_icon(Icon::Settings, 14.0, tokens.text_secondary))
+                            .child("Settings"),
+                    )
+                    .child(
+                        div()
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child(state.shortcuts.label(ShortcutAction::Settings)),
+                    )
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        let section = app.state.settings.section;
+                        app.open_settings(section, cx);
+                    })),
+            ),
         )
+}
+
+/// Floating, smoothly animated 3-dots action menu for a thread in the left pane.
+pub(crate) fn render_thread_menu_overlay(
+    app: &ZealGuiApp,
+    window_height: f32,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> Option<impl IntoElement> {
+    let sid = app.state.left_pane.thread_menu_session_id.as_ref()?;
+    let session = app.state.sessions.iter().find(|s| &s.session_id == sid)?;
+    let (anchor_x, anchor_y) = app
+        .state
+        .left_pane
+        .thread_menu_anchor
+        .map(|(x, y)| (x as f32, y as f32))
+        .unwrap_or((180.0, 120.0));
+
+    let menu_w = 176.0_f32;
+    let menu_h = 112.0_f32;
+    let left_px = (anchor_x - menu_w + 18.0).max(8.0);
+    let top_px = (anchor_y + 10.0).min((window_height - menu_h - 12.0).max(48.0));
+
+    let rename_sid = session.session_id.clone();
+    let rename_title = session.title.clone();
+    let pin_sid = session.session_id.clone();
+    let next_pinned = !session.pinned;
+    let delete_sid = session.session_id.clone();
+    let dur = popup_duration(app.state.appearance.reduced_motion);
+
+    Some(
+        div()
+            .id("thread-menu-backdrop")
+            .occlude()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .on_click(cx.listener(|app, _ev, _w, cx| {
+                app.state.left_pane.close_thread_menu();
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("thread-menu-popover")
+                    .occlude()
+                    .absolute()
+                    .left(px(left_px))
+                    .top(px(top_px))
+                    .w(px(menu_w))
+                    .p_1p5()
+                    .rounded_2xl()
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border_hairline))
+                    .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .on_click(cx.listener(|_app, _ev, _w, cx| {
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div()
+                            .id("thread-menu-rename")
+                            .cursor_pointer()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_lg()
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_primary))
+                            .child(lucide_icon(Icon::Pencil, 13.0, tokens.text_secondary))
+                            .child("Rename")
+                            .on_click(cx.listener(move |app, _ev, window, cx| {
+                                app.focus_handle.focus(window);
+                                app.state
+                                    .left_pane
+                                    .start_rename(rename_sid.clone(), &rename_title);
+                                app.state.input_focus = InputFocus::ThreadRename;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("thread-menu-pin")
+                            .cursor_pointer()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_lg()
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_primary))
+                            .child(lucide_icon(
+                                if next_pinned { Icon::Pin } else { Icon::PinOff },
+                                13.0,
+                                tokens.text_secondary,
+                            ))
+                            .child(if next_pinned { "Pin" } else { "Unpin" })
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                app.pin_session(pin_sid.clone(), next_pinned, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("thread-menu-delete")
+                            .cursor_pointer()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_lg()
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.danger))
+                            .child(lucide_icon(Icon::Trash, 13.0, tokens.danger))
+                            .child("Delete")
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                app.delete_session(delete_sid.clone(), cx);
+                            })),
+                    )
+                    .with_animation(
+                        "thread-menu-enter",
+                        Animation::new(dur).with_easing(ease_out_cubic),
+                        move |el, delta| el.opacity(delta).top(px(top_px - (1.0 - delta) * 6.0)),
+                    ),
+            ),
+    )
 }

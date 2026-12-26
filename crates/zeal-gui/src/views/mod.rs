@@ -13,11 +13,14 @@ mod titlebar;
 use crate::GuiLaunchOptions;
 use crate::actions::{
     InputFocus, KeyTarget, LEAVE_TERMINAL_KEY, PendingConfirmation, TerminalKeyDecision,
-    apply_palette_action, build_terminal_paste_command, commands_for_left_pane_open,
-    commands_for_right_tab, commands_for_session, compute_pane_widths, compute_terminal_grid,
+    apply_palette_action, build_terminal_paste_command, clamp_dragged_left_width,
+    clamp_dragged_right_width, commands_for_left_pane_open, commands_for_right_tab,
+    commands_for_session, compute_pane_widths_with_overrides, compute_terminal_grid,
     route_terminal_key, sanitize_single_line,
 };
+use crate::anim::{CONTEXT_RING_DURATION, PANE_SLIDE_DURATION, SmoothValue};
 use crate::bridge::{BridgeEvent, GuiBridge};
+use crate::icons::{Icon, lucide_icon};
 use crate::palette::{PaletteAction, build_palette_items};
 use crate::right_pane::RightPaneTab;
 use crate::settings_model::{SettingsFocus, SettingsSection};
@@ -25,10 +28,11 @@ use crate::shortcuts::ShortcutAction;
 use crate::state::GuiState;
 use crate::terminal_model::TerminalModifiers;
 use crate::text_cursor::{CursorStep, TextCursor};
-use crate::theme::{SurfaceStyle, ThemeMode, ThemeTokens, parse_hex_rgb};
+use crate::theme::{SurfaceStyle, ThemeTokens, parse_hex_rgb};
 use gpui::{
-    Context, FocusHandle, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, ScrollHandle,
-    Size, Styled, Window, WindowAppearance, div, font, prelude::*, px,
+    Context, CursorStyle, FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement, Pixels, Render, ScrollHandle, Size, Styled, Window,
+    WindowAppearance, div, font, prelude::*, px,
 };
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -60,6 +64,12 @@ pub(crate) const MONO_FONT: &str = "Menlo";
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub(crate) const MONO_FONT: &str = "DejaVu Sans Mono";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaneResizeSide {
+    Left,
+    Right,
+}
+
 /// Root GPUI view binding [`GuiState`] to [`GuiBridge`].
 pub struct ZealGuiApp {
     pub(crate) bridge: GuiBridge,
@@ -84,6 +94,13 @@ pub struct ZealGuiApp {
     pub(crate) editor_scroll: ScrollHandle,
     last_applied_surface: SurfaceStyle,
     last_applied_rem_size: f32,
+    left_pane_anim: SmoothValue,
+    right_pane_anim: SmoothValue,
+    context_gauge_anim: SmoothValue,
+    pub(crate) context_ring_fill: f32,
+    left_pane_width_override: Option<f32>,
+    right_pane_width_override: Option<f32>,
+    resizing_pane: Option<PaneResizeSide>,
     _poller: gpui::Task<()>,
 }
 
@@ -143,6 +160,9 @@ impl ZealGuiApp {
 
         let last_applied_surface = state.surface_style;
         let last_applied_rem_size = state.appearance.rem_size_px();
+        let left_init = if state.left_pane_open { 1.0 } else { 0.0 };
+        let right_init = if state.right_pane_open { 1.0 } else { 0.0 };
+        let gauge_init = state.context_gauge.fill_fraction();
         let poller = Self::spawn_event_loop(bridge.wake_handle(), cx);
 
         Self {
@@ -165,6 +185,13 @@ impl ZealGuiApp {
             editor_scroll: ScrollHandle::new(),
             last_applied_surface,
             last_applied_rem_size,
+            left_pane_anim: SmoothValue::new(left_init, PANE_SLIDE_DURATION),
+            right_pane_anim: SmoothValue::new(right_init, PANE_SLIDE_DURATION),
+            context_gauge_anim: SmoothValue::new(gauge_init, CONTEXT_RING_DURATION),
+            context_ring_fill: gauge_init,
+            left_pane_width_override: None,
+            right_pane_width_override: None,
+            resizing_pane: None,
             _poller: poller,
         }
     }
@@ -473,6 +500,69 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    pub(crate) fn rename_session(
+        &mut self,
+        session_id: String,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = title.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.send(ClientCommand::RenameSession {
+            session_id,
+            title: trimmed,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn commit_thread_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.state.left_pane.renaming_session_id.take() else {
+            return;
+        };
+        let draft = std::mem::take(&mut self.state.left_pane.rename_draft);
+        self.state.input_focus = InputFocus::Composer;
+        if !draft.trim().is_empty() {
+            self.rename_session(session_id, draft, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn pin_session(&mut self, session_id: String, pinned: bool, cx: &mut Context<Self>) {
+        self.state.left_pane.close_thread_menu();
+        self.send(ClientCommand::PinSession { session_id, pinned });
+        cx.notify();
+    }
+
+    pub(crate) fn delete_session(&mut self, session_id: String, cx: &mut Context<Self>) {
+        self.state.left_pane.close_thread_menu();
+        if self.state.left_pane.renaming_session_id.as_deref() == Some(session_id.as_str()) {
+            self.state.left_pane.cancel_rename();
+        }
+        let deleting_active = self.state.active_session_id.as_deref() == Some(session_id.as_str());
+        let next_session = if deleting_active {
+            self.state
+                .sessions
+                .iter()
+                .find(|s| s.session_id != session_id)
+                .map(|s| s.session_id.clone())
+        } else {
+            None
+        };
+        self.send(ClientCommand::DeleteSession { session_id });
+        if deleting_active {
+            if let Some(next_id) = next_session {
+                self.switch_to_session(next_id, cx);
+            } else {
+                self.create_new_session(cx);
+            }
+        } else {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn navigate_back(&mut self, cx: &mut Context<Self>) {
         if let Some(sid) = self.state.navigate_back() {
             self.load_session(&sid);
@@ -493,19 +583,12 @@ impl ZealGuiApp {
         self.send_commands(commands);
     }
 
-    pub(crate) fn cycle_autonomy_mode(&mut self, cx: &mut Context<Self>) {
-        let next = match self.state.autonomy_mode {
-            AutonomyMode::Plan => AutonomyMode::Supervised,
-            AutonomyMode::Supervised => AutonomyMode::AutoWorkspace,
-            AutonomyMode::AutoWorkspace | AutonomyMode::Yolo => AutonomyMode::Plan,
-        };
+    pub(crate) fn set_autonomy_mode(&mut self, mode: AutonomyMode, cx: &mut Context<Self>) {
+        self.state.autonomy_menu_open = false;
         if let Some(session_id) = self.state.active_session_id.clone() {
-            self.send(ClientCommand::SetAutonomyMode {
-                session_id,
-                mode: next,
-            });
+            self.send(ClientCommand::SetAutonomyMode { session_id, mode });
         } else {
-            self.state.autonomy_mode = next;
+            self.state.autonomy_mode = mode;
         }
         cx.notify();
     }
@@ -602,42 +685,6 @@ impl ZealGuiApp {
         self.state.mention_selected = 0;
         self.state.slash_open = false;
         cx.notify();
-    }
-
-    pub(crate) fn toggle_theme_mode(&mut self, cx: &mut Context<Self>) {
-        let next = match self.state.theme_mode {
-            ThemeMode::Light => ThemeMode::Dark,
-            ThemeMode::Dark => ThemeMode::Light,
-        };
-        self.state.set_theme(next, self.state.surface_style);
-        let value = match next {
-            ThemeMode::Light => "\"light\"",
-            ThemeMode::Dark => "\"dark\"",
-        };
-        self.keep_appearance("theme_mode", value, cx);
-        cx.notify();
-    }
-
-    pub(crate) fn toggle_surface_style(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = match self.state.surface_style {
-            SurfaceStyle::Solid => SurfaceStyle::Frosted,
-            SurfaceStyle::Frosted => SurfaceStyle::Solid,
-        };
-        self.state.surface_style = next;
-        window.set_background_appearance(ThemeTokens::window_background(next));
-        let value = match next {
-            SurfaceStyle::Solid => "\"solid\"",
-            SurfaceStyle::Frosted => "\"frosted\"",
-        };
-        self.keep_appearance("surface_style", value, cx);
-        cx.notify();
-    }
-
-    /// Saves a choice from the title bar, which else ends with the next settings change.
-    fn keep_appearance(&mut self, key: &str, value: &str, cx: &mut Context<Self>) {
-        if self.state.settings.config_loaded && self.state.disconnected.is_none() {
-            self.set_config_value("appearance", key, value, cx);
-        }
     }
 
     pub(crate) fn send_commands(&mut self, commands: Vec<ClientCommand>) -> bool {
@@ -982,6 +1029,7 @@ impl ZealGuiApp {
             }
             KeyTarget::SideChat => edit(&mut self.state.side_chat_input),
             KeyTarget::ThreadFilter => edit(&mut self.state.left_pane.thread_filter),
+            KeyTarget::ThreadRename => edit(&mut self.state.left_pane.rename_draft),
             KeyTarget::Composer => {
                 edit(&mut self.state.composer_text);
                 self.schedule_mention_refresh();
@@ -1285,6 +1333,14 @@ impl ZealGuiApp {
                 self.state.left_pane.thread_filter.clear();
                 self.state.focus_composer();
             }
+            (KeyTarget::ThreadRename, "escape") => {
+                self.state.left_pane.cancel_rename();
+                self.state.focus_composer();
+            }
+            (KeyTarget::ThreadRename, "enter") => {
+                self.commit_thread_rename(cx);
+                return true;
+            }
             (KeyTarget::SideChat, "enter") if !shift => self.submit_side_chat(cx),
             (KeyTarget::SideChat | KeyTarget::Composer, "enter") if shift => {
                 self.edit_text(target, cx, |input| input.push('\n'));
@@ -1332,13 +1388,53 @@ impl Render for ZealGuiApp {
             window.set_rem_size(px(target_rem));
         }
 
+        let now = Instant::now();
+        let reduced_motion = self.state.appearance.reduced_motion;
+        self.left_pane_anim.set_target_at(
+            if self.state.left_pane_open { 1.0 } else { 0.0 },
+            now,
+            reduced_motion,
+        );
+        self.right_pane_anim.set_target_at(
+            if self.state.right_pane_open { 1.0 } else { 0.0 },
+            now,
+            reduced_motion,
+        );
+        self.context_gauge_anim.set_target_at(
+            self.state.context_gauge.fill_fraction(),
+            now,
+            reduced_motion,
+        );
+        let left_progress = self.left_pane_anim.value_at(now);
+        let right_progress = self.right_pane_anim.value_at(now);
+        self.context_ring_fill = self.context_gauge_anim.value_at(now);
+
+        let any_animating = self.left_pane_anim.is_animating(now)
+            || self.right_pane_anim.is_animating(now)
+            || self.context_gauge_anim.is_animating(now);
+        self.left_pane_anim.settle_if_done(now);
+        self.right_pane_anim.settle_if_done(now);
+        self.context_gauge_anim.settle_if_done(now);
+        if any_animating {
+            window.request_animation_frame();
+        }
+
         let tokens = self.state.resolved_theme_tokens();
         let vp = window.viewport_size();
-        let (left_w, right_w) = compute_pane_widths(
+        let left_visible = left_progress > 0.005;
+        let right_visible = right_progress > 0.005;
+        let (full_left_w, full_right_w) = compute_pane_widths_with_overrides(
             f32::from(vp.width),
-            self.state.left_pane_open,
-            self.state.right_pane_open,
+            left_visible,
+            right_visible,
+            self.left_pane_width_override,
+            self.right_pane_width_override,
         );
+        let rendered_left_w = (full_left_w * left_progress).round();
+        let rendered_right_w = (full_right_w * right_progress).round();
+        let is_resizing = self.resizing_pane.is_some();
+        let resizing_left = self.resizing_pane == Some(PaneResizeSide::Left);
+        let resizing_right = self.resizing_pane == Some(PaneResizeSide::Right);
 
         let text_system = window.text_system();
         let mono = text_system.resolve_font(&font(MONO_FONT));
@@ -1356,113 +1452,284 @@ impl Render for ZealGuiApp {
         div()
             .id("zeal-root")
             .relative()
-            .track_focus(&self.focus_handle)
+            .when(is_resizing, |el| el.cursor(CursorStyle::ResizeColumn))
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_move(cx.listener(|app, ev: &MouseMoveEvent, window, cx| {
+                let Some(side) = app.resizing_pane else {
+                    return;
+                };
+                if !ev.dragging() {
+                    app.resizing_pane = None;
+                    cx.notify();
+                    return;
+                }
+                let vp_w = f32::from(window.viewport_size().width);
+                let (cur_left, cur_right) = compute_pane_widths_with_overrides(
+                    vp_w,
+                    app.state.left_pane_open,
+                    app.state.right_pane_open,
+                    app.left_pane_width_override,
+                    app.right_pane_width_override,
+                );
+                let pointer_x = f32::from(ev.position.x);
+                match side {
+                    PaneResizeSide::Left => {
+                        app.left_pane_width_override =
+                            Some(clamp_dragged_left_width(pointer_x, vp_w, cur_right));
+                    }
+                    PaneResizeSide::Right => {
+                        app.right_pane_width_override =
+                            Some(clamp_dragged_right_width(pointer_x, vp_w, cur_left));
+                    }
+                }
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|app, _ev, _w, cx| {
+                    if app.resizing_pane.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|app, _ev, _w, cx| {
+                    if app.resizing_pane.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .flex()
             .flex_col()
             .size_full()
-            .bg(ThemeTokens::color(tokens.bg_canvas))
+            .bg(ThemeTokens::color(tokens.bg_surface))
             .text_color(ThemeTokens::color(tokens.text_primary))
-            .child(titlebar::render_titlebar(self, &tokens, cx))
-            .when_some(self.state.disconnected.clone(), |el, reason| {
-                let can_reconnect = !self.no_daemon;
-                el.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_3()
-                        .py_1p5()
-                        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                        .border_b_1()
-                        .border_color(ThemeTokens::color(tokens.danger))
-                        .text_xs()
-                        .child(
-                            div()
-                                .text_color(ThemeTokens::color(tokens.danger))
-                                .child(format!("Disconnected: {}", sanitize_single_line(&reason))),
-                        )
-                        .when(can_reconnect, |row| {
-                            row.child(
-                                div()
-                                    .id("reconnect-btn")
-                                    .cursor_pointer()
-                                    .px_2p5()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .bg(ThemeTokens::color(tokens.accent))
-                                    .text_color(ThemeTokens::color(tokens.bg_canvas))
-                                    .child("Reconnect")
-                                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                                        app.reconnect_daemon(cx);
-                                    })),
-                            )
-                        }),
-                )
-            })
-            .when_some(self.state.status_message.clone(), |el, msg| {
-                let is_rejection = msg.starts_with("Rejected:");
-                el.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_3()
-                        .py_1()
-                        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                        .border_b_1()
-                        .border_color(ThemeTokens::color(if is_rejection {
-                            tokens.danger
-                        } else {
-                            tokens.border_hairline
-                        }))
-                        .text_xs()
-                        .child(
-                            div()
-                                .text_color(ThemeTokens::color(if is_rejection {
-                                    tokens.danger
-                                } else {
-                                    tokens.text_secondary
-                                }))
-                                .truncate()
-                                .child(sanitize_single_line(&msg)),
-                        )
-                        .child(
-                            div()
-                                .id("dismiss-status")
-                                .cursor_pointer()
-                                .px_1p5()
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child("×")
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
-                                    app.state.status_message = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
+            .child(titlebar::render_titlebar(self, window, &tokens, cx))
             .child(
                 div()
+                    .id("zeal-body")
+                    .track_focus(&self.focus_handle)
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .flex()
-                    .flex_row()
-                    .when(self.state.left_pane_open && left_w > 0.0, |el| {
-                        el.child(left_pane::render_left_pane(self, left_w, &tokens, cx))
+                    .flex_col()
+                    .when_some(self.state.disconnected.clone(), |el, reason| {
+                        let can_reconnect = !self.no_daemon;
+                        el.child(
+                            div()
+                                .mx_2()
+                                .mb_1p5()
+                                .rounded_lg()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_3()
+                                .py_1p5()
+                                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                                .text_xs()
+                                .child(div().text_color(ThemeTokens::color(tokens.danger)).child(
+                                    format!("Disconnected: {}", sanitize_single_line(&reason)),
+                                ))
+                                .when(can_reconnect, |row| {
+                                    row.child(
+                                        div()
+                                            .id("reconnect-btn")
+                                            .cursor_pointer()
+                                            .px_2p5()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(ThemeTokens::color(tokens.accent))
+                                            .text_color(ThemeTokens::color(tokens.bg_canvas))
+                                            .child("Reconnect")
+                                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                                app.reconnect_daemon(cx);
+                                            })),
+                                    )
+                                }),
+                        )
+                    })
+                    .when_some(self.state.status_message.clone(), |el, msg| {
+                        let is_rejection = msg.starts_with("Rejected:");
+                        el.child(
+                            div()
+                                .mx_2()
+                                .mb_1p5()
+                                .rounded_lg()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_3()
+                                .py_1()
+                                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .text_color(ThemeTokens::color(if is_rejection {
+                                            tokens.danger
+                                        } else {
+                                            tokens.text_secondary
+                                        }))
+                                        .truncate()
+                                        .child(sanitize_single_line(&msg)),
+                                )
+                                .child(
+                                    div()
+                                        .id("dismiss-status")
+                                        .cursor_pointer()
+                                        .px_1p5()
+                                        .flex()
+                                        .items_center()
+                                        .child(lucide_icon(Icon::X, 13.0, tokens.text_muted))
+                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            app.state.status_message = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
                     })
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
                             .min_h_0()
+                            .w_full()
                             .flex()
-                            .flex_col()
-                            .child(body),
-                    )
-                    .when(self.state.right_pane_open && right_w > 0.0, |el| {
-                        el.child(right_pane::render_right_pane(self, right_w, &tokens, cx))
-                    }),
+                            .flex_row()
+                            .when(left_visible && rendered_left_w > 0.0, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(rendered_left_w))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .overflow_hidden()
+                                        .opacity(left_progress.clamp(0.0, 1.0))
+                                        .flex()
+                                        .justify_end()
+                                        .child(left_pane::render_left_pane(
+                                            self,
+                                            full_left_w,
+                                            &tokens,
+                                            cx,
+                                        )),
+                                )
+                            })
+                            .when(self.state.left_pane_open && left_progress >= 0.95, |el| {
+                                el.child(
+                                    div()
+                                        .id("left-pane-resize-handle")
+                                        .group("left-resize")
+                                        .cursor(CursorStyle::ResizeColumn)
+                                        .w(px(6.0))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
+                                                if ev.click_count >= 2 {
+                                                    app.left_pane_width_override = None;
+                                                    app.resizing_pane = None;
+                                                } else {
+                                                    app.resizing_pane = Some(PaneResizeSide::Left);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(2.0))
+                                                .h(px(36.0))
+                                                .rounded_full()
+                                                .bg(ThemeTokens::color(if resizing_left {
+                                                    tokens.accent
+                                                } else {
+                                                    tokens.bg_pill
+                                                }))
+                                                .opacity(if resizing_left { 1.0 } else { 0.0 })
+                                                .group_hover("left-resize", |s| s.opacity(1.0)),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .mb_1p5()
+                                    .when(!left_visible, |el| el.ml_1p5())
+                                    .when(!right_visible, |el| el.mr_1p5())
+                                    .rounded_xl()
+                                    .overflow_hidden()
+                                    .bg(ThemeTokens::color(tokens.bg_canvas))
+                                    .flex()
+                                    .flex_col()
+                                    .child(body),
+                            )
+                            .when(self.state.right_pane_open && right_progress >= 0.95, |el| {
+                                el.child(
+                                    div()
+                                        .id("right-pane-resize-handle")
+                                        .group("right-resize")
+                                        .cursor(CursorStyle::ResizeColumn)
+                                        .w(px(6.0))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
+                                                if ev.click_count >= 2 {
+                                                    app.right_pane_width_override = None;
+                                                    app.resizing_pane = None;
+                                                } else {
+                                                    app.resizing_pane = Some(PaneResizeSide::Right);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(2.0))
+                                                .h(px(36.0))
+                                                .rounded_full()
+                                                .bg(ThemeTokens::color(if resizing_right {
+                                                    tokens.accent
+                                                } else {
+                                                    tokens.bg_pill
+                                                }))
+                                                .opacity(if resizing_right { 1.0 } else { 0.0 })
+                                                .group_hover("right-resize", |s| s.opacity(1.0)),
+                                        ),
+                                )
+                            })
+                            .when(right_visible && rendered_right_w > 0.0, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(rendered_right_w))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .overflow_hidden()
+                                        .opacity(right_progress.clamp(0.0, 1.0))
+                                        .flex()
+                                        .justify_start()
+                                        .child(right_pane::render_right_pane(
+                                            self,
+                                            full_right_w,
+                                            &tokens,
+                                            cx,
+                                        )),
+                                )
+                            }),
+                    ),
+            )
+            .when_some(
+                left_pane::render_thread_menu_overlay(self, f32::from(vp.height), &tokens, cx),
+                |el, menu| el.child(menu),
             )
             .when(self.state.palette.is_open(), |el| {
                 el.child(palette_modal::render_palette_modal(self, &tokens, cx))

@@ -184,6 +184,8 @@ mod tests {
             external_session_id: None,
             rewind_seed_pending: false,
             handoff_seed_md: None,
+            pinned: false,
+            last_message_at: 0,
             created_at: 0,
         };
         let events: Vec<EventEnvelope> = (1..)

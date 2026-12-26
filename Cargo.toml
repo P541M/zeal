@@ -39,6 +39,7 @@ zeal-daemon = { path = "crates/zeal-daemon" }
 zeal-tui = { path = "crates/zeal-tui" }
 zeal-gui = { path = "crates/zeal-gui" }
 gpui = "0.2.2"
+lucide-static-svg = "1.96.0"
 eventsource-stream = "0.2"
 futures-util = "0.3"
 grep-regex = "0.1"

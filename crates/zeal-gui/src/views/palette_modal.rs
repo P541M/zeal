@@ -2,9 +2,13 @@
 //! and in-window confirmation dialog for destructive/mutating actions.
 
 use crate::actions::sanitize_single_line;
+use crate::anim::{ease_out_cubic, popup_duration};
 use crate::theme::ThemeTokens;
 use crate::views::ZealGuiApp;
-use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px, uniform_list};
+use gpui::{
+    Animation, AnimationExt, Context, IntoElement, ParentElement, Styled, div, prelude::*, px,
+    uniform_list,
+};
 
 pub(crate) fn render_palette_modal(
     app: &ZealGuiApp,
@@ -117,6 +121,8 @@ pub(crate) fn render_palette_modal(
         .into_any_element()
     };
 
+    let dur = popup_duration(app.state.appearance.reduced_motion);
+
     div()
         .id("palette-backdrop")
         .occlude()
@@ -138,7 +144,7 @@ pub(crate) fn render_palette_modal(
                 .w(px(520.0))
                 .max_w(px(520.0))
                 .p_3()
-                .rounded_xl()
+                .rounded_2xl()
                 .border_1()
                 .border_color(ThemeTokens::color(tokens.border_hairline))
                 .bg(ThemeTokens::color(tokens.bg_surface_elevated))
@@ -152,7 +158,7 @@ pub(crate) fn render_palette_modal(
                     div()
                         .px_2p5()
                         .py_2()
-                        .rounded_md()
+                        .rounded_lg()
                         .border_1()
                         .border_color(ThemeTokens::color(tokens.accent))
                         .bg(ThemeTokens::color(tokens.bg_surface))
@@ -164,7 +170,17 @@ pub(crate) fn render_palette_modal(
                         }))
                         .child(query_display),
                 )
-                .child(list_el),
+                .child(list_el)
+                .with_animation(
+                    "palette-dialog-enter",
+                    Animation::new(dur).with_easing(ease_out_cubic),
+                    |el, delta| el.opacity(delta).mt(px((1.0 - delta) * -10.0)),
+                ),
+        )
+        .with_animation(
+            "palette-backdrop-enter",
+            Animation::new(dur).with_easing(ease_out_cubic),
+            |el, delta| el.opacity(delta),
         )
 }
 
@@ -176,6 +192,8 @@ pub(crate) fn render_confirmation_modal(
     let pending = app.state.pending_confirmation.as_ref()?;
     let title = pending.title();
     let description = pending.description();
+
+    let dur = popup_duration(app.state.appearance.reduced_motion);
 
     Some(
         div()
@@ -194,7 +212,7 @@ pub(crate) fn render_confirmation_modal(
                     .id("confirm-dialog")
                     .w(px(420.0))
                     .p_4()
-                    .rounded_xl()
+                    .rounded_2xl()
                     .border_1()
                     .border_color(ThemeTokens::color(tokens.warning))
                     .bg(ThemeTokens::color(tokens.bg_surface_elevated))
@@ -250,7 +268,17 @@ pub(crate) fn render_confirmation_modal(
                                         app.confirm_pending_action(cx);
                                     })),
                             ),
+                    )
+                    .with_animation(
+                        "confirm-dialog-enter",
+                        Animation::new(dur).with_easing(ease_out_cubic),
+                        |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 10.0)),
                     ),
+            )
+            .with_animation(
+                "confirm-backdrop-enter",
+                Animation::new(dur).with_easing(ease_out_cubic),
+                |el, delta| el.opacity(delta),
             ),
     )
 }

@@ -5,6 +5,7 @@ use crate::actions::{
     InputFocus, KeyTarget, PendingConfirmation, sanitize_single_line, sanitize_untrusted_text,
     term_color_packed,
 };
+use crate::icons::{Icon, lucide_icon};
 use crate::right_pane::{DiffRow, FileRow, MAX_LISTED_ENTRIES, RightPaneTab};
 use crate::terminal_model::TerminalCell;
 use crate::theme::ThemeTokens;
@@ -43,9 +44,7 @@ pub(crate) fn render_right_pane(
         .items_center()
         .gap_1()
         .px_2()
-        .py_1p5()
-        .border_b_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .py_2()
         .bg(ThemeTokens::color(tokens.bg_surface));
 
     for (idx, &(tab, label)) in TABS.iter().enumerate() {
@@ -56,7 +55,7 @@ pub(crate) fn render_right_pane(
                 .cursor_pointer()
                 .px_2()
                 .py_1()
-                .rounded_md()
+                .rounded_lg()
                 .text_xs()
                 .bg(ThemeTokens::color(if is_active {
                     tokens.accent_soft
@@ -90,15 +89,17 @@ pub(crate) fn render_right_pane(
         .h_full()
         .flex()
         .flex_col()
-        .border_l_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
         .bg(ThemeTokens::color(tokens.bg_surface))
         .child(tab_bar)
         .child(
             div()
                 .flex_1()
                 .min_h_0()
-                .w_full()
+                .mx_1p5()
+                .mb_1p5()
+                .rounded_xl()
+                .overflow_hidden()
+                .bg(ThemeTokens::color(tokens.bg_canvas))
                 .flex()
                 .flex_col()
                 .child(body),
@@ -228,8 +229,7 @@ fn render_side_chat_tab(
         .child(
             div()
                 .p_2()
-                .border_t_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .pt_3()
                 .flex()
                 .flex_col()
                 .gap_1p5()
@@ -442,8 +442,7 @@ fn render_diffs_tab(
                 .items_center()
                 .gap_1()
                 .p_2()
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .pb_2p5()
                 .child(
                     action_pill(
                         "diff-refresh",
@@ -597,7 +596,12 @@ fn render_files_tab(
                         let entry = &entries[idx];
                         let path = entry.path.clone();
                         let is_dir = entry.is_dir;
-                        let icon = if is_dir { "▸" } else { "·" };
+                        let icon = if is_dir { Icon::Folder } else { Icon::File };
+                        let icon_color = if is_dir {
+                            tokens_copy.accent
+                        } else {
+                            tokens_copy.text_muted
+                        };
                         let display = sanitize_single_line(&entry.path);
                         div()
                             .id(("file-entry", idx))
@@ -607,7 +611,7 @@ fn render_files_tab(
                             .px_2()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .hover(|s| s.bg(ThemeTokens::color(tokens_copy.bg_surface_elevated)))
                             .text_xs()
                             .text_color(ThemeTokens::color(if is_dir {
@@ -615,8 +619,8 @@ fn render_files_tab(
                             } else {
                                 tokens_copy.text_primary
                             }))
-                            .truncate()
-                            .child(format!("{icon} {display}"))
+                            .child(lucide_icon(icon, 13.0, icon_color))
+                            .child(div().min_w_0().truncate().child(display))
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
                                 if let Some(sid) = app.state.active_session_id.clone() {
                                     if is_dir {
@@ -744,8 +748,7 @@ fn render_files_tab(
             .min_h_0()
             .flex()
             .flex_col()
-            .border_t_1()
-            .border_color(ThemeTokens::color(tokens.border_hairline))
+            .pt_2()
             .child(
                 div()
                     .flex()
@@ -856,9 +859,7 @@ fn render_files_tab(
                 .justify_between()
                 .gap_1()
                 .px_2()
-                .py_1p5()
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .py_2()
                 .child(
                     div()
                         .flex()
@@ -1058,9 +1059,7 @@ fn render_checkpoints_tab(
                 .items_center()
                 .justify_between()
                 .px_2()
-                .py_1p5()
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .py_2()
                 .child(
                     div()
                         .text_xs()
@@ -1191,9 +1190,7 @@ fn render_terminal_tab(
                 .justify_between()
                 .gap_1()
                 .px_2()
-                .py_1()
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .py_1p5()
                 .child(
                     div()
                         .text_xs()
@@ -1261,10 +1258,9 @@ fn render_terminal_tab(
                     .items_center()
                     .justify_between()
                     .px_2()
-                    .py_1()
+                    .py_1p5()
+                    .mb_1()
                     .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                    .border_b_1()
-                    .border_color(ThemeTokens::color(tokens.warning))
                     .child(
                         div()
                             .text_xs()

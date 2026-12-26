@@ -2783,6 +2783,8 @@ mod tests {
                         active_backend: zeal_protocol::BackendKind::Claude,
                         model: Some("sonnet".to_string()),
                         acp_agent: None,
+                        pinned: false,
+                        last_message_at: 1,
                         created_at: 1,
                     },
                     zeal_protocol::SessionSummary {
@@ -2793,6 +2795,8 @@ mod tests {
                         active_backend: zeal_protocol::BackendKind::Echo,
                         model: None,
                         acp_agent: None,
+                        pinned: false,
+                        last_message_at: 2,
                         created_at: 2,
                     },
                 ],

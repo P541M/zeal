@@ -1,6 +1,7 @@
 //! Centered ~720px streaming chat canvas with styled Markdown, auto-folding
 //! tool activity groups, inline permission queue, and Workspace Trust banner.
 
+use crate::icons::{Icon, lucide_icon};
 use crate::markdown::{InlineSpan, MarkdownBlock, parse_streaming_markdown};
 use crate::state::{ChatBlock, ToolActivityGroup, WorkspaceTrustBanner};
 use crate::theme::ThemeTokens;
@@ -72,27 +73,23 @@ pub(crate) fn render_chat_canvas(
                 .into_any_element(),
             ChatBlock::HandoffDivider { from, to, reason } => div()
                 .flex()
-                .items_center()
+                .justify_center()
                 .gap_2()
-                .py_1()
+                .py_2()
                 .text_xs()
                 .text_color(ThemeTokens::color(tokens.text_muted))
                 .child(
                     div()
-                        .flex_1()
-                        .h(px(1.0))
-                        .bg(ThemeTokens::color(tokens.border_hairline)),
-                )
-                .child(format!(
-                    "Handoff: {} → {} ({reason})",
-                    from.as_str(),
-                    to.as_str()
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .h(px(1.0))
-                        .bg(ThemeTokens::color(tokens.border_hairline)),
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_2p5()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(ThemeTokens::color(tokens.bg_pill))
+                        .child(format!("Handoff: {}", from.as_str()))
+                        .child(lucide_icon(Icon::ArrowRight, 12.0, tokens.text_muted))
+                        .child(format!("{} ({reason})", to.as_str())),
                 )
                 .into_any_element(),
         });
@@ -263,12 +260,7 @@ fn render_markdown_block(
             .text_color(ThemeTokens::color(tokens.text_secondary))
             .child(styled_inline_text(spans, tokens))
             .into_any_element(),
-        MarkdownBlock::HorizontalRule => div()
-            .w_full()
-            .h(px(1.0))
-            .my_1()
-            .bg(ThemeTokens::color(tokens.border_hairline))
-            .into_any_element(),
+        MarkdownBlock::HorizontalRule => div().w_full().h(px(12.0)).into_any_element(),
         MarkdownBlock::CodeBlock { lang, code, closed } => div()
             .flex()
             .flex_col()
@@ -280,9 +272,8 @@ fn render_markdown_block(
             .child(
                 div()
                     .px_3()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(ThemeTokens::color(tokens.border_hairline))
+                    .pt_1p5()
+                    .pb_1()
                     .text_xs()
                     .text_color(ThemeTokens::color(tokens.text_muted))
                     .child(match (lang.as_deref(), *closed) {
@@ -368,7 +359,11 @@ fn render_tool_group(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let chevron = if group.expanded { "▾" } else { "▸" };
+    let chevron_icon = if group.expanded {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
     let header_color = if group.has_error() {
         tokens.danger
     } else {
@@ -397,19 +392,12 @@ fn render_tool_group(
                     app.state.toggle_tool_group(block_idx);
                     cx.notify();
                 }))
-                .child(chevron)
+                .child(lucide_icon(chevron_icon, 13.0, header_color))
                 .child(group.summary_label()),
         );
 
     if group.expanded {
-        let mut rows = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px_3()
-            .pb_2()
-            .border_t_1()
-            .border_color(ThemeTokens::color(tokens.border_hairline));
+        let mut rows = div().flex().flex_col().gap_1().px_3().pt_1().pb_2();
         for item in &group.items {
             let output_preview = if item.output.trim().is_empty() {
                 None

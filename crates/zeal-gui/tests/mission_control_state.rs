@@ -419,6 +419,8 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
             model: None,
             acp_agent: None,
             autonomy_mode: AutonomyMode::Supervised,
+            pinned: false,
+            last_message_at: 100,
             created_at: 100,
         },
         SessionSummary {
@@ -429,6 +431,8 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
             model: None,
             acp_agent: None,
             autonomy_mode: AutonomyMode::Plan,
+            pinned: false,
+            last_message_at: 200,
             created_at: 200,
         },
     ];
@@ -1272,6 +1276,8 @@ fn left_pane_puts_running_work_first_and_filters_threads() {
         model: None,
         acp_agent: None,
         autonomy_mode: AutonomyMode::Supervised,
+        pinned: false,
+        last_message_at: 1,
         created_at: 1,
     };
     let sessions = [

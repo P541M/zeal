@@ -4,6 +4,8 @@
 //! Data & Storage cleanup, and comment-preserving raw `config.toml` editor.
 
 use crate::actions::{PendingConfirmation, sanitize_single_line, sanitize_untrusted_text};
+use crate::anim::{ease_out_cubic, popup_duration};
+use crate::icons::{Icon, lucide_icon};
 use crate::settings_model::{
     PROFILE_RANGES, SettingsFocus, SettingsSection, api_key_source_label, can_edit_skill,
     editor_lines, export_usage_csv, export_usage_json, format_bytes, format_compact_number,
@@ -13,7 +15,8 @@ use crate::shortcuts::ShortcutAction;
 use crate::theme::{SurfaceStyle, ThemePreference, ThemeTokens, UiDensity, parse_hex_rgb};
 use crate::views::{MONO_FONT, ZealGuiApp, profile};
 use gpui::{
-    ClipboardItem, Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px,
+    Animation, AnimationExt, ClipboardItem, Context, FontWeight, IntoElement, ParentElement,
+    Styled, div, prelude::*, px,
 };
 use zeal_protocol::{
     ApiKeySource, AutonomyMode, ClientCommand, ExtensionScope, LlmProviderKind, McpServerState,
@@ -43,8 +46,6 @@ pub(crate) fn render_settings_overlay(
         .w(px(192.0))
         .h_full()
         .overflow_y_scroll()
-        .border_r_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
         .bg(ThemeTokens::color(tokens.bg_surface))
         .p_2()
         .flex()
@@ -59,7 +60,7 @@ pub(crate) fn render_settings_overlay(
                 .cursor_pointer()
                 .px_2p5()
                 .py(px(if compact { 4.0 } else { 6.0 }))
-                .rounded_md()
+                .rounded_lg()
                 .text_xs()
                 .bg(ThemeTokens::color(if selected {
                     tokens.accent_soft
@@ -125,6 +126,8 @@ pub(crate) fn render_settings_overlay(
         || settings.saving_api_key
         || settings.cleaning_worktrees;
 
+    let dur = popup_duration(app.state.appearance.reduced_motion);
+
     div()
         .id("settings-backdrop")
         .occlude()
@@ -147,10 +150,10 @@ pub(crate) fn render_settings_overlay(
                 .max_w(px(980.0))
                 .h_full()
                 .max_h(px(680.0))
-                .rounded_xl()
+                .rounded_2xl()
                 .border_1()
                 .border_color(ThemeTokens::color(tokens.border_hairline))
-                .bg(ThemeTokens::color(tokens.bg_canvas))
+                .bg(ThemeTokens::color(tokens.bg_surface))
                 .overflow_hidden()
                 .flex()
                 .flex_col()
@@ -164,9 +167,7 @@ pub(crate) fn render_settings_overlay(
                         .items_center()
                         .justify_between()
                         .px_4()
-                        .py_2p5()
-                        .border_b_1()
-                        .border_color(ThemeTokens::color(tokens.border_hairline))
+                        .py_3()
                         .bg(ThemeTokens::color(tokens.bg_surface))
                         .child(
                             div()
@@ -259,11 +260,12 @@ pub(crate) fn render_settings_overlay(
                     let keys = sanitize_single_line(&settings.restart_required.join(", "));
                     el.child(
                         div()
-                            .px_4()
+                            .mx_3()
+                            .mb_1p5()
+                            .rounded_lg()
+                            .px_3()
                             .py_1p5()
                             .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.warning))
                             .text_xs()
                             .text_color(ThemeTokens::color(tokens.warning))
                             .child(format!("Takes effect after restarting Zeal: {keys}")),
@@ -272,11 +274,12 @@ pub(crate) fn render_settings_overlay(
                 .when_some(settings.config_problem.as_deref(), |el, problem| {
                     el.child(
                         div()
-                            .px_4()
+                            .mx_3()
+                            .mb_1p5()
+                            .rounded_lg()
+                            .px_3()
                             .py_1p5()
                             .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.danger))
                             .text_xs()
                             .text_color(ThemeTokens::color(tokens.danger))
                             .child(format!("config.toml: {}", sanitize_single_line(problem))),
@@ -287,18 +290,15 @@ pub(crate) fn render_settings_overlay(
                     let is_err = settings.feedback_is_error;
                     el.child(
                         div()
+                            .mx_3()
+                            .mb_1p5()
+                            .rounded_lg()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .px_4()
+                            .px_3()
                             .py_1p5()
                             .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(if is_err {
-                                tokens.danger
-                            } else {
-                                tokens.border_hairline
-                            }))
                             .text_xs()
                             .child(
                                 div()
@@ -316,8 +316,9 @@ pub(crate) fn render_settings_overlay(
                                     .id("dismiss-settings-feedback")
                                     .cursor_pointer()
                                     .px_1p5()
-                                    .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child("×")
+                                    .flex()
+                                    .items_center()
+                                    .child(lucide_icon(Icon::X, 13.0, tokens.text_muted))
                                     .on_click(cx.listener(|app, _ev, _w, cx| {
                                         app.state.settings.feedback_message = None;
                                         app.state.settings.feedback_is_error = false;
@@ -341,11 +342,25 @@ pub(crate) fn render_settings_overlay(
                                 .flex_1()
                                 .min_w_0()
                                 .min_h_0()
+                                .mr_2()
+                                .mb_2()
+                                .rounded_xl()
+                                .bg(ThemeTokens::color(tokens.bg_canvas))
                                 .overflow_y_scroll()
                                 .p_4()
                                 .child(body_content),
                         ),
+                )
+                .with_animation(
+                    "settings-modal-enter",
+                    Animation::new(dur).with_easing(ease_out_cubic),
+                    |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 12.0)),
                 ),
+        )
+        .with_animation(
+            "settings-backdrop-enter",
+            Animation::new(dur).with_easing(ease_out_cubic),
+            |el, delta| el.opacity(delta),
         )
 }
 
@@ -373,13 +388,31 @@ fn section_heading(title: &str, subtitle: &str, tokens: &ThemeTokens) -> impl In
 fn setting_card(tokens: &ThemeTokens) -> gpui::Div {
     div()
         .p_3()
-        .rounded_lg()
+        .rounded_xl()
         .border_1()
         .border_color(ThemeTokens::color(tokens.border_hairline))
         .bg(ThemeTokens::color(tokens.bg_surface))
         .flex()
         .flex_col()
         .gap_2()
+}
+
+fn icon_pill(
+    id: (&'static str, usize),
+    icon: Icon,
+    tokens: &ThemeTokens,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px_2()
+        .py_1()
+        .rounded_lg()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(ThemeTokens::color(tokens.bg_pill))
+        .child(lucide_icon(icon, 13.0, tokens.text_secondary))
 }
 
 fn option_pill(
@@ -393,7 +426,7 @@ fn option_pill(
         .cursor_pointer()
         .px_2p5()
         .py_1()
-        .rounded_md()
+        .rounded_lg()
         .text_xs()
         .bg(ThemeTokens::color(if active {
             tokens.accent
@@ -527,7 +560,7 @@ fn render_general_section(
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .child(option_pill(("cp-mb", 0), "−", false, tokens).on_click(
+                                .child(icon_pill(("cp-mb", 0), Icon::Minus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(cp_mb, -1, 1..=u64::MAX) else {
                                             return;
@@ -540,7 +573,7 @@ fn render_general_section(
                                         );
                                     }),
                                 ))
-                                .child(option_pill(("cp-mb", 1), "+", false, tokens).on_click(
+                                .child(icon_pill(("cp-mb", 1), Icon::Plus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(cp_mb, 1, 0..=100) else {
                                             return;
@@ -738,7 +771,7 @@ fn render_appearance_section(
                             div()
                                 .flex()
                                 .gap_1()
-                                .child(option_pill(("ui-fs", 0), "−", false, tokens).on_click(
+                                .child(icon_pill(("ui-fs", 0), Icon::Minus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(ui_sz, -1, 8..=u64::MAX) else {
                                             return;
@@ -751,7 +784,7 @@ fn render_appearance_section(
                                         );
                                     }),
                                 ))
-                                .child(option_pill(("ui-fs", 1), "+", false, tokens).on_click(
+                                .child(icon_pill(("ui-fs", 1), Icon::Plus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(ui_sz, 1, 0..=32) else {
                                             return;
@@ -781,7 +814,7 @@ fn render_appearance_section(
                             div()
                                 .flex()
                                 .gap_1()
-                                .child(option_pill(("mono-fs", 0), "−", false, tokens).on_click(
+                                .child(icon_pill(("mono-fs", 0), Icon::Minus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(mono_sz, -1, 8..=u64::MAX)
                                         else {
@@ -795,7 +828,7 @@ fn render_appearance_section(
                                         );
                                     }),
                                 ))
-                                .child(option_pill(("mono-fs", 1), "+", false, tokens).on_click(
+                                .child(icon_pill(("mono-fs", 1), Icon::Plus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(mono_sz, 1, 0..=32) else {
                                             return;
@@ -1278,7 +1311,7 @@ fn render_models_section(
                             div()
                                 .flex()
                                 .gap_1()
-                                .child(option_pill(("llm-steps", 0), "−", false, tokens).on_click(
+                                .child(icon_pill(("llm-steps", 0), Icon::Minus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(max_steps, -5, 5..=u64::MAX)
                                         else {
@@ -1292,7 +1325,7 @@ fn render_models_section(
                                         );
                                     }),
                                 ))
-                                .child(option_pill(("llm-steps", 1), "+", false, tokens).on_click(
+                                .child(icon_pill(("llm-steps", 1), Icon::Plus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(max_steps, 5, 0..=100) else {
                                             return;
@@ -1422,7 +1455,7 @@ fn render_agents_section(
                             div()
                                 .flex()
                                 .gap_1()
-                                .child(option_pill(("q-conc", 0), "−", false, tokens).on_click(
+                                .child(icon_pill(("q-conc", 0), Icon::Minus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(max_conc, -1, 1..=u64::MAX) else { return; };
                                         app.set_config_value(
@@ -1433,7 +1466,7 @@ fn render_agents_section(
                                         );
                                     }),
                                 ))
-                                .child(option_pill(("q-conc", 1), "+", false, tokens).on_click(
+                                .child(icon_pill(("q-conc", 1), Icon::Plus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(max_conc, 1, 0..=8) else { return; };
                                         app.set_config_value(
@@ -1461,7 +1494,7 @@ fn render_agents_section(
                             div()
                                 .flex()
                                 .gap_1()
-                                .child(option_pill(("q-per", 0), "−", false, tokens).on_click(
+                                .child(icon_pill(("q-per", 0), Icon::Minus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(max_per, -1, 1..=u64::MAX) else { return; };
                                         app.set_config_value(
@@ -1472,7 +1505,7 @@ fn render_agents_section(
                                         );
                                     }),
                                 ))
-                                .child(option_pill(("q-per", 1), "+", false, tokens).on_click(
+                                .child(icon_pill(("q-per", 1), Icon::Plus, tokens).on_click(
                                     cx.listener(move |app, _ev, _w, cx| {
                                         let Some(next) = step_value(max_per, 1, 0..=4) else { return; };
                                         app.set_config_value(
@@ -3306,9 +3339,7 @@ fn render_data_storage_section(
                 .flex()
                 .flex_col()
                 .gap_1()
-                .pt_2()
-                .border_t_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .pt_3()
                 .child(
                     div()
                         .text_xs()

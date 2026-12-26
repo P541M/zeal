@@ -817,6 +817,14 @@ pub struct LeftPaneState {
     pub providers: Vec<ProviderHealthEntry>,
     /// Shows only threads whose title or workspace contains this text.
     pub thread_filter: String,
+    /// Session whose 3-dots overflow menu is currently open.
+    pub thread_menu_session_id: Option<String>,
+    /// Window-space `(x, y)` position where the 3-dots trigger was clicked.
+    pub thread_menu_anchor: Option<(i32, i32)>,
+    /// Session currently being renamed inline in the left pane.
+    pub renaming_session_id: Option<String>,
+    /// Editable draft title while `renaming_session_id` is active.
+    pub rename_draft: String,
 }
 
 impl LeftPaneState {
@@ -893,12 +901,102 @@ impl LeftPaneState {
         groups
     }
 
+    /// Closes the thread 3-dots popup menu.
+    pub fn close_thread_menu(&mut self) {
+        self.thread_menu_session_id = None;
+        self.thread_menu_anchor = None;
+    }
+
+    /// Starts inline renaming for `session_id`, pre-filling `current_title`.
+    pub fn start_rename(&mut self, session_id: String, current_title: &str) {
+        self.close_thread_menu();
+        self.renaming_session_id = Some(session_id);
+        self.rename_draft = current_title.to_string();
+    }
+
+    /// Cancels any active inline thread rename.
+    pub fn cancel_rename(&mut self) {
+        self.renaming_session_id = None;
+        self.rename_draft.clear();
+    }
+
+    /// Returns pinned sessions matching `thread_filter`, ordered most-recent first.
+    #[must_use]
+    pub fn pinned_sessions<'a>(&self, sessions: &'a [SessionSummary]) -> Vec<&'a SessionSummary> {
+        let filter = self.thread_filter.trim().to_lowercase();
+        let mut pinned: Vec<&'a SessionSummary> = sessions
+            .iter()
+            .filter(|s| {
+                s.pinned
+                    && (s.title.to_lowercase().contains(&filter)
+                        || s.workspace_root.to_lowercase().contains(&filter))
+            })
+            .collect();
+        pinned.sort_by_key(|s| std::cmp::Reverse(session_activity_ts(s)));
+        pinned
+    }
+
+    /// Groups unpinned sessions matching `thread_filter` by workspace, ordered
+    /// most-recent first within each workspace.
+    #[must_use]
+    pub fn unpinned_sessions_by_workspace<'a>(
+        &self,
+        sessions: &'a [SessionSummary],
+    ) -> Vec<(String, Vec<&'a SessionSummary>)> {
+        let mut groups: Vec<(String, Vec<&'a SessionSummary>)> = Vec::new();
+        let mut index_by_key: HashMap<String, usize> = HashMap::new();
+        let filter = self.thread_filter.trim().to_lowercase();
+        for session in sessions.iter().filter(|session| {
+            !session.pinned
+                && (session.title.to_lowercase().contains(&filter)
+                    || session.workspace_root.to_lowercase().contains(&filter))
+        }) {
+            let key = normalize_workspace_key(&session.workspace_root);
+            if let Some(&idx) = index_by_key.get(&key) {
+                groups[idx].1.push(session);
+            } else {
+                let idx = groups.len();
+                index_by_key.insert(key, idx);
+                groups.push((session.workspace_root.clone(), vec![session]));
+            }
+        }
+        for (_, items) in &mut groups {
+            items.sort_by_key(|s| std::cmp::Reverse(session_activity_ts(s)));
+        }
+        groups
+    }
+
     /// Builds a `CancelTask` command for `task_id`.
     #[must_use]
     pub fn build_cancel_task_command(task_id: &str) -> ClientCommand {
         ClientCommand::CancelTask {
             task_id: task_id.to_string(),
         }
+    }
+}
+
+/// Effective last-activity unix timestamp for a session summary.
+#[must_use]
+pub const fn session_activity_ts(session: &SessionSummary) -> i64 {
+    if session.last_message_at > 0 {
+        session.last_message_at
+    } else {
+        session.created_at
+    }
+}
+
+/// Formats elapsed time since `timestamp` relative to `now_unix` (`now`, `5m`, `1h`, `2d`).
+#[must_use]
+pub fn format_relative_time(timestamp: i64, now_unix: i64) -> String {
+    let elapsed = now_unix.saturating_sub(timestamp).max(0);
+    if elapsed < 60 {
+        "now".to_string()
+    } else if elapsed < 3600 {
+        format!("{}m", elapsed / 60)
+    } else if elapsed < 86_400 {
+        format!("{}h", elapsed / 3600)
+    } else {
+        format!("{}d", elapsed / 86_400)
     }
 }
 
@@ -1085,5 +1183,61 @@ pub fn build_terminal_input_command(session_id: String, data: String) -> ClientC
     ClientCommand::RunTerminalInput {
         session_id,
         data: data.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeal_protocol::{AutonomyMode, BackendKind};
+
+    #[test]
+    fn relative_time_formats_minutes_hours_and_days() {
+        let now = 1_700_100_000;
+        assert_eq!(format_relative_time(now, now), "now");
+        assert_eq!(format_relative_time(now - 45, now), "now");
+        assert_eq!(format_relative_time(now - 300, now), "5m");
+        assert_eq!(format_relative_time(now - 3600, now), "1h");
+        assert_eq!(format_relative_time(now - 5 * 3600, now), "5h");
+        assert_eq!(format_relative_time(now - 86_400, now), "1d");
+        assert_eq!(format_relative_time(now - 4 * 86_400, now), "4d");
+    }
+
+    #[test]
+    fn pinned_and_unpinned_sessions_partition_and_sort_newest_first() {
+        let mk = |id: &str, pinned: bool, ts: i64| SessionSummary {
+            session_id: id.to_string(),
+            title: format!("Thread {id}"),
+            workspace_root: "C:\\repo".to_string(),
+            autonomy_mode: AutonomyMode::Supervised,
+            active_backend: BackendKind::Claude,
+            model: None,
+            acp_agent: None,
+            pinned,
+            last_message_at: ts,
+            created_at: 10,
+        };
+        let sessions = [
+            mk("old-unpinned", false, 100),
+            mk("pin-old", true, 200),
+            mk("new-unpinned", false, 400),
+            mk("pin-new", true, 500),
+        ];
+        let pane = LeftPaneState::default();
+        let pinned_ids: Vec<&str> = pane
+            .pinned_sessions(&sessions)
+            .into_iter()
+            .map(|s| s.session_id.as_str())
+            .collect();
+        assert_eq!(pinned_ids, ["pin-new", "pin-old"]);
+
+        let unpinned = pane.unpinned_sessions_by_workspace(&sessions);
+        assert_eq!(unpinned.len(), 1);
+        let unpinned_ids: Vec<&str> = unpinned[0]
+            .1
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect();
+        assert_eq!(unpinned_ids, ["new-unpinned", "old-unpinned"]);
     }
 }

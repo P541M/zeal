@@ -18,8 +18,10 @@ pub const LEAVE_TERMINAL_KEY: &str = "f6";
 const MIN_CENTER_WIDTH: f32 = 360.0;
 const MIN_LEFT_WIDTH: f32 = 180.0;
 const DEFAULT_LEFT_WIDTH: f32 = 232.0;
+const MAX_LEFT_WIDTH: f32 = 380.0;
 const MIN_RIGHT_WIDTH: f32 = 240.0;
-const MAX_RIGHT_WIDTH: f32 = 440.0;
+const DEFAULT_MAX_RIGHT_WIDTH: f32 = 440.0;
+const MAX_RIGHT_WIDTH: f32 = 640.0;
 
 /// Which input target currently owns keyboard events.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -30,6 +32,7 @@ pub enum InputFocus {
     Terminal,
     Search,
     ThreadFilter,
+    ThreadRename,
 }
 
 /// Where the next key goes. An open modal takes keys from every other target.
@@ -42,6 +45,7 @@ pub enum KeyTarget {
     Search,
     SideChat,
     ThreadFilter,
+    ThreadRename,
     Composer,
 }
 
@@ -395,9 +399,32 @@ pub fn wrap_columns(line: &str, cols: usize) -> Vec<String> {
 /// canvas always keeps a usable minimum width even at 900 px window width.
 #[must_use]
 pub fn compute_pane_widths(window_width: f32, left_open: bool, right_open: bool) -> (f32, f32) {
-    let mut left = if left_open { DEFAULT_LEFT_WIDTH } else { 0.0 };
+    compute_pane_widths_with_overrides(window_width, left_open, right_open, None, None)
+}
+
+/// Computes `(left_width, right_width)` honoring optional user-dragged width
+/// overrides while preserving each pane's min/max bounds and the minimum
+/// center canvas width.
+#[must_use]
+pub fn compute_pane_widths_with_overrides(
+    window_width: f32,
+    left_open: bool,
+    right_open: bool,
+    left_override: Option<f32>,
+    right_override: Option<f32>,
+) -> (f32, f32) {
+    let mut left = if left_open {
+        left_override
+            .unwrap_or(DEFAULT_LEFT_WIDTH)
+            .clamp(MIN_LEFT_WIDTH, MAX_LEFT_WIDTH)
+    } else {
+        0.0
+    };
     let mut right = if right_open {
-        (window_width * 0.34).clamp(MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH)
+        let desired = right_override.unwrap_or_else(|| {
+            (window_width * 0.34).clamp(MIN_RIGHT_WIDTH, DEFAULT_MAX_RIGHT_WIDTH)
+        });
+        desired.clamp(MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH)
     } else {
         0.0
     };
@@ -414,12 +441,31 @@ pub fn compute_pane_widths(window_width: f32, left_open: bool, right_open: bool)
                 left = available_for_panes - right;
             }
         } else if left_open {
-            left = available_for_panes.min(DEFAULT_LEFT_WIDTH);
+            left = available_for_panes.min(left);
         } else if right_open {
-            right = available_for_panes.min(MAX_RIGHT_WIDTH);
+            right = available_for_panes.min(right);
         }
     }
     (left.floor(), right.floor())
+}
+
+/// Clamps a dragged left-pane width given the pointer's X coordinate, window
+/// width, and current right-pane width so the center canvas stays usable.
+#[must_use]
+pub fn clamp_dragged_left_width(pointer_x: f32, window_width: f32, right_width: f32) -> f32 {
+    let max_for_window = (window_width - MIN_CENTER_WIDTH - right_width).max(MIN_LEFT_WIDTH);
+    let upper = MAX_LEFT_WIDTH.min(max_for_window).max(MIN_LEFT_WIDTH);
+    pointer_x.clamp(MIN_LEFT_WIDTH, upper).floor()
+}
+
+/// Clamps a dragged right-pane width given the pointer's X coordinate, window
+/// width, and current left-pane width so the center canvas stays usable.
+#[must_use]
+pub fn clamp_dragged_right_width(pointer_x: f32, window_width: f32, left_width: f32) -> f32 {
+    let desired = window_width - pointer_x;
+    let max_for_window = (window_width - MIN_CENTER_WIDTH - left_width).max(MIN_RIGHT_WIDTH);
+    let upper = MAX_RIGHT_WIDTH.min(max_for_window).max(MIN_RIGHT_WIDTH);
+    desired.clamp(MIN_RIGHT_WIDTH, upper).floor()
 }
 
 /// Computes terminal `(rows, cols)` from the available pane pixel dimensions
@@ -808,5 +854,34 @@ mod tests {
         assert_eq!(wrap_columns("ab漢c", 4), ["ab漢", "c"]);
         assert_eq!(wrap_columns("", 4), [""]);
         assert_eq!(wrap_columns("漢", 0), ["漢"]);
+    }
+
+    #[test]
+    fn dragged_pane_widths_respect_min_max_and_center_canvas() {
+        assert_eq!(
+            clamp_dragged_left_width(50.0, 1400.0, 320.0),
+            MIN_LEFT_WIDTH
+        );
+        assert_eq!(
+            clamp_dragged_left_width(600.0, 1400.0, 320.0),
+            MAX_LEFT_WIDTH
+        );
+        // Narrow window caps left pane so center retains MIN_CENTER_WIDTH.
+        assert_eq!(clamp_dragged_left_width(350.0, 900.0, 300.0), 240.0);
+
+        assert_eq!(
+            clamp_dragged_right_width(1350.0, 1400.0, 232.0),
+            MIN_RIGHT_WIDTH
+        );
+        assert_eq!(
+            clamp_dragged_right_width(500.0, 1400.0, 232.0),
+            MAX_RIGHT_WIDTH
+        );
+        assert_eq!(clamp_dragged_right_width(200.0, 900.0, 232.0), 308.0);
+
+        let (left, right) =
+            compute_pane_widths_with_overrides(1400.0, true, true, Some(310.0), Some(520.0));
+        assert_eq!(left, 310.0);
+        assert_eq!(right, 520.0);
     }
 }

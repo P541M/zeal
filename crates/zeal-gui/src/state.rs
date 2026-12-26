@@ -351,6 +351,7 @@ pub struct GuiState {
     pub mention_selected: usize,
     pub mention_query_in_flight: Option<String>,
     pub slash_open: bool,
+    pub autonomy_menu_open: bool,
     pub search_open: bool,
     pub search_query: String,
     pub search_results: Vec<SessionSearchMatch>,
@@ -410,6 +411,7 @@ impl GuiState {
             mention_selected: 0,
             mention_query_in_flight: None,
             slash_open: false,
+            autonomy_menu_open: false,
             search_open: false,
             search_query: String::new(),
             search_results: Vec::new(),
@@ -466,6 +468,7 @@ impl GuiState {
         self.mention_selected = 0;
         self.mention_query_in_flight = None;
         self.slash_open = false;
+        self.autonomy_menu_open = false;
         self.search_open = false;
         self.right_pane.reset_session_views();
         self.settings.reset_for_session(false);
@@ -519,6 +522,9 @@ impl GuiState {
     pub fn focus_composer(&mut self) {
         self.input_focus = InputFocus::Composer;
         self.search_open = false;
+        self.autonomy_menu_open = false;
+        self.left_pane.close_thread_menu();
+        self.left_pane.cancel_rename();
     }
 
     /// Opens or closes the thread search, which takes the keys while it is open.
@@ -527,6 +533,7 @@ impl GuiState {
             self.focus_composer();
         } else {
             self.search_open = true;
+            self.autonomy_menu_open = false;
             self.input_focus = InputFocus::Search;
         }
     }
@@ -549,6 +556,11 @@ impl GuiState {
             InputFocus::SideChatInput if shows(RightPaneTab::SideChat) => KeyTarget::SideChat,
             InputFocus::Search if self.search_open => KeyTarget::Search,
             InputFocus::ThreadFilter if self.left_pane_open => KeyTarget::ThreadFilter,
+            InputFocus::ThreadRename
+                if self.left_pane_open && self.left_pane.renaming_session_id.is_some() =>
+            {
+                KeyTarget::ThreadRename
+            }
             _ => KeyTarget::Composer,
         }
     }
@@ -771,6 +783,9 @@ impl GuiState {
     pub fn open_settings(&mut self, section: SettingsSection) -> Vec<ClientCommand> {
         self.palette.close();
         self.search_open = false;
+        self.autonomy_menu_open = false;
+        self.left_pane.close_thread_menu();
+        self.left_pane.cancel_rename();
         self.settings.open = true;
         self.settings.feedback_message = None;
         self.settings.feedback_is_error = false;
