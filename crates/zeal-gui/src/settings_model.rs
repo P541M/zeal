@@ -15,14 +15,20 @@ use zeal_protocol::{
 /// Longest time that the daemon reports usage for.
 const MAX_USAGE_DAYS: u32 = 3650;
 
-/// Minimum number of week columns rendered in the Profile activity heatmap.
-pub const MIN_HEATMAP_WEEKS: usize = 13;
+/// Minimum number of week columns rendered in the Profile activity heatmap (~180 days).
+pub const MIN_HEATMAP_WEEKS: usize = 26;
 
 /// Weekday row labels ordered Monday through Sunday.
 pub const WEEKDAY_LABELS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 /// Supported Profile / Usage lookback windows (`0` means all time).
-pub const PROFILE_RANGES: [(u32, &str); 4] = [(7, "7d"), (30, "30d"), (90, "90d"), (0, "All")];
+pub const PROFILE_RANGES: [(u32, &str); 5] = [
+    (7, "7d"),
+    (30, "30d"),
+    (90, "90d"),
+    (180, "180d"),
+    (0, "All"),
+];
 
 /// Maximum accepted size of a single `SKILL.md` file (matches `zeal-core`).
 const MAX_SKILL_BYTES: usize = 64 * 1024;
@@ -1211,7 +1217,7 @@ impl Default for SettingsViewState {
             section: SettingsSection::Profile,
             focus: SettingsFocus::None,
             cursor: TextCursor::default(),
-            profile_days: 90,
+            profile_days: 180,
             profile_stats: None,
             selected_day: None,
             profile_show_by_model: false,
