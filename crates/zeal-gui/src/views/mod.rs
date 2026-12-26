@@ -1952,7 +1952,13 @@ impl Render for ZealGuiApp {
                     ),
             )
             .when_some(
-                left_pane::render_thread_menu_overlay(self, f32::from(vp.height), &tokens, cx),
+                left_pane::render_thread_menu_overlay(
+                    self,
+                    f32::from(vp.width),
+                    f32::from(vp.height),
+                    &tokens,
+                    cx,
+                ),
                 |el, menu| el.child(menu),
             )
             .when(self.state.palette.is_open(), |el| {

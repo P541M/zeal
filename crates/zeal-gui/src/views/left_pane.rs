@@ -697,6 +697,7 @@ pub(crate) fn render_left_pane(
 /// Floating, smoothly animated 3-dots action menu for a thread in the left pane.
 pub(crate) fn render_thread_menu_overlay(
     app: &ZealGuiApp,
+    window_width: f32,
     window_height: f32,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
@@ -712,8 +713,12 @@ pub(crate) fn render_thread_menu_overlay(
 
     let menu_w = 176.0_f32;
     let menu_h = 144.0_f32;
-    let left_px = (anchor_x - menu_w + 18.0).max(8.0);
-    let top_px = (anchor_y + 10.0).min((window_height - menu_h - 12.0).max(48.0));
+    let left_px = (anchor_x + 10.0)
+        .min((window_width - menu_w - 12.0).max(8.0))
+        .max(8.0);
+    let top_px = (anchor_y - 8.0)
+        .min((window_height - menu_h - 12.0).max(48.0))
+        .max(48.0);
 
     let rename_sid = session.session_id.clone();
     let rename_title = session.title.clone();
@@ -859,7 +864,7 @@ pub(crate) fn render_thread_menu_overlay(
                     .with_animation(
                         "thread-menu-enter",
                         Animation::new(dur).with_easing(ease_out_cubic),
-                        move |el, delta| el.opacity(delta).top(px(top_px - (1.0 - delta) * 6.0)),
+                        move |el, delta| el.opacity(delta).left(px(left_px - (1.0 - delta) * 6.0)),
                     ),
             ),
     )
