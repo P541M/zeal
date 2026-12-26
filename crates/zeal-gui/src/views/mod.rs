@@ -69,15 +69,25 @@ pub(crate) const MONO_FONT: &str = "Menlo";
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub(crate) const MONO_FONT: &str = "DejaVu Sans Mono";
 
-/// Renders a crisp, blinking accent-colored vertical text caret.
+/// Renders a crisp, blinking accent-colored vertical text caret with zero
+/// layout width so focusing or blurring an input never shifts placeholder text.
 pub(crate) fn caret_bar(visible: bool, height_px: f32, tokens: &ThemeTokens) -> impl IntoElement {
     div()
-        .w(px(1.5))
+        .relative()
+        .w(px(0.0))
         .h(px(height_px))
-        .rounded_full()
         .flex_shrink_0()
-        .bg(ThemeTokens::color(tokens.accent))
-        .opacity(if visible { 1.0 } else { 0.0 })
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .w(px(1.5))
+                .h(px(height_px))
+                .rounded_full()
+                .bg(ThemeTokens::color(tokens.accent))
+                .opacity(if visible { 1.0 } else { 0.0 }),
+        )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
