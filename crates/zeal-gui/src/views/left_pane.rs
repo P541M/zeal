@@ -22,6 +22,10 @@ const MAX_ROWS: usize = 50;
 enum ThreadListRow {
     PinnedHeader,
     WorkspaceHeader(String),
+    ArchivedHeader {
+        count: usize,
+        expanded: bool,
+    },
     Session {
         session_id: String,
         title: String,
@@ -47,6 +51,7 @@ pub(crate) fn render_left_pane(
     let grouped = state
         .left_pane
         .unpinned_sessions_by_workspace(&state.sessions);
+    let archived = state.left_pane.archived_sessions(&state.sessions);
     let mut rows: Vec<ThreadListRow> = Vec::new();
     if !pinned.is_empty() {
         rows.push(ThreadListRow::PinnedHeader);
@@ -75,6 +80,23 @@ pub(crate) fn render_left_pane(
                 relative_time: format_relative_time(session_activity_ts(s), now_unix),
                 active: state.active_session_id.as_deref() == Some(s.session_id.as_str()),
             });
+        }
+    }
+    if !archived.is_empty() {
+        let expanded = state.left_pane.show_archived;
+        rows.push(ThreadListRow::ArchivedHeader {
+            count: archived.len(),
+            expanded,
+        });
+        if expanded {
+            for s in archived {
+                rows.push(ThreadListRow::Session {
+                    session_id: s.session_id.clone(),
+                    title: sanitize_single_line(&s.title),
+                    relative_time: format_relative_time(session_activity_ts(s), now_unix),
+                    active: state.active_session_id.as_deref() == Some(s.session_id.as_str()),
+                });
+            }
         }
     }
 
@@ -134,6 +156,36 @@ pub(crate) fn render_left_pane(
                             .text_color(ThemeTokens::color(tokens_copy.text_muted))
                             .truncate()
                             .child(name.clone())
+                            .into_any_element(),
+                        ThreadListRow::ArchivedHeader { count, expanded } => div()
+                            .id(("archived-hdr", idx))
+                            .cursor_pointer()
+                            .w_full()
+                            .h(px(row_h))
+                            .px_2()
+                            .rounded_lg()
+                            .hover(|s| s.bg(ThemeTokens::color(tokens_copy.bg_surface_elevated)))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens_copy.text_muted))
+                            .child(lucide_icon(
+                                if *expanded {
+                                    Icon::ChevronDown
+                                } else {
+                                    Icon::ChevronRight
+                                },
+                                12.0,
+                                tokens_copy.text_muted,
+                            ))
+                            .child(lucide_icon(Icon::Archive, 11.0, tokens_copy.text_muted))
+                            .child(format!("Archived ({count})"))
+                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                app.state.left_pane.show_archived =
+                                    !app.state.left_pane.show_archived;
+                                cx.notify();
+                            }))
                             .into_any_element(),
                         ThreadListRow::Session {
                             session_id,
@@ -714,7 +766,7 @@ pub(crate) fn render_thread_menu_overlay(
         .unwrap_or((180.0, 120.0));
 
     let menu_w = 176.0_f32;
-    let menu_h = 112.0_f32;
+    let menu_h = 144.0_f32;
     let left_px = (anchor_x - menu_w + 18.0).max(8.0);
     let top_px = (anchor_y + 10.0).min((window_height - menu_h - 12.0).max(48.0));
 
@@ -722,6 +774,9 @@ pub(crate) fn render_thread_menu_overlay(
     let rename_title = session.title.clone();
     let pin_sid = session.session_id.clone();
     let next_pinned = !session.pinned;
+    let is_archived = session.archived;
+    let archive_sid = session.session_id.clone();
+    let next_archived = !session.archived;
     let delete_sid = session.session_id.clone();
     let dur = popup_duration(app.state.appearance.reduced_motion);
 
@@ -780,9 +835,34 @@ pub(crate) fn render_thread_menu_overlay(
                                 cx.notify();
                             })),
                     )
+                    .when(!is_archived, |menu| {
+                        menu.child(
+                            div()
+                                .id("thread-menu-pin")
+                                .cursor_pointer()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_lg()
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(lucide_icon(
+                                    if next_pinned { Icon::Pin } else { Icon::PinOff },
+                                    13.0,
+                                    tokens.text_secondary,
+                                ))
+                                .child(if next_pinned { "Pin" } else { "Unpin" })
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    app.pin_session(pin_sid.clone(), next_pinned, cx);
+                                })),
+                        )
+                    })
                     .child(
                         div()
-                            .id("thread-menu-pin")
+                            .id("thread-menu-archive")
                             .cursor_pointer()
                             .px_2p5()
                             .py_1p5()
@@ -794,13 +874,21 @@ pub(crate) fn render_thread_menu_overlay(
                             .text_xs()
                             .text_color(ThemeTokens::color(tokens.text_primary))
                             .child(lucide_icon(
-                                if next_pinned { Icon::Pin } else { Icon::PinOff },
+                                if next_archived {
+                                    Icon::Archive
+                                } else {
+                                    Icon::ArchiveArrowUp
+                                },
                                 13.0,
                                 tokens.text_secondary,
                             ))
-                            .child(if next_pinned { "Pin" } else { "Unpin" })
+                            .child(if next_archived {
+                                "Archive"
+                            } else {
+                                "Unarchive"
+                            })
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                app.pin_session(pin_sid.clone(), next_pinned, cx);
+                                app.archive_session(archive_sid.clone(), next_archived, cx);
                             })),
                     )
                     .child(

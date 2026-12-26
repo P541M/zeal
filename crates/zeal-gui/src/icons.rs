@@ -76,6 +76,8 @@ mod tests {
             Icon::Pencil,
             Icon::Pin,
             Icon::PinOff,
+            Icon::Archive,
+            Icon::ArchiveArrowUp,
             Icon::Trash,
         ];
         for icon in used {

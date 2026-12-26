@@ -420,6 +420,7 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
             acp_agent: None,
             autonomy_mode: AutonomyMode::Supervised,
             pinned: false,
+            archived: false,
             last_message_at: 100,
             created_at: 100,
         },
@@ -432,6 +433,7 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
             acp_agent: None,
             autonomy_mode: AutonomyMode::Plan,
             pinned: false,
+            archived: false,
             last_message_at: 200,
             created_at: 200,
         },
@@ -1277,6 +1279,7 @@ fn left_pane_puts_running_work_first_and_filters_threads() {
         acp_agent: None,
         autonomy_mode: AutonomyMode::Supervised,
         pinned: false,
+        archived: false,
         last_message_at: 1,
         created_at: 1,
     };

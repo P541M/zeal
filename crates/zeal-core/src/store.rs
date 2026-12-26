@@ -20,7 +20,7 @@ use zeal_protocol::{
 /// Phase 3A reports version 2; Phase 2B-2 reports version 3;
 /// Phase 3B reports version 4; Phase 3C reports version 5;
 /// Phase 4A reports version 6; Phase 4C reports version 7.
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 /// Persisted metadata for a Zeal session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +41,7 @@ pub struct SessionRecord {
     /// target backend on its next turn and cleared immediately afterward.
     pub handoff_seed_md: Option<String>,
     pub pinned: bool,
+    pub archived: bool,
     pub last_message_at: i64,
     pub created_at: i64,
 }
@@ -58,6 +59,7 @@ impl SessionRecord {
             model: self.model.clone(),
             acp_agent: self.acp_agent.clone(),
             pinned: self.pinned,
+            archived: self.archived,
             last_message_at: self.last_message_at,
             created_at: self.created_at,
         }
@@ -534,6 +536,7 @@ impl EventStore {
         )?;
         ensure_column(&tx, "sessions", "handoff_seed_md", "TEXT")?;
         ensure_column(&tx, "sessions", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&tx, "sessions", "archived", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&tx, "workspaces", "canonical_key", "TEXT")?;
         ensure_column(
             &tx,
@@ -702,6 +705,7 @@ impl EventStore {
             rewind_seed_pending: false,
             handoff_seed_md: None,
             pinned: false,
+            archived: false,
             last_message_at: now,
             created_at: now,
         })
@@ -715,6 +719,7 @@ impl EventStore {
                 "SELECT s.id, s.workspace_id, w.root_path, s.title, s.autonomy_mode,
                         s.active_backend, s.model, s.acp_agent, s.external_session_id,
                         s.created_at, s.rewind_seed_pending, s.handoff_seed_md, s.pinned,
+                        s.archived,
                         COALESCE(
                             (SELECT MAX(e.created_at) FROM events e
                              WHERE e.session_id = s.id AND e.superseded_by_checkpoint_id IS NULL),
@@ -783,6 +788,31 @@ impl EventStore {
             "UPDATE sessions SET pinned = ?1 WHERE id = ?2",
             params![i64::from(pinned), session_id],
         )?;
+        if updated == 0 {
+            return Err(CoreError::SessionNotFound(session_id.to_string()));
+        }
+        drop(conn);
+        self.get_session(session_id)
+    }
+
+    /// Updates whether a session is archived (archiving also unpins it).
+    pub fn archive_session(
+        &self,
+        session_id: &str,
+        archived: bool,
+    ) -> Result<SessionRecord, CoreError> {
+        let conn = self.lock_conn()?;
+        let updated = if archived {
+            conn.execute(
+                "UPDATE sessions SET archived = 1, pinned = 0 WHERE id = ?1",
+                params![session_id],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE sessions SET archived = 0 WHERE id = ?1",
+                params![session_id],
+            )?
+        };
         if updated == 0 {
             return Err(CoreError::SessionNotFound(session_id.to_string()));
         }
@@ -939,6 +969,7 @@ impl EventStore {
             "SELECT s.id, s.workspace_id, w.root_path, s.title, s.autonomy_mode,
                     s.active_backend, s.model, s.acp_agent, s.external_session_id,
                     s.created_at, s.rewind_seed_pending, s.handoff_seed_md, s.pinned,
+                    s.archived,
                     COALESCE(
                         (SELECT MAX(e.created_at) FROM events e
                          WHERE e.session_id = s.id AND e.superseded_by_checkpoint_id IS NULL),
@@ -2704,6 +2735,7 @@ type RawSessionRow = (
     bool,
     Option<String>,
     bool,
+    bool,
     i64,
 );
 
@@ -2723,6 +2755,7 @@ fn read_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSessionRow> 
         row.get(11)?,
         row.get(12)?,
         row.get(13)?,
+        row.get(14)?,
     ))
 }
 
@@ -2741,6 +2774,7 @@ fn session_record_from_row(row: RawSessionRow) -> Result<SessionRecord, CoreErro
         rewind_seed_pending,
         handoff_seed_md,
         pinned,
+        archived,
         last_message_at,
     ) = row;
     let autonomy_mode = autonomy_mode_from_str(&mode_str)?;
@@ -2761,6 +2795,7 @@ fn session_record_from_row(row: RawSessionRow) -> Result<SessionRecord, CoreErro
         rewind_seed_pending,
         handoff_seed_md,
         pinned,
+        archived,
         last_message_at,
         created_at,
     })
@@ -3290,8 +3325,16 @@ mod session_manage_tests {
         let pinned = store.pin_session(&rec.id, true).expect("pin session");
         assert!(pinned.pinned);
 
-        let unpinned = store.pin_session(&rec.id, false).expect("unpin session");
-        assert!(!unpinned.pinned);
+        let archived = store
+            .archive_session(&rec.id, true)
+            .expect("archive session");
+        assert!(archived.archived);
+        assert!(!archived.pinned, "archiving should also unpin");
+
+        let restored = store
+            .archive_session(&rec.id, false)
+            .expect("unarchive session");
+        assert!(!restored.archived);
 
         store
             .append_event(

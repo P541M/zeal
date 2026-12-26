@@ -136,6 +136,8 @@ pub struct SessionSummary {
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
     pub last_message_at: i64,
     pub created_at: i64,
 }
@@ -810,6 +812,10 @@ pub enum ClientCommand {
         session_id: String,
         pinned: bool,
     },
+    ArchiveSession {
+        session_id: String,
+        archived: bool,
+    },
     DeleteSession {
         session_id: String,
     },
@@ -1169,6 +1175,7 @@ impl ClientCommand {
                 | Self::AddressReviewFindings { .. }
                 | Self::RenameSession { .. }
                 | Self::PinSession { .. }
+                | Self::ArchiveSession { .. }
                 | Self::DeleteSession { .. }
                 | Self::StartTerminal { .. }
                 | Self::RunTerminalInput { .. }

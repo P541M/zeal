@@ -185,6 +185,7 @@ mod tests {
             rewind_seed_pending: false,
             handoff_seed_md: None,
             pinned: false,
+            archived: false,
             last_message_at: 0,
             created_at: 0,
         };

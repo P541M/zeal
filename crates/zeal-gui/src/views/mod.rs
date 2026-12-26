@@ -536,6 +536,35 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    pub(crate) fn archive_session(
+        &mut self,
+        session_id: String,
+        archived: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.left_pane.close_thread_menu();
+        let archiving_active =
+            archived && self.state.active_session_id.as_deref() == Some(session_id.as_str());
+        let next_session = if archiving_active {
+            self.state
+                .sessions
+                .iter()
+                .find(|s| s.session_id != session_id && !s.archived)
+                .map(|s| s.session_id.clone())
+        } else {
+            None
+        };
+        self.send(ClientCommand::ArchiveSession {
+            session_id,
+            archived,
+        });
+        if let Some(next_id) = next_session {
+            self.switch_to_session(next_id, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn delete_session(&mut self, session_id: String, cx: &mut Context<Self>) {
         self.state.left_pane.close_thread_menu();
         if self.state.left_pane.renaming_session_id.as_deref() == Some(session_id.as_str()) {

@@ -825,6 +825,8 @@ pub struct LeftPaneState {
     pub renaming_session_id: Option<String>,
     /// Editable draft title while `renaming_session_id` is active.
     pub rename_draft: String,
+    /// Whether the collapsible `Archived` section in the left pane is expanded.
+    pub show_archived: bool,
 }
 
 impl LeftPaneState {
@@ -920,7 +922,7 @@ impl LeftPaneState {
         self.rename_draft.clear();
     }
 
-    /// Returns pinned sessions matching `thread_filter`, ordered most-recent first.
+    /// Returns pinned (non-archived) sessions matching `thread_filter`, ordered most-recent first.
     #[must_use]
     pub fn pinned_sessions<'a>(&self, sessions: &'a [SessionSummary]) -> Vec<&'a SessionSummary> {
         let filter = self.thread_filter.trim().to_lowercase();
@@ -928,6 +930,7 @@ impl LeftPaneState {
             .iter()
             .filter(|s| {
                 s.pinned
+                    && !s.archived
                     && (s.title.to_lowercase().contains(&filter)
                         || s.workspace_root.to_lowercase().contains(&filter))
             })
@@ -936,8 +939,8 @@ impl LeftPaneState {
         pinned
     }
 
-    /// Groups unpinned sessions matching `thread_filter` by workspace, ordered
-    /// most-recent first within each workspace.
+    /// Groups unpinned, non-archived sessions matching `thread_filter` by workspace,
+    /// ordered most-recent first within each workspace.
     #[must_use]
     pub fn unpinned_sessions_by_workspace<'a>(
         &self,
@@ -948,6 +951,7 @@ impl LeftPaneState {
         let filter = self.thread_filter.trim().to_lowercase();
         for session in sessions.iter().filter(|session| {
             !session.pinned
+                && !session.archived
                 && (session.title.to_lowercase().contains(&filter)
                     || session.workspace_root.to_lowercase().contains(&filter))
         }) {
@@ -964,6 +968,22 @@ impl LeftPaneState {
             items.sort_by_key(|s| std::cmp::Reverse(session_activity_ts(s)));
         }
         groups
+    }
+
+    /// Returns archived sessions matching `thread_filter`, ordered most-recent first.
+    #[must_use]
+    pub fn archived_sessions<'a>(&self, sessions: &'a [SessionSummary]) -> Vec<&'a SessionSummary> {
+        let filter = self.thread_filter.trim().to_lowercase();
+        let mut archived: Vec<&'a SessionSummary> = sessions
+            .iter()
+            .filter(|s| {
+                s.archived
+                    && (s.title.to_lowercase().contains(&filter)
+                        || s.workspace_root.to_lowercase().contains(&filter))
+            })
+            .collect();
+        archived.sort_by_key(|s| std::cmp::Reverse(session_activity_ts(s)));
+        archived
     }
 
     /// Builds a `CancelTask` command for `task_id`.
@@ -1205,7 +1225,7 @@ mod tests {
 
     #[test]
     fn pinned_and_unpinned_sessions_partition_and_sort_newest_first() {
-        let mk = |id: &str, pinned: bool, ts: i64| SessionSummary {
+        let mk = |id: &str, pinned: bool, archived: bool, ts: i64| SessionSummary {
             session_id: id.to_string(),
             title: format!("Thread {id}"),
             workspace_root: "C:\\repo".to_string(),
@@ -1214,14 +1234,16 @@ mod tests {
             model: None,
             acp_agent: None,
             pinned,
+            archived,
             last_message_at: ts,
             created_at: 10,
         };
         let sessions = [
-            mk("old-unpinned", false, 100),
-            mk("pin-old", true, 200),
-            mk("new-unpinned", false, 400),
-            mk("pin-new", true, 500),
+            mk("old-unpinned", false, false, 100),
+            mk("pin-old", true, false, 200),
+            mk("arch-1", false, true, 300),
+            mk("new-unpinned", false, false, 400),
+            mk("pin-new", true, false, 500),
         ];
         let pane = LeftPaneState::default();
         let pinned_ids: Vec<&str> = pane
@@ -1239,5 +1261,12 @@ mod tests {
             .map(|s| s.session_id.as_str())
             .collect();
         assert_eq!(unpinned_ids, ["new-unpinned", "old-unpinned"]);
+
+        let archived_ids: Vec<&str> = pane
+            .archived_sessions(&sessions)
+            .into_iter()
+            .map(|s| s.session_id.as_str())
+            .collect();
+        assert_eq!(archived_ids, ["arch-1"]);
     }
 }
