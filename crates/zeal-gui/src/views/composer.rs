@@ -104,18 +104,7 @@ pub(crate) fn render_composer(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(if compact { 8.0 } else { 10.0 }))
-        .p(px(if compact { 8.0 } else { 12.0 }))
-        .rounded_2xl()
-        .border_1()
-        .border_color(ThemeTokens::color(
-            if state.key_target() == KeyTarget::Composer {
-                tokens.accent
-            } else {
-                tokens.border_hairline
-            },
-        ))
-        .bg(ThemeTokens::color(tokens.bg_surface))
+        .gap_1p5()
         .when(!state.mention_suggestions.is_empty(), |el| {
             el.child(render_mention_popover(app, tokens, cx))
         })
@@ -126,23 +115,61 @@ pub(crate) fn render_composer(
         .when(state.autonomy_menu_open, |el| {
             el.child(render_autonomy_popover(app, tokens, cx))
         })
+        // Chat input box with circular paper-airplane Send button inside bottom-right
         .child(
             div()
-                .id("composer-input")
-                .cursor_text()
-                .on_click(cx.listener(|app, _ev, _w, cx| {
-                    app.state.focus_composer();
-                    cx.notify();
-                }))
-                .min_h(px(if compact { 32.0 } else { 44.0 }))
-                .text_sm()
-                .text_color(ThemeTokens::color(if state.composer_text.is_empty() {
-                    tokens.text_muted
-                } else {
-                    tokens.text_primary
-                }))
-                .child(text_display),
+                .w_full()
+                .flex()
+                .items_end()
+                .gap_2()
+                .p(px(if compact { 8.0 } else { 12.0 }))
+                .rounded_2xl()
+                .border_1()
+                .border_color(ThemeTokens::color(
+                    if state.key_target() == KeyTarget::Composer {
+                        tokens.accent
+                    } else {
+                        tokens.border_hairline
+                    },
+                ))
+                .bg(ThemeTokens::color(tokens.bg_surface))
+                .child(
+                    div()
+                        .id("composer-input")
+                        .cursor_text()
+                        .flex_1()
+                        .min_w_0()
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.state.focus_composer();
+                            cx.notify();
+                        }))
+                        .min_h(px(if compact { 32.0 } else { 44.0 }))
+                        .text_sm()
+                        .text_color(ThemeTokens::color(if state.composer_text.is_empty() {
+                            tokens.text_muted
+                        } else {
+                            tokens.text_primary
+                        }))
+                        .child(text_display),
+                )
+                .child(
+                    div()
+                        .id("send-btn")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .size(px(30.0))
+                        .rounded_full()
+                        .bg(ThemeTokens::color(tokens.accent))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(lucide_icon(Icon::Send, 14.0, tokens.bg_canvas))
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.submit_composer(cx);
+                        })),
+                ),
         )
+        // Indicators & controls bar sitting underneath the chat box
         .child(
             div()
                 .flex()
@@ -150,7 +177,7 @@ pub(crate) fn render_composer(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .pt_1()
+                .px_1()
                 .child(
                     div()
                         .flex()
@@ -245,22 +272,7 @@ pub(crate) fn render_composer(
                                 })),
                         )
                         // Dynamic animated circular context-window ring
-                        .child(render_context_ring(ring_fill, tokens))
-                        .child(
-                            div()
-                                .id("send-btn")
-                                .cursor_pointer()
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .bg(ThemeTokens::color(tokens.accent))
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.bg_canvas))
-                                .child("Send")
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
-                                    app.submit_composer(cx);
-                                })),
-                        ),
+                        .child(render_context_ring(ring_fill, tokens)),
                 ),
         )
 }
@@ -352,18 +364,20 @@ fn render_autonomy_popover(
         .is_some_and(|banner| banner.is_restricted());
     let dur = popup_duration(app.state.appearance.reduced_motion);
 
+    let popover_bg = tokens.popover_bg();
     let mut card = div()
         .id("autonomy-popover")
         .occlude()
         .absolute()
-        .bottom(px(46.0))
+        .bottom(px(36.0))
         .right(px(0.0))
         .w(px(336.0))
         .p_2p5()
         .rounded_2xl()
         .border_1()
         .border_color(ThemeTokens::color(tokens.border_hairline))
-        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+        .bg(ThemeTokens::color(popover_bg))
+        .shadow_lg()
         .flex()
         .flex_col()
         .gap_1p5()
@@ -400,7 +414,7 @@ fn render_autonomy_popover(
                 .bg(ThemeTokens::color(if selected {
                     tokens.bg_pill
                 } else {
-                    tokens.bg_surface_elevated
+                    popover_bg
                 }))
                 .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
                 .flex()
@@ -500,7 +514,7 @@ fn render_autonomy_popover(
     card.with_animation(
         "autonomy-popover-enter",
         Animation::new(dur).with_easing(ease_out_cubic),
-        |el, delta| el.opacity(delta).bottom(px(46.0 - (1.0 - delta) * 6.0)),
+        |el, delta| el.opacity(delta).bottom(px(36.0 - (1.0 - delta) * 6.0)),
     )
 }
 
@@ -517,10 +531,11 @@ fn render_mention_popover(
         .left(px(0.0))
         .w(px(360.0))
         .p_2()
-        .rounded_lg()
+        .rounded_2xl()
         .border_1()
         .border_color(ThemeTokens::color(tokens.border_hairline))
-        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+        .bg(ThemeTokens::color(tokens.popover_bg()))
+        .shadow_lg()
         .flex()
         .flex_col()
         .gap_1();
@@ -585,10 +600,11 @@ fn render_slash_popover(
         .left(px(0.0))
         .w(px(320.0))
         .p_2()
-        .rounded_lg()
+        .rounded_2xl()
         .border_1()
         .border_color(ThemeTokens::color(tokens.border_hairline))
-        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+        .bg(ThemeTokens::color(tokens.popover_bg()))
+        .shadow_lg()
         .flex()
         .flex_col()
         .gap_1();

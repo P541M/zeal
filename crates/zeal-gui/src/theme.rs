@@ -346,6 +346,25 @@ impl ThemeTokens {
         }
     }
 
+    /// Returns a 100% opaque, high-contrast background for floating popovers so
+    /// underlying chat text never bleeds through (even in Frosted mode).
+    #[must_use]
+    pub const fn popover_bg(self) -> u32 {
+        let (r, g, b) = unpack_rgb(self.bg_surface);
+        let is_dark = (r as u16 + g as u16 + b as u16) < 384;
+        if is_dark {
+            // Slightly deeper, solid dark card for crisp contrast over the canvas.
+            pack_rgba(
+                r.saturating_sub(6),
+                g.saturating_sub(6),
+                b.saturating_sub(6),
+                0xFF,
+            )
+        } else {
+            pack_rgba(r, g, b, 0xFF)
+        }
+    }
+
     /// Converts a packed `0xRRGGBBAA` token into a GPUI [`Rgba`] color.
     #[must_use]
     pub fn color(packed: u32) -> Rgba {

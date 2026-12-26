@@ -451,7 +451,8 @@ fn render_search_popover(
         .rounded_2xl()
         .border_1()
         .border_color(ThemeTokens::color(tokens.border_hairline))
-        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+        .bg(ThemeTokens::color(tokens.popover_bg()))
+        .shadow_lg()
         .child(
             div()
                 .px_2()
