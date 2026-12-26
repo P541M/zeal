@@ -650,6 +650,7 @@ pub fn apply_palette_action(
                 model,
                 autonomy_mode,
                 acp_agent,
+                reasoning_effort: None,
             });
         }
         PaletteAction::SwitchSession(session_id) => {
@@ -734,6 +735,7 @@ pub fn apply_palette_action(
                     target_backend,
                     target_model: None,
                     target_acp_agent: None,
+                    target_reasoning_effort: None,
                     reason: Some("Switched via Command Palette".to_string()),
                 });
             }

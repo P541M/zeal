@@ -147,6 +147,7 @@ fn pre_shell_rewind_keeps_the_turn_up_to_the_command() {
         active_backend: BackendKind::Codex,
         model: None,
         acp_agent: None,
+        reasoning_effort: None,
     };
     store.append_event(&sid, None, &updated).expect("updated");
     let safety = checkpoint(&store, &sid, CheckpointKind::Safety, 0);

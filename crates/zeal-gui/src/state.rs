@@ -1130,6 +1130,7 @@ impl GuiState {
                 active_backend,
                 model,
                 acp_agent,
+                reasoning_effort: _,
             } => {
                 self.active_session_id = Some(session_id);
                 self.autonomy_mode = autonomy_mode;
@@ -1654,6 +1655,7 @@ impl GuiState {
                 raw_toml,
                 sha256,
                 provider_keys,
+                available_backends: _,
                 restart_required,
                 problem,
             } => {
@@ -1679,6 +1681,7 @@ impl GuiState {
                 raw_toml,
                 sha256,
                 provider_keys,
+                available_backends: _,
                 restart_required,
                 problem,
             } => {

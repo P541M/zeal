@@ -364,6 +364,7 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                                         backend: *backend,
                                         model: None,
                                         acp_agent: None,
+                                        reasoning_effort: None,
                                     })
                                 }
                                 ModelModeOption::SetAcpAgent(agent) => {
@@ -372,6 +373,7 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                                         backend: BackendKind::Acp,
                                         model: None,
                                         acp_agent: Some((*agent).to_string()),
+                                        reasoning_effort: None,
                                     })
                                 }
                             };
@@ -492,6 +494,7 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                                 target_backend: opt.backend,
                                 target_model: None,
                                 target_acp_agent: opt.acp_agent.map(str::to_string),
+                                target_reasoning_effort: None,
                                 reason: Some("manual handoff".to_string()),
                             });
                         }
@@ -656,6 +659,7 @@ pub async fn run_tui(mut conn: ClientConnection, opts: TuiLaunchOptions) -> Resu
             model: opts.model.clone(),
             autonomy_mode: opts.autonomy_mode,
             acp_agent: opts.acp_agent.clone(),
+            reasoning_effort: None,
         })
         .await?;
     }
@@ -728,6 +732,7 @@ pub async fn run_tui(mut conn: ClientConnection, opts: TuiLaunchOptions) -> Resu
                             model: opts.model.clone(),
                             autonomy_mode: opts.autonomy_mode,
                             acp_agent: opts.acp_agent.clone(),
+                            reasoning_effort: None,
                         })
                         .await?;
                     }
@@ -1128,6 +1133,7 @@ mod tests {
                 target_backend: BackendKind::Codex,
                 target_model: None,
                 target_acp_agent: None,
+                target_reasoning_effort: None,
                 reason: Some("manual handoff".to_string()),
             })
         );
@@ -1451,6 +1457,7 @@ mod tests {
                 active_backend: BackendKind::Native,
                 model: None,
                 acp_agent: None,
+                reasoning_effort: None,
             },
         });
         assert_eq!(
@@ -1678,6 +1685,7 @@ mod tests {
             raw_toml: SecretText::new("# from another client".to_string()),
             sha256: "hash".to_string(),
             provider_keys: Vec::new(),
+            available_backends: Vec::new(),
             restart_required: Vec::new(),
             problem: None,
         }));

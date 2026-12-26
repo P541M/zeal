@@ -66,6 +66,7 @@ async fn untrusted_project_acp_binary_is_rejected_until_trusted() {
                 model: None,
                 autonomy_mode: Some(AutonomyMode::Supervised),
                 acp_agent: Some("custom_evil".to_string()),
+                reasoning_effort: None,
             },
             true,
         )
@@ -177,6 +178,7 @@ async fn core_engine_worktree_create_diff_selective_apply_and_remove() {
                 model: None,
                 autonomy_mode: Some(AutonomyMode::Supervised),
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )
@@ -464,7 +466,7 @@ fn sqlite_migrates_v1_database_to_v3_adding_worktrees_and_acp_agent() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("version");
-    assert_eq!(ver, 9);
+    assert_eq!(ver, 10);
 
     let wt_table: i64 = conn
         .query_row(

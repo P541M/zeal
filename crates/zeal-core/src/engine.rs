@@ -1639,18 +1639,20 @@ impl CoreEngine {
                 model,
                 autonomy_mode,
                 acp_agent,
+                reasoning_effort,
             } => {
                 let resolved_backend = backend.unwrap_or(self.default_backend);
                 let resolved_mode = autonomy_mode.unwrap_or(self.config().permissions.default_mode);
                 let _guard = self.write_lock.lock().await;
                 let store = Arc::clone(&self.store);
                 let (session_id, envelope) = tokio::task::spawn_blocking(move || {
-                    let session = store.create_session_with_acp_agent(
+                    let session = store.create_session_full(
                         &workspace_root,
                         title.as_deref(),
                         resolved_backend,
                         model.as_deref(),
                         acp_agent.as_deref(),
+                        reasoning_effort.as_deref(),
                         resolved_mode,
                     )?;
                     let env = store.append_event(
@@ -1901,6 +1903,7 @@ impl CoreEngine {
                             active_backend: updated.active_backend,
                             model: updated.model,
                             acp_agent: updated.acp_agent,
+                            reasoning_effort: updated.reasoning_effort,
                         },
                     )
                 })
@@ -1918,16 +1921,29 @@ impl CoreEngine {
                 backend,
                 model,
                 acp_agent,
+                reasoning_effort,
             } => {
+                let busy = self
+                    .session_turns
+                    .lock()
+                    .await
+                    .get(&session_id)
+                    .is_some_and(|state| Arc::strong_count(&state.busy) > 1);
+                if busy {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: "cannot change model or reasoning while a turn is active; cancel the turn first".to_string(),
+                    });
+                }
                 let _guard = self.write_lock.lock().await;
                 let store = Arc::clone(&self.store);
                 let sid = session_id.clone();
                 let envelope = tokio::task::spawn_blocking(move || {
-                    let updated = store.update_session_backend_with_acp(
+                    let updated = store.update_session_backend_full(
                         &sid,
                         backend,
                         model.as_deref(),
                         acp_agent.as_deref(),
+                        reasoning_effort.as_deref(),
                     )?;
                     store.append_event(
                         &sid,
@@ -1938,6 +1954,7 @@ impl CoreEngine {
                             active_backend: updated.active_backend,
                             model: updated.model,
                             acp_agent: updated.acp_agent,
+                            reasoning_effort: updated.reasoning_effort,
                         },
                     )
                 })
@@ -2279,6 +2296,7 @@ impl CoreEngine {
                 target_backend,
                 target_model,
                 target_acp_agent,
+                target_reasoning_effort,
                 reason,
             } => {
                 self.switch_backend(
@@ -2286,6 +2304,7 @@ impl CoreEngine {
                     target_backend,
                     target_model,
                     target_acp_agent,
+                    target_reasoning_effort,
                     reason,
                 )
                 .await
@@ -3127,6 +3146,7 @@ impl CoreEngine {
         to_backend: BackendKind,
         model: Option<String>,
         acp_agent: Option<String>,
+        reasoning_effort: Option<String>,
         reason: Option<String>,
     ) -> Result<CommandOutcome, CoreError> {
         let rejected = |reason: String| {
@@ -3216,6 +3236,7 @@ impl CoreEngine {
                 },
                 model.as_deref(),
                 acp_agent.as_deref(),
+                reasoning_effort.as_deref(),
             )
         })
         .await?;
@@ -3508,7 +3529,7 @@ async fn run_compaction(
         prompt: String::new(),
         external_session_id: session.external_session_id,
         model: session.model.clone(),
-        effort: None,
+        effort: session.reasoning_effort.clone(),
         project_config_trusted: false,
         after_tool: None,
         protected_globs: Vec::new(),
@@ -3975,7 +3996,7 @@ async fn run_single_turn(
         prompt,
         external_session_id: latest.external_session_id,
         model: latest.model,
-        effort: None,
+        effort: latest.reasoning_effort,
         project_config_trusted,
         after_tool: Some(after_tool),
         sandbox_policy: Some(sandbox_policy),

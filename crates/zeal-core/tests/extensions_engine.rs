@@ -271,6 +271,7 @@ impl Setup {
                     backend: Some(backend),
                     model: None,
                     acp_agent: None,
+                    reasoning_effort: None,
                     autonomy_mode: Some(mode),
                 },
                 true,
@@ -812,6 +813,7 @@ async fn rewind_stops_servers_first() {
         backend: BackendKind::Native,
         model: None,
         acp_agent: None,
+        reasoning_effort: None,
     })
     .await;
     h.prompt("start the server").await;

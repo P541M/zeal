@@ -159,6 +159,7 @@ async fn core_engine_broadcasts_provider_health_updated_on_rate_limit_hit() {
                 model: None,
                 autonomy_mode: Some(AutonomyMode::Supervised),
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )

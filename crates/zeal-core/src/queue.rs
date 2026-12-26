@@ -928,7 +928,7 @@ impl TaskQueueScheduler {
                                 created_at: now_unix_secs(),
                             };
                             let emitted = store_ho
-                                .switch_backend(&record, None, None)
+                                .switch_backend(&record, None, None, None)
                                 .map(Vec::from)
                                 .unwrap_or_default();
                             (summary, emitted)

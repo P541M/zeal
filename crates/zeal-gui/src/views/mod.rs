@@ -185,6 +185,7 @@ impl ZealGuiApp {
                 model: opts.model.clone(),
                 autonomy_mode: opts.autonomy_mode,
                 acp_agent: opts.acp_agent.clone(),
+                reasoning_effort: None,
             });
             false
         };
@@ -542,6 +543,7 @@ impl ZealGuiApp {
             model,
             autonomy_mode,
             acp_agent,
+            reasoning_effort: None,
         });
         cx.notify();
     }
@@ -910,6 +912,7 @@ impl ZealGuiApp {
             model,
             autonomy_mode,
             acp_agent,
+            reasoning_effort: None,
         }) {
             self.send(ClientCommand::ListSessions);
         }

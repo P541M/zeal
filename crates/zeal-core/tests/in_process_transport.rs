@@ -31,6 +31,7 @@ async fn in_process_client_runs_echo_session() {
             model: None,
             autonomy_mode: None,
             acp_agent: None,
+            reasoning_effort: None,
         })
         .await
         .expect("send CreateSession");
@@ -138,6 +139,7 @@ async fn in_process_client_replays_missed_events_without_duplicates() {
                 model: None,
                 autonomy_mode: None,
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )
@@ -248,6 +250,7 @@ async fn resync_replays_from_the_start_without_duplicating_live_events() {
             model: None,
             autonomy_mode: None,
             acp_agent: None,
+            reasoning_effort: None,
         })
         .await
         .expect("create");

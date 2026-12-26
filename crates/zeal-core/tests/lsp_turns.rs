@@ -299,6 +299,7 @@ impl LspHarness {
                     backend: Some(backend),
                     model: None,
                     acp_agent: None,
+                    reasoning_effort: None,
                     autonomy_mode: Some(mode),
                 },
                 true,
@@ -797,6 +798,7 @@ async fn plan_mode_and_external_backends_start_no_server() {
                 backend: BackendKind::Echo,
                 model: None,
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )
@@ -1165,6 +1167,7 @@ async fn no_server_runs_during_the_turn_of_an_external_agent() {
             backend,
             model: None,
             acp_agent: None,
+            reasoning_effort: None,
         };
         h.engine.handle_command(command, true).await.expect("set");
     };
@@ -1189,6 +1192,7 @@ async fn no_server_runs_during_the_turn_of_an_external_agent() {
         backend: Some(BackendKind::Native),
         model: None,
         acp_agent: None,
+        reasoning_effort: None,
         autonomy_mode: Some(AutonomyMode::Yolo),
     };
     let created = h.engine.handle_command(create, true).await.expect("create");

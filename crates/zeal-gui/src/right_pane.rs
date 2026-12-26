@@ -1300,6 +1300,7 @@ mod tests {
             active_backend: BackendKind::Claude,
             model: None,
             acp_agent: None,
+            reasoning_effort: None,
             pinned,
             archived,
             last_message_at: ts,

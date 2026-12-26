@@ -987,6 +987,7 @@ impl AcpServerHandler for ZealAcpHandler {
                     backend: self.backend,
                     model: self.model.clone(),
                     acp_agent: self.acp_agent.clone(),
+                    reasoning_effort: None,
                     autonomy_mode: self.autonomy_mode,
                 })
                 .await

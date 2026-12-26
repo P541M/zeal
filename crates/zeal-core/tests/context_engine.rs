@@ -282,6 +282,7 @@ impl TestHarness {
                     model: None,
                     autonomy_mode: Some(AutonomyMode::AutoWorkspace),
                     acp_agent: None,
+                    reasoning_effort: None,
                 },
                 true,
             )
@@ -984,6 +985,7 @@ async fn failed_and_cancelled_turns_are_recorded_as_incomplete() {
                 model: Some("o4-mini".to_string()),
                 autonomy_mode: None,
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )
@@ -1200,6 +1202,7 @@ async fn pinning_respects_global_and_project_globs() {
                 model: None,
                 autonomy_mode: None,
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )

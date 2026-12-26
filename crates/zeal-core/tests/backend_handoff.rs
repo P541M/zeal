@@ -171,6 +171,7 @@ async fn handoff_bundle_is_deterministic_redacts_secrets_and_skips_superseded_ev
                 model: None,
                 autonomy_mode: Some(AutonomyMode::Supervised),
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )
@@ -248,6 +249,7 @@ async fn handoff_bundle_is_deterministic_redacts_secrets_and_skips_superseded_ev
                 target_backend: BackendKind::Codex,
                 target_model: Some("o4-mini".to_string()),
                 target_acp_agent: None,
+                target_reasoning_effort: None,
                 reason: Some("rate limit".to_string()),
             },
             true,
@@ -402,6 +404,7 @@ async fn switch_backend_while_turn_running_rejects_or_cancels_without_race() {
                 model: None,
                 autonomy_mode: Some(AutonomyMode::Supervised),
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )
@@ -434,6 +437,7 @@ async fn switch_backend_while_turn_running_rejects_or_cancels_without_race() {
                 target_backend: BackendKind::Codex,
                 target_model: None,
                 target_acp_agent: None,
+                target_reasoning_effort: None,
                 reason: Some("mid-turn".to_string()),
             },
             true,
@@ -493,6 +497,7 @@ async fn rewind_clears_stale_handoff_seed_and_preserves_rewind_seed() {
                 model: None,
                 autonomy_mode: Some(AutonomyMode::Supervised),
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )
@@ -537,6 +542,7 @@ async fn rewind_clears_stale_handoff_seed_and_preserves_rewind_seed() {
                 target_backend: BackendKind::Codex,
                 target_model: None,
                 target_acp_agent: None,
+                target_reasoning_effort: None,
                 reason: Some("switch".to_string()),
             },
             true,
@@ -670,6 +676,7 @@ async fn failed_turn_preserves_handoff_seed_until_turn_completes() {
                 model: None,
                 autonomy_mode: Some(AutonomyMode::Supervised),
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )
@@ -701,6 +708,7 @@ async fn failed_turn_preserves_handoff_seed_until_turn_completes() {
                 target_backend: BackendKind::Codex,
                 target_model: None,
                 target_acp_agent: None,
+                target_reasoning_effort: None,
                 reason: Some("rate limit".to_string()),
             },
             true,
@@ -787,6 +795,7 @@ async fn a_switch_is_privileged_checks_its_target_and_does_not_add_mentions() {
                 model: None,
                 autonomy_mode: None,
                 acp_agent: None,
+                reasoning_effort: None,
             },
             true,
         )
@@ -807,6 +816,7 @@ async fn a_switch_is_privileged_checks_its_target_and_does_not_add_mentions() {
         target_backend,
         target_model: None,
         target_acp_agent: agent.map(str::to_string),
+        target_reasoning_effort: None,
         reason: None,
     };
     engine.handle_command(send("one"), true).await.expect("one");
