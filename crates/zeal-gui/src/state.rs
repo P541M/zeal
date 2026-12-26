@@ -388,6 +388,99 @@ pub fn format_prompt_with_attachments(
     }
 }
 
+/// Whether the New Project modal opens an existing folder or creates a new one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NewProjectMode {
+    #[default]
+    OpenExisting,
+    CreateNew,
+}
+
+/// Active text field inside the New Project modal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NewProjectField {
+    #[default]
+    Name,
+    Folder,
+}
+
+/// State for the centered New Project / Add Project modal popup.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewProjectModalState {
+    pub open: bool,
+    pub mode: NewProjectMode,
+    pub focus: NewProjectField,
+    pub name: String,
+    pub folder: String,
+    pub init_git: bool,
+    pub error: Option<String>,
+}
+
+impl NewProjectModalState {
+    /// Opens the modal, seeding the folder field from `current_workspace`.
+    pub fn open_for(&mut self, current_workspace: &str) {
+        self.open = true;
+        self.mode = NewProjectMode::OpenExisting;
+        self.focus = NewProjectField::Folder;
+        self.name.clear();
+        self.init_git = true;
+        self.error = None;
+        let current = std::path::Path::new(current_workspace);
+        self.folder = current
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(current)
+            .to_string_lossy()
+            .into_owned();
+    }
+
+    /// Closes the modal and clears transient validation errors.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.error = None;
+    }
+
+    /// Updates the folder field after choosing a directory in the native picker.
+    pub fn set_picked_folder(&mut self, path: &std::path::Path) {
+        self.folder = path.to_string_lossy().into_owned();
+        if self.mode == NewProjectMode::OpenExisting
+            && self.name.trim().is_empty()
+            && let Some(basename) = path.file_name().map(|n| n.to_string_lossy().into_owned())
+        {
+            self.name = basename;
+        }
+        self.error = None;
+    }
+
+    /// Returns the resolved project directory path for the current mode and inputs.
+    #[must_use]
+    pub fn target_path(&self) -> Option<std::path::PathBuf> {
+        let folder = self.folder.trim();
+        if folder.is_empty() {
+            return None;
+        }
+        match self.mode {
+            NewProjectMode::OpenExisting => Some(std::path::PathBuf::from(folder)),
+            NewProjectMode::CreateNew => {
+                let name = self.name.trim();
+                if name.is_empty() {
+                    None
+                } else {
+                    Some(std::path::PathBuf::from(folder).join(name))
+                }
+            }
+        }
+    }
+
+    /// Mutable reference to whichever text field currently has focus.
+    pub fn active_field_mut(&mut self) -> &mut String {
+        match self.focus {
+            NewProjectField::Name => &mut self.name,
+            NewProjectField::Folder => &mut self.folder,
+        }
+    }
+}
+
 /// Complete pure UI state for the GPUI desktop shell.
 #[derive(Debug)]
 pub struct GuiState {
@@ -437,6 +530,7 @@ pub struct GuiState {
     pub pending_confirmation: Option<PendingConfirmation>,
     /// Confirmed action whose result is not known yet.
     pub in_flight: Option<PendingConfirmation>,
+    pub new_project_modal: NewProjectModalState,
     pub settings: SettingsViewState,
     pub theme_preference: ThemePreference,
     pub system_dark: bool,
@@ -498,6 +592,7 @@ impl GuiState {
             side_chat_input: String::new(),
             pending_confirmation: None,
             in_flight: None,
+            new_project_modal: NewProjectModalState::default(),
             settings: SettingsViewState::default(),
             theme_preference: ThemePreference::Dark,
             system_dark: true,
@@ -617,6 +712,9 @@ impl GuiState {
         let shows = |tab| self.right_pane_open && self.right_pane.is_showing_tab(tab);
         if self.pending_confirmation.is_some() {
             return KeyTarget::Confirmation;
+        }
+        if self.new_project_modal.open {
+            return KeyTarget::NewProjectModal;
         }
         if self.settings.open {
             return KeyTarget::Settings;

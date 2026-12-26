@@ -611,6 +611,30 @@ pub(crate) fn render_left_pane(
                 )
                 .child(
                     div()
+                        .id("left-new-project")
+                        .cursor_pointer()
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_xl()
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(lucide_icon(Icon::FolderPlus, 14.0, tokens.text_secondary))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .truncate()
+                                .child("New project"),
+                        )
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.open_new_project_modal(cx);
+                        })),
+                )
+                .child(
+                    div()
                         .id("thread-filter")
                         .cursor_text()
                         .w_full()

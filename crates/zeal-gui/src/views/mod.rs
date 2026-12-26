@@ -27,7 +27,7 @@ use crate::palette::{PaletteAction, build_palette_items};
 use crate::right_pane::RightPaneTab;
 use crate::settings_model::{SettingsFocus, SettingsSection};
 use crate::shortcuts::ShortcutAction;
-use crate::state::{GuiState, format_prompt_with_attachments};
+use crate::state::{GuiState, NewProjectField, NewProjectMode, format_prompt_with_attachments};
 use crate::terminal_model::TerminalModifiers;
 use crate::text_cursor::{CursorStep, TextCursor};
 use crate::theme::{SurfaceStyle, ThemeTokens, parse_hex_rgb};
@@ -782,6 +782,130 @@ impl ZealGuiApp {
         .detach();
     }
 
+    pub(crate) fn open_new_project_modal(&mut self, cx: &mut Context<Self>) {
+        self.state.palette.close();
+        self.state.search_open = false;
+        self.state.autonomy_menu_open = false;
+        self.state.left_pane.close_thread_menu();
+        self.state.left_pane.cancel_rename();
+        let current_ws = self.state.workspace_root.clone();
+        self.state.new_project_modal.open_for(&current_ws);
+        cx.notify();
+    }
+
+    pub(crate) fn browse_new_project_folder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select project folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |app, cx| {
+                    app.state.new_project_modal.set_picked_folder(&dir);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn submit_new_project(&mut self, cx: &mut Context<Self>) {
+        let mode = self.state.new_project_modal.mode;
+        let name = self.state.new_project_modal.name.trim().to_string();
+        let folder = self.state.new_project_modal.folder.trim().to_string();
+        let init_git = self.state.new_project_modal.init_git;
+
+        if folder.is_empty() {
+            self.state.new_project_modal.error =
+                Some("Please select or enter a folder path.".into());
+            cx.notify();
+            return;
+        }
+
+        let target = match mode {
+            NewProjectMode::OpenExisting => {
+                let path = std::path::PathBuf::from(&folder);
+                if !path.is_dir() {
+                    self.state.new_project_modal.error = Some(
+                        "That folder does not exist. Choose an existing folder or switch to Create New."
+                            .into(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                path
+            }
+            NewProjectMode::CreateNew => {
+                if name.is_empty() {
+                    self.state.new_project_modal.error =
+                        Some("Please enter a name for the new project.".into());
+                    cx.notify();
+                    return;
+                }
+                if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+                    self.state.new_project_modal.error =
+                        Some("Project name cannot contain path separators.".into());
+                    cx.notify();
+                    return;
+                }
+                let path = std::path::PathBuf::from(&folder).join(&name);
+                if let Err(err) = std::fs::create_dir_all(&path) {
+                    self.state.new_project_modal.error =
+                        Some(format!("Could not create folder: {err}"));
+                    cx.notify();
+                    return;
+                }
+                if init_git && !path.join(".git").exists() {
+                    let _ = std::process::Command::new("git")
+                        .arg("init")
+                        .current_dir(&path)
+                        .output();
+                }
+                path
+            }
+        };
+
+        let resolved = std::fs::canonicalize(&target).unwrap_or(target);
+        let raw_root = resolved.to_string_lossy().into_owned();
+        let workspace_root = raw_root
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&raw_root)
+            .to_string();
+
+        self.state.new_project_modal.close();
+        self.state.workspace_root = workspace_root.clone();
+        self.state.workspace_info = None;
+        self.send(ClientCommand::GetWorkspaceInfo {
+            workspace_root: workspace_root.clone(),
+        });
+
+        let title = if !name.is_empty() && mode == NewProjectMode::OpenExisting {
+            Some(name)
+        } else {
+            None
+        };
+        let backend = Some(self.state.active_backend);
+        let model = self.state.model.clone();
+        let autonomy_mode = Some(self.state.autonomy_mode);
+        let acp_agent = self.state.acp_agent.clone();
+        self.state.begin_new_session();
+        if self.send(ClientCommand::CreateSession {
+            workspace_root,
+            title,
+            backend,
+            model,
+            autonomy_mode,
+            acp_agent,
+        }) {
+            self.send(ClientCommand::ListSessions);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn submit_composer(&mut self, cx: &mut Context<Self>) {
         let raw_content = self.state.composer_text.trim().to_string();
         if raw_content.is_empty() && self.state.attached_files.is_empty() {
@@ -1231,7 +1355,7 @@ impl ZealGuiApp {
                 self.schedule_mention_refresh();
             }
             KeyTarget::Settings => self.edit_settings_text(edit),
-            KeyTarget::Confirmation | KeyTarget::Terminal => return,
+            KeyTarget::Confirmation | KeyTarget::NewProjectModal | KeyTarget::Terminal => return,
         }
         cx.notify();
     }
@@ -1380,6 +1504,45 @@ impl ZealGuiApp {
                 cx.notify();
             } else if key == "enter" && !event.is_held {
                 self.confirm_pending_action(cx);
+            }
+            return;
+        }
+        if target == KeyTarget::NewProjectModal {
+            if key == "escape" {
+                self.state.new_project_modal.close();
+                cx.notify();
+            } else if key == "enter" && !event.is_held {
+                self.submit_new_project(cx);
+            } else if key == "tab" {
+                self.state.new_project_modal.focus = match self.state.new_project_modal.focus {
+                    NewProjectField::Name => NewProjectField::Folder,
+                    NewProjectField::Folder => NewProjectField::Name,
+                };
+                cx.notify();
+            } else if key == "backspace" {
+                self.state.new_project_modal.active_field_mut().pop();
+                self.state.new_project_modal.error = None;
+                cx.notify();
+            } else if key.eq_ignore_ascii_case("v") && primary_mod {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    let clean: String =
+                        text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+                    self.state
+                        .new_project_modal
+                        .active_field_mut()
+                        .push_str(&clean);
+                    self.state.new_project_modal.error = None;
+                    cx.notify();
+                }
+            } else if !primary_mod
+                && !ks.modifiers.alt
+                && let Some(ch) = ks.key_char.as_deref()
+                && !ch.is_empty()
+                && !ch.chars().all(char::is_control)
+            {
+                self.state.new_project_modal.active_field_mut().push_str(ch);
+                self.state.new_project_modal.error = None;
+                cx.notify();
             }
             return;
         }
@@ -2037,6 +2200,10 @@ impl Render for ZealGuiApp {
             .when(self.state.settings.open, |el| {
                 el.child(settings::render_settings_overlay(self, &tokens, cx))
             })
+            .when_some(
+                palette_modal::render_new_project_modal(self, &tokens, cx),
+                |el, modal| el.child(modal),
+            )
             .when_some(
                 palette_modal::render_confirmation_modal(self, &tokens, cx),
                 |el, modal| el.child(modal),

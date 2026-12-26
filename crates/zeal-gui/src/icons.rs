@@ -65,6 +65,8 @@ mod tests {
             Icon::ChevronDown,
             Icon::ChevronRight,
             Icon::Folder,
+            Icon::FolderOpen,
+            Icon::FolderPlus,
             Icon::File,
             Icon::Lock,
             Icon::Shield,

@@ -40,6 +40,7 @@ pub enum InputFocus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyTarget {
     Confirmation,
+    NewProjectModal,
     Settings,
     Palette,
     Terminal,
