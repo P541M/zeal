@@ -3,7 +3,7 @@
 use crate::CoreError;
 use crate::store::EventStore;
 use rusqlite::params;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use zeal_protocol::{
     ActivityKind, BackendKind, DailyActivityBucket, NamedCount, ProfileStats, UsageRow,
 };
@@ -16,6 +16,13 @@ const TOP_TARGETS_LIMIT: i64 = 10;
 
 /// Pseudo-token weight per turn when a day has only tokenless ACP turns.
 const ACP_TURN_WEIGHT: u64 = 1_000;
+
+const DAY_SECS: i64 = 86_400;
+
+/// Days read for the streak. Only a streak that fills them all needs a longer look back.
+const STREAK_DAYS: u32 = 366;
+
+const MAX_STREAK_DAYS: u32 = 36_600;
 
 /// Explicit half-open `[start_unix, end_unix)` timestamp window for one local calendar day.
 ///
@@ -31,7 +38,7 @@ pub struct DayBoundary {
 /// Controls how timestamps are mapped to calendar days.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaySchedule {
-    /// Use the host OS local timezone via SQLite's `'localtime'` modifier
+    /// Use the host OS local timezone via SQLite's local time modifiers
     /// (handles daylight-saving transitions automatically).
     Local,
     /// Use a fixed UTC offset in seconds (deterministic in tests).
@@ -70,147 +77,42 @@ pub fn compute_profile_stats_with_schedule(
     let heatmap_days = if days == 0 {
         DEFAULT_HEATMAP_DAYS
     } else {
-        days.clamp(1, 366)
+        days.min(STREAK_DAYS)
     };
 
     store.with_conn(|conn| {
-        // 1. Resolve calendar day labels and query start boundary.
-        let (day_labels, today_label, query_since_unix, stats_since_unix) = match schedule {
-            DaySchedule::Local => {
-                let today: String = conn.query_row(
-                    "SELECT date(?1, 'unixepoch', 'localtime')",
-                    params![now_unix],
-                    |r| r.get(0),
-                )?;
-                let labels = build_calendar_window(&today, heatmap_days)?;
-                // Subtract 1 extra day as a DST safety margin for the indexed WHERE clause;
-                // exact day filtering happens on the grouped `day_key`.
-                let window_since: i64 = if days == 0 {
-                    0
-                } else {
-                    now_unix.saturating_sub(i64::from(heatmap_days + 1) * 86_400)
-                };
-                let heatmap_since = now_unix.saturating_sub(i64::from(heatmap_days + 1) * 86_400);
-                (labels, today, heatmap_since, window_since)
-            }
-            DaySchedule::FixedOffsetSecs(offset) => {
-                let today_num = (now_unix.saturating_add(*offset)).div_euclid(86_400);
-                let today = format_ymd_from_unix_days(today_num);
-                let labels = build_calendar_window(&today, heatmap_days)?;
-                let first_day_num = today_num - i64::from(heatmap_days - 1);
-                let heatmap_since = first_day_num * 86_400 - *offset;
-                let stats_since = if days == 0 { 0 } else { heatmap_since };
-                (labels, today, heatmap_since, stats_since)
-            }
-            DaySchedule::Explicit(boundaries) => {
-                let labels: Vec<String> = boundaries.iter().map(|b| b.day.clone()).collect();
-                let today = labels
-                    .last()
-                    .cloned()
-                    .unwrap_or_else(|| format_ymd_from_unix_days(now_unix.div_euclid(86_400)));
-                let heatmap_since = boundaries.first().map_or(0, |b| b.start_unix);
-                let stats_since = if days == 0 { 0 } else { heatmap_since };
-                (labels, today, heatmap_since, stats_since)
-            }
-        };
-
-        // 2. Build daily heatmap buckets using ONE indexed grouped query (or explicit boundaries).
-        let (mut daily_heatmap, active_days) = match schedule {
-            DaySchedule::Local => {
-                let mut stmt = conn.prepare(
-                    "SELECT
-                        date(created_at, 'unixepoch', 'localtime') AS day_key,
-                        agent_backend,
-                        COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)), 0),
-                        COALESCE(SUM(turn_count), 0),
-                        COUNT(DISTINCT session_id)
-                     FROM usage_ledger
-                     WHERE created_at >= ?1
-                     GROUP BY day_key, agent_backend",
-                )?;
-                let rows = stmt
-                    .query_map(params![query_since_unix], read_grouped_day_row)?
-                    .collect::<Result<Vec<_>, _>>()?;
-                // Also collect distinct active days for streak computation (indexed scan).
-                let streak_since = now_unix.saturating_sub(366 * 86_400);
-                let mut streak_stmt = conn.prepare(
-                    "SELECT DISTINCT date(created_at, 'unixepoch', 'localtime')
-                     FROM usage_ledger
-                     WHERE created_at >= ?1",
-                )?;
-                let active: BTreeSet<String> = streak_stmt
-                    .query_map(params![streak_since], |r| r.get::<_, String>(0))?
-                    .collect::<Result<BTreeSet<_>, _>>()?;
-                (assemble_buckets(&day_labels, &rows), active)
-            }
-            DaySchedule::FixedOffsetSecs(offset) => {
-                let mut stmt = conn.prepare(
-                    "SELECT
-                        date(created_at + ?2, 'unixepoch') AS day_key,
-                        agent_backend,
-                        COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)), 0),
-                        COALESCE(SUM(turn_count), 0),
-                        COUNT(DISTINCT session_id)
-                     FROM usage_ledger
-                     WHERE created_at >= ?1
-                     GROUP BY day_key, agent_backend",
-                )?;
-                let rows = stmt
-                    .query_map(params![query_since_unix, *offset], read_grouped_day_row)?
-                    .collect::<Result<Vec<_>, _>>()?;
-                let streak_since = now_unix.saturating_sub(366 * 86_400);
-                let mut streak_stmt = conn.prepare(
-                    "SELECT DISTINCT date(created_at + ?2, 'unixepoch')
-                     FROM usage_ledger
-                     WHERE created_at >= ?1",
-                )?;
-                let active: BTreeSet<String> = streak_stmt
-                    .query_map(params![streak_since, *offset], |r| r.get::<_, String>(0))?
-                    .collect::<Result<BTreeSet<_>, _>>()?;
-                (assemble_buckets(&day_labels, &rows), active)
-            }
-            DaySchedule::Explicit(boundaries) => {
-                let max_end = boundaries.last().map_or(i64::MAX, |b| b.end_unix);
-                let mut stmt = conn.prepare(
-                    "SELECT
-                        created_at,
-                        agent_backend,
-                        session_id,
-                        COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0),
-                        turn_count
-                     FROM usage_ledger
-                     WHERE created_at >= ?1 AND created_at < ?2",
-                )?;
-                let points: Vec<RawLedgerPoint> = stmt
-                    .query_map(params![query_since_unix, max_end], |r| {
-                        let created_at: i64 = r.get(0)?;
-                        let backend: String = r.get(1)?;
-                        let session_id: String = r.get(2)?;
-                        let tokens: i64 = r.get(3)?;
-                        let turns: i64 = r.get(4)?;
-                        Ok(RawLedgerPoint {
-                            created_at,
-                            backend,
-                            session_id,
-                            total_tokens: u64::try_from(tokens).unwrap_or(0),
-                            turn_count: u64::try_from(turns).unwrap_or(0),
-                        })
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                let buckets = compute_buckets_from_boundaries(&points, boundaries);
+        // The streak looks further back than the heatmap, with the same query.
+        let mut boundaries = day_boundaries(conn, schedule, now_unix, STREAK_DAYS)?;
+        let mut buckets = daily_buckets(conn, &boundaries)?;
+        if buckets.iter().all(is_active)
+            && let Some(all_days) = days_since_first_use(conn, now_unix)?
+            && all_days > STREAK_DAYS
+        {
+            boundaries = day_boundaries(conn, schedule, now_unix, all_days)?;
+            buckets = daily_buckets(conn, &boundaries)?;
+        }
+        let streak_days = match boundaries.last() {
+            Some(today) => {
                 let active: BTreeSet<String> = buckets
                     .iter()
-                    .filter(|b| b.total_tokens > 0 || b.turn_count > 0)
+                    .filter(|b| is_active(b))
                     .map(|b| b.day.clone())
                     .collect();
-                (buckets, active)
+                compute_streak(&active, &today.day)
             }
+            None => 0,
         };
 
+        let shown_from = buckets.len().saturating_sub(heatmap_days as usize);
+        let mut daily_heatmap = buckets.split_off(shown_from);
         assign_intensities(&mut daily_heatmap);
-        let streak_days = compute_streak(&active_days, &today_label);
+        let stats_since_unix = if days == 0 {
+            0
+        } else {
+            boundaries.get(shown_from).map_or(0, |b| b.start_unix)
+        };
 
-        // 3. Usage breakdown: by_backend and by_model in two indexed grouped queries.
+        // Usage by backend and by model.
         let by_backend = query_usage_grouped_by_backend(conn, stats_since_unix)?;
         let by_model = query_usage_grouped_by_model(conn, stats_since_unix)?;
 
@@ -229,7 +131,7 @@ pub fn compute_profile_stats_with_schedule(
             }
         }
 
-        // 4. Activity counters (skill_call, subagent_call, mcp_call) + top targets.
+        // Activity counters (skill_call, subagent_call, mcp_call) + top targets.
         let mut skill_calls: u64 = 0;
         let mut subagent_calls: u64 = 0;
         let mut mcp_calls: u64 = 0;
@@ -276,49 +178,155 @@ pub fn compute_profile_stats_with_schedule(
     })
 }
 
+/// Splits time into the last `count` calendar days up to the one that holds `now_unix`.
+fn day_boundaries(
+    conn: &rusqlite::Connection,
+    schedule: &DaySchedule,
+    now_unix: i64,
+    count: u32,
+) -> Result<Vec<DayBoundary>, CoreError> {
+    let today = match schedule {
+        DaySchedule::Explicit(boundaries) => return Ok(boundaries.clone()),
+        DaySchedule::FixedOffsetSecs(offset) => {
+            now_unix.saturating_add(*offset).div_euclid(DAY_SECS)
+        }
+        DaySchedule::Local => {
+            let label: String = conn.query_row(
+                "SELECT date(?1, 'unixepoch', 'localtime')",
+                params![now_unix],
+                |r| r.get(0),
+            )?;
+            parse_ymd_to_unix_days(&label)
+                .ok_or_else(|| CoreError::InvalidData(format!("invalid date '{label}'")))?
+        }
+    };
+
+    // SQLite knows the rules of the system's time zone; this statement reads no table.
+    let mut local_midnight = conn.prepare("SELECT CAST(strftime('%s', ?1, 'utc') AS INTEGER)")?;
+    let mut start_of =
+        |day: i64| -> Result<i64, CoreError> {
+            match schedule {
+                DaySchedule::FixedOffsetSecs(offset) => Ok(day * DAY_SECS - offset),
+                _ => Ok(local_midnight
+                    .query_row(params![format_ymd_from_unix_days(day)], |r| r.get(0))?),
+            }
+        };
+    let first = today - i64::from(count.saturating_sub(1));
+    let mut start_unix = start_of(first)?;
+    let mut out = Vec::with_capacity(count as usize);
+    for day in first..=today {
+        let end_unix = start_of(day + 1)?;
+        out.push(DayBoundary {
+            day: format_ymd_from_unix_days(day),
+            start_unix,
+            end_unix,
+        });
+        start_unix = end_unix;
+    }
+    Ok(out)
+}
+
+/// Days from the first row of the ledger until now, or `None` if it is empty.
+fn days_since_first_use(
+    conn: &rusqlite::Connection,
+    now_unix: i64,
+) -> Result<Option<u32>, CoreError> {
+    let first: Option<i64> =
+        conn.query_row("SELECT MIN(created_at) FROM usage_ledger", [], |r| r.get(0))?;
+    // Two more, for the partial days at both ends.
+    Ok(first.map(|at| {
+        let days = now_unix.saturating_sub(at).div_euclid(DAY_SECS) + 2;
+        u32::try_from(days).unwrap_or(0).min(MAX_STREAK_DAYS)
+    }))
+}
+
+/// Reads the ledger of all `boundaries` with one indexed range query.
+fn daily_buckets(
+    conn: &rusqlite::Connection,
+    boundaries: &[DayBoundary],
+) -> Result<Vec<DailyActivityBucket>, CoreError> {
+    let (Some(first), Some(last)) = (boundaries.first(), boundaries.last()) else {
+        return Ok(Vec::new());
+    };
+    // Days start at whole quarters of an hour in every time zone, so no group spans two days.
+    let mut stmt = conn.prepare(
+        "SELECT
+            MIN(created_at),
+            agent_backend,
+            session_id,
+            SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)),
+            SUM(turn_count)
+         FROM usage_ledger
+         WHERE created_at >= ?1 AND created_at < ?2
+         GROUP BY (created_at - ?1) / 900, agent_backend, session_id",
+    )?;
+    let points = stmt
+        .query_map(params![first.start_unix, last.end_unix], |r| {
+            Ok(RawLedgerPoint {
+                created_at: r.get(0)?,
+                backend: r.get(1)?,
+                session_id: r.get(2)?,
+                total_tokens: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+                turn_count: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(compute_buckets_from_boundaries(&points, boundaries))
+}
+
+fn is_active(bucket: &DailyActivityBucket) -> bool {
+    bucket_weight(bucket) > 0
+}
+
 /// Pure function: buckets raw ledger points into explicit `[start_unix, end_unix)`
-/// day boundaries (including 23-hour spring-forward and 25-hour fall-back DST days).
+/// day boundaries in ascending order (including 23-hour spring-forward and 25-hour
+/// fall-back DST days).
 #[must_use]
 pub fn compute_buckets_from_boundaries(
     rows: &[RawLedgerPoint],
     boundaries: &[DayBoundary],
 ) -> Vec<DailyActivityBucket> {
-    let mut out = Vec::with_capacity(boundaries.len());
-    for boundary in boundaries {
-        let mut total_tokens: u64 = 0;
-        let mut turn_count: u64 = 0;
-        let mut sessions: BTreeSet<&str> = BTreeSet::new();
-        let mut backend_weights: BTreeMap<&str, u64> = BTreeMap::new();
-
-        for row in rows {
-            if row.created_at >= boundary.start_unix && row.created_at < boundary.end_unix {
-                total_tokens = total_tokens.saturating_add(row.total_tokens);
-                turn_count = turn_count.saturating_add(row.turn_count);
-                sessions.insert(&row.session_id);
-                let w = if row.total_tokens > 0 {
-                    row.total_tokens
-                } else {
-                    row.turn_count.saturating_mul(ACP_TURN_WEIGHT)
-                };
-                let entry = backend_weights.entry(&row.backend).or_insert(0);
-                *entry = entry.saturating_add(w);
-            }
-        }
-
-        let top_backend = backend_weights
-            .into_iter()
-            .max_by(|(a_name, a_w), (b_name, b_w)| a_w.cmp(b_w).then_with(|| b_name.cmp(a_name)))
-            .map(|(name, _)| name.to_string());
-
-        out.push(DailyActivityBucket {
-            day: boundary.day.clone(),
-            total_tokens,
-            turn_count,
-            session_count: u32::try_from(sessions.len()).unwrap_or(u32::MAX),
-            top_backend,
-            intensity: 0,
-        });
+    #[derive(Clone, Default)]
+    struct Day<'a> {
+        total_tokens: u64,
+        turn_count: u64,
+        sessions: BTreeSet<&'a str>,
+        backend_weights: BTreeMap<&'a str, u64>,
     }
+
+    let mut days = vec![Day::default(); boundaries.len()];
+    for row in rows {
+        let after = boundaries.partition_point(|b| b.start_unix <= row.created_at);
+        let Some(index) = after.checked_sub(1) else {
+            continue;
+        };
+        if row.created_at >= boundaries[index].end_unix {
+            continue;
+        }
+        let day = &mut days[index];
+        day.total_tokens = day.total_tokens.saturating_add(row.total_tokens);
+        day.turn_count = day.turn_count.saturating_add(row.turn_count);
+        day.sessions.insert(&row.session_id);
+        let weight = day.backend_weights.entry(&row.backend).or_insert(0);
+        *weight = weight.saturating_add(usage_weight(row.total_tokens, row.turn_count));
+    }
+
+    let mut out: Vec<DailyActivityBucket> = boundaries
+        .iter()
+        .zip(days)
+        .map(|(boundary, day)| DailyActivityBucket {
+            day: boundary.day.clone(),
+            total_tokens: day.total_tokens,
+            turn_count: day.turn_count,
+            session_count: u32::try_from(day.sessions.len()).unwrap_or(u32::MAX),
+            top_backend: day
+                .backend_weights
+                .into_iter()
+                .max_by(|(a_name, a), (b_name, b)| a.cmp(b).then_with(|| b_name.cmp(a_name)))
+                .map(|(name, _)| name.to_string()),
+            intensity: 0,
+        })
+        .collect();
     assign_intensities(&mut out);
     out
 }
@@ -386,89 +394,15 @@ pub fn assign_intensities(buckets: &mut [DailyActivityBucket]) {
 }
 
 fn bucket_weight(b: &DailyActivityBucket) -> u64 {
-    if b.total_tokens > 0 {
-        b.total_tokens
+    usage_weight(b.total_tokens, b.turn_count)
+}
+
+fn usage_weight(tokens: u64, turns: u64) -> u64 {
+    if tokens > 0 {
+        tokens
     } else {
-        b.turn_count.saturating_mul(ACP_TURN_WEIGHT)
+        turns.saturating_mul(ACP_TURN_WEIGHT)
     }
-}
-
-type GroupedDayRow = (String, String, u64, u64, u32);
-
-fn read_grouped_day_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupedDayRow> {
-    let day: String = row.get(0)?;
-    let backend: String = row.get(1)?;
-    let tokens: i64 = row.get(2)?;
-    let turns: i64 = row.get(3)?;
-    let sessions: i64 = row.get(4)?;
-    Ok((
-        day,
-        backend,
-        u64::try_from(tokens).unwrap_or(0),
-        u64::try_from(turns).unwrap_or(0),
-        u32::try_from(sessions).unwrap_or(u32::MAX),
-    ))
-}
-
-fn assemble_buckets(day_labels: &[String], rows: &[GroupedDayRow]) -> Vec<DailyActivityBucket> {
-    struct DayAcc {
-        total_tokens: u64,
-        turn_count: u64,
-        session_count: u32,
-        backend_weights: BTreeMap<String, u64>,
-    }
-
-    let mut by_day: HashMap<&str, DayAcc> = HashMap::new();
-    for (day, backend, tokens, turns, sessions) in rows {
-        let acc = by_day.entry(day.as_str()).or_insert_with(|| DayAcc {
-            total_tokens: 0,
-            turn_count: 0,
-            session_count: 0,
-            backend_weights: BTreeMap::new(),
-        });
-        acc.total_tokens = acc.total_tokens.saturating_add(*tokens);
-        acc.turn_count = acc.turn_count.saturating_add(*turns);
-        acc.session_count = acc.session_count.max(*sessions);
-        let w = if *tokens > 0 {
-            *tokens
-        } else {
-            turns.saturating_mul(ACP_TURN_WEIGHT)
-        };
-        let entry = acc.backend_weights.entry(backend.clone()).or_insert(0);
-        *entry = entry.saturating_add(w);
-    }
-
-    day_labels
-        .iter()
-        .map(|day| {
-            if let Some(acc) = by_day.get(day.as_str()) {
-                let top_backend = acc
-                    .backend_weights
-                    .iter()
-                    .max_by(|(a_name, a_w), (b_name, b_w)| {
-                        a_w.cmp(b_w).then_with(|| b_name.cmp(a_name))
-                    })
-                    .map(|(name, _)| name.clone());
-                DailyActivityBucket {
-                    day: day.clone(),
-                    total_tokens: acc.total_tokens,
-                    turn_count: acc.turn_count,
-                    session_count: acc.session_count,
-                    top_backend,
-                    intensity: 0,
-                }
-            } else {
-                DailyActivityBucket {
-                    day: day.clone(),
-                    total_tokens: 0,
-                    turn_count: 0,
-                    session_count: 0,
-                    top_backend: None,
-                    intensity: 0,
-                }
-            }
-        })
-        .collect()
 }
 
 fn query_usage_grouped_by_backend(
@@ -621,16 +555,6 @@ fn parse_backend_kind(s: &str) -> Result<BackendKind, CoreError> {
             "unknown agent_backend in SQLite: '{other}'"
         ))),
     }
-}
-
-/// Builds `days` consecutive `YYYY-MM-DD` labels ending on `today_ymd`.
-fn build_calendar_window(today_ymd: &str, days: u32) -> Result<Vec<String>, CoreError> {
-    let today_num = parse_ymd_to_unix_days(today_ymd)
-        .ok_or_else(|| CoreError::InvalidData(format!("invalid date '{today_ymd}'")))?;
-    let start_num = today_num - i64::from(days.saturating_sub(1));
-    Ok((start_num..=today_num)
-        .map(format_ymd_from_unix_days)
-        .collect())
 }
 
 /// Returns the previous calendar day (`YYYY-MM-DD`) before `ymd`.

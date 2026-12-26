@@ -1,6 +1,7 @@
 //! What a turn gets besides its prompt: MCP tools, promoted side answers, and mentions.
 
 use super::{EngineShared, TurnScope, blocking, record_audit};
+use crate::activity;
 use crate::context::{Trust, frame};
 use crate::mentions::{Attachment, LocalContext, attach_local, attach_text, error_attachment};
 use crate::permissions::{BrokerVerdict, ToolActionKind};
@@ -15,7 +16,7 @@ use uuid::Uuid;
 use zeal_agents::ExternalToolSet;
 use zeal_plugins::{Found, Mention, find_mentions};
 use zeal_protocol::{
-    AttachedItem, AutonomyMode, PermissionDecision, ServerEvent, WorkspaceTrustState,
+    ActivityKind, AttachedItem, AutonomyMode, PermissionDecision, ServerEvent, WorkspaceTrustState,
 };
 use zeal_workspace::{GitBinary, find_git, github_origin};
 
@@ -316,6 +317,14 @@ impl EngineShared {
             ServerEvent::ContextTainted {
                 source: call.tool_name.clone(),
             },
+        )
+        .await;
+        activity::record(
+            &self.store,
+            &scope.session_id,
+            ActivityKind::McpCall,
+            id,
+            scope.backend,
         )
         .await;
         match extensions.run_mention(trust, call, &scope.cancel).await {

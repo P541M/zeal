@@ -2,6 +2,7 @@
 
 use super::{CommandOutcome, CoreEngine, blocking};
 use crate::CoreError;
+use crate::activity;
 use crate::bridge::{AgentCapability, DEFAULT_MAX_DELEGATION_DEPTH};
 use crate::hooks::{HookContext, HookSet, run_hook};
 use crate::permissions::{
@@ -381,9 +382,12 @@ impl CoreEngine {
         });
 
         let (ev_tx, mut ev_rx) = mpsc::channel::<BackendEvent>(128);
+        let activity_store = Arc::clone(&self.store);
+        let activity_sid = session_id.clone();
         let collect = tokio::spawn(async move {
             let mut out = String::new();
             while let Some(ev) = ev_rx.recv().await {
+                activity::record_event(&activity_store, &activity_sid, chosen_kind, &ev).await;
                 if let BackendEvent::TokenDelta(delta) = ev {
                     out.push_str(&delta);
                 }

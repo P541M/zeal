@@ -2,6 +2,7 @@
 
 use super::{CommandOutcome, CoreEngine, EngineShared, blocking};
 use crate::CoreError;
+use crate::activity;
 use crate::bridge::{
     AgentCapability, BridgeDispatcher, DEFAULT_MAX_DELEGATION_DEPTH, InternalMcpBridge,
 };
@@ -18,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use zeal_agents::{ExternalToolDef, ExternalToolOutput, ExternalToolSet, ExternalTools};
-use zeal_protocol::{AutonomyMode, BackendKind, MemoryProvenance, MemoryScope};
+use zeal_protocol::{ActivityKind, AutonomyMode, BackendKind, MemoryProvenance, MemoryScope};
 use zeal_tools::lsp::LspManager;
 
 /// Wires live Zeal subsystems (Orchestrator, SymbolIndexes, LspManager, Memory)
@@ -42,6 +43,36 @@ impl CoreBridgeDispatcher {
             orchestrator,
             bridge_url,
             cancel,
+        }
+    }
+
+    /// Counts a plugin call of an external agent. Its own events name only the bridge.
+    async fn record_plugin_call(&self, cap: &AgentCapability, tool: &str) {
+        let Some((plugin, _)) = tool
+            .strip_prefix("zeal_plugin_")
+            .and_then(|rest| rest.split_once("__"))
+        else {
+            return;
+        };
+        if !cap.enabled_plugins.contains(plugin) {
+            return;
+        }
+        let store = Arc::clone(&self.shared.store);
+        let (agent_id, session_id) = (cap.agent_id.clone(), cap.session_id.clone());
+        let backend = blocking(move || match store.get_agent(&agent_id) {
+            Ok(agent) => Ok(agent.backend),
+            Err(_) => Ok(store.get_session(&session_id)?.active_backend),
+        })
+        .await;
+        if let Ok(backend) = backend {
+            activity::record(
+                &self.shared.store,
+                &cap.session_id,
+                ActivityKind::McpCall,
+                plugin,
+                backend,
+            )
+            .await;
         }
     }
 }
@@ -276,6 +307,7 @@ impl BridgeDispatcher for CoreBridgeDispatcher {
                         blocking(move || Ok(WorkspaceTrust::evaluate(&store, &ws_root_str)))
                             .await
                             .map_err(|err| err.to_string())?;
+                    self.record_plugin_call(&cap, other).await;
                     ext.call_plugin_bridge_tool(
                         &trust,
                         &cap.enabled_plugins,

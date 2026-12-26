@@ -740,6 +740,10 @@ async fn write_ndjson<W: AsyncWrite + Unpin>(
 }
 
 fn summarize_tool_input(input: &Value) -> String {
+    // The `Skill` tool: its other argument, free text, would hide the name.
+    if let Some(skill) = input.get("skill").and_then(Value::as_str) {
+        return truncate_chars(skill, 120);
+    }
     if let Some(cmd) = input.get("command").and_then(Value::as_str) {
         return truncate_chars(cmd, 120);
     }
@@ -806,5 +810,11 @@ mod tests {
             guard.path.clone()
         };
         assert!(!path.exists(), "bridge config file must be removed on drop");
+    }
+
+    #[test]
+    fn a_skill_call_is_summarized_by_its_name() {
+        let input = serde_json::json!({ "args": "x".repeat(200), "skill": "team:review" });
+        assert_eq!(summarize_tool_input(&input), "team:review");
     }
 }

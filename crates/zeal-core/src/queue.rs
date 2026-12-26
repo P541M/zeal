@@ -3,6 +3,7 @@
 //! rate-limit fallback routing (D13, D14, D20).
 
 use crate::CoreError;
+use crate::activity;
 use crate::bridge::{AgentCapability, CapabilityRegistry, DEFAULT_MAX_DELEGATION_DEPTH};
 use crate::config::{AcpSettings, QueueConfig, SandboxSettings};
 use crate::engine::{BackendRegistry, PendingPermission, resolve_acp_agent_config};
@@ -632,24 +633,13 @@ impl TaskQueueScheduler {
         .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?
         .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?;
 
-        // Best-effort activity recording for queued background task execution.
-        let store_act = Arc::clone(&self.deps.store);
-        let act_sid = session_id.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Err(err) = store_act.record_activity(
-                &act_sid,
-                ActivityKind::SubagentCall,
-                initial_backend.as_str(),
-                initial_backend,
-            ) {
-                tracing::warn!(
-                    session_id = %act_sid,
-                    backend = initial_backend.as_str(),
-                    error = %err,
-                    "failed to record queued task subagent_call activity"
-                );
-            }
-        })
+        activity::record(
+            &self.deps.store,
+            &session_id,
+            ActivityKind::SubagentCall,
+            initial_backend.as_str(),
+            initial_backend,
+        )
         .await;
 
         // Persist the initial user message so handoffs have full context.
@@ -805,6 +795,7 @@ impl TaskQueueScheduler {
 
             let forward = tokio::spawn(async move {
                 while let Some(ev) = ev_rx.recv().await {
+                    activity::record_event(&store_ev, &sid_ev, rl_backend, &ev).await;
                     match ev {
                         BackendEvent::RateLimitHit {
                             reset_at_unix,

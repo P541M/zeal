@@ -589,6 +589,16 @@ fn map_notification(method: &str, params: &Value) -> Vec<BackendEvent> {
                         input_summary: truncate_chars(&cmd, 120),
                     }]
                 }
+                "mcpToolCall" => {
+                    let name =
+                        |key: &str| item.get(key).and_then(Value::as_str).unwrap_or("unknown");
+                    let arguments = item.get("arguments").unwrap_or(&Value::Null);
+                    vec![BackendEvent::ToolCallStarted {
+                        call_id,
+                        tool_name: format!("mcp__{}__{}", name("server"), name("tool")),
+                        input_summary: truncate_chars(&arguments.to_string(), 120),
+                    }]
+                }
                 "fileChange" => {
                     let paths = extract_change_paths(item.get("changes").unwrap_or(&Value::Null));
                     vec![BackendEvent::ToolCallStarted {
@@ -626,7 +636,7 @@ fn map_notification(method: &str, params: &Value) -> Vec<BackendEvent> {
                 return Vec::new();
             };
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-            if !matches!(item_type, "commandExecution" | "fileChange") {
+            if !matches!(item_type, "commandExecution" | "fileChange" | "mcpToolCall") {
                 return Vec::new();
             }
             let call_id = item
@@ -639,6 +649,7 @@ fn map_notification(method: &str, params: &Value) -> Vec<BackendEvent> {
             let is_error = exit_code.is_some_and(|c| c != 0) || status == "failed";
             let summary = item
                 .get("aggregatedOutput")
+                .or_else(|| item.pointer("/error/message"))
                 .and_then(Value::as_str)
                 .map(|s| truncate_chars(s, 120))
                 .unwrap_or_else(|| status.to_string());

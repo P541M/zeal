@@ -2157,21 +2157,23 @@ impl EventStore {
         Ok(entries)
     }
 
-    /// Lists all persisted worktree records belonging to sessions in `workspace_root`.
+    /// Lists all persisted worktree records belonging to sessions in `workspace_root`,
+    /// however those sessions spelled its path.
     pub fn list_worktrees_for_workspace(
         &self,
         workspace_root: &str,
     ) -> Result<Vec<WorktreeRecord>, CoreError> {
+        let key = crate::trust::workspace_key(Path::new(workspace_root)).ok();
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT w.id, w.session_id, w.path, w.branch, w.base_oid, w.status, w.created_at
              FROM worktrees w
              INNER JOIN sessions s ON s.id = w.session_id
              INNER JOIN workspaces ws ON ws.id = s.workspace_id
-             WHERE ws.root_path = ?1
+             WHERE ws.root_path = ?1 OR ws.canonical_key = ?2
              ORDER BY w.created_at ASC, w.id ASC",
         )?;
-        let rows = stmt.query_map(params![workspace_root], |row| {
+        let rows = stmt.query_map(params![workspace_root, key], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -2236,9 +2238,9 @@ impl EventStore {
         let active_agent: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM agents
-                 WHERE worktree_path = ?1 AND status = 'running'
+                 WHERE (worktree_id = ?1 OR worktree_path = ?2) AND status = 'running'
                  LIMIT 1",
-                params![worktree_path],
+                params![worktree_id, worktree_path],
                 |r| r.get(0),
             )
             .optional()?;

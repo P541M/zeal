@@ -2,6 +2,7 @@
 //! monotonic capability attenuation, and immediate cancel/token revocation (D18, D20).
 
 use crate::CoreError;
+use crate::activity;
 use crate::bridge::{AgentCapability, CapabilityRegistry};
 use crate::config::{AcpSettings, SandboxSettings};
 use crate::engine::{BackendRegistry, resolve_acp_agent_config};
@@ -283,24 +284,13 @@ impl Orchestrator {
             .await
             .map_err(|err| CoreError::Internal(format!("persist agent failed: {err}")))??;
 
-        let store_act = Arc::clone(&self.store);
-        let act_sid = req.parent_session_id.clone();
-        let act_backend = req.backend;
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Err(err) = store_act.record_activity(
-                &act_sid,
-                ActivityKind::SubagentCall,
-                act_backend.as_str(),
-                act_backend,
-            ) {
-                warn!(
-                    session_id = %act_sid,
-                    backend = act_backend.as_str(),
-                    error = %err,
-                    "failed to record subagent_call activity"
-                );
-            }
-        })
+        activity::record(
+            &self.store,
+            &req.parent_session_id,
+            ActivityKind::SubagentCall,
+            req.backend.as_str(),
+            req.backend,
+        )
         .await;
 
         self.run_child_turn(
@@ -516,9 +506,11 @@ impl Orchestrator {
         let (ev_tx, mut ev_rx) = mpsc::channel::<BackendEvent>(128);
         let store_ext = Arc::clone(&self.store);
         let aid_ext = child_agent_id.clone();
+        let sid_act = session_id.clone();
         let collect = tokio::spawn(async move {
             let mut text = String::new();
             while let Some(ev) = ev_rx.recv().await {
+                activity::record_event(&store_ext, &sid_act, backend_kind, &ev).await;
                 match ev {
                     BackendEvent::TokenDelta(delta) => text.push_str(&delta),
                     BackendEvent::ExternalSessionId(ext_id) if !ext_id.is_empty() => {

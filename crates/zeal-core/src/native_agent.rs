@@ -1,6 +1,7 @@
 //! Native Rust agent backend driving direct LLM SSE providers (`zeal-llm`),
 //! native file/search/shell tools (`zeal-tools`), and `SKILL.md` progressive disclosure.
 
+use crate::activity;
 use crate::code_intel::{SymbolIndexes, is_excluded};
 use crate::config::{ContextConfig, LlmConfig, MemoryConfig, RepoMapConfig};
 use crate::context::{self, Budget, Conversation, FRAME_RULES, Trust, frame};
@@ -1310,24 +1311,13 @@ async fn run_tool_dispatch(
             };
             match project_ctx.load_skill_body(&name) {
                 Some(body) => {
-                    let store_act = Arc::clone(store);
-                    let sid = session_id.to_string();
-                    let skill_name = name.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Err(err) = store_act.record_activity(
-                            &sid,
-                            ActivityKind::SkillCall,
-                            &skill_name,
-                            BackendKind::Native,
-                        ) {
-                            tracing::warn!(
-                                session_id = %sid,
-                                skill = %skill_name,
-                                error = %err,
-                                "failed to record skill_call activity"
-                            );
-                        }
-                    })
+                    activity::record(
+                        store,
+                        session_id,
+                        ActivityKind::SkillCall,
+                        &name,
+                        BackendKind::Native,
+                    )
                     .await;
                     (body.to_string(), false)
                 }

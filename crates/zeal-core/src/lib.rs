@@ -1,6 +1,7 @@
 //! Core session state, event store, config, and orchestration engine for Zeal.
 
 pub mod acl;
+mod activity;
 pub mod bridge;
 mod checkpoints;
 pub(crate) mod code_intel;

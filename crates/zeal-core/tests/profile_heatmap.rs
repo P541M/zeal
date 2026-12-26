@@ -1,12 +1,17 @@
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
+use zeal_core::memory::NewMemory;
 use zeal_core::profile::{
     DayBoundary, DaySchedule, RawLedgerPoint, compute_buckets_from_boundaries,
     compute_profile_stats, compute_profile_stats_with_schedule, compute_streak,
 };
+use zeal_core::store::{AgentRecord, TaskRecord};
 use zeal_core::usage::{LedgerEntry, TurnUsage};
-use zeal_core::{EventStore, workspace_key};
-use zeal_protocol::{ActivityKind, AutonomyMode, BackendKind, ServerEvent};
+use zeal_core::{EventStore, PermissionAuditRecord, WorktreeRecord, workspace_key};
+use zeal_protocol::{
+    ActivityKind, AutonomyMode, BackendKind, MemoryProvenance, MemoryScope, PermissionDecision,
+    ServerEvent, TaskIsolation, TaskStatus, WorktreeStatus,
+};
 
 fn open_test_store() -> (TempDir, std::path::PathBuf, EventStore, String) {
     let dir = TempDir::new().expect("temp dir");
@@ -500,6 +505,7 @@ fn v6_database_migrates_to_v7_and_keeps_all_data() {
                 incomplete: false,
             })
             .expect("usage");
+        fill_other_tables(&store, &ws_str, &session.id);
         session.id
     };
 
@@ -513,9 +519,22 @@ fn v6_database_migrates_to_v7_and_keeps_all_data() {
         )
         .expect("downgrade to v6");
     }
+    let before = dump_tables(&db_path);
+    for table in [
+        "tasks",
+        "agents",
+        "worktrees",
+        "memories",
+        "permission_audit",
+    ] {
+        assert!(!before[table].is_empty(), "{table} has no row to keep");
+    }
 
     // Reopen through EventStore: migrates v6 -> v7 cleanly without losing data.
     let store = EventStore::open(&db_path).expect("migrate v6 -> v7");
+    for (table, rows) in &before {
+        assert_eq!(&dump_tables(&db_path)[table], rows, "{table} changed");
+    }
     let session = store.get_session(&session_id).expect("session kept");
     assert_eq!(session.title, "phase-4b-session");
     assert_eq!(store.events_since(&session_id, 0).expect("events").len(), 1);
@@ -543,4 +562,276 @@ fn v6_database_migrates_to_v7_and_keeps_all_data() {
             .expect("check table");
         assert_eq!(exists, 1, "expected table {table} to exist");
     }
+}
+
+fn seed_session(store: &EventStore, ws: &str) -> zeal_core::SessionRecord {
+    store
+        .create_session_with_options(
+            ws,
+            Some("profile"),
+            BackendKind::Claude,
+            None,
+            AutonomyMode::Supervised,
+        )
+        .expect("create session")
+}
+
+fn insert_tokens_at(
+    db_path: &std::path::Path,
+    id: &str,
+    session: &zeal_core::SessionRecord,
+    backend: &str,
+    tokens: i64,
+    created_at: i64,
+) {
+    insert_ledger_row_at(
+        db_path,
+        id,
+        &session.id,
+        &session.workspace_id,
+        backend,
+        None,
+        None,
+        Some(tokens),
+        None,
+        None,
+        None,
+        1,
+        created_at,
+    );
+}
+
+#[test]
+fn range_totals_cover_exactly_the_days_of_the_heatmap() {
+    let (_dir, db_path, store, ws) = open_test_store();
+    let session = seed_session(&store, &ws);
+    // UTC-5, so that the first local midnight differs from the UTC one.
+    let offset: i64 = -5 * 3600;
+    let now: i64 = 1_798_200_000;
+    let today = (now + offset).div_euclid(86_400);
+    let first_midnight = (today - 6) * 86_400 - offset;
+    insert_tokens_at(&db_path, "in", &session, "claude", 10, first_midnight);
+    insert_tokens_at(
+        &db_path,
+        "out",
+        &session,
+        "codex",
+        1_000,
+        first_midnight - 1,
+    );
+    for (at, name) in [(first_midnight, "in"), (first_midnight - 1, "out")] {
+        store
+            .record_activity_at(
+                &session.id,
+                ActivityKind::McpCall,
+                name,
+                BackendKind::Claude,
+                at,
+            )
+            .expect("record");
+    }
+
+    let schedule = DaySchedule::FixedOffsetSecs(offset);
+    let stats =
+        compute_profile_stats_with_schedule(&store, 7, now, &schedule).expect("7 day stats");
+    assert_eq!(stats.daily_heatmap.len(), 7);
+    assert_eq!(stats.daily_heatmap[0].total_tokens, 10);
+    assert_eq!(stats.total_tokens, 10);
+    assert_eq!(stats.by_backend.len(), 1);
+    assert_eq!(stats.by_model.len(), 1);
+    assert_eq!(stats.mcp_calls, 1);
+    assert_eq!(stats.top_mcp.len(), 1);
+}
+
+#[test]
+fn local_days_match_the_totals_and_the_local_date_of_the_system() {
+    let (_dir, db_path, store, ws) = open_test_store();
+    let session = seed_session(&store, &ws);
+    let now: i64 = 1_798_200_000;
+    // One row every hour for ten days, more than the seven days asked for.
+    for hour in 0..240 {
+        let id = format!("h{hour}");
+        insert_tokens_at(&db_path, &id, &session, "claude", 1, now - hour * 3600);
+    }
+
+    let stats = compute_profile_stats(&store, 7, now).expect("local stats");
+    let shown: u64 = stats.daily_heatmap.iter().map(|b| b.total_tokens).sum();
+    assert_eq!(stats.total_tokens, shown);
+
+    let conn = Connection::open(&db_path).expect("raw open");
+    for bucket in &stats.daily_heatmap {
+        let expected: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM usage_ledger
+                 WHERE date(created_at, 'unixepoch', 'localtime') = ?1",
+                params![bucket.day],
+                |r| r.get(0),
+            )
+            .expect("count of the day");
+        assert_eq!(bucket.total_tokens, expected as u64, "{}", bucket.day);
+    }
+}
+
+#[test]
+fn sessions_of_different_backends_on_one_day_are_all_counted() {
+    let (_dir, db_path, store, ws) = open_test_store();
+    let now: i64 = 1_798_200_000;
+    let shared = seed_session(&store, &ws);
+    let other = seed_session(&store, &ws);
+    insert_tokens_at(&db_path, "a", &shared, "claude", 10, now);
+    insert_tokens_at(&db_path, "b", &shared, "codex", 10, now - 60);
+    insert_tokens_at(&db_path, "c", &other, "codex", 10, now - 7200);
+    insert_tokens_at(&db_path, "d", &seed_session(&store, &ws), "native", 10, now);
+
+    let stats =
+        compute_profile_stats_with_schedule(&store, 1, now, &DaySchedule::FixedOffsetSecs(0))
+            .expect("stats");
+    assert_eq!(stats.daily_heatmap[0].session_count, 3);
+}
+
+#[test]
+fn the_streak_does_not_depend_on_the_range_and_can_exceed_a_year() {
+    let (_dir, db_path, store, ws) = open_test_store();
+    let session = seed_session(&store, &ws);
+    let now: i64 = 1_798_200_000;
+    for day in 0..400 {
+        let id = format!("d{day}");
+        insert_tokens_at(&db_path, &id, &session, "claude", 1, now - day * 86_400);
+    }
+    // A gap of one day before an older day of use.
+    insert_tokens_at(&db_path, "old", &session, "claude", 1, now - 401 * 86_400);
+
+    for days in [0, 7, 30, 90] {
+        let schedule = DaySchedule::FixedOffsetSecs(0);
+        let stats =
+            compute_profile_stats_with_schedule(&store, days, now, &schedule).expect("stats");
+        assert_eq!(stats.streak_days, 400, "range {days}");
+    }
+}
+
+/// Every row of every table, as text.
+fn dump_tables(
+    db_path: &std::path::Path,
+) -> std::collections::BTreeMap<String, Vec<Vec<rusqlite::types::Value>>> {
+    let conn = Connection::open(db_path).expect("raw open");
+    let mut names = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .expect("tables");
+    let names: Vec<String> = names
+        .query_map([], |r| r.get(0))
+        .expect("tables")
+        .map(|name| name.expect("name"))
+        .collect();
+    names
+        .into_iter()
+        .map(|name| {
+            let mut stmt = conn
+                .prepare(&format!("SELECT * FROM \"{name}\""))
+                .expect("select");
+            let columns = stmt.column_count();
+            let rows = stmt
+                .query_map([], |r| (0..columns).map(|i| r.get(i)).collect())
+                .expect("rows")
+                .map(|row| row.expect("row"))
+                .collect();
+            (name, rows)
+        })
+        .collect()
+}
+
+fn fill_other_tables(store: &EventStore, ws: &str, session_id: &str) {
+    let worktree = WorktreeRecord {
+        id: "wt-1".to_string(),
+        session_id: session_id.to_string(),
+        path: format!("{ws}/.zeal/worktrees/wt-1"),
+        branch: "zeal/s/wt-1".to_string(),
+        base_oid: "abc".to_string(),
+        status: WorktreeStatus::Active,
+        created_at: 1,
+    };
+    store.insert_worktree(&worktree).expect("worktree");
+    store
+        .insert_agent(&AgentRecord {
+            id: "ag-1".to_string(),
+            session_id: session_id.to_string(),
+            parent_agent_id: None,
+            backend: BackendKind::Codex,
+            external_session_id: None,
+            worktree_id: Some("wt-1".to_string()),
+            worktree_path: Some(worktree.path),
+            branch_name: Some(worktree.branch),
+            autonomy_mode: AutonomyMode::Supervised,
+            status: "completed".to_string(),
+            rate_limited_until: None,
+            created_at: 1,
+        })
+        .expect("agent");
+    store
+        .insert_task(&TaskRecord {
+            id: "task-1".to_string(),
+            workspace_id: store.ensure_workspace(ws).expect("workspace"),
+            workspace_root: ws.to_string(),
+            prompt: "do it".to_string(),
+            backend: None,
+            model: None,
+            acp_agent: None,
+            isolation: TaskIsolation::Worktree,
+            autonomy_mode: AutonomyMode::Supervised,
+            verification_gate: None,
+            status: TaskStatus::Done,
+            session_id: Some(session_id.to_string()),
+            worktree_id: Some("wt-1".to_string()),
+            error: None,
+            created_at: 1,
+            finished_at: Some(2),
+        })
+        .expect("task");
+    store
+        .record_permission_audit(&PermissionAuditRecord {
+            id: "audit-1".to_string(),
+            session_id: session_id.to_string(),
+            agent_id: None,
+            backend: "codex".to_string(),
+            tool_name: "Bash".to_string(),
+            args_json: "{}".to_string(),
+            decision: PermissionDecision::Deny,
+            rule_matched: "rule".to_string(),
+            decided_by: "user".to_string(),
+            created_at: 1,
+        })
+        .expect("audit");
+    store
+        .save_memory(&NewMemory {
+            scope: MemoryScope::Workspace,
+            workspace_root: ws,
+            content: "remember",
+            provenance: MemoryProvenance::User,
+            approved_by_user: true,
+            source_session_id: Some(session_id),
+        })
+        .expect("memory");
+    store
+        .set_workspace_trust(&workspace_key(ws.as_ref()).expect("key"), ws, Some("hash"))
+        .expect("trust");
+}
+
+#[test]
+fn worktrees_are_found_for_every_spelling_of_the_workspace() {
+    let (_dir, _db_path, store, ws) = open_test_store();
+    let session = seed_session(&store, &ws);
+    fill_other_tables(&store, &ws, &session.id);
+
+    let other_spelling = format!("{ws}/../ws");
+    for root in [&ws, &other_spelling] {
+        let found = store.list_worktrees_for_workspace(root).expect("list");
+        assert_eq!(found.len(), 1, "{root}");
+    }
+    let elsewhere = tempfile::TempDir::new().expect("dir");
+    let elsewhere = elsewhere.path().to_string_lossy().into_owned();
+    assert!(
+        store
+            .list_worktrees_for_workspace(&elsewhere)
+            .expect("list")
+            .is_empty()
+    );
 }

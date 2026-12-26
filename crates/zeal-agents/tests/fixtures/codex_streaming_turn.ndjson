@@ -5,6 +5,8 @@
 {"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"cmd_1","type":"commandExecution","command":"cargo test"}}}
 {"jsonrpc":"2.0","method":"item/commandExecution/outputDelta","params":{"itemId":"cmd_1","delta":"running 4 tests\n"}}
 {"jsonrpc":"2.0","method":"item/completed","params":{"item":{"id":"cmd_1","type":"commandExecution","status":"completed","exitCode":0,"aggregatedOutput":"test result: ok. 4 passed"}}}
+{"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"mcp_1","type":"mcpToolCall","server":"github","tool":"list_issues","status":"inProgress","arguments":{"state":"open"}}}}
+{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"id":"mcp_1","type":"mcpToolCall","server":"github","tool":"list_issues","status":"failed","error":{"message":"not found"}}}}
 {"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"All tests "}}
 {"jsonrpc":"2.0","method":"future/unknownEvent","params":{"foo":"bar"}}
 {"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"passed."}}
