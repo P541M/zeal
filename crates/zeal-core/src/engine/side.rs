@@ -104,7 +104,7 @@ impl CoreEngine {
             .await?
             .ok_or_else(|| CoreError::Internal("side question was not stored".to_string()))?;
 
-        let model = self
+        let model = shared
             .config
             .side_chat
             .model
@@ -245,7 +245,7 @@ async fn answer_side_question(
             Some(resolve_ledger_model(
                 BackendKind::Native,
                 model.as_deref(),
-                &shared.default_llm_model,
+                &shared.config.llm.default_model,
             )),
         ),
         // Nothing was sent, for example because there is no API key.

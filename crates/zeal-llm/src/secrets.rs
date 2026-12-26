@@ -4,7 +4,7 @@ use crate::LlmError;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Mutex;
-use zeal_protocol::LlmProviderKind;
+use zeal_protocol::{ApiKeySource, LlmProviderKind};
 
 const KEYRING_SERVICE: &str = "zeal";
 
@@ -61,6 +61,14 @@ pub trait SecretStore: Send + Sync {
     /// Deletes any stored key for `provider`.
     fn delete_api_key(&self, provider: LlmProviderKind) -> Result<(), LlmError>;
 
+    /// Tells where the API key for `provider` comes from, never the key itself.
+    fn api_key_source(&self, provider: LlmProviderKind) -> Result<ApiKeySource, LlmError> {
+        Ok(match self.get_api_key(provider)? {
+            Some(_) => ApiKeySource::Keychain,
+            None => ApiKeySource::None,
+        })
+    }
+
     /// Looks up a named secret (stored under keychain account `"mcp:<name>"`),
     /// returning `Ok(None)` if not configured.
     fn get_named(&self, name: &str) -> Result<Option<SecretString>, LlmError>;
@@ -108,6 +116,14 @@ impl KeyringSecretStore {
 }
 
 impl SecretStore for KeyringSecretStore {
+    fn api_key_source(&self, provider: LlmProviderKind) -> Result<ApiKeySource, LlmError> {
+        Ok(match self.key_source(provider)? {
+            Some("env") => ApiKeySource::Environment,
+            Some(_) => ApiKeySource::Keychain,
+            None => ApiKeySource::None,
+        })
+    }
+
     fn get_api_key(&self, provider: LlmProviderKind) -> Result<Option<SecretString>, LlmError> {
         if let Some(env_val) = read_env_key(provider) {
             return Ok(Some(env_val));

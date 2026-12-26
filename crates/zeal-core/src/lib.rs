@@ -24,7 +24,9 @@ pub mod queue;
 pub mod review;
 pub mod routing;
 pub mod sandbox;
+mod settings;
 pub mod side_chat;
+mod storage;
 pub mod store;
 pub mod terminal;
 pub mod transport;
@@ -39,15 +41,16 @@ pub use bridge::{
     AgentCapability, BridgeDispatcher, BridgeToken, CapabilityRegistry, InternalMcpBridge,
 };
 pub use config::{
-    AcpAgentEntry, AcpSettings, CheckpointConfig, CodexSettings, ContextConfig, DaemonConfig,
-    LlmConfig, LoggingConfig, LspConfig, LspServerConfig, McpConfig, MemoryConfig,
-    PermissionsConfig, PluginSettings, QueueConfig, RepoMapConfig, ReviewConfig, RoutingConfig,
-    SandboxSettings, SideChatConfig, ZealConfig,
+    AcpAgentEntry, AcpSettings, AppearanceConfig, CheckpointConfig, CodexSettings, ContextConfig,
+    DaemonConfig, KeybindingsConfig, LiveConfig, LlmConfig, LoggingConfig, LspConfig,
+    LspServerConfig, McpConfig, MemoryConfig, NotificationConfig, PermissionsConfig,
+    PluginSettings, QueueConfig, RepoMapConfig, ReviewConfig, RoutingConfig, SandboxSettings,
+    SideChatConfig, ZealConfig,
 };
 pub use engine::{BackendRegistry, CommandOutcome, CoreEngine};
 pub use handoff::{HandoffRecord, MAX_HANDOFF_BYTES, build_handoff_bundle};
 pub use hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
-pub use instructions::{InstructionFile, ProjectContext, SkillMeta};
+pub use instructions::{DisabledSkills, InstructionFile, ProjectContext, SkillMeta};
 pub use native_agent::{NativeAgentBackend, native_tool_definitions};
 pub use orchestrator::{DelegationRequest, DelegationResult, Orchestrator};
 pub use paths::ZealPaths;
@@ -59,7 +62,7 @@ pub use queue::{NoopNotifier, Notifier, OsNotifier, TaskQueueScheduler};
 pub use review::{parse_review_findings, select_reviewer_backend};
 pub use routing::{RateLimitTracker, TRACKED_PROVIDERS};
 pub use store::{
-    CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,
+    CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord, TaskRecord,
     WorktreeRecord,
 };
 pub use transport::InProcessClient;

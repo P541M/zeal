@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use zeal_agents::{ExternalToolDef, ExternalToolOutput, ExternalToolSet, ExternalTools};
@@ -36,16 +36,39 @@ const MAX_DEFINITION_BYTES: usize = 64 * 1024;
 /// Prefix that keeps the servers of a repository apart from all others.
 const PROJECT_PREFIX: &str = "project-";
 
+/// Plugins, global servers, and server limits of the user's configuration.
+struct Configured {
+    sandbox: SandboxSettings,
+    catalog: Arc<PluginCatalog>,
+    servers: BTreeMap<String, McpServerConfig>,
+}
+
+impl Configured {
+    /// The running servers by name: those of the user and of enabled plugins.
+    fn server(&self, name: &str) -> Option<&McpServerConfig> {
+        self.servers.get(name).or_else(|| {
+            self.catalog
+                .enabled()
+                .find(|plugin| plugin.id == name)
+                .map(|plugin| &plugin.server)
+        })
+    }
+
+    fn names(&self) -> impl Iterator<Item = &String> {
+        self.servers
+            .keys()
+            .chain(self.catalog.enabled().map(|plugin| &plugin.id))
+    }
+}
+
 /// MCP servers of the user, of plugins, and of trusted repositories.
 pub struct Extensions {
-    catalog: Arc<PluginCatalog>,
+    configured: RwLock<Arc<Configured>>,
     manager: McpManager,
-    servers: BTreeMap<String, McpServerConfig>,
     /// Working directory of global and plugin servers: `npx` in the workspace would run
     /// programs from the repository.
     server_dir: PathBuf,
     state_dir: PathBuf,
-    sandbox: SandboxSettings,
     turn_wait: Duration,
     /// Problems already reported, by workspace, as server and kind of problem.
     reported: Mutex<HashMap<String, HashSet<(String, Problem)>>>,
@@ -86,25 +109,59 @@ impl Extensions {
         let server_dir = prepare_mcp_server_dir(state_dir);
         let turn_wait = TURN_WAIT.min(limits.start_timeout);
         Self {
-            catalog,
+            configured: RwLock::new(Arc::new(Configured {
+                sandbox: config.sandbox.clone(),
+                catalog,
+                servers: config.mcp.servers.clone(),
+            })),
             manager: McpManager::new(hooks, value_resolver(secrets), limits),
-            servers: config.mcp.servers.clone(),
             server_dir,
             state_dir: state_dir.to_path_buf(),
-            sandbox: config.sandbox.clone(),
             turn_wait,
             reported: Mutex::new(HashMap::new()),
         }
     }
 
+    fn configured(&self) -> Arc<Configured> {
+        Arc::clone(
+            &self
+                .configured
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Uses changed settings from the next turn on. Returns the servers that are no longer
+    /// what the user approved, because they are gone or start differently.
+    pub fn reload(&self, config: &ZealConfig, catalog: PluginCatalog) -> Vec<String> {
+        let next = Arc::new(Configured {
+            sandbox: config.sandbox.clone(),
+            catalog: Arc::new(catalog),
+            servers: config.mcp.servers.clone(),
+        });
+        let previous = std::mem::replace(
+            &mut *self
+                .configured
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+            Arc::clone(&next),
+        );
+        previous
+            .names()
+            .filter(|name| previous.server(name) != next.server(name))
+            .cloned()
+            .collect()
+    }
+
     /// Servers of the user, plus those of a trusted project, minus disabled ones.
     fn specs(&self, trust: &WorkspaceTrust) -> Vec<ServerSpec> {
         let root = PathBuf::from(&trust.workspace_root);
-        let global = self
+        let configured = self.configured();
+        let global = configured
             .servers
             .iter()
             .map(|(name, config)| (name.clone(), config, Origin::Global));
-        let plugins = self
+        let plugins = configured
             .catalog
             .enabled()
             .map(|plugin| (plugin.id.clone(), &plugin.server, Origin::Plugin));
@@ -124,7 +181,13 @@ impl Extensions {
             .filter(|(name, _, _)| !trust.policy.mcp.disabled.contains(name))
             .map(|(name, config, origin)| {
                 let sandbox_policy = (!config.command.is_empty()).then(|| {
-                    build_mcp_sandbox_policy(&self.sandbox, &root, &self.state_dir, &name, origin)
+                    build_mcp_sandbox_policy(
+                        &configured.sandbox,
+                        &root,
+                        &self.state_dir,
+                        &name,
+                        origin,
+                    )
                 });
                 ServerSpec {
                     name,
@@ -234,21 +297,25 @@ impl Extensions {
 
     /// IDs of all plugins, also of those that are off, so that their mentions get a reason.
     #[must_use]
-    pub fn plugin_ids(&self) -> Vec<&str> {
-        let plugins = self.catalog.plugins.iter();
-        plugins.map(|plugin| plugin.id.as_str()).collect()
+    pub fn plugin_ids(&self) -> Vec<String> {
+        let configured = self.configured();
+        let plugins = configured.catalog.plugins.iter();
+        plugins.map(|plugin| plugin.id.clone()).collect()
     }
 
     /// IDs of currently enabled plugins.
     #[must_use]
     pub fn enabled_plugin_ids(&self) -> HashSet<String> {
-        self.catalog.enabled().map(|p| p.id.clone()).collect()
+        let configured = self.configured();
+        let plugins = configured.catalog.enabled();
+        plugins.map(|p| p.id.clone()).collect()
     }
 
     /// Enabled plugins with their display names and configured `@plugin:pattern` mentions.
     #[must_use]
     pub fn enabled_plugin_mentions(&self) -> Vec<(String, String, Vec<String>)> {
-        self.catalog
+        self.configured()
+            .catalog
             .enabled()
             .map(|p| {
                 let mentions = p
@@ -271,7 +338,12 @@ impl Extensions {
         if allowed_plugins.is_empty() {
             return Vec::new();
         }
-        let enabled: HashSet<&str> = self.catalog.enabled().map(|p| p.id.as_str()).collect();
+        let configured = self.configured();
+        let enabled: HashSet<&str> = configured
+            .catalog
+            .enabled()
+            .map(|p| p.id.as_str())
+            .collect();
         let mut out = Vec::new();
         for status in self.manager.status(workspace_root) {
             if status.state != McpServerState::Ready {
@@ -316,7 +388,8 @@ impl Extensions {
                 "plugin '{plugin_id}' is not enabled on this agent's capability"
             ));
         }
-        let plugin = self
+        let configured = self.configured();
+        let plugin = configured
             .catalog
             .plugins
             .iter()
@@ -394,7 +467,8 @@ impl Extensions {
         vars: &BTreeMap<&str, String>,
         cancel: &CancellationToken,
     ) -> Result<PreparedMention, String> {
-        let plugin = self
+        let configured = self.configured();
+        let plugin = configured
             .catalog
             .plugins
             .iter()
@@ -500,12 +574,13 @@ impl Extensions {
     /// Skill directories of the enabled plugins, with the plugin ID.
     #[must_use]
     pub fn skill_dirs(&self) -> Vec<(String, PathBuf)> {
-        plugin_skill_dirs(&self.catalog)
+        plugin_skill_dirs(&self.configured().catalog)
     }
 
     /// All known servers and plugins with their state, without any configured value.
     #[must_use]
     pub fn list(&self, trust: &WorkspaceTrust) -> (Vec<McpServerInfo>, Vec<PluginInfo>) {
+        let configured = self.configured();
         let statuses: HashMap<String, ServerStatus> = self
             .manager
             .status(Path::new(&trust.workspace_root))
@@ -516,11 +591,11 @@ impl Extensions {
             WorkspaceTrustState::Trusted => None,
             _ => Some(McpServerState::Untrusted),
         };
-        let global = self
+        let global = configured
             .servers
             .iter()
             .map(|(name, config)| (name.clone(), config, ExtensionScope::Global, None));
-        let plugins = self
+        let plugins = configured
             .catalog
             .enabled()
             .map(|p| (p.id.clone(), &p.server, ExtensionScope::Plugin, None));
@@ -564,7 +639,7 @@ impl Extensions {
             })
             .collect();
 
-        let plugins = self
+        let plugins = configured
             .catalog
             .plugins
             .iter()
@@ -579,13 +654,19 @@ impl Extensions {
                     .collect(),
                 error: None,
             })
-            .chain(self.catalog.broken.iter().map(|(id, reason)| PluginInfo {
-                id: id.clone(),
-                name: id.clone(),
-                enabled: false,
-                mentions: Vec::new(),
-                error: Some(redact_secrets(reason)),
-            }))
+            .chain(
+                configured
+                    .catalog
+                    .broken
+                    .iter()
+                    .map(|(id, reason)| PluginInfo {
+                        id: id.clone(),
+                        name: id.clone(),
+                        enabled: false,
+                        mentions: Vec::new(),
+                        error: Some(redact_secrets(reason)),
+                    }),
+            )
             .collect();
         (servers, plugins)
     }
@@ -804,5 +885,43 @@ impl ExternalTools for TurnTools {
                 },
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::EventStore;
+    use zeal_llm::InMemorySecretStore;
+
+    #[tokio::test]
+    async fn reloaded_sandbox_limits_apply_to_servers() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = EventStore::open(&dir.path().join("zeal.db")).expect("store");
+        let trust = WorkspaceTrust::evaluate(&store, &dir.path().to_string_lossy());
+        let config = |max_processes: u32| {
+            let raw = format!(
+                "[sandbox]\nmax_processes = {max_processes}\n[mcp.servers.docs]\ncommand = [\"docs\"]\n"
+            );
+            ZealConfig::parse(Path::new("config.toml"), &raw).expect("config")
+        };
+        let catalog = || PluginCatalog::load(dir.path(), &BTreeMap::new(), &[]);
+        let extensions = Extensions::new(
+            &config(7),
+            Arc::new(catalog()),
+            &dir.path().join("state"),
+            Arc::new(InMemorySecretStore::default()),
+            ManagerHooks::default(),
+            Limits::default(),
+        );
+        let limit = || {
+            let specs = extensions.specs(&trust);
+            let spec = specs.iter().find(|spec| spec.name == "docs");
+            spec.and_then(|spec| spec.sandbox_policy.as_ref())
+                .and_then(|policy| policy.max_processes)
+        };
+        assert_eq!(limit(), Some(7));
+        extensions.reload(&config(9), catalog());
+        assert_eq!(limit(), Some(9));
     }
 }

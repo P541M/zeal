@@ -181,12 +181,8 @@ impl BridgeDispatcher for CoreBridgeDispatcher {
                         blocking(move || Ok(WorkspaceTrust::evaluate(&store, &ws_root_str)))
                             .await
                             .map_err(|err| err.to_string())?;
-                    let protected_globs: Vec<String> = self
-                        .shared
-                        .broker
-                        .protected_globs(&trust.policy.overlay)
-                        .cloned()
-                        .collect();
+                    let protected_globs: Vec<String> =
+                        self.shared.broker.protected_globs(&trust.policy.overlay);
                     let map = self
                         .shared
                         .symbols

@@ -119,6 +119,7 @@ impl EngineShared {
             .as_ref()
             .map(|extensions| extensions.plugin_ids())
             .unwrap_or_default();
+        let plugin_ids: Vec<&str> = plugin_ids.iter().map(String::as_str).collect();
         let found = find_mentions(text, &plugin_ids);
         if found.is_empty() {
             return Vec::new();
@@ -223,7 +224,7 @@ impl EngineShared {
         if !needed {
             return None;
         }
-        let configured = self.git_binary.clone();
+        let configured = self.config.checkpoints.git_binary.clone();
         let root = root.to_path_buf();
         blocking(move || Ok(find_git(configured.as_deref(), &root).ok()))
             .await

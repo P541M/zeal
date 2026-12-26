@@ -3,9 +3,11 @@
 use crate::diff_view::DiffReviewState;
 use crate::markdown::render_markdown_lines;
 use crate::queue_view::QueueDrawerState;
+use crate::settings_view::{SettingsContext, SettingsModalState, SettingsTab};
 use crate::side_view::SideChatView;
 use crate::slash::ExtensionSection;
 use crate::trust_view::{TrustReview, escape_untrusted};
+use crossterm::event::KeyEvent;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -62,6 +64,8 @@ pub enum ActiveModal {
         selected: usize,
     },
     Queue,
+    /// Profile, skills, configuration, and storage.
+    Settings,
 }
 
 /// Target option shown in the `Ctrl+H` backend handoff modal.
@@ -227,6 +231,7 @@ pub struct TuiApp {
     checkpoints: Option<Vec<CheckpointSummary>>,
     diff_review: DiffReviewState,
     queue_drawer: QueueDrawerState,
+    settings: SettingsModalState,
     active_modal: ActiveModal,
     /// Commands that follow from received events, sent by the event loop.
     outbox: Vec<ClientCommand>,
@@ -276,6 +281,7 @@ impl TuiApp {
             checkpoints: None,
             diff_review: DiffReviewState::default(),
             queue_drawer: QueueDrawerState::default(),
+            settings: SettingsModalState::default(),
             active_modal: ActiveModal::None,
             outbox: Vec::new(),
             replaying: true,
@@ -404,6 +410,7 @@ impl TuiApp {
         self.trust = None;
         self.checkpoints = None;
         self.pending_extension_section = None;
+        self.settings.reset_for_session();
         self.side_chat.close();
         self.clear_transcript();
     }
@@ -559,12 +566,30 @@ impl TuiApp {
 
     /// Closes any active overlay modal.
     pub fn close_modal(&mut self) {
+        self.settings.close();
         self.active_modal = ActiveModal::None;
     }
 
     /// Opens the `Ctrl+Q` Task Queue & Subagents drawer.
     pub fn open_queue_modal(&mut self) {
         self.active_modal = ActiveModal::Queue;
+    }
+
+    /// Opens the settings on `tab` and asks the daemon for what it shows.
+    pub fn open_settings_modal(&mut self, tab: SettingsTab) {
+        self.active_modal = ActiveModal::Settings;
+        let context = settings_context(&self.session_id, &self.trust);
+        self.outbox.extend(self.settings.open(tab, context));
+    }
+
+    /// Handles a key while the settings are open. They see every key first, so that no
+    /// typed secret can end up in the composer or trigger a shortcut.
+    pub(crate) fn settings_key(&mut self, key: KeyEvent) {
+        let context = settings_context(&self.session_id, &self.trust);
+        match self.settings.handle_key(key, context) {
+            Some(commands) => self.outbox.extend(commands),
+            None => self.close_modal(),
+        }
     }
 
     /// Returns the `CancelTask` command for the selected task in the Queue drawer.
@@ -632,6 +657,7 @@ impl TuiApp {
             }
             ActiveModal::DiffReview => self.diff_review.move_up(),
             ActiveModal::Queue => self.queue_drawer.move_up(),
+            ActiveModal::Settings => {}
         }
     }
 
@@ -662,6 +688,7 @@ impl TuiApp {
             }
             ActiveModal::DiffReview => self.diff_review.move_down(),
             ActiveModal::Queue => self.queue_drawer.move_down(),
+            ActiveModal::Settings => {}
         }
     }
 
@@ -881,6 +908,11 @@ impl TuiApp {
                 self.scroll_from_bottom.set(0);
             }
             ServerEvent::CommandRejected { reason } => {
+                if matches!(self.active_modal, ActiveModal::Settings) {
+                    // The modal sent it. The transcript and a running answer stay as they are.
+                    self.settings.set_rejected(&reason);
+                    return;
+                }
                 self.streaming_assistant = false;
                 self.streaming_thinking = false;
                 self.items.push(TranscriptItem::System(format!(
@@ -1092,6 +1124,9 @@ impl TuiApp {
                 skills,
             } => {
                 let section = self.pending_extension_section.take();
+                if section.is_none() && self.settings.take_skills(&skills) {
+                    return;
+                }
                 self.push_system(format_extension_list(section, &servers, &plugins, &skills));
             }
             ServerEvent::SubagentUpdated { agent } => {
@@ -1114,6 +1149,29 @@ impl TuiApp {
                 ));
                 self.diff_review.set_review(review);
             }
+            ServerEvent::SettingsSnapshot {
+                raw_toml,
+                sha256,
+                provider_keys,
+                restart_required,
+            } => {
+                self.settings
+                    .set_config(raw_toml, sha256, provider_keys, restart_required, false);
+            }
+            ServerEvent::SettingsReloaded {
+                raw_toml,
+                sha256,
+                provider_keys,
+                restart_required,
+            } => {
+                self.settings
+                    .set_config(raw_toml, sha256, provider_keys, restart_required, true);
+            }
+            ServerEvent::ProfileStatsReport { stats } => self.settings.set_stats(stats),
+            ServerEvent::DiskUsageReportEvent { report } => self.settings.set_storage(report),
+            ServerEvent::OrphanWorktreesCleaned { removed, kept } => {
+                self.settings.set_cleaned(removed, kept);
+            }
             ServerEvent::SessionSearchResults { .. }
             | ServerEvent::MentionSuggestions { .. }
             | ServerEvent::WorkspaceInfo { .. }
@@ -1122,14 +1180,9 @@ impl TuiApp {
             | ServerEvent::TerminalStarted { .. }
             | ServerEvent::TerminalOutput { .. }
             | ServerEvent::TerminalExited { .. }
-            | ServerEvent::SettingsSnapshot { .. }
-            | ServerEvent::SettingsReloaded { .. }
-            | ServerEvent::ProfileStatsReport { .. }
             | ServerEvent::SkillSaved { .. }
             | ServerEvent::SkillContent { .. }
-            | ServerEvent::AuditLogReport { .. }
-            | ServerEvent::DiskUsageReportEvent { .. }
-            | ServerEvent::OrphanWorktreesCleaned { .. } => {}
+            | ServerEvent::AuditLogReport { .. } => {}
         }
     }
 
@@ -1543,7 +1596,7 @@ impl TuiApp {
         }
         let input_widget = Paragraph::new(composer_text).block(
             Block::default().borders(Borders::ALL).title(
-                "Prompt (Enter: send | Alt+Enter: newline | /: commands | Ctrl+O: tools | Ctrl+B: sessions | Ctrl+P: mode | Ctrl+H: handoff | Ctrl+R: rewind | Ctrl+T: trust | Ctrl+C: detach)",
+                "Prompt (Enter: send | Alt+Enter: newline | /: commands | Ctrl+O: tools | Ctrl+B: sessions | Ctrl+P: mode | Ctrl+H: handoff | Ctrl+R: rewind | Ctrl+T: trust | Ctrl+,: settings | Ctrl+C: detach)",
             ),
         );
         frame.render_widget(input_widget, chunks[3]);
@@ -1598,6 +1651,18 @@ impl TuiApp {
             ActiveModal::Queue => {
                 let area = centered_rect(90, 80, frame.area());
                 self.queue_drawer.render(frame, area);
+            }
+            ActiveModal::Settings => {
+                let full = frame.area();
+                // A small terminal has no room for a margin.
+                let area = if full.width < 100 || full.height < 30 {
+                    full
+                } else {
+                    centered_rect(90, 90, full)
+                };
+                let context = settings_context(&self.session_id, &self.trust);
+                let approval_waits = self.pending_approval.is_some();
+                self.settings.render(frame, area, context, approval_waits);
             }
         }
     }
@@ -1955,6 +2020,17 @@ fn checkpoint_label(checkpoint: &CheckpointSummary) -> String {
         "{age:>8}  {point}: {}{uncovered}",
         escape_untrusted(&checkpoint.summary)
     )
+}
+
+fn settings_context<'a>(
+    session_id: &'a Option<String>,
+    trust: &'a Option<TrustReview>,
+) -> SettingsContext<'a> {
+    SettingsContext {
+        session_id: session_id.as_deref(),
+        // The daemon reports the trust state after each replay.
+        workspace_root: trust.as_ref().map(|review| review.workspace_root.as_str()),
+    }
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {

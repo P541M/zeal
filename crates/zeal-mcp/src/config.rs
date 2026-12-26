@@ -127,13 +127,12 @@ pub fn url_host(raw: &str) -> String {
 #[must_use]
 pub fn describe_toml_error(text: &str, message: &str, span: Option<Range<usize>>) -> String {
     let mut reason = redact_secrets(message.lines().next().unwrap_or("invalid TOML"));
-    // `invalid type: string "<value>", expected ...`
-    const VALUE_START: &str = "string \"";
-    if let Some(start) = reason.find(VALUE_START)
-        && let Some(end) = reason.rfind('"')
-        && end >= start + VALUE_START.len()
+    // `invalid type: string "<value>", expected ...` or `unknown variant `<value>`, expected ...`
+    if let Some(expected) = reason.rfind(", expected ")
+        && let Some(value) = reason[..expected].find(['"', '`'])
     {
-        reason.replace_range(start + VALUE_START.len() - 2..=end, "");
+        reason.replace_range(value..expected, "");
+        reason = reason.replace(" , expected", ", expected");
     }
     match span.and_then(|span| text.get(..span.start)) {
         Some(before) => format!("line {}: {reason}", before.matches('\n').count() + 1),

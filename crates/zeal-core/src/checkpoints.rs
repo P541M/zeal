@@ -1,7 +1,7 @@
 //! Checkpoint policy: which shadow repository serves a workspace, and who may use
 //! the workspace while it is being rewound.
 
-use crate::config::CheckpointConfig;
+use crate::config::{CheckpointConfig, LiveConfig};
 use crate::trust::workspace_key;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -19,18 +19,19 @@ pub(crate) type RewindGuard = OwnedRwLockWriteGuard<()>;
 #[derive(Default)]
 struct WorkspaceSlot {
     lock: Arc<RwLock<()>>,
-    repo: Mutex<Option<Arc<ShadowRepo>>>,
+    /// The open repository, with the settings it was opened with.
+    repo: Mutex<Option<(CheckpointConfig, Arc<ShadowRepo>)>>,
 }
 
 /// Opens shadow repositories on demand, one per canonical workspace path.
 pub(crate) struct CheckpointService {
-    config: CheckpointConfig,
+    config: LiveConfig,
     state_dir: PathBuf,
     slots: Mutex<HashMap<String, Arc<WorkspaceSlot>>>,
 }
 
 impl CheckpointService {
-    pub fn new(config: CheckpointConfig, state_dir: PathBuf) -> Self {
+    pub fn new(config: LiveConfig, state_dir: PathBuf) -> Self {
         Self {
             config,
             state_dir,
@@ -56,7 +57,12 @@ impl CheckpointService {
     pub fn repo(&self, workspace_root: &str) -> Result<Arc<ShadowRepo>, WorkspaceError> {
         let slot = self.slot(workspace_root);
         let mut cached = slot.repo.lock().unwrap_or_else(|err| err.into_inner());
-        if let Some(repo) = cached.as_ref() {
+        let config = self.config.current().checkpoints.clone();
+        // Two open repositories must not work in one directory, so changed settings wait
+        // until the open one is free.
+        if let Some((opened_with, repo)) = cached.as_ref()
+            && (*opened_with == config || Arc::strong_count(repo) > 1)
+        {
             return Ok(Arc::clone(repo));
         }
         let key = workspace_key(Path::new(workspace_root))
@@ -76,12 +82,12 @@ impl CheckpointService {
             .map_err(|err| WorkspaceError::Unsupported(err.to_string()))?;
         let id: String = sha256_hex(key.as_bytes()).chars().take(32).collect();
         let repo = Arc::new(ShadowRepo::open(ShadowOptions {
-            git: find_git(self.config.git_binary.as_deref(), &root)?,
+            git: find_git(config.git_binary.as_deref(), &root)?,
             workspace_root: root,
             shadow_dir: Path::new(&state_dir).join("shadows").join(id),
-            max_file_bytes: self.config.max_file_mb.saturating_mul(1024 * 1024),
+            max_file_bytes: config.max_file_mb.saturating_mul(1024 * 1024),
         })?);
-        *cached = Some(Arc::clone(&repo));
+        *cached = Some((config, Arc::clone(&repo)));
         Ok(repo)
     }
 

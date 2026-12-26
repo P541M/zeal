@@ -10,7 +10,7 @@ use zeal_agents::{
     process::resolve_cli, run_acp_server,
 };
 use zeal_core::{
-    BackendRegistry, CoreEngine, EventStore, InProcessClient, NoopNotifier, OsNotifier, ZealConfig,
+    BackendRegistry, CoreEngine, EventStore, InProcessClient, LiveConfig, OsNotifier, ZealConfig,
     ZealPaths,
 };
 use zeal_daemon::{DaemonClient, DaemonServer};
@@ -324,13 +324,7 @@ fn current_workspace_root() -> Result<String> {
 fn build_engine(paths: &ZealPaths, config: ZealConfig) -> Result<Arc<CoreEngine>> {
     paths.ensure_dirs()?;
     let store = Arc::new(EventStore::open(&paths.db_file)?);
-    let mut codex_config = CodexConfig::default();
-    if let Some(ref bin) = config.codex.binary
-        && !bin.trim().is_empty()
-    {
-        codex_config.binary = std::path::PathBuf::from(bin);
-    }
-    codex_config.extra_args = config.codex.extra_args.clone();
+    let config = LiveConfig::new(config);
     let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::new());
     let engine_secrets = Arc::clone(&secrets);
     let registry = BackendRegistry::default_all(
@@ -338,10 +332,9 @@ fn build_engine(paths: &ZealPaths, config: ZealConfig) -> Result<Arc<CoreEngine>
         &config,
         paths.config_dir.clone(),
         ClaudeCodeConfig::default(),
-        codex_config,
+        CodexConfig::default(),
         secrets,
     );
-    let notifications_enabled = config.queue.notifications_enabled;
     let engine = CoreEngine::with_shared_store(
         store,
         config,
@@ -349,11 +342,7 @@ fn build_engine(paths: &ZealPaths, config: ZealConfig) -> Result<Arc<CoreEngine>
         registry,
         BackendKind::Claude,
     )
-    .with_notifier(if notifications_enabled {
-        Arc::new(OsNotifier)
-    } else {
-        Arc::new(NoopNotifier)
-    })
+    .with_notifier(Arc::new(OsNotifier))
     .with_safety_net()
     .with_code_intel()
     .with_global_hooks(paths.config_dir.clone())

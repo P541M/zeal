@@ -1,6 +1,6 @@
 use std::path::Path;
 use tempfile::TempDir;
-use zeal_workspace::{WorkspaceError, WorktreeManager, find_git};
+use zeal_workspace::{CleanRemoval, WorkspaceError, WorktreeInfo, WorktreeManager, find_git};
 
 #[path = "support/git.rs"]
 mod git_support;
@@ -182,4 +182,142 @@ fn remove_force_cleans_up_prunable_manually_deleted_worktree_and_branch() {
         !worktrees.contains("wt-stale"),
         "stale worktree metadata should be pruned"
     );
+}
+
+fn manager(dir: &TempDir) -> WorktreeManager {
+    init_repo_with_commit(dir.path());
+    std::fs::write(dir.path().join(".gitignore"), "*.log\n").expect("write .gitignore");
+    run_git(dir.path(), &["add", ".gitignore"]);
+    run_git(dir.path(), &["commit", "-m", "ignore logs"]);
+    let git = find_git(None, dir.path()).expect("find git");
+    WorktreeManager::new(git, dir.path().to_path_buf()).expect("WorktreeManager")
+}
+
+fn commit_file(dir: &Path, name: &str) {
+    std::fs::write(dir.join(name), name).expect("write file");
+    run_git(dir, &["add", name]);
+    run_git(dir, &["commit", "-m", name]);
+}
+
+fn clean_up(mgr: &WorktreeManager, info: &WorktreeInfo) -> CleanRemoval {
+    mgr.remove_if_clean(&info.id, &info.path, &info.branch)
+        .expect("cleanup")
+}
+
+fn assert_kept(mgr: &WorktreeManager, info: &WorktreeInfo, why: &str) {
+    match clean_up(mgr, info) {
+        CleanRemoval::Kept(reason) => assert!(reason.contains(why), "{reason}"),
+        other => panic!("expected the worktree to be kept ({why}), got {other:?}"),
+    }
+    assert!(info.path.join("README.md").exists(), "files were deleted");
+}
+
+#[test]
+fn cleanup_removes_only_worktrees_without_work_of_their_own() {
+    let dir = TempDir::new().expect("tempdir");
+    let mgr = manager(&dir);
+
+    let clean = mgr.create("sess", "clean").expect("create");
+    assert_eq!(clean_up(&mgr, &clean), CleanRemoval::Removed);
+    assert!(!clean.path.exists());
+    assert!(run_git(dir.path(), &["branch", "--list", &clean.branch]).is_empty());
+    assert_eq!(clean_up(&mgr, &clean), CleanRemoval::Gone);
+
+    let staged = mgr.create("sess", "staged").expect("create");
+    std::fs::write(staged.path.join("new.txt"), "wip").expect("write");
+    // The user's settings must not hide untracked files.
+    run_git(dir.path(), &["config", "status.showUntrackedFiles", "no"]);
+    assert_kept(&mgr, &staged, "not committed");
+    run_git(&staged.path, &["add", "new.txt"]);
+    assert_kept(&mgr, &staged, "not committed");
+
+    let ignored = mgr.create("sess", "ignored").expect("create");
+    std::fs::write(ignored.path.join("notes.log"), "notes").expect("write");
+    assert_kept(&mgr, &ignored, "ignores");
+
+    let ahead = mgr.create("sess", "ahead").expect("create");
+    commit_file(&ahead.path, "ahead.txt");
+    assert_kept(&mgr, &ahead, "not merged");
+    // Commits stay reachable only from the branch if the worktree goes back.
+    run_git(&ahead.path, &["checkout", "--detach", "HEAD~1"]);
+    assert_kept(&mgr, &ahead, "not merged");
+
+    let detached = mgr.create("sess", "detached").expect("create");
+    run_git(&detached.path, &["checkout", "--detach"]);
+    commit_file(&detached.path, "detached.txt");
+    assert_kept(&mgr, &detached, "not merged");
+    run_git(dir.path(), &["merge", &head_of(&detached.path)]);
+    assert_eq!(clean_up(&mgr, &detached), CleanRemoval::Removed);
+}
+
+fn head_of(dir: &Path) -> String {
+    run_git(dir, &["rev-parse", "HEAD"]).trim().to_string()
+}
+
+#[test]
+fn cleanup_checks_the_branch_of_a_worktree_whose_folder_is_gone() {
+    let dir = TempDir::new().expect("tempdir");
+    let mgr = manager(&dir);
+    let empty = mgr.create("sess", "empty").expect("create");
+    let ahead = mgr.create("sess", "ahead").expect("create");
+    commit_file(&ahead.path, "ahead.txt");
+    let detached = mgr.create("sess", "detached").expect("create");
+    run_git(&detached.path, &["checkout", "--detach"]);
+    commit_file(&detached.path, "detached.txt");
+    for info in [&empty, &ahead, &detached] {
+        std::fs::remove_dir_all(&info.path).expect("delete folder");
+    }
+    assert_eq!(clean_up(&mgr, &empty), CleanRemoval::Removed);
+    assert!(run_git(dir.path(), &["branch", "--list", &empty.branch]).is_empty());
+    // Also after another one was removed, git still knows the commits that are on no branch.
+    match clean_up(&mgr, &detached) {
+        CleanRemoval::Kept(reason) => assert!(reason.contains("not merged"), "{reason}"),
+        other => panic!("expected the worktree to be kept, got {other:?}"),
+    }
+    assert!(matches!(clean_up(&mgr, &ahead), CleanRemoval::Kept(_)));
+    assert!(!run_git(dir.path(), &["branch", "--list", &ahead.branch]).is_empty());
+}
+
+#[test]
+fn cleanup_leaves_other_folders_and_links_alone() {
+    let dir = TempDir::new().expect("tempdir");
+    let mgr = manager(&dir);
+
+    // A folder that git does not know, and a record that points somewhere else.
+    let stranger = WorktreeInfo {
+        id: "stranger".to_string(),
+        path: mgr.worktrees_dir().join("stranger"),
+        branch: "zeal/sess/stranger".to_string(),
+        base_oid: String::new(),
+    };
+    std::fs::create_dir_all(&stranger.path).expect("folder");
+    std::fs::write(stranger.path.join("README.md"), "mine").expect("write");
+    assert_kept(&mgr, &stranger, "does not know");
+    let elsewhere = WorktreeInfo {
+        path: dir.path().to_path_buf(),
+        ..stranger
+    };
+    assert_kept(&mgr, &elsewhere, "not in the worktree folder");
+
+    // The folder of all worktrees moved away behind a link.
+    let info = mgr.create("sess", "linked").expect("create");
+    let moved = dir.path().join("moved");
+    std::fs::rename(mgr.worktrees_dir(), &moved).expect("move");
+    link_dir(&mgr.worktrees_dir(), &moved);
+    assert_kept(&mgr, &info, "link");
+}
+
+fn link_dir(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("mklink /J");
+        assert!(output.status.success(), "mklink /J failed");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("symlink");
 }

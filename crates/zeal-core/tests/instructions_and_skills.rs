@@ -1,6 +1,6 @@
 use tempfile::TempDir;
 use zeal_core::ProjectContext;
-use zeal_core::instructions::{SkillSources, list_skills};
+use zeal_core::instructions::{DisabledSkills, SkillSources, list_skills};
 use zeal_protocol::{ExtensionScope, SkillState};
 
 #[test]
@@ -158,6 +158,7 @@ fn project_skill_cannot_shadow_global_or_plugin_skill() {
         config_dir: cfg.path(),
         plugin_dirs: &plugin_dirs,
         project_allowed: true,
+        disabled: &DisabledSkills::default(),
     };
 
     let ctx = ProjectContext::discover_with(&sources).expect("discover_with");
@@ -216,6 +217,7 @@ fn project_skills_need_trust() {
         config_dir: cfg.path(),
         plugin_dirs: &[],
         project_allowed: false,
+        disabled: &DisabledSkills::default(),
     };
     let ctx = ProjectContext::discover_with(&untrusted_sources).expect("discover_with");
     assert!(ctx.skills.is_empty());
@@ -264,6 +266,7 @@ fn skill_linked_from_outside_is_refused() {
         config_dir: cfg.path(),
         plugin_dirs: &[],
         project_allowed: true,
+        disabled: &DisabledSkills::default(),
     };
     let ctx = ProjectContext::discover_with(&sources).expect("discover_with");
     assert!(ctx.skills.is_empty());
@@ -325,6 +328,7 @@ fn broken_and_oversized_skills_are_listed_with_a_reason() {
         config_dir: cfg.path(),
         plugin_dirs: &[],
         project_allowed: true,
+        disabled: &DisabledSkills::default(),
     };
     let ctx = ProjectContext::discover_with(&sources).expect("discover_with");
     assert!(ctx.skills.is_empty());

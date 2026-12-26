@@ -1,6 +1,6 @@
 //! Authoritative permission broker, canonical path checks, and secret redaction.
 
-use crate::config::PermissionsConfig;
+use crate::config::{LiveConfig, PermissionsConfig, ZealConfig};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Mutex;
@@ -164,7 +164,7 @@ const SHELL_UNSAFE_ALLOWLIST_TOKENS: &[&str] = &[
 
 /// Authoritative permission broker shared across sessions.
 pub struct PermissionBroker {
-    config: PermissionsConfig,
+    config: LiveConfig,
     state_dir: PathBuf,
     home_dir: Option<PathBuf>,
     session_grants: Mutex<HashSet<(String, String, ToolActionKind)>>,
@@ -174,6 +174,16 @@ impl PermissionBroker {
     /// Creates a new [`PermissionBroker`] using `config` and the Zeal `state_dir`.
     #[must_use]
     pub fn new(config: PermissionsConfig, state_dir: PathBuf) -> Self {
+        let config = ZealConfig {
+            permissions: config,
+            ..ZealConfig::default()
+        };
+        Self::with_live_config(config.into(), state_dir)
+    }
+
+    /// Creates a broker that applies changes of `config` to the next decision.
+    #[must_use]
+    pub fn with_live_config(config: LiveConfig, state_dir: PathBuf) -> Self {
         Self {
             config,
             state_dir,
@@ -196,14 +206,16 @@ impl PermissionBroker {
     }
 
     /// Returns the user's protected globs followed by those of `overlay`.
-    pub fn protected_globs<'a>(
-        &'a self,
-        overlay: &'a PolicyOverlay,
-    ) -> impl Iterator<Item = &'a String> {
-        self.config
+    #[must_use]
+    pub fn protected_globs(&self, overlay: &PolicyOverlay) -> Vec<String> {
+        let mut globs = self
+            .config
+            .current()
+            .permissions
             .extra_protected_globs
-            .iter()
-            .chain(&overlay.extra_protected_globs)
+            .clone();
+        globs.extend_from_slice(&overlay.extra_protected_globs);
+        globs
     }
 
     /// Clears all session-scoped allow grants for `session_id`.
@@ -758,15 +770,16 @@ impl PermissionBroker {
         }
     }
 
-    fn match_mcp_allowlist(&self, tool_name: &str) -> Option<&str> {
+    fn match_mcp_allowlist(&self, tool_name: &str) -> Option<String> {
         if is_project_mcp_tool(tool_name) {
             return None;
         }
         let tool_lower = tool_name.to_ascii_lowercase();
         self.config
+            .current()
+            .permissions
             .mcp_allowlist
             .iter()
-            .map(String::as_str)
             .find(|entry| {
                 let entry = entry.trim().to_ascii_lowercase();
                 // A wildcard covers whole servers only, never part of a name.
@@ -775,23 +788,22 @@ impl PermissionBroker {
                     _ => mcp_entry_matches(&entry, &tool_lower),
                 }
             })
+            .cloned()
     }
 
-    fn match_mcp_denylist<'a>(
-        &'a self,
-        tool_name: &str,
-        overlay: &'a PolicyOverlay,
-    ) -> Option<&'a str> {
+    fn match_mcp_denylist(&self, tool_name: &str, overlay: &PolicyOverlay) -> Option<String> {
         let tool_lower = tool_name.to_ascii_lowercase();
         self.config
+            .current()
+            .permissions
             .mcp_denylist
             .iter()
             .chain(&overlay.mcp_denylist)
-            .map(String::as_str)
             .find(|entry| {
                 let entry = entry.trim().to_ascii_lowercase();
                 mcp_entry_matches(&entry, &tool_lower) || denies_offered_name(&entry, &tool_lower)
             })
+            .cloned()
     }
 
     fn has_session_grant(&self, session_id: &str, tool_name: &str, action: ToolActionKind) -> bool {
@@ -813,24 +825,22 @@ impl PermissionBroker {
         }
     }
 
-    fn match_shell_denylist<'a>(
-        &'a self,
-        command: &str,
-        overlay: &'a PolicyOverlay,
-    ) -> Option<&'a str> {
+    fn match_shell_denylist(&self, command: &str, overlay: &PolicyOverlay) -> Option<String> {
         let normalized = command.to_ascii_lowercase();
         self.config
+            .current()
+            .permissions
             .shell_denylist
             .iter()
             .chain(&overlay.shell_denylist)
-            .map(String::as_str)
             .find(|pat| {
                 let p = pat.trim().to_ascii_lowercase();
                 !p.is_empty() && normalized.contains(&p)
             })
+            .cloned()
     }
 
-    fn match_safe_shell_allowlist<'a>(&'a self, command: &str) -> Option<&'a str> {
+    fn match_safe_shell_allowlist(&self, command: &str) -> Option<String> {
         let trimmed = command.trim();
         if trimmed.is_empty() || SHELL_CHAIN_OPERATORS.iter().any(|op| trimmed.contains(op)) {
             return None;
@@ -848,7 +858,8 @@ impl PermissionBroker {
         {
             return None;
         }
-        match_command_prefix(&self.config.shell_allowlist, trimmed)
+        match_command_prefix(&self.config.current().permissions.shell_allowlist, trimmed)
+            .map(str::to_string)
     }
 
     /// Returns `true` if `canonical_target` is a hard-protected secret path or
@@ -901,6 +912,7 @@ impl PermissionBroker {
             .map(path_to_posix_lower)
             .unwrap_or_else(|| path_to_posix_lower(canonical_target));
         self.protected_globs(overlay)
+            .iter()
             .any(|glob| matches_protected_glob(glob, &rel))
     }
 }
@@ -1063,7 +1075,7 @@ fn denies_offered_name(entry: &str, tool: &str) -> bool {
 /// Rejects `mcp_denylist` entries that can never match a tool, so that a mistyped
 /// restriction isn't dropped silently.
 pub(crate) fn validate_mcp_denylist(entries: &[String]) -> Result<(), String> {
-    for entry in entries {
+    for (index, entry) in entries.iter().enumerate() {
         let lower = entry.trim().to_ascii_lowercase();
         let valid = lower
             .strip_prefix("mcp__")
@@ -1078,8 +1090,8 @@ pub(crate) fn validate_mcp_denylist(entries: &[String]) -> Result<(), String> {
             });
         if !valid {
             return Err(format!(
-                "mcp_denylist entry '{}' must be a full tool name (mcp__<server>__<tool>) or a prefix ending in '*' (mcp__<server>__*)",
-                redact_secrets(entry)
+                "mcp_denylist entry {} must be a full tool name (mcp__<server>__<tool>) or a prefix ending in '*' (mcp__<server>__*)",
+                index + 1
             ));
         }
     }

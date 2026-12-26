@@ -1,9 +1,11 @@
 mod bridge_dispatch;
 mod review_dispatch;
+mod settings;
 mod side;
 mod turn_context;
 
 use self::bridge_dispatch::{SpawnAgentToolSet, root_capability_for_turn};
+use self::settings::SettingsSource;
 use self::side::{SideChats, SideTasks};
 use self::turn_context::{MentionPlace, MentionUse, prompt_with_blocks, without_mentions};
 use crate::CoreError;
@@ -11,13 +13,13 @@ use crate::activity;
 use crate::bridge::{CapabilityRegistry, InternalMcpBridge};
 use crate::checkpoints::{CheckpointService, TurnGuard};
 use crate::code_intel::{SymbolIndexes, is_excluded, workspace_servers};
-use crate::config::{AcpSettings, LspConfig, SandboxSettings, ZealConfig};
+use crate::config::{AcpSettings, LiveConfig, SandboxSettings, ZealConfig};
 use crate::extensions::{Extensions, load_plugins, plugin_skill_dirs};
 use crate::handoff::{HandoffRecord, build_handoff_bundle};
 use crate::hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
-use crate::instructions::{SkillSources, list_skills};
+use crate::instructions::{DisabledSkills, SkillSources, list_skills};
 use crate::memory::NewMemory;
-use crate::native_agent::NativeAgentBackend;
+use crate::native_agent::{NativeAgentBackend, PluginSkillDirs};
 use crate::orchestrator::Orchestrator;
 use crate::permissions::{
     BrokerVerdict, PermissionBroker, PolicyOverlay, ToolActionKind, ToolPermissionRequest,
@@ -31,6 +33,7 @@ use crate::sandbox::{
     remove_old_sandbox_temp_dirs, sandbox_temp_root,
 };
 use crate::side_chat::promoted_blocks;
+use crate::storage::{WorktreeUse, WorktreeUses};
 use crate::store::{
     CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,
     WorktreeRecord, now_unix_secs,
@@ -39,9 +42,11 @@ use crate::terminal::{TERMINAL_BROADCAST_CAPACITY, TerminalFollower, TerminalMan
 use crate::trust::{ProjectPolicy, WorkspaceTrust};
 use crate::usage::{LedgerEntry, TurnUsage};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -83,6 +88,40 @@ const MAX_SEED_CHARS: usize = 24_000;
 pub struct BackendRegistry {
     backends: HashMap<BackendKind, Arc<dyn AgentBackend>>,
     symbol_indexes: Arc<SymbolIndexes>,
+    plugin_skills: PluginSkillDirs,
+}
+
+/// Runs each turn with the current `[codex]` settings.
+struct ConfiguredCodex {
+    config: LiveConfig,
+    base: CodexConfig,
+}
+
+impl AgentBackend for ConfiguredCodex {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Codex
+    }
+
+    fn run_turn<'a>(
+        &'a self,
+        req: BackendTurnRequest,
+        event_tx: mpsc::Sender<BackendEvent>,
+        on_permission: PermissionCallback,
+        on_spawn: Option<ChildPidCallback>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        let settings = self.config.current().codex.clone();
+        let mut config = self.base.clone();
+        if let Some(binary) = settings.binary.filter(|binary| !binary.trim().is_empty()) {
+            config.binary = PathBuf::from(binary);
+        }
+        config.extra_args.extend(settings.extra_args);
+        Box::pin(async move {
+            CodexBackend::new(config)
+                .run_turn(req, event_tx, on_permission, on_spawn, cancel)
+                .await
+        })
+    }
 }
 
 impl BackendRegistry {
@@ -92,33 +131,44 @@ impl BackendRegistry {
         Self {
             backends: HashMap::new(),
             symbol_indexes: Arc::new(SymbolIndexes::default()),
+            plugin_skills: PluginSkillDirs::default(),
         }
     }
 
     /// Creates a registry pre-populated with [`NativeAgentBackend`],
-    /// [`ClaudeCodeBackend`], [`CodexBackend`], and [`EchoBackend`].
+    /// [`ClaudeCodeBackend`], [`CodexBackend`], and [`EchoBackend`]. They follow changes of
+    /// `config`, whose `[codex]` section applies on top of `codex_config`.
     #[must_use]
     pub fn default_all(
         store: Arc<EventStore>,
-        config: &ZealConfig,
+        config: &LiveConfig,
         config_dir: PathBuf,
         claude_config: ClaudeCodeConfig,
         codex_config: CodexConfig,
         secrets: Arc<dyn SecretStore>,
     ) -> Self {
         let mut reg = Self::new();
-        let plugin_skills = plugin_skill_dirs(&load_plugins(config, &config_dir));
+        let current = config.current();
+        reg.set_plugin_skills(plugin_skill_dirs(&load_plugins(&current, &config_dir)));
         reg.register(Arc::new(
-            NativeAgentBackend::new(store, config.llm.clone(), config_dir, secrets)
-                .with_repo_map(config.repo_map.clone())
-                .with_context(config.context.clone(), config.memory.clone())
-                .with_symbol_indexes(Arc::clone(&reg.symbol_indexes))
-                .with_plugin_skills(plugin_skills),
+            NativeAgentBackend::new(store, current.llm.clone(), config_dir, secrets)
+                .with_live_config(config.clone(), Arc::clone(&reg.plugin_skills))
+                .with_symbol_indexes(Arc::clone(&reg.symbol_indexes)),
         ));
         reg.register(Arc::new(ClaudeCodeBackend::new(claude_config)));
-        reg.register(Arc::new(CodexBackend::new(codex_config)));
+        reg.register(Arc::new(ConfiguredCodex {
+            config: config.clone(),
+            base: codex_config,
+        }));
         reg.register(Arc::new(EchoBackend::new()));
         reg
+    }
+
+    fn set_plugin_skills(&self, dirs: Vec<(String, PathBuf)>) {
+        *self
+            .plugin_skills
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = dirs;
     }
 
     /// Returns the shared workspace symbol index cache.
@@ -202,20 +252,34 @@ struct EngineShared {
     /// Directory of the user's own `hooks.toml`.
     hooks_dir: Option<PathBuf>,
     state_dir: PathBuf,
-    sandbox: SandboxSettings,
+    /// Settings of the turn that uses these handles, see [`Self::for_next_turn`].
+    config: Arc<ZealConfig>,
+    live_config: LiveConfig,
     rate_limits: Arc<RateLimitTracker>,
     lsp: Option<Arc<LspManager>>,
-    lsp_config: Arc<LspConfig>,
     extensions: Option<Arc<Extensions>>,
     symbols: Arc<SymbolIndexes>,
-    git_binary: Option<PathBuf>,
-    default_llm_model: String,
     capabilities: Arc<CapabilityRegistry>,
     orchestrator: Arc<Orchestrator>,
     bridge_url: Arc<tokio::sync::OnceCell<String>>,
 }
 
 impl EngineShared {
+    /// The same handles with the current settings, which the turn keeps to its end.
+    fn for_next_turn(&self) -> Self {
+        Self {
+            config: self.live_config.current(),
+            ..self.clone()
+        }
+    }
+
+    /// The checkpoint service, if checkpoints are on.
+    fn checkpoints(&self) -> Option<&Arc<CheckpointService>> {
+        self.checkpoints
+            .as_ref()
+            .filter(|_| self.config.checkpoints.enabled)
+    }
+
     /// Records the cooldown of `backend` and tells the clients.
     async fn report_rate_limit(
         &self,
@@ -479,7 +543,7 @@ impl EngineShared {
     /// Takes the checkpoint before a shell command. Returns the reason if there is
     /// no checkpoint, after reporting it to clients.
     async fn checkpoint_before_shell(&self, scope: &TurnScope, command: &str) -> Option<String> {
-        let service = self.checkpoints.as_ref()?;
+        let service = self.checkpoints()?;
         let request = scope.checkpoint(CheckpointKind::PreShell, one_line(command));
         let reason = redact_secrets(&self.take_checkpoint(service, request).await.err()?);
         self.emit(
@@ -644,7 +708,7 @@ impl EngineShared {
                 None
             }
             ToolActionKind::Edit => {
-                let wait = Duration::from_millis(self.lsp_config.wait_ms.min(5_000));
+                let wait = Duration::from_millis(self.config.lsp.wait_ms.min(5_000));
                 let mut notes = Vec::new();
                 for path in paths {
                     let report = tokio::select! {
@@ -678,7 +742,7 @@ impl EngineShared {
             return None;
         }
         let lsp = self.lsp_active(scope)?;
-        let wait = Duration::from_millis(self.lsp_config.final_wait_ms.min(30_000));
+        let wait = Duration::from_millis(self.config.lsp.final_wait_ms.min(30_000));
         let reports = tokio::select! {
             biased;
             () = scope.cancel.cancelled() => return None,
@@ -719,10 +783,7 @@ fn workspace_globs(
     trust: &WorkspaceTrust,
     latest_globs: Vec<String>,
 ) -> Vec<String> {
-    let mut globs: Vec<String> = broker
-        .protected_globs(&trust.policy.overlay)
-        .cloned()
-        .collect();
+    let mut globs: Vec<String> = broker.protected_globs(&trust.policy.overlay);
     if trust.state.is_restricted() {
         globs.extend(latest_globs);
     }
@@ -770,6 +831,11 @@ fn current_hostname() -> String {
         }
     }
     "localhost".to_string()
+}
+
+fn lsp_idle_stop(config: &ZealConfig) -> Duration {
+    // At most a day; a huge value would overflow the timer.
+    Duration::from_secs(config.lsp.idle_stop_secs.min(86_400))
 }
 
 /// Runs a blocking store or filesystem operation off the async runtime.
@@ -923,6 +989,8 @@ struct WorkGuard {
     _workspace: Option<TurnGuard>,
     /// Keeps the session from being handed to another backend.
     _busy: Arc<()>,
+    /// Keeps the worktree of the turn, if it has one of its own.
+    _worktree: Option<WorktreeUse>,
 }
 
 struct SessionTurnState {
@@ -1025,15 +1093,16 @@ pub struct CoreEngine {
     /// Orders message persistence and compaction sequence bounds with queue insertion.
     enqueue_lock: Arc<Mutex<()>>,
     tx: broadcast::Sender<EventEnvelope>,
-    config: ZealConfig,
+    config: LiveConfig,
     state_dir: PathBuf,
     checkpoints: Option<Arc<CheckpointService>>,
     hooks_dir: Option<PathBuf>,
     lsp: Option<Arc<LspManager>>,
-    lsp_config: Arc<LspConfig>,
     extensions: Option<Arc<Extensions>>,
     /// Directory with the user's own plugins and skills.
     config_dir: Option<PathBuf>,
+    settings: Option<SettingsSource>,
+    worktree_uses: Arc<WorktreeUses>,
     side_chats: SideChats,
     side_tasks: SideTasks,
     broker: Arc<PermissionBroker>,
@@ -1058,7 +1127,7 @@ impl CoreEngine {
     /// Creates a new [`CoreEngine`] defaulting to [`EchoBackend`] for Phase 0
     /// compatibility and lightweight tests only.
     #[must_use]
-    pub fn new(store: EventStore, config: ZealConfig) -> Self {
+    pub fn new(store: EventStore, config: impl Into<LiveConfig>) -> Self {
         let state_dir = std::env::temp_dir().join("zeal-default-state");
         Self::with_backends(
             store,
@@ -1074,7 +1143,7 @@ impl CoreEngine {
     #[must_use]
     pub fn with_backends(
         store: EventStore,
-        config: ZealConfig,
+        config: impl Into<LiveConfig>,
         state_dir: PathBuf,
         backends: BackendRegistry,
         default_backend: BackendKind,
@@ -1093,25 +1162,26 @@ impl CoreEngine {
     #[must_use]
     pub fn with_shared_store(
         store: Arc<EventStore>,
-        config: ZealConfig,
+        config: impl Into<LiveConfig>,
         state_dir: PathBuf,
         backends: BackendRegistry,
         default_backend: BackendKind,
     ) -> Self {
+        let config = config.into();
         let (tx, _rx) = broadcast::channel(BROADCAST_CAPACITY);
         let (terminal_tx, _terminal_rx) = broadcast::channel(TERMINAL_BROADCAST_CAPACITY);
         let terminals = Arc::new(TerminalManager::new(terminal_tx.clone()));
-        let broker = Arc::new(PermissionBroker::new(
-            config.permissions.clone(),
+        let broker = Arc::new(PermissionBroker::with_live_config(
+            config.clone(),
             state_dir.clone(),
         ));
-        let rate_limits = Arc::new(RateLimitTracker::new(config.routing.clone()));
-        let lsp_config = Arc::new(config.lsp.clone());
+        let rate_limits = Arc::new(RateLimitTracker::with_live_config(config.clone()));
         let backends = Arc::new(backends);
         let capabilities = Arc::new(CapabilityRegistry::new());
         let pending_permissions = Arc::new(Mutex::new(HashMap::new()));
         let write_lock = Arc::new(Mutex::new(()));
         let bridge_url = Arc::new(tokio::sync::OnceCell::new());
+        let worktree_uses = Arc::new(WorktreeUses::default());
         let child_pid_hook = Arc::new(std::sync::Mutex::new(None));
         let child_pid_exit_hook = Arc::new(std::sync::Mutex::new(None));
         let orchestrator = Arc::new(
@@ -1120,11 +1190,12 @@ impl CoreEngine {
                 Arc::clone(&backends),
                 Arc::clone(&capabilities),
                 state_dir.clone(),
-                config.sandbox.clone(),
-                config.checkpoints.git_binary.clone(),
+                SandboxSettings::default(),
+                None,
                 tx.clone(),
             )
-            .with_acp_settings(config.acp.clone())
+            .with_live_config(config.clone())
+            .with_worktree_uses(Arc::clone(&worktree_uses))
             .with_broker(Arc::clone(&broker))
             .with_pid_hooks(
                 Arc::clone(&child_pid_hook),
@@ -1132,7 +1203,6 @@ impl CoreEngine {
             ),
         );
         let queue = Arc::new(TaskQueueScheduler::new(
-            config.queue.clone(),
             QueueDeps {
                 store: Arc::clone(&store),
                 write_lock: Arc::clone(&write_lock),
@@ -1147,9 +1217,8 @@ impl CoreEngine {
                 child_pid_exit_hook: Arc::clone(&child_pid_exit_hook),
                 bridge_url: Arc::clone(&bridge_url),
                 state_dir: state_dir.clone(),
-                sandbox: config.sandbox.clone(),
-                acp: config.acp.clone(),
-                git_binary: config.checkpoints.git_binary.clone(),
+                config: config.clone(),
+                worktree_uses: Arc::clone(&worktree_uses),
                 default_backend,
             },
             Arc::new(NoopNotifier),
@@ -1164,9 +1233,10 @@ impl CoreEngine {
             checkpoints: None,
             hooks_dir: None,
             lsp: None,
-            lsp_config,
             extensions: None,
             config_dir: None,
+            settings: None,
+            worktree_uses,
             side_chats: SideChats::default(),
             side_tasks: SideTasks::default(),
             broker,
@@ -1198,18 +1268,16 @@ impl CoreEngine {
         self
     }
 
-    /// Enables checkpoints and rewind, as configured by `[checkpoints]`.
+    /// Enables checkpoints and rewind while `[checkpoints]` has them enabled.
     ///
     /// The `zeal` binary always calls this. Engines built without it take no
     /// snapshots, which keeps unrelated tests independent of git.
     #[must_use]
     pub fn with_safety_net(mut self) -> Self {
-        if self.config.checkpoints.enabled {
-            self.checkpoints = Some(Arc::new(CheckpointService::new(
-                self.config.checkpoints.clone(),
-                self.state_dir.clone(),
-            )));
-        }
+        self.checkpoints = Some(Arc::new(CheckpointService::new(
+            self.config.clone(),
+            self.state_dir.clone(),
+        )));
         let temp_root = sandbox_temp_root(&self.state_dir);
         std::thread::spawn(move || {
             remove_old_sandbox_temp_dirs(&temp_root, SANDBOX_TEMP_MAX_AGE);
@@ -1222,8 +1290,7 @@ impl CoreEngine {
     pub fn with_code_intel(mut self) -> Self {
         let (on_spawn, on_exit) = self.process_callbacks();
         let hooks = ProcessHooks { on_spawn, on_exit };
-        // At most a day; a huge value would overflow the timer.
-        let idle_stop = Duration::from_secs(self.config.lsp.idle_stop_secs.min(86_400));
+        let idle_stop = lsp_idle_stop(&self.config());
         self.lsp = Some(Arc::new(LspManager::new(
             hooks,
             idle_stop,
@@ -1249,6 +1316,7 @@ impl CoreEngine {
         limits: Limits,
     ) -> Self {
         let (on_spawn, on_exit) = self.process_callbacks();
+        let config = self.config();
         let broker = Arc::clone(&self.broker);
         let hooks = ManagerHooks {
             on_spawn,
@@ -1259,13 +1327,14 @@ impl CoreEngine {
             }),
         };
         self.extensions = Some(Arc::new(Extensions::new(
-            &self.config,
-            Arc::new(load_plugins(&self.config, &config_dir)),
+            &config,
+            Arc::new(load_plugins(&config, &config_dir)),
             &self.state_dir,
-            secrets,
+            Arc::clone(&secrets),
             hooks,
             limits,
         )));
+        self.settings = Some(SettingsSource::new(config_dir.clone(), secrets, config));
         self.config_dir = Some(config_dir);
         self
     }
@@ -1339,8 +1408,8 @@ impl CoreEngine {
 
     /// Returns the active [`ZealConfig`].
     #[must_use]
-    pub fn config(&self) -> &ZealConfig {
-        &self.config
+    pub fn config(&self) -> Arc<ZealConfig> {
+        self.config.current()
     }
 
     /// Returns the shared [`RateLimitTracker`] (used by background routing and Phase 3C queues).
@@ -1414,7 +1483,7 @@ impl CoreEngine {
         agent_name: &str,
         trust: &WorkspaceTrust,
     ) -> Result<AcpAgentConfig, String> {
-        resolve_acp_agent_config(&self.config.acp, agent_name, trust)
+        resolve_acp_agent_config(&self.config().acp, agent_name, trust)
     }
 
     pub(super) async fn enqueue_user_turn(
@@ -1422,7 +1491,7 @@ impl CoreEngine {
         session_id: String,
         content: String,
         resolve_mentions: bool,
-        work_dir_override: Option<PathBuf>,
+        worktree: Option<(PathBuf, WorktreeUse)>,
     ) -> Result<CommandOutcome, CoreError> {
         let store = Arc::clone(&self.store);
         let sid_check = session_id.clone();
@@ -1434,11 +1503,12 @@ impl CoreEngine {
             let store_t = Arc::clone(&self.store);
             let root_t = session.workspace_root.clone();
             let trust = blocking(move || Ok(WorkspaceTrust::evaluate(&store_t, &root_t))).await?;
+            let config = self.config();
             let agent_name = session
                 .acp_agent
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or(self.config.acp.default_agent.as_str());
+                .unwrap_or(config.acp.default_agent.as_str());
             match self.resolve_acp_agent(agent_name, &trust) {
                 Ok(cfg) => Arc::new(AcpBackend::new(cfg)),
                 Err(reason) => {
@@ -1507,9 +1577,11 @@ impl CoreEngine {
         .await?;
 
         let (queue_tx, busy) = self.ensure_session_worker(&session_id).await;
+        let (work_dir_override, worktree_use) = worktree.unzip();
         let work_guard = WorkGuard {
             _workspace: workspace_guard,
             _busy: busy,
+            _worktree: worktree_use,
         };
         queue_tx
             .send(QueuedWork::Turn(QueuedTurn {
@@ -1555,7 +1627,7 @@ impl CoreEngine {
                 acp_agent,
             } => {
                 let resolved_backend = backend.unwrap_or(self.default_backend);
-                let resolved_mode = autonomy_mode.unwrap_or(self.config.permissions.default_mode);
+                let resolved_mode = autonomy_mode.unwrap_or(self.config().permissions.default_mode);
                 let _guard = self.write_lock.lock().await;
                 let store = Arc::clone(&self.store);
                 let (session_id, envelope) = tokio::task::spawn_blocking(move || {
@@ -1781,7 +1853,7 @@ impl CoreEngine {
 
             ClientCommand::CreateWorktree { session_id, label } => {
                 let store = Arc::clone(&self.store);
-                let git_bin = self.config.checkpoints.git_binary.clone();
+                let git_bin = self.config().checkpoints.git_binary.clone();
                 blocking(move || {
                     let session = store.get_session(&session_id)?;
                     let root = PathBuf::from(&session.workspace_root);
@@ -1837,7 +1909,7 @@ impl CoreEngine {
 
             ClientCommand::ListWorktrees { session_id } => {
                 let store = Arc::clone(&self.store);
-                let git_bin = self.config.checkpoints.git_binary.clone();
+                let git_bin = self.config().checkpoints.git_binary.clone();
                 blocking(move || {
                     let records = store.list_worktrees(&session_id)?;
                     let mut summaries = Vec::with_capacity(records.len());
@@ -1867,7 +1939,7 @@ impl CoreEngine {
 
             ClientCommand::GetWorktreeDiff { worktree_id } => {
                 let store = Arc::clone(&self.store);
-                let git_bin = self.config.checkpoints.git_binary.clone();
+                let git_bin = self.config().checkpoints.git_binary.clone();
                 blocking(move || {
                     let rec = match store.get_worktree(&worktree_id) {
                         Ok(r) => r,
@@ -1908,7 +1980,7 @@ impl CoreEngine {
                 selected_hunk_ids,
             } => {
                 let store = Arc::clone(&self.store);
-                let git_bin = self.config.checkpoints.git_binary.clone();
+                let git_bin = self.config().checkpoints.git_binary.clone();
                 let checkpoints = self.checkpoints.clone();
                 let write_lock = Arc::clone(&self.write_lock);
                 let claims = Arc::clone(&store);
@@ -2014,7 +2086,7 @@ impl CoreEngine {
 
             ClientCommand::RemoveWorktree { worktree_id, force } => {
                 let store = Arc::clone(&self.store);
-                let git_bin = self.config.checkpoints.git_binary.clone();
+                let git_bin = self.config().checkpoints.git_binary.clone();
                 blocking(move || {
                     let rec = match store.get_worktree(&worktree_id) {
                         Ok(r) => r,
@@ -2056,8 +2128,47 @@ impl CoreEngine {
                 .await
             }
 
-            ClientCommand::UpdateSettings { .. } => {
-                Ok(CommandOutcome::Accepted { session_id: None })
+            ClientCommand::GetSettings => self.get_settings().await,
+
+            ClientCommand::UpdateSettings {
+                raw_toml,
+                expected_sha256,
+            } => self.update_settings(raw_toml, expected_sha256).await,
+
+            ClientCommand::SetProviderApiKey { provider, api_key } => {
+                self.set_provider_api_key(provider, Some(api_key)).await
+            }
+
+            ClientCommand::DeleteProviderApiKey { provider } => {
+                self.set_provider_api_key(provider, None).await
+            }
+
+            ClientCommand::ToggleSkill {
+                skill_id,
+                enabled,
+                workspace_root,
+            } => self.toggle_skill(skill_id, enabled, workspace_root).await,
+
+            ClientCommand::SaveSkill { name, content } => self.save_skill(name, content).await,
+
+            ClientCommand::GetSkillContent {
+                name,
+                workspace_root,
+            } => {
+                self.get_skill_content(name, workspace_root, allow_privileged)
+                    .await
+            }
+
+            ClientCommand::GetAuditLog { session_id, limit } => {
+                self.get_audit_log(session_id, limit).await
+            }
+
+            ClientCommand::GetDiskUsage { workspace_root } => {
+                self.get_disk_usage(workspace_root).await
+            }
+
+            ClientCommand::CleanupOrphanWorktrees { workspace_root } => {
+                self.clean_up_orphan_worktrees(workspace_root).await
             }
 
             ClientCommand::SwitchBackend {
@@ -2142,17 +2253,14 @@ impl CoreEngine {
                 session_id,
                 checkpoint_id,
             } => {
-                let Some(service) = &self.checkpoints else {
+                let shared = self.shared();
+                let Some(service) = shared.checkpoints() else {
                     return Ok(CommandOutcome::Rejected {
                         reason: "checkpoints are disabled".to_string(),
                     });
                 };
                 Ok(
-                    match self
-                        .shared()
-                        .rewind(service, &session_id, &checkpoint_id)
-                        .await
-                    {
+                    match shared.rewind(service, &session_id, &checkpoint_id).await {
                         Ok(()) => CommandOutcome::Accepted {
                             session_id: Some(session_id),
                         },
@@ -2230,6 +2338,7 @@ impl CoreEngine {
                 let work_guard = WorkGuard {
                     _workspace: workspace_guard,
                     _busy: busy,
+                    _worktree: None,
                 };
                 queue_tx
                     .send(QueuedWork::Compact {
@@ -2606,7 +2715,7 @@ impl CoreEngine {
             }
 
             ClientCommand::GetWorkspaceInfo { workspace_root } => {
-                let git_bin = self.config.checkpoints.git_binary.clone();
+                let git_bin = self.config().checkpoints.git_binary.clone();
                 let root = workspace_root.clone();
                 let (hostname, is_git_repo, git_branch) = blocking(move || {
                     let hostname = current_hostname();
@@ -2787,24 +2896,12 @@ impl CoreEngine {
                     stats,
                 }))
             }
-
-            ClientCommand::GetSettings
-            | ClientCommand::ToggleSkill { .. }
-            | ClientCommand::SaveSkill { .. }
-            | ClientCommand::GetSkillContent { .. }
-            | ClientCommand::SetProviderApiKey { .. }
-            | ClientCommand::DeleteProviderApiKey { .. }
-            | ClientCommand::GetAuditLog { .. }
-            | ClientCommand::GetDiskUsage { .. }
-            | ClientCommand::CleanupOrphanWorktrees { .. } => Ok(CommandOutcome::Rejected {
-                reason: "not yet implemented".to_string(),
-            }),
         }
     }
 
     /// Builds the sandbox policy for an interactive terminal in `cwd`.
     fn terminal_sandbox_policy(&self, cwd: &Path, session_id: &str) -> SandboxPolicy {
-        build_terminal_sandbox_policy(&self.config.sandbox, cwd, &self.state_dir, session_id)
+        build_terminal_sandbox_policy(&self.config().sandbox, cwd, &self.state_dir, session_id)
     }
 
     async fn list_extensions(&self, session_id: String) -> Result<CommandOutcome, CoreError> {
@@ -2822,6 +2919,7 @@ impl CoreEngine {
                     config_dir: &config_dir,
                     plugin_dirs: &extensions.skill_dirs(),
                     project_allowed: !trust.state.is_restricted(),
+                    disabled: &DisabledSkills::load(&store, &session.workspace_root)?,
                 });
             }
             Ok(CommandOutcome::Direct(ServerEvent::ExtensionList {
@@ -2922,7 +3020,7 @@ impl CoreEngine {
         // Git can take a while, so it runs before any lock is taken.
         let store = Arc::clone(&self.store);
         let sid = session_id.clone();
-        let git_binary = self.config.checkpoints.git_binary.clone();
+        let git_binary = self.config().checkpoints.git_binary.clone();
         let (workspace_root, trust, changes) = blocking(move || {
             let root = store.get_session(&sid)?.workspace_root;
             let trust = WorkspaceTrust::evaluate(&store, &root);
@@ -2935,10 +3033,11 @@ impl CoreEngine {
         .await?;
 
         if to_backend == BackendKind::Acp {
+            let config = self.config();
             let name = acp_agent
                 .as_deref()
                 .filter(|name| !name.trim().is_empty())
-                .unwrap_or(self.config.acp.default_agent.as_str());
+                .unwrap_or(config.acp.default_agent.as_str());
             if let Err(reason) = self.resolve_acp_agent(name, &trust) {
                 return rejected(reason);
             }
@@ -3023,14 +3122,12 @@ impl CoreEngine {
             checkpoints: self.checkpoints.clone(),
             hooks_dir: self.hooks_dir.clone(),
             state_dir: self.state_dir.clone(),
-            sandbox: self.config.sandbox.clone(),
+            config: self.config.current(),
+            live_config: self.config.clone(),
             rate_limits: Arc::clone(&self.rate_limits),
             lsp: self.lsp.clone(),
-            lsp_config: Arc::clone(&self.lsp_config),
             extensions: self.extensions.clone(),
             symbols: self.backends.symbol_indexes(),
-            git_binary: self.config.checkpoints.git_binary.clone(),
-            default_llm_model: self.config.llm.default_model.clone(),
             capabilities: Arc::clone(&self.capabilities),
             orchestrator: Arc::clone(&self.orchestrator),
             bridge_url: Arc::clone(&self.bridge_url),
@@ -3065,6 +3162,7 @@ impl CoreEngine {
 
         tokio::spawn(async move {
             while let Some(queued) = queue_rx.recv().await {
+                let shared = shared.for_next_turn();
                 let cancel = CancellationToken::new();
                 if let Some(turns_arc) = session_turns.upgrade() {
                     let mut turns = turns_arc.lock().await;
@@ -3337,7 +3435,7 @@ async fn run_compaction(
         let (provider, model) = resolve_ledger_model(
             backend.kind(),
             session.model.as_deref(),
-            &shared.default_llm_model,
+            &shared.config.llm.default_model,
         );
         let incomplete = cancelled || failed || usage.has_gaps();
         record_turn_usage(
@@ -3401,7 +3499,7 @@ async fn run_single_turn(
             let (provider, model) = resolve_ledger_model(
                 backend_kind,
                 maybe_session.as_ref().and_then(|s| s.model.as_deref()),
-                &shared.default_llm_model,
+                &shared.config.llm.default_model,
             );
             record_turn_usage(
                 &shared.store,
@@ -3435,7 +3533,7 @@ async fn run_single_turn(
         }
         Err(err) => {
             let (provider, model) =
-                resolve_ledger_model(backend_kind, None, &shared.default_llm_model);
+                resolve_ledger_model(backend_kind, None, &shared.config.llm.default_model);
             record_turn_usage(
                 &shared.store,
                 sid_task,
@@ -3508,7 +3606,7 @@ async fn run_single_turn(
         } else if backend_kind == BackendKind::Native {
             lsp.configure(
                 &session_workspace_root,
-                workspace_servers(&shared.lsp_config, &trust, &protected_globs),
+                workspace_servers(&shared.config.lsp, &trust, &protected_globs),
             );
         }
     }
@@ -3542,7 +3640,7 @@ async fn run_single_turn(
         usage: std::sync::Mutex::new(TurnUsage::default()),
     });
 
-    if let Some(service) = &shared.checkpoints {
+    if let Some(service) = shared.checkpoints() {
         let request = scope.checkpoint(CheckpointKind::Turn, one_line(&queued.content));
         if let Err(reason) = shared.take_checkpoint(service, request).await {
             // Losing the ability to rewind must not stop the user from working.
@@ -3683,7 +3781,7 @@ async fn run_single_turn(
     }
 
     let sandbox_policy = build_turn_sandbox_policy(
-        &shared.sandbox,
+        &shared.config.sandbox,
         backend_kind,
         &workspace_root,
         &shared.state_dir,
@@ -3817,7 +3915,7 @@ async fn run_single_turn(
     let (ledger_provider, ledger_model) = resolve_ledger_model(
         backend_kind,
         session_model.as_deref(),
-        &shared.default_llm_model,
+        &shared.config.llm.default_model,
     );
     let turn_usage = scope.usage.lock().map(|u| u.clone()).unwrap_or_default();
     let incomplete = !matches!(end, TurnEnd::Completed) || turn_usage.has_gaps();

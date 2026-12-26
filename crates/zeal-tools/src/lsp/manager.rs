@@ -136,9 +136,12 @@ impl ManagerState {
     }
 }
 
+/// Used only if the setting cannot be read.
+const DEFAULT_IDLE_STOP: Duration = Duration::from_secs(600);
+
 struct ManagerInner {
     hooks: ProcessHooks,
-    idle_stop: Duration,
+    idle_stop: Mutex<Duration>,
     exclude: ExcludeFn,
     state: Mutex<ManagerState>,
 }
@@ -173,7 +176,7 @@ impl LspManager {
         Self {
             inner: Arc::new(ManagerInner {
                 hooks,
-                idle_stop,
+                idle_stop: Mutex::new(idle_stop),
                 exclude,
                 state: Mutex::new(ManagerState {
                     paused: Vec::new(),
@@ -183,6 +186,13 @@ impl LspManager {
                     stopping: Vec::new(),
                 }),
             }),
+        }
+    }
+
+    /// Changes the idle time of servers that start from now on.
+    pub fn set_idle_stop(&self, idle_stop: Duration) {
+        if let Ok(mut slot) = self.inner.idle_stop.lock() {
+            *slot = idle_stop;
         }
     }
 
@@ -713,7 +723,11 @@ impl LspManager {
             stderr_handle,
             stop_rx,
             stopped_tx,
-            idle_stop: self.inner.idle_stop,
+            idle_stop: self
+                .inner
+                .idle_stop
+                .lock()
+                .map_or(DEFAULT_IDLE_STOP, |idle_stop| *idle_stop),
             last_activity: Arc::clone(&last_activity),
             hooks: self.inner.hooks.clone(),
         });

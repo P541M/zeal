@@ -4,10 +4,11 @@
 use crate::CoreError;
 use crate::activity;
 use crate::bridge::{AgentCapability, CapabilityRegistry};
-use crate::config::{AcpSettings, SandboxSettings};
+use crate::config::{CheckpointConfig, LiveConfig, SandboxSettings, ZealConfig};
 use crate::engine::{BackendRegistry, resolve_acp_agent_config};
 use crate::permissions::{BrokerVerdict, PermissionBroker, ToolPermissionRequest, redact_secrets};
 use crate::sandbox::build_child_sandbox_policy;
+use crate::storage::{WorktreeUse, WorktreeUses};
 use crate::store::{AgentRecord, EventStore, WorktreeRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
 use std::collections::HashMap;
@@ -83,9 +84,8 @@ pub struct Orchestrator {
     child_pid_hook: Option<Arc<std::sync::Mutex<Option<zeal_agents::ChildPidCallback>>>>,
     child_pid_exit_hook: Option<Arc<std::sync::Mutex<Option<zeal_agents::ChildPidCallback>>>>,
     state_dir: PathBuf,
-    sandbox: SandboxSettings,
-    acp_settings: AcpSettings,
-    git_binary: Option<PathBuf>,
+    config: LiveConfig,
+    worktree_uses: Arc<WorktreeUses>,
     tx: broadcast::Sender<EventEnvelope>,
     active_children: Arc<Mutex<ActiveChildrenMap>>,
 }
@@ -102,6 +102,14 @@ impl Orchestrator {
         git_binary: Option<PathBuf>,
         tx: broadcast::Sender<EventEnvelope>,
     ) -> Self {
+        let config = ZealConfig {
+            sandbox,
+            checkpoints: CheckpointConfig {
+                git_binary,
+                ..CheckpointConfig::default()
+            },
+            ..ZealConfig::default()
+        };
         Self {
             store,
             backends,
@@ -110,18 +118,24 @@ impl Orchestrator {
             child_pid_hook: None,
             child_pid_exit_hook: None,
             state_dir,
-            sandbox,
-            acp_settings: AcpSettings::default(),
-            git_binary,
+            config: config.into(),
+            worktree_uses: Arc::default(),
             tx,
             active_children: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// Installs global ACP settings so delegated children can target `BackendKind::Acp`.
+    /// Makes the next child use the current state of `config`.
     #[must_use]
-    pub fn with_acp_settings(mut self, acp_settings: AcpSettings) -> Self {
-        self.acp_settings = acp_settings;
+    pub fn with_live_config(mut self, config: LiveConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Shares the list of worktrees in use with the engine that may remove unused ones.
+    #[must_use]
+    pub(crate) fn with_worktree_uses(mut self, uses: Arc<WorktreeUses>) -> Self {
+        self.worktree_uses = uses;
         self
     }
 
@@ -221,13 +235,15 @@ impl Orchestrator {
         let backend = self.resolve_backend(req.backend, req.acp_agent.as_deref(), &trust)?;
 
         // Writers get an isolated worktree under `.zeal/worktrees/`; readers share the workspace.
+        let mut worktree_use = None;
         let (work_dir, worktree_id, branch, base_oid) = if req.read_only {
             (parent_cap.workspace_root.clone(), None, None, None)
         } else {
             let root = parent_cap.workspace_root.clone();
-            let git_bin = self.git_binary.clone();
+            let git_bin = self.config.current().checkpoints.git_binary.clone();
             let session_short = short_id(&req.parent_session_id);
             let wt_id = format!("sub-{}", &Uuid::new_v4().simple().to_string()[..8]);
+            worktree_use = self.worktree_uses.acquire(&wt_id);
             let info = tokio::task::spawn_blocking(move || {
                 let git = find_git(git_bin.as_deref(), &root)
                     .map_err(|err| CoreError::Internal(err.to_string()))?;
@@ -306,6 +322,7 @@ impl Orchestrator {
             trust,
             bridge_url,
             parent_cancel,
+            worktree_use,
         )
         .await
     }
@@ -335,7 +352,20 @@ impl Orchestrator {
                 parent_cap.session_id
             )));
         }
+        let worktree_use = match agent.worktree_id.as_deref() {
+            Some(id) => Some(self.worktree_uses.acquire(id).ok_or_else(|| {
+                CoreError::InvalidData(format!(
+                    "the worktree of agent '{agent_id}' is being removed"
+                ))
+            })?),
+            None => None,
+        };
         let worktree_path = agent.worktree_path.as_ref().map(PathBuf::from);
+        if worktree_path.as_ref().is_some_and(|path| !path.is_dir()) {
+            return Err(CoreError::InvalidData(format!(
+                "the worktree of agent '{agent_id}' was removed"
+            )));
+        }
         let child_cap = CapabilityRegistry::attenuate(
             parent_cap,
             agent.id.clone(),
@@ -369,6 +399,7 @@ impl Orchestrator {
             trust,
             bridge_url,
             parent_cancel,
+            worktree_use,
         )
         .await
     }
@@ -380,10 +411,11 @@ impl Orchestrator {
         trust: &WorkspaceTrust,
     ) -> Result<Arc<dyn AgentBackend>, CoreError> {
         if kind == BackendKind::Acp {
+            let config = self.config.current();
             let name = acp_agent
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or(self.acp_settings.default_agent.as_str());
-            let cfg = resolve_acp_agent_config(&self.acp_settings, name, trust)
+                .unwrap_or(config.acp.default_agent.as_str());
+            let cfg = resolve_acp_agent_config(&config.acp, name, trust)
                 .map_err(CoreError::InvalidData)?;
             return Ok(Arc::new(AcpBackend::new(cfg)));
         }
@@ -407,6 +439,7 @@ impl Orchestrator {
         trust: WorkspaceTrust,
         bridge_url: Option<String>,
         parent_cancel: &CancellationToken,
+        _worktree_use: Option<WorktreeUse>,
     ) -> Result<DelegationResult, CoreError> {
         let child_agent_id = agent_record.id.clone();
         let session_id = agent_record.session_id.clone();
@@ -440,7 +473,7 @@ impl Orchestrator {
         self.emit_subagent(&agent_record, "running").await;
 
         let sandbox_policy = build_child_sandbox_policy(
-            &self.sandbox,
+            &self.config.current().sandbox,
             backend_kind,
             &work_dir,
             &self.state_dir,
@@ -454,10 +487,7 @@ impl Orchestrator {
 
         let effective_mode = trust.policy.overlay.clamp(child_cap.autonomy_mode);
         let protected_globs: Vec<String> = match self.broker {
-            Some(ref broker) => broker
-                .protected_globs(&trust.policy.overlay)
-                .cloned()
-                .collect(),
+            Some(ref broker) => broker.protected_globs(&trust.policy.overlay),
             None => trust.policy.overlay.extra_protected_globs.clone(),
         };
 
@@ -552,7 +582,7 @@ impl Orchestrator {
             Ok(()) => {
                 let stat = if compute_diff_stat && work_dir.is_dir() {
                     let wt = work_dir.clone();
-                    let git_bin = self.git_binary.clone();
+                    let git_bin = self.config.current().checkpoints.git_binary.clone();
                     tokio::task::spawn_blocking(move || {
                         let git = find_git(git_bin.as_deref(), &wt).ok()?;
                         diff_stat(&git, &wt).ok()
