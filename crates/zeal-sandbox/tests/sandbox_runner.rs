@@ -255,6 +255,27 @@ fn seatbelt_folders_that_rules_depend_on_cannot_be_moved() {
 }
 
 #[test]
+fn seatbelt_lets_a_writable_file_be_replaced_but_not_by_a_link() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let file = dir.path().join("state.json");
+    std::fs::write(&file, "{}").expect("write");
+    let mut policy = SandboxPolicy::for_workspace(
+        SandboxMode::WorkspaceWrite,
+        PathBuf::from("/work/repo"),
+        PathBuf::from("/tmp/one"),
+    );
+    policy.always_writable_roots = vec![file.clone()];
+    let seatbelt = SandboxRunner::build_seatbelt_profile(&policy);
+    let path = file.to_string_lossy().replace('\\', "\\\\");
+    let rule = format!(
+        r#"(deny file-write-create (require-all (literal "{path}") (vnode-type SYMLINK)))"#
+    );
+    let at = seatbelt.find(&rule).unwrap_or_else(|| panic!("{rule}"));
+    assert!(seatbelt.rfind("(allow file-write*").expect("allow") < at);
+    assert!(!seatbelt.contains(&format!(r#"(deny file-write-unlink (literal "{path}"))"#)));
+}
+
+#[test]
 fn seatbelt_and_bwrap_generators_scope_writes_and_deny_secret_paths() {
     let ws = PathBuf::from("/work/repo");
     let tmp = PathBuf::from("/work/tmp");

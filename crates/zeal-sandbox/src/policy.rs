@@ -407,11 +407,19 @@ pub fn build_seatbelt_profile(policy: &SandboxPolicy) -> String {
     }
 
     // These rules name paths, so a folder must not be moved away or replaced by a link while
-    // rules depend on its place. A file may be, because programs save files by replacing them.
+    // rules depend on its place. A file may be replaced, because programs save files that way,
+    // but not by a link: the policy of the next process would open what the link leads to.
     let mut pinned: Vec<&Path> = Vec::new();
     for rule in &rules {
-        if rule.access == Access::Writable && !rule.path.is_file() {
-            pinned.push(rule.path);
+        if rule.access == Access::Writable {
+            if rule.path.is_file() {
+                lines.push(format!(
+                    "(deny file-write-create (require-all (literal \"{}\") (vnode-type SYMLINK)))",
+                    escape_seatbelt_path(rule.path)
+                ));
+            } else {
+                pinned.push(rule.path);
+            }
         }
         let inside_writable = |path: &Path| {
             rules

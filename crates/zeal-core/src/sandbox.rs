@@ -28,13 +28,16 @@ const SECRET_HOME_PATHS: &[&str] = &[".ssh", ".aws", ".gnupg"];
 /// How long the temporary files of a session are kept after their last change.
 pub(crate) const SANDBOX_TEMP_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
+/// The only agent state that is a file and not a directory.
+const CLAUDE_STATE_FILE: &str = ".claude.json";
+
 /// Where an external agent keeps its own state, below the home directory. Without write
 /// access to it the agent does not start. It also holds settings that run commands, so no
 /// other agent gets access. ACP agents are one backend, so they share theirs.
 #[must_use]
 pub(crate) fn agent_state_paths(backend: BackendKind) -> &'static [&'static str] {
     match backend {
-        BackendKind::Claude => &[".claude", ".claude.json"],
+        BackendKind::Claude => &[".claude", CLAUDE_STATE_FILE],
         BackendKind::Codex => &[".codex"],
         BackendKind::Acp => &[".gemini", ".config/opencode", ".local/share/opencode"],
         _ => &[],
@@ -272,7 +275,19 @@ pub(crate) fn build_sandbox_policy_with_mode(
         }
         extra_writable_roots.extend(TOOLCHAIN_CACHE_PATHS.iter().map(|rel| home.join(rel)));
         if let Some(kind) = backend {
-            always_writable_roots.extend(agent_state_paths(kind).iter().map(|rel| home.join(rel)));
+            for rel in agent_state_paths(kind) {
+                let mut path = home.join(rel);
+                // Seatbelt lets a process replace a writable file, but not a directory. The
+                // next session must not follow a link that was put there.
+                if cfg!(target_os = "macos") && *rel == CLAUDE_STATE_FILE {
+                    path = canonicalize_with_ancestors(&home).join(rel);
+                    if path.is_symlink() {
+                        warn!(path = %path.display(), "a link is not writable in the sandbox");
+                    }
+                    fixed_roots.push(path.clone());
+                }
+                always_writable_roots.push(path);
+            }
         }
     }
 
