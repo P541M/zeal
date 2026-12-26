@@ -739,8 +739,8 @@ pub(crate) fn render_thread_menu_overlay(
         .map(|(x, y)| (x as f32, y as f32))
         .unwrap_or((180.0, 120.0));
 
-    let menu_w = 176.0_f32;
-    let menu_h = 144.0_f32;
+    let menu_w = 134.0_f32;
+    let menu_h = 120.0_f32;
     let left_px = (anchor_x + 10.0)
         .min((window_width - menu_w - 12.0).max(8.0))
         .max(8.0);
@@ -778,8 +778,8 @@ pub(crate) fn render_thread_menu_overlay(
                     .left(px(left_px))
                     .top(px(top_px))
                     .w(px(menu_w))
-                    .p_1p5()
-                    .rounded_2xl()
+                    .p_1()
+                    .rounded_xl()
                     .border_1()
                     .border_color(ThemeTokens::color(tokens.border_hairline))
                     .bg(ThemeTokens::color(tokens.popover_bg()))
@@ -794,8 +794,8 @@ pub(crate) fn render_thread_menu_overlay(
                         div()
                             .id("thread-menu-rename")
                             .cursor_pointer()
-                            .px_2p5()
-                            .py_1p5()
+                            .px_2()
+                            .py_1()
                             .rounded_lg()
                             .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
                             .flex()
@@ -803,7 +803,7 @@ pub(crate) fn render_thread_menu_overlay(
                             .gap_2()
                             .text_xs()
                             .text_color(ThemeTokens::color(tokens.text_primary))
-                            .child(lucide_icon(Icon::Pencil, 13.0, tokens.text_secondary))
+                            .child(lucide_icon(Icon::Pencil, 12.5, tokens.text_secondary))
                             .child("Rename")
                             .on_click(cx.listener(move |app, _ev, window, cx| {
                                 app.focus_handle.focus(window);
@@ -819,8 +819,8 @@ pub(crate) fn render_thread_menu_overlay(
                             div()
                                 .id("thread-menu-pin")
                                 .cursor_pointer()
-                                .px_2p5()
-                                .py_1p5()
+                                .px_2()
+                                .py_1()
                                 .rounded_lg()
                                 .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
                                 .flex()
@@ -830,7 +830,7 @@ pub(crate) fn render_thread_menu_overlay(
                                 .text_color(ThemeTokens::color(tokens.text_primary))
                                 .child(lucide_icon(
                                     if next_pinned { Icon::Pin } else { Icon::PinOff },
-                                    13.0,
+                                    12.5,
                                     tokens.text_secondary,
                                 ))
                                 .child(if next_pinned { "Pin" } else { "Unpin" })
@@ -843,8 +843,8 @@ pub(crate) fn render_thread_menu_overlay(
                         div()
                             .id("thread-menu-archive")
                             .cursor_pointer()
-                            .px_2p5()
-                            .py_1p5()
+                            .px_2()
+                            .py_1()
                             .rounded_lg()
                             .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
                             .flex()
@@ -858,7 +858,7 @@ pub(crate) fn render_thread_menu_overlay(
                                 } else {
                                     Icon::ArchiveArrowUp
                                 },
-                                13.0,
+                                12.5,
                                 tokens.text_secondary,
                             ))
                             .child(if next_archived {
@@ -874,8 +874,8 @@ pub(crate) fn render_thread_menu_overlay(
                         div()
                             .id("thread-menu-delete")
                             .cursor_pointer()
-                            .px_2p5()
-                            .py_1p5()
+                            .px_2()
+                            .py_1()
                             .rounded_lg()
                             .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
                             .flex()
@@ -883,7 +883,7 @@ pub(crate) fn render_thread_menu_overlay(
                             .gap_2()
                             .text_xs()
                             .text_color(ThemeTokens::color(tokens.danger))
-                            .child(lucide_icon(Icon::Trash, 13.0, tokens.danger))
+                            .child(lucide_icon(Icon::Trash, 12.5, tokens.danger))
                             .child("Delete")
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
                                 app.delete_session(delete_sid.clone(), cx);
