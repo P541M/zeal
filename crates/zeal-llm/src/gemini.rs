@@ -242,11 +242,71 @@ fn build_request_body(req: &LlmRequest) -> Value {
         })
         .collect();
 
+    let mut gen_config = json!({
+        "maxOutputTokens": req.max_tokens,
+    });
+    if let Some(effort) = req
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let lower_effort = effort.to_ascii_lowercase();
+        let lower_model = req.model.to_ascii_lowercase();
+        if lower_model.starts_with("gemini-3") {
+            let level = match lower_effort.as_str() {
+                "low" => Some("LOW"),
+                "medium" => Some("MEDIUM"),
+                "high" => Some("HIGH"),
+                "xhigh" | "max" => Some("MAX"),
+                _ => None,
+            };
+            if let Some(lvl) = level {
+                gen_config["thinkingConfig"] = json!({
+                    "thinkingLevel": lvl,
+                    "includeThoughts": true,
+                });
+            }
+        } else {
+            let is_flash = lower_model.contains("flash");
+            match lower_effort.as_str() {
+                "off" if is_flash => {
+                    gen_config["thinkingConfig"] = json!({
+                        "thinkingBudget": 0,
+                    });
+                }
+                "low" => {
+                    gen_config["thinkingConfig"] = json!({
+                        "thinkingBudget": 2_048,
+                        "includeThoughts": true,
+                    });
+                }
+                "medium" => {
+                    gen_config["thinkingConfig"] = json!({
+                        "thinkingBudget": 8_192,
+                        "includeThoughts": true,
+                    });
+                }
+                "high" => {
+                    gen_config["thinkingConfig"] = json!({
+                        "thinkingBudget": 16_384,
+                        "includeThoughts": true,
+                    });
+                }
+                "xhigh" | "max" => {
+                    gen_config["thinkingConfig"] = json!({
+                        "thinkingBudget": 24_576,
+                        "includeThoughts": true,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
     let mut body = json!({
         "contents": contents,
-        "generationConfig": {
-            "maxOutputTokens": req.max_tokens,
-        }
+        "generationConfig": gen_config,
     });
 
     if let Some(system) = req.system.as_deref()
@@ -273,4 +333,59 @@ fn build_request_body(req: &LlmRequest) -> Value {
     }
 
     body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::LlmMessage;
+
+    fn sample_req(model: &str, reasoning_effort: Option<&str>) -> LlmRequest {
+        LlmRequest {
+            model: model.to_string(),
+            system: None,
+            messages: vec![LlmMessage {
+                role: MessageRole::User,
+                content: vec![ContentBlock::Text {
+                    text: "hi".to_string(),
+                }],
+            }],
+            tools: Vec::new(),
+            max_tokens: 8192,
+            reasoning_effort: reasoning_effort.map(str::to_string),
+            prompt_caching: false,
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_serializes_gemini_thinking_config() {
+        let pro_high = build_request_body(&sample_req("gemini-2.5-pro", Some("high")));
+        assert_eq!(
+            pro_high["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            16384
+        );
+        assert_eq!(
+            pro_high["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            true
+        );
+
+        let pro_off = build_request_body(&sample_req("gemini-2.5-pro", Some("off")));
+        assert!(pro_off["generationConfig"].get("thinkingConfig").is_none());
+
+        let flash_off = build_request_body(&sample_req("gemini-2.5-flash", Some("off")));
+        assert_eq!(
+            flash_off["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            0
+        );
+
+        let g3_xhigh = build_request_body(&sample_req("gemini-3.1-pro-preview", Some("xhigh")));
+        assert_eq!(
+            g3_xhigh["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "MAX"
+        );
+        assert_eq!(
+            g3_xhigh["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            true
+        );
+    }
 }

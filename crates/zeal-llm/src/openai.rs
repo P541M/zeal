@@ -276,8 +276,11 @@ fn build_request_body(req: &LlmRequest) -> Value {
         "messages": messages,
     });
 
-    if let Some(effort) = req.reasoning_effort.as_deref()
-        && !effort.is_empty()
+    if let Some(effort) = req
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"))
     {
         body["reasoning_effort"] = json!(effort);
     }
@@ -301,4 +304,45 @@ fn build_request_body(req: &LlmRequest) -> Value {
     }
 
     body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::LlmMessage;
+
+    fn sample_req(reasoning_effort: Option<&str>) -> LlmRequest {
+        LlmRequest {
+            model: "gpt-5.4".to_string(),
+            system: None,
+            messages: vec![LlmMessage {
+                role: MessageRole::User,
+                content: vec![ContentBlock::Text {
+                    text: "hi".to_string(),
+                }],
+            }],
+            tools: Vec::new(),
+            max_tokens: 8192,
+            reasoning_effort: reasoning_effort.map(str::to_string),
+            prompt_caching: false,
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_omits_off_and_passes_active_levels() {
+        assert!(build_request_body(&sample_req(None)).get("reasoning_effort").is_none());
+        assert!(
+            build_request_body(&sample_req(Some("off")))
+                .get("reasoning_effort")
+                .is_none()
+        );
+        assert_eq!(
+            build_request_body(&sample_req(Some("high")))["reasoning_effort"],
+            "high"
+        );
+        assert_eq!(
+            build_request_body(&sample_req(Some("xhigh")))["reasoning_effort"],
+            "xhigh"
+        );
+    }
 }

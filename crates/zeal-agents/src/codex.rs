@@ -278,58 +278,7 @@ where
                     )
                     .await?;
 
-                    let thread_req = if let Some(ext_id) =
-                        req.external_session_id.as_deref().filter(|s| !s.is_empty())
-                    {
-                        let mut params = json!({
-                            "threadId": ext_id,
-                            "approvalPolicy": "on-request",
-                            "sandbox": "read-only",
-                        });
-                        if let Some(ref bridge) = req.bridge_endpoint {
-                            params["mcpServers"] = json!({
-                                "zeal": {
-                                    "type": "http",
-                                    "url": bridge.url,
-                                    "headers": {
-                                        "Authorization": format!("Bearer {}", bridge.bearer_token),
-                                    }
-                                }
-                            });
-                        }
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": 2,
-                            "method": "thread/resume",
-                            "params": params,
-                        })
-                    } else {
-                        let mut params = json!({
-                            "cwd": req.workspace_root.to_string_lossy(),
-                            "approvalPolicy": "on-request",
-                            "sandbox": "read-only",
-                        });
-                        if let Some(model) = req.model.as_deref().filter(|s| !s.is_empty()) {
-                            params["model"] = json!(model);
-                        }
-                        if let Some(ref bridge) = req.bridge_endpoint {
-                            params["mcpServers"] = json!({
-                                "zeal": {
-                                    "type": "http",
-                                    "url": bridge.url,
-                                    "headers": {
-                                        "Authorization": format!("Bearer {}", bridge.bearer_token),
-                                    }
-                                }
-                            });
-                        }
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": 2,
-                            "method": "thread/start",
-                            "params": params,
-                        })
-                    };
+                    let thread_req = build_thread_request(&req);
                     write_jsonrpc(&mut writer, &thread_req).await?;
                     stage = ProtocolStage::AwaitingThread;
                 }
@@ -350,15 +299,7 @@ where
                     {
                         return Err(AgentError::Cancelled);
                     }
-                    let turn_req = json!({
-                        "jsonrpc": "2.0",
-                        "id": 3,
-                        "method": "turn/start",
-                        "params": {
-                            "threadId": tid,
-                            "input": [{ "type": "text", "text": req.prompt }],
-                        }
-                    });
+                    let turn_req = build_turn_start_request(&tid, &req);
                     write_jsonrpc(&mut writer, &turn_req).await?;
                     stage = ProtocolStage::AwaitingTurnStart;
                 }
@@ -868,4 +809,126 @@ fn format_toml_key(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+fn build_thread_request(req: &BackendTurnRequest) -> Value {
+    if let Some(ext_id) = req.external_session_id.as_deref().filter(|s| !s.is_empty()) {
+        let mut params = json!({
+            "threadId": ext_id,
+            "approvalPolicy": "on-request",
+            "sandbox": "read-only",
+        });
+        if let Some(model) = req.model.as_deref().filter(|s| !s.is_empty()) {
+            params["model"] = json!(model);
+        }
+        if let Some(ref bridge) = req.bridge_endpoint {
+            params["mcpServers"] = json!({
+                "zeal": {
+                    "type": "http",
+                    "url": bridge.url,
+                    "headers": {
+                        "Authorization": format!("Bearer {}", bridge.bearer_token),
+                    }
+                }
+            });
+        }
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "thread/resume",
+            "params": params,
+        })
+    } else {
+        let mut params = json!({
+            "cwd": req.workspace_root.to_string_lossy(),
+            "approvalPolicy": "on-request",
+            "sandbox": "read-only",
+        });
+        if let Some(model) = req.model.as_deref().filter(|s| !s.is_empty()) {
+            params["model"] = json!(model);
+        }
+        if let Some(ref bridge) = req.bridge_endpoint {
+            params["mcpServers"] = json!({
+                "zeal": {
+                    "type": "http",
+                    "url": bridge.url,
+                    "headers": {
+                        "Authorization": format!("Bearer {}", bridge.bearer_token),
+                    }
+                }
+            });
+        }
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "thread/start",
+            "params": params,
+        })
+    }
+}
+
+fn build_turn_start_request(tid: &str, req: &BackendTurnRequest) -> Value {
+    let mut params = json!({
+        "threadId": tid,
+        "input": [{ "type": "text", "text": req.prompt }],
+    });
+    if let Some(model) = req.model.as_deref().filter(|s| !s.is_empty()) {
+        params["model"] = json!(model);
+    }
+    if let Some(effort) = req
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"))
+    {
+        params["effort"] = json!(effort);
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "turn/start",
+        "params": params,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_req(model: Option<&str>, effort: Option<&str>, ext_id: Option<&str>) -> BackendTurnRequest {
+        BackendTurnRequest {
+            session_id: "s1".to_string(),
+            workspace_root: PathBuf::from("."),
+            prompt: "hello".to_string(),
+            external_session_id: ext_id.map(str::to_string),
+            model: model.map(str::to_string),
+            effort: effort.map(str::to_string),
+            project_config_trusted: true,
+            after_tool: None,
+            sandbox_policy: None,
+            protected_globs: Vec::new(),
+            turn_seq: 1,
+            allow_auto_compact: false,
+            external_tools: None,
+            attachments: Vec::new(),
+            bridge_endpoint: None,
+        }
+    }
+
+    #[test]
+    fn codex_resume_and_turn_start_forward_model_and_effort() {
+        let req = mk_req(Some("gpt-5.4"), Some("high"), Some("thr_1"));
+        let resume = build_thread_request(&req);
+        assert_eq!(resume["method"], "thread/resume");
+        assert_eq!(resume["params"]["model"], "gpt-5.4");
+
+        let turn = build_turn_start_request("thr_1", &req);
+        assert_eq!(turn["method"], "turn/start");
+        assert_eq!(turn["params"]["model"], "gpt-5.4");
+        assert_eq!(turn["params"]["effort"], "high");
+
+        let off_req = mk_req(Some("gpt-5.4"), Some("off"), Some("thr_1"));
+        let off_turn = build_turn_start_request("thr_1", &off_req);
+        assert!(off_turn["params"].get("effort").is_none());
+    }
 }

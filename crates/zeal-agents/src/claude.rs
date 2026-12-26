@@ -175,11 +175,19 @@ impl ClaudeCodeBackend {
             args.push(model.to_string());
         }
 
-        if let Some(effort) = req.effort.as_deref()
-            && !effort.is_empty()
+        if let Some(effort) = req
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"))
         {
+            let cli_effort = if effort.eq_ignore_ascii_case("xhigh") {
+                "max"
+            } else {
+                effort
+            };
             args.push("--effort".to_string());
-            args.push(effort.to_string());
+            args.push(cli_effort.to_string());
         }
 
         if !req.project_config_trusted {
@@ -816,5 +824,44 @@ mod tests {
     fn a_skill_call_is_summarized_by_its_name() {
         let input = serde_json::json!({ "args": "x".repeat(200), "skill": "team:review" });
         assert_eq!(summarize_tool_input(&input), "team:review");
+    }
+
+    #[test]
+    fn effort_flag_omits_off_and_maps_xhigh_to_max() {
+        let backend = ClaudeCodeBackend::new(ClaudeCodeConfig::default());
+        let mk_req = |effort: Option<&str>| BackendTurnRequest {
+            session_id: "s1".to_string(),
+            workspace_root: PathBuf::from("."),
+            prompt: "hi".to_string(),
+            external_session_id: None,
+            model: Some("claude-opus-4-6".to_string()),
+            effort: effort.map(str::to_string),
+            project_config_trusted: true,
+            after_tool: None,
+            sandbox_policy: None,
+            protected_globs: Vec::new(),
+            turn_seq: 1,
+            allow_auto_compact: false,
+            external_tools: None,
+            attachments: Vec::new(),
+            bridge_endpoint: None,
+        };
+
+        let off_args = backend.build_args(&mk_req(Some("off")));
+        assert!(!off_args.iter().any(|a| a == "--effort"), "{off_args:?}");
+
+        let xhigh_args = backend.build_args(&mk_req(Some("xhigh")));
+        let pos = xhigh_args
+            .iter()
+            .position(|a| a == "--effort")
+            .expect("missing --effort");
+        assert_eq!(xhigh_args[pos + 1], "max");
+
+        let high_args = backend.build_args(&mk_req(Some("high")));
+        let pos = high_args
+            .iter()
+            .position(|a| a == "--effort")
+            .expect("missing --effort");
+        assert_eq!(high_args[pos + 1], "high");
     }
 }

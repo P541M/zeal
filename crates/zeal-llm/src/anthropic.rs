@@ -256,12 +256,35 @@ impl LlmProvider for AnthropicProvider {
 }
 
 fn build_request_body(req: &LlmRequest) -> Value {
+    let thinking_budget = req
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .and_then(|effort| match effort.to_ascii_lowercase().as_str() {
+            "low" => Some(2_048u32),
+            "medium" => Some(8_192u32),
+            "high" => Some(16_384u32),
+            "xhigh" | "max" => Some(32_768u32),
+            _ => None,
+        });
+    let max_tokens = match thinking_budget {
+        Some(budget) if req.max_tokens <= budget => budget.saturating_add(4_096),
+        _ => req.max_tokens,
+    };
+
     let mut body = json!({
         "model": req.model,
-        "max_tokens": req.max_tokens,
+        "max_tokens": max_tokens,
         "stream": true,
         "messages": req.messages.iter().map(encode_message).collect::<Vec<_>>(),
     });
+
+    if let Some(budget) = thinking_budget {
+        body["thinking"] = json!({
+            "type": "enabled",
+            "budget_tokens": budget,
+        });
+    }
 
     if let Some(system) = req.system.as_deref()
         && !system.is_empty()
@@ -336,4 +359,50 @@ fn encode_message(msg: &LlmMessage) -> Value {
         })
         .collect();
     json!({ "role": role, "content": blocks })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_req(reasoning_effort: Option<&str>, max_tokens: u32) -> LlmRequest {
+        LlmRequest {
+            model: "claude-opus-4-6".to_string(),
+            system: None,
+            messages: vec![LlmMessage {
+                role: MessageRole::User,
+                content: vec![ContentBlock::Text {
+                    text: "hi".to_string(),
+                }],
+            }],
+            tools: Vec::new(),
+            max_tokens,
+            reasoning_effort: reasoning_effort.map(str::to_string),
+            prompt_caching: false,
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_serializes_thinking_and_raises_max_tokens() {
+        let none_body = build_request_body(&sample_req(None, 8192));
+        assert!(none_body.get("thinking").is_none());
+
+        let off_body = build_request_body(&sample_req(Some("off"), 8192));
+        assert!(off_body.get("thinking").is_none());
+
+        let med_body = build_request_body(&sample_req(Some("medium"), 8192));
+        assert_eq!(med_body["thinking"]["type"], "enabled");
+        assert_eq!(med_body["thinking"]["budget_tokens"], 8192);
+        assert!(
+            med_body["max_tokens"].as_u64().unwrap() >= 8192 + 4096,
+            "max_tokens must exceed budget_tokens: {med_body}"
+        );
+
+        let xhigh_body = build_request_body(&sample_req(Some("xhigh"), 8192));
+        assert_eq!(xhigh_body["thinking"]["budget_tokens"], 32768);
+        assert!(
+            xhigh_body["max_tokens"].as_u64().unwrap() >= 32768 + 4096,
+            "max_tokens must exceed xhigh budget: {xhigh_body}"
+        );
+    }
 }
