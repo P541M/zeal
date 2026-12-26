@@ -1300,3 +1300,93 @@ fn left_pane_puts_running_work_first_and_filters_threads() {
         .sum();
     assert_eq!(found, 2);
 }
+
+#[test]
+fn settings_snapshot_hydrates_available_backends_and_model_groups() {
+    use zeal_gui::models::ProviderBrand;
+    use zeal_protocol::{
+        ApiKeySource, BackendAvailability, LlmProviderKind, ProviderKeyStatus, SecretText,
+    };
+
+    let mut state = session_state();
+    state.apply_event(global_env(ServerEvent::SettingsSnapshot {
+        raw_toml: SecretText::from(""),
+        sha256: "abc".to_string(),
+        provider_keys: vec![
+            ProviderKeyStatus {
+                provider: LlmProviderKind::Anthropic,
+                source: ApiKeySource::Keychain,
+            },
+            ProviderKeyStatus {
+                provider: LlmProviderKind::OpenAi,
+                source: ApiKeySource::None,
+            },
+            ProviderKeyStatus {
+                provider: LlmProviderKind::Gemini,
+                source: ApiKeySource::None,
+            },
+        ],
+        available_backends: vec![
+            BackendAvailability {
+                backend: BackendKind::Claude,
+                acp_agent: None,
+                available: false,
+            },
+            BackendAvailability {
+                backend: BackendKind::Codex,
+                acp_agent: None,
+                available: true,
+            },
+        ],
+        restart_required: Vec::new(),
+        problem: None,
+    }));
+
+    let groups = state.visible_model_groups();
+    assert!(groups.iter().any(|g| g.brand == ProviderBrand::Anthropic));
+    assert!(groups.iter().any(|g| g.brand == ProviderBrand::Codex));
+}
+
+#[test]
+fn session_updated_syncs_reasoning_effort_and_context_window() {
+    use zeal_gui::models::ReasoningLevel;
+
+    let mut state = session_state();
+    state.apply_event(global_env(ServerEvent::SessionUpdated {
+        session_id: "s1".to_string(),
+        autonomy_mode: AutonomyMode::Supervised,
+        active_backend: BackendKind::Native,
+        model: Some("gemini/gemini-2.5-pro".to_string()),
+        acp_agent: None,
+        reasoning_effort: Some("high".to_string()),
+    }));
+    assert_eq!(state.active_reasoning_level(), Some(ReasoningLevel::High));
+    assert_eq!(state.context_gauge.window_tokens, 1_000_000);
+
+    state.apply_event(global_env(ServerEvent::SessionUpdated {
+        session_id: "s1".to_string(),
+        autonomy_mode: AutonomyMode::Supervised,
+        active_backend: BackendKind::Native,
+        model: Some("openai/gpt-4o".to_string()),
+        acp_agent: None,
+        reasoning_effort: None,
+    }));
+    assert_eq!(state.active_reasoning_level(), None);
+    assert_eq!(state.context_gauge.window_tokens, 128_000);
+}
+
+#[test]
+fn model_menu_closes_on_overlay_transitions() {
+    let mut state = session_state();
+    state.model_menu_open = true;
+    state.toggle_search();
+    assert!(!state.model_menu_open);
+
+    state.model_menu_open = true;
+    let _ = state.open_settings(zeal_gui::settings_model::SettingsSection::Models);
+    assert!(!state.model_menu_open);
+
+    state.model_menu_open = true;
+    state.select_session("s2".to_string());
+    assert!(!state.model_menu_open);
+}

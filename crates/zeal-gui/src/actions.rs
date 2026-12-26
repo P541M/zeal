@@ -641,6 +641,7 @@ pub fn apply_palette_action(
             let model = state.model.clone();
             let autonomy_mode = Some(state.autonomy_mode);
             let acp_agent = state.acp_agent.clone();
+            let reasoning_effort = state.reasoning_effort.clone();
             let workspace_root = state.workspace_root.clone();
             state.begin_new_session();
             dispatch.commands.push(ClientCommand::CreateSession {
@@ -650,7 +651,7 @@ pub fn apply_palette_action(
                 model,
                 autonomy_mode,
                 acp_agent,
-                reasoning_effort: None,
+                reasoning_effort,
             });
         }
         PaletteAction::SwitchSession(session_id) => {
@@ -730,12 +731,24 @@ pub fn apply_palette_action(
                         BackendKind::Claude
                     }
                 };
+                let groups = state.visible_model_groups();
+                let target_spec = crate::models::resolve_active_model(
+                    &groups,
+                    target_backend,
+                    None,
+                    None,
+                );
+                let target_reasoning_effort = crate::models::clamp_reasoning_for_switch(
+                    &target_spec,
+                    state.active_reasoning_level(),
+                )
+                .map(|lvl| lvl.as_wire_str().to_string());
                 dispatch.commands.push(ClientCommand::SwitchBackend {
                     session_id,
                     target_backend,
                     target_model: None,
                     target_acp_agent: None,
-                    target_reasoning_effort: None,
+                    target_reasoning_effort,
                     reason: Some("Switched via Command Palette".to_string()),
                 });
             }
