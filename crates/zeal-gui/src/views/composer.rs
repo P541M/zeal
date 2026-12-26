@@ -557,13 +557,8 @@ fn render_model_popover(
     };
     let active_spec = state.active_model_spec();
     let active_reasoning = state.active_reasoning_level();
-    let hover_preview_level = app
-        .reasoning_hover_stop
-        .and_then(|idx| active_spec.supported_reasoning.get(idx).copied());
-    let display_reasoning = app
-        .reasoning_drag_preview_level
-        .or(hover_preview_level)
-        .or(active_reasoning);
+    let display_reasoning = app.reasoning_drag_preview_level.or(active_reasoning);
+    let opens_downward = state.is_launchpad();
     let any_connected =
         has_any_connected_provider(&state.settings.provider_keys, &state.available_backends);
     let streaming = state.streaming;
@@ -1003,7 +998,8 @@ fn render_model_popover(
         .id("model-selector-popover")
         .occlude()
         .absolute()
-        .bottom(px(36.0))
+        .when(opens_downward, |el| el.top_full())
+        .when(!opens_downward, |el| el.bottom(px(36.0)))
         .left(px(0.0))
         .w(px(330.0))
         .rounded_xl()
@@ -1099,7 +1095,13 @@ fn render_model_popover(
         .with_animation(
             "model-popover-enter",
             Animation::new(dur).with_easing(ease_out_cubic),
-            |el, delta| el.opacity(delta).bottom(px(24.0 + delta * 12.0)),
+            move |el, delta| {
+                if opens_downward {
+                    el.opacity(delta).mt(px(-6.0 + delta * 12.0))
+                } else {
+                    el.opacity(delta).bottom(px(24.0 + delta * 12.0))
+                }
+            },
         )
 }
 
@@ -1346,33 +1348,7 @@ fn render_thermal_matrix_slider(
                                 gpui::BorderStyle::Solid,
                             ));
 
-                            // 2. Ghost hover preview fill
-                            if let Some(h_idx) = hover_stop {
-                                let hf = stop_fraction(h_idx, stops_for_canvas.len());
-                                let hover_x = rail_left + rail_w * hf;
-                                let hover_color = thermal_color_at_fraction(
-                                    &stops_for_canvas,
-                                    hf,
-                                    theme_mode,
-                                    &tokens_copy,
-                                );
-                                let preview_w = (hover_x - (left + INSET)).max(0.0);
-                                if preview_w > 2.0 {
-                                    window.paint_quad(quad(
-                                        Bounds::new(
-                                            point(px(left + INSET), px(groove_top + INSET)),
-                                            size(px(preview_w), px(GROOVE_H - 2.0 * INSET)),
-                                        ),
-                                        Corners::all(px(GROOVE_R - 2.0)),
-                                        ThemeTokens::color(with_packed_alpha(hover_color, 0.12)),
-                                        Edges::default(),
-                                        ThemeTokens::color(0x0000_0000),
-                                        gpui::BorderStyle::Solid,
-                                    ));
-                                }
-                            }
-
-                            // 3. Active thermal tint + crisp inner rim up to the thumb
+                            // 2. Active subtle thermal wash up to the thumb (no inner outline)
                             let inner_left = left + INSET;
                             let fill_w = (thumb_cx - inner_left).max(0.0);
                             let inner_h = GROOVE_H - 2.0 * INSET;
@@ -1385,13 +1361,10 @@ fn render_thermal_matrix_slider(
                                     Corners::all(px(GROOVE_R - 2.0)),
                                     ThemeTokens::color(with_packed_alpha(
                                         live_color,
-                                        if intensity <= 0.05 { 0.06 } else { 0.14 },
+                                        if intensity <= 0.05 { 0.04 } else { 0.11 },
                                     )),
-                                    Edges::all(px(1.0)),
-                                    ThemeTokens::color(with_packed_alpha(
-                                        live_color,
-                                        if intensity <= 0.05 { 0.18 } else { 0.38 },
-                                    )),
+                                    Edges::default(),
+                                    ThemeTokens::color(0x0000_0000),
                                     gpui::BorderStyle::Solid,
                                 ));
                             }
