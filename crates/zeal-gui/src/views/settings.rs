@@ -324,11 +324,8 @@ pub(crate) fn render_settings_overlay(
         .w(px(214.0))
         .flex_shrink_0()
         .min_h_0()
-        .border_r_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
-        .bg(ThemeTokens::color(tokens.bg_surface))
-        .pt_3()
-        .pb_2()
+        .pt_1()
+        .pb_2p5()
         .flex()
         .flex_col()
         .child(search_box)
@@ -479,16 +476,15 @@ pub(crate) fn render_settings_overlay(
                 .on_click(cx.listener(|_app, _ev, _w, cx| {
                     cx.stop_propagation();
                 }))
-                // Top modal header (minimal Zeron-style chrome)
+                // Top modal header (minimal seamless chrome, no top divider)
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
                         .px_4()
-                        .py_2p5()
-                        .border_b_1()
-                        .border_color(ThemeTokens::color(tokens.border_hairline))
+                        .pt_3()
+                        .pb_1p5()
                         .child(
                             div()
                                 .flex()
@@ -622,6 +618,11 @@ pub(crate) fn render_settings_overlay(
                                 .flex_1()
                                 .min_w_0()
                                 .min_h_0()
+                                .mr_2p5()
+                                .mb_2p5()
+                                .rounded_xl()
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.border_hairline))
                                 .bg(ThemeTokens::color(tokens.bg_canvas))
                                 .overflow_y_scroll()
                                 .px_8()
@@ -735,6 +736,7 @@ fn setting_row(
         .px_4()
         .py_3()
         .flex()
+        .flex_row()
         .items_center()
         .justify_between()
         .gap_4()
@@ -757,13 +759,14 @@ fn setting_card(tokens: &ThemeTokens) -> gpui::Div {
 
 fn segmented_group(tokens: &ThemeTokens) -> gpui::Div {
     div()
+        .flex_shrink_0()
         .p(px(2.0))
         .rounded_lg()
         .border_1()
         .border_color(ThemeTokens::color(tokens.border_hairline))
         .bg(ThemeTokens::color(tokens.bg_canvas))
         .flex()
-        .flex_wrap()
+        .flex_row()
         .items_center()
         .gap(px(2.0))
 }
@@ -777,6 +780,8 @@ fn segment_pill(
     div()
         .id(id)
         .cursor_pointer()
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px_2p5()
         .py_1()
         .rounded_md()
@@ -812,6 +817,7 @@ fn icon_pill(
     div()
         .id(id)
         .cursor_pointer()
+        .flex_shrink_0()
         .w(px(26.0))
         .h(px(26.0))
         .rounded_md()
@@ -834,6 +840,8 @@ fn option_pill(
     div()
         .id(id)
         .cursor_pointer()
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px_2p5()
         .py_1()
         .rounded_lg()
@@ -927,9 +935,9 @@ fn render_general_section(
 
     let idle_presets: [(&str, Option<u64>); 4] = [
         ("Off", None),
-        ("5m (300s)", Some(300)),
-        ("15m (900s)", Some(900)),
-        ("30m (1800s)", Some(1800)),
+        ("5m", Some(300)),
+        ("15m", Some(900)),
+        ("30m", Some(1800)),
     ];
     let mut idle_row = segmented_group(tokens);
     for (idx, (label, secs)) in idle_presets.iter().copied().enumerate() {
@@ -1101,14 +1109,25 @@ fn render_appearance_section(
                 .id(("app-accent", idx))
                 .cursor_pointer()
                 .px_2p5()
-                .py_1p5()
-                .rounded_xl()
+                .py_1()
+                .rounded_lg()
+                .border_1()
+                .border_color(ThemeTokens::color(if active {
+                    tokens.border_hairline
+                } else {
+                    0x0000_0000
+                }))
                 .flex()
                 .items_center()
                 .gap_1p5()
                 .text_xs()
+                .font_weight(if active {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
                 .bg(ThemeTokens::color(if active {
-                    tokens.accent_soft
+                    tokens.bg_pill
                 } else {
                     tokens.bg_canvas
                 }))
