@@ -161,7 +161,7 @@ pub fn compute_profile_stats_with_schedule(
         let top_mcp = query_top_targets(conn, ActivityKind::McpCall, stats_since_unix)?;
 
         Ok(ProfileStats {
-            days,
+            days: if days == 0 { 0 } else { heatmap_days },
             total_tokens,
             total_turns,
             total_cost_micros,

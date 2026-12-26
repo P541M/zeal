@@ -1,12 +1,13 @@
 //! Local storage of Zeal: its size on disk, and removal of worktrees nobody needs.
 
 use crate::CoreError;
-use crate::store::EventStore;
+use crate::permissions::{canonicalize_with_ancestors, path_starts_with};
+use crate::store::{EventStore, WorktreeRecord};
 use crate::trust::is_link;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tracing::warn;
 use zeal_protocol::{DiskUsageReport, KeptWorktree, WorktreeStatus};
 use zeal_workspace::{CleanRemoval, WorktreeManager, find_git};
@@ -14,22 +15,38 @@ use zeal_workspace::{CleanRemoval, WorktreeManager, find_git};
 /// Database files in the state directory: SQLite keeps new data in the second and third.
 const DB_FILES: [&str; 3] = ["zeal.db", "zeal.db-wal", "zeal.db-shm"];
 
-/// Worktrees that a task, subagent, or review works in right now.
+/// Worktrees and folders that turns, tasks, subagents, reviews, and terminals work in right
+/// now.
 ///
 /// The store learns about some of these uses only when they end, or after the worktree
 /// was created, so it cannot tell alone that a worktree is free.
 #[derive(Default)]
-pub(crate) struct WorktreeUses(Mutex<HashMap<String, Slot>>);
+pub(crate) struct WorktreeUses(Mutex<Uses>);
+
+#[derive(Default)]
+struct Uses {
+    worktrees: HashMap<String, Slot>,
+    /// Folders by the number of their use.
+    roots: HashMap<u64, PathBuf>,
+    next_root: u64,
+}
 
 enum Slot {
     Used(usize),
-    Removing,
+    /// The folder that is being removed.
+    Removing(PathBuf),
 }
 
 /// Keeps a worktree from being cleaned up while it lives.
 pub(crate) struct WorktreeUse {
     uses: Arc<WorktreeUses>,
     id: String,
+}
+
+/// Keeps the worktree that holds a folder, if any, from being cleaned up while it lives.
+pub(crate) struct RootUse {
+    uses: Arc<WorktreeUses>,
+    number: u64,
 }
 
 /// Keeps a worktree from being used while it is removed.
@@ -41,10 +58,14 @@ struct WorktreeRemoval<'a> {
 impl WorktreeUses {
     /// Marks worktree `id` as used, or returns `None` while it is being removed.
     pub fn acquire(self: &Arc<Self>, id: &str) -> Option<WorktreeUse> {
-        let mut slots = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        match slots.entry(id.to_string()).or_insert(Slot::Used(0)) {
+        match self
+            .lock()
+            .worktrees
+            .entry(id.to_string())
+            .or_insert(Slot::Used(0))
+        {
             Slot::Used(count) => *count += 1,
-            Slot::Removing => return None,
+            Slot::Removing(_) => return None,
         }
         Some(WorktreeUse {
             uses: Arc::clone(self),
@@ -52,33 +73,69 @@ impl WorktreeUses {
         })
     }
 
-    /// Claims worktree `id` for removal, or returns `None` while it is used.
-    fn claim<'a>(&'a self, id: &'a str) -> Option<WorktreeRemoval<'a>> {
-        let mut slots = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if slots.contains_key(id) {
-            return None;
+    /// Marks the folder `root` as used. Fails while a worktree that holds it is being removed.
+    pub fn acquire_root(self: &Arc<Self>, root: &Path) -> Result<RootUse, String> {
+        let root = canonicalize_with_ancestors(root);
+        let mut uses = self.lock();
+        let is_going = uses.worktrees.values().any(
+            |slot| matches!(slot, Slot::Removing(worktree) if path_starts_with(&root, worktree)),
+        );
+        if is_going {
+            return Err("the worktree of this workspace is being removed".to_string());
         }
-        slots.insert(id.to_string(), Slot::Removing);
-        Some(WorktreeRemoval { uses: self, id })
+        let number = uses.next_root;
+        uses.next_root += 1;
+        uses.roots.insert(number, root);
+        Ok(RootUse {
+            uses: Arc::clone(self),
+            number,
+        })
+    }
+
+    /// Claims worktree `id` in `path` for removal, or returns why it is in use.
+    fn claim<'a>(&'a self, id: &'a str, path: &Path) -> Result<WorktreeRemoval<'a>, &'static str> {
+        let path = canonicalize_with_ancestors(path);
+        let mut uses = self.lock();
+        if uses.worktrees.contains_key(id) {
+            return Err("a task, subagent, or review is using it");
+        }
+        if uses
+            .roots
+            .values()
+            .any(|root| path_starts_with(root, &path))
+        {
+            return Err("a session, task, or terminal is working in it");
+        }
+        uses.worktrees.insert(id.to_string(), Slot::Removing(path));
+        Ok(WorktreeRemoval { uses: self, id })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Uses> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Drop for WorktreeUse {
     fn drop(&mut self) {
-        let mut slots = self.uses.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(Slot::Used(count)) = slots.get_mut(&self.id) {
+        let mut uses = self.uses.lock();
+        if let Some(Slot::Used(count)) = uses.worktrees.get_mut(&self.id) {
             *count -= 1;
             if *count == 0 {
-                slots.remove(&self.id);
+                uses.worktrees.remove(&self.id);
             }
         }
     }
 }
 
+impl Drop for RootUse {
+    fn drop(&mut self) {
+        self.uses.lock().roots.remove(&self.number);
+    }
+}
+
 impl Drop for WorktreeRemoval<'_> {
     fn drop(&mut self) {
-        let mut slots = self.uses.0.lock().unwrap_or_else(PoisonError::into_inner);
-        slots.remove(self.id);
+        self.uses.lock().worktrees.remove(self.id);
     }
 }
 
@@ -128,6 +185,7 @@ fn tree_bytes(path: &Path) -> u64 {
 /// Removes the worktrees of `workspace_root` that Zeal made, that nothing uses, and that
 /// hold no work of their own. Returns how many it removed, and why it kept the others.
 ///
+/// `gone` gets every worktree that no longer exists, also when a later one fails.
 /// `session_works` tells whether a session has a turn queued or running.
 pub(crate) fn clean_up_worktrees(
     store: &EventStore,
@@ -135,6 +193,7 @@ pub(crate) fn clean_up_worktrees(
     git_binary: Option<&Path>,
     workspace_root: &str,
     session_works: impl Fn(&str) -> bool,
+    mut gone: impl FnMut(&WorktreeRecord),
 ) -> Result<(u32, Vec<KeptWorktree>), CoreError> {
     let worktrees: Vec<_> = store
         .list_worktrees_for_workspace(workspace_root)?
@@ -153,9 +212,9 @@ pub(crate) fn clean_up_worktrees(
     let mut kept = Vec::new();
     for worktree in worktrees {
         // The claim is held until the store has recorded the removal.
-        let claim = uses.claim(&worktree.id);
-        let reason = if claim.is_none() {
-            Some("a task, subagent, or review is using it".to_string())
+        let claim = uses.claim(&worktree.id, Path::new(&worktree.path));
+        let reason = if let Err(reason) = &claim {
+            Some((*reason).to_string())
         } else if let Some(reason) =
             store.worktree_active_use_reason(&worktree.id, &worktree.path)?
         {
@@ -184,7 +243,7 @@ pub(crate) fn clean_up_worktrees(
                 reason,
             }),
             None => {
-                store.update_worktree_status(&worktree.id, WorktreeStatus::Discarded)?;
+                gone(&store.update_worktree_status(&worktree.id, WorktreeStatus::Discarded)?);
             }
         }
         drop(claim);
@@ -199,18 +258,44 @@ mod tests {
     #[test]
     fn a_worktree_is_either_used_or_removed() {
         let uses = Arc::new(WorktreeUses::default());
+        let path = Path::new("no-such-folder");
         let first = uses.acquire("wt").expect("free");
         let second = uses.acquire("wt").expect("shared");
-        assert!(uses.claim("wt").is_none());
+        assert!(uses.claim("wt", path).is_err());
         drop(first);
-        assert!(uses.claim("wt").is_none(), "one use is left");
+        assert!(uses.claim("wt", path).is_err(), "one use is left");
         drop(second);
 
-        let claim = uses.claim("wt").expect("free again");
+        let claim = uses.claim("wt", path).expect("free again");
         assert!(uses.acquire("wt").is_none());
-        assert!(uses.claim("wt").is_none(), "claimed once");
+        assert!(uses.claim("wt", path).is_err(), "claimed once");
         assert!(uses.acquire("other").is_some());
         drop(claim);
         assert!(uses.acquire("wt").is_some());
+    }
+
+    #[test]
+    fn a_folder_in_a_worktree_keeps_it() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let worktree = dir.path().join("wt");
+        let inside = worktree.join("src");
+        fs::create_dir_all(&inside).expect("folders");
+        let uses = Arc::new(WorktreeUses::default());
+
+        let parent = uses.acquire_root(dir.path()).expect("free");
+        for root in [&worktree, &inside] {
+            let root_use = uses.acquire_root(root).expect("free");
+            assert!(uses.claim("wt", &worktree).is_err());
+            drop(root_use);
+        }
+
+        let claim = uses
+            .claim("wt", &worktree)
+            .expect("only the parent is used");
+        assert!(uses.acquire_root(&inside).is_err());
+        assert!(uses.acquire_root(&dir.path().join("wt2")).is_ok());
+        drop(claim);
+        assert!(uses.acquire_root(&inside).is_ok());
+        drop(parent);
     }
 }

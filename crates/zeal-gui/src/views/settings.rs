@@ -74,7 +74,6 @@ pub(crate) fn render_settings_overlay(
                 .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
                 .child(section.label())
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
-                    app.state.settings.raw_editor_open = false;
                     app.select_settings_section(section, cx);
                 })),
         );
@@ -268,6 +267,19 @@ pub(crate) fn render_settings_overlay(
                             .text_xs()
                             .text_color(ThemeTokens::color(tokens.warning))
                             .child(format!("Takes effect after restarting Zeal: {keys}")),
+                    )
+                })
+                .when_some(settings.config_problem.as_deref(), |el, problem| {
+                    el.child(
+                        div()
+                            .px_4()
+                            .py_1p5()
+                            .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                            .border_b_1()
+                            .border_color(ThemeTokens::color(tokens.danger))
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.danger))
+                            .child(format!("config.toml: {}", sanitize_single_line(problem))),
                     )
                 })
                 // Feedback banner
@@ -671,7 +683,7 @@ fn render_appearance_section(
                             div()
                                 .id("accent-hex-input")
                                 .cursor_text()
-                                .w(px(140.0))
+                                .w(px(200.0))
                                 .px_2()
                                 .py_1()
                                 .rounded_md()
@@ -1052,7 +1064,7 @@ fn render_models_section(
                                         },
                                     )),
                                 )
-                                .when(source == ApiKeySource::Keychain, |row| {
+                                .when(source != ApiKeySource::None, |row| {
                                     row.child(
                                         div()
                                             .id(("del-key", idx))
@@ -1063,7 +1075,11 @@ fn render_models_section(
                                             .bg(ThemeTokens::color(tokens.bg_pill))
                                             .text_xs()
                                             .text_color(ThemeTokens::color(tokens.danger))
-                                            .child("Delete")
+                                            .child(if source == ApiKeySource::Environment {
+                                                "Delete stored key"
+                                            } else {
+                                                "Delete"
+                                            })
                                             .on_click(cx.listener(move |app, _ev, _w, cx| {
                                                 app.state.request_confirmation(
                                                     PendingConfirmation::DeleteProviderApiKey {
@@ -1076,6 +1092,14 @@ fn render_models_section(
                                 }),
                         ),
                 )
+                .when(source == ApiKeySource::Environment, |card| {
+                    card.child(
+                        div()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child("The environment variable wins over a stored key."),
+                    )
+                })
                 .when_some(entering, |card, entry| {
                     let masked = entry.masked();
                     let count = entry.char_count();
@@ -1516,13 +1540,14 @@ fn render_skills_hub_section(
         .items_center()
         .justify_between()
         .gap_2()
-        .child(section_heading(
+        .child(div().flex_1().min_w_0().child(section_heading(
             "Skills Hub",
             "Enable/disable discovered skills, inspect SKILL.md, and create or edit global skills.",
             tokens,
-        ))
+        )))
         .child(
             div()
+                .flex_none()
                 .flex()
                 .items_center()
                 .gap_1p5()
@@ -3379,13 +3404,14 @@ fn render_raw_toml_editor(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(section_heading(
+                .child(div().flex_1().min_w_0().child(section_heading(
                     "Raw config.toml Editor",
-                    "Edit any setting directly. Saved with optimistic concurrency (expected_sha256); secrets are rejected by the daemon.",
+                    "Edit any setting directly. A file with an error or a secret is not saved.",
                     tokens,
-                ))
+                )))
                 .child(
                     div()
+                        .flex_none()
                         .flex()
                         .gap_1p5()
                         .child(

@@ -660,7 +660,8 @@ pub struct NamedCount {
 /// Local-first developer activity and token usage summary (§10.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileStats {
-    /// Requested lookback window in days (`0` means all time).
+    /// Lookback window of these numbers in days (`0` means all time). It can be shorter than
+    /// the requested one.
     pub days: u32,
     pub total_tokens: u64,
     pub total_turns: u64,
@@ -1070,10 +1071,14 @@ pub enum ClientCommand {
         #[serde(default)]
         workspace_root: Option<String>,
     },
-    /// Validates and saves a global `SKILL.md` under `<config_dir>/skills/<name>/SKILL.md`.
+    /// Validates and saves a global `SKILL.md`. A new one goes to
+    /// `<config_dir>/skills/<name>/SKILL.md`.
     SaveSkill {
         name: String,
         content: SecretText,
+        /// Hash of the text that `content` replaces. Without it the skill must be a new one.
+        #[serde(default)]
+        expected_sha256: Option<String>,
     },
     /// Reads the raw `SKILL.md` content for a skill visible to `workspace_root` (respecting trust).
     GetSkillContent {
@@ -1429,6 +1434,9 @@ pub enum ServerEvent {
         provider_keys: Vec<ProviderKeyStatus>,
         #[serde(default)]
         restart_required: Vec<String>,
+        /// Why the text is not in effect, if it is not: the last valid settings still are.
+        #[serde(default)]
+        problem: Option<String>,
     },
     SettingsReloaded {
         raw_toml: SecretText,
@@ -1437,6 +1445,9 @@ pub enum ServerEvent {
         provider_keys: Vec<ProviderKeyStatus>,
         #[serde(default)]
         restart_required: Vec<String>,
+        /// Why the text is not in effect, if it is not: the last valid settings still are.
+        #[serde(default)]
+        problem: Option<String>,
     },
     ProfileStatsReport {
         stats: ProfileStats,
@@ -1444,12 +1455,14 @@ pub enum ServerEvent {
     SkillSaved {
         name: String,
         path: String,
+        sha256: String,
     },
     SkillContent {
         name: String,
         scope: ExtensionScope,
         path: String,
         content: SecretText,
+        sha256: String,
     },
     AuditLogReport {
         entries: Vec<AuditLogEntry>,

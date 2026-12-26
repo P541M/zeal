@@ -126,7 +126,8 @@ pub fn url_host(raw: &str) -> String {
 /// failing line, which can hold a token.
 #[must_use]
 pub fn describe_toml_error(text: &str, message: &str, span: Option<Range<usize>>) -> String {
-    let mut reason = redact_secrets(message.lines().next().unwrap_or("invalid TOML"));
+    // The value can span lines, so it goes first.
+    let mut reason = message.to_string();
     // `invalid type: string "<value>", expected ...` or `unknown variant `<value>`, expected ...`
     if let Some(expected) = reason.rfind(", expected ")
         && let Some(value) = reason[..expected].find(['"', '`'])
@@ -134,6 +135,7 @@ pub fn describe_toml_error(text: &str, message: &str, span: Option<Range<usize>>
         reason.replace_range(value..expected, "");
         reason = reason.replace(" , expected", ", expected");
     }
+    let reason = redact_secrets(reason.lines().next().unwrap_or("invalid TOML"));
     match span.and_then(|span| text.get(..span.start)) {
         Some(before) => format!("line {}: {reason}", before.matches('\n').count() + 1),
         None => reason,
@@ -399,6 +401,12 @@ mod tests {
         let shown = describe_toml_error(text, err.message(), err.span());
         assert_eq!(shown, "line 2: invalid type: string, expected a map");
         assert_eq!(describe_toml_error("", "odd", None), "odd");
+        let shown = describe_toml_error(
+            "",
+            "invalid type: string \"one\ntwo\", expected a map\nhelp",
+            None,
+        );
+        assert_eq!(shown, "invalid type: string, expected a map");
     }
 
     #[test]

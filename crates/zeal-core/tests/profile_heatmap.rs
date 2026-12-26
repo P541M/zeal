@@ -635,8 +635,12 @@ fn range_totals_cover_exactly_the_days_of_the_heatmap() {
     let stats =
         compute_profile_stats_with_schedule(&store, 7, now, &schedule).expect("7 day stats");
     assert_eq!(stats.daily_heatmap.len(), 7);
+    assert_eq!(stats.days, 7);
     assert_eq!(stats.daily_heatmap[0].total_tokens, 10);
     assert_eq!(stats.total_tokens, 10);
+    let limited =
+        compute_profile_stats_with_schedule(&store, 5_000, now, &schedule).expect("a year");
+    assert_eq!((limited.days, limited.daily_heatmap.len()), (366, 366));
     assert_eq!(stats.by_backend.len(), 1);
     assert_eq!(stats.by_model.len(), 1);
     assert_eq!(stats.mcp_calls, 1);

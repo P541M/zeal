@@ -15,15 +15,17 @@ use crate::store::EventStore;
 use crate::trust::WorkspaceTrust;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 use tokio::sync::broadcast;
-use tracing::warn;
+use tracing::{info, warn};
 use zeal_llm::{SecretStore, SecretString};
 use zeal_protocol::{
     ApiKeySource, EventEnvelope, LlmProviderKind, ProviderKeyStatus, SecretText, ServerEvent,
     SkillState,
 };
 use zeal_tools::lsp::LspManager;
+use zeal_tools::sha256_hex;
 
 const PROVIDERS: [LlmProviderKind; 3] = [
     LlmProviderKind::Anthropic,
@@ -34,6 +36,9 @@ const PROVIDERS: [LlmProviderKind; 3] = [
 /// Longest accepted API key.
 const MAX_API_KEY_BYTES: usize = 4096;
 
+/// How long another program gets to write a settings file that it emptied.
+const REWRITE_WAIT: Duration = Duration::from_millis(300);
+
 /// What the engine keeps to read and change its settings.
 #[derive(Clone)]
 pub(super) struct SettingsSource {
@@ -41,8 +46,9 @@ pub(super) struct SettingsSource {
     secrets: Arc<dyn SecretStore>,
     /// The settings that were read when the engine started.
     started: Arc<ZealConfig>,
-    /// Held by the one change that is made at a time.
-    lock: Arc<Mutex<()>>,
+    /// Hash of the settings text that is in effect. Held by the one change of settings or
+    /// skills that is made at a time.
+    applied: Arc<Mutex<String>>,
     changed: Arc<AtomicBool>,
 }
 
@@ -52,13 +58,20 @@ impl SettingsSource {
         secrets: Arc<dyn SecretStore>,
         started: Arc<ZealConfig>,
     ) -> Self {
+        let applied = settings::read(&config_dir.join("config.toml"))
+            .map(|(_, sha256)| sha256)
+            .unwrap_or_default();
         Self {
             config_dir,
             secrets,
             started,
-            lock: Arc::default(),
+            applied: Arc::new(Mutex::new(applied)),
             changed: Arc::default(),
         }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, String> {
+        self.applied.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -79,6 +92,7 @@ struct SettingsState {
     sha256: String,
     provider_keys: Vec<ProviderKeyStatus>,
     restart_required: Vec<String>,
+    problem: Option<String>,
 }
 
 impl SettingsState {
@@ -91,6 +105,7 @@ impl SettingsState {
                 sha256: self.sha256,
                 provider_keys: self.provider_keys,
                 restart_required: self.restart_required,
+                problem: self.problem,
             },
         }
     }
@@ -101,9 +116,38 @@ impl SettingsChange {
         self.source.config_dir.join("config.toml")
     }
 
-    /// The text of the file as it is, and what else a settings page shows.
-    fn state(&self) -> Result<SettingsState, CoreError> {
-        let (raw, sha256) = settings::read(&self.path())?;
+    /// The text of the file, and what else a settings page shows.
+    ///
+    /// The user can also edit the file directly. Such a change takes effect here, and every
+    /// client hears of it.
+    fn sync(&self, applied: &mut String) -> Result<SettingsState, CoreError> {
+        let (mut raw, mut sha256) = settings::read(&self.path())?;
+        if raw.is_empty() && sha256 != *applied {
+            // Some editors empty or remove the file before they write it. Without its
+            // text the defaults would apply, such as an empty denylist.
+            std::thread::sleep(REWRITE_WAIT);
+            (raw, sha256) = settings::read(&self.path())?;
+        }
+        let mut problem = None;
+        if sha256 != *applied {
+            match ZealConfig::parse(&self.path(), &raw) {
+                Ok(config) => {
+                    info!("the settings file was edited; its settings are now in effect");
+                    self.apply(config);
+                    applied.clone_from(&sha256);
+                    self.announce(self.state(raw.clone(), sha256.clone(), None));
+                }
+                Err(err) => {
+                    problem = Some(format!(
+                        "this file is not in effect, the last valid settings are: {err}"
+                    ));
+                }
+            }
+        }
+        Ok(self.state(raw, sha256, problem))
+    }
+
+    fn state(&self, raw: String, sha256: String, problem: Option<String>) -> SettingsState {
         let provider_keys = PROVIDERS
             .iter()
             .map(|provider| ProviderKeyStatus {
@@ -118,7 +162,7 @@ impl SettingsChange {
                     }),
             })
             .collect();
-        Ok(SettingsState {
+        SettingsState {
             raw_toml: SecretText::new(raw),
             sha256,
             provider_keys,
@@ -126,25 +170,23 @@ impl SettingsChange {
                 &self.source.started,
                 &self.live.current(),
             ),
-        })
-    }
-
-    /// Tells every client. The change itself is already made, so failing here only warns.
-    fn announce(&self) {
-        self.source.changed.store(true, Ordering::Release);
-        match self.state() {
-            Ok(state) => {
-                let _ = self.tx.send(state.reloaded());
-            }
-            Err(err) => warn!(error = %err, "could not announce the changed settings"),
+            problem,
         }
     }
 
+    /// Tells every client.
+    fn announce(&self, state: SettingsState) {
+        self.source.changed.store(true, Ordering::Release);
+        let _ = self.tx.send(state.reloaded());
+    }
+
     fn update(&self, raw: &str, expected: Option<&str>) -> Result<(), String> {
-        let _one = self.lock();
+        let mut applied = self.source.lock();
         let config = settings::save(&self.path(), raw, expected)?;
         self.apply(config);
-        self.announce();
+        *applied = sha256_hex(raw.as_bytes());
+        // Not read again: the change is made, and clients wait for this.
+        self.announce(self.state(raw.to_string(), applied.clone(), None));
         Ok(())
     }
 
@@ -167,7 +209,7 @@ impl SettingsChange {
 
     /// Stores `key`, or deletes the stored one.
     fn set_api_key(&self, provider: LlmProviderKind, key: Option<&str>) -> Result<(), String> {
-        let _one = self.lock();
+        let mut applied = self.source.lock();
         let secrets = &self.source.secrets;
         match key {
             Some(key) => {
@@ -186,15 +228,11 @@ impl SettingsChange {
             None => secrets.delete_api_key(provider),
         }
         .map_err(|err| err.to_string())?;
-        self.announce();
+        let state = self.sync(&mut applied).map_err(|err| {
+            format!("the API key was changed, but the settings cannot be shown: {err}")
+        })?;
+        self.announce(state);
         Ok(())
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.source
-            .lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -232,7 +270,7 @@ impl CoreEngine {
         if !change.source.changed.load(Ordering::Acquire) {
             return None;
         }
-        blocking(move || change.state())
+        blocking(move || change.sync(&mut change.source.lock()))
             .await
             .map(SettingsState::reloaded)
             .inspect_err(|err| warn!(error = %err, "could not read the settings"))
@@ -243,12 +281,13 @@ impl CoreEngine {
         let Some(change) = self.settings_change() else {
             return Ok(unavailable());
         };
-        let state = blocking(move || change.state()).await?;
+        let state = blocking(move || change.sync(&mut change.source.lock())).await?;
         Ok(CommandOutcome::Direct(ServerEvent::SettingsSnapshot {
             raw_toml: state.raw_toml,
             sha256: state.sha256,
             provider_keys: state.provider_keys,
             restart_required: state.restart_required,
+            problem: state.problem,
         }))
     }
 
@@ -341,16 +380,21 @@ impl CoreEngine {
         &self,
         name: String,
         content: SecretText,
+        expected_sha256: Option<String>,
     ) -> Result<CommandOutcome, CoreError> {
-        let Some(config_dir) = self.config_dir.clone() else {
+        let Some(source) = self.settings.clone() else {
             return Ok(unavailable());
         };
         blocking(move || {
+            let _one = source.lock();
+            let content = content.expose();
+            let expected = expected_sha256.as_deref();
             Ok(
-                match save_global_skill(&config_dir, &name, content.expose()) {
+                match save_global_skill(&source.config_dir, &name, content, expected) {
                     Ok(path) => CommandOutcome::Direct(ServerEvent::SkillSaved {
                         name,
                         path: path.display().to_string(),
+                        sha256: sha256_hex(content.as_bytes()),
                     }),
                     Err(reason) => CommandOutcome::Rejected { reason },
                 },
@@ -377,6 +421,7 @@ impl CoreEngine {
                     name: info.name,
                     scope: info.scope,
                     path: info.path,
+                    sha256: sha256_hex(content.as_bytes()),
                     content: SecretText::new(content),
                 }),
                 Err(reason) => CommandOutcome::Rejected { reason },
@@ -423,6 +468,7 @@ impl CoreEngine {
         let uses = Arc::clone(&self.worktree_uses);
         let sessions = Arc::clone(&self.session_turns);
         let git_binary = self.config().checkpoints.git_binary.clone();
+        let tx = self.tx.clone();
         blocking(move || {
             let session_works = |id: &str| {
                 sessions
@@ -436,6 +482,15 @@ impl CoreEngine {
                 git_binary.as_deref(),
                 &workspace_root,
                 session_works,
+                |worktree| {
+                    let _ = tx.send(EventEnvelope {
+                        session_id: worktree.session_id.clone(),
+                        seq: 0,
+                        event: ServerEvent::WorktreeStatusChanged {
+                            worktree: worktree.to_summary(0),
+                        },
+                    });
+                },
             )?;
             Ok(CommandOutcome::Direct(
                 ServerEvent::OrphanWorktreesCleaned { removed, kept },

@@ -1581,6 +1581,7 @@ async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
                 content: SecretText::from(
                     "---\nname: code-review\ndescription: Review diffs\n---\nBody\n",
                 ),
+                expected_sha256: Some("ab".repeat(32)),
             },
             true,
         ),
@@ -1743,6 +1744,7 @@ async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
                     },
                 ],
                 restart_required: vec!["ipc_endpoint".to_string()],
+                problem: None,
             },
             true,
         ),
@@ -1755,6 +1757,7 @@ async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
                     source: ApiKeySource::Keychain,
                 }],
                 restart_required: vec![],
+                problem: Some("line 3: invalid type".to_string()),
             },
             true,
         ),
@@ -1768,6 +1771,7 @@ async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
             ServerEvent::SkillSaved {
                 name: "code-review".to_string(),
                 path: "C:\\cfg\\skills\\code-review\\SKILL.md".to_string(),
+                sha256: "ab".repeat(32),
             },
             false,
         ),
@@ -1776,6 +1780,7 @@ async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
                 name: "code-review".to_string(),
                 scope: ExtensionScope::Global,
                 path: "C:\\cfg\\skills\\code-review\\SKILL.md".to_string(),
+                sha256: "ab".repeat(32),
                 content: SecretText::from("---\nname: code-review\n---\nBody\n"),
             },
             false,
@@ -1875,6 +1880,7 @@ fn phase_4c_sensitive_fields_are_redacted_in_debug() {
     let skill_cmd = ClientCommand::SaveSkill {
         name: "my-skill".to_string(),
         content: SecretText::from(skill_secret),
+        expected_sha256: None,
     };
     let skill_dbg = format!("{skill_cmd:?}");
     assert!(skill_dbg.contains("<redacted>"), "skill debug: {skill_dbg}");

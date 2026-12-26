@@ -8,11 +8,11 @@ use crate::config::{CheckpointConfig, LiveConfig, SandboxSettings, ZealConfig};
 use crate::engine::{BackendRegistry, resolve_acp_agent_config};
 use crate::permissions::{BrokerVerdict, PermissionBroker, ToolPermissionRequest, redact_secrets};
 use crate::sandbox::build_child_sandbox_policy;
-use crate::storage::{WorktreeUse, WorktreeUses};
+use crate::storage::{RootUse, WorktreeUse, WorktreeUses};
 use crate::store::{AgentRecord, EventStore, WorktreeRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -206,6 +206,7 @@ impl Orchestrator {
         if parent_cancel.is_cancelled() {
             return Err(CoreError::Internal("parent turn cancelled".to_string()));
         }
+        let _root_use = self.use_root(&parent_cap.workspace_root).await?;
         let requested_mode = if req.read_only {
             AutonomyMode::Plan
         } else if parent_cap.autonomy_mode == AutonomyMode::Plan {
@@ -341,6 +342,7 @@ impl Orchestrator {
         if parent_cancel.is_cancelled() {
             return Err(CoreError::Internal("parent turn cancelled".to_string()));
         }
+        let _root_use = self.use_root(&parent_cap.workspace_root).await?;
         let store = Arc::clone(&self.store);
         let aid = agent_id.to_string();
         let agent = tokio::task::spawn_blocking(move || store.get_agent(&aid))
@@ -402,6 +404,16 @@ impl Orchestrator {
             worktree_use,
         )
         .await
+    }
+
+    /// Keeps the worktree that holds `root`, if any, for as long as the result lives.
+    async fn use_root(&self, root: &Path) -> Result<RootUse, CoreError> {
+        let uses = Arc::clone(&self.worktree_uses);
+        let root = root.to_path_buf();
+        tokio::task::spawn_blocking(move || uses.acquire_root(&root))
+            .await
+            .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))?
+            .map_err(CoreError::InvalidData)
     }
 
     fn resolve_backend(

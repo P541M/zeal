@@ -455,10 +455,22 @@ fn parse_skill_frontmatter(raw: &str) -> Option<(String, String)> {
 }
 
 fn unquote_yaml(s: &str) -> String {
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
-        s[1..s.len() - 1].trim().to_string()
+    let inner = |quote: char| s.strip_prefix(quote)?.strip_suffix(quote);
+    if let Some(inner) = inner('"') {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.trim().chars().peekable();
+        while let Some(c) = chars.next() {
+            match chars.peek() {
+                Some(&escaped @ ('"' | '\\')) if c == '\\' => {
+                    out.push(escaped);
+                    chars.next();
+                }
+                _ => out.push(c),
+            }
+        }
+        out
+    } else if let Some(inner) = inner('\'') {
+        inner.trim().replace("''", "'")
     } else {
         s.to_string()
     }
@@ -495,7 +507,7 @@ impl NewSkillForm {
         } else {
             self.body.trim()
         };
-        let needs_quotes = desc.contains(':') || desc.contains('#') || desc.starts_with('"');
+        let needs_quotes = desc.contains([':', '#']) || !desc.starts_with(char::is_alphanumeric);
         let formatted_desc = if needs_quotes {
             format!("\"{}\"", desc.replace('\\', "\\\\").replace('"', "\\\""))
         } else {
@@ -508,6 +520,14 @@ impl NewSkillForm {
     #[must_use]
     pub fn validate(&self) -> SkillValidation {
         let name = self.name.trim();
+        if self.description.trim().is_empty() {
+            let mut errors: Vec<String> = validate_skill_name(name).err().into_iter().collect();
+            errors.push("Add a description that says when to use the skill.".to_string());
+            return SkillValidation {
+                errors,
+                ..SkillValidation::default()
+            };
+        }
         let md = self.render_markdown();
         validate_skill_markdown(Some(name), &md)
     }
@@ -521,6 +541,7 @@ impl NewSkillForm {
         Ok(ClientCommand::SaveSkill {
             name: self.name.trim().to_string(),
             content: SecretText::new(self.render_markdown()),
+            expected_sha256: None,
         })
     }
 
@@ -1114,6 +1135,8 @@ pub struct SettingsViewState {
     pub parsed_config: ZealConfig,
     pub provider_keys: Vec<ProviderKeyStatus>,
     pub restart_required: Vec<String>,
+    /// Why the text of the settings file is not in effect.
+    pub config_problem: Option<String>,
     pub raw_editor_open: bool,
     raw_editor_text: HiddenString,
     pub raw_editor_base_sha256: String,
@@ -1137,6 +1160,8 @@ pub struct SettingsViewState {
     pub skill_editor_text: String,
     pub skill_editor_original: String,
     pub skill_editor_dirty: bool,
+    /// Hash of the original text, so that the daemon can refuse a lost update.
+    skill_editor_sha256: String,
     pub new_skill_open: bool,
     pub new_skill_form: NewSkillForm,
 
@@ -1169,6 +1194,10 @@ pub struct SettingsViewState {
     expected_skill_name: Option<String>,
     /// Name and text of the skill that is being saved.
     skill_sent: Option<(String, String)>,
+    /// The New Skill form as it was sent.
+    new_skill_sent: Option<NewSkillForm>,
+    /// Cleanups of an earlier workspace that are still under way.
+    stale_cleanups: usize,
 
     // Banner feedback inside Settings
     pub feedback_message: Option<String>,
@@ -1194,6 +1223,7 @@ impl Default for SettingsViewState {
             parsed_config: ZealConfig::default(),
             provider_keys: Vec::new(),
             restart_required: Vec::new(),
+            config_problem: None,
             raw_editor_open: false,
             raw_editor_text: HiddenString::default(),
             raw_editor_base_sha256: String::new(),
@@ -1212,6 +1242,7 @@ impl Default for SettingsViewState {
             skill_editor_text: String::new(),
             skill_editor_original: String::new(),
             skill_editor_dirty: false,
+            skill_editor_sha256: String::new(),
             new_skill_open: false,
             new_skill_form: NewSkillForm::default(),
             audit_log: Vec::new(),
@@ -1233,6 +1264,8 @@ impl Default for SettingsViewState {
             storage_workspace: None,
             expected_skill_name: None,
             skill_sent: None,
+            new_skill_sent: None,
+            stale_cleanups: 0,
             feedback_message: None,
             feedback_is_error: false,
         }
@@ -1296,6 +1329,8 @@ impl SettingsViewState {
         self.raw_editor_text.clear();
         self.raw_editor_dirty = false;
         self.raw_editor_outdated = false;
+        self.raw_editor_sent = None;
+        self.new_skill_sent = None;
         self.skill_editor_dirty = false;
         self.skill_editor_text = self.skill_editor_original.clone();
         self.new_skill_open = false;
@@ -1320,6 +1355,9 @@ impl SettingsViewState {
             self.storage_workspace = None;
             self.disk_usage = None;
             self.last_cleanup = None;
+            if std::mem::take(&mut self.cleaning_worktrees) {
+                self.stale_cleanups += 1;
+            }
             self.expected_skill_name = None;
             if self.selected_skill_scope == Some(ExtensionScope::Project) {
                 self.selected_skill_name = None;
@@ -1341,11 +1379,23 @@ impl SettingsViewState {
     ) -> Vec<ClientCommand> {
         self.section = section;
         self.api_key_entry = None;
-        if !matches!(self.focus, SettingsFocus::RawToml) {
-            self.focus = SettingsFocus::None;
+        if !self.feedback_is_error && !self.saving_config {
+            self.feedback_message = None;
         }
+        // Unsaved text of the raw editor stays until it is opened again.
+        self.raw_editor_open = false;
+        self.focus = SettingsFocus::None;
+        self.refresh_commands(session_id, workspace_root)
+    }
+
+    /// Builds the data-fetch commands for the open section, which stays as it is.
+    pub fn refresh_commands(
+        &mut self,
+        session_id: Option<&str>,
+        workspace_root: &str,
+    ) -> Vec<ClientCommand> {
         let mut cmds = Vec::new();
-        match section {
+        match self.section {
             SettingsSection::Profile => {
                 cmds.push(ClientCommand::GetProfileStats {
                     days: self.profile_days,
@@ -1565,6 +1615,15 @@ impl SettingsViewState {
         self.config_loaded && !self.saving_config
     }
 
+    /// Whether a skill can be sent now. The answer to the last one brings the hash that the
+    /// next one needs.
+    fn can_save_skill(&mut self) -> bool {
+        if self.saving_skill {
+            self.show_error("The last skill is still being saved.");
+        }
+        !self.saving_skill
+    }
+
     /// Builds `UpdateSettings` from the raw TOML editor using its opened `expected_sha256`.
     pub fn build_save_raw_editor_command(&mut self) -> Option<ClientCommand> {
         if !self.raw_editor_open || !self.can_save_config() {
@@ -1734,6 +1793,9 @@ impl SettingsViewState {
             self.feedback_is_error = true;
             return None;
         }
+        if !self.can_save_skill() {
+            return None;
+        }
         self.saving_skill = true;
         self.skill_sent = Some((name.clone(), self.skill_editor_text.clone()));
         self.feedback_message = Some(format!("Saving skill '{name}'…"));
@@ -1741,13 +1803,18 @@ impl SettingsViewState {
         Some(ClientCommand::SaveSkill {
             name,
             content: SecretText::new(self.skill_editor_text.clone()),
+            expected_sha256: Some(self.skill_editor_sha256.clone()),
         })
     }
 
     /// Saves the New Skill form after validation.
     pub fn build_save_new_skill_command(&mut self) -> Option<ClientCommand> {
+        if !self.can_save_skill() {
+            return None;
+        }
         match self.new_skill_form.build_save_command() {
             Ok(cmd) => {
+                self.new_skill_sent = Some(self.new_skill_form.clone());
                 self.saving_skill = true;
                 self.feedback_message = Some("Creating skill…".to_string());
                 self.feedback_is_error = false;
@@ -1762,20 +1829,25 @@ impl SettingsViewState {
     }
 
     /// Applies `SettingsSnapshot` or `SettingsReloaded`, preserving unsaved raw TOML edits.
-    /// Returns the parsed [`ZealConfig`] if the TOML parsed cleanly.
+    /// Returns the parsed [`ZealConfig`] if it is in effect.
     pub fn apply_settings_update(
         &mut self,
         raw_toml: SecretText,
         sha256: String,
         provider_keys: Vec<ProviderKeyStatus>,
         restart_required: Vec<String>,
+        problem: Option<String>,
         reloaded: bool,
     ) -> Option<ZealConfig> {
         self.config_loaded = true;
         self.saving_config = false;
         self.saving_api_key = false;
 
-        let parsed = toml::from_str::<ZealConfig>(raw_toml.expose()).ok();
+        let parsed = match problem {
+            None => toml::from_str::<ZealConfig>(raw_toml.expose()).ok(),
+            Some(_) => None,
+        };
+        self.config_problem = problem;
         if let Some(cfg) = &parsed {
             self.parsed_config = cfg.clone();
             if self.focus != SettingsFocus::AccentHex {
@@ -1788,8 +1860,12 @@ impl SettingsViewState {
 
         let own_save = self
             .raw_editor_sent
-            .take()
+            .as_ref()
             .is_some_and(|sent| sent.as_str() == raw_toml.expose());
+        // Any other text is not the answer yet.
+        if own_save {
+            self.raw_editor_sent = None;
+        }
         if self.raw_editor_open || self.raw_editor_dirty {
             if own_save {
                 // Text typed since then is a change of the file as it is now.
@@ -1858,20 +1934,16 @@ impl SettingsViewState {
         self.skills = skills;
     }
 
-    /// Applies `SkillContent` when it matches the currently requested skill (or none pending).
+    /// Applies `SkillContent` when it is the currently requested skill.
     pub fn apply_skill_content(
         &mut self,
         name: String,
         scope: ExtensionScope,
         path: String,
         content: SecretText,
+        sha256: String,
     ) {
-        if let Some(expected) = &self.expected_skill_name
-            && expected != &name
-        {
-            return;
-        }
-        if self.skill_editor_dirty {
+        if self.expected_skill_name.as_deref() != Some(name.as_str()) || self.skill_editor_dirty {
             return;
         }
         self.expected_skill_name = None;
@@ -1881,11 +1953,12 @@ impl SettingsViewState {
         let text = content.into_inner();
         self.skill_editor_original = text.clone();
         self.skill_editor_text = text;
+        self.skill_editor_sha256 = sha256;
         self.skill_editor_dirty = false;
     }
 
     /// Applies `SkillSaved`.
-    pub fn apply_skill_saved(&mut self, name: String, path: String) {
+    pub fn apply_skill_saved(&mut self, name: String, path: String, sha256: String) {
         self.saving_skill = false;
         if let Some((sent_name, sent_text)) = self.skill_sent.take()
             && sent_name == name
@@ -1893,8 +1966,13 @@ impl SettingsViewState {
         {
             self.skill_editor_dirty = self.skill_editor_text != sent_text;
             self.skill_editor_original = sent_text;
+            self.skill_editor_sha256 = sha256;
         }
-        if self.new_skill_open && self.new_skill_form.name.trim() == name {
+        // Text typed since then stays in the form.
+        if let Some(sent) = self.new_skill_sent.take()
+            && sent.name.trim() == name
+            && self.new_skill_form == sent
+        {
             self.new_skill_open = false;
             self.new_skill_form.clear();
             self.focus = SettingsFocus::None;
@@ -1938,6 +2016,13 @@ impl SettingsViewState {
 
     /// Applies `OrphanWorktreesCleaned`.
     pub fn apply_orphan_cleanup(&mut self, removed: u32, kept: Vec<KeptWorktree>) {
+        if self.stale_cleanups > 0 {
+            self.stale_cleanups -= 1;
+            return;
+        }
+        if !self.cleaning_worktrees {
+            return;
+        }
         self.cleaning_worktrees = false;
         let kept_count = kept.len();
         self.last_cleanup = Some((removed, kept));
@@ -1949,9 +2034,10 @@ impl SettingsViewState {
 
     /// Clears all in-flight saving/action flags and shows the rejection reason.
     pub fn apply_rejection(&mut self, reason: &str) {
+        // What was sent stays known, because another command can be the refused one.
         self.saving_config = false;
-        self.raw_editor_sent = None;
-        self.skill_sent = None;
+        // A list that was refused never arrives.
+        self.forget_requests();
         self.saving_skill = false;
         self.saving_api_key = false;
         self.cleaning_worktrees = false;
@@ -1959,18 +2045,25 @@ impl SettingsViewState {
         self.feedback_is_error = true;
     }
 
-    /// Clears all in-flight flags and wipes any typed API key on disconnect.
-    pub fn apply_disconnect(&mut self) {
-        self.saving_config = false;
-        self.raw_editor_sent = None;
-        self.skill_sent = None;
-        // No reply comes any more.
+    fn forget_requests(&mut self) {
         self.pending_extensions = 0;
         self.stale_extensions = 0;
         self.pending_memories = 0;
         self.stale_memories = 0;
         self.pending_storage = 0;
         self.stale_storage = 0;
+        self.stale_cleanups = 0;
+    }
+
+    /// Clears all in-flight flags and wipes any typed API key on disconnect.
+    pub fn apply_disconnect(&mut self) {
+        self.saving_config = false;
+        self.raw_editor_sent = None;
+        self.skill_sent = None;
+        self.new_skill_sent = None;
+        self.expected_skill_name = None;
+        // No reply comes any more.
+        self.forget_requests();
         self.saving_skill = false;
         self.saving_api_key = false;
         self.cleaning_worktrees = false;

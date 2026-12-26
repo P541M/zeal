@@ -409,7 +409,9 @@ impl TuiApp {
         self.session_id = session_id;
         self.trust = None;
         self.checkpoints = None;
-        self.pending_extension_section = None;
+        if self.pending_extension_section.take().is_some() {
+            self.settings.expect_stale_list();
+        }
         self.settings.reset_for_session();
         self.side_chat.close();
         self.clear_transcript();
@@ -1123,6 +1125,9 @@ impl TuiApp {
                 plugins,
                 skills,
             } => {
+                if self.settings.drop_stale_list() {
+                    return;
+                }
                 let section = self.pending_extension_section.take();
                 if section.is_none() && self.settings.take_skills(&skills) {
                     return;
@@ -1154,18 +1159,32 @@ impl TuiApp {
                 sha256,
                 provider_keys,
                 restart_required,
+                problem,
             } => {
-                self.settings
-                    .set_config(raw_toml, sha256, provider_keys, restart_required, false);
+                self.settings.set_config(
+                    raw_toml,
+                    sha256,
+                    provider_keys,
+                    restart_required,
+                    problem,
+                    false,
+                );
             }
             ServerEvent::SettingsReloaded {
                 raw_toml,
                 sha256,
                 provider_keys,
                 restart_required,
+                problem,
             } => {
-                self.settings
-                    .set_config(raw_toml, sha256, provider_keys, restart_required, true);
+                self.settings.set_config(
+                    raw_toml,
+                    sha256,
+                    provider_keys,
+                    restart_required,
+                    problem,
+                    true,
+                );
             }
             ServerEvent::ProfileStatsReport { stats } => self.settings.set_stats(stats),
             ServerEvent::DiskUsageReportEvent { report } => self.settings.set_storage(report),

@@ -251,7 +251,7 @@ impl PermissionBroker {
                 rule_matched: "mention:declared_write".to_string(),
             };
         }
-        if let Some(pattern) = self.match_mcp_denylist(tool_name, overlay) {
+        if let Some(pattern) = match_mcp_denylist(&self.config.current(), tool_name, overlay) {
             return BrokerVerdict::Deny {
                 reason: format!("MCP tool '{tool_name}' matched mcp_denylist pattern '{pattern}'"),
                 rule_matched: format!("mcp_denylist:{pattern}"),
@@ -283,6 +283,8 @@ impl PermissionBroker {
         overlay: &PolicyOverlay,
     ) -> BrokerVerdict {
         let mode = overlay.clamp(mode);
+        // One decision follows one version of the settings.
+        let config = self.config.current();
 
         // 0. Native `save_memory` rule (spec §4): global or unreadable scope always asks
         // in every mode (including YOLO and after "Allow session"); Plan mode denies all.
@@ -333,12 +335,19 @@ impl PermissionBroker {
         // paths always ask; session grant counts; AutoWorkspace/YOLO check mcp_allowlist
         // (never for `project-` servers).
         if req.backend == "native" && is_mcp_tool(&req.tool_name) {
-            return self.evaluate_native_mcp(mode, &canonical_ws, &canonical_state, req, overlay);
+            return self.evaluate_native_mcp(
+                &config,
+                mode,
+                &canonical_ws,
+                &canonical_state,
+                req,
+                overlay,
+            );
         }
 
         // External backends keep their existing rules, except mcp_denylist applies too.
         if is_mcp_tool(&req.tool_name)
-            && let Some(pattern) = self.match_mcp_denylist(&req.tool_name, overlay)
+            && let Some(pattern) = match_mcp_denylist(&config, &req.tool_name, overlay)
         {
             return BrokerVerdict::Deny {
                 reason: format!(
@@ -352,7 +361,7 @@ impl PermissionBroker {
         // 1. Check hard shell denylist before everything else.
         if req.action == ToolActionKind::Shell
             && let Some(cmd) = req.command.as_deref()
-            && let Some(pattern) = self.match_shell_denylist(cmd, overlay)
+            && let Some(pattern) = match_shell_denylist(&config, cmd, overlay)
         {
             return BrokerVerdict::Deny {
                 reason: format!("command matched shell denylist pattern '{pattern}'"),
@@ -506,7 +515,7 @@ impl PermissionBroker {
                 },
                 ToolActionKind::Shell => {
                     if let Some(cmd) = req.command.as_deref()
-                        && let Some(prefix) = self.match_safe_shell_allowlist(cmd)
+                        && let Some(prefix) = match_safe_shell_allowlist(&config, cmd)
                         && overlay
                             .shell_allowlist
                             .as_deref()
@@ -621,6 +630,7 @@ impl PermissionBroker {
 
     fn evaluate_native_mcp(
         &self,
+        config: &ZealConfig,
         mode: AutonomyMode,
         canonical_ws: &Path,
         canonical_state: &Path,
@@ -634,7 +644,7 @@ impl PermissionBroker {
             };
         }
 
-        if let Some(pattern) = self.match_mcp_denylist(&req.tool_name, overlay) {
+        if let Some(pattern) = match_mcp_denylist(config, &req.tool_name, overlay) {
             return BrokerVerdict::Deny {
                 reason: format!(
                     "MCP tool '{}' matched mcp_denylist pattern '{pattern}'",
@@ -751,7 +761,7 @@ impl PermissionBroker {
                 rule_matched: "supervised:mcp".to_string(),
             },
             AutonomyMode::AutoWorkspace | AutonomyMode::Yolo => {
-                if let Some(pattern) = self.match_mcp_allowlist(&req.tool_name) {
+                if let Some(pattern) = match_mcp_allowlist(config, &req.tool_name) {
                     BrokerVerdict::Allow {
                         rule_matched: format!("mcp_allowlist:{pattern}"),
                     }
@@ -768,42 +778,6 @@ impl PermissionBroker {
                 }
             }
         }
-    }
-
-    fn match_mcp_allowlist(&self, tool_name: &str) -> Option<String> {
-        if is_project_mcp_tool(tool_name) {
-            return None;
-        }
-        let tool_lower = tool_name.to_ascii_lowercase();
-        self.config
-            .current()
-            .permissions
-            .mcp_allowlist
-            .iter()
-            .find(|entry| {
-                let entry = entry.trim().to_ascii_lowercase();
-                // A wildcard covers whole servers only, never part of a name.
-                match entry.strip_suffix('*') {
-                    Some(prefix) if !prefix.ends_with("__") => false,
-                    _ => mcp_entry_matches(&entry, &tool_lower),
-                }
-            })
-            .cloned()
-    }
-
-    fn match_mcp_denylist(&self, tool_name: &str, overlay: &PolicyOverlay) -> Option<String> {
-        let tool_lower = tool_name.to_ascii_lowercase();
-        self.config
-            .current()
-            .permissions
-            .mcp_denylist
-            .iter()
-            .chain(&overlay.mcp_denylist)
-            .find(|entry| {
-                let entry = entry.trim().to_ascii_lowercase();
-                mcp_entry_matches(&entry, &tool_lower) || denies_offered_name(&entry, &tool_lower)
-            })
-            .cloned()
     }
 
     fn has_session_grant(&self, session_id: &str, tool_name: &str, action: ToolActionKind) -> bool {
@@ -823,43 +797,6 @@ impl PermissionBroker {
         } else {
             format!("Invoke {}", req.tool_name)
         }
-    }
-
-    fn match_shell_denylist(&self, command: &str, overlay: &PolicyOverlay) -> Option<String> {
-        let normalized = command.to_ascii_lowercase();
-        self.config
-            .current()
-            .permissions
-            .shell_denylist
-            .iter()
-            .chain(&overlay.shell_denylist)
-            .find(|pat| {
-                let p = pat.trim().to_ascii_lowercase();
-                !p.is_empty() && normalized.contains(&p)
-            })
-            .cloned()
-    }
-
-    fn match_safe_shell_allowlist(&self, command: &str) -> Option<String> {
-        let trimmed = command.trim();
-        if trimmed.is_empty() || SHELL_CHAIN_OPERATORS.iter().any(|op| trimmed.contains(op)) {
-            return None;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if SHELL_UNSAFE_ALLOWLIST_TOKENS
-            .iter()
-            .any(|tok| lower.contains(tok))
-        {
-            return None;
-        }
-        if lower
-            .split_whitespace()
-            .any(|arg| arg == "-o" || arg == "-c")
-        {
-            return None;
-        }
-        match_command_prefix(&self.config.current().permissions.shell_allowlist, trimmed)
-            .map(str::to_string)
     }
 
     /// Returns `true` if `canonical_target` is a hard-protected secret path or
@@ -1098,6 +1035,83 @@ pub(crate) fn validate_mcp_denylist(entries: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn match_mcp_allowlist(config: &ZealConfig, tool_name: &str) -> Option<String> {
+    if is_project_mcp_tool(tool_name) {
+        return None;
+    }
+    let tool_lower = tool_name.to_ascii_lowercase();
+    config
+        .permissions
+        .mcp_allowlist
+        .iter()
+        .find(|entry| {
+            let entry = entry.trim().to_ascii_lowercase();
+            // A wildcard covers whole servers only, never part of a name.
+            match entry.strip_suffix('*') {
+                Some(prefix) if !prefix.ends_with("__") => false,
+                _ => mcp_entry_matches(&entry, &tool_lower),
+            }
+        })
+        .cloned()
+}
+
+fn match_mcp_denylist(
+    config: &ZealConfig,
+    tool_name: &str,
+    overlay: &PolicyOverlay,
+) -> Option<String> {
+    let tool_lower = tool_name.to_ascii_lowercase();
+    config
+        .permissions
+        .mcp_denylist
+        .iter()
+        .chain(&overlay.mcp_denylist)
+        .find(|entry| {
+            let entry = entry.trim().to_ascii_lowercase();
+            mcp_entry_matches(&entry, &tool_lower) || denies_offered_name(&entry, &tool_lower)
+        })
+        .cloned()
+}
+
+fn match_shell_denylist(
+    config: &ZealConfig,
+    command: &str,
+    overlay: &PolicyOverlay,
+) -> Option<String> {
+    let normalized = command.to_ascii_lowercase();
+    config
+        .permissions
+        .shell_denylist
+        .iter()
+        .chain(&overlay.shell_denylist)
+        .find(|pat| {
+            let p = pat.trim().to_ascii_lowercase();
+            !p.is_empty() && normalized.contains(&p)
+        })
+        .cloned()
+}
+
+fn match_safe_shell_allowlist(config: &ZealConfig, command: &str) -> Option<String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || SHELL_CHAIN_OPERATORS.iter().any(|op| trimmed.contains(op)) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if SHELL_UNSAFE_ALLOWLIST_TOKENS
+        .iter()
+        .any(|tok| lower.contains(tok))
+    {
+        return None;
+    }
+    if lower
+        .split_whitespace()
+        .any(|arg| arg == "-o" || arg == "-c")
+    {
+        return None;
+    }
+    match_command_prefix(&config.permissions.shell_allowlist, trimmed).map(str::to_string)
+}
+
 /// Finds the entry of `prefixes` that equals `command` or is followed by whitespace in it.
 fn match_command_prefix<'a>(prefixes: &'a [String], command: &str) -> Option<&'a str> {
     let command = command.trim();
@@ -1246,7 +1260,7 @@ fn path_to_posix_lower(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-fn path_starts_with(path: &Path, base: &Path) -> bool {
+pub(crate) fn path_starts_with(path: &Path, base: &Path) -> bool {
     strip_path_prefix(path, base).is_some()
 }
 

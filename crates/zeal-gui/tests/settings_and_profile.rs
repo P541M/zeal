@@ -1,4 +1,6 @@
-use zeal_gui::actions::{InputFocus, KeyTarget, PendingConfirmation, apply_palette_action};
+use zeal_gui::actions::{
+    InputFocus, KeyTarget, PendingConfirmation, apply_palette_action, commands_for_session,
+};
 use zeal_gui::palette::{PaletteAction, build_palette_items};
 use zeal_gui::settings_model::{
     HeatmapGrid, NewSkillForm, SettingsFocus, SettingsSection, TomlEditError, can_edit_skill,
@@ -11,8 +13,9 @@ use zeal_gui::theme::{SurfaceStyle, ThemeMode, ThemePreference, ThemeTokens, UiD
 use zeal_protocol::{
     ApiKeySource, AuditLogEntry, BackendKind, ClientCommand, DailyActivityBucket, DiskUsageReport,
     EventEnvelope, ExtensionScope, KeptWorktree, LlmProviderKind, McpServerInfo, McpServerState,
-    MemoryEntry, MemoryProvenance, MemoryScope, NamedCount, PermissionDecision, PluginInfo,
-    ProfileStats, ProviderKeyStatus, SecretText, ServerEvent, SkillInfo, SkillState, UsageRow,
+    MemoryChange, MemoryEntry, MemoryProvenance, MemoryScope, NamedCount, PermissionDecision,
+    PluginInfo, ProfileStats, ProviderKeyStatus, SecretText, ServerEvent, SkillInfo, SkillState,
+    UsageRow,
 };
 
 fn env(session_id: &str, seq: u64, event: ServerEvent) -> EventEnvelope {
@@ -211,6 +214,7 @@ reduced_motion = true
         sha256: "sha-1".to_string(),
         provider_keys: vec![],
         restart_required: vec![],
+        problem: None,
     }));
 
     assert_eq!(state.theme_preference, ThemePreference::Light);
@@ -240,6 +244,7 @@ surface_style = "solid"
         sha256: "sha-2".to_string(),
         provider_keys: vec![],
         restart_required: vec![],
+        problem: None,
     }));
     assert_eq!(state.theme_preference, ThemePreference::System);
     state.set_system_dark(true);
@@ -442,7 +447,12 @@ fn skill_frontmatter_validation_and_new_skill_form() {
     form.body = "Step 1: inspect tests.".to_string();
     let cmd = form.build_save_command().expect("valid new skill");
     match cmd {
-        ClientCommand::SaveSkill { name, content } => {
+        ClientCommand::SaveSkill {
+            name,
+            content,
+            expected_sha256,
+        } => {
+            assert_eq!(expected_sha256, None, "a new skill replaces nothing");
             assert_eq!(name, "my-skill");
             let check = validate_skill_markdown(Some(&name), content.expose());
             assert!(check.valid, "{:?}", check.errors);
@@ -544,6 +554,7 @@ fn settings_concurrency_unsaved_edits_rejection_and_disconnect() {
         sha256: "hash-1".to_string(),
         provider_keys: vec![],
         restart_required: vec![],
+        problem: None,
     }));
 
     state.settings.open_raw_editor();
@@ -575,6 +586,7 @@ fn settings_concurrency_unsaved_edits_rejection_and_disconnect() {
         sha256: "hash-2".to_string(),
         provider_keys: vec![],
         restart_required: vec!["logging.level".to_string()],
+        problem: None,
     }));
     assert!(!state.settings.saving_config);
     assert!(state.settings.raw_editor_outdated);
@@ -640,6 +652,7 @@ fn api_key_entry_is_masked_never_logged_and_cleared_on_send_and_close() {
             },
         ],
         restart_required: vec![],
+        problem: None,
     }));
 
     state.settings.begin_api_key_entry(LlmProviderKind::Gemini);
@@ -863,6 +876,7 @@ fn snapshot(raw: &str, sha: &str) -> EventEnvelope {
         sha256: sha.to_string(),
         provider_keys: vec![],
         restart_required: vec![],
+        problem: None,
     })
 }
 
@@ -936,6 +950,7 @@ fn unsaved_config_text_survives_other_pages_and_typing_while_saving() {
         sha256: "h2".to_string(),
         provider_keys: vec![],
         restart_required: vec![],
+        problem: None,
     }));
     assert!(!state.settings.raw_editor_outdated);
     assert!(state.settings.raw_editor_dirty);
@@ -958,9 +973,19 @@ fn unsaved_skill_text_is_not_replaced() {
             scope: ExtensionScope::Global,
             path: format!("{name}/SKILL.md"),
             content: SecretText::new(format!("---\nname: {name}\ndescription: d\n---\nBody\n")),
+            sha256: format!("sha-{name}"),
         })
     };
     let mut state = GuiState::new("E:\\repo".to_string());
+    // Nobody asked for it.
+    state.apply_event(skill("other"));
+    assert_eq!(state.settings.selected_skill_name, None);
+    assert!(
+        state
+            .settings
+            .build_get_skill_content_command("first".to_string(), None)
+            .is_some()
+    );
     state.apply_event(skill("first"));
     state.settings.focus_editor(SettingsFocus::SkillEditor, 4);
     let line = state
@@ -978,16 +1003,172 @@ fn unsaved_skill_text_is_not_replaced() {
     assert!(state.settings.skill_editor_text.contains("Body text"));
 
     // Text typed after saving stays unsaved.
-    assert!(state.settings.build_save_selected_skill_command().is_some());
+    let expected = |command| match command {
+        Some(ClientCommand::SaveSkill {
+            expected_sha256, ..
+        }) => expected_sha256,
+        other => panic!("expected SaveSkill, got {other:?}"),
+    };
+    assert_eq!(
+        expected(state.settings.build_save_selected_skill_command()).as_deref(),
+        Some("sha-first")
+    );
     state
         .settings
         .edit_at_cursor(|cursor, text| cursor.insert(text, "!"));
+    // The hash of the text on its way is not known yet.
+    assert_eq!(state.settings.build_save_selected_skill_command(), None);
+    // The refusal of another command changes nothing about that.
+    state.apply_event(global_env(ServerEvent::CommandRejected {
+        reason: "no".to_string(),
+    }));
     state.apply_event(global_env(ServerEvent::SkillSaved {
         name: "first".to_string(),
         path: "first/SKILL.md".to_string(),
+        sha256: "sha-2".to_string(),
     }));
     assert!(state.settings.skill_editor_dirty);
     assert!(state.settings.skill_editor_original.contains("Body text\n"));
+    assert_eq!(
+        expected(state.settings.build_save_selected_skill_command()).as_deref(),
+        Some("sha-2")
+    );
+}
+
+#[test]
+fn a_new_skill_form_keeps_text_that_was_typed_while_saving() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    let saved = || {
+        global_env(ServerEvent::SkillSaved {
+            name: "deploy".to_string(),
+            path: "deploy/SKILL.md".to_string(),
+            sha256: "sha".to_string(),
+        })
+    };
+    state.settings.new_skill_open = true;
+    state.settings.new_skill_form.name = "deploy".to_string();
+    state.settings.new_skill_form.description = "Say \"go\": C:\\x".to_string();
+    let check = state.settings.new_skill_form.validate();
+    assert_eq!(
+        check.parsed_description.as_deref(),
+        Some("Say \"go\": C:\\x")
+    );
+
+    assert!(state.settings.build_save_new_skill_command().is_some());
+    state.settings.new_skill_form.body = "More".to_string();
+    state.apply_event(saved());
+    assert!(state.settings.new_skill_open);
+    assert_eq!(state.settings.new_skill_form.body, "More");
+
+    assert!(state.settings.build_save_new_skill_command().is_some());
+    state.apply_event(saved());
+    assert!(!state.settings.new_skill_open);
+    assert!(!state.settings.new_skill_form.has_input());
+}
+
+#[test]
+fn leaving_the_raw_editor_takes_the_focus_away_and_keeps_its_text() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.apply_event(snapshot("a = 1\n", "h1"));
+    state.settings.open_raw_editor();
+    state
+        .settings
+        .edit_at_cursor(|cursor, text| cursor.insert(text, "# one\n"));
+    let _ = state.select_settings_section(SettingsSection::Models);
+    assert!(!state.settings.raw_editor_open);
+    assert_eq!(state.settings.focus, SettingsFocus::None);
+    let line = state
+        .settings
+        .edit_at_cursor(|cursor, text| cursor.insert(text, "x"));
+    assert_eq!(line, None, "typing went into the hidden editor");
+    state.settings.open_raw_editor();
+    assert_eq!(state.settings.raw_editor_text(), "# one\na = 1\n");
+}
+
+#[test]
+fn a_raw_save_is_recognized_after_another_snapshot() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.apply_event(snapshot("a = 1\n", "h1"));
+    state.settings.open_raw_editor();
+    let type_line = |state: &mut GuiState| {
+        state
+            .settings
+            .edit_at_cursor(|cursor, text| cursor.insert(text, "# x\n"))
+    };
+    type_line(&mut state);
+    assert!(state.settings.build_save_raw_editor_command().is_some());
+    type_line(&mut state);
+    // The answer to an earlier request comes first.
+    state.apply_event(snapshot("a = 1\n", "h1"));
+    state.apply_event(snapshot("# x\na = 1\n", "h2"));
+    assert!(!state.settings.raw_editor_outdated);
+    assert_eq!(state.settings.raw_editor_base_sha256, "h2");
+    assert!(state.settings.raw_editor_dirty);
+}
+
+#[test]
+fn settings_that_are_not_in_effect_change_nothing_but_say_why() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.apply_event(snapshot("[appearance]\ntheme_mode = \"light\"\n", "h1"));
+    let mode = state.theme_mode;
+    let mut invalid = snapshot("[appearance]\ntheme_mode = \"dark\"\n[x\n", "h2");
+    if let ServerEvent::SettingsSnapshot { problem, .. } = &mut invalid.event {
+        *problem = Some("line 3".to_string());
+    }
+    state.apply_event(invalid);
+    assert_eq!(state.settings.config_problem.as_deref(), Some("line 3"));
+    assert_eq!(state.theme_mode, mode);
+    assert_eq!(state.settings.parsed_config.appearance.theme_mode, "light");
+}
+
+#[test]
+fn a_session_switch_loads_the_open_page_again_and_drops_a_late_cleanup() {
+    let mut state = GuiState::new("E:\\repo-a".to_string());
+    state.select_session("s1".to_string());
+    let _ = state.open_settings(SettingsSection::DataStorage);
+    state.settings.cleaning_worktrees = true;
+    state.workspace_root = "E:\\repo-b".to_string();
+    state.select_session("s2".to_string());
+    state.settings.reset_for_session(true);
+    let commands = commands_for_session(&mut state, "s2", 24, 80);
+    assert!(commands.iter().any(
+        |command| matches!(command, ClientCommand::GetDiskUsage { workspace_root } if *workspace_root == state.workspace_root)
+    ));
+
+    let cleaned = |removed| {
+        global_env(ServerEvent::OrphanWorktreesCleaned {
+            removed,
+            kept: vec![],
+        })
+    };
+    state.apply_event(cleaned(3));
+    assert_eq!(state.settings.last_cleanup, None);
+    state.settings.cleaning_worktrees = true;
+    state.apply_event(cleaned(1));
+    assert_eq!(state.settings.last_cleanup, Some((1, vec![])));
+}
+
+#[test]
+fn a_new_memory_is_not_added_to_a_filtered_list() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    let saved = |id: &str| {
+        global_env(ServerEvent::MemoryChanged {
+            change: MemoryChange::Saved,
+            memory: MemoryEntry {
+                id: id.to_string(),
+                scope: MemoryScope::Workspace,
+                content: "text".to_string(),
+                provenance: MemoryProvenance::User,
+                approved: true,
+                source_session_id: None,
+                updated_at: 1,
+            },
+        })
+    };
+    state.apply_event(saved("m1"));
+    state.settings.memory_filter = "other".to_string();
+    state.apply_event(saved("m2"));
+    assert_eq!(state.settings.memories.len(), 1);
 }
 
 #[test]

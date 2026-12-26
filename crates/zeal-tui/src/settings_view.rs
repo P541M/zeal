@@ -72,6 +72,8 @@ struct Config {
     sha256: String,
     provider_keys: Vec<ProviderKeyStatus>,
     restart_required: Vec<String>,
+    /// Why the text is not in effect.
+    problem: Option<String>,
 }
 
 #[derive(Debug)]
@@ -90,6 +92,8 @@ struct Editor {
     col: usize,
     /// Hash of the text that was opened, so that the daemon can refuse a lost update.
     base_sha256: String,
+    /// Texts that were sent to be saved and are not the opened text yet.
+    sent: Vec<Hidden<String>>,
     changed: bool,
     /// The file changed since it was opened.
     outdated: bool,
@@ -117,6 +121,7 @@ impl Editor {
             row: 0,
             col: 0,
             base_sha256: config.sha256.clone(),
+            sent: Vec::new(),
             changed: false,
             outdated: false,
             discard: false,
@@ -269,9 +274,18 @@ impl Editor {
         let lines: Vec<Line<'_>> = self
             .lines
             .iter()
+            .enumerate()
             .skip(scroll)
             .take(height)
-            .map(|line| Line::from(cut(&escape_untrusted(&line.text.0), left, width)))
+            .map(|(row, line)| {
+                // A secret stays hidden until the user goes to its line.
+                let text = if row == self.row {
+                    line.text.0.clone()
+                } else {
+                    redact_secrets(&line.text.0)
+                };
+                Line::from(cut(&escape_untrusted(&text), left, width))
+            })
             .collect();
         frame.render_widget(Paragraph::new(lines), area);
         let offset = |value: usize| u16::try_from(value).unwrap_or(u16::MAX);
@@ -313,6 +327,8 @@ pub struct SettingsModalState {
     skill_cursor: usize,
     /// Extension lists that were asked for here, and not by a slash command.
     expected_lists: usize,
+    /// Extension lists of an earlier session that are still on their way.
+    stale_lists: usize,
     config: Option<Config>,
     editor: Option<Editor>,
     key_entry: Option<KeyEntry>,
@@ -349,9 +365,22 @@ impl SettingsModalState {
     /// Drops what belongs to the workspace of the previous session.
     pub(crate) fn reset_for_session(&mut self) {
         self.skills = None;
-        self.expected_lists = 0;
+        self.stale_lists += std::mem::take(&mut self.expected_lists);
         self.storage = None;
         self.cleaned = None;
+    }
+
+    /// Counts a list that a slash command asked for in the previous session.
+    pub(crate) fn expect_stale_list(&mut self) {
+        self.stale_lists += 1;
+    }
+
+    /// `true` if the extension list that just arrived belongs to an earlier session.
+    /// Answers arrive in the order of the requests.
+    pub(crate) fn drop_stale_list(&mut self) -> bool {
+        let is_stale = self.stale_lists > 0;
+        self.stale_lists = self.stale_lists.saturating_sub(1);
+        is_stale
     }
 
     fn load(&mut self, context: SettingsContext<'_>) -> Vec<ClientCommand> {
@@ -546,8 +575,10 @@ impl SettingsModalState {
         }
         if matches!(key.code, KeyCode::Char('s')) && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.message = Some("Saving...".to_string());
+            let text = editor.text();
+            editor.sent.push(Hidden(text.clone()));
             return Some(ClientCommand::UpdateSettings {
-                raw_toml: SecretText::new(editor.text()),
+                raw_toml: SecretText::new(text),
                 expected_sha256: Some(editor.base_sha256.clone()),
             });
         }
@@ -578,6 +609,7 @@ impl SettingsModalState {
         sha256: String,
         provider_keys: Vec<ProviderKeyStatus>,
         restart_required: Vec<String>,
+        problem: Option<String>,
         reloaded: bool,
     ) {
         if let Some(editor) = &mut self.editor
@@ -585,6 +617,11 @@ impl SettingsModalState {
         {
             if editor.text() == text.expose() {
                 self.editor = None;
+            } else if editor.sent.iter().any(|sent| sent.0 == text.expose()) {
+                // Saved, but the user went on typing.
+                editor.sent.clear();
+                editor.base_sha256.clone_from(&sha256);
+                editor.outdated = false;
             } else {
                 editor.outdated = true;
             }
@@ -597,6 +634,7 @@ impl SettingsModalState {
             sha256,
             provider_keys,
             restart_required,
+            problem,
         });
     }
 
@@ -849,7 +887,10 @@ impl SettingsModalState {
         for key in &config.provider_keys {
             let (source, color) = match key.source {
                 ApiKeySource::None => ("not set", Color::DarkGray),
-                ApiKeySource::Environment => ("set, from the environment", Color::Green),
+                ApiKeySource::Environment => (
+                    "set, from the environment, which wins over a stored key",
+                    Color::Green,
+                ),
                 ApiKeySource::Keychain => ("set, in the keychain", Color::Green),
             };
             lines.push(Line::from(vec![
@@ -867,6 +908,12 @@ impl SettingsModalState {
             ));
         }
         lines.push(heading("config.toml"));
+        if let Some(problem) = &config.problem {
+            lines.push(Line::styled(
+                format!("  {}", escape_untrusted(problem)),
+                Style::default().fg(Color::Red),
+            ));
+        }
         if config.text.is_empty() {
             lines.push(Line::from("  (empty: all defaults)"));
         } else {
@@ -1249,6 +1296,7 @@ mod tests {
                 source: ApiKeySource::Environment,
             }],
             vec!["logging.level".to_string()],
+            None,
             false,
         );
         state
@@ -1608,6 +1656,7 @@ mod tests {
                 sha256.to_string(),
                 Vec::new(),
                 Vec::new(),
+                None,
                 true,
             );
         };
@@ -1627,5 +1676,50 @@ mod tests {
             save(&mut state),
             ("##a = 1\n".to_string(), Some("hash-2".to_string()))
         );
+
+        // Text that was typed while the save was under way stays, and can be saved.
+        let mut state = with_config("a = 1\n");
+        type_text(&mut state, "e#");
+        save(&mut state);
+        type_text(&mut state, "!");
+        reload(&mut state, "#a = 1\n", "hash-2");
+        assert_eq!(
+            save(&mut state),
+            ("#!a = 1\n".to_string(), Some("hash-2".to_string()))
+        );
+    }
+
+    #[test]
+    fn the_editor_shows_a_secret_only_in_the_line_of_the_cursor() {
+        const SECRET: &str = "sk-ant-api03-leaksecret1234567890";
+        let mut state = with_config(&format!("a = 1\nkey = \"{SECRET}\"\n"));
+        type_text(&mut state, "e");
+        assert!(!draw(&state, 100, 24).contains("leaksecret"));
+        state.handle_key(press(KeyCode::Down), CONTEXT);
+        assert!(draw(&state, 100, 24).contains(SECRET));
+    }
+
+    #[test]
+    fn a_text_that_is_not_in_effect_says_why() {
+        let mut state = open(SettingsTab::Config);
+        state.set_config(
+            SecretText::new("a = [\n".to_string()),
+            "hash".to_string(),
+            Vec::new(),
+            Vec::new(),
+            Some("this file is not in effect: line 1".to_string()),
+            false,
+        );
+        assert!(draw(&state, 80, 24).contains("not in effect: line 1"));
+    }
+
+    #[test]
+    fn a_list_of_the_previous_session_is_dropped() {
+        let mut state = open(SettingsTab::Skills);
+        state.reset_for_session();
+        state.open(SettingsTab::Skills, CONTEXT);
+        assert!(state.drop_stale_list());
+        assert!(!state.drop_stale_list());
+        assert!(state.take_skills(&[skill("deploy", SkillState::Active)]));
     }
 }

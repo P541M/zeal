@@ -562,6 +562,13 @@ impl TaskQueueScheduler {
     ) -> Result<(), TaskOutcomeError> {
         // A task keeps the settings it started with.
         let config = self.deps.config.current();
+        let uses = Arc::clone(&self.deps.worktree_uses);
+        let root = PathBuf::from(&task.workspace_root);
+        // Held until the task ends.
+        let _root_use = tokio::task::spawn_blocking(move || uses.acquire_root(&root))
+            .await
+            .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?
+            .map_err(TaskOutcomeError::Failed)?;
         let store = Arc::clone(&self.deps.store);
         let ws_root = task.workspace_root.clone();
         let title = format!("Queue: {}", one_line_short(&task.prompt));

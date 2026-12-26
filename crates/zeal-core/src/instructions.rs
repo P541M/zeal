@@ -11,6 +11,7 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use zeal_protocol::{ExtensionScope, SkillInfo, SkillState};
+use zeal_tools::sha256_hex;
 
 /// Maximum total bytes of instruction content rendered into the system prompt.
 const MAX_INSTRUCTION_BYTES: usize = 64 * 1024;
@@ -240,7 +241,7 @@ impl ProjectContext {
 }
 
 /// Every skill found across global, plugin, and project scopes, including those
-/// shadowed, untrusted, disabled, or invalid (spec Â§4).
+/// shadowed, untrusted, disabled, or invalid (spec §4).
 #[must_use]
 pub fn list_skills(sources: &SkillSources<'_>) -> Vec<SkillInfo> {
     scan_skills(sources)
@@ -303,20 +304,56 @@ pub(crate) fn toggle_skill(
     Ok(Ok(()))
 }
 
-/// Saves `content` as the user's skill `name` in `<config_dir>/skills/<name>/SKILL.md`.
+/// Saves `content` as the user's skill `name` and returns its file.
 ///
+/// With `expected` it replaces the skill whose text has that hash, wherever that is in the
+/// skills folder. Without it the skill is a new one in `<config_dir>/skills/<name>/SKILL.md`.
 /// Nothing is written unless the skill is valid, and never through a link.
 pub(crate) fn save_global_skill(
     config_dir: &Path,
     name: &str,
     content: &str,
+    expected: Option<&str>,
 ) -> Result<PathBuf, String> {
     validate_skill(name, content)?;
     let write_error = |err: std::io::Error| format!("could not save the skill: {err}");
+    let mut same_name = scan_skills(&SkillSources {
+        workspace_root: Path::new(""),
+        config_dir,
+        plugin_dirs: &[],
+        project_allowed: false,
+        disabled: &DisabledSkills::default(),
+    })
+    .into_iter()
+    .filter(|found| skill_id(&found.info.name) == skill_id(name));
+    let current = match expected {
+        None => same_name.next(),
+        Some(_) => same_name.find(|found| found.body.is_some()),
+    };
+    let new_file = config_dir.join("skills").join(name).join("SKILL.md");
+    let file = match (expected, current) {
+        (None, None) if fs::symlink_metadata(&new_file).is_ok() => {
+            return Err(format!("'{}' holds another skill", new_file.display()));
+        }
+        (None, None) => new_file,
+        (None, Some(_)) => return Err(format!("there already is a skill named '{name}'")),
+        (Some(expected), Some(found))
+            if found.body.as_deref().is_some_and(|body| {
+                sha256_hex(body.as_bytes()).eq_ignore_ascii_case(expected.trim())
+            }) =>
+        {
+            found.path
+        }
+        (Some(_), _) => {
+            return Err(format!(
+                "the skill '{name}' has changed in the meantime; open it again"
+            ));
+        }
+    };
+
     fs::create_dir_all(config_dir).map_err(write_error)?;
-    let skills = config_dir.join("skills");
-    let dir = skills.join(name);
-    for dir in [&skills, &dir] {
+    let dir = file.parent().unwrap_or(config_dir);
+    for dir in [config_dir.join("skills").as_path(), dir] {
         match fs::symlink_metadata(dir) {
             Ok(meta) if meta.is_dir() && !is_link(&meta) => {}
             Ok(_) => return Err(format!("'{}' is not a regular folder", dir.display())),
@@ -326,7 +363,6 @@ pub(crate) fn save_global_skill(
             Err(err) => return Err(write_error(err)),
         }
     }
-    let file = dir.join("SKILL.md");
     if fs::symlink_metadata(&file).is_ok_and(|meta| is_link(&meta) || !meta.is_file()) {
         return Err(format!("'{}' is not a regular file", file.display()));
     }
@@ -615,11 +651,41 @@ fn parse_skill_frontmatter(raw: &str) -> Option<(String, String)> {
 }
 
 fn unquote_yaml(s: &str) -> String {
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
-        s[1..s.len() - 1].trim().to_string()
+    let inner = |quote: char| s.strip_prefix(quote)?.strip_suffix(quote);
+    if let Some(inner) = inner('"') {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.trim().chars().peekable();
+        while let Some(c) = chars.next() {
+            match chars.peek() {
+                Some(&escaped @ ('"' | '\\')) if c == '\\' => {
+                    out.push(escaped);
+                    chars.next();
+                }
+                _ => out.push(c),
+            }
+        }
+        out
+    } else if let Some(inner) = inner('\'') {
+        inner.trim().replace("''", "'")
     } else {
         s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoted_values_are_read_without_their_escapes() {
+        for (quoted, plain) in [
+            (r#""say \"hi\" to C:\\x""#, r#"say "hi" to C:\x"#),
+            (r#""a \n b""#, r#"a \n b"#),
+            ("'it''s'", "it's"),
+            ("plain \\ text", "plain \\ text"),
+            ("\"", "\""),
+        ] {
+            assert_eq!(unquote_yaml(quoted), plain);
+        }
     }
 }

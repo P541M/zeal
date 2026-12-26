@@ -34,8 +34,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use zeal_core::ZealPaths;
 use zeal_protocol::{
-    AutonomyMode, BackendKind, CheckoutMode, ClientCommand, EventEnvelope, ServerEvent,
-    WorkspaceRef,
+    AutonomyMode, BackendKind, CheckoutMode, ClientCommand, EventEnvelope, MemoryChange,
+    ServerEvent, WorkspaceRef,
 };
 
 const MENTION_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -280,9 +280,20 @@ impl ZealGuiApp {
         let extensions_changed = matches!(envelope.event, ServerEvent::SkillSaved { .. })
             || (matches!(envelope.event, ServerEvent::SettingsReloaded { .. })
                 && self.state.settings.shows_extensions());
+        let filtered_memory_saved = matches!(
+            envelope.event,
+            ServerEvent::MemoryChanged {
+                change: MemoryChange::Saved,
+                ..
+            }
+        ) && !self.state.settings.memory_filter.trim().is_empty();
         self.state.apply_event(envelope);
 
         let active = self.state.active_session_id.clone();
+        if filtered_memory_saved && let Some(session_id) = active.clone() {
+            let cmd = self.state.settings.build_list_memories_command(&session_id);
+            self.send(cmd);
+        }
         if extensions_changed && let Some(session_id) = active.clone() {
             let cmd = self
                 .state

@@ -84,6 +84,10 @@ impl CoreEngine {
         let store = Arc::clone(&self.store);
         let sid = session_id.clone();
         let session = blocking(move || store.get_session(&sid)).await?;
+        let root_use = match self.use_root(&session.workspace_root).await? {
+            Ok(root_use) => root_use,
+            Err(reason) => return Ok(rejected(reason)),
+        };
         let Some(claim) = SideClaim::new(&self.side_chats, &session_id) else {
             return Ok(rejected(
                 "a side question is still running; cancel it or wait for its answer",
@@ -121,6 +125,7 @@ impl CoreEngine {
             .map_err(|_| CoreError::Internal("side chat lock poisoned".to_string()))?;
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
+            let _root_use = root_use;
             answer_side_question(
                 &shared,
                 &session,

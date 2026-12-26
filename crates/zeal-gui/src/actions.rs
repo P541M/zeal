@@ -526,6 +526,14 @@ pub fn commands_for_session(
         let tab = state.right_pane.active_tab;
         commands.extend(commands_for_right_tab(state, tab, term_rows, term_cols));
     }
+    if state.settings.open {
+        let session_id = state.active_session_id.clone();
+        commands.extend(
+            state
+                .settings
+                .refresh_commands(session_id.as_deref(), &state.workspace_root),
+        );
+    }
     commands
 }
 

@@ -1679,6 +1679,7 @@ mod tests {
             sha256: "hash".to_string(),
             provider_keys: Vec::new(),
             restart_required: Vec::new(),
+            problem: None,
         }));
         let screen = draw_app(&app, 80, 24);
         assert!(screen.contains("# from another client"), "{screen}");

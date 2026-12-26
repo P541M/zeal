@@ -1440,6 +1440,7 @@ impl GuiState {
                 sha256,
                 provider_keys,
                 restart_required,
+                problem,
             } => {
                 let has_appearance_section = toml::from_str::<toml::Table>(raw_toml.expose())
                     .ok()
@@ -1449,6 +1450,7 @@ impl GuiState {
                     sha256,
                     provider_keys,
                     restart_required,
+                    problem,
                     false,
                 ) {
                     self.shortcuts = Shortcuts::from_bindings(&cfg.keybindings.bindings);
@@ -1462,12 +1464,14 @@ impl GuiState {
                 sha256,
                 provider_keys,
                 restart_required,
+                problem,
             } => {
                 if let Some(cfg) = self.settings.apply_settings_update(
                     raw_toml,
                     sha256,
                     provider_keys,
                     restart_required,
+                    problem,
                     true,
                 ) {
                     self.shortcuts = Shortcuts::from_bindings(&cfg.keybindings.bindings);
@@ -1492,12 +1496,13 @@ impl GuiState {
                 scope,
                 path,
                 content,
+                sha256,
             } => {
                 self.settings
-                    .apply_skill_content(name, scope, path, content);
+                    .apply_skill_content(name, scope, path, content, sha256);
             }
-            ServerEvent::SkillSaved { name, path } => {
-                self.settings.apply_skill_saved(name, path);
+            ServerEvent::SkillSaved { name, path, sha256 } => {
+                self.settings.apply_skill_saved(name, path, sha256);
             }
             ServerEvent::AuditLogReport { entries } => {
                 self.settings.apply_audit_log(entries);
@@ -1514,7 +1519,8 @@ impl GuiState {
                         .find(|m| m.id == memory.id)
                     {
                         *existing = memory;
-                    } else {
+                    } else if self.settings.memory_filter.trim().is_empty() {
+                        // With a filter only the daemon knows whether it belongs here.
                         self.settings.memories.push(memory);
                     }
                 }

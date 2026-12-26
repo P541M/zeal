@@ -33,7 +33,7 @@ use crate::sandbox::{
     remove_old_sandbox_temp_dirs, sandbox_temp_root,
 };
 use crate::side_chat::promoted_blocks;
-use crate::storage::{WorktreeUse, WorktreeUses};
+use crate::storage::{RootUse, WorktreeUse, WorktreeUses};
 use crate::store::{
     CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,
     WorktreeRecord, now_unix_secs,
@@ -991,6 +991,8 @@ struct WorkGuard {
     _busy: Arc<()>,
     /// Keeps the worktree of the turn, if it has one of its own.
     _worktree: Option<WorktreeUse>,
+    /// Keeps the workspace, which can be a worktree itself.
+    _root: RootUse,
 }
 
 struct SessionTurnState {
@@ -1486,6 +1488,13 @@ impl CoreEngine {
         resolve_acp_agent_config(&self.config().acp, agent_name, trust)
     }
 
+    /// Keeps the worktree that holds `root`, if any, for as long as the result lives.
+    async fn use_root(&self, root: &str) -> Result<Result<RootUse, String>, CoreError> {
+        let uses = Arc::clone(&self.worktree_uses);
+        let root = PathBuf::from(root);
+        blocking(move || Ok(uses.acquire_root(&root))).await
+    }
+
     pub(super) async fn enqueue_user_turn(
         &self,
         session_id: String,
@@ -1527,6 +1536,10 @@ impl CoreEngine {
             backend
         };
 
+        let root_use = match self.use_root(&session.workspace_root).await? {
+            Ok(root_use) => root_use,
+            Err(reason) => return Ok(CommandOutcome::Rejected { reason }),
+        };
         let workspace_guard = match &self.checkpoints {
             Some(service) => {
                 let service = Arc::clone(service);
@@ -1582,6 +1595,7 @@ impl CoreEngine {
             _workspace: workspace_guard,
             _busy: busy,
             _worktree: worktree_use,
+            _root: root_use,
         };
         queue_tx
             .send(QueuedWork::Turn(QueuedTurn {
@@ -2149,7 +2163,11 @@ impl CoreEngine {
                 workspace_root,
             } => self.toggle_skill(skill_id, enabled, workspace_root).await,
 
-            ClientCommand::SaveSkill { name, content } => self.save_skill(name, content).await,
+            ClientCommand::SaveSkill {
+                name,
+                content,
+                expected_sha256,
+            } => self.save_skill(name, content, expected_sha256).await,
 
             ClientCommand::GetSkillContent {
                 name,
@@ -2296,6 +2314,10 @@ impl CoreEngine {
                     });
                 };
 
+                let root_use = match self.use_root(&session.workspace_root).await? {
+                    Ok(root_use) => root_use,
+                    Err(reason) => return Ok(CommandOutcome::Rejected { reason }),
+                };
                 let workspace_guard = match &self.checkpoints {
                     Some(service) => {
                         let service = Arc::clone(service);
@@ -2339,6 +2361,7 @@ impl CoreEngine {
                     _workspace: workspace_guard,
                     _busy: busy,
                     _worktree: None,
+                    _root: root_use,
                 };
                 queue_tx
                     .send(QueuedWork::Compact {
@@ -2820,9 +2843,18 @@ impl CoreEngine {
                 let store = Arc::clone(&self.store);
                 let sid = session_id.clone();
                 let session = blocking(move || store.get_session(&sid)).await?;
+                let root_use = match self.use_root(&session.workspace_root).await? {
+                    Ok(root_use) => root_use,
+                    Err(reason) => return Ok(CommandOutcome::Rejected { reason }),
+                };
                 let cwd = PathBuf::from(&session.workspace_root);
                 let policy = self.terminal_sandbox_policy(&cwd, &session_id);
-                let (on_spawn, on_pid_exit) = self.process_callbacks();
+                let (on_spawn, forget_pid) = self.process_callbacks();
+                // The terminal keeps this callback until its shell has ended.
+                let on_pid_exit: PidCallback = Arc::new(move |pid| {
+                    let _ = &root_use;
+                    forget_pid(pid);
+                });
                 let terminals = Arc::clone(&self.terminals);
                 let runtime = tokio::runtime::Handle::current();
                 let sid_start = session_id.clone();

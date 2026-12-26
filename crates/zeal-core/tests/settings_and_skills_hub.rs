@@ -320,6 +320,7 @@ async fn update_settings_validates_rejects_secrets_and_broadcasts_reloaded() {
         sha256: initial_sha,
         provider_keys,
         restart_required,
+        problem: None,
     } = hub.direct(ClientCommand::GetSettings).await
     else {
         panic!("expected SettingsSnapshot");
@@ -420,6 +421,45 @@ async fn update_settings_validates_rejects_secrets_and_broadcasts_reloaded() {
         .map(|entry| entry.file_name())
         .collect();
     assert_eq!(files, ["config.toml"], "temporary files were left");
+}
+
+#[tokio::test]
+async fn a_settings_file_that_was_edited_by_hand_takes_effect_when_it_is_shown() {
+    let hub = Hub::new();
+    let path = hub.config_dir.join("config.toml");
+    let mut rx = hub.engine.subscribe_broadcast();
+    let settings = async || match hub.direct(ClientCommand::GetSettings).await {
+        ServerEvent::SettingsSnapshot {
+            raw_toml, problem, ..
+        } => (raw_toml.expose().to_string(), problem),
+        other => panic!("expected SettingsSnapshot, got {other:?}"),
+    };
+
+    let edited = "[permissions]\nshell_denylist = [\"no-such-tool\"]\n";
+    std::fs::write(&path, edited).expect("write");
+    assert_eq!(settings().await, (edited.to_string(), None));
+    assert_eq!(
+        hub.engine.config().permissions.shell_denylist,
+        ["no-such-tool"]
+    );
+    match event_where(&mut rx, |_| true).await {
+        ServerEvent::SettingsReloaded { raw_toml, .. } => assert_eq!(raw_toml.expose(), edited),
+        other => panic!("expected SettingsReloaded, got {other:?}"),
+    }
+    assert!(hub.engine.missed_settings().await.is_some());
+
+    let invalid = "[permissions]\nshell_denylist = \"marker-9911\"\n";
+    std::fs::write(&path, invalid).expect("write");
+    let (raw, problem) = settings().await;
+    assert_eq!(raw, invalid);
+    let problem = problem.expect("a problem");
+    assert!(problem.contains("not in effect"), "{problem}");
+    assert!(!problem.contains("marker-9911"), "{problem}");
+    assert_eq!(
+        hub.engine.config().permissions.shell_denylist,
+        ["no-such-tool"]
+    );
+    assert!(rx.try_recv().is_err(), "nothing was reloaded");
 }
 
 #[tokio::test]
@@ -678,9 +718,14 @@ fn skill(name: &str, body: &str) -> String {
 }
 
 fn save(name: &str, content: &str) -> ClientCommand {
+    replace_skill(name, content, None)
+}
+
+fn replace_skill(name: &str, content: &str, expected_sha256: Option<String>) -> ClientCommand {
     ClientCommand::SaveSkill {
         name: name.to_string(),
         content: SecretText::from(content),
+        expected_sha256,
     }
 }
 
@@ -748,10 +793,15 @@ async fn save_skill_validates_name_and_frontmatter_and_blocks_traversal() {
         .join("skills")
         .join("review")
         .join("SKILL.md");
+    let mut saved = None;
     for body in ["First version", "Second version"] {
         let content = skill("review", body);
-        match hub.direct(save("review", &content)).await {
-            ServerEvent::SkillSaved { name, path } => {
+        match hub
+            .direct(replace_skill("review", &content, saved.take()))
+            .await
+        {
+            ServerEvent::SkillSaved { name, path, sha256 } => {
+                saved = Some(sha256);
                 assert_eq!(
                     (name.as_str(), PathBuf::from(path)),
                     ("review", file.clone())
@@ -768,6 +818,53 @@ async fn save_skill_validates_name_and_frontmatter_and_blocks_traversal() {
             "temporary files were left"
         );
     }
+}
+
+#[tokio::test]
+async fn saving_a_skill_never_replaces_text_that_the_client_has_not_seen() {
+    let hub = Hub::new();
+    let skills = hub.config_dir.join("skills");
+    // A skill is known by the name in its text, not by its folder.
+    let by_hand = skills.join("my-folder").join("SKILL.md");
+    std::fs::create_dir_all(by_hand.parent().expect("folder")).expect("folder");
+    std::fs::write(&by_hand, skill("review", "By hand")).expect("skill");
+    std::fs::create_dir_all(skills.join("broken")).expect("folder");
+    std::fs::write(skills.join("broken").join("SKILL.md"), "Unfinished").expect("skill");
+    let sha_of = |event| match event {
+        ServerEvent::SkillContent { sha256, .. } | ServerEvent::SkillSaved { sha256, .. } => sha256,
+        other => panic!("expected a skill, got {other:?}"),
+    };
+
+    let new = skill("review", "New");
+    for name in ["review", "my-folder", "broken"] {
+        let reason = hub.reject(save(name, &skill(name, "New"))).await;
+        assert!(
+            reason.contains("already") || reason.contains("another skill"),
+            "{reason}"
+        );
+    }
+
+    let first = sha_of(hub.direct(content_of("review", None)).await);
+    let second = sha_of(
+        hub.direct(replace_skill("review", &new, Some(first.clone())))
+            .await,
+    );
+    assert_eq!(std::fs::read_to_string(&by_hand).expect("read"), new);
+    assert!(!skills.join("review").exists(), "a second copy was made");
+
+    // Another client still has the first text.
+    let other = skill("review", "Other");
+    let reason = hub
+        .reject(replace_skill("review", &other, Some(first)))
+        .await;
+    assert!(reason.contains("changed in the meantime"), "{reason}");
+    assert_eq!(std::fs::read_to_string(&by_hand).expect("read"), new);
+    hub.direct(replace_skill("review", &other, Some(second.clone())))
+        .await;
+
+    std::fs::remove_file(&by_hand).expect("remove");
+    hub.reject(replace_skill("review", &new, Some(second)))
+        .await;
 }
 
 #[tokio::test]
@@ -1048,8 +1145,19 @@ async fn disk_usage_and_orphan_worktree_cleanup_report_accurate_counts() {
         other => panic!("expected DiskUsageReportEvent, got {other:?}"),
     }
 
+    let mut rx = hub.engine.subscribe_broadcast();
     let (removed, kept) = hub.clean_up(&repo.root).await;
     assert_eq!((removed, kept.len()), (2, 4), "{kept:?}");
+    let mut announced = Vec::new();
+    while let Ok(envelope) = rx.try_recv() {
+        if let ServerEvent::WorktreeStatusChanged { worktree } = envelope.event {
+            assert_eq!(envelope.session_id, repo.session_id);
+            assert_eq!(worktree.status, WorktreeStatus::Discarded);
+            announced.push(worktree.id);
+        }
+    }
+    announced.sort();
+    assert_eq!(announced, ["wt-clean", "wt-merged"]);
     for info in [&clean, &merged] {
         assert!(!info.path.exists(), "{} is still there", info.id);
         assert_eq!(
@@ -1169,6 +1277,65 @@ async fn cleanup_keeps_worktrees_of_a_running_review_and_of_a_working_session() 
     let (removed, kept) = hub.clean_up(&repo.root).await;
     assert_eq!((removed, kept.len()), (1, 0), "{kept:?}");
     assert!(!info.path.exists());
+}
+
+#[tokio::test]
+async fn cleanup_keeps_a_worktree_that_is_the_workspace_of_another_session() {
+    let (agent, mut turns, gate) = Gated::new(BackendKind::Claude);
+    let hub = Hub::with(|_, _, _| {
+        let mut registry = BackendRegistry::new();
+        registry.register(agent);
+        registry
+    });
+    let repo = Repo::new(&hub).await;
+    let info = repo.worktree(&hub, "wt-root");
+    let inside = info.path.join("src");
+    std::fs::create_dir_all(&inside).expect("folder");
+
+    let session = hub.session(&inside, AutonomyMode::Supervised).await;
+    let mut rx = hub.engine.subscribe_broadcast();
+    hub.prompt(&session, "work").await;
+    within("the turn", turns.recv()).await.expect("turn");
+    let (removed, kept) = hub.clean_up(&repo.root).await;
+    assert_eq!(removed, 0);
+    assert!(
+        reason(&kept, "wt-root").contains("working in it"),
+        "{kept:?}"
+    );
+    assert!(inside.exists());
+
+    gate.send(true).expect("open the gate");
+    event_where(
+        &mut rx,
+        |event| matches!(event, ServerEvent::AgentStateChanged { state } if state == "idle"),
+    )
+    .await;
+    let (removed, kept) = hub.clean_up(&repo.root).await;
+    assert_eq!((removed, kept.len()), (1, 0), "{kept:?}");
+}
+
+#[tokio::test]
+async fn cleanup_keeps_a_worktree_with_an_open_terminal() {
+    let hub = Hub::new();
+    let repo = Repo::new(&hub).await;
+    let info = repo.worktree(&hub, "wt-terminal");
+    let session = hub.session(&info.path, AutonomyMode::Supervised).await;
+    hub.direct(ClientCommand::StartTerminal {
+        session_id: session.clone(),
+        cols: 80,
+        rows: 24,
+    })
+    .await;
+    let (removed, kept) = hub.clean_up(&repo.root).await;
+    assert_eq!(removed, 0);
+    assert!(
+        reason(&kept, "wt-terminal").contains("working in it"),
+        "{kept:?}"
+    );
+    hub.send(ClientCommand::CloseTerminal {
+        session_id: session,
+    })
+    .await;
 }
 
 #[tokio::test]
