@@ -48,6 +48,42 @@ fn stdio_spec(name: &str, scenario: &str, log: &Path, ws: &Path) -> ServerSpec {
     }
 }
 
+/// A server that starts after the probe's time answers the probe and `initialize` in one go.
+#[tokio::test]
+async fn a_late_answer_to_the_probe_counts_more_than_the_legacy_handshake() {
+    let ws = TempDir::new().expect("ws");
+    let log_dir = TempDir::new().expect("logs");
+    let mut limits = test_limits();
+    limits.probe_timeout = Duration::from_millis(1);
+    let mgr = McpManager::new(ManagerHooks::default(), empty_resolver(), limits);
+
+    // The answers race, so one server alone would prove little.
+    let specs = (0..8)
+        .map(|index| {
+            let name = format!("late-{index}");
+            let log = log_dir.path().join(format!("{name}.jsonl"));
+            stdio_spec(&name, "modern", &log, ws.path())
+        })
+        .collect();
+    let statuses = tokio::time::timeout(
+        Duration::from_secs(20),
+        mgr.ensure(ws.path(), specs, Duration::from_secs(15)),
+    )
+    .await
+    .expect("ensure timeout");
+    assert_eq!(statuses.len(), 8);
+    for status in statuses {
+        assert_eq!(
+            status.state,
+            McpServerState::Ready,
+            "{}: {:?}",
+            status.name,
+            status.detail
+        );
+    }
+    mgr.shutdown().await;
+}
+
 #[tokio::test]
 async fn modern_and_legacy_servers_list_and_call() {
     let ws = TempDir::new().expect("ws");
