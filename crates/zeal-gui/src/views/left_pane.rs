@@ -13,7 +13,7 @@ use gpui::{
     prelude::*, px, uniform_list,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
-use zeal_protocol::{ProviderHealthStatus, TaskStatus};
+use zeal_protocol::TaskStatus;
 
 /// Most tasks and subagents that are drawn.
 const MAX_ROWS: usize = 50;
@@ -554,65 +554,6 @@ pub(crate) fn render_left_pane(
         }
     }
 
-    let mut health_list = div().flex().flex_col().gap_1();
-    if state.left_pane.providers.is_empty() {
-        health_list = health_list.child(
-            div()
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .child("No provider status yet"),
-        );
-    } else {
-        for (idx, entry) in state.left_pane.providers.iter().enumerate() {
-            let label = match entry.acp_agent.as_deref() {
-                Some(acp) => format!("{}:{}", entry.backend.as_str(), sanitize_single_line(acp)),
-                None => entry.backend.as_str().to_string(),
-            };
-            let (badge, color) = match &entry.status {
-                ProviderHealthStatus::Ready => ("Ready".to_string(), tokens.success),
-                ProviderHealthStatus::RateLimited { reset_at_unix } => {
-                    let wait = reset_at_unix
-                        .map(|ts| (ts - now_unix).max(0))
-                        .map(|secs| {
-                            if secs >= 60 {
-                                format!("Limit {}m", secs / 60)
-                            } else {
-                                format!("Limit {secs}s")
-                            }
-                        })
-                        .unwrap_or_else(|| "Rate limited".to_string());
-                    (wait, tokens.warning)
-                }
-                ProviderHealthStatus::Unavailable { .. } => {
-                    ("Unavailable".to_string(), tokens.danger)
-                }
-            };
-            health_list = health_list.child(
-                div()
-                    .id(("provider-health", idx))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .px_1p5()
-                    .py_0p5()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .truncate()
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(ThemeTokens::color(color))
-                            .child(badge),
-                    ),
-            );
-        }
-    }
-
     div()
         .id("left-pane")
         .w(px(width))
@@ -714,22 +655,6 @@ pub(crate) fn render_left_pane(
                         .child("Tasks & Subagents"),
                 )
                 .child(tasks_list),
-        )
-        // Provider health
-        .child(
-            div()
-                .px_2()
-                .py_1p5()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child("Providers"),
-                )
-                .child(health_list),
         )
         // Settings gear trigger
         .child(
