@@ -6,8 +6,8 @@
 use crate::actions::{KeyTarget, sanitize_single_line};
 use crate::anim::{
     MODEL_POPUP_DURATION, context_ring_color, ease_out_cubic, nearest_stop_index, popup_duration,
-    slider_fraction_from_x, stop_fraction, thermal_color_at_fraction, thermal_reasoning_color,
-    thermal_signal_bar, with_packed_alpha,
+    slider_fraction_from_x, stop_fraction, thermal_color_at_fraction, thermal_matrix_cell,
+    thermal_reasoning_color, with_packed_alpha,
 };
 use crate::icons::{Icon, lucide_icon, provider_brand_color, provider_logo};
 use crate::models::{ReasoningLevel, filter_provider_groups, has_any_connected_provider};
@@ -582,25 +582,25 @@ fn render_model_popover(
         })
         .or_else(|| all_groups.first().map(|g| g.brand));
 
-    // Top slim search bar
+    // Top slim search bar (~75% compact scale)
     let search_bar =
         div()
             .w_full()
-            .px_3()
-            .py_2()
+            .px_2p5()
+            .py_1p5()
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border_hairline))
             .flex()
             .items_center()
-            .gap_2()
-            .child(lucide_icon(Icon::Search, 13.0, tokens.text_muted))
+            .gap_1p5()
+            .child(lucide_icon(Icon::Search, 12.0, tokens.text_muted))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .text_xs()
+                    .text_size(px(11.5))
                     .text_color(ThemeTokens::color(if state.model_search_query.is_empty() {
                         tokens.text_muted
                     } else {
@@ -608,18 +608,18 @@ fn render_model_popover(
                     }))
                     .when(
                         search_focused && state.model_search_query.is_empty(),
-                        |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
+                        |row| row.child(caret_bar(app.caret_visible, 12.0, tokens)),
                     )
                     .child(div().min_w_0().truncate().child(
                         if state.model_search_query.is_empty() {
-                            "Search models or providers…".to_string()
+                            "Search models…".to_string()
                         } else {
                             sanitize_single_line(&state.model_search_query)
                         },
                     ))
                     .when(
                         search_focused && !state.model_search_query.is_empty(),
-                        |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
+                        |row| row.child(caret_bar(app.caret_visible, 12.0, tokens)),
                     ),
             )
             .when(!state.model_search_query.is_empty(), |bar| {
@@ -630,7 +630,7 @@ fn render_model_popover(
                         .p_0p5()
                         .rounded_full()
                         .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
-                        .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
+                        .child(lucide_icon(Icon::X, 10.5, tokens.text_muted))
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.state.model_search_query.clear();
                             cx.notify();
@@ -643,35 +643,35 @@ fn render_model_popover(
         let mut results = div()
             .id("model-search-results")
             .w_full()
-            .max_h(px(236.0))
+            .max_h(px(164.0))
             .overflow_y_scroll()
-            .px_2()
-            .py_2()
+            .px_1p5()
+            .py_1p5()
             .flex()
             .flex_col()
-            .gap_1();
+            .gap_0p5();
 
         if filtered_groups.is_empty() {
             results = results.child(
                 div()
-                    .py_6()
-                    .px_3()
+                    .py_4()
+                    .px_2()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap_1()
+                    .gap_0p5()
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ThemeTokens::color(tokens.text_secondary))
                             .child("No models found"),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(10.5))
                             .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child("Try a different model or provider name."),
+                            .child("Try another model or provider."),
                     ),
             );
         } else {
@@ -692,9 +692,9 @@ fn render_model_popover(
                             .id(("model-search-opt", id_idx))
                             .when(!streaming, |el| el.cursor_pointer())
                             .when(streaming, |el| el.opacity(0.55))
-                            .px_2p5()
-                            .py_1p5()
-                            .rounded_xl()
+                            .px_2()
+                            .py_1()
+                            .rounded_lg()
                             .border_1()
                             .border_color(ThemeTokens::color(if selected {
                                 tokens.border_hairline
@@ -712,7 +712,7 @@ fn render_model_popover(
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_2()
+                            .gap_1p5()
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
                                 app.select_model_spec(&spec_for_click, cx);
                             }))
@@ -722,13 +722,13 @@ fn render_model_popover(
                                     .min_w_0()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
-                                    .child(provider_logo(group.brand, 13.0, brand_color))
+                                    .gap_1p5()
+                                    .child(provider_logo(group.brand, 12.0, brand_color))
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_xs()
+                                            .text_size(px(11.5))
                                             .font_weight(if selected {
                                                 FontWeight::SEMIBOLD
                                             } else {
@@ -744,25 +744,19 @@ fn render_model_popover(
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_size(px(10.0))
-                                            .text_color(ThemeTokens::color(tokens.text_muted))
-                                            .child(group.brand.label()),
-                                    )
+                                    .gap_1()
                                     .child(
                                         div()
                                             .px_1p5()
-                                            .py(px(1.0))
+                                            .py(px(0.5))
                                             .rounded_full()
                                             .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                                            .text_size(px(10.0))
+                                            .text_size(px(9.5))
                                             .text_color(ThemeTokens::color(tokens.text_muted))
                                             .child(ctx_label),
                                     )
                                     .when(selected, |right| {
-                                        right.child(lucide_icon(Icon::Check, 13.0, tokens.accent))
+                                        right.child(lucide_icon(Icon::Check, 11.5, tokens.accent))
                                     }),
                             ),
                     );
@@ -771,23 +765,23 @@ fn render_model_popover(
         }
         results.into_any_element()
     } else {
-        // Left rail: connected providers
+        // Left rail: connected providers (compact ~110px)
         let mut provider_rail = div()
-            .w(px(144.0))
+            .w(px(110.0))
             .flex_shrink_0()
             .border_r_1()
             .border_color(ThemeTokens::color(tokens.border_hairline))
             .bg(ThemeTokens::color(tokens.bg_surface))
-            .px_1p5()
-            .py_2()
+            .px_1()
+            .py_1p5()
             .flex()
             .flex_col()
             .gap_0p5()
             .child(
                 div()
-                    .px_2()
-                    .pb_1()
-                    .text_size(px(10.0))
+                    .px_1p5()
+                    .pb_0p5()
+                    .text_size(px(9.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ThemeTokens::color(tokens.text_muted))
                     .child("PROVIDERS"),
@@ -809,9 +803,9 @@ fn render_model_popover(
                     .id(("provider-tab", p_idx))
                     .cursor_pointer()
                     .relative()
-                    .px_2()
-                    .py_1p5()
-                    .rounded_lg()
+                    .px_1p5()
+                    .py_1()
+                    .rounded_md()
                     .bg(ThemeTokens::color(if is_selected_tab {
                         tokens.bg_pill
                     } else {
@@ -821,7 +815,7 @@ fn render_model_popover(
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_1p5()
+                    .gap_1()
                     .on_click(cx.listener(move |app, _ev, _w, cx| {
                         app.model_selected_provider = Some(brand);
                         cx.notify();
@@ -831,8 +825,8 @@ fn render_model_popover(
                             div()
                                 .absolute()
                                 .left(px(0.0))
-                                .top(px(5.0))
-                                .bottom(px(5.0))
+                                .top(px(4.0))
+                                .bottom(px(4.0))
                                 .w(px(2.0))
                                 .rounded_full()
                                 .bg(ThemeTokens::color(brand_color)),
@@ -844,13 +838,13 @@ fn render_model_popover(
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(provider_logo(brand, 13.0, logo_color))
+                            .gap_1p5()
+                            .child(provider_logo(brand, 11.5, logo_color))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_xs()
+                                    .text_size(px(11.0))
                                     .font_weight(if is_selected_tab {
                                         FontWeight::SEMIBOLD
                                     } else {
@@ -869,7 +863,7 @@ fn render_model_popover(
                         row.child(
                             div()
                                 .flex_shrink_0()
-                                .size(px(5.0))
+                                .size(px(4.5))
                                 .rounded_full()
                                 .bg(ThemeTokens::color(brand_color)),
                         )
@@ -883,15 +877,15 @@ fn render_model_popover(
 
         let mut models_pane = div().flex_1().min_w_0().flex().flex_col().child(
             div()
-                .px_3()
-                .pt_2()
-                .pb_1()
+                .px_2p5()
+                .pt_1p5()
+                .pb_0p5()
                 .flex()
                 .items_center()
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(10.0))
+                        .text_size(px(9.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ThemeTokens::color(tokens.text_muted))
                         .child("MODELS"),
@@ -899,7 +893,7 @@ fn render_model_popover(
                 .when_some(selected_group, |hdr, g| {
                     hdr.child(
                         div()
-                            .text_size(px(10.0))
+                            .text_size(px(9.0))
                             .text_color(ThemeTokens::color(tokens.text_muted))
                             .child(format!("{}", g.models.len())),
                     )
@@ -908,10 +902,10 @@ fn render_model_popover(
 
         let mut model_list = div()
             .id("model-selector-list")
-            .max_h(px(212.0))
+            .max_h(px(154.0))
             .overflow_y_scroll()
-            .px_2()
-            .pb_2()
+            .px_1p5()
+            .pb_1p5()
             .flex()
             .flex_col()
             .gap_0p5();
@@ -929,9 +923,9 @@ fn render_model_popover(
                         .id(("model-opt", m_idx))
                         .when(!streaming, |el| el.cursor_pointer())
                         .when(streaming, |el| el.opacity(0.55))
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded_xl()
+                        .px_2()
+                        .py_1()
+                        .rounded_lg()
                         .border_1()
                         .border_color(ThemeTokens::color(if selected {
                             tokens.border_hairline
@@ -949,7 +943,7 @@ fn render_model_popover(
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_1p5()
                         .on_click(cx.listener(move |app, _ev, _w, cx| {
                             app.select_model_spec(&spec_for_click, cx);
                         }))
@@ -957,7 +951,7 @@ fn render_model_popover(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_xs()
+                                .text_size(px(11.5))
                                 .font_weight(if selected {
                                     FontWeight::SEMIBOLD
                                 } else {
@@ -972,19 +966,19 @@ fn render_model_popover(
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_1()
                                 .child(
                                     div()
                                         .px_1p5()
-                                        .py(px(1.0))
+                                        .py(px(0.5))
                                         .rounded_full()
                                         .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                                        .text_size(px(10.0))
+                                        .text_size(px(9.5))
                                         .text_color(ThemeTokens::color(tokens.text_muted))
                                         .child(ctx_label),
                                 )
                                 .when(selected, |right| {
-                                    right.child(lucide_icon(Icon::Check, 13.0, tokens.accent))
+                                    right.child(lucide_icon(Icon::Check, 11.5, tokens.accent))
                                 }),
                         ),
                 );
@@ -995,7 +989,7 @@ fn render_model_popover(
 
         div()
             .w_full()
-            .min_h(px(172.0))
+            .min_h(px(122.0))
             .flex()
             .child(provider_rail)
             .child(models_pane)
@@ -1011,8 +1005,8 @@ fn render_model_popover(
         .absolute()
         .bottom(px(36.0))
         .left(px(0.0))
-        .w(px(436.0))
-        .rounded_2xl()
+        .w(px(330.0))
+        .rounded_xl()
         .border_1()
         .border_color(ThemeTokens::color(tokens.border_hairline))
         .bg(ThemeTokens::color(popover_bg))
@@ -1109,11 +1103,11 @@ fn render_model_popover(
         )
 }
 
-/// Zeal's signature Thermal Signal-Matrix reasoning slider:
-/// recessed instrument groove with animated harmonic micro-bars that build in
-/// height, density, and thermal color from left to right, ghost hover preview,
-/// crisp stop notches, machined framed thumb with a luminous center filament,
-/// and clickable stop labels below.
+/// Zeal's compact OLED Compute-Core Dot-Matrix reasoning slider:
+/// single-line header, sleek 20px recessed groove filled with a 3-row glowing
+/// micro-cell matrix that densifies and heats up from left to right, ghost hover
+/// preview, subtle stop detents, high-contrast framed thumb with a center notch,
+/// and compact clickable stop labels below.
 fn render_thermal_matrix_slider(
     app: &ZealGuiApp,
     active_spec: &crate::models::ModelSpec,
@@ -1124,13 +1118,12 @@ fn render_thermal_matrix_slider(
     let stops = &active_spec.supported_reasoning;
     let theme_mode = app.state.theme_mode;
     let streaming = app.state.streaming;
-    let brand_color = provider_brand_color(active_spec.provider, theme_mode);
 
     if stops.len() < 2 {
         return div()
             .w_full()
-            .px_3p5()
-            .py_2p5()
+            .px_2p5()
+            .py_2()
             .border_t_1()
             .border_color(ThemeTokens::color(tokens.border_hairline))
             .bg(ThemeTokens::color(tokens.bg_surface))
@@ -1139,40 +1132,16 @@ fn render_thermal_matrix_slider(
             .justify_between()
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child("REASONING"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child("Standard"),
-                    ),
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child("REASONING"),
             )
             .child(
                 div()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_full()
-                    .bg(ThemeTokens::color(tokens.bg_pill))
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(provider_logo(active_spec.provider, 11.0, brand_color))
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child(sanitize_single_line(&active_spec.display_name)),
-                    ),
+                    .text_size(px(11.0))
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child("Standard"),
             )
             .into_any_element();
     }
@@ -1200,18 +1169,17 @@ fn render_thermal_matrix_slider(
         crate::theme::ThemeMode::Dark => tokens.bg_canvas,
         crate::theme::ThemeMode::Light => tokens.bg_pill,
     };
-    let cap_bg = match theme_mode {
-        crate::theme::ThemeMode::Dark => tokens.bg_surface_elevated,
-        crate::theme::ThemeMode::Light => tokens.bg_canvas,
+    let thumb_fill = match theme_mode {
+        crate::theme::ThemeMode::Dark => 0xECEEF2FF,
+        crate::theme::ThemeMode::Light => 0xFFFFFFFF,
+    };
+    let thumb_notch = match theme_mode {
+        crate::theme::ThemeMode::Dark => 0x16181DFF,
+        crate::theme::ThemeMode::Light => 0x1F232BFF,
     };
 
-    // Clickable stop tick labels aligned under the groove
-    let mut stop_labels = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .px_0p5();
+    // Compact clickable stop labels tucked under the groove
+    let mut stop_labels = div().w_full().flex().items_center().justify_between();
     for (idx, &stop) in stops.iter().enumerate() {
         let is_active = stop == active_lvl;
         let is_hovered = hover_stop == Some(idx);
@@ -1226,10 +1194,8 @@ fn render_thermal_matrix_slider(
             div()
                 .id(("reasoning-stop-lbl", idx))
                 .when(!streaming, |el| el.cursor_pointer())
-                .px_1()
-                .py(px(1.0))
-                .rounded_md()
-                .text_size(px(10.5))
+                .px_0p5()
+                .text_size(px(9.5))
                 .font_weight(if is_active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -1246,74 +1212,45 @@ fn render_thermal_matrix_slider(
 
     div()
         .w_full()
-        .px_3p5()
-        .pt_2p5()
-        .pb_2p5()
+        .px_2p5()
+        .pt_2()
+        .pb_2()
         .border_t_1()
         .border_color(ThemeTokens::color(tokens.border_hairline))
         .bg(ThemeTokens::color(tokens.bg_surface))
         .when(streaming, |el| el.opacity(0.55))
         .flex()
         .flex_col()
-        .gap_2()
-        // Header row: stacked REASONING + active level name on left, active model badge on right
+        .gap_1()
+        // Compact single-line header: REASONING on left, active level on right
         .child(
             div()
                 .w_full()
                 .flex()
-                .items_end()
+                .items_center()
                 .justify_between()
-                .gap_2()
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.0))
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child("REASONING"),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ThemeTokens::color(label_color))
-                                .child(active_lvl.label()),
-                        ),
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child("REASONING"),
                 )
                 .child(
                     div()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(ThemeTokens::color(tokens.border_hairline))
-                        .bg(ThemeTokens::color(tokens.bg_pill))
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(provider_logo(active_spec.provider, 11.0, brand_color))
-                        .child(
-                            div()
-                                .max_w(px(160.0))
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .truncate()
-                                .child(sanitize_single_line(&active_spec.display_name)),
-                        ),
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ThemeTokens::color(label_color))
+                        .child(active_lvl.label()),
                 ),
         )
-        // Recessed Thermal Signal-Matrix Groove
+        // Compact 20px Recessed OLED Compute-Core Dot-Matrix Groove
         .child(
             div()
                 .id("reasoning-matrix-track")
                 .when(!streaming, |el| el.cursor_pointer())
                 .w_full()
-                .h(px(30.0))
+                .h(px(22.0))
                 .on_hover(cx.listener(|app, hovered: &bool, _w, cx| {
                     if !*hovered && app.reasoning_hover_stop.take().is_some() {
                         cx.notify();
@@ -1332,7 +1269,7 @@ fn render_thermal_matrix_slider(
                             f32::from(ev.position.x),
                             f32::from(bounds.origin.x),
                             f32::from(bounds.size.width),
-                            10.0,
+                            8.0,
                         );
                         let idx = nearest_stop_index(frac, spec.supported_reasoning.len());
                         if app.reasoning_hover_stop != Some(idx) {
@@ -1357,7 +1294,7 @@ fn render_thermal_matrix_slider(
                                 f32::from(ev.position.x),
                                 f32::from(bounds.origin.x),
                                 f32::from(bounds.size.width),
-                                10.0,
+                                8.0,
                             );
                             let idx = nearest_stop_index(frac, spec.supported_reasoning.len());
                             app.reasoning_dragging = true;
@@ -1375,18 +1312,19 @@ fn render_thermal_matrix_slider(
                             *bounds_slot.borrow_mut() = Some(bounds);
                         },
                         move |bounds: Bounds<Pixels>, _, window, _cx| {
-                            const GROOVE_H: f32 = 26.0;
-                            const GROOVE_R: f32 = 8.0;
+                            const GROOVE_H: f32 = 20.0;
+                            const GROOVE_R: f32 = 6.0;
                             const INSET: f32 = 2.0;
-                            const RAIL_PAD: f32 = 10.0;
-                            const BAR_W: f32 = 3.0;
-                            const BAR_PITCH: f32 = 5.0;
+                            const RAIL_PAD: f32 = 8.0;
+                            const CELL_SZ: f32 = 2.5;
+                            const CELL_PITCH: f32 = 4.0;
+                            const ROWS: usize = 3;
 
-                            let thumb_w: f32 = if thumb_expanded { 18.0 } else { 16.0 };
-                            let thumb_h: f32 = if thumb_expanded { 26.0 } else { 24.0 };
+                            let thumb_w: f32 = if thumb_expanded { 13.0 } else { 11.5 };
+                            let thumb_h: f32 = if thumb_expanded { 20.0 } else { 18.0 };
 
                             let left = f32::from(bounds.origin.x);
-                            let width = f32::from(bounds.size.width).max(32.0);
+                            let width = f32::from(bounds.size.width).max(28.0);
                             let cy =
                                 f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
                             let groove_top = cy - GROOVE_H * 0.5;
@@ -1395,7 +1333,7 @@ fn render_thermal_matrix_slider(
                             let rail_w = (width - 2.0 * RAIL_PAD).max(1.0);
                             let thumb_cx = rail_left + rail_w * thumb_frac;
 
-                            // 1. Recessed groove housing
+                            // 1. Recessed dark groove housing
                             window.paint_quad(quad(
                                 Bounds::new(
                                     point(px(left), px(groove_top)),
@@ -1408,7 +1346,7 @@ fn render_thermal_matrix_slider(
                                 gpui::BorderStyle::Solid,
                             ));
 
-                            // 2. Ghost hover preview fill when hovering a stop
+                            // 2. Ghost hover preview fill
                             if let Some(h_idx) = hover_stop {
                                 let hf = stop_fraction(h_idx, stops_for_canvas.len());
                                 let hover_x = rail_left + rail_w * hf;
@@ -1426,7 +1364,7 @@ fn render_thermal_matrix_slider(
                                             size(px(preview_w), px(GROOVE_H - 2.0 * INSET)),
                                         ),
                                         Corners::all(px(GROOVE_R - 2.0)),
-                                        ThemeTokens::color(with_packed_alpha(hover_color, 0.11)),
+                                        ThemeTokens::color(with_packed_alpha(hover_color, 0.12)),
                                         Edges::default(),
                                         ThemeTokens::color(0x0000_0000),
                                         gpui::BorderStyle::Solid,
@@ -1434,7 +1372,7 @@ fn render_thermal_matrix_slider(
                                 }
                             }
 
-                            // 3. Active thermal wash + subtle inner rim up to the thumb
+                            // 3. Active thermal tint + crisp inner rim up to the thumb
                             let inner_left = left + INSET;
                             let fill_w = (thumb_cx - inner_left).max(0.0);
                             let inner_h = GROOVE_H - 2.0 * INSET;
@@ -1447,50 +1385,56 @@ fn render_thermal_matrix_slider(
                                     Corners::all(px(GROOVE_R - 2.0)),
                                     ThemeTokens::color(with_packed_alpha(
                                         live_color,
-                                        if intensity <= 0.05 { 0.06 } else { 0.12 },
+                                        if intensity <= 0.05 { 0.06 } else { 0.14 },
                                     )),
                                     Edges::all(px(1.0)),
                                     ThemeTokens::color(with_packed_alpha(
                                         live_color,
-                                        if intensity <= 0.05 { 0.18 } else { 0.36 },
+                                        if intensity <= 0.05 { 0.18 } else { 0.38 },
                                     )),
                                     gpui::BorderStyle::Solid,
                                 ));
                             }
 
-                            // 4. Zeal's Thermal Signal-Matrix vertical micro-bars inside active fill
-                            let bars_start = inner_left + 4.0;
-                            let bars_end = (thumb_cx - thumb_w * 0.5 - 2.0).max(bars_start);
-                            let max_bar_h = inner_h - 6.0;
-                            let mut bx = bars_start;
+                            // 4. 3-row OLED compute-core micro-cell dot-matrix inside active fill
+                            let grid_start = inner_left + 3.0;
+                            let grid_end = (thumb_cx - thumb_w * 0.5 - 1.5).max(grid_start);
+                            let grid_h = (ROWS as f32 - 1.0) * CELL_PITCH + CELL_SZ;
+                            let grid_top = cy - grid_h * 0.5;
+                            let mut cx_cell = grid_start;
                             let mut col = 0usize;
-                            while bx + BAR_W <= bars_end {
-                                let col_u = ((bx - rail_left) / rail_w).clamp(0.0, 1.0);
-                                let (h_norm, alpha) =
-                                    thermal_signal_bar(col, col_u, intensity, wave_phase);
-                                let bar_h = (max_bar_h * h_norm).max(2.5);
-                                let bar_col = thermal_color_at_fraction(
+                            while cx_cell + CELL_SZ <= grid_end {
+                                let col_u = ((cx_cell - rail_left) / rail_w).clamp(0.0, 1.0);
+                                let cell_col = thermal_color_at_fraction(
                                     &stops_for_canvas,
                                     col_u,
                                     theme_mode,
                                     &tokens_copy,
                                 );
-                                window.paint_quad(quad(
-                                    Bounds::new(
-                                        point(px(bx), px(cy - bar_h * 0.5)),
-                                        size(px(BAR_W), px(bar_h)),
-                                    ),
-                                    Corners::all(px(1.5)),
-                                    ThemeTokens::color(with_packed_alpha(bar_col, alpha)),
-                                    Edges::default(),
-                                    ThemeTokens::color(0x0000_0000),
-                                    gpui::BorderStyle::Solid,
-                                ));
-                                bx += BAR_PITCH;
+                                for row in 0..ROWS {
+                                    let alpha =
+                                        thermal_matrix_cell(col, row, col_u, intensity, wave_phase);
+                                    if alpha <= 0.01 {
+                                        continue;
+                                    }
+                                    let ry = grid_top + (row as f32) * CELL_PITCH;
+                                    window.paint_quad(quad(
+                                        Bounds::new(
+                                            point(px(cx_cell), px(ry)),
+                                            size(px(CELL_SZ), px(CELL_SZ)),
+                                        ),
+                                        Corners::all(px(0.8)),
+                                        ThemeTokens::color(with_packed_alpha(cell_col, alpha)),
+                                        Edges::default(),
+                                        ThemeTokens::color(0x0000_0000),
+                                        gpui::BorderStyle::Solid,
+                                    ));
+                                }
+                                cx_cell += CELL_PITCH;
                                 col += 1;
                             }
 
-                            // 5. Recessed vertical stop notches at intermediate/uncovered stops
+                            // 5. Recessed stop notches along the rail
                             for i in 1..stops_for_canvas.len().saturating_sub(1) {
                                 let sf = stop_fraction(i, stops_for_canvas.len());
                                 let tx = rail_left + rail_w * sf;
@@ -1499,16 +1443,16 @@ fn render_thermal_matrix_slider(
                                 }
                                 let covered = tx < thumb_cx;
                                 let tick_col = if covered {
-                                    with_packed_alpha(tokens_copy.text_primary, 0.28)
+                                    with_packed_alpha(tokens_copy.text_primary, 0.25)
                                 } else {
-                                    with_packed_alpha(tokens_copy.text_muted, 0.45)
+                                    with_packed_alpha(tokens_copy.text_muted, 0.42)
                                 };
                                 window.paint_quad(quad(
                                     Bounds::new(
-                                        point(px(tx - 1.0), px(cy - 3.0)),
-                                        size(px(2.0), px(6.0)),
+                                        point(px(tx - 0.75), px(cy - 2.5)),
+                                        size(px(1.5), px(5.0)),
                                     ),
-                                    Corners::all(px(1.0)),
+                                    Corners::all(px(0.75)),
                                     ThemeTokens::color(tick_col),
                                     Edges::default(),
                                     ThemeTokens::color(0x0000_0000),
@@ -1516,43 +1460,35 @@ fn render_thermal_matrix_slider(
                                 ));
                             }
 
-                            // 6. Zeal Precision Machined Thumb (thermal bezel + dark inner cap + luminous center filament)
+                            // 6. Crisp compact framed thumb (thermal bezel + bright tactile cap + dark notch)
                             let tx = thumb_cx - thumb_w * 0.5;
                             let ty = cy - thumb_h * 0.5;
-                            // Outer thermal bezel
                             window.paint_quad(quad(
                                 Bounds::new(point(px(tx), px(ty)), size(px(thumb_w), px(thumb_h))),
-                                Corners::all(px(6.0)),
+                                Corners::all(px(4.5)),
                                 ThemeTokens::color(live_color),
                                 Edges::default(),
                                 ThemeTokens::color(0x0000_0000),
                                 gpui::BorderStyle::Solid,
                             ));
-                            // Recessed inner cap
                             window.paint_quad(quad(
                                 Bounds::new(
-                                    point(px(tx + 2.0), px(ty + 2.0)),
-                                    size(px(thumb_w - 4.0), px(thumb_h - 4.0)),
+                                    point(px(tx + 1.5), px(ty + 1.5)),
+                                    size(px(thumb_w - 3.0), px(thumb_h - 3.0)),
                                 ),
-                                Corners::all(px(4.0)),
-                                ThemeTokens::color(cap_bg),
+                                Corners::all(px(3.0)),
+                                ThemeTokens::color(thumb_fill),
                                 Edges::default(),
                                 ThemeTokens::color(0x0000_0000),
                                 gpui::BorderStyle::Solid,
                             ));
-                            // Luminous center filament grip
-                            let grip_color = if intensity <= 0.05 {
-                                tokens_copy.text_secondary
-                            } else {
-                                live_color
-                            };
                             window.paint_quad(quad(
                                 Bounds::new(
-                                    point(px(thumb_cx - 1.0), px(cy - 5.0)),
-                                    size(px(2.0), px(10.0)),
+                                    point(px(thumb_cx - 0.75), px(cy - 3.5)),
+                                    size(px(1.5), px(7.0)),
                                 ),
-                                Corners::all(px(1.0)),
-                                ThemeTokens::color(grip_color),
+                                Corners::all(px(0.75)),
+                                ThemeTokens::color(thumb_notch),
                                 Edges::default(),
                                 ThemeTokens::color(0x0000_0000),
                                 gpui::BorderStyle::Solid,

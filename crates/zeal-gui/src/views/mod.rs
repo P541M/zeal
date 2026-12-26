@@ -882,7 +882,7 @@ impl ZealGuiApp {
             f32::from(pointer_x),
             f32::from(bounds.origin.x),
             f32::from(bounds.size.width),
-            10.0,
+            8.0,
         );
         let idx = nearest_stop_index(frac, spec.supported_reasoning.len());
         self.reasoning_drag_fraction = Some(frac);
