@@ -291,10 +291,14 @@ fn is_hidden(ch: char) -> bool {
                 | '\u{2029}'
                 | '\u{2060}'..='\u{2065}'
                 | '\u{206A}'..='\u{206F}'
+                | '\u{2800}'
                 | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
                 | '\u{FEFF}'
                 | '\u{FFA0}'
-                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{FFF0}'..='\u{FFFB}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
                 | '\u{E0000}'..='\u{E0FFF}'
         )
 }
@@ -715,6 +719,23 @@ mod tests {
             reveal_hidden_characters("a\u{202E}b\u{200B}\tc\x1b"),
             "a<U+202E>b<U+200B>    c<U+001B>"
         );
+        for hidden in [
+            '\u{AD}',
+            '\u{61C}',
+            '\u{2028}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{FE0F}',
+            '\u{FEFF}',
+            '\u{1D173}',
+            '\u{E0041}',
+            '\u{E0100}',
+        ] {
+            assert_eq!(
+                reveal_hidden_characters(&hidden.to_string()),
+                format!("<U+{:04X}>", u32::from(hidden))
+            );
+        }
         assert_eq!(wrap_columns("abcdef", 4), ["abcd", "ef"]);
         assert_eq!(wrap_columns("ab漢c", 4), ["ab漢", "c"]);
         assert_eq!(wrap_columns("", 4), [""]);

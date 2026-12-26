@@ -632,7 +632,7 @@ fn build_hunks(
         if new_start == usize::MAX {
             new_start = 0;
         }
-        let id = hunk_id(rel, idx, &lines);
+        let id = hunk_id(rel, status, idx, old_start, &lines);
         hunks.push(WorkspaceDiffHunk {
             id,
             old_start: old_start + 1,
@@ -651,7 +651,7 @@ fn build_hunks(
         )
     {
         hunks.push(WorkspaceDiffHunk {
-            id: hunk_id(rel, 0, &[]),
+            id: hunk_id(rel, status, 0, 0, &[]),
             old_start: 0,
             old_lines: 0,
             new_start: 0,
@@ -663,10 +663,23 @@ fn build_hunks(
     hunks
 }
 
-fn hunk_id(rel: &str, idx: usize, lines: &[WorkspaceDiffLine]) -> String {
+/// Identifies what the user reviews: the change itself, and where in the file it is made.
+fn hunk_id(
+    rel: &str,
+    status: WorkspaceFileDiffStatus,
+    idx: usize,
+    old_start: usize,
+    lines: &[WorkspaceDiffLine],
+) -> String {
+    let status = match status {
+        WorkspaceFileDiffStatus::Added => b'A',
+        WorkspaceFileDiffStatus::Modified => b'M',
+        WorkspaceFileDiffStatus::Deleted => b'D',
+    };
     let mut hasher = Sha256::new();
     hasher.update(rel.as_bytes());
-    hasher.update([0]);
+    hasher.update([0, status]);
+    hasher.update((old_start as u64).to_le_bytes());
     for line in lines {
         let tag = match line.kind {
             WorkspaceDiffLineKind::Context => b' ',

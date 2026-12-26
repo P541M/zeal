@@ -115,11 +115,12 @@ impl CommandPaletteState {
     }
 
     /// Replaces the workspace files among the items with the ones found for the query, and
-    /// keeps the highlighted item.
+    /// highlights the best match, unless the user chose another item.
     pub fn set_files(&mut self, files: impl IntoIterator<Item = String>) {
         let selected = self
             .filtered_indices
             .get(self.selected_index)
+            .filter(|_| self.selected_index > 0)
             .and_then(|&idx| self.items.get(idx))
             .map(|indexed| indexed.item.action.clone());
         self.items
@@ -555,6 +556,22 @@ mod tests {
         palette.set_query("sich".to_string());
         assert_eq!(palette.confirm(), Some(PaletteAction::OpenSideChat));
         assert!(!palette.is_open());
+    }
+
+    #[test]
+    fn found_files_take_the_highlight_only_until_the_user_moves_it() {
+        let mut palette = CommandPaletteState::new();
+        palette.open(sample_items());
+        palette.set_query("open".to_string());
+        assert!(palette.filtered_items().len() > 1);
+        palette.set_files(["open".to_string()]);
+        assert_eq!(palette.selected_index(), 0);
+        assert_eq!(palette.filtered_items()[0].label, "open");
+
+        palette.move_down();
+        let chosen = palette.filtered_items()[1].action.clone();
+        palette.set_files(["open".to_string(), "open2".to_string()]);
+        assert_eq!(palette.confirm(), Some(chosen));
     }
 
     #[test]

@@ -257,3 +257,27 @@ fn hunks_can_be_merged_one_after_another_but_never_twice() {
     }
     mgr.remove("wt-twice", true).expect("remove worktree");
 }
+
+#[test]
+fn the_same_change_at_another_place_is_another_hunk() {
+    let dir = TempDir::new().expect("tempdir");
+    let block = "a\nb\nc\nold\nd\ne\nf\n";
+    let gap = "gap\n".repeat(10);
+    let base = format!("{block}{gap}{block}");
+    init_repo(dir.path(), &[("file.txt", &base)]);
+    let git = find_git(None, dir.path()).expect("git");
+    let mgr = WorktreeManager::new(git.clone(), dir.path().to_path_buf()).expect("manager");
+    let wt = mgr.create("sess", "wt-place").expect("worktree");
+    let changed = block.replace("old", "new");
+    let mut ids = Vec::new();
+    for text in [
+        format!("{changed}{gap}{block}"),
+        format!("{block}{gap}{changed}"),
+    ] {
+        std::fs::write(wt.path.join("file.txt"), text).expect("write");
+        let diffs = compute_worktree_diff(&git, &wt.path, &wt.base_oid).expect("diff");
+        assert_eq!(diffs[0].hunks.len(), 1);
+        ids.push(diffs[0].hunks[0].id.clone());
+    }
+    assert_ne!(ids[0], ids[1]);
+}

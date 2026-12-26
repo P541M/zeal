@@ -1,7 +1,9 @@
+#[path = "../../zeal-workspace/tests/support/git.rs"]
+mod git;
+
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -94,12 +96,7 @@ impl AgentBackend for RecordingBackend {
 
 fn init_git_repo(path: &Path) {
     let run = |args: &[&str]| {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .status()
-            .expect("git command");
-        assert!(status.success(), "git {args:?} failed");
+        git::run_git(path, args);
     };
     run(&["init"]);
     run(&["config", "user.email", "test@zeal.local"]);
