@@ -113,12 +113,13 @@ pub(crate) fn render_right_pane(
         let term_running = terminal_active && app.is_shell_running();
 
         let mut tabs_row = div()
+            .id("right-tab-strip")
             .flex_1()
             .min_w_0()
+            .overflow_x_scroll()
             .flex()
             .items_center()
-            .gap_1()
-            .overflow_hidden();
+            .gap_1();
 
         for (idx, tab) in open_tabs.iter().copied().enumerate() {
             let meta = tab_meta(tab);
@@ -129,52 +130,68 @@ pub(crate) fn render_right_pane(
             } else {
                 tokens.text_muted
             };
+            let tab_grp = format!("right-tab-grp-{idx}");
 
             tabs_row = tabs_row.child(
                 div()
                     .id(("right-tab", idx))
+                    .group(tab_grp.clone())
                     .cursor_pointer()
-                    .min_w_0()
-                    .h(px(26.0))
-                    .px_2()
+                    .flex_shrink_0()
+                    .min_w(px(100.0))
+                    .max_w(px(152.0))
+                    .h(px(28.0))
+                    .px_2p5()
                     .rounded(px(radius::ROW))
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap_1p5()
                     .when(is_active, |el| {
                         el.bg(ThemeTokens::color(tokens.surface_subtle))
                     })
                     .when(!is_active, |el| {
-                        el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
                     })
                     .text_color(ThemeTokens::color(if is_active {
                         tokens.text_primary
                     } else {
                         tokens.text_secondary
                     }))
-                    .child(lucide_icon(meta.icon, 13.0, icon_color))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
-                            .max_w(px(136.0))
-                            .truncate()
-                            .text_size(px(font_size::TRIGGER))
-                            .font_weight(if is_active {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .child(title),
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(lucide_icon(meta.icon, 13.0, icon_color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(font_size::TRIGGER))
+                                    .font_weight(if is_active {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .child(title),
+                            ),
                     )
                     .child(
                         div()
                             .id(("right-tab-close", idx))
                             .cursor_pointer()
+                            .flex_shrink_0()
                             .p_0p5()
                             .rounded_full()
                             .flex()
                             .items_center()
                             .justify_center()
+                            .opacity(if is_active { 1.0 } else { 0.0 })
+                            .group_hover(tab_grp, |s| s.opacity(1.0))
                             .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
                             .tooltip(text_tooltip("Close tab", tokens))
                             .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
@@ -189,56 +206,53 @@ pub(crate) fn render_right_pane(
             );
         }
 
-        tabs_row = tabs_row.child(
-            div()
-                .id("right-pane-new-tab-btn")
-                .cursor_pointer()
-                .w(px(26.0))
-                .h(px(26.0))
-                .flex_shrink_0()
-                .rounded(px(radius::ROW))
-                .when(launcher_open, |el| {
-                    el.bg(ThemeTokens::color(tokens.surface_active_item))
-                })
-                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(lucide_icon(
-                    Icon::Plus,
-                    13.5,
-                    if launcher_open {
-                        tokens.text_primary
-                    } else {
-                        tokens.text_secondary
-                    },
-                ))
-                .tooltip(text_tooltip("Open tool tab", tokens))
-                .on_click(cx.listener(|app, _ev, _w, cx| {
-                    app.toggle_right_launcher(cx);
-                })),
-        );
+        let new_tab_btn = div()
+            .id("right-pane-new-tab-btn")
+            .cursor_pointer()
+            .w(px(26.0))
+            .h(px(26.0))
+            .flex_shrink_0()
+            .rounded(px(radius::ROW))
+            .when(launcher_open, |el| {
+                el.bg(ThemeTokens::color(tokens.surface_active_item))
+            })
+            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(lucide_icon(
+                Icon::Plus,
+                13.5,
+                if launcher_open {
+                    tokens.text_primary
+                } else {
+                    tokens.text_secondary
+                },
+            ))
+            .tooltip(text_tooltip("Open tool tab", tokens))
+            .on_click(cx.listener(|app, _ev, _w, cx| {
+                app.toggle_right_launcher(cx);
+            }));
 
         let bar = div()
-            .h(px(38.0))
+            .h(px(40.0))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_between()
-            .gap_1()
-            .px_2()
+            .gap_1p5()
+            .px_2p5()
             .bg(ThemeTokens::color(tokens.surface_canvas))
-            .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border_hairline))
             .child(tabs_row)
-            .when(terminal_active, |row| {
-                row.child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap_0p5()
-                        .when(term_scroll_offset > 0, |actions| {
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .child(new_tab_btn)
+                    .when(terminal_active, |row| {
+                        row.when(term_scroll_offset > 0, |actions| {
                             actions.child(
                                 div()
                                     .id("term-bottom")
@@ -262,8 +276,8 @@ pub(crate) fn render_right_pane(
                             div()
                                 .id("term-restart")
                                 .cursor_pointer()
-                                .w(px(24.0))
-                                .h(px(24.0))
+                                .w(px(26.0))
+                                .h(px(26.0))
                                 .rounded(px(radius::TRIGGER))
                                 .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                                 .flex()
@@ -280,8 +294,8 @@ pub(crate) fn render_right_pane(
                                 div()
                                     .id("term-close")
                                     .cursor_pointer()
-                                    .w(px(24.0))
-                                    .h(px(24.0))
+                                    .w(px(26.0))
+                                    .h(px(26.0))
                                     .rounded(px(radius::TRIGGER))
                                     .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                                     .flex()
@@ -293,9 +307,9 @@ pub(crate) fn render_right_pane(
                                         app.close_terminal(cx);
                                     })),
                             )
-                        }),
-                )
-            });
+                        })
+                    }),
+            );
         Some(bar)
     } else {
         None
@@ -807,30 +821,36 @@ fn render_diffs_tab(
         .min_h_0()
         .flex()
         .flex_col()
-        // Toolbar
+        // Quiet borderless Review toolbar
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .gap_1()
-                .p_2()
-                .pb_2p5()
+                .px_2p5()
+                .py_1p5()
                 .child(
-                    action_pill(
-                        "diff-refresh",
-                        "Refresh",
-                        true,
-                        tokens.text_secondary,
-                        tokens,
-                    )
-                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                        app.select_right_tab(RightPaneTab::Diffs, cx);
-                    })),
+                    div()
+                        .id("diff-refresh")
+                        .cursor_pointer()
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(px(radius::TRIGGER))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(text_tooltip("Refresh diffs", tokens))
+                        .child(lucide_icon(Icon::RotateCcw, 13.5, tokens.text_secondary))
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.select_right_tab(RightPaneTab::Diffs, cx);
+                        })),
                 )
                 .child(
-                    action_pill(
+                    quiet_toolbar_btn(
                         "diff-review",
+                        Icon::Sparkles,
                         "Review",
                         has_wt,
                         tokens.text_secondary,
@@ -848,24 +868,32 @@ fn render_diffs_tab(
                 )
                 .when(has_review, |bar| {
                     bar.child(
-                        action_pill("diff-fix", "Fix Findings", true, tokens.accent, tokens)
-                            .on_click(cx.listener(|app, _ev, _w, cx| {
-                                if let Some(sid) = app.state.active_session_id.as_deref()
-                                    && let Some(cmd) = app
-                                        .state
-                                        .right_pane
-                                        .diffs
-                                        .build_address_findings_command(sid)
-                                {
-                                    app.send(cmd);
-                                    cx.notify();
-                                }
-                            })),
+                        quiet_toolbar_btn(
+                            "diff-fix",
+                            Icon::Sparkles,
+                            "Fix Findings",
+                            true,
+                            tokens.accent_text,
+                            tokens,
+                        )
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            if let Some(sid) = app.state.active_session_id.as_deref()
+                                && let Some(cmd) = app
+                                    .state
+                                    .right_pane
+                                    .diffs
+                                    .build_address_findings_command(sid)
+                            {
+                                app.send(cmd);
+                                cx.notify();
+                            }
+                        })),
                     )
                 })
                 .child(
-                    action_pill(
+                    quiet_toolbar_btn(
                         "diff-merge",
+                        Icon::Check,
                         if accepted_count > 0 {
                             "Merge Selected"
                         } else {
@@ -899,8 +927,9 @@ fn render_diffs_tab(
                     })),
                 )
                 .child(
-                    action_pill(
+                    quiet_toolbar_btn(
                         "diff-discard",
+                        Icon::Trash,
                         "Discard",
                         has_wt && !busy,
                         tokens.danger,
@@ -1696,6 +1725,34 @@ fn render_terminal_row(
     }
 
     row
+}
+
+fn quiet_toolbar_btn(
+    id: &'static str,
+    icon: Icon,
+    label: &'static str,
+    enabled: bool,
+    color: u32,
+    tokens: &ThemeTokens,
+) -> gpui::Stateful<gpui::Div> {
+    let fg = if enabled { color } else { tokens.text_muted };
+    div()
+        .id(id)
+        .when(enabled, |el| el.cursor_pointer())
+        .h(px(26.0))
+        .px_2()
+        .rounded(px(radius::TRIGGER))
+        .when(enabled, |el| {
+            el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+        })
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .text_size(px(font_size::TRIGGER))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(ThemeTokens::color(fg))
+        .child(lucide_icon(icon, 13.0, fg))
+        .child(label)
 }
 
 fn action_pill(
