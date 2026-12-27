@@ -1422,7 +1422,7 @@ fn an_image_costs_1600_tokens_and_is_dropped_first() {
     for id in ["c1", "c2", "c3"] {
         messages.extend(shell_step(id, "y".repeat(3_000)));
     }
-    messages[6].content.push(image);
+    messages[4].content.push(image);
     let results_before: Vec<ContentBlock> = [2, 4, 6]
         .iter()
         .map(|&idx: &usize| messages[idx].content[0].clone())
@@ -1435,7 +1435,7 @@ fn an_image_costs_1600_tokens_and_is_dropped_first() {
     fit(&mut conversation, 0, None, budget).expect("fits");
 
     assert_eq!(
-        conversation.messages[6].content[1],
+        conversation.messages[4].content[1],
         ContentBlock::Text {
             text: "[screenshot removed]".to_string()
         }
@@ -1445,4 +1445,47 @@ fn an_image_costs_1600_tokens_and_is_dropped_first() {
         .map(|&idx: &usize| conversation.messages[idx].content[0].clone())
         .collect();
     assert_eq!(results_after, results_before, "tool results stay");
+}
+
+#[test]
+fn the_model_sees_an_image_of_the_last_step_unless_nothing_else_helps() {
+    let conversation = |results: usize| {
+        let mut messages = vec![prompt_message(&["go".to_string()])];
+        for id in ["c1", "c2", "c3", "c4"] {
+            messages.extend(shell_step(id, "y".repeat(results)));
+        }
+        messages[8].content.push(ContentBlock::Image {
+            media_type: "image/jpeg".to_string(),
+            data_base64: "A".repeat(90_000),
+        });
+        Conversation::new(messages, 0)
+    };
+    let has_image = |conversation: &Conversation| {
+        conversation.messages.iter().any(|message| {
+            message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Image { .. }))
+        })
+    };
+
+    // Older results make room first, and staying over the threshold does not cost the image.
+    let budget = Budget {
+        usable: 10_000,
+        threshold: 1_000,
+    };
+    let mut over_threshold = conversation(3_000);
+    fit(&mut over_threshold, 0, None, budget).expect("fits");
+    assert!(has_image(&over_threshold));
+
+    // Without room for it, the image goes before any step.
+    let budget = Budget {
+        usable: 3_000,
+        threshold: 1_000,
+    };
+    let mut no_room = conversation(3_000);
+    let messages = no_room.messages.len();
+    fit(&mut no_room, 0, None, budget).expect("fits");
+    assert!(!has_image(&no_room));
+    assert_eq!(no_room.messages.len(), messages);
 }

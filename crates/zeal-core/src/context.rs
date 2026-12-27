@@ -688,19 +688,13 @@ pub fn fit(
         return Ok(());
     }
 
-    // 0. Over threshold: drop pictures, oldest first. They cost the most.
-    for message_idx in 0..conversation.messages.len() {
-        for block_idx in 0..conversation.messages[message_idx].content.len() {
-            let block = &mut conversation.messages[message_idx].content[block_idx];
-            if matches!(block, ContentBlock::Image { .. }) {
-                *block = ContentBlock::Text {
-                    text: REMOVED_IMAGE_PLACEHOLDER.to_string(),
-                };
-                if current_tokens(conversation) <= budget.threshold {
-                    return Ok(());
-                }
-            }
-        }
+    // 0. Over threshold: drop pictures, oldest first. They cost the most. Those of the last
+    // message stay for now: the model has not seen them yet.
+    let last_message = conversation.messages.len().saturating_sub(1);
+    if drop_images(conversation, 0..last_message, |conv| {
+        current_tokens(conv) <= budget.threshold
+    }) {
+        return Ok(());
     }
 
     // 1. Over threshold: replace ToolResult bodies of all but the last 2 steps, oldest first.
@@ -731,6 +725,15 @@ pub fn fit(
     }
 
     if current_tokens(conversation) <= budget.usable {
+        return Ok(());
+    }
+
+    // Still over usable: now also the pictures of the last message.
+    if drop_images(
+        conversation,
+        last_message..conversation.messages.len(),
+        |conv| current_tokens(conv) <= budget.usable,
+    ) {
         return Ok(());
     }
 
@@ -834,6 +837,28 @@ pub fn fit(
     }
 
     Ok(())
+}
+
+/// Replaces the pictures of `messages` by a note until `fits`. Returns whether it does.
+fn drop_images(
+    conversation: &mut Conversation,
+    messages: std::ops::Range<usize>,
+    fits: impl Fn(&Conversation) -> bool,
+) -> bool {
+    for message_idx in messages {
+        for block_idx in 0..conversation.messages[message_idx].content.len() {
+            let block = &mut conversation.messages[message_idx].content[block_idx];
+            if matches!(block, ContentBlock::Image { .. }) {
+                *block = ContentBlock::Text {
+                    text: REMOVED_IMAGE_PLACEHOLDER.to_string(),
+                };
+                if fits(conversation) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_framed_block(text: &str) -> bool {

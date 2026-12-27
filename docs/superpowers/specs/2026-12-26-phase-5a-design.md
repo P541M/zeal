@@ -107,7 +107,7 @@ Depends on `zeal-protocol`, `zeal-process`, `zeal-sandbox`. Modules: `detect`, `
 - **Automatic diagnostics:** with `attach_errors`, up to 20 console errors, exceptions and failed requests since the last call are added to the results of open, click and type.
 
 ### 3.6 Images
-New `ContentBlock::Image { media_type, data_base64 }`, after all tool results in the same user message. Anthropic: `image` block; OpenAI: `image_url` with data URL in a user message; Gemini: `inlineData`. Fixed estimate 1 600 tokens; the first thing `fit` drops, replaced by `[screenshot removed]`. The event log stores the text only. The bridge returns MCP `image` content.
+New `ContentBlock::Image { media_type, data_base64 }`, after all tool results in the same user message. Anthropic: `image` block; OpenAI: `image_url` with data URL in a user message; Gemini: `inlineData`. Fixed estimate 1 600 tokens; the first thing `fit` drops, replaced by `[screenshot removed]`. An image of the last message goes only when nothing else makes it fit, since the model has not seen it yet. The event log stores the text only. The bridge returns MCP `image` content.
 
 ### 3.7 Protocol 13, all in plan 5A Task 1
 Commands, **all privileged**: `BrowserNavigate`, `BrowserUserInput`, `BrowserTakeover`, `WatchBrowser`, `CloseBrowser`, `ClearBrowserProfile`, `GetBrowserInfo`; for 5C `CheckForUpdate`, `ShutdownDaemon`. Reads are privileged as well, because pages can show private data.
@@ -135,6 +135,7 @@ Browser events use their own bounded channel like the terminal (capacity 32). A 
 | Company policy forbids remote debugging | Launch error with the reason; browser tools report it, nothing else changes |
 | A Chromium version drops `--remote-debugging-io-pipes` | No reply in 10 s → launch error. No fallback to a port |
 | Subresources of an approved page can go to any public host | Documented; use the network allowlist of 5B |
+| A frame or script of a public site inside a *local* page can reach local servers, because the gate looks at top-level pages | Documented; the same is true in any browser without local network checks. `blocked_origins` or the allowlist of 5B keep such content out |
 | Linux without user namespaces: Chromium's sandbox fails | Launch error; never `--no-sandbox` |
 | Codex and others may end a bridge call after 60 s while Zeal asks | The call fails and does nothing; "Allow for session" still counts when the agent repeats it |
 | Same-origin frames only; closed shadow roots missing | Stated in the tool description |
