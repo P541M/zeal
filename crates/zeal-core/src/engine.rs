@@ -1395,6 +1395,18 @@ impl CoreEngine {
         }
     }
 
+    /// What a client that asked for the settings is also told: the newer version that the
+    /// last check found. A client that connects after a check would not know of it
+    /// until the next one.
+    #[must_use]
+    pub fn stored_update(&self) -> Option<EventEnvelope> {
+        Some(EventEnvelope {
+            session_id: String::new(),
+            seq: 0,
+            event: self.updates.as_ref()?.newer()?,
+        })
+    }
+
     /// Counts the running work.
     pub async fn activity(&self) -> EngineActivity {
         let busy_sessions = self

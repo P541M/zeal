@@ -160,6 +160,7 @@ async fn run_transport_loop(
                         }
                         let is_create_session =
                             matches!(other_cmd, ClientCommand::CreateSession { .. });
+                        let is_get_settings = matches!(other_cmd, ClientCommand::GetSettings);
 
                         match engine.handle_command(other_cmd, true).await {
                             Ok(CommandOutcome::Accepted { session_id }) => {
@@ -221,6 +222,13 @@ async fn run_transport_loop(
                                     event,
                                 };
                                 if event_tx.send(env).await.is_err() {
+                                    return;
+                                }
+                                // After the settings, which the client may wait for.
+                                if is_get_settings
+                                    && let Some(env) = engine.stored_update()
+                                    && event_tx.send(env).await.is_err()
+                                {
                                     return;
                                 }
                             }

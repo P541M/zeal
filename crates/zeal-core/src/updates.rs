@@ -202,6 +202,19 @@ impl Updates {
         (result.current_version == CURRENT_VERSION && age < INTERVAL).then(|| (result.event(), age))
     }
 
+    /// The stored result, if it is recent and names a newer version. Never checks.
+    pub(crate) fn newer(&self) -> Option<ServerEvent> {
+        self.recent().map(|(event, _)| event).filter(|event| {
+            matches!(
+                event,
+                ServerEvent::UpdateStatus {
+                    latest_version: Some(_),
+                    ..
+                }
+            )
+        })
+    }
+
     /// Checks after a minute and then daily, while the setting asks for it. Never returns.
     pub(crate) async fn run(&self, config: &LiveConfig, tx: &broadcast::Sender<EventEnvelope>) {
         tokio::time::sleep(FIRST_DELAY).await;
@@ -272,6 +285,10 @@ mod tests {
             dir.path().to_path_buf(),
             BackendRegistry::echo_only(),
             BackendKind::Echo,
+        )
+        .with_extensions(
+            dir.path().to_path_buf(),
+            Arc::new(zeal_llm::InMemorySecretStore::new()),
         )
         .with_updates(Arc::new(Counting { calls, outcome }));
         (Arc::new(engine), seen)
@@ -374,6 +391,77 @@ mod tests {
             }
         );
         assert!(calls.try_recv().is_ok());
+    }
+
+    /// Asks for the settings and then for something whose answer ends the replies.
+    async fn replies_to_get_settings(engine: Arc<CoreEngine>) -> Vec<ServerEvent> {
+        let mut client = InProcessClient::connect(engine).await.expect("connect");
+        for command in [ClientCommand::GetSettings, ClientCommand::ListSessions] {
+            client.send_command(command).await.expect("send");
+        }
+        let mut replies = Vec::new();
+        loop {
+            let envelope = timeout(Duration::from_secs(30), client.recv_event())
+                .await
+                .expect("in time")
+                .expect("recv")
+                .expect("open");
+            if matches!(envelope.event, ServerEvent::SessionList { .. }) {
+                return replies;
+            }
+            replies.push(envelope.event);
+        }
+    }
+
+    fn write_stored(dir: &TempDir, result: &Stored) {
+        std::fs::write(
+            dir.path().join(STATE_FILE),
+            serde_json::to_vec(result).expect("json"),
+        )
+        .expect("write");
+    }
+
+    #[tokio::test]
+    async fn get_settings_also_answers_with_a_stored_newer_version() {
+        let dir = TempDir::new().expect("tempdir");
+        write_stored(&dir, &stored(UpdateOutcome::Available("9.9.9".to_string())));
+        let (engine, mut calls) = engine(&dir, UpdateChannel::Stable, UpdateOutcome::UpToDate);
+        let mut others = engine.subscribe_broadcast();
+
+        let replies = replies_to_get_settings(engine).await;
+
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [
+                    ServerEvent::SettingsSnapshot { .. },
+                    ServerEvent::UpdateStatus { latest_version: Some(version), .. },
+                ] if version == "9.9.9"
+            ),
+            "{replies:?}"
+        );
+        assert!(others.try_recv().is_err(), "only the asking client is told");
+        assert!(calls.try_recv().is_err(), "no request");
+    }
+
+    #[tokio::test]
+    async fn get_settings_tells_nothing_about_other_stored_results() {
+        let newer = || stored(UpdateOutcome::Available("9.9.9".to_string()));
+        let mut old = newer();
+        old.checked_at -= INTERVAL.as_secs();
+        let mut other_program = newer();
+        other_program.current_version = "0.0.0".to_string();
+        for result in [old, other_program, stored(UpdateOutcome::UpToDate)] {
+            let dir = TempDir::new().expect("tempdir");
+            write_stored(&dir, &result);
+            let (engine, mut calls) = engine(&dir, UpdateChannel::Stable, UpdateOutcome::UpToDate);
+            let replies = replies_to_get_settings(engine).await;
+            assert!(
+                matches!(replies.as_slice(), [ServerEvent::SettingsSnapshot { .. }]),
+                "{result:?}: {replies:?}"
+            );
+            assert!(calls.try_recv().is_err(), "no request");
+        }
     }
 
     #[test]
