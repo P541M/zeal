@@ -1286,6 +1286,16 @@ impl BrowserManager {
         };
         match event.method.as_str() {
             "Fetch.requestPaused" => self.paused(browser, &page, &params),
+            "Runtime.executionContextCreated" => {
+                let part = |pointer: &str| params.pointer(pointer).and_then(Value::as_str);
+                if params.pointer("/context/auxData/isDefault") == Some(&Value::Bool(true))
+                    && part("/context/auxData/frameId") == page.main_frame.get().map(String::as_str)
+                    && let Some(id) = part("/context/uniqueId")
+                {
+                    let origin = part("/context/origin").unwrap_or_default().to_string();
+                    page.update(|state| state.context = Some((id.to_string(), origin)));
+                }
+            }
             "Page.frameNavigated" => {
                 let Some(frame) = params.get("frame") else {
                     return;

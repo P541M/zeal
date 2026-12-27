@@ -1153,6 +1153,14 @@ async fn real_browser_smoke() {
     .await
     .expect("timeout")
     .expect("snapshot after a download");
+    let script = PageAction::Eval {
+        expression: "document.title".into(),
+    };
+    let value = timeout(WAIT, manager.act("s1", &target.origin, script))
+        .await
+        .expect("timeout")
+        .expect("eval");
+    assert_eq!(value.text, "\"Smoke\"");
     manager.watch("s1", true).await;
     timeout(WAIT, async {
         loop {
@@ -1284,6 +1292,26 @@ async fn closing_a_page_that_crashed_meanwhile_leaves_the_other_sessions_browser
     }
     assert_eq!(browser.count("Browser.close"), 0);
     assert!(f.manager.origin("s2").is_some());
+}
+
+#[tokio::test]
+async fn a_script_runs_only_in_the_document_that_was_checked() {
+    let f = Fixture::new();
+    f.open("s1", PUBLIC).await;
+    let browser = f.browser();
+    let eval = || PageAction::Eval {
+        expression: "1".into(),
+    };
+    assert_eq!(f.act(PUBLIC, eval()).await.expect("eval"), "42");
+
+    // The page moves between the check and the call.
+    browser.move_after(
+        "Page.getFrameTree",
+        &browser.page_session(0),
+        "http://b.test/",
+    );
+    f.act(PUBLIC, eval()).await.expect_err("moved");
+    assert_eq!(browser.evaluated(), [PUBLIC]);
 }
 
 #[test]

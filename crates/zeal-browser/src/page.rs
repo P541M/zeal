@@ -136,6 +136,8 @@ pub(crate) struct PageState {
     pub pending_request: Option<String>,
     /// Clean-ups that must finish before the page counts as not public.
     pub sealing: u32,
+    /// Unique id and origin of the script context of the latest document.
+    pub context: Option<(String, String)>,
     pub title: String,
     /// Elements of the latest snapshot.
     pub refs: HashSet<i64>,
@@ -242,11 +244,14 @@ impl Page {
             ),
         ];
         for (method, params) in commands {
+            // Before the events about script contexts, which name their frame.
+            if method == "Runtime.enable" {
+                let tree = self.call("Page.getFrameTree", json!({})).await?;
+                if let Some(id) = tree.pointer("/frameTree/frame/id").and_then(Value::as_str) {
+                    let _ = self.main_frame.set(id.to_string());
+                }
+            }
             self.call(method, params).await?;
-        }
-        let tree = self.call("Page.getFrameTree", json!({})).await?;
-        if let Some(id) = tree.pointer("/frameTree/frame/id").and_then(Value::as_str) {
-            let _ = self.main_frame.set(id.to_string());
         }
         Ok(())
     }
@@ -274,6 +279,25 @@ impl Page {
                 Err(BrowserError::PageChanged)
             }
             _ => Ok(()),
+        }
+    }
+
+    /// The script context of the document at `expected`. A call in it runs nowhere else:
+    /// once the page shows another document, the context is gone and the call fails.
+    fn context_of(&self, expected: &Origin) -> Result<String, BrowserError> {
+        let state = self.state();
+        let Some((id, origin)) = &state.context else {
+            return Err(BrowserError::PageChanged);
+        };
+        // A document without an origin of its own, as a blank page, has "://".
+        let matches = match origin_of(origin) {
+            Some(origin) => origin == *expected,
+            None => expected.as_str() == "about:blank",
+        };
+        if matches {
+            Ok(id.clone())
+        } else {
+            Err(BrowserError::PageChanged)
         }
     }
 
@@ -414,11 +438,12 @@ impl Page {
                 Ok(ActionResult::text("scrolled"))
             }
             PageAction::Eval { expression } => {
+                let context = self.context_of(expected)?;
                 let reply = self
                     .call(
                         "Runtime.evaluate",
                         json!({ "expression": expression, "returnByValue": true,
-                                "awaitPromise": true }),
+                                "awaitPromise": true, "uniqueContextId": context }),
                     )
                     .await?;
                 Ok(ActionResult::text(eval_text(&reply)))

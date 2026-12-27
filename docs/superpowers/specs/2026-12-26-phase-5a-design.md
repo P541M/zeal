@@ -93,6 +93,7 @@ An **origin** is `scheme://host:port` in lower case with the default port left o
 - Native calls skip the second question of the generic path; the dispatcher asks. Bridge calls may ask (limit 5 minutes) only for the root agent of an interactive turn. Sub-agents, queue tasks and reviewers get "this needs approval in an interactive session".
 - An external CLI may also show its own prompt for `mcp__zeal__zeal_browser_*`. It is not answered automatically, since the server name can be imitated.
 - `sandbox.allow_network = false` removes the browser tools from agents. With a network allowlist, the proxy of the browser uses the same list (plan 5B Task 5). The list only narrows: it approves no origin, and an entry of `allowed_origins` that it does not cover approves nothing either.
+- `eval` runs in the script context of the checked document (`uniqueContextId`), and only if the origin of that context is the approved one. If the page moves in between, the call fails and nothing runs. Input events (click, type, scroll) cannot be bound to a document in CDP: the origin is checked again right before each of them, references of another document do not resolve, and only approved or local top-level requests are let through.
 
 ### 3.4 Page content is untrusted
 - Everything from a page (title, URL, tree, console, results of `eval`) goes through `redact_secrets`, is limited in size (tree 40 000 characters, eval 20 000, log text 500 per entry, 200 entries kept) and wrapped with `frame("browser", Trust::Data, …)`.

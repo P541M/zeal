@@ -63,6 +63,8 @@ struct Target {
     session: String,
     url: String,
     history: Vec<String>,
+    /// Counts the documents; each has its own execution context.
+    document: u32,
 }
 
 #[derive(Default)]
@@ -82,10 +84,16 @@ struct Script {
     frame_bytes: Option<usize>,
     /// A local server that the proxy is asked to reach, to see the gate.
     probe_port: Option<u16>,
+    /// Commands that fail.
+    failing: HashSet<String>,
+    /// The page moves once the answer to the named command is decided, once.
+    moves: HashMap<String, (String, String)>,
 }
 
 #[derive(Default)]
 struct State {
+    /// Addresses of the documents in which a script ran.
+    evaluated: Vec<String>,
     script: Script,
     calls: Vec<Call>,
     targets: HashMap<String, Target>,
@@ -211,6 +219,25 @@ impl FakeBrowser {
         });
     }
 
+    pub fn fail(&self, method: &str) {
+        self.script(|script| {
+            script.failing.insert(method.to_string());
+        });
+    }
+
+    /// The page of `session` shows `url` right after the answer to `method` was decided.
+    pub fn move_after(&self, method: &str, session: &str, url: &str) {
+        self.script(|script| {
+            let to = (session.to_string(), url.to_string());
+            script.moves.insert(method.to_string(), to);
+        });
+    }
+
+    /// Addresses of the documents in which a script ran.
+    pub fn evaluated(&self) -> Vec<String> {
+        self.state.lock().expect("state").evaluated.clone()
+    }
+
     pub fn slow_close(&self) {
         self.script(|script| script.slow_close = true);
     }
@@ -317,16 +344,8 @@ impl FakeBrowser {
 
     /// The page shows `url` without any request, as after a move in its history.
     pub fn commit(&self, session: &str, url: &str) {
-        let message = {
-            let mut state = self.state.lock().expect("state");
-            let frame = commit_in(&mut state, session, url);
-            event(
-                Some(session),
-                "Page.frameNavigated",
-                json!({ "frame": frame }),
-            )
-        };
-        self.send(message);
+        let messages = commit_in(&mut self.state.lock().expect("state"), session, url);
+        self.send(Value::Array(messages));
     }
 
     async fn handle(&self, message: Value) {
@@ -364,6 +383,7 @@ impl FakeBrowser {
             .map(|target| target.url.clone())
             .unwrap_or_default();
         let mut reply = Some(json!({}));
+        let mut error = None;
         match method.as_str() {
             "Target.createTarget" => {
                 state.next_target += 1;
@@ -375,6 +395,7 @@ impl FakeBrowser {
                         session: format!("session-{number}"),
                         url: "about:blank".to_string(),
                         history: vec!["about:blank".to_string()],
+                        document: 0,
                     },
                 );
                 out.push(attached(
@@ -430,12 +451,7 @@ impl FakeBrowser {
             "Page.navigate" => {
                 let url = params["url"].as_str().unwrap_or_default().to_string();
                 if url == "about:blank" {
-                    let frame = commit_in(&mut state, &session_id, &url);
-                    out.push(event(
-                        Some(&session_id),
-                        "Page.frameNavigated",
-                        json!({ "frame": frame }),
-                    ));
+                    out.extend(commit_in(&mut state, &session_id, &url));
                     out.push(event(Some(&session_id), "Page.loadEventFired", json!({})));
                     reply = Some(json!({ "loaderId": "loader" }));
                 } else {
@@ -455,12 +471,7 @@ impl FakeBrowser {
                     if let Some(next) = hops.pop_front() {
                         out.push(pause(&mut state, &session, navigate, &next, hops, true));
                     } else {
-                        let frame = commit_in(&mut state, &session, &url);
-                        out.push(event(
-                            Some(&session),
-                            "Page.frameNavigated",
-                            json!({ "frame": frame }),
-                        ));
+                        out.extend(commit_in(&mut state, &session, &url));
                         if !state.script.no_load_event {
                             out.push(event(Some(&session), "Page.loadEventFired", json!({})));
                         }
@@ -489,8 +500,22 @@ impl FakeBrowser {
                 }) }),
                 );
             }
+            "Runtime.enable" => {
+                out.extend(context_event(&state, &session_id));
+            }
             "Runtime.evaluate" => {
-                reply = Some(json!({ "result": { "type": "number", "value": 42 } }));
+                let wanted = params.get("uniqueContextId").and_then(Value::as_str);
+                let present = state
+                    .targets
+                    .values()
+                    .find(|target| target.session == session_id)
+                    .map(|target| context_id(&session_id, target.document));
+                if wanted.is_some() && wanted != present.as_deref() {
+                    error = Some("uniqueContextId not found");
+                } else {
+                    state.evaluated.push(current.clone());
+                    reply = Some(json!({ "result": { "type": "number", "value": 42 } }));
+                }
             }
             "Page.captureScreenshot" => reply = Some(json!({ "data": "QUJD" })),
             "Page.startScreencast" => {
@@ -509,8 +534,17 @@ impl FakeBrowser {
         if let Some(events) = state.script.before_reply.remove(&method) {
             out.extend(events);
         }
+        if let Some((page, url)) = state.script.moves.remove(&method) {
+            out.extend(commit_in(&mut state, &page, &url));
+        }
+        if state.script.failing.contains(&method) {
+            error = Some("it failed");
+        }
         if let Some(result) = reply {
-            let reply = json!({ "id": id, "result": result });
+            let reply = match error {
+                Some(message) => json!({ "id": id, "error": { "message": message } }),
+                None => json!({ "id": id, "result": result }),
+            };
             if state.script.held.contains(&method) {
                 state.script.waiting.push((method.clone(), reply));
             } else {
@@ -580,14 +614,54 @@ fn pause(
     event(Some(session), "Fetch.requestPaused", params)
 }
 
-fn commit_in(state: &mut State, session: &str, url: &str) -> Value {
+fn context_id(session: &str, document: u32) -> String {
+    format!("context-{session}-{document}")
+}
+
+/// The event about the execution context of the document that a page shows.
+fn context_event(state: &State, session: &str) -> Option<Value> {
+    let target = state
+        .targets
+        .values()
+        .find(|target| target.session == session)?;
+    // As Chromium: the origin of a document without one is "://".
+    let origin = match target.url.split_once("://") {
+        Some((scheme, rest)) => {
+            let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            format!("{scheme}://{host}")
+        }
+        None => "://".to_string(),
+    };
+    Some(event(
+        Some(session),
+        "Runtime.executionContextCreated",
+        json!({ "context": {
+            "id": target.document, "origin": origin, "name": "",
+            "uniqueId": context_id(session, target.document),
+            "auxData": { "isDefault": true, "type": "default", "frameId": "main" }
+        } }),
+    ))
+}
+
+/// The page shows `url`: the events that tell about it.
+fn commit_in(state: &mut State, session: &str, url: &str) -> Vec<Value> {
     for target in state.targets.values_mut() {
         if target.session == session {
             target.url = url.to_string();
             target.history.push(url.to_string());
+            target.document += 1;
         }
     }
-    json!({ "id": "main", "url": url })
+    let mut events = vec![
+        event(Some(session), "Runtime.executionContextsCleared", json!({})),
+        event(
+            Some(session),
+            "Page.frameNavigated",
+            json!({ "frame": { "id": "main", "url": url } }),
+        ),
+    ];
+    events.extend(context_event(state, session));
+    events
 }
 
 /// Whether the proxy forwards a request to the local server at `port`.
