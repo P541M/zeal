@@ -33,12 +33,12 @@ use crate::shortcuts::ShortcutAction;
 use crate::state::{GuiState, NewProjectField, NewProjectMode, format_prompt_with_attachments};
 use crate::terminal_model::TerminalModifiers;
 use crate::text_cursor::{CursorStep, TextCursor};
-use crate::theme::{SurfaceStyle, ThemeTokens, parse_hex_rgb};
+use crate::theme::{SurfaceStyle, ThemeTokens, parse_hex_rgb, radius};
 use gpui::{
-    Bounds, ClipboardItem, Context, CursorStyle, FocusHandle, IntoElement, KeyDownEvent,
+    Bounds, BoxShadow, ClipboardItem, Context, CursorStyle, FocusHandle, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, PathPromptOptions, Pixels, Point,
-    Render, ScrollHandle, Size, Styled, TextLayout, Window, WindowAppearance, div, font,
-    prelude::*, px,
+    Render, ScrollHandle, Size, Styled, TextLayout, Window, WindowAppearance, div, font, point,
+    prelude::*, px, rgba,
 };
 use std::cell::RefCell;
 use std::ops::Range;
@@ -2163,15 +2163,10 @@ impl Render for ZealGuiApp {
         );
         let rendered_left_w = (full_left_w * left_progress).round();
         let rendered_right_w = (full_right_w * right_progress).round();
-        let left_handle_w = if left_visible && rendered_left_w > 0.0 {
-            1.0
-        } else {
-            0.0
-        };
         let chat_left_offset_px = if left_visible {
-            rendered_left_w + left_handle_w
+            rendered_left_w + 8.0
         } else {
-            0.0
+            8.0
         };
         let is_resizing = self.resizing_pane.is_some();
         let resizing_left = self.resizing_pane == Some(PaneResizeSide::Left);
@@ -2314,6 +2309,7 @@ impl Render for ZealGuiApp {
             .child(
                 div()
                     .id("zeal-body")
+                    .relative()
                     .track_focus(&self.focus_handle)
                     .flex_1()
                     .min_h_0()
@@ -2326,13 +2322,15 @@ impl Render for ZealGuiApp {
                             div()
                                 .mx_2()
                                 .mb_1p5()
-                                .rounded_lg()
+                                .rounded(px(radius::CONTROL))
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .px_3()
                                 .py_1p5()
-                                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                                .bg(ThemeTokens::color(tokens.surface_raised))
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .text_xs()
                                 .child(div().text_color(ThemeTokens::color(tokens.danger)).child(
                                     format!("Disconnected: {}", sanitize_single_line(&reason)),
@@ -2344,9 +2342,9 @@ impl Render for ZealGuiApp {
                                             .cursor_pointer()
                                             .px_2p5()
                                             .py_0p5()
-                                            .rounded_md()
+                                            .rounded(px(radius::TRIGGER))
                                             .bg(ThemeTokens::color(tokens.accent))
-                                            .text_color(ThemeTokens::color(tokens.bg_canvas))
+                                            .text_color(ThemeTokens::color(tokens.surface_canvas))
                                             .child("Reconnect")
                                             .on_click(cx.listener(|app, _ev, _w, cx| {
                                                 app.reconnect_daemon(cx);
@@ -2355,50 +2353,14 @@ impl Render for ZealGuiApp {
                                 }),
                         )
                     })
-                    .when_some(self.state.status_message.clone(), |el, msg| {
-                        let is_rejection = msg.starts_with("Rejected:");
-                        el.child(
-                            div()
-                                .mx_2()
-                                .mb_1p5()
-                                .rounded_lg()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .px_3()
-                                .py_1()
-                                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                                .text_xs()
-                                .child(
-                                    div()
-                                        .text_color(ThemeTokens::color(if is_rejection {
-                                            tokens.danger
-                                        } else {
-                                            tokens.text_secondary
-                                        }))
-                                        .truncate()
-                                        .child(sanitize_single_line(&msg)),
-                                )
-                                .child(
-                                    div()
-                                        .id("dismiss-status")
-                                        .cursor_pointer()
-                                        .px_1p5()
-                                        .flex()
-                                        .items_center()
-                                        .child(lucide_icon(Icon::X, 13.0, tokens.text_muted))
-                                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                                            app.state.status_message = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                    })
                     .child(
                         div()
                             .flex_1()
                             .min_h_0()
                             .w_full()
+                            .pb_2()
+                            .pr_2()
+                            .when(!left_visible, |el| el.pl_2())
                             .flex()
                             .flex_row()
                             .when(left_visible && rendered_left_w > 0.0, |el| {
@@ -2423,43 +2385,47 @@ impl Render for ZealGuiApp {
                                 let can_resize = self.state.left_pane_open && left_progress >= 0.95;
                                 el.child(
                                     div()
-                                        .relative()
-                                        .w(px(1.0))
+                                        .id("left-pane-resize-handle")
+                                        .group("left-resize")
+                                        .when(can_resize, |h| h.cursor(CursorStyle::ResizeColumn))
+                                        .w(px(8.0))
                                         .h_full()
                                         .flex_shrink_0()
-                                        .bg(ThemeTokens::color(if resizing_left {
-                                            tokens.border_focus
-                                        } else {
-                                            tokens.border_hairline
-                                        }))
-                                        .when(can_resize, |divider| {
-                                            divider.child(
-                                                div()
-                                                    .id("left-pane-resize-handle")
-                                                    .cursor(CursorStyle::ResizeColumn)
-                                                    .absolute()
-                                                    .top_0()
-                                                    .bottom_0()
-                                                    .left(px(-3.0))
-                                                    .w(px(7.0))
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(
-                                                            |app, ev: &MouseDownEvent, _w, cx| {
-                                                                if ev.click_count >= 2 {
-                                                                    app.left_pane_width_override =
-                                                                        None;
-                                                                    app.resizing_pane = None;
-                                                                } else {
-                                                                    app.resizing_pane =
-                                                                        Some(PaneResizeSide::Left);
-                                                                }
-                                                                cx.notify();
-                                                            },
-                                                        ),
-                                                    ),
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(can_resize, |h| {
+                                            h.on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
+                                                    if ev.click_count >= 2 {
+                                                        app.left_pane_width_override = None;
+                                                        app.resizing_pane = None;
+                                                    } else {
+                                                        app.resizing_pane =
+                                                            Some(PaneResizeSide::Left);
+                                                    }
+                                                    cx.notify();
+                                                }),
                                             )
-                                        }),
+                                        })
+                                        .child(
+                                            div()
+                                                .w(px(2.0))
+                                                .h(px(36.0))
+                                                .rounded_full()
+                                                .bg(ThemeTokens::color(if resizing_left {
+                                                    tokens.border_focus
+                                                } else {
+                                                    tokens.surface_active_item
+                                                }))
+                                                .opacity(if resizing_left { 1.0 } else { 0.0 })
+                                                .when(can_resize, |pill| {
+                                                    pill.group_hover("left-resize", |s| {
+                                                        s.opacity(1.0)
+                                                    })
+                                                }),
+                                        ),
                                 )
                             })
                             .child(
@@ -2467,6 +2433,9 @@ impl Render for ZealGuiApp {
                                     .flex_1()
                                     .min_w_0()
                                     .min_h_0()
+                                    .rounded(px(radius::PANE))
+                                    .border_1()
+                                    .border_color(ThemeTokens::color(tokens.border_hairline))
                                     .overflow_hidden()
                                     .bg(ThemeTokens::color(tokens.surface_canvas))
                                     .flex()
@@ -2478,43 +2447,47 @@ impl Render for ZealGuiApp {
                                     self.state.right_pane_open && right_progress >= 0.95;
                                 el.child(
                                     div()
-                                        .relative()
-                                        .w(px(1.0))
+                                        .id("right-pane-resize-handle")
+                                        .group("right-resize")
+                                        .when(can_resize, |h| h.cursor(CursorStyle::ResizeColumn))
+                                        .w(px(8.0))
                                         .h_full()
                                         .flex_shrink_0()
-                                        .bg(ThemeTokens::color(if resizing_right {
-                                            tokens.border_focus
-                                        } else {
-                                            tokens.border_hairline
-                                        }))
-                                        .when(can_resize, |divider| {
-                                            divider.child(
-                                                div()
-                                                    .id("right-pane-resize-handle")
-                                                    .cursor(CursorStyle::ResizeColumn)
-                                                    .absolute()
-                                                    .top_0()
-                                                    .bottom_0()
-                                                    .left(px(-3.0))
-                                                    .w(px(7.0))
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(
-                                                            |app, ev: &MouseDownEvent, _w, cx| {
-                                                                if ev.click_count >= 2 {
-                                                                    app.right_pane_width_override =
-                                                                        None;
-                                                                    app.resizing_pane = None;
-                                                                } else {
-                                                                    app.resizing_pane =
-                                                                        Some(PaneResizeSide::Right);
-                                                                }
-                                                                cx.notify();
-                                                            },
-                                                        ),
-                                                    ),
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(can_resize, |h| {
+                                            h.on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
+                                                    if ev.click_count >= 2 {
+                                                        app.right_pane_width_override = None;
+                                                        app.resizing_pane = None;
+                                                    } else {
+                                                        app.resizing_pane =
+                                                            Some(PaneResizeSide::Right);
+                                                    }
+                                                    cx.notify();
+                                                }),
                                             )
-                                        }),
+                                        })
+                                        .child(
+                                            div()
+                                                .w(px(2.0))
+                                                .h(px(36.0))
+                                                .rounded_full()
+                                                .bg(ThemeTokens::color(if resizing_right {
+                                                    tokens.border_focus
+                                                } else {
+                                                    tokens.surface_active_item
+                                                }))
+                                                .opacity(if resizing_right { 1.0 } else { 0.0 })
+                                                .when(can_resize, |pill| {
+                                                    pill.group_hover("right-resize", |s| {
+                                                        s.opacity(1.0)
+                                                    })
+                                                }),
+                                        ),
                                 )
                             })
                             .when(right_visible && rendered_right_w > 0.0, |el| {
@@ -2523,6 +2496,9 @@ impl Render for ZealGuiApp {
                                         .w(px(rendered_right_w))
                                         .h_full()
                                         .flex_shrink_0()
+                                        .rounded(px(radius::PANE))
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(tokens.border_hairline))
                                         .overflow_hidden()
                                         .opacity(right_progress.clamp(0.0, 1.0))
                                         .flex()
@@ -2535,7 +2511,73 @@ impl Render for ZealGuiApp {
                                         )),
                                 )
                             }),
-                    ),
+                    )
+                    // Floating pill toast overlay (never shifts the workspace layout)
+                    .when_some(self.state.status_message.clone(), |el, msg| {
+                        let is_rejection = msg.starts_with("Rejected:");
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(12.0))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .px_4()
+                                .child(
+                                    div()
+                                        .occlude()
+                                        .max_w(px(520.0))
+                                        .px_3p5()
+                                        .py_1p5()
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                                        .bg(ThemeTokens::color(tokens.popover_bg()))
+                                        .shadow(vec![BoxShadow {
+                                            color: rgba(0x0000_0038).into(),
+                                            offset: point(px(0.0), px(6.0)),
+                                            blur_radius: px(18.0),
+                                            spread_radius: px(0.0),
+                                        }])
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .text_color(ThemeTokens::color(if is_rejection {
+                                                    tokens.danger
+                                                } else {
+                                                    tokens.text_primary
+                                                }))
+                                                .truncate()
+                                                .child(sanitize_single_line(&msg)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("dismiss-status")
+                                                .cursor_pointer()
+                                                .p_0p5()
+                                                .rounded_full()
+                                                .hover(|s| {
+                                                    s.bg(ThemeTokens::color(tokens.surface_subtle))
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .child(lucide_icon(
+                                                    Icon::X,
+                                                    12.0,
+                                                    tokens.text_muted,
+                                                ))
+                                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                                    app.state.status_message = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                    }),
             )
             .when_some(
                 left_pane::render_thread_menu_overlay(

@@ -131,11 +131,11 @@ pub(crate) fn render_composer(
                 .rounded(px(radius::COMPOSER))
                 .border_1()
                 .border_color(ThemeTokens::color(tokens.border_subtle))
-                .bg(ThemeTokens::color(tokens.surface_raised))
+                .bg(ThemeTokens::color(tokens.surface_composer))
                 .shadow(vec![BoxShadow {
-                    color: rgba(0x0000_0052).into(),
-                    offset: point(px(0.0), px(8.0)),
-                    blur_radius: px(30.0),
+                    color: rgba(0x0000_0029).into(),
+                    offset: point(px(0.0), px(6.0)),
+                    blur_radius: px(20.0),
                     spread_radius: px(0.0),
                 }])
                 .when(!state.attached_files.is_empty(), |box_el| {
