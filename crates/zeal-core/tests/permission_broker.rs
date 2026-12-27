@@ -191,6 +191,8 @@ fn hard_protected_control_and_secret_paths_never_auto_approve() {
     let secret_paths = [
         ws.path().join(".env"),
         ws.path().join(".env.local"),
+        ws.path().join(".envrc"),
+        ws.path().join("config/.ENV-local"),
         ws.path().join("keys").join("server.pem"),
         ws.path().join("keys").join("deploy.key"),
         state.path().join("zeal.db"),
