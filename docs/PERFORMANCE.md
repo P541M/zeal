@@ -23,22 +23,20 @@ One more sample is taken first and dropped. Both attach measurements use the rea
 
 ## Results
 
-**Preliminary, measured under load** (other compilations were running). To be replaced by a run on an idle computer.
+2026-12-27, Windows x86_64, desktop processor with 4 cores and 8 threads (2015 generation), 32 GB of memory. Five runs with nothing else to do, all within the budgets. The table shows the lowest and the highest value of the five runs.
 
-2026-12-27, Windows x86_64, desktop processor with 4 cores and 8 threads (2015 generation), 32 GB of memory.
+| Name | Median | p95 | Budget |
+| :--- | ---: | ---: | ---: |
+| `attach` | 0.88–2.3 ms | 1.1–8.5 ms | 100 ms |
+| `attach_large_session` | 35–41 ms | 38–43 ms | 250 ms |
+| `tui_frame` | 3.2–3.8 ms | 3.6–4.2 ms | 16 ms |
+| `gui_deltas` | 0.08–0.11 ms | 0.10–0.17 ms | 16 ms |
 
-| Name | Median | p95 | Budget | Highest p95 seen |
-| :--- | ---: | ---: | ---: | ---: |
-| `attach` | 1.5 ms | 2.2 ms | 100 ms | 3.4 ms |
-| `attach_large_session` | 51 ms | 56 ms | 250 ms | 64 ms |
-| `tui_frame` | 5.2 ms | 7.5 ms | 16 ms | 23 ms |
-| `gui_deltas` | 0.16 ms | 0.27 ms | 16 ms | 0.50 ms |
-
-`tui_frame` was over its budget in one run of eight (23 ms); the others had a p95 between 6 and 15 ms.
+While other compilations were running, `tui_frame` reached 23 ms in one run of eight.
 
 ### Known cost: the TUI transcript
 
-Every frame builds the whole transcript again, also when only the input line changed. With the conversation of the bench that is a Markdown pass over each of the 250 answers and about 3 000 lines, which are then wrapped to find the scroll position, for 34 visible rows. The cost grows with the length of the conversation. If `tui_frame` misses its budget on an idle computer, or for longer conversations, keep the built lines until the transcript changes and draw only the visible ones.
+Every frame builds the whole transcript again, also when only the input line changed. With the conversation of the bench that is a Markdown pass over each of the 250 answers and about 3 000 lines, which are then wrapped to find the scroll position, for 34 visible rows. The cost grows with the length of the conversation. If much longer conversations miss the budget, keep the built lines until the transcript changes and draw only the visible ones.
 
 ## Release build
 
