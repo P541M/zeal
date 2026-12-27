@@ -124,7 +124,7 @@ Known limits:
 
 ## Sandbox, Handoff & Rate Limits
 
-- **Sandbox:** every shell command, external agent, and `stdio` MCP server runs as one process tree that ends with its turn or server lifecycle, without `ZEAL_*` variables and with its own temporary directory. On Windows this limits the number of processes and, if set, the memory, but it does **not** limit file writes or network access. On macOS, and on Linux with `bwrap`, writes are limited to the workspace, the state of the agent in use (for agents, not MCP servers), package caches, and `extra_writable_roots`. That still includes places from which programs run later: the agent's own settings and hooks, `.git/hooks` in the workspace, and the caches. Reads are open except for Zeal's state, the temporary files of other sessions, the files of your MCP servers, `~/.ssh`, `~/.aws`, and `~/.gnupg`. `read_only` also closes the package caches, so `npx` and similar tools cannot download anything. The `verification_gate` of a queued task runs in the sandbox of the task. Hooks from `hooks.toml` and language servers are not covered yet. `zeal health` shows what your system enforces, and stricter settings that it cannot enforce fail closed instead of being ignored.
+- **Sandbox:** every shell command, external agent, `stdio` MCP server, and `verification_gate` of a queued task runs as one process tree that ends with its turn or server lifecycle, without `ZEAL_*` variables and with its own temporary directory. On Windows this limits the number of processes and, if set, the memory. By default it does **not** limit file writes or network access there. On macOS, and on Linux with `bwrap`, writes are limited to the workspace, the state of the agent in use (for agents, not MCP servers), package caches, and `extra_writable_roots`. That still includes places from which programs run later: the agent's own settings and hooks, `.git/hooks` in the workspace, and the caches. Reads are open except for Zeal's state, the temporary files of other sessions, the files of your MCP servers, `~/.ssh`, `~/.aws`, and `~/.gnupg`. `read_only` also closes the package caches, so `npx` and similar tools cannot download anything.
 
   ```toml
   [sandbox]
@@ -133,9 +133,55 @@ Known limits:
   max_processes = 512
   # max_memory_mb = 8192
   # extra_writable_roots = ["/home/me/.gradle"]
+  # The only hosts that sandboxed processes may reach. Here: Claude Code and two tools.
+  # network_allowlist = ["api.anthropic.com", "github.com", "*.crates.io"]
+  # syscall_filter = false                  # Linux; absent means on where possible
+  # app_container = true                    # Windows
+  # app_container_read_roots = ["C:/Users/me/.cargo", "C:/Users/me/.rustup"]
   ```
+
 - **Handoff:** `Ctrl+H` moves an idle session to another agent. The new agent gets a summary that Zeal builds itself: the goal, recent messages, tools used, `git diff --stat`, and the last reply.
 - **Rate limits:** when an agent reports a limit, the status bar counts down until it resets. Interactive switching is manual via `Ctrl+H`; the background task queue automatically falls back along `[routing].fallback_order` when a task uses `--backend auto`.
+
+### What is enforced
+
+A setting that the system cannot enforce is **refused**: the process does not start, and the message names the setting. `zeal health` and the desktop settings show what your system can enforce. A project's configuration cannot set any of the network or container keys.
+
+| | Linux with `bwrap` | macOS | Windows, default | Windows, `app_container` |
+| :--- | :--- | :--- | :--- | :--- |
+| `allow_network = false` | Yes (network namespace) | Yes (Seatbelt) | **Refused** | Yes (no network capability) |
+| `network_allowlist` | Yes: only a socket to Zeal's proxy leads out | Yes: only Zeal's ports on `localhost` | **Refused** | Yes: only a pipe to Zeal's proxy leads out |
+| Write limit | Yes | Yes | No | Yes, by file permissions |
+| `read_only` | Yes | Yes | **Refused** | **Refused** |
+| System call filter | Yes (x86_64, aarch64) | – | – | – |
+
+Linux without `bwrap` behaves like "Windows, default". `mode = "off"` together with a list, `app_container = true`, or `syscall_filter = true` is a configuration error.
+
+### Network allowlist
+
+- Entries are `host`, `host:port`, `*.host`, or an IP address. Without a port they allow 80 and 443 (every port for loopback). `*.example.com` does not match `example.com`. A host with a private address must be listed by its exact name. Non-ASCII names are written in punycode.
+- List the provider's hosts of every external agent that you use, such as `api.anthropic.com` for Claude Code. Which hosts an agent needs depends on the agent and on how you signed in. A refused request gets `403` with `Zeal network policy: <host:port> is not allowed`, and the daemon logs it.
+- The way out is an HTTP proxy, set through `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY`. A program that ignores these variables has no network. On macOS, sandboxed programs cannot reach other servers on your loopback ports.
+- Processes that already run when a list is first set keep an open network until they end. `stdio` MCP servers restart at the next turn. A changed list applies at once to new connections of processes that already use the proxy.
+- The browser uses the list too: with a list, it opens only listed hosts and local pages.
+
+**Not covered:** hooks from `hooks.toml`, language servers, and the requests of Zeal itself (model providers of the native agent, HTTP MCP servers, the update check). The proxy sees host names, not content: a CDN that serves several hosts can carry traffic for a host that is not listed (domain fronting), and an allowed host can forward data.
+
+### System call filter (Linux)
+
+Sandboxed processes cannot trace other processes, mount, create namespaces, or load kernel code, among other calls. Debuggers, and browsers with a sandbox of their own, need `syscall_filter = false`. `true` refuses to start a process where the filter is not possible.
+
+### AppContainer (Windows)
+
+`app_container = true` runs sandboxed processes in a Windows AppContainer, which limits network and writes without administrator rights. Read this before you turn it on:
+
+- **Git and Git Bash do not work in it on Windows 10**, because the container cannot open the `NUL` device. `zeal health` shows whether your system can.
+- The terminal is refused, and so is `read_only`.
+- A container has no network of its own. Without a list it still uses Zeal's proxy, which then allows every public host and no private address.
+- It reads only what it was given: the workspace and other writable folders, and `app_container_read_roots` for toolchains and agent programs. A drive, your user folder, `%WINDIR%`, and Zeal's state directory are not accepted.
+- Zeal **changes the file permissions** of the granted folders and records each change. `zeal sandbox revoke` removes them again. The first preparation of a large folder can take a while.
+- The container's own app data folder is deleted after each run.
+- No external agent has been tested in a container yet.
 
 ## Orchestration, Background Queue & Cross-Agent Review
 

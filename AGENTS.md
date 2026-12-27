@@ -19,7 +19,7 @@ Respect strict one-way dependencies across the workspace:
 
 - `zeal-protocol` — Wire types (`ClientCommand`, `ServerEvent`, `Hello`, framing). Zero dependency on `zeal-core`, `zeal-daemon`, `rusqlite`, or UI crates.
 - `zeal-process` — Child processes: environment scrubbing, program lookup, process-tree cleanup. Depends on no other Zeal crate.
-- `zeal-sandbox` — Limits for process trees (job objects, Seatbelt, `bwrap`), isolated temp directories. Depends only on `zeal-protocol`.
+- `zeal-sandbox` — Limits for process trees (job objects, Seatbelt, `bwrap`), network rules, forward proxy, system call filter, AppContainer, isolated temp directories. Depends only on `zeal-protocol`.
 - `zeal-tools`, `zeal-agents` — depend only on `zeal-protocol`, `zeal-process`, and `zeal-sandbox`.
 - `zeal-mcp` — MCP client (`stdio` and HTTP), server lifecycle. Depends only on `zeal-protocol`, `zeal-process`, and `zeal-sandbox`.
 - `zeal-plugins` — Plugin manifests, built-in presets, and plugin mentions. Depends only on `zeal-mcp` and `zeal-protocol`.
