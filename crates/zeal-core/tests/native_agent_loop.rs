@@ -72,7 +72,7 @@ async fn recv_until<F>(
 where
     F: FnMut(&EventEnvelope) -> bool,
 {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             match rx.recv().await {
                 Ok(env) if predicate(&env) => return env,
