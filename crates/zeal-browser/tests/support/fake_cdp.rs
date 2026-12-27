@@ -70,6 +70,8 @@ struct Script {
     /// Redirect hops that follow a navigation to the key.
     redirects: HashMap<String, Vec<String>>,
     no_load_event: bool,
+    /// A closed page confirms the command, but is not gone yet.
+    slow_close: bool,
     silent: bool,
     /// Events sent right before the reply to the named command, once.
     before_reply: HashMap<String, Vec<Value>>,
@@ -207,6 +209,10 @@ impl FakeBrowser {
         self.script(|script| {
             script.redirects.insert(from.to_string(), to);
         });
+    }
+
+    pub fn slow_close(&self) {
+        self.script(|script| script.slow_close = true);
     }
 
     pub fn no_load_event(&self) {
@@ -381,7 +387,15 @@ impl FakeBrowser {
             }
             "Target.closeTarget" => {
                 let target = params["targetId"].as_str().unwrap_or_default();
-                state.targets.remove(target);
+                if let Some(target) = state.targets.remove(target)
+                    && !state.script.slow_close
+                {
+                    out.push(event(
+                        None,
+                        "Target.detachedFromTarget",
+                        json!({ "sessionId": target.session }),
+                    ));
+                }
             }
             "Target.getTargetInfo" => {
                 reply = Some(json!({ "targetInfo": { "title": "Fake title", "url": current } }));

@@ -244,6 +244,9 @@ struct Browser {
     /// Number of pages that are being closed. Guards every change of the gate.
     closing: Mutex<usize>,
     attached: Mutex<Attached>,
+    /// Cdp sessions of pages that are asked to close and are not gone yet.
+    leaving: Mutex<HashSet<String>>,
+    /// Signals changes of `attached` and `leaving`.
     attached_changed: watch::Sender<()>,
     last_used: Mutex<Instant>,
     seen_drops: AtomicU64,
@@ -294,6 +297,30 @@ impl Browser {
                     display_url(url.unwrap_or(&state.url))
                 })
             })
+    }
+
+    /// Closes the target of a page in `leaving` and waits until it is gone: the browser
+    /// confirms the command before that. Returns whether it is gone.
+    async fn close_page(&self, page: &Page) -> bool {
+        let mut changed = self.attached_changed.subscribe();
+        let params = json!({ "targetId": page.target });
+        if let Err(err) = self.client.call(None, "Target.closeTarget", params).await {
+            tracing::debug!(error = %err, "could not close a browser page");
+        }
+        let gone = timeout(STEP_WAIT, async {
+            while lock(&self.leaving).contains(&page.cdp_session) {
+                if changed.changed().await.is_err() || self.client.is_closed() {
+                    return false;
+                }
+            }
+            true
+        })
+        .await
+        .unwrap_or(false);
+        if !gone {
+            tracing::warn!("a browser page did not close; local pages stay closed");
+        }
+        gone
     }
 
     /// Lets the gate open again after a page is gone, once the service workers that it may
@@ -541,6 +568,7 @@ impl BrowserManager {
             pages: Mutex::new(HashMap::new()),
             closing: Mutex::new(0),
             attached: Mutex::new(Attached::default()),
+            leaving: Mutex::new(HashSet::new()),
             attached_changed: watch::Sender::new(()),
             last_used: Mutex::new(Instant::now()),
             seen_drops: AtomicU64::new(0),
@@ -1047,42 +1075,28 @@ impl BrowserManager {
         }
         // The gate stays closed until the page is gone.
         *lock(&browser.closing) += 1;
+        lock(&browser.leaving).insert(page.cdp_session.clone());
         lock(&browser.pages).remove(&page.cdp_session);
-        if let Err(err) = browser
-            .client
-            .call(
-                None,
-                "Target.closeTarget",
-                json!({ "targetId": page.target }),
-            )
-            .await
-        {
-            tracing::warn!(error = %err, "could not close a browser page");
+        if browser.close_page(&page).await {
+            browser.page_left().await;
         }
-        browser.page_left().await;
     }
 
     /// Removes a page that ended by itself. The gate stays closed until its service workers
     /// are stopped, and the browser ends with its last page.
     fn page_ended(&self, browser: &Arc<Browser>, page: &Arc<Page>, message: &str, crashed: bool) {
         *lock(&browser.closing) += 1;
+        if crashed {
+            lock(&browser.leaving).insert(page.cdp_session.clone());
+        }
         lock(&browser.pages).remove(&page.cdp_session);
         browser.update_gate();
         self.forget_page(page, message);
         let manager = self.weak.clone();
         let browser = Arc::clone(browser);
-        let target = page.target.clone();
+        let page = Arc::clone(page);
         tokio::spawn(async move {
-            if crashed {
-                let params = json!({ "targetId": target });
-                if let Err(err) = browser
-                    .client
-                    .call(None, "Target.closeTarget", params)
-                    .await
-                {
-                    tracing::debug!(error = %err, "could not close a crashed page");
-                }
-            }
+            let gone = !crashed || browser.close_page(&page).await;
             let Some(manager) = manager.upgrade() else {
                 return;
             };
@@ -1094,7 +1108,9 @@ impl BrowserManager {
             let Some(workspace) = home else { return };
             let _turn = workspace.lifecycle.lock().await;
             if !browser.pages().is_empty() {
-                browser.page_left().await;
+                if gone {
+                    browser.page_left().await;
+                }
                 return;
             }
             let running = {
@@ -1210,6 +1226,9 @@ impl BrowserManager {
         match event.method.as_str() {
             "Target.attachedToTarget" => return self.attached(browser, &params),
             "Target.detachedFromTarget" => {
+                if lock(&browser.leaving).remove(&text("sessionId")) {
+                    browser.attached_changed.send_replace(());
+                }
                 let page = lock(&browser.pages).get(&text("sessionId")).cloned();
                 if let Some(page) = page {
                     self.page_ended(browser, &page, "the page was closed", false);

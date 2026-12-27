@@ -1113,6 +1113,34 @@ async fn the_gate_stays_closed_until_the_workers_of_an_ended_public_page_are_sto
 }
 
 #[tokio::test]
+async fn the_gate_stays_closed_until_a_closed_page_is_gone() {
+    let f = Fixture::new();
+    local_server(&f).await;
+    f.open("s1", LOCAL).await;
+    f.open("s2", PUBLIC).await;
+    let browser = f.browser();
+    let probe = f.launcher.probe_port.lock().expect("probe").expect("port");
+    browser.slow_close();
+    let stopped = browser.count("ServiceWorker.stopAllWorkers");
+    let manager = f.manager.clone();
+    let closing = tokio::spawn(async move { manager.close("s2").await });
+    browser.wait_count("Target.closeTarget", 1).await;
+    // Whatever follows the reply to the command would show before the end of this.
+    for _ in 0..3 {
+        f.act(LOCAL, PageAction::Snapshot).await.expect("snapshot");
+    }
+    assert_eq!(browser.count("ServiceWorker.stopAllWorkers"), stopped);
+    assert!(!probe_gate(browser.spec.proxy_port, probe).await);
+
+    end_page(&browser, &browser.page_session(1), ENDS[0]);
+    timeout(WAIT, closing)
+        .await
+        .expect("timeout")
+        .expect("close");
+    assert!(probe_gate(browser.spec.proxy_port, probe).await);
+}
+
+#[tokio::test]
 async fn the_browser_ends_with_its_last_page_however_that_ends() {
     for event in ENDS {
         let f = Fixture::new();
