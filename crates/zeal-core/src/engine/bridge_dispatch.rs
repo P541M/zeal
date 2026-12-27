@@ -4,7 +4,8 @@ use super::{CommandOutcome, CoreEngine, EngineShared, blocking};
 use crate::CoreError;
 use crate::activity;
 use crate::bridge::{
-    AgentCapability, BridgeDispatcher, DEFAULT_MAX_DELEGATION_DEPTH, InternalMcpBridge,
+    AgentCapability, BridgeDispatcher, BridgeToolOutput, DEFAULT_MAX_DELEGATION_DEPTH,
+    InternalMcpBridge,
 };
 use crate::memory::NewMemory;
 use crate::orchestrator::{DelegationRequest, Orchestrator};
@@ -77,8 +78,9 @@ impl CoreBridgeDispatcher {
     }
 }
 
-impl BridgeDispatcher for CoreBridgeDispatcher {
-    fn call_tool<'a>(
+impl CoreBridgeDispatcher {
+    /// The JSON result of one bridge tool.
+    fn call_value<'a>(
         &'a self,
         cap: &'a AgentCapability,
         tool_name: &'a str,
@@ -321,7 +323,18 @@ impl BridgeDispatcher for CoreBridgeDispatcher {
             }
         })
     }
+}
 
+impl BridgeDispatcher for CoreBridgeDispatcher {
+    fn call_tool<'a>(
+        &'a self,
+        cap: &'a AgentCapability,
+        tool_name: &'a str,
+        args: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<BridgeToolOutput, String>> + Send + 'a>> {
+        let value = self.call_value(cap, tool_name, args);
+        Box::pin(async move { value.await.map(BridgeToolOutput::from) })
+    }
     fn extra_tools(&self, cap: &AgentCapability) -> Vec<Value> {
         self.shared
             .extensions
@@ -459,12 +472,7 @@ impl ExternalTools for SpawnAgentToolSet {
             if let Some(ref inner) = self.inner {
                 return inner.call(name, input, cancel);
             }
-            return Box::pin(async move {
-                ExternalToolOutput {
-                    content: "unknown tool".to_string(),
-                    is_error: true,
-                }
-            });
+            return Box::pin(async move { ExternalToolOutput::error("unknown tool".to_string()) });
         }
         if name == "message_agent" {
             return Box::pin(async move {
@@ -479,10 +487,9 @@ impl ExternalTools for SpawnAgentToolSet {
                     .unwrap_or("")
                     .trim();
                 if agent_id.is_empty() || message.is_empty() {
-                    return ExternalToolOutput {
-                        content: "agent_id and message are required".to_string(),
-                        is_error: true,
-                    };
+                    return ExternalToolOutput::error(
+                        "agent_id and message are required".to_string(),
+                    );
                 }
                 match self
                     .orchestrator
@@ -503,39 +510,30 @@ impl ExternalTools for SpawnAgentToolSet {
                             "branch": res.branch,
                             "diff_stat": res.diff_stat,
                         });
-                        ExternalToolOutput {
-                            content: serde_json::to_string_pretty(&payload)
+                        ExternalToolOutput::text(
+                            serde_json::to_string_pretty(&payload)
                                 .unwrap_or_else(|_| payload.to_string()),
-                            is_error: false,
-                        }
+                        )
                     }
-                    Err(err) => ExternalToolOutput {
-                        content: err.to_string(),
-                        is_error: true,
-                    },
+                    Err(err) => ExternalToolOutput::error(err.to_string()),
                 }
             });
         }
         Box::pin(async move {
             let Some(prompt) = input.get("prompt").and_then(Value::as_str) else {
-                return ExternalToolOutput {
-                    content: "missing required string argument 'prompt'".to_string(),
-                    is_error: true,
-                };
+                return ExternalToolOutput::error(
+                    "missing required string argument 'prompt'".to_string(),
+                );
             };
             let Some(backend_str) = input.get("backend").and_then(Value::as_str) else {
-                return ExternalToolOutput {
-                    content: "missing required string argument 'backend'".to_string(),
-                    is_error: true,
-                };
+                return ExternalToolOutput::error(
+                    "missing required string argument 'backend'".to_string(),
+                );
             };
             let backend = match parse_backend(backend_str) {
                 Ok(b) => b,
                 Err(err) => {
-                    return ExternalToolOutput {
-                        content: err,
-                        is_error: true,
-                    };
+                    return ExternalToolOutput::error(err);
                 }
             };
             let read_only = input
@@ -570,16 +568,12 @@ impl ExternalTools for SpawnAgentToolSet {
                         "branch": res.branch,
                         "diff_stat": res.diff_stat,
                     });
-                    ExternalToolOutput {
-                        content: serde_json::to_string_pretty(&payload)
+                    ExternalToolOutput::text(
+                        serde_json::to_string_pretty(&payload)
                             .unwrap_or_else(|_| payload.to_string()),
-                        is_error: false,
-                    }
+                    )
                 }
-                Err(err) => ExternalToolOutput {
-                    content: err.to_string(),
-                    is_error: true,
-                },
+                Err(err) => ExternalToolOutput::error(err.to_string()),
             }
         })
     }

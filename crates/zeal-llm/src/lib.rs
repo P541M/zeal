@@ -87,6 +87,11 @@ pub enum ContentBlock {
         content: String,
         is_error: bool,
     },
+    /// Picture from a tool. It follows all tool results of its message.
+    Image {
+        media_type: String,
+        data_base64: String,
+    },
 }
 
 /// Single conversation message sent to an [`LlmProvider`].

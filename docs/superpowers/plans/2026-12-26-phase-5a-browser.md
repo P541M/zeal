@@ -358,14 +358,14 @@ pub struct BridgeToolOutput { pub value: Value, pub image: Option<ToolImage> }  
 // BridgeDispatcher::call_tool -> Result<BridgeToolOutput, String>
 ```
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
   - One per provider: `an_image_follows_the_tool_results` with the exact request JSON of §3.6.
   - `context::an_image_costs_1600_tokens_and_is_dropped_first`: replaced by `[screenshot removed]`, tool results stay.
   - `native_agent_loop::images_come_after_all_tool_results_of_the_message`: two tools, one with image.
   - `native_agent_loop::images_are_not_stored`: the base64 text is not in any stored event.
   - `internal_mcp_bridge::an_image_is_returned_as_mcp_image_content`: `{"type":"image","mimeType":"image/jpeg","data":…}` after the text part.
-- [ ] **Step 2:** Targeted tests → do not compile. **Step 3:** Implement.
-- [ ] **Step 4:** Checks. **Step 5:** `git commit -m "feat(core): carry images from tools to models and the bridge"`
+- [x] **Step 2:** Targeted tests → do not compile. **Step 3:** Implement.
+- [x] **Step 4:** Checks. **Step 5:** `git commit -m "feat(core): carry images from tools to models and the bridge"`
 
 ### Task 7: Permissions, tools and engine
 

@@ -725,3 +725,133 @@ async fn missing_output_gives_no_cost() {
         assert_eq!(usage.cost_micros, None);
     }
 }
+
+/// A tool step of two calls, their results, and the image of the first one.
+fn image_request(model: &str) -> LlmRequest {
+    let call = |id: &str, name: &str| ContentBlock::ToolUse {
+        id: id.to_string(),
+        name: name.to_string(),
+        input: serde_json::json!({}),
+    };
+    let result = |id: &str, content: &str| ContentBlock::ToolResult {
+        tool_use_id: id.to_string(),
+        content: content.to_string(),
+        is_error: false,
+    };
+    let mut request = sample_request(model, false);
+    request.messages = vec![
+        LlmMessage {
+            role: MessageRole::Assistant,
+            content: vec![call("t1", "shot"), call("t2", "read")],
+        },
+        LlmMessage {
+            role: MessageRole::User,
+            content: vec![
+                result("t1", "taken"),
+                result("t2", "text"),
+                ContentBlock::Image {
+                    media_type: "image/jpeg".to_string(),
+                    data_base64: "QUJD".to_string(),
+                },
+            ],
+        },
+    ];
+    request
+}
+
+/// The JSON body that `provider` sends for `request`. The server refuses it.
+async fn sent_body(
+    provider: impl FnOnce(String) -> Box<dyn LlmProvider>,
+    request: LlmRequest,
+) -> serde_json::Value {
+    let (base_url, captured, handle) = spawn_mock_server(MockResponse {
+        status: "400 Bad Request".to_string(),
+        headers: Vec::new(),
+        body: String::new(),
+    })
+    .await;
+    let (tx, _rx) = mpsc::channel(32);
+    let sent = tokio::time::timeout(
+        Duration::from_secs(30),
+        provider(base_url).stream(request, tx, CancellationToken::new()),
+    )
+    .await
+    .expect("provider timeout");
+    assert!(sent.is_err(), "the server refuses every request");
+    tokio::time::timeout(Duration::from_secs(30), handle)
+        .await
+        .expect("server timeout")
+        .expect("server join");
+    let (_, _, body) = captured.lock().expect("lock").take().expect("request");
+    serde_json::from_str(&body).expect("json body")
+}
+
+#[tokio::test]
+async fn anthropic_an_image_follows_the_tool_results() {
+    let body = sent_body(
+        |url| {
+            Box::new(AnthropicProvider::new(
+                SecretString::new("k".into()),
+                Some(url),
+            ))
+        },
+        image_request("claude-sonnet-4-20250514"),
+    )
+    .await;
+    assert_eq!(
+        body["messages"][1],
+        serde_json::json!({ "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": "t1", "content": "taken", "is_error": false },
+            { "type": "tool_result", "tool_use_id": "t2", "content": "text", "is_error": false },
+            { "type": "image", "source":
+                { "type": "base64", "media_type": "image/jpeg", "data": "QUJD" } }
+        ] })
+    );
+}
+
+#[tokio::test]
+async fn openai_an_image_follows_the_tool_results() {
+    let body = sent_body(
+        |url| {
+            Box::new(OpenAiProvider::new(
+                SecretString::new("k".into()),
+                Some(url),
+            ))
+        },
+        image_request("gpt-5"),
+    )
+    .await;
+    let messages = body["messages"].as_array().expect("messages");
+    assert_eq!(
+        serde_json::Value::Array(messages[2..].to_vec()),
+        serde_json::json!([
+            { "role": "tool", "tool_call_id": "t1", "content": "taken" },
+            { "role": "tool", "tool_call_id": "t2", "content": "text" },
+            { "role": "user", "content": [
+                { "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,QUJD" } }
+            ] }
+        ])
+    );
+}
+
+#[tokio::test]
+async fn gemini_an_image_follows_the_tool_results() {
+    let body = sent_body(
+        |url| {
+            Box::new(GeminiProvider::new(
+                SecretString::new("k".into()),
+                Some(url),
+            ))
+        },
+        image_request("gemini-2.5-pro"),
+    )
+    .await;
+    assert_eq!(
+        body["contents"][1],
+        serde_json::json!({ "role": "user", "parts": [
+            { "functionResponse": { "name": "shot", "response": { "result": "taken" } } },
+            { "functionResponse": { "name": "read", "response": { "result": "text" } } },
+            { "inlineData": { "mimeType": "image/jpeg", "data": "QUJD" } }
+        ] })
+    );
+}

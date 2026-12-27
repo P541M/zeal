@@ -211,6 +211,7 @@ fn build_request_body(req: &LlmRequest) -> Value {
         match msg.role {
             MessageRole::User => {
                 let mut text_parts = Vec::new();
+                let mut images = Vec::new();
                 for block in &msg.content {
                     match block {
                         ContentBlock::Text { text } => text_parts.push(text.clone()),
@@ -225,10 +226,27 @@ fn build_request_body(req: &LlmRequest) -> Value {
                                 "content": content,
                             }));
                         }
+                        ContentBlock::Image {
+                            media_type,
+                            data_base64,
+                        } => images.push(json!({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": format!("data:{media_type};base64,{data_base64}"),
+                            },
+                        })),
                         ContentBlock::Thinking { .. } | ContentBlock::ToolUse { .. } => {}
                     }
                 }
-                if !text_parts.is_empty() {
+                if !images.is_empty() {
+                    // With pictures the content is a list of parts.
+                    let mut parts: Vec<Value> = Vec::new();
+                    if !text_parts.is_empty() {
+                        parts.push(json!({ "type": "text", "text": text_parts.join("\n") }));
+                    }
+                    parts.append(&mut images);
+                    messages.push(json!({ "role": "user", "content": parts }));
+                } else if !text_parts.is_empty() {
                     messages.push(json!({
                         "role": "user",
                         "content": text_parts.join("\n"),
@@ -251,7 +269,9 @@ fn build_request_body(req: &LlmRequest) -> Value {
                                 }
                             }));
                         }
-                        ContentBlock::Thinking { .. } | ContentBlock::ToolResult { .. } => {}
+                        ContentBlock::Thinking { .. }
+                        | ContentBlock::ToolResult { .. }
+                        | ContentBlock::Image { .. } => {}
                     }
                 }
                 let mut obj = json!({ "role": "assistant" });

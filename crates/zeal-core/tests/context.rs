@@ -1403,3 +1403,46 @@ fn the_note_names_every_dropped_block_over_several_calls() {
     );
     assert_eq!(text.matches("omitted").count(), 1, "{text}");
 }
+
+#[test]
+fn an_image_costs_1600_tokens_and_is_dropped_first() {
+    let image = ContentBlock::Image {
+        media_type: "image/jpeg".to_string(),
+        data_base64: "A".repeat(90_000),
+    };
+    assert_eq!(
+        estimate_messages(&[LlmMessage {
+            role: MessageRole::User,
+            content: vec![image.clone()],
+        }]),
+        1_600
+    );
+
+    let mut messages = vec![prompt_message(&["go".to_string()])];
+    for id in ["c1", "c2", "c3"] {
+        messages.extend(shell_step(id, "y".repeat(3_000)));
+    }
+    messages[6].content.push(image);
+    let results_before: Vec<ContentBlock> = [2, 4, 6]
+        .iter()
+        .map(|&idx: &usize| messages[idx].content[0].clone())
+        .collect();
+    let mut conversation = Conversation::new(messages, 0);
+    let budget = Budget {
+        usable: 10_000,
+        threshold: 4_000,
+    };
+    fit(&mut conversation, 0, None, budget).expect("fits");
+
+    assert_eq!(
+        conversation.messages[6].content[1],
+        ContentBlock::Text {
+            text: "[screenshot removed]".to_string()
+        }
+    );
+    let results_after: Vec<ContentBlock> = [2, 4, 6]
+        .iter()
+        .map(|&idx: &usize| conversation.messages[idx].content[0].clone())
+        .collect();
+    assert_eq!(results_after, results_before, "tool results stay");
+}
