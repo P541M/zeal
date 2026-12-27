@@ -1314,6 +1314,38 @@ async fn a_script_runs_only_in_the_document_that_was_checked() {
     assert_eq!(browser.evaluated(), [PUBLIC]);
 }
 
+fn says_how_to_open_local_pages(event: &PageEvent) -> bool {
+    matches!(event, PageEvent::Status { session_id, message: Some(message), .. }
+        if session_id == "s1" && message.contains("close the browser"))
+}
+
+async fn local_pages_are_explained(f: &mut Fixture) {
+    f.event(says_how_to_open_local_pages).await;
+    let ws = f.ws();
+    let err = f.open_in("s1", &ws, LOCAL).await.expect_err("closed");
+    assert!(err.to_string().contains("close the browser"), "{err}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_page_that_does_not_close_is_reported_with_what_helps() {
+    let mut f = Fixture::new();
+    f.open("s1", LOCAL).await;
+    f.open("s2", PUBLIC).await;
+    f.browser().slow_close();
+    timeout(WAIT, f.manager.close("s2")).await.expect("close");
+    local_pages_are_explained(&mut f).await;
+}
+
+#[tokio::test]
+async fn workers_that_cannot_be_stopped_are_reported_with_what_helps() {
+    let mut f = Fixture::new();
+    f.open("s1", LOCAL).await;
+    f.open("s2", PUBLIC).await;
+    f.browser().fail("ServiceWorker.stopAllWorkers");
+    timeout(WAIT, f.manager.close("s2")).await.expect("close");
+    local_pages_are_explained(&mut f).await;
+}
+
 #[test]
 fn urls_inside_a_log_message_lose_their_query() {
     let mut log = zeal_browser::logs::PageLog::new();

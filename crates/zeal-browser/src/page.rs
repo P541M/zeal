@@ -136,6 +136,8 @@ pub(crate) struct PageState {
     pub pending_request: Option<String>,
     /// Clean-ups that must finish before the page counts as not public.
     pub sealing: u32,
+    /// Such a clean-up failed, so the page stays counted as public.
+    pub unsealed: bool,
     /// Unique id and origin of the script context of the latest document.
     pub context: Option<(String, String)>,
     pub title: String,
@@ -179,6 +181,8 @@ pub(crate) struct Page {
     /// Frames to acknowledge.
     pub acks: mpsc::UnboundedSender<Value>,
     pub frames: AtomicU64,
+    /// Shared with the browser: it could not clean up, and the local gate stays closed.
+    pub stuck: Arc<AtomicBool>,
 }
 
 impl Page {
