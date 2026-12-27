@@ -448,7 +448,7 @@ fn run_sandbox_revoke(paths: &ZealPaths) -> Result<()> {
             Ok(()) => println!("Removed the permission on {path}"),
             Err(err) => {
                 failed += 1;
-                println!("Kept {path}: {}", escape_untrusted(&err));
+                println!("{path}: {}", escape_untrusted(&err));
             }
         }
     }
@@ -1799,6 +1799,9 @@ async fn run_usage(
     }
 }
 
+/// Longest wait for blocking work after the command has finished.
+const SHUTDOWN_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn main() -> Result<()> {
     if let Some(code) = hidden::dispatch(&std::env::args_os().collect::<Vec<_>>()) {
         std::process::exit(code);
@@ -1854,14 +1857,18 @@ fn main() -> Result<()> {
         .enable_all()
         .build()
         .context("failed to initialize tokio runtime")?;
-    rt.block_on(async move {
+    let result = rt.block_on(async move {
         let local = LocalEngine::new();
         let result = run_command(cli, paths, config, &local).await;
         if let Some(engine) = local.get() {
             engine.shutdown().await;
         }
         result
-    })
+    });
+    // Dropping the runtime would wait for blocking work without a limit, such as a call to
+    // the network that hangs.
+    rt.shutdown_timeout(SHUTDOWN_LIMIT);
+    result
 }
 
 /// Ends the process with `code` if it is not success.

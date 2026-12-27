@@ -18,6 +18,8 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Time from the start of the daemon to its first check.
 const FIRST_DELAY: Duration = Duration::from_secs(60);
 const INTERVAL: Duration = Duration::from_secs(24 * 3600);
+/// Time to the next check after one that failed.
+const RETRY_INTERVAL: Duration = Duration::from_secs(3600);
 /// How often the setting is read again, so that a change needs no restart.
 const SETTING_INTERVAL: Duration = Duration::from_secs(60);
 /// Longest time one check may take, however slowly the server answers.
@@ -157,23 +159,29 @@ impl Updates {
         }
     }
 
-    /// Checks and stores the result.
-    async fn check(&self) -> ServerEvent {
+    /// Checks and stores the result. Returns it with the time to the next check. A failure is
+    /// not stored: it says nothing about releases, and would hide a newer version that is
+    /// already known.
+    async fn check(&self) -> (ServerEvent, Duration) {
         let outcome = tokio::time::timeout(CHECK_TIMEOUT, self.checker.check())
             .await
             .unwrap_or_else(|_| {
                 UpdateOutcome::Unavailable("The update check timed out.".to_string())
             });
+        let failed = matches!(outcome, UpdateOutcome::Unavailable(_));
         let result = stored(outcome);
+        if failed {
+            return (result.event(), RETRY_INTERVAL);
+        }
         self.save(&result);
-        result.event()
+        (result.event(), INTERVAL)
     }
 
     /// Checks on request. `None` while a check is already running, whose result every
     /// client gets.
     pub(crate) async fn check_on_request(&self) -> Option<ServerEvent> {
         let _running = self.running.try_lock().ok()?;
-        Some(self.check().await)
+        Some(self.check().await.0)
     }
 
     fn save(&self, result: &Stored) {
@@ -227,7 +235,7 @@ impl Updates {
                     Some((event, age)) => (event, INTERVAL.saturating_sub(age)),
                     None => {
                         let _running = self.running.lock().await;
-                        (self.check().await, INTERVAL)
+                        self.check().await
                     }
                 };
                 publish(tx, event);
@@ -362,6 +370,42 @@ mod tests {
         assert_eq!(next_status(&mut events).await, told);
         assert!(calls.try_recv().is_err(), "the stored result was enough");
         task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_check_is_repeated_after_an_hour() {
+        let dir = TempDir::new().expect("tempdir");
+        let failed = UpdateOutcome::Unavailable("offline".to_string());
+        let (engine, mut calls) = engine(&dir, UpdateChannel::Stable, failed);
+        let start = Instant::now();
+        let task = tokio::spawn(async move { engine.run_update_checks().await });
+        for expected in [60, 60 + 3600, 60 + 2 * 3600] {
+            let at = timeout(LONG, calls.recv())
+                .await
+                .expect("in time")
+                .expect("call");
+            assert_eq!(at - start, Duration::from_secs(expected));
+        }
+        task.abort();
+        // It says nothing about releases, so the next start checks again.
+        assert!(!dir.path().join(STATE_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_does_not_hide_a_known_newer_version() {
+        let dir = TempDir::new().expect("tempdir");
+        write_stored(&dir, &stored(UpdateOutcome::Available("9.9.9".to_string())));
+        let checker = Arc::new(Counting {
+            calls: mpsc::unbounded_channel().0,
+            outcome: UpdateOutcome::Unavailable("offline".to_string()),
+        });
+        let updates = Updates::new(checker, dir.path());
+        assert!(matches!(
+            updates.check_on_request().await,
+            Some(ServerEvent::UpdateStatus { latest_version: None, message, .. })
+                if message == "offline"
+        ));
+        assert!(updates.newer().is_some());
     }
 
     #[tokio::test]

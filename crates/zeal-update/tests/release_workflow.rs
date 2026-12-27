@@ -147,3 +147,21 @@ fn the_installer_needs_no_administrator() {
     assert_eq!(setting("DefaultDirName"), r"{localappdata}\Programs\Zeal");
     assert!(script.contains("daemon stop"));
 }
+
+/// `exit 1` in a called script does not stop the caller, which would go on with old files.
+#[test]
+fn a_failed_packaging_step_stops_the_workflow() {
+    let text = workflow();
+    let lines: Vec<&str> = code_lines(&text).map(str::trim).collect();
+    let calls: Vec<usize> = (0..lines.len())
+        .filter(|at| lines[*at].starts_with("./packaging/windows/build.ps1"))
+        .collect();
+    assert_eq!(calls.len(), 2);
+    for at in calls {
+        assert!(
+            lines[at + 1].starts_with("if ($LASTEXITCODE -ne 0) { throw"),
+            "{}",
+            lines[at]
+        );
+    }
+}

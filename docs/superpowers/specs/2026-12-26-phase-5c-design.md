@@ -69,7 +69,7 @@ A `zeal-update.lock` file (created new, removed at the end, taken over after 1 h
 `ShutdownDaemon` (privileged) is answered in `zeal-daemon`, since an in-process engine has no daemon: there it is rejected. Order: refuse new commands → `DaemonStopping` to all clients → `CoreEngine::shutdown()` (terminals, browsers, MCP servers, sandbox proxies, children) → end. `run_daemon` calls `shutdown()` on Ctrl+C too, which it does not do today. CLI: `zeal daemon stop [--force]`.
 
 ### 3.4 Check for updates
-`[updates] channel = "off" | "stable"`, default **`off`**: no request unless asked. With `stable`, the daemon checks 60 s after the start and then every 24 hours, and sends `UpdateStatus`. `CheckForUpdate` (privileged) does it on request. Clients show "Zeal <v> is available. Run `zeal update`." The last result is `<state_dir>/update.json`, so that restarts do not cause more requests.
+`[updates] channel = "off" | "stable"`, default **`off`**: no request unless asked. With `stable`, the daemon checks 60 s after the start and then every 24 hours, and sends `UpdateStatus`. `CheckForUpdate` (privileged) does it on request. Clients show "Zeal <v> is available. Run `zeal update`." The last result is `<state_dir>/update.json`, so that restarts do not cause more requests. A failed check is not stored and is repeated after an hour.
 
 ### 3.5 Release workflow
 `.github/workflows/release.yml`, triggers **only** `push: tags: ['v*']` and `workflow_dispatch`.

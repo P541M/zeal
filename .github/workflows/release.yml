@@ -166,8 +166,10 @@ jobs:
             $files = 'target/release-files'
             Invoke-Signing "$files/zeal-$env:VERSION-x86_64-pc-windows-msvc.exe"
             ./packaging/windows/build.ps1 -Version $env:VERSION -PackageOnly
+            if ($LASTEXITCODE -ne 0) { throw 'build.ps1 failed' }
             Invoke-Signing "$files/zeal-$env:VERSION-setup.exe"
             ./packaging/windows/build.ps1 -Version $env:VERSION -SumsOnly
+            if ($LASTEXITCODE -ne 0) { throw 'build.ps1 failed' }
           } finally {
             Remove-Item $pfx -Force
             if ($certificate) { Remove-Item "Cert:\CurrentUser\My\$($certificate.Thumbprint)" }
