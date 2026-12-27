@@ -28,6 +28,7 @@ impl InProcessClient {
     pub async fn connect(engine: Arc<CoreEngine>) -> Result<Self, CoreError> {
         let broadcast_rx = engine.subscribe_broadcast();
         let terminal_rx = engine.subscribe_terminal_events();
+        let browser_rx = engine.subscribe_browser_events();
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
 
@@ -35,6 +36,7 @@ impl InProcessClient {
             engine,
             broadcast_rx,
             terminal_rx,
+            browser_rx,
             cmd_rx,
             event_tx,
         ));
@@ -72,6 +74,7 @@ async fn run_transport_loop(
     engine: Arc<CoreEngine>,
     mut broadcast_rx: broadcast::Receiver<EventEnvelope>,
     mut terminal_rx: broadcast::Receiver<EventEnvelope>,
+    mut browser_rx: broadcast::Receiver<EventEnvelope>,
     mut cmd_rx: mpsc::Receiver<ClientCommand>,
     event_tx: mpsc::Sender<EventEnvelope>,
 ) {
@@ -81,6 +84,7 @@ async fn run_transport_loop(
     // `SessionCreated` forwarded from `CreateSession` prior to `SubscribeSession`).
     let mut delivered_seq: HashMap<String, u64> = HashMap::new();
     let mut terminals = TerminalFollower::default();
+    let mut watcher = engine.browser_watcher();
 
     loop {
         tokio::select! {
@@ -151,6 +155,9 @@ async fn run_transport_loop(
                     }
 
                     other_cmd => {
+                        if !watcher.forward(&other_cmd) {
+                            continue;
+                        }
                         let is_create_session =
                             matches!(other_cmd, ClientCommand::CreateSession { .. });
 
@@ -307,6 +314,29 @@ async fn run_transport_loop(
                         for env in engine.catch_up_terminals(&terminals) {
                             terminals.note(&env.event);
                             if event_tx.send(env).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {}
+                }
+            }
+
+            browser_res = browser_rx.recv() => {
+                match browser_res {
+                    Ok(envelope) => {
+                        if subscriptions.contains_key(&envelope.session_id)
+                            && event_tx.send(envelope).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Lost frames are replaced by newer ones; a lost status is not.
+                        for session_id in subscriptions.keys() {
+                            if let Some(envelope) = engine.browser_status(session_id)
+                                && event_tx.send(envelope).await.is_err()
+                            {
                                 return;
                             }
                         }

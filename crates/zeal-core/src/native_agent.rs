@@ -1092,7 +1092,8 @@ async fn execute_single_tool(
         _ => input,
     };
 
-    let input_summary = summarize_input(&effective_input);
+    let input_summary = browser_summary(&tool_name, &effective_input)
+        .unwrap_or_else(|| summarize_input(&effective_input));
     let mut call_tainted = {
         let (name, input, root) = (
             tool_name.clone(),
@@ -1500,6 +1501,34 @@ pub(crate) fn is_read_only_tool(name: &str) -> bool {
             | "ast_outline"
             | "search_memory"
     )
+}
+
+/// What is stored of a browser call: never typed text, an expression or a query.
+fn browser_summary(tool_name: &str, input: &Value) -> Option<String> {
+    if !crate::permissions::BROWSER_TOOLS.contains(&tool_name) {
+        return None;
+    }
+    let characters = |key: &str| {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|text| format!("{} characters", text.chars().count()))
+    };
+    let summary = match tool_name {
+        "browser_open" => input
+            .get("url")
+            .and_then(Value::as_str)
+            .map(zeal_browser::url_policy::display_url),
+        "browser_click" => input.get("ref").map(|value| {
+            value
+                .as_u64()
+                .map_or_else(String::new, |value| format!("ref={value}"))
+        }),
+        "browser_type" => characters("text"),
+        "browser_eval_js" => characters("expression"),
+        _ => None,
+    };
+    Some(summary.unwrap_or_default())
 }
 
 fn summarize_input(input: &Value) -> String {

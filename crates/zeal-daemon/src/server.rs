@@ -311,6 +311,9 @@ async fn handle_connection(
     // subscribe-before-replay deduplication has zero gap.
     let mut broadcast_rx = engine.subscribe_broadcast();
     let mut terminal_rx = engine.subscribe_terminal_events();
+    let mut browser_rx = engine.subscribe_browser_events();
+    // Dropped with the connection, which ends what it watches.
+    let mut watcher = engine.browser_watcher();
 
     // Dedicated cancel-safe reader task so `tokio::select!` never drops
     // `read_frame` mid-frame.
@@ -451,6 +454,9 @@ async fn handle_connection(
                     }
 
                     other_cmd => {
+                        if allow_privileged && !watcher.forward(&other_cmd) {
+                            continue;
+                        }
                         let is_create_session =
                             matches!(other_cmd, ClientCommand::CreateSession { .. });
 
@@ -633,6 +639,29 @@ async fn handle_connection(
                         for env in engine.catch_up_terminals(&terminals) {
                             terminals.note(&env.event);
                             if write_frame(&mut writer, &env).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {}
+                }
+            }
+
+            browser_res = browser_rx.recv(), if allow_privileged => {
+                match browser_res {
+                    Ok(envelope) => {
+                        if subscriptions.contains_key(&envelope.session_id)
+                            && write_frame(&mut writer, &envelope).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Lost frames are replaced by newer ones; a lost status is not.
+                        for session_id in subscriptions.keys() {
+                            if let Some(envelope) = engine.browser_status(session_id)
+                                && write_frame(&mut writer, &envelope).await.is_err()
+                            {
                                 return;
                             }
                         }

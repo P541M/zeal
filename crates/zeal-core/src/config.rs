@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 use zeal_mcp::{McpServerConfig, Origin, ValueRef};
 use zeal_protocol::{AutonomyMode, BackendKind, SandboxMode};
+use zeal_sandbox::net_policy::HostPattern;
 
 /// Default daemon idle shutdown timeout in seconds (5 minutes).
 pub const DEFAULT_IDLE_SHUTDOWN_SECS: u64 = 300;
@@ -594,6 +595,28 @@ impl Default for BrowserSettings {
     }
 }
 
+impl BrowserSettings {
+    /// The entries of `allowed_origins` and `blocked_origins`.
+    pub(crate) fn patterns(&self) -> Result<(Vec<HostPattern>, Vec<HostPattern>), String> {
+        let parse = |name: &str, entries: &[String]| {
+            entries
+                .iter()
+                .enumerate()
+                // The message names no value: an entry can hold a token.
+                .map(|(index, entry)| {
+                    entry.parse::<HostPattern>().map_err(|_| {
+                        format!("{name}: entry {} is not a host or host:port", index + 1)
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        Ok((
+            parse("allowed_origins", &self.allowed_origins)?,
+            parse("blocked_origins", &self.blocked_origins)?,
+        ))
+    }
+}
+
 /// Release channel for signed update checks (`[updates] channel`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -681,6 +704,7 @@ impl ZealConfig {
         for (name, server) in &self.mcp.servers {
             zeal_mcp::config::validate(name, server, Origin::Global)?;
         }
+        self.browser.patterns().map_err(section("browser"))?;
         self.appearance.validate().map_err(section("appearance"))?;
         self.keybindings.validate().map_err(section("keybindings"))
     }

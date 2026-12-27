@@ -1,10 +1,13 @@
 mod bridge_dispatch;
+mod browser;
 mod review_dispatch;
 mod settings;
 mod side;
 mod turn_context;
 
 use self::bridge_dispatch::{SpawnAgentToolSet, root_capability_for_turn};
+pub use self::browser::BrowserWatcher;
+use self::browser::{BrowserService, BrowserToolSet};
 use self::settings::SettingsSource;
 use self::side::{SideChats, SideTasks};
 use self::turn_context::{MentionPlace, MentionUse, prompt_with_blocks, without_mentions};
@@ -59,6 +62,8 @@ use zeal_agents::{
     ClaudeCodeConfig, CodexBackend, CodexConfig, EchoBackend, PermissionCallback,
     ToolResultCallback, builtin_acp_presets,
 };
+use zeal_browser::host::ProcessCallbacks;
+use zeal_browser::manager::{Launcher, ProcessLauncher};
 use zeal_llm::{SecretStore, parse_provider_and_model};
 use zeal_mcp::{Limits, ManagerHooks};
 use zeal_protocol::{
@@ -263,7 +268,17 @@ struct EngineShared {
     capabilities: Arc<CapabilityRegistry>,
     orchestrator: Arc<Orchestrator>,
     bridge_url: Arc<tokio::sync::OnceCell<String>>,
+    browser: Option<Arc<BrowserService>>,
+    /// Running turns of external agents by the agent id of their bridge token.
+    browser_turns: BrowserTurns,
+    live_questions: LiveQuestions,
 }
+
+/// See `EngineShared::browser_turns`.
+type BrowserTurns = Arc<std::sync::Mutex<HashMap<String, Arc<TurnScope>>>>;
+
+/// Full detail of open questions that must not be stored, by request id.
+type LiveQuestions = Arc<std::sync::Mutex<HashMap<String, String>>>;
 
 impl EngineShared {
     /// The same handles with the current settings, which the turn keeps to its end.
@@ -272,6 +287,61 @@ impl EngineShared {
             config: self.live_config.current(),
             ..self.clone()
         }
+    }
+
+    /// The PID hooks that are installed now.
+    fn pid_hooks(&self) -> (PidCallback, PidCallback) {
+        (
+            forward_pid(&self.child_pid_hook),
+            forward_pid(&self.child_pid_exit_hook),
+        )
+    }
+
+    /// Stores and sends a `PermissionRequested`. With `stored_detail`, `detail` reaches the
+    /// clients of this run of the engine but is never written.
+    async fn ask_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        tool_name: &str,
+        summary: String,
+        detail: String,
+        stored_detail: Option<String>,
+    ) {
+        let detail = redact_secrets(&detail);
+        let event = |detail: String| ServerEvent::PermissionRequested {
+            request_id: request_id.to_string(),
+            session_id: session_id.to_string(),
+            tool_name: tool_name.to_string(),
+            summary: summary.clone(),
+            detail,
+        };
+        let Some(stored) = stored_detail else {
+            self.emit(session_id, event(detail)).await;
+            return;
+        };
+        // Known before the row exists, so that a replay never shows less than a live client.
+        self.live_questions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(request_id.to_string(), detail.clone());
+        let _guard = self.write_lock.lock().await;
+        let store = Arc::clone(&self.store);
+        let (sid, row) = (session_id.to_string(), event(stored));
+        match blocking(move || store.append_event(&sid, None, &row)).await {
+            Ok(mut envelope) => {
+                envelope.event = event(detail);
+                let _ = self.tx.send(envelope);
+            }
+            Err(err) => warn!(session_id, error = %err, "failed to persist event"),
+        }
+    }
+
+    fn forget_question(&self, request_id: &str) {
+        self.live_questions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(request_id);
     }
 
     /// The checkpoint service, if checkpoints are on.
@@ -975,6 +1045,17 @@ struct QueuedTurn {
 
 type PidCallback = Arc<dyn Fn(u32) + Send + Sync>;
 
+/// Calls the hook that is installed in `slot` at the time of the call.
+fn forward_pid(slot: &Arc<std::sync::Mutex<Option<ChildPidCallback>>>) -> PidCallback {
+    let slot = Arc::clone(slot);
+    Arc::new(move |pid| {
+        let hook = slot.lock().ok().and_then(|slot| slot.clone());
+        if let Some(hook) = hook {
+            hook(pid);
+        }
+    })
+}
+
 enum QueuedWork {
     Turn(QueuedTurn),
     Compact {
@@ -1141,6 +1222,11 @@ pub struct CoreEngine {
     /// Cancels every turn, and keeps new ones from starting, when the engine ends.
     turns_stop: CancellationToken,
     updates: Option<Arc<Updates>>,
+    browser: Option<Arc<BrowserService>>,
+    /// Live page events. Bounded and never stored.
+    browser_tx: broadcast::Sender<EventEnvelope>,
+    browser_turns: BrowserTurns,
+    live_questions: LiveQuestions,
 }
 
 impl CoreEngine {
@@ -1277,7 +1363,49 @@ impl CoreEngine {
             terminals,
             turns_stop: CancellationToken::new(),
             updates: None,
+            browser: None,
+            browser_tx: broadcast::channel(browser::EVENT_CAPACITY).0,
+            browser_turns: BrowserTurns::default(),
+            live_questions: LiveQuestions::default(),
         }
+    }
+
+    /// Enables the managed browser while `[browser]` has it enabled. `host_exe` is the
+    /// program that starts it, the `zeal` binary itself.
+    #[must_use]
+    pub fn with_browser(self, host_exe: PathBuf) -> Self {
+        let (on_spawn, on_exit) = self.process_callbacks();
+        self.with_browser_launcher(Arc::new(ProcessLauncher {
+            host_exe,
+            callbacks: ProcessCallbacks { on_spawn, on_exit },
+        }))
+    }
+
+    /// Like [`Self::with_browser`], with another way to start browsers.
+    #[must_use]
+    pub fn with_browser_launcher(mut self, launcher: Arc<dyn Launcher>) -> Self {
+        self.browser = Some(Arc::new(BrowserService::new(
+            self.state_dir.clone(),
+            self.config.clone(),
+            launcher,
+            self.browser_tx.clone(),
+        )));
+        self
+    }
+
+    /// Live browser events: status, frames and console entries. They are never stored.
+    #[must_use]
+    pub fn subscribe_browser_events(&self) -> broadcast::Receiver<EventEnvelope> {
+        if let Some(browser) = &self.browser {
+            browser.start();
+        }
+        self.browser_tx.subscribe()
+    }
+
+    /// The latest browser status of `session_id`, for a client that missed events.
+    #[must_use]
+    pub fn browser_status(&self, session_id: &str) -> Option<EventEnvelope> {
+        self.browser.as_ref()?.latest_status(session_id)
     }
 
     /// Enables `CheckForUpdate` and the daily check. The `zeal` binary always calls this.
@@ -1396,18 +1524,9 @@ impl CoreEngine {
     /// Callbacks for long-lived child processes. They use the hooks installed at the time
     /// of the call.
     fn process_callbacks(&self) -> (PidCallback, PidCallback) {
-        let forward = |slot: &Arc<std::sync::Mutex<Option<ChildPidCallback>>>| -> PidCallback {
-            let slot = Arc::clone(slot);
-            Arc::new(move |pid| {
-                let hook = slot.lock().ok().and_then(|slot| slot.clone());
-                if let Some(hook) = hook {
-                    hook(pid);
-                }
-            })
-        };
         (
-            forward(&self.child_pid_hook),
-            forward(&self.child_pid_exit_hook),
+            forward_pid(&self.child_pid_hook),
+            forward_pid(&self.child_pid_exit_hook),
         )
     }
 
@@ -1445,6 +1564,9 @@ impl CoreEngine {
         let terminals = Arc::clone(&self.terminals);
         let closing = tokio::task::spawn_blocking(move || terminals.close_all());
         self.orchestrator.cancel_all();
+        if let Some(browser) = &self.browser {
+            browser.shutdown().await;
+        }
         self.queue.shutdown().await;
         self.bridge_cancel.cancel();
         if let Some(bridge) = self.bridge.lock().await.take() {
@@ -1530,9 +1652,27 @@ impl CoreEngine {
     ) -> Result<Vec<EventEnvelope>, CoreError> {
         let store = Arc::clone(&self.store);
         let session_id = session_id.to_string();
-        tokio::task::spawn_blocking(move || store.events_since(&session_id, last_seen_seq))
-            .await
-            .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))?
+        let mut events =
+            tokio::task::spawn_blocking(move || store.events_since(&session_id, last_seen_seq))
+                .await
+                .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))??;
+        let live = self
+            .live_questions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !live.is_empty() {
+            for envelope in &mut events {
+                if let ServerEvent::PermissionRequested {
+                    request_id, detail, ..
+                } = &mut envelope.event
+                    && let Some(full) = live.get(request_id)
+                {
+                    detail.clone_from(full);
+                }
+            }
+        }
+        drop(live);
+        Ok(events)
     }
 
     /// Lists all persisted sessions.
@@ -3136,15 +3276,13 @@ impl CoreEngine {
                 reason: "There is no daemon to stop.".to_string(),
             }),
 
-            ClientCommand::BrowserNavigate { .. }
+            command @ (ClientCommand::BrowserNavigate { .. }
             | ClientCommand::BrowserUserInput { .. }
             | ClientCommand::BrowserTakeover { .. }
             | ClientCommand::WatchBrowser { .. }
             | ClientCommand::CloseBrowser { .. }
             | ClientCommand::ClearBrowserProfile { .. }
-            | ClientCommand::GetBrowserInfo { .. } => Ok(CommandOutcome::Rejected {
-                reason: "not available yet".to_string(),
-            }),
+            | ClientCommand::GetBrowserInfo { .. }) => self.handle_browser_command(command).await,
         }
     }
 
@@ -3382,6 +3520,9 @@ impl CoreEngine {
             capabilities: Arc::clone(&self.capabilities),
             orchestrator: Arc::clone(&self.orchestrator),
             bridge_url: Arc::clone(&self.bridge_url),
+            browser: self.browser.clone(),
+            browser_turns: Arc::clone(&self.browser_turns),
+            live_questions: Arc::clone(&self.live_questions),
         }
     }
 
@@ -3915,6 +4056,12 @@ async fn run_single_turn(
     let cleanup_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
 
+    // `call_browser_tool` asks and audits these itself, so the generic path must not.
+    let browser_offered = scope.is_native()
+        && shared
+            .browser
+            .as_ref()
+            .is_some_and(|browser| browser.unavailable().is_none());
     let on_permission: PermissionCallback = {
         let shared = shared.clone();
         let scope = Arc::clone(&scope);
@@ -3926,6 +4073,11 @@ async fn run_single_turn(
             let cleanup_tasks = Arc::clone(&cleanup_tasks);
             let cancel = cancel.clone();
             Box::pin(async move {
+                if browser_offered && browser::is_browser_tool(&query.tool_name) {
+                    return BackendPermissionReply::Allow {
+                        updated_input: Some(query.input),
+                    };
+                }
                 let tool_name = query.tool_name.clone();
                 let original_input = query.input.clone();
                 let reply = evaluate_and_await_permission(
@@ -4060,22 +4212,37 @@ async fn run_single_turn(
         if has_work_dir_override {
             root_cap.worktree_path = Some(workspace_root.clone());
         }
-        Some(SpawnAgentToolSet::wrap(
+        let tools = SpawnAgentToolSet::wrap(
             trusted_mcp_tools,
             Arc::clone(&shared.orchestrator),
             root_cap,
             shared.bridge_url.get().cloned(),
-        ))
+        );
+        Some(if browser_offered {
+            BrowserToolSet::wrap(
+                tools,
+                shared.clone(),
+                Arc::clone(&scope),
+                session_workspace_root.clone(),
+            )
+        } else {
+            tools
+        })
     } else {
         trusted_mcp_tools
     };
     struct RootBridgeTokenGuard {
         registry: Arc<CapabilityRegistry>,
+        turns: BrowserTurns,
         agent_id: String,
     }
     impl Drop for RootBridgeTokenGuard {
         fn drop(&mut self) {
             self.registry.revoke(&self.agent_id);
+            self.turns
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.agent_id);
         }
     }
     let (bridge_endpoint, _root_bridge_guard) =
@@ -4095,6 +4262,11 @@ async fn run_single_turn(
             }
             root_cap.agent_id = root_agent_id.clone();
             let token = shared.capabilities.issue(root_cap);
+            shared
+                .browser_turns
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(root_agent_id.clone(), Arc::clone(&scope));
             (
                 Some(zeal_agents::BridgeEndpointConfig {
                     url,
@@ -4102,6 +4274,7 @@ async fn run_single_turn(
                 }),
                 Some(RootBridgeTokenGuard {
                     registry: Arc::clone(&shared.capabilities),
+                    turns: Arc::clone(&shared.browser_turns),
                     agent_id: root_agent_id,
                 }),
             )
@@ -4409,13 +4582,19 @@ async fn run_backend(
                                 .await;
                         }
                     }
+                    // An external agent summarizes its input, typed text and all.
+                    let input_summary = if browser::bridge_tool(&tool_name).is_some() {
+                        String::new()
+                    } else {
+                        redact_secrets(&input_summary)
+                    };
                     forward
                         .emit(
                             &forward_sid,
                             ServerEvent::ToolCallStarted {
                                 call_id,
                                 tool_name,
-                                input_summary: redact_secrets(&input_summary),
+                                input_summary,
                             },
                         )
                         .await;
@@ -4682,7 +4861,28 @@ async fn evaluate_and_await_permission(
     let session_id = scope.session_id.clone();
     let backend_name = scope.backend_name.clone();
     let (action, target_paths, command) = scope.classify(&query.tool_name, &query.input);
-    let raw_args_json = query.input.to_string();
+    // Hooks, the audit and stored events see no typed text, expression or query of a
+    // browser call. The call itself keeps its input.
+    let raw = query.input.to_string();
+    let storable = crate::permissions::storable_args(&backend_name, &query.tool_name, &raw);
+    let safe_input = match &storable {
+        std::borrow::Cow::Borrowed(_) => None,
+        std::borrow::Cow::Owned(safe) => serde_json::from_str(safe).ok(),
+    };
+    // An agent over ACP names a browser tool only by the form of its arguments, which other
+    // tools can have too. So hooks and the person who is asked get the input as it is.
+    let known = crate::permissions::is_browser_call(&backend_name, &query.tool_name);
+    let live_detail = match safe_input {
+        None => None,
+        Some(_) if !known => Some(raw.clone()),
+        Some(_) => query
+            .input
+            .get("expression")
+            .and_then(serde_json::Value::as_str)
+            .map(|expression| format!("Run in the page:\n{expression}")),
+    };
+    let safe_input = safe_input.filter(|_: &serde_json::Value| known);
+    let raw_args_json = storable.into_owned();
     let perm_req = ToolPermissionRequest {
         session_id: session_id.clone(),
         agent_id: None,
@@ -4702,7 +4902,12 @@ async fn evaluate_and_await_permission(
     );
     if !matches!(verdict, BrokerVerdict::Deny { .. })
         && let Some(denial) = shared
-            .denied_by_hook(&scope, action, &query.tool_name, &query.input)
+            .denied_by_hook(
+                &scope,
+                action,
+                &query.tool_name,
+                safe_input.as_ref().unwrap_or(&query.input),
+            )
             .await
     {
         verdict = denial;
@@ -4797,20 +5002,21 @@ async fn evaluate_and_await_permission(
                 completed: false,
             };
 
-            let _ = persist_and_broadcast(
-                &store,
-                &write_lock,
-                &tx,
-                &session_id,
-                ServerEvent::PermissionRequested {
-                    request_id: request_id.clone(),
-                    session_id: session_id.clone(),
-                    tool_name: query.tool_name.clone(),
+            // The user must see what would run, also what is never stored.
+            let (detail, stored_detail) = match live_detail {
+                Some(live) => (live, Some(detail)),
+                None => (detail, None),
+            };
+            shared
+                .ask_permission(
+                    &session_id,
+                    &request_id,
+                    &query.tool_name,
                     summary,
-                    detail: redact_secrets(&detail),
-                },
-            )
-            .await;
+                    detail,
+                    stored_detail,
+                )
+                .await;
 
             let (decision, deny_reason, decided_by) = tokio::select! {
                 () = cancel.cancelled() => {
@@ -4825,6 +5031,7 @@ async fn evaluate_and_await_permission(
             };
 
             guard.completed = true;
+            shared.forget_question(&request_id);
 
             // Files may have changed while the prompt was open.
             if decision != PermissionDecision::Deny

@@ -50,7 +50,7 @@ pub use config::{
     ReviewConfig, RoutingConfig, SandboxSettings, SideChatConfig, UpdateChannel, UpdateSettings,
     ZealConfig,
 };
-pub use engine::{BackendRegistry, CommandOutcome, CoreEngine, EngineActivity};
+pub use engine::{BackendRegistry, BrowserWatcher, CommandOutcome, CoreEngine, EngineActivity};
 pub use handoff::{HandoffRecord, MAX_HANDOFF_BYTES, build_handoff_bundle};
 pub use hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
 pub use instructions::{DisabledSkills, InstructionFile, ProjectContext, SkillMeta};
@@ -58,8 +58,8 @@ pub use native_agent::{NativeAgentBackend, native_tool_definitions};
 pub use orchestrator::{DelegationRequest, DelegationResult, Orchestrator};
 pub use paths::ZealPaths;
 pub use permissions::{
-    BrokerVerdict, PermissionBroker, PolicyOverlay, ToolActionKind, ToolPermissionRequest,
-    canonicalize_with_ancestors, redact_secrets,
+    BrokerVerdict, BrowserAccess, BrowserActionKind, PermissionBroker, PolicyOverlay,
+    ToolActionKind, ToolPermissionRequest, canonicalize_with_ancestors, redact_secrets,
 };
 pub use queue::{NoopNotifier, Notifier, OsNotifier, TaskQueueScheduler};
 pub use review::{parse_review_findings, select_reviewer_backend};

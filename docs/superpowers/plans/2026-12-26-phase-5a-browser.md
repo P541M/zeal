@@ -392,7 +392,7 @@ pub(super) struct BrowserCaller { pub session_id: String, pub workspace_root: Pa
 
 Tool names and arguments (unknown fields refused): `browser_open {url}`, `browser_click {ref}`, `browser_type {ref, text, submit?}`, `browser_scroll {dy, ref?}`, `browser_screenshot {}`, `browser_dom_snapshot {}`, `browser_eval_js {expression}`, `browser_console_logs {}`, `browser_network_requests {}`; on the bridge with prefix `zeal_`. Not offered when `browser.enabled` is false, no browser is found, or `sandbox.allow_network` is false.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
   - `permission_broker::browser_matrix`: every cell of §3.3, all four modes; `overlay` with Plan clamps.
   - `permission_broker::a_browser_grant_is_for_one_origin_and_one_group`: open on `http://a.test` allows neither act on it nor open on `https://a.test`.
   - `native_open_asks_once_and_audits`: one `PermissionRequested`, one audit row, URL without query.
@@ -405,10 +405,10 @@ Tool names and arguments (unknown fields refused): `browser_open {url}`, `browse
   - `an_unreadable_origin_entry_is_a_config_error`: `allowed_origins = ["http://x"]`.
   - `changed_lists_apply_to_a_running_browser`, `shutdown_closes_browsers`.
   - `tools_are_hidden_without_browser_or_network`.
-- [ ] **Step 2:** `cargo test -p zeal-core --test browser_engine --test permission_broker` → does not compile.
-- [ ] **Step 3: Implement** §3.3, §3.4, §3.7. Copy the channel and `resync` pattern of `terminal.rs`; PID callbacks from `process_callbacks()`; `internal_deny` = port of the bridge, updated when `ensure_bridge` starts it. Native `on_permission` returns allow for `browser_*` without audit, because `call_browser_tool` decides; a comment says so, and `native_open_asks_once_and_audits` protects it. Config parses the lists with `HostPattern`.
-- [ ] **Step 4:** Checks. Expected: pass.
-- [ ] **Step 5:** `git commit -m "feat(core): offer browser tools behind the permission broker"`
+- [x] **Step 2:** `cargo test -p zeal-core --test browser_engine --test permission_broker` → does not compile.
+- [x] **Step 3: Implement** §3.3, §3.4, §3.7. Copy the channel and `resync` pattern of `terminal.rs`; PID callbacks from `process_callbacks()`; `internal_deny` = port of the bridge, updated when `ensure_bridge` starts it. Native `on_permission` returns allow for `browser_*` without audit, because `call_browser_tool` decides; a comment says so, and `native_open_asks_once_and_audits` protects it. Config parses the lists with `HostPattern`.
+- [x] **Step 4:** Checks. Expected: pass.
+- [x] **Step 5:** `git commit -m "feat(core): offer browser tools behind the permission broker"`
 
 ### Task 8: Live View and Take Control
 

@@ -1864,7 +1864,9 @@ impl EventStore {
 
     /// Persists a permission audit entry after redacting secrets in `args_json`.
     pub fn record_permission_audit(&self, entry: &PermissionAuditRecord) -> Result<(), CoreError> {
-        let redacted_args = redact_secrets(&entry.args_json);
+        let storable =
+            crate::permissions::storable_args(&entry.backend, &entry.tool_name, &entry.args_json);
+        let redacted_args = redact_secrets(&storable);
         let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO permission_audit (
