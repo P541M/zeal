@@ -773,6 +773,18 @@ pub fn clamp_reasoning_for_switch(
 mod tests {
     use super::*;
 
+    #[test]
+    fn configured_default_is_a_curated_native_anthropic_model() {
+        let default = zeal_core::config::ZealConfig::default().llm.default_model;
+        assert!(
+            curated_catalog(&[]).iter().any(|spec| {
+                spec.provider == ProviderBrand::Anthropic
+                    && model_matches_active(spec, BackendKind::Native, Some(&default), None)
+            }),
+            "default model missing from catalog: {default}"
+        );
+    }
+
     fn key(provider: LlmProviderKind, source: ApiKeySource) -> ProviderKeyStatus {
         ProviderKeyStatus { provider, source }
     }

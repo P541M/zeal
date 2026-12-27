@@ -120,7 +120,7 @@ pub struct LlmConfig {
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
-            default_model: "claude-sonnet-4-20250514".to_string(),
+            default_model: "claude-sonnet-4-6".to_string(),
             max_tokens: 8192,
             max_steps: 25,
             prompt_caching: true,
