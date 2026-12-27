@@ -558,7 +558,6 @@ fn render_model_popover(
     let active_spec = state.active_model_spec();
     let active_reasoning = state.active_reasoning_level();
     let display_reasoning = app.reasoning_drag_preview_level.or(active_reasoning);
-    let opens_downward = state.is_launchpad();
     let any_connected =
         has_any_connected_provider(&state.settings.provider_keys, &state.available_backends);
     let streaming = state.streaming;
@@ -577,14 +576,14 @@ fn render_model_popover(
         })
         .or_else(|| all_groups.first().map(|g| g.brand));
 
-    // Top slim search bar (~75% compact scale)
-    let search_bar =
+    // Top slim search bar (soft borderless recessed pill, no bottom divider)
+    let search_bar = div().w_full().px_2().pt_2().pb_1().child(
         div()
             .w_full()
             .px_2p5()
             .py_1p5()
-            .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border_hairline))
+            .rounded_lg()
+            .bg(ThemeTokens::color(tokens.bg_canvas))
             .flex()
             .items_center()
             .gap_1p5()
@@ -631,14 +630,15 @@ fn render_model_popover(
                             cx.notify();
                         })),
                 )
-            });
+            }),
+    );
 
     // Main body: either two-column split (PROVIDERS | MODELS) or unified search results
     let body = if is_searching {
         let mut results = div()
             .id("model-search-results")
             .w_full()
-            .max_h(px(164.0))
+            .max_h(px(220.0))
             .overflow_y_scroll()
             .px_1p5()
             .py_1p5()
@@ -760,14 +760,11 @@ fn render_model_popover(
         }
         results.into_any_element()
     } else {
-        // Left rail: connected providers (compact ~110px)
+        // Left rail: connected providers (compact ~112px, tonal contrast without hard border)
         let mut provider_rail = div()
-            .w(px(110.0))
+            .w(px(112.0))
             .flex_shrink_0()
-            .border_r_1()
-            .border_color(ThemeTokens::color(tokens.border_hairline))
-            .bg(ThemeTokens::color(tokens.bg_surface))
-            .px_1()
+            .px_1p5()
             .py_1p5()
             .flex()
             .flex_col()
@@ -897,7 +894,7 @@ fn render_model_popover(
 
         let mut model_list = div()
             .id("model-selector-list")
-            .max_h(px(154.0))
+            .max_h(px(210.0))
             .overflow_y_scroll()
             .px_1p5()
             .pb_1p5()
@@ -998,13 +995,12 @@ fn render_model_popover(
         .id("model-selector-popover")
         .occlude()
         .absolute()
-        .when(opens_downward, |el| el.top_full())
-        .when(!opens_downward, |el| el.bottom(px(36.0)))
+        .bottom(px(36.0))
         .left(px(0.0))
-        .w(px(330.0))
-        .rounded_xl()
+        .w(px(336.0))
+        .rounded(px(14.0))
         .border_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .border_color(ThemeTokens::color(tokens.border_subtle))
         .bg(ThemeTokens::color(popover_bg))
         .shadow_lg()
         .overflow_hidden()
@@ -1095,13 +1091,7 @@ fn render_model_popover(
         .with_animation(
             "model-popover-enter",
             Animation::new(dur).with_easing(ease_out_cubic),
-            move |el, delta| {
-                if opens_downward {
-                    el.opacity(delta).mt(px(-6.0 + delta * 12.0))
-                } else {
-                    el.opacity(delta).bottom(px(24.0 + delta * 12.0))
-                }
-            },
+            |el, delta| el.opacity(delta).bottom(px(26.0 + delta * 10.0)),
         )
 }
 
@@ -1124,11 +1114,9 @@ fn render_thermal_matrix_slider(
     if stops.len() < 2 {
         return div()
             .w_full()
-            .px_2p5()
+            .px_3()
             .py_2()
-            .border_t_1()
-            .border_color(ThemeTokens::color(tokens.border_hairline))
-            .bg(ThemeTokens::color(tokens.bg_surface))
+            .bg(ThemeTokens::color(tokens.bg_canvas))
             .flex()
             .items_center()
             .justify_between()
@@ -1214,12 +1202,10 @@ fn render_thermal_matrix_slider(
 
     div()
         .w_full()
-        .px_2p5()
+        .px_3()
         .pt_2()
-        .pb_2()
-        .border_t_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
-        .bg(ThemeTokens::color(tokens.bg_surface))
+        .pb_2p5()
+        .bg(ThemeTokens::color(tokens.bg_canvas))
         .when(streaming, |el| el.opacity(0.55))
         .flex()
         .flex_col()
@@ -1583,9 +1569,9 @@ fn render_autonomy_popover(
         .right(px(0.0))
         .w(px(336.0))
         .p_2p5()
-        .rounded_2xl()
+        .rounded(px(14.0))
         .border_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .border_color(ThemeTokens::color(tokens.border_subtle))
         .bg(ThemeTokens::color(popover_bg))
         .shadow_lg()
         .on_mouse_down(
