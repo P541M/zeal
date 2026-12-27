@@ -12,6 +12,7 @@ pub mod right_pane;
 pub mod settings_model;
 pub mod shortcuts;
 pub mod state;
+mod syntax;
 pub mod terminal_model;
 pub mod text_cursor;
 pub mod theme;

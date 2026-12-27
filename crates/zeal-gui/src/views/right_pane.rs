@@ -10,12 +10,16 @@ use crate::icons::{Icon, lucide_icon};
 use crate::right_pane::{
     DiffRow, FileRow, FileTreeRow, MAX_LISTED_ENTRIES, RightPaneTab, RightPaneTabEntry,
 };
+use crate::syntax::{SyntaxLang, highlight_code_line};
 use crate::terminal_model::TerminalCell;
 use crate::theme::{ThemeTokens, font_size, radius};
-use crate::views::{MONO_FONT, TERM_PADDING_PX, ZealGuiApp, caret_bar, text_tooltip};
+use crate::views::{
+    MONO_FONT, PaneResizeSide, TERM_PADDING_PX, ZealGuiApp, caret_bar, text_tooltip,
+};
 use gpui::{
-    Animation, AnimationExt, Context, FontWeight, IntoElement, ParentElement, ScrollDelta, Styled,
-    canvas, div, prelude::*, px, uniform_list,
+    Animation, AnimationExt, Context, CursorStyle, FontWeight, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, ScrollDelta, Styled, StyledText, canvas, div, prelude::*, px,
+    uniform_list,
 };
 use zeal_protocol::{CheckpointKind, ClientCommand, DiffLineKind, ReviewSeverity};
 
@@ -982,14 +986,17 @@ fn render_files_tab(
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let explorer_open = app.state.right_pane.files.explorer_open;
+    let max_explorer_w = (pane_width - 160.0).clamp(136.0, 360.0);
+    let default_explorer_w = (pane_width * 0.36).clamp(156.0, 236.0);
     let explorer_w = if explorer_open {
-        (pane_width * 0.36)
-            .clamp(156.0, 236.0)
-            .min((pane_width - 140.0).max(124.0))
+        app.file_explorer_width_override
+            .unwrap_or(default_explorer_w)
+            .clamp(136.0, max_explorer_w)
     } else {
         0.0
     };
-    let viewer_w = (pane_width - explorer_w).max(120.0);
+    let resizing_explorer = app.resizing_pane == Some(PaneResizeSide::FileExplorer);
+    let viewer_w = (pane_width - explorer_w - if explorer_open { 5.0 } else { 0.0 }).max(120.0);
     let code_cols =
         ((viewer_w - CODE_ROW_PADDING - LINE_NUMBER_WIDTH).max(0.0) / app.code_cell_width) as usize;
 
@@ -1164,8 +1171,6 @@ fn render_files_tab(
                 .w(px(explorer_w))
                 .flex_shrink_0()
                 .h_full()
-                .border_r_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
                 .bg(ThemeTokens::color(tokens.surface_chrome))
                 .flex()
                 .flex_col()
@@ -1526,6 +1531,9 @@ fn render_files_tab(
                 }),
         );
 
+    let syntax_lang = SyntaxLang::from_path(open_path.as_deref());
+    let theme_mode = app.state.theme_mode;
+
     let viewer_body = if open_path.is_some() {
         uniform_list(
             "file-content-list",
@@ -1542,6 +1550,28 @@ fn render_files_tab(
                             text,
                         } = row;
                         let is_sel = selected.is_some_and(|(s, e)| line_no >= s && line_no <= e);
+                        let highlights = highlight_code_line(&text, syntax_lang, theme_mode);
+                        let code_el = if highlights.is_empty() {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens_copy.text_primary))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(text)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens_copy.text_primary))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(StyledText::new(text).with_highlights(highlights))
+                                .into_any_element()
+                        };
                         div()
                             .id(("file-line", idx))
                             .cursor_pointer()
@@ -1579,16 +1609,7 @@ fn render_files_tab(
                                         format!("{line_no:>5}")
                                     }),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(tokens_copy.text_primary))
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .child(text),
-                            )
+                            .child(code_el)
                             .into_any_element()
                     })
                     .collect()
@@ -1628,6 +1649,51 @@ fn render_files_tab(
             .into_any_element()
     };
 
+    let explorer_splitter = explorer_open.then(|| {
+        let accent = tokens.accent;
+        let hairline = tokens.border_hairline;
+        div()
+            .id("files-explorer-splitter")
+            .group("files-splitter-grp")
+            .w(px(5.0))
+            .flex_shrink_0()
+            .h_full()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .flex()
+            .items_center()
+            .justify_center()
+            .tooltip(text_tooltip(
+                "Drag to resize · Double-click to reset",
+                tokens,
+            ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
+                    cx.stop_propagation();
+                    if ev.click_count >= 2 {
+                        app.file_explorer_width_override = None;
+                        app.resizing_pane = None;
+                    } else {
+                        app.resizing_pane = Some(PaneResizeSide::FileExplorer);
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(if resizing_explorer { 2.0 } else { 1.0 }))
+                    .h_full()
+                    .bg(ThemeTokens::color(if resizing_explorer {
+                        accent
+                    } else {
+                        hairline
+                    }))
+                    .group_hover("files-splitter-grp", move |s| {
+                        s.w(px(2.0)).bg(ThemeTokens::color(accent))
+                    }),
+            )
+    });
+
     div()
         .id("files-split-view")
         .flex_1()
@@ -1636,6 +1702,7 @@ fn render_files_tab(
         .flex()
         .flex_row()
         .when_some(explorer_panel, |row, panel| row.child(panel))
+        .when_some(explorer_splitter, |row, splitter| row.child(splitter))
         .child(
             div()
                 .id("files-code-viewer-pane")

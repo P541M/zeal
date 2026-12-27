@@ -155,9 +155,10 @@ pub(crate) struct ProjectDragState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PaneResizeSide {
+pub(crate) enum PaneResizeSide {
     Left,
     Right,
+    FileExplorer,
 }
 
 /// Root GPUI view binding [`GuiState`] to [`GuiBridge`].
@@ -209,7 +210,8 @@ pub struct ZealGuiApp {
     pub(crate) reasoning_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     left_pane_width_override: Option<f32>,
     right_pane_width_override: Option<f32>,
-    resizing_pane: Option<PaneResizeSide>,
+    pub(crate) file_explorer_width_override: Option<f32>,
+    pub(crate) resizing_pane: Option<PaneResizeSide>,
     pub(crate) last_caret_activity: Instant,
     pub(crate) caret_visible: bool,
     pub(crate) composer_layout: Rc<RefCell<Option<TextLayout>>>,
@@ -333,6 +335,7 @@ impl ZealGuiApp {
             reasoning_slider_bounds: Rc::new(RefCell::new(None)),
             left_pane_width_override: None,
             right_pane_width_override: None,
+            file_explorer_width_override: None,
             resizing_pane: None,
             last_caret_activity: Instant::now(),
             caret_visible: true,
@@ -2638,6 +2641,12 @@ impl Render for ZealGuiApp {
                     PaneResizeSide::Right => {
                         app.right_pane_width_override =
                             Some(clamp_dragged_right_width(pointer_x, vp_w, cur_left));
+                    }
+                    PaneResizeSide::FileExplorer => {
+                        let right_pane_left = vp_w - cur_right - 8.0;
+                        let desired = pointer_x - right_pane_left;
+                        let max_w = (cur_right - 160.0).clamp(136.0, 360.0);
+                        app.file_explorer_width_override = Some(desired.clamp(136.0, max_w));
                     }
                 }
                 cx.notify();
