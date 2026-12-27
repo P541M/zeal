@@ -129,7 +129,7 @@ zeal/
 │   ├── zeal-llm/            # Direct LLM providers (Anthropic, OpenAI, Gemini), streaming, token accounting
 │   ├── zeal-sandbox/        # Limits for process trees: job objects, Seatbelt, bubblewrap (D20)
 │   ├── zeal-tools/          # File read/edit/patch, ripgrep search, PTY shell, LSP client, tree-sitter, sandbox
-│   ├── zeal-browser/        # (Phase 5) CDP browser automation, DOM/console/network capture, live screencast stream
+│   ├── zeal-browser/        # CDP browser automation, DOM/console/network capture, live screencast stream
 │   ├── zeal-workspace/      # Git worktree manager, shadow git checkpoints, unified/hunk diff engine
 │   ├── zeal-mcp/            # MCP client (stdio + HTTP); Internal MCP Bridge server (Phase 3C)
 │   ├── zeal-update/         # Signed release check, download and installation (no Zeal dependencies)
@@ -154,7 +154,7 @@ zeal/
 | **Git & Diffs** | System `git` CLI (`GIT_DIR`/`GIT_WORK_TREE` + `git worktree`), `similar`, `gix` *(optional read-only)* | Reliable Windows/CRLF/worktree handling via `git`; pure-Rust hunk diff/patch via `similar` |
 | **Terminal / PTY** | `portable-pty`, `vt100` (or `alacritty_terminal`) | Interactive shell tool & embedded GPUI terminal |
 | **Agent Adapters** | `tokio::process`, `serde_json`, `agent-client-protocol` (ACP Rust SDK) | Bespoke Claude Code / Codex adapters + generic ACP client & server |
-| **Browser / CDP** *(Phase 5)* | `chromiumoxide` (or custom CDP over `tokio-tungstenite`) | Agent browser control + screencast (`wry` preview is a stretch goal) |
+| **Browser / CDP** | Own small CDP client over pipes (no CDP library) | Agent browser control + screencast (`wry` preview is a stretch goal) |
 | **Testing** | `insta`, `cargo-nextest`, recorded CLI transcript fixtures | Adapter contract tests, protocol tests, TUI snapshot tests |
 | **Persistence & Memory** | `rusqlite` (bundled + FTS5) | Zero-config single-file DB for sessions, events, memory, usage |
 | **Secrets & OS Integration** | `keyring`, `oauth2`, `notify-rust`, `rodio` (optional) | OS keychain for API keys/OAuth tokens, PKCE loopback auth, native notifications & chimes |
@@ -181,8 +181,8 @@ zeal/
 - This guarantees **exact state parity** when both the GPUI Desktop App and the TUI are attached to the same workspace/session at the same time.
 
 ### 4.3 Core Protocol Primitives
-- **`ClientCommand`:** `CreateSession`, `SendMessage`, `SendPrompt` *(privileged; the only command whose `@` mentions are resolved)*, `SendSideChatMessage` *(privileged)*, `CancelSideChat`, `PromoteSideChatToMain` *(privileged)*, `ListExtensions`, `RestartMcpServer` *(privileged)*, `CancelTurn`, `ApprovePermission` *(privileged)*, `DenyPermission`, `TrustWorkspace` *(privileged)*, `RevokeWorkspaceTrust` *(privileged)*, `SetAutonomyMode` *(privileged)*, `SetSessionBackend` *(privileged)*, `PinContext` *(privileged)*, `UnpinContext` *(privileged)*, `ListPins`, `CompactSession` *(privileged)*, `SaveMemory` *(privileged)*, `ApproveMemory` *(privileged)*, `DeleteMemory` *(privileged)*, `ListMemories`, `GetUsage`, `RestoreCheckpoint` *(privileged)*, `SpawnAgent`, `EnqueueTask`, `CancelTask`, `SwitchBackend` *(privileged)*, `CheckProviderHealth`, `RequestCrossReview`, `ApplyDiffHunk`, `MergeWorktree`, `RunTerminalInput`, `BrowserNavigate` / `BrowserUserInput` / `BrowserTakeover` *(Phase 5)*, `ToggleSkill`, `ConnectPlugin`, `DisconnectPlugin`, `ResolveMentionQuery`, `UpdateSettings` *(privileged)*.
-- **`ServerEvent`:** `SessionUpdated`, `AgentStateChanged`, `TokenDelta`, `ThinkingDelta`, `SideChatQuestion`, `SideChatAnswer`, `SideChatPromoted`, `ContextAttached`, `ExtensionNotice`, `ExtensionList`, `ToolCallStarted`, `ToolCallOutput`, `ToolCallCompleted`, `PermissionRequested`, `CheckpointCreated`, `DiffUpdated`, `WorktreeStatusChanged`, `TaskQueueUpdated`, `HandoffCreated`, `CrossReviewCompleted`, `RateLimitHit`, `BrowserFrame` / `BrowserConsoleEvent` *(Phase 5)*, `MentionSuggestions`, `PluginStatusChanged`, `ProviderHealthUpdated`, `UsageUpdated`, `ContextCompacted`, `ContextCompactionFailed`, `ContextTainted`, `PinnedContext`, `MemoryList`, `MemoryChanged`, `UsageReport`, `SettingsReloaded`.
+- **`ClientCommand`:** `CreateSession`, `SendMessage`, `SendPrompt` *(privileged; the only command whose `@` mentions are resolved)*, `SendSideChatMessage` *(privileged)*, `CancelSideChat`, `PromoteSideChatToMain` *(privileged)*, `ListExtensions`, `RestartMcpServer` *(privileged)*, `CancelTurn`, `ApprovePermission` *(privileged)*, `DenyPermission`, `TrustWorkspace` *(privileged)*, `RevokeWorkspaceTrust` *(privileged)*, `SetAutonomyMode` *(privileged)*, `SetSessionBackend` *(privileged)*, `PinContext` *(privileged)*, `UnpinContext` *(privileged)*, `ListPins`, `CompactSession` *(privileged)*, `SaveMemory` *(privileged)*, `ApproveMemory` *(privileged)*, `DeleteMemory` *(privileged)*, `ListMemories`, `GetUsage`, `RestoreCheckpoint` *(privileged)*, `SpawnAgent`, `EnqueueTask`, `CancelTask`, `SwitchBackend` *(privileged)*, `CheckProviderHealth`, `RequestCrossReview`, `ApplyDiffHunk`, `MergeWorktree`, `RunTerminalInput`, `BrowserNavigate` / `BrowserUserInput` / `BrowserTakeover` / `WatchBrowser` / `CloseBrowser` / `ClearBrowserProfile` / `GetBrowserInfo` *(all privileged)*, `ToggleSkill`, `ConnectPlugin`, `DisconnectPlugin`, `ResolveMentionQuery`, `UpdateSettings` *(privileged)*.
+- **`ServerEvent`:** `SessionUpdated`, `AgentStateChanged`, `TokenDelta`, `ThinkingDelta`, `SideChatQuestion`, `SideChatAnswer`, `SideChatPromoted`, `ContextAttached`, `ExtensionNotice`, `ExtensionList`, `ToolCallStarted`, `ToolCallOutput`, `ToolCallCompleted`, `PermissionRequested`, `CheckpointCreated`, `DiffUpdated`, `WorktreeStatusChanged`, `TaskQueueUpdated`, `HandoffCreated`, `CrossReviewCompleted`, `RateLimitHit`, `BrowserStatus` / `BrowserFrame` / `BrowserConsoleEvent` / `BrowserInfo` *(privileged, live only: never stored, `seq` 0, not replayed)*, `MentionSuggestions`, `PluginStatusChanged`, `ProviderHealthUpdated`, `UsageUpdated`, `ContextCompacted`, `ContextCompactionFailed`, `ContextTainted`, `PinnedContext`, `MemoryList`, `MemoryChanged`, `UsageReport`, `SettingsReloaded`.
 - **Protocol Versioning & Auth Handshake:** Every connection opens with `Hello { protocol_version, client_kind, control_token }`; the daemon verifies the UI control token (and peer PID non-descendant status) and rejects incompatible or unauthenticated clients before accepting commands.
 
 ---
@@ -247,8 +247,10 @@ Inspired by Antigravity's side-chat workflow, **Side Chat** lets you ask quick q
 - **First version (Phase 2B-3, TUI):** `/side <question>` sends one request without tools, with recent main conversation and local mentions as context. The answer arrives whole. `/side add` attaches it to the next main message once. Streaming, plugin mentions, and "Turn into Task" follow later.
 - **Available Everywhere:** Dedicated **Side Chat** tab in the GPUI Right Pane (and a quick toggleable split/modal in the TUI).
 
-### 5.6 Integrated Browser & Agent Web Automation (`zeal-browser`) — *Deferred to Phase 5*
-> **Deferred until after the GPUI app ships (D12).** Until then, users who need browser automation can attach an external browser MCP server (e.g., Chrome DevTools MCP or Playwright MCP) via §5.4. When built, v1 is **CDP-only** (agent automation + screencast into a GPUI canvas). The `wry` Interactive Preview Mode below is a stretch goal: native child-window overlays on GPUI are fragile (especially on Windows), and `wry` is not pure Rust (WebView2 / WKWebView / WebKitGTK).
+### 5.6 Integrated Browser & Agent Web Automation (`zeal-browser`) — *Phase 5, built in Phase 5A*
+> **Status:** the CDP engine, the tools behind the permission broker and the Live View with Take Control are built ([Phase 5A design](superpowers/specs/2026-12-26-phase-5a-design.md)). Not built: the `wry` Interactive Preview Mode below (a stretch goal: native child-window overlays on GPUI are fragile, especially on Windows, and `wry` is not pure Rust), the marker at the agent's last click, and the Settings section. Running JavaScript asks in Auto-Workspace mode, on local pages too, because a script can send data to any public host.
+>
+> **Known limits:** a frame or script of a public site inside a *local* page can reach local servers, because the gate looks at top-level pages; subresources of an approved page can go to any public host unless a network allowlist is set; an agent connected over ACP writes its own tool titles, which are stored as sent and may contain typed text; an external agent may show its own prompt for a browser tool, and then Zeal asks again; only the main frame and same-origin frames are in snapshots, and closed shadow roots are missing; a policy that forbids remote debugging, or Linux without user namespaces, stops the launch (never `--no-sandbox`, never a debugging port); a bridge call that an agent ends while Zeal asks does nothing.
 
 The design combines **Chrome DevTools Protocol (CDP)** for agent automation with a dual-mode viewport in the Right Pane:
 - **Agent Browser Engine (CDP):**
@@ -346,7 +348,7 @@ When `zeal-daemon` spawns an external agent (Claude Code, Codex, or ACP), it aut
 - `zeal_spawn_agent` / `zeal_message_agent` (cross-provider delegation)
 - `zeal_repo_map` / `zeal_lsp_diagnostics` (gives external agents your Rust AST/LSP superpowers!)
 - `zeal_permission_prompt` (the permission-prompt tool used by the Claude Code adapter to route approvals to the broker)
-- *(Phase 5)* `zeal_browser_*` (lets external agents inspect localhost previews, read console errors, and take screenshots!)
+- `zeal_browser_*` (lets external agents inspect localhost previews, read console errors, and take screenshots; the same permission check as the native tools, and only the root agent of an interactive turn may be asked)
 - `zeal_plugin_*` (optionally shares connected Plugins—Figma, GitHub, Google Workspace, Linear, etc.—with external ACP agents when enabled by the user)
 - `zeal_memory_search` / `zeal_memory_save` (shared cross-agent project memory)
 

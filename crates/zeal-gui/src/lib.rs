@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod anim;
 pub mod bridge;
+pub mod browser_model;
 pub mod icons;
 pub mod markdown;
 pub mod models;

@@ -10,6 +10,7 @@ use crate::icons::{Icon, lucide_icon};
 use crate::right_pane::{DiffRow, FileRow, MAX_LISTED_ENTRIES, RightPaneTab};
 use crate::terminal_model::TerminalCell;
 use crate::theme::ThemeTokens;
+use crate::views::browser::render_browser_tab;
 use crate::views::{MONO_FONT, TERM_PADDING_PX, ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
     Animation, AnimationExt, Context, FontWeight, IntoElement, ParentElement, ScrollDelta, Styled,
@@ -46,6 +47,12 @@ const RIGHT_PANE_OPTIONS: &[RightPaneOptionMeta] = &[
         icon: Icon::SquareTerminal,
         launcher_label: "Terminal",
         tab_label: "Terminal",
+    },
+    RightPaneOptionMeta {
+        tab: RightPaneTab::Browser,
+        icon: Icon::Globe,
+        launcher_label: "Browser",
+        tab_label: "Browser",
     },
     RightPaneOptionMeta {
         tab: RightPaneTab::SideChat,
@@ -220,6 +227,7 @@ pub(crate) fn render_right_pane(
             render_checkpoints_tab(app, tokens, cx).into_any_element()
         }
         Some(RightPaneTab::Terminal) => render_terminal_tab(app, tokens, cx).into_any_element(),
+        Some(RightPaneTab::Browser) => render_browser_tab(app, tokens, cx).into_any_element(),
     };
 
     div()
