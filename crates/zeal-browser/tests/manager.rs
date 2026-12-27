@@ -1249,3 +1249,34 @@ async fn the_browser_ends_with_its_last_page_however_that_ends() {
         assert_eq!(f.launcher.launches(), 2, "{event}");
     }
 }
+#[test]
+fn urls_inside_a_log_message_lose_their_query() {
+    let mut log = zeal_browser::logs::PageLog::new();
+    let mut text = |message: &str| {
+        log.push(
+            zeal_protocol::BrowserLogKind::Console,
+            "error",
+            message,
+            "",
+            None,
+        )
+        .text
+    };
+    assert_eq!(
+        text("Access to fetch at 'http://a.test/x?token=hunter2' from origin 'http://b.test'"),
+        "Access to fetch at 'http://a.test/x?…' from origin 'http://b.test'"
+    );
+    for message in [
+        "failed: wss://a.test/live#hunter2",
+        "(at https://user:hunter2@a.test/app.js:3:1)",
+        "blob:http://a.test/?k=hunter2 and http://b.test/?k=hunter2\nnext",
+        "\"http://a.test/?q='hunter2\"",
+    ] {
+        let clean = text(message);
+        assert!(!clean.contains("hunter2"), "{clean}");
+        assert!(clean.contains(".test"), "{clean}");
+    }
+    // A very long query takes the place of its own only.
+    let long = format!("http://a.test/?q={} done", "x".repeat(3000));
+    assert_eq!(text(&long), "http://a.test/?… done");
+}
