@@ -624,8 +624,12 @@ fn set_secret_rejects_an_empty_value_and_never_prints_it() {
             .stderr(Stdio::piped())
             .spawn()
             .expect("start");
-        std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), input.as_bytes())
-            .expect("write");
+        // A refused name ends the program before it reads: the pipe may be closed then.
+        if let Err(err) =
+            std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), input.as_bytes())
+        {
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe, "write: {err}");
+        }
         let output = child.wait_with_output().expect("output");
         let text = [output.stdout, output.stderr].concat();
         (

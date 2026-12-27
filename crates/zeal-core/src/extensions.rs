@@ -865,10 +865,7 @@ impl ExternalTools for TurnTools {
     ) -> Pin<Box<dyn Future<Output = ExternalToolOutput> + Send + 'a>> {
         Box::pin(async move {
             let Some((server, tool)) = self.routes.get(name) else {
-                return ExternalToolOutput {
-                    content: format!("unknown tool '{name}'"),
-                    is_error: true,
-                };
+                return ExternalToolOutput::error(format!("unknown tool '{name}'"));
             };
             let result: Result<_, McpError> = self
                 .manager
@@ -878,11 +875,9 @@ impl ExternalTools for TurnTools {
                 Ok(result) => ExternalToolOutput {
                     content: result.text,
                     is_error: result.is_error,
+                    image: None,
                 },
-                Err(err) => ExternalToolOutput {
-                    content: redact_secrets(&err.to_string()),
-                    is_error: true,
-                },
+                Err(err) => ExternalToolOutput::error(redact_secrets(&err.to_string())),
             }
         })
     }

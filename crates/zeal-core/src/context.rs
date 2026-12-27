@@ -22,6 +22,8 @@ const REMOVED_OUTPUT_PLACEHOLDER: &str =
 const TRUNCATED_RESULT_NOTE: &str = "\n[output truncated to fit context; re-run with a smaller range, offset, or filter to get the rest]";
 const REMOVED_ACTION_PLACEHOLDER: &str = "[output removed to save context; this call has already run, so do not repeat it only to see its output]";
 const TRUNCATED_ACTION_NOTE: &str = "\n[middle of the output omitted to fit context; this call has already run, so do not repeat it only to see its output]\n";
+const IMAGE_TOKENS: u64 = 1_600;
+const REMOVED_IMAGE_PLACEHOLDER: &str = "[screenshot removed]";
 const HISTORY_OMITTED_SUFFIX: &str = " older history messages omitted to fit context]";
 const STEPS_OMITTED_SUFFIX: &str = " earlier tool steps omitted to fit context]";
 const SUMMARY_OMITTED_MARKER: &str = "omitted to fit context as a last resort]";
@@ -53,6 +55,7 @@ pub fn estimate_messages(messages: &[LlmMessage]) -> u64 {
                     estimate_tokens(name).saturating_add(estimate_tokens(&input.to_string()))
                 }
                 ContentBlock::ToolResult { content, .. } => estimate_tokens(content),
+                ContentBlock::Image { .. } => IMAGE_TOKENS,
             };
             acc.saturating_add(block_tokens)
         })
@@ -683,6 +686,21 @@ pub fn fit(
 
     if current_tokens(conversation) <= budget.threshold {
         return Ok(());
+    }
+
+    // 0. Over threshold: drop pictures, oldest first. They cost the most.
+    for message_idx in 0..conversation.messages.len() {
+        for block_idx in 0..conversation.messages[message_idx].content.len() {
+            let block = &mut conversation.messages[message_idx].content[block_idx];
+            if matches!(block, ContentBlock::Image { .. }) {
+                *block = ContentBlock::Text {
+                    text: REMOVED_IMAGE_PLACEHOLDER.to_string(),
+                };
+                if current_tokens(conversation) <= budget.threshold {
+                    return Ok(());
+                }
+            }
+        }
     }
 
     // 1. Over threshold: replace ToolResult bodies of all but the last 2 steps, oldest first.

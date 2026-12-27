@@ -69,6 +69,45 @@ pub struct ExternalToolDef {
 pub struct ExternalToolOutput {
     pub content: String,
     pub is_error: bool,
+    /// Picture that goes with the text. It is shown to the model and never stored.
+    pub image: Option<ToolImage>,
+}
+
+impl ExternalToolOutput {
+    /// A successful result with text only.
+    #[must_use]
+    pub fn text(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            is_error: false,
+            image: None,
+        }
+    }
+
+    /// A failed result with text only.
+    #[must_use]
+    pub fn error(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            is_error: true,
+            image: None,
+        }
+    }
+}
+
+/// Picture returned by a tool. Its `Debug` output shows only the size.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ToolImage {
+    pub media_type: String,
+    pub data_base64: String,
+}
+
+impl std::fmt::Debug for ToolImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolImage")
+            .field("bytes", &self.data_base64.len())
+            .finish()
+    }
 }
 
 /// Tools that the caller provides for one turn. Definitions do not change during the turn.
@@ -345,6 +384,18 @@ pub trait AgentBackend: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_image_debug_shows_only_the_size() {
+        let mut output = ExternalToolOutput::text("taken");
+        output.image = Some(ToolImage {
+            media_type: "image/jpeg".to_string(),
+            data_base64: "PRIVATEPIXELS".to_string(),
+        });
+        let debug = format!("{output:?}");
+        assert!(debug.contains("bytes: 13"), "{debug}");
+        assert!(!debug.contains("PRIVATEPIXELS"), "{debug}");
+    }
 
     #[test]
     fn bridge_endpoint_debug_redacts_bearer_token() {

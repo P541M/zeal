@@ -22,6 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
+use zeal_agents::ToolImage;
 use zeal_protocol::AutonomyMode;
 
 /// Maximum allowed HTTP request header section size (16 KiB).
@@ -203,6 +204,20 @@ impl CapabilityRegistry {
     }
 }
 
+/// Result of one bridge tool call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BridgeToolOutput {
+    pub value: Value,
+    /// Picture returned next to the value, as MCP `image` content.
+    pub image: Option<ToolImage>,
+}
+
+impl From<Value> for BridgeToolOutput {
+    fn from(value: Value) -> Self {
+        Self { value, image: None }
+    }
+}
+
 /// Dispatcher executing authenticated Internal MCP Bridge tool invocations.
 pub trait BridgeDispatcher: Send + Sync {
     /// Executes a single MCP tool call on behalf of the agent identified by `cap`.
@@ -211,7 +226,7 @@ pub trait BridgeDispatcher: Send + Sync {
         cap: &'a AgentCapability,
         tool_name: &'a str,
         args: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<BridgeToolOutput, String>> + Send + 'a>>;
 
     /// Returns additional MCP tool definitions (e.g. from enabled plugins) visible to `cap`.
     fn extra_tools(&self, cap: &AgentCapability) -> Vec<Value>;
@@ -617,14 +632,22 @@ async fn handle_http_connection(
                 tool_error_response(id, &err_msg)
             } else {
                 match dispatcher.call_tool(&cap, name, args).await {
-                    Ok(value) => {
+                    Ok(BridgeToolOutput { value, image }) => {
                         let text = serde_json::to_string_pretty(&value)
                             .unwrap_or_else(|_| value.to_string());
+                        let mut content = vec![json!({ "type": "text", "text": text })];
+                        if let Some(image) = image {
+                            content.push(json!({
+                                "type": "image",
+                                "mimeType": image.media_type,
+                                "data": image.data_base64,
+                            }));
+                        }
                         json!({
                             "jsonrpc": "2.0",
                             "id": id,
                             "result": {
-                                "content": [{ "type": "text", "text": text }],
+                                "content": content,
                                 "structuredContent": value,
                                 "isError": false
                             }

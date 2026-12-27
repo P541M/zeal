@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
-use zeal_core::bridge::{AgentCapability, BridgeDispatcher, CapabilityRegistry, InternalMcpBridge};
+use zeal_agents::ToolImage;
+use zeal_core::bridge::{
+    AgentCapability, BridgeDispatcher, BridgeToolOutput, CapabilityRegistry, InternalMcpBridge,
+};
 use zeal_protocol::AutonomyMode;
 
 struct RecordingDispatcher {
@@ -28,7 +31,7 @@ impl BridgeDispatcher for RecordingDispatcher {
         cap: &'a AgentCapability,
         tool_name: &'a str,
         args: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<BridgeToolOutput, String>> + Send + 'a>> {
         let agent_id = cap.agent_id.clone();
         let tool = tool_name.to_string();
         Box::pin(async move {
@@ -36,7 +39,14 @@ impl BridgeDispatcher for RecordingDispatcher {
                 .lock()
                 .expect("calls lock")
                 .push((agent_id, tool.clone(), args.clone()));
-            Ok(json!({ "ok": true, "tool": tool }))
+            let image = (tool == "zeal_browser_screenshot").then(|| ToolImage {
+                media_type: "image/jpeg".to_string(),
+                data_base64: "QUJD".to_string(),
+            });
+            Ok(BridgeToolOutput {
+                value: json!({ "ok": true, "tool": tool }),
+                image,
+            })
         })
     }
 
@@ -432,5 +442,43 @@ async fn bridge_message_agent_rejects_at_max_delegation_depth() {
     assert_eq!(parsed["result"]["isError"], true);
     assert!(resp_body.contains("depth limit"));
     assert!(dispatcher.calls.lock().expect("calls").is_empty());
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn an_image_is_returned_as_mcp_image_content() {
+    let registry = Arc::new(CapabilityRegistry::new());
+    let cancel = CancellationToken::new();
+    let token = registry.issue(sample_cap("agent-image", AutonomyMode::Supervised, 0, 2));
+    let bridge = InternalMcpBridge::start(
+        Arc::clone(&registry),
+        Arc::new(RecordingDispatcher::new()),
+        cancel.clone(),
+    )
+    .await
+    .expect("start bridge");
+    let auth = format!("Bearer {}", token.as_str());
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "zeal_browser_screenshot", "arguments": {} }
+    })
+    .to_string();
+    let (status, response) = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        send_http_post(bridge.endpoint_url(), &[("Authorization", &auth)], &body),
+    )
+    .await
+    .expect("reply");
+    assert_eq!(status, 200);
+    let parsed: Value = serde_json::from_str(&response).expect("json");
+    let content = parsed["result"]["content"].as_array().expect("content");
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0]["type"], "text");
+    assert_eq!(
+        content[1],
+        json!({ "type": "image", "mimeType": "image/jpeg", "data": "QUJD" })
+    );
     cancel.cancel();
 }

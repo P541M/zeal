@@ -38,7 +38,8 @@ use thiserror::Error;
 
 pub use acl::{restrict_path_to_owner, write_owner_only_file};
 pub use bridge::{
-    AgentCapability, BridgeDispatcher, BridgeToken, CapabilityRegistry, InternalMcpBridge,
+    AgentCapability, BridgeDispatcher, BridgeToken, BridgeToolOutput, CapabilityRegistry,
+    InternalMcpBridge,
 };
 pub use config::{
     AcpAgentEntry, AcpSettings, AppearanceConfig, BrowserSettings, BrowserViewport,
