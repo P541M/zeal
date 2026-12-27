@@ -219,6 +219,17 @@ enum Commands {
     },
     /// Launch the native GPUI desktop application.
     Gui,
+    /// Manage what the sandbox changed on this computer.
+    Sandbox {
+        #[command(subcommand)]
+        action: SandboxAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SandboxAction {
+    /// Remove the file permissions that `app_container` added (Windows).
+    Revoke,
 }
 
 #[derive(Debug, Subcommand)]
@@ -412,6 +423,36 @@ fn build_engine(paths: &ZealPaths, config: ZealConfig) -> Result<Arc<CoreEngine>
     .with_updates(Arc::new(ReleaseCheck::github()))
     .with_extensions(paths.config_dir.clone(), engine_secrets);
     Ok(Arc::new(engine))
+}
+
+fn run_sandbox_revoke(paths: &ZealPaths) -> Result<()> {
+    #[cfg(windows)]
+    let results = zeal_sandbox::GrantLedger::open(&paths.state_dir.join("sandbox"))?.revoke_all();
+    // Only Windows has containers, and so permissions for them.
+    #[cfg(not(windows))]
+    let results: Vec<(std::path::PathBuf, Result<(), String>)> = {
+        let _ = paths;
+        Vec::new()
+    };
+    if results.is_empty() {
+        println!("No file permissions to remove.");
+        return Ok(());
+    }
+    let mut failed = 0;
+    for (path, result) in results {
+        let path = escape_untrusted(&path.to_string_lossy());
+        match result {
+            Ok(()) => println!("Removed the permission on {path}"),
+            Err(err) => {
+                failed += 1;
+                println!("Kept {path}: {}", escape_untrusted(&err));
+            }
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} file permissions could not be removed");
+    }
+    Ok(())
 }
 
 fn read_hidden_line() -> Result<String> {
@@ -1886,6 +1927,9 @@ async fn run_command(
             )
             .await
         }
+        Some(Commands::Sandbox {
+            action: SandboxAction::Revoke,
+        }) => run_sandbox_revoke(&paths),
         Some(Commands::Gui) => {
             unreachable!("Commands::Gui is dispatched directly on the main OS thread")
         }
