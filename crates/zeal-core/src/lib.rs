@@ -58,8 +58,8 @@ pub use native_agent::{NativeAgentBackend, native_tool_definitions};
 pub use orchestrator::{DelegationRequest, DelegationResult, Orchestrator};
 pub use paths::ZealPaths;
 pub use permissions::{
-    BrokerVerdict, PermissionBroker, PolicyOverlay, ToolActionKind, ToolPermissionRequest,
-    canonicalize_with_ancestors, redact_secrets,
+    BrokerVerdict, BrowserAccess, BrowserActionKind, PermissionBroker, PolicyOverlay,
+    ToolActionKind, ToolPermissionRequest, canonicalize_with_ancestors, redact_secrets,
 };
 pub use queue::{NoopNotifier, Notifier, OsNotifier, TaskQueueScheduler};
 pub use review::{parse_review_findings, select_reviewer_backend};

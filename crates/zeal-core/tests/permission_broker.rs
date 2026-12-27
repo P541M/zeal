@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 use zeal_core::permissions::is_mcp_tool;
 use zeal_core::{
-    BrokerVerdict, EventStore, PermissionAuditRecord, PermissionBroker, PermissionsConfig,
-    PolicyOverlay, ToolActionKind, ToolPermissionRequest,
+    BrokerVerdict, BrowserAccess, BrowserActionKind, EventStore, PermissionAuditRecord,
+    PermissionBroker, PermissionsConfig, PolicyOverlay, ToolActionKind, ToolPermissionRequest,
 };
 use zeal_protocol::{AutonomyMode, PermissionDecision};
 
@@ -1612,4 +1612,228 @@ fn denylist_covers_the_name_that_the_server_uses() {
     let broker = PermissionBroker::new(config, dir.path().to_path_buf());
     let verdict = broker.evaluate_mention(&cut, false, &PolicyOverlay::default());
     assert!(matches!(verdict, BrokerVerdict::Deny { .. }), "{verdict:?}");
+}
+
+/// One row of the table in §3.3: which kinds of origin it is about.
+#[derive(Clone, Copy, Debug)]
+struct Row {
+    name: &'static str,
+    action: BrowserActionKind,
+    local: bool,
+    listed: bool,
+    opened: bool,
+    /// Plan, Supervised, Auto-Workspace, YOLO.
+    cells: [char; 4],
+}
+
+fn verdict_char(verdict: &BrokerVerdict) -> char {
+    match verdict {
+        BrokerVerdict::Allow { .. } => 'A',
+        BrokerVerdict::Ask { .. } => '?',
+        BrokerVerdict::Deny { .. } => 'D',
+    }
+}
+
+const MODES: [AutonomyMode; 4] = [
+    AutonomyMode::Plan,
+    AutonomyMode::Supervised,
+    AutonomyMode::AutoWorkspace,
+    AutonomyMode::Yolo,
+];
+
+#[test]
+fn browser_matrix() {
+    use BrowserActionKind::{Act, Eval, Open, Read};
+    let row = |name, action, local, listed, opened, cells: &str| {
+        let mut chars = cells.chars();
+        let cells = std::array::from_fn(|_| chars.next().expect("four cells"));
+        Row {
+            name,
+            action,
+            local,
+            listed,
+            opened,
+            cells,
+        }
+    };
+    let mut rows = vec![
+        row("read local", Read, true, false, true, "AAAA"),
+        row("read listed", Read, false, true, true, "DAAA"),
+        row("read opened", Read, false, false, true, "DAAA"),
+        row("read other", Read, false, false, false, "D???"),
+        row("open local", Open, true, false, true, "D?AA"),
+        row("open listed", Open, false, true, true, "D?AA"),
+        row("open opened", Open, false, false, true, "D?AA"),
+        row("open other", Open, false, false, false, "D???"),
+    ];
+    for action in [Act, Eval] {
+        rows.push(row("act local", action, true, false, true, "D?AA"));
+        rows.push(row("act listed", action, false, true, true, "D?AA"));
+        rows.push(row("act opened", action, false, false, true, "D??A"));
+        rows.push(row("act unapproved", action, false, false, false, "D???"));
+    }
+
+    let state = TempDir::new().expect("state");
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+    for row in rows {
+        let access = BrowserAccess {
+            session_id: "s1",
+            action: row.action,
+            origin: "http://a.test",
+            local: row.local,
+            listed: row.listed,
+            opened: row.opened,
+        };
+        for (mode, expected) in MODES.into_iter().zip(row.cells) {
+            let verdict = broker.evaluate_browser(mode, &access, &PolicyOverlay::default());
+            assert_eq!(verdict_char(&verdict), expected, "{} in {mode:?}", row.name);
+
+            // A workspace that is not trusted clamps every mode to Plan.
+            let clamped = broker.evaluate_browser(mode, &access, &PolicyOverlay::read_only());
+            assert_eq!(
+                verdict_char(&clamped),
+                row.cells[0],
+                "{} in {mode:?} clamped",
+                row.name
+            );
+        }
+        // "Allow for session" never opens what Plan mode denies.
+        broker.grant_session_allow(
+            "s1",
+            &row.action.grant_name("http://a.test"),
+            ToolActionKind::External,
+        );
+        let plan = broker.evaluate_browser(AutonomyMode::Plan, &access, &PolicyOverlay::default());
+        assert_eq!(verdict_char(&plan), row.cells[0], "{} granted", row.name);
+        let clamped =
+            broker.evaluate_browser(AutonomyMode::Yolo, &access, &PolicyOverlay::read_only());
+        assert_eq!(verdict_char(&clamped), row.cells[0], "{} granted", row.name);
+        broker.clear_session_grants("s1");
+    }
+}
+
+#[test]
+fn a_browser_grant_is_for_one_origin_and_one_group() {
+    use BrowserActionKind::{Act, Eval, Open, Read};
+    let state = TempDir::new().expect("state");
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+    let ask = |session_id, action, origin| {
+        let access = BrowserAccess {
+            session_id,
+            action,
+            origin,
+            local: false,
+            listed: false,
+            opened: false,
+        };
+        verdict_char(&broker.evaluate_browser(
+            AutonomyMode::Supervised,
+            &access,
+            &PolicyOverlay::default(),
+        ))
+    };
+    broker.grant_session_allow(
+        "s1",
+        &Open.grant_name("http://a.test"),
+        ToolActionKind::External,
+    );
+    assert_eq!(ask("s1", Open, "http://a.test"), 'A');
+    for action in [Read, Act, Eval] {
+        assert_eq!(ask("s1", action, "http://a.test"), '?', "{action:?}");
+    }
+    for origin in ["https://a.test", "http://a.test:8080", "http://b.a.test"] {
+        assert_eq!(ask("s1", Open, origin), '?', "{origin}");
+    }
+    assert_eq!(ask("s2", Open, "http://a.test"), '?');
+}
+
+#[test]
+fn browser_arguments_never_reach_questions_or_the_audit() {
+    let dir = TempDir::new().expect("dir");
+    let broker = PermissionBroker::new(PermissionsConfig::default(), dir.path().to_path_buf());
+    let store = EventStore::open(&dir.path().join("zeal.db")).expect("store");
+    let session = store.create_session("C:\\repo", None).expect("session");
+
+    let cases = [
+        (
+            "native",
+            "browser_type",
+            r#"{"ref":7,"text":"hunter2","submit":true}"#,
+        ),
+        (
+            "native",
+            "browser_eval_js",
+            r#"{"expression":"login('hunter2')"}"#,
+        ),
+        (
+            "native",
+            "browser_open",
+            r#"{"url":"http://u:hunter2@a.test/p?token=hunter2#hunter2"}"#,
+        ),
+        (
+            "claude",
+            "mcp__zeal__zeal_browser_type",
+            r#"{"ref":7,"text":"hunter2"}"#,
+        ),
+        (
+            "codex",
+            "zeal_browser_eval_js",
+            r#"{"expression":"hunter2","extra":"hunter2"}"#,
+        ),
+        // An agent over ACP names the tool only by its kind.
+        ("acp", "External", r#"{"ref":7,"text":"hunter2"}"#),
+        ("acp", "External", r#"{"expression":"hunter2"}"#),
+        ("claude", "mcp__zeal__zeal_browser_type", "not json hunter2"),
+    ];
+    for (index, (backend, tool, args)) in cases.into_iter().enumerate() {
+        let mut req = make_request("s1", tool, ToolActionKind::External, vec![], None);
+        req.backend = backend.to_string();
+        req.raw_args_json = args.to_string();
+        let ws = TempDir::new().expect("ws");
+        let verdict = broker.evaluate(AutonomyMode::Supervised, ws.path(), &req);
+        assert!(
+            !format!("{verdict:?}").contains("hunter2"),
+            "question of {tool} {args}"
+        );
+        store
+            .record_permission_audit(&PermissionAuditRecord {
+                id: index.to_string(),
+                session_id: session.id.clone(),
+                agent_id: None,
+                backend: backend.to_string(),
+                tool_name: tool.to_string(),
+                args_json: args.to_string(),
+                decision: PermissionDecision::AllowOnce,
+                rule_matched: "test".to_string(),
+                decided_by: "test".to_string(),
+                created_at: 0,
+            })
+            .expect("audit");
+    }
+    let audit = store.list_permission_audit(&session.id).expect("list");
+    assert_eq!(audit.len(), cases.len());
+    for row in &audit {
+        assert!(!row.args_json.contains("hunter2"), "{}", row.args_json);
+    }
+    assert!(audit[0].args_json.contains(r#""text_characters":7"#));
+    assert!(audit[0].args_json.contains(r#""ref":7"#));
+
+    // Arguments of other tools stay as they are.
+    let other = r#"{"command":"ls","text":"kept"}"#;
+    store
+        .record_permission_audit(&PermissionAuditRecord {
+            id: "other".to_string(),
+            session_id: session.id.clone(),
+            agent_id: None,
+            backend: "claude".to_string(),
+            tool_name: "Bash".to_string(),
+            args_json: other.to_string(),
+            decision: PermissionDecision::AllowOnce,
+            rule_matched: "test".to_string(),
+            decided_by: "test".to_string(),
+            created_at: 1,
+        })
+        .expect("audit");
+    let audit = store.list_permission_audit(&session.id).expect("list");
+    assert!(audit.iter().any(|row| row.args_json == other));
 }

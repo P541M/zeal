@@ -727,3 +727,20 @@ fn event_store_refuses_phase_5_events() {
             .is_empty()
     );
 }
+
+#[test]
+fn an_unreadable_origin_entry_is_a_config_error() {
+    let path = std::path::Path::new("config.toml");
+    for list in ["allowed_origins", "blocked_origins"] {
+        let raw = format!("[browser]\n{list} = [\"a.test\", \"http://hunter2\"]\n");
+        let err = ZealConfig::parse(path, &raw).expect_err("a scheme is not a host");
+        let text = err.to_string();
+        assert!(
+            text.contains(&format!("[browser] {list}: entry 2")),
+            "{text}"
+        );
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+    let good = "[browser]\nallowed_origins = [\"a.test\", \"localhost:3000\", \"*.b.test\"]\n";
+    ZealConfig::parse(path, good).expect("host patterns");
+}
