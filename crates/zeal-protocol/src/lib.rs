@@ -482,6 +482,17 @@ pub struct BackendAvailability {
     pub available: bool,
 }
 
+/// What the sandbox of the daemon's system can enforce.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SandboxSupport {
+    pub network_block: bool,
+    pub network_allowlist: bool,
+    pub syscall_filter: bool,
+    /// Only looked up if the settings ask for a container, which takes a while.
+    pub app_container: bool,
+}
+
 /// Source of a context item pinned to a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1626,6 +1637,8 @@ pub enum ServerEvent {
         /// Why the text is not in effect, if it is not: the last valid settings still are.
         #[serde(default)]
         problem: Option<String>,
+        #[serde(default)]
+        sandbox_support: Option<SandboxSupport>,
     },
     SettingsReloaded {
         raw_toml: SecretText,
@@ -1639,6 +1652,8 @@ pub enum ServerEvent {
         /// Why the text is not in effect, if it is not: the last valid settings still are.
         #[serde(default)]
         problem: Option<String>,
+        #[serde(default)]
+        sandbox_support: Option<SandboxSupport>,
     },
     ProfileStatsReport {
         stats: ProfileStats,

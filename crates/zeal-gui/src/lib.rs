@@ -9,6 +9,7 @@ pub mod markdown;
 pub mod models;
 pub mod palette;
 pub mod right_pane;
+pub mod sandbox_settings;
 pub mod settings_model;
 pub mod shortcuts;
 pub mod state;

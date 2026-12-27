@@ -1765,6 +1765,7 @@ async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
                 available_backends: Vec::new(),
                 restart_required: vec!["ipc_endpoint".to_string()],
                 problem: None,
+                sandbox_support: None,
             },
             true,
         ),
@@ -1779,6 +1780,7 @@ async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
                 available_backends: Vec::new(),
                 restart_required: vec![],
                 problem: Some("line 3: invalid type".to_string()),
+                sandbox_support: None,
             },
             true,
         ),
@@ -1976,6 +1978,7 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
             available_backends: avail.clone(),
             restart_required: Vec::new(),
             problem: None,
+            sandbox_support: None,
         },
         ServerEvent::SettingsReloaded {
             raw_toml: SecretText::from(""),
@@ -1984,6 +1987,7 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
             available_backends: avail,
             restart_required: Vec::new(),
             problem: None,
+            sandbox_support: None,
         },
     ];
     for (idx, event) in evs.into_iter().enumerate() {
@@ -2357,4 +2361,17 @@ fn browser_text_and_frames_are_not_in_debug_output() {
         assert!(dbg.contains("<redacted>"), "missing redaction in: {dbg}");
         assert!(!dbg.contains(secret), "debug output leaked secret: {dbg}");
     }
+}
+
+#[test]
+fn settings_events_without_sandbox_support_still_parse() {
+    let json = r#"{"type":"settings_snapshot","raw_toml":"","sha256":"h"}"#;
+    let event: ServerEvent = serde_json::from_str(json).expect("event");
+    assert!(matches!(
+        event,
+        ServerEvent::SettingsSnapshot {
+            sandbox_support: None,
+            ..
+        }
+    ));
 }

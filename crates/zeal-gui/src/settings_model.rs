@@ -9,8 +9,8 @@ use zeal_core::ZealConfig;
 use zeal_protocol::{
     ApiKeySource, AuditLogEntry, ClientCommand, DailyActivityBucket, DetectedBrowser,
     DiskUsageReport, ExtensionScope, KeptWorktree, LlmProviderKind, McpServerInfo, MemoryEntry,
-    PluginInfo, ProfileStats, ProviderKeyStatus, SecretText, SkillInfo, SkillState, UsageRow,
-    redact_secrets,
+    PluginInfo, ProfileStats, ProviderKeyStatus, SandboxSupport, SecretText, SkillInfo, SkillState,
+    UsageRow, redact_secrets,
 };
 
 /// Longest time that the daemon reports usage for.
@@ -174,7 +174,9 @@ impl SettingsSection {
             Self::SkillsHub => "skills hub skill.md custom prompt new skill",
             Self::Plugins => "plugins extensions marketplace",
             Self::McpServers => "mcp model context protocol servers stdio http restart",
-            Self::Permissions => "permissions sandbox workspace trust audit log policy allow deny",
+            Self::Permissions => {
+                "permissions sandbox network allowlist hosts appcontainer syscall filter workspace trust audit log policy allow deny"
+            }
             Self::Hooks => "hooks pre post tool lifecycle",
             Self::ContextMemory => "context memory compaction pin memories",
             Self::BrowserPreview => {
@@ -217,6 +219,7 @@ pub enum SettingsFocus {
     NewSkillBody,
     AccentHex,
     DefaultModel,
+    AllowlistHost,
     MemoryFilter,
     AuditFilter,
     AllowedOrigin,
@@ -1297,6 +1300,11 @@ pub struct SettingsViewState {
     raw_editor_sent: Option<HiddenString>,
     pub accent_input: String,
     pub default_model_input: String,
+    /// The host that is being typed for the network allowlist.
+    pub host_input: String,
+    /// The entry that was sent to be saved. The field keeps it until the file holds it.
+    pub(crate) host_sent: Option<String>,
+    pub sandbox_support: Option<SandboxSupport>,
 
     // Masked API key entry
     pub api_key_entry: Option<ApiKeyEntry>,
@@ -1394,6 +1402,9 @@ impl Default for SettingsViewState {
             raw_editor_sent: None,
             accent_input: String::new(),
             default_model_input: ZealConfig::default().llm.default_model,
+            host_input: String::new(),
+            host_sent: None,
+            sandbox_support: None,
             api_key_entry: None,
             skills: Vec::new(),
             plugins: Vec::new(),
@@ -1505,6 +1516,8 @@ impl SettingsViewState {
         self.allowed_origin_input.clear();
         self.blocked_origin_input.clear();
         self.origin_sent = None;
+        self.host_input.clear();
+        self.host_sent = None;
         self.clear_profile_armed = None;
         self.feedback_message = None;
         self.feedback_is_error = false;
@@ -1702,7 +1715,7 @@ impl SettingsViewState {
         })
     }
 
-    fn show_error(&mut self, message: &str) {
+    pub(crate) fn show_error(&mut self, message: &str) {
         self.feedback_message = Some(message.to_string());
         self.feedback_is_error = true;
     }
@@ -2171,6 +2184,7 @@ impl SettingsViewState {
                     self.origin_input(list).clear();
                 }
             }
+            self.host_saved(&cfg.sandbox.network_allowlist);
         }
 
         let own_save = self

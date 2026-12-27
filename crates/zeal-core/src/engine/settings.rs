@@ -24,8 +24,9 @@ use zeal_agents::{builtin_acp_presets, process::resolve_cli};
 use zeal_llm::{SecretStore, SecretString};
 use zeal_protocol::{
     ApiKeySource, BackendAvailability, BackendKind, EventEnvelope, LlmProviderKind,
-    ProviderKeyStatus, SecretText, ServerEvent, SkillState,
+    ProviderKeyStatus, SandboxSupport, SecretText, ServerEvent, SkillState,
 };
+use zeal_sandbox::SandboxRunner;
 use zeal_tools::lsp::LspManager;
 use zeal_tools::sha256_hex;
 
@@ -98,6 +99,7 @@ struct SettingsState {
     available_backends: Vec<BackendAvailability>,
     restart_required: Vec<String>,
     problem: Option<String>,
+    sandbox_support: SandboxSupport,
 }
 
 impl SettingsState {
@@ -112,6 +114,7 @@ impl SettingsState {
                 available_backends: self.available_backends,
                 restart_required: self.restart_required,
                 problem: self.problem,
+                sandbox_support: Some(self.sandbox_support),
             },
         }
     }
@@ -224,7 +227,19 @@ impl SettingsChange {
             .collect();
         let current_cfg = self.live.current();
         let available_backends = probe_available_backends(&current_cfg, &self.source.config_dir);
+        // Finding out whether there are containers runs one. Callers are on a blocking thread.
+        let capabilities = if current_cfg.sandbox.app_container {
+            SandboxRunner::capabilities()
+        } else {
+            SandboxRunner::capabilities_without_container()
+        };
         SettingsState {
+            sandbox_support: SandboxSupport {
+                network_block: capabilities.network_block,
+                network_allowlist: capabilities.network_allowlist,
+                syscall_filter: capabilities.syscall_filter,
+                app_container: capabilities.app_container,
+            },
             raw_toml: SecretText::new(raw),
             sha256,
             provider_keys,
@@ -355,6 +370,7 @@ impl CoreEngine {
             available_backends: state.available_backends,
             restart_required: state.restart_required,
             problem: state.problem,
+            sandbox_support: Some(state.sandbox_support),
         }))
     }
 

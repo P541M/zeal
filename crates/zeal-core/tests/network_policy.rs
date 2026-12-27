@@ -21,8 +21,8 @@ use zeal_agents::{
 };
 use zeal_core::{BackendRegistry, CommandOutcome, CoreEngine, EventStore, ZealConfig};
 use zeal_protocol::{
-    AutonomyMode, BackendKind, ClientCommand, EventEnvelope, SecretText, ServerEvent,
-    TaskIsolation, WorkspaceRef,
+    AutonomyMode, BackendKind, ClientCommand, EventEnvelope, SandboxSupport, SecretText,
+    ServerEvent, TaskIsolation, WorkspaceRef,
 };
 use zeal_sandbox::{SandboxPolicy, SandboxRunner};
 
@@ -648,5 +648,28 @@ async fn the_terminal_is_not_available_with_app_container() {
         "app_container"
     };
     assert!(reason.contains(expected), "{reason}");
+    harness.shutdown().await;
+}
+
+/// Frontends show it next to the settings.
+#[tokio::test]
+async fn the_settings_say_what_the_system_can_enforce() {
+    let harness = Harness::new("").await;
+    let CommandOutcome::Direct(ServerEvent::SettingsSnapshot {
+        sandbox_support, ..
+    }) = harness.command(ClientCommand::GetSettings).await
+    else {
+        panic!("expected SettingsSnapshot");
+    };
+    let capabilities = SandboxRunner::capabilities_without_container();
+    assert_eq!(
+        sandbox_support,
+        Some(SandboxSupport {
+            network_block: capabilities.network_block,
+            network_allowlist: capabilities.network_allowlist,
+            syscall_filter: capabilities.syscall_filter,
+            app_container: false,
+        })
+    );
     harness.shutdown().await;
 }

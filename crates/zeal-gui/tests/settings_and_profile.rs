@@ -217,6 +217,7 @@ reduced_motion = true
         available_backends: Vec::new(),
         restart_required: vec![],
         problem: None,
+        sandbox_support: None,
     }));
 
     assert_eq!(state.theme_preference, ThemePreference::Light);
@@ -248,6 +249,7 @@ surface_style = "solid"
         available_backends: Vec::new(),
         restart_required: vec![],
         problem: None,
+        sandbox_support: None,
     }));
     assert_eq!(state.theme_preference, ThemePreference::System);
     state.set_system_dark(true);
@@ -562,6 +564,7 @@ fn settings_concurrency_unsaved_edits_rejection_and_disconnect() {
         available_backends: Vec::new(),
         restart_required: vec![],
         problem: None,
+        sandbox_support: None,
     }));
 
     state.settings.open_raw_editor();
@@ -595,6 +598,7 @@ fn settings_concurrency_unsaved_edits_rejection_and_disconnect() {
         available_backends: Vec::new(),
         restart_required: vec!["logging.level".to_string()],
         problem: None,
+        sandbox_support: None,
     }));
     assert!(!state.settings.saving_config);
     assert!(state.settings.raw_editor_outdated);
@@ -662,6 +666,7 @@ fn api_key_entry_is_masked_never_logged_and_cleared_on_send_and_close() {
         available_backends: Vec::new(),
         restart_required: vec![],
         problem: None,
+        sandbox_support: None,
     }));
 
     state.settings.begin_api_key_entry(LlmProviderKind::Gemini);
@@ -887,6 +892,7 @@ fn snapshot(raw: &str, sha: &str) -> EventEnvelope {
         available_backends: Vec::new(),
         restart_required: vec![],
         problem: None,
+        sandbox_support: None,
     })
 }
 
@@ -962,6 +968,7 @@ fn unsaved_config_text_survives_other_pages_and_typing_while_saving() {
         available_backends: Vec::new(),
         restart_required: vec![],
         problem: None,
+        sandbox_support: None,
     }));
     assert!(!state.settings.raw_editor_outdated);
     assert!(state.settings.raw_editor_dirty);
@@ -1316,6 +1323,7 @@ fn a_changed_preset_applies_at_once() {
         available_backends: Vec::new(),
         restart_required: Vec::new(),
         problem: None,
+        sandbox_support: None,
     }));
     assert_eq!(state.shortcuts.label(ShortcutAction::Palette), "Ctrl+K");
     assert_eq!(state.key_target(), KeyTarget::Composer);

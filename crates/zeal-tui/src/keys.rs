@@ -147,6 +147,7 @@ mod tests {
             available_backends: Vec::new(),
             restart_required: Vec::new(),
             problem: None,
+            sandbox_support: None,
         }
     }
 

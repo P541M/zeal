@@ -1696,6 +1696,7 @@ mod tests {
             available_backends: Vec::new(),
             restart_required: Vec::new(),
             problem: None,
+            sandbox_support: None,
         }));
         let screen = draw_app(&app, 80, 24);
         assert!(screen.contains("# from another client"), "{screen}");

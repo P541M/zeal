@@ -1220,6 +1220,7 @@ impl TuiApp {
                 available_backends: _,
                 restart_required,
                 problem,
+                ..
             } => {
                 self.apply_preset(&raw_toml, problem.as_deref());
                 self.settings.set_config(
@@ -1238,6 +1239,7 @@ impl TuiApp {
                 available_backends: _,
                 restart_required,
                 problem,
+                ..
             } => {
                 self.apply_preset(&raw_toml, problem.as_deref());
                 self.settings.set_config(
