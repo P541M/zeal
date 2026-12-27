@@ -1729,7 +1729,10 @@ fn main() -> Result<()> {
         if own_console {
             console::release();
         }
-        run_gui(opts).context("zeal gui failed")?;
+        run_gui(opts)
+            // Without a console the returned error is shown nowhere.
+            .inspect_err(|err| tracing::error!(error = %err, "zeal gui failed"))
+            .context("zeal gui failed")?;
         return Ok(());
     }
 
