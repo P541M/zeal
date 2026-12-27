@@ -821,6 +821,8 @@ pub struct LeftPaneState {
     pub thread_menu_session_id: Option<String>,
     /// Window-space `(x, y)` position where the 3-dots trigger was clicked.
     pub thread_menu_anchor: Option<(i32, i32)>,
+    /// Whether the inline "Add to project" picker inside the thread menu is expanded.
+    pub thread_menu_assign_open: bool,
     /// Session currently being renamed inline in the left pane.
     pub renaming_session_id: Option<String>,
     /// Editable draft title while `renaming_session_id` is active.
@@ -923,6 +925,7 @@ impl LeftPaneState {
     pub fn close_thread_menu(&mut self) {
         self.thread_menu_session_id = None;
         self.thread_menu_anchor = None;
+        self.thread_menu_assign_open = false;
     }
 
     /// Starts inline renaming for `session_id`, pre-filling `current_title`.
@@ -955,6 +958,63 @@ impl LeftPaneState {
         pinned
     }
 
+    /// Returns unpinned, non-archived sessions that are not assigned to any project
+    /// (empty `workspace_root`), ordered most-recent first.
+    #[must_use]
+    pub fn unassigned_sessions<'a>(
+        &self,
+        sessions: &'a [SessionSummary],
+    ) -> Vec<&'a SessionSummary> {
+        let filter = self.thread_filter.trim().to_lowercase();
+        let mut unassigned: Vec<&'a SessionSummary> = sessions
+            .iter()
+            .filter(|s| {
+                !s.pinned
+                    && !s.archived
+                    && s.workspace_root.trim().is_empty()
+                    && s.title.to_lowercase().contains(&filter)
+            })
+            .collect();
+        unassigned.sort_by_key(|s| std::cmp::Reverse(session_activity_ts(s)));
+        unassigned
+    }
+
+    /// Returns all known non-empty project workspace roots in sidebar order.
+    #[must_use]
+    pub fn known_projects(
+        &self,
+        sessions: &[SessionSummary],
+        active_workspace: &str,
+    ) -> Vec<String> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut projects: Vec<String> = Vec::new();
+        let mut push_ws = |ws: &str| {
+            let trimmed = ws.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let key = normalize_workspace_key(trimmed);
+            if seen.insert(key) {
+                projects.push(trimmed.to_string());
+            }
+        };
+        for s in sessions {
+            push_ws(&s.workspace_root);
+        }
+        push_ws(active_workspace);
+        projects.sort_by_key(|ws_root| {
+            let key = normalize_workspace_key(ws_root);
+            let pinned = self.pinned_projects.contains(&key);
+            let pos = self
+                .project_order
+                .iter()
+                .position(|k| k == &key)
+                .unwrap_or(usize::MAX);
+            (!pinned, pos)
+        });
+        projects
+    }
+
     /// Groups unpinned, non-archived sessions matching `thread_filter` by workspace,
     /// ordered most-recent first within each workspace.
     #[must_use]
@@ -968,6 +1028,7 @@ impl LeftPaneState {
         for session in sessions.iter().filter(|session| {
             !session.pinned
                 && !session.archived
+                && !session.workspace_root.trim().is_empty()
                 && (session.title.to_lowercase().contains(&filter)
                     || session.workspace_root.to_lowercase().contains(&filter))
         }) {

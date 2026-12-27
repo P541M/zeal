@@ -1739,6 +1739,27 @@ impl CoreEngine {
                 Ok(CommandOutcome::Sessions(summaries))
             }
 
+            ClientCommand::MoveSessionWorkspace {
+                session_id,
+                workspace_root,
+            } => {
+                let store = Arc::clone(&self.store);
+                let summaries = tokio::task::spawn_blocking(move || {
+                    store.move_session_workspace(&session_id, &workspace_root)?;
+                    store.list_session_summaries()
+                })
+                .await
+                .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))??;
+                let _ = self.tx.send(EventEnvelope {
+                    session_id: String::new(),
+                    seq: 0,
+                    event: ServerEvent::SessionList {
+                        sessions: summaries.clone(),
+                    },
+                });
+                Ok(CommandOutcome::Sessions(summaries))
+            }
+
             ClientCommand::DeleteSession { session_id } => {
                 let maybe_cancel = {
                     let turns = self.session_turns.lock().await;

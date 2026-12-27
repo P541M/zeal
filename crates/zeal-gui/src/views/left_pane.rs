@@ -31,6 +31,7 @@ pub(crate) fn render_left_pane(
         .unwrap_or(0);
 
     let pinned = state.left_pane.pinned_sessions(&state.sessions);
+    let unassigned = state.left_pane.unassigned_sessions(&state.sessions);
     let grouped = state
         .left_pane
         .unpinned_sessions_by_workspace(&state.sessions);
@@ -53,7 +54,8 @@ pub(crate) fn render_left_pane(
     let project_order_snapshot: Vec<String> = grouped.iter().map(|(ws, _)| ws.clone()).collect();
     app.project_header_bounds.borrow_mut().clear();
 
-    let has_any_rows = !pinned.is_empty() || !grouped.is_empty() || !archived.is_empty();
+    let has_any_rows =
+        !pinned.is_empty() || !unassigned.is_empty() || !grouped.is_empty() || !archived.is_empty();
     let mut row_uid = 0usize;
 
     let render_session_row =
@@ -108,6 +110,7 @@ pub(crate) fn render_left_pane(
 
             let sid = session_id.clone();
             let menu_sid = session_id.clone();
+            let right_click_sid = session_id.clone();
             let menu_open = open_menu_sid.as_deref() == Some(session_id.as_str());
             let grp = format!("thread-row-grp-{uid}");
             div()
@@ -128,6 +131,20 @@ pub(crate) fn render_left_pane(
                 .when(!active, |row| {
                     row.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                 })
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |app, ev: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        app.state.left_pane.close_project_menu();
+                        app.state.left_pane.thread_menu_session_id = Some(right_click_sid.clone());
+                        app.state.left_pane.thread_menu_anchor = Some((
+                            f32::from(ev.position.x).round() as i32,
+                            f32::from(ev.position.y).round() as i32,
+                        ));
+                        app.state.left_pane.thread_menu_assign_open = false;
+                        cx.notify();
+                    }),
+                )
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                     app.state.left_pane.close_thread_menu();
                     app.switch_to_session(sid.clone(), cx);
@@ -241,6 +258,14 @@ pub(crate) fn render_left_pane(
                     .child("Pinned"),
             );
             for s in pinned {
+                let uid = row_uid;
+                row_uid += 1;
+                scroll = scroll.child(render_session_row(s, uid, cx));
+            }
+        }
+
+        if !unassigned.is_empty() {
+            for s in unassigned {
                 let uid = row_uid;
                 row_uid += 1;
                 scroll = scroll.child(render_session_row(s, uid, cx));
@@ -955,8 +980,40 @@ pub(crate) fn render_thread_menu_overlay(
         .map(|(x, y)| (x as f32, y as f32))
         .unwrap_or((180.0, 120.0));
 
-    let menu_w = 134.0_f32;
-    let menu_h = 120.0_f32;
+    let is_outside_project = session.workspace_root.trim().is_empty();
+    let current_ws_norm = session
+        .workspace_root
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let available_projects: Vec<(String, String)> = app
+        .state
+        .left_pane
+        .known_projects(&app.state.sessions, &app.state.workspace_root)
+        .into_iter()
+        .filter(|ws| {
+            is_outside_project
+                || ws
+                    .replace('\\', "/")
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase()
+                    != current_ws_norm
+        })
+        .map(|ws| {
+            let label = app.state.left_pane.project_display_name(&ws);
+            (ws, label)
+        })
+        .collect();
+    let show_assign_option = is_outside_project || !available_projects.is_empty();
+    let assign_open = app.state.left_pane.thread_menu_assign_open && show_assign_option;
+
+    let menu_w = if assign_open { 196.0_f32 } else { 156.0_f32 };
+    let extra_h = if assign_open {
+        ((available_projects.len().min(6) + 1) as f32) * 26.0 + 12.0
+    } else {
+        0.0
+    };
+    let menu_h = 152.0_f32 + extra_h;
     let left_px = (anchor_x + 10.0)
         .min((window_width - menu_w - 12.0).max(8.0))
         .max(8.0);
@@ -971,6 +1028,8 @@ pub(crate) fn render_thread_menu_overlay(
     let is_archived = session.archived;
     let archive_sid = session.session_id.clone();
     let next_archived = !session.archived;
+    let assign_sid = session.session_id.clone();
+    let browse_sid = session.session_id.clone();
     let delete_sid = session.session_id.clone();
     let dur = popup_duration(app.state.appearance.reduced_motion);
 
@@ -1086,6 +1145,119 @@ pub(crate) fn render_thread_menu_overlay(
                                 app.archive_session(archive_sid.clone(), next_archived, cx);
                             })),
                     )
+                    .when(show_assign_option, |menu| {
+                        let assign_label = if is_outside_project {
+                            "Add to project"
+                        } else {
+                            "Move to project"
+                        };
+                        menu.child(
+                            div()
+                                .id("thread-menu-assign-project")
+                                .cursor_pointer()
+                                .px_2()
+                                .py_1()
+                                .rounded_lg()
+                                .when(assign_open, |el| {
+                                    el.bg(ThemeTokens::color(tokens.surface_subtle))
+                                })
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(lucide_icon(
+                                            Icon::FolderPlus,
+                                            12.5,
+                                            tokens.text_secondary,
+                                        ))
+                                        .child(assign_label),
+                                )
+                                .child(lucide_icon(
+                                    if assign_open {
+                                        Icon::ChevronDown
+                                    } else {
+                                        Icon::ChevronRight
+                                    },
+                                    11.0,
+                                    tokens.text_muted,
+                                ))
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                    app.state.left_pane.thread_menu_assign_open =
+                                        !app.state.left_pane.thread_menu_assign_open;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(assign_open, |menu| {
+                        let mut proj_list = div()
+                            .id("thread-menu-project-picker")
+                            .max_h(px(156.0))
+                            .overflow_y_scroll()
+                            .pl_2()
+                            .py_0p5()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5();
+                        for (p_idx, (ws_root, label)) in available_projects.iter().enumerate() {
+                            let target_ws = ws_root.clone();
+                            let target_sid = assign_sid.clone();
+                            proj_list = proj_list.child(
+                                div()
+                                    .id(("thread-assign-proj", p_idx))
+                                    .cursor_pointer()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(radius::ROW))
+                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(lucide_icon(Icon::Folder, 11.5, tokens.text_muted))
+                                    .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                        app.assign_session_to_project(
+                                            target_sid.clone(),
+                                            target_ws.clone(),
+                                            cx,
+                                        );
+                                    })),
+                            );
+                        }
+                        let browse_sid_click = browse_sid.clone();
+                        proj_list = proj_list.child(
+                            div()
+                                .id("thread-assign-browse-folder")
+                                .cursor_pointer()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(radius::ROW))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.accent_text))
+                                .child(lucide_icon(Icon::FolderOpen, 11.5, tokens.accent_text))
+                                .child("Choose folder…")
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    app.browse_and_assign_session_to_project(
+                                        browse_sid_click.clone(),
+                                        cx,
+                                    );
+                                })),
+                        );
+                        menu.child(proj_list)
+                    })
                     .child(
                         div()
                             .id("thread-menu-delete")

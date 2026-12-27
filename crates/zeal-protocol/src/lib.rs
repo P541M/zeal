@@ -829,6 +829,10 @@ pub enum ClientCommand {
         session_id: String,
         archived: bool,
     },
+    MoveSessionWorkspace {
+        session_id: String,
+        workspace_root: String,
+    },
     DeleteSession {
         session_id: String,
     },
@@ -1193,6 +1197,7 @@ impl ClientCommand {
                 | Self::RenameSession { .. }
                 | Self::PinSession { .. }
                 | Self::ArchiveSession { .. }
+                | Self::MoveSessionWorkspace { .. }
                 | Self::DeleteSession { .. }
                 | Self::StartTerminal { .. }
                 | Self::RunTerminalInput { .. }

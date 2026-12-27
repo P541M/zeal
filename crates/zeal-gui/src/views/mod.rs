@@ -822,6 +822,72 @@ impl ZealGuiApp {
         }
     }
 
+    pub(crate) fn assign_session_to_project(
+        &mut self,
+        session_id: String,
+        workspace_root: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.left_pane.close_thread_menu();
+        let trimmed = workspace_root.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(session) = self
+            .state
+            .sessions
+            .iter_mut()
+            .find(|s| s.session_id == session_id)
+        {
+            session.workspace_root = trimmed.clone();
+        }
+        if self.state.active_session_id.as_deref() == Some(session_id.as_str()) {
+            self.state.workspace_root = trimmed.clone();
+            self.send(ClientCommand::GetWorkspaceInfo {
+                workspace_root: trimmed.clone(),
+            });
+            self.send(ClientCommand::GetWorkspaceTrust {
+                workspace: WorkspaceRef::Path {
+                    workspace_root: trimmed.clone(),
+                },
+            });
+        }
+        let proj_name = self.state.left_pane.project_display_name(&trimmed);
+        self.send(ClientCommand::MoveSessionWorkspace {
+            session_id,
+            workspace_root: trimmed,
+        });
+        self.state.status_message = Some(format!("Added chat to {proj_name}"));
+        cx.notify();
+    }
+
+    pub(crate) fn browse_and_assign_session_to_project(
+        &mut self,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.left_pane.close_thread_menu();
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose project folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let ws_root = path.to_string_lossy().into_owned();
+            let _ = this.update(cx, |app, cx| {
+                app.assign_session_to_project(session_id, ws_root, cx);
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn delete_session(&mut self, session_id: String, cx: &mut Context<Self>) {
         self.state.left_pane.close_thread_menu();
         if self.state.left_pane.renaming_session_id.as_deref() == Some(session_id.as_str()) {
