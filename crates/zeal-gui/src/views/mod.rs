@@ -41,6 +41,7 @@ use gpui::{
     prelude::*, px, rgba,
 };
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -141,6 +142,18 @@ pub(crate) fn caret_bar(visible: bool, height_px: f32, tokens: &ThemeTokens) -> 
         )
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ProjectDragState {
+    pub workspace_root: String,
+    pub display_name: String,
+    pub start_y: f32,
+    pub current_y: f32,
+    pub active: bool,
+    pub was_collapsed: bool,
+    pub target_index: usize,
+    pub project_order: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaneResizeSide {
     Left,
@@ -176,6 +189,10 @@ pub struct ZealGuiApp {
     pub(crate) theme_preset_menu_open: bool,
     pub(crate) opacity_dragging: bool,
     pub(crate) opacity_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(crate) project_expand_anims: HashMap<String, SmoothValue>,
+    pub(crate) project_expand_values: HashMap<String, f32>,
+    pub(crate) project_drag: Option<ProjectDragState>,
+    pub(crate) project_header_bounds: Rc<RefCell<Vec<(String, f32, f32)>>>,
     left_pane_anim: SmoothValue,
     right_pane_anim: SmoothValue,
     context_gauge_anim: SmoothValue,
@@ -296,6 +313,10 @@ impl ZealGuiApp {
             theme_preset_menu_open: false,
             opacity_dragging: false,
             opacity_slider_bounds: Rc::new(RefCell::new(None)),
+            project_expand_anims: HashMap::new(),
+            project_expand_values: HashMap::new(),
+            project_drag: None,
+            project_header_bounds: Rc::new(RefCell::new(Vec::new())),
             left_pane_anim: SmoothValue::new(left_init, PANE_SLIDE_DURATION),
             right_pane_anim: SmoothValue::new(right_init, PANE_SLIDE_DURATION),
             context_gauge_anim: SmoothValue::new(gauge_init, CONTEXT_RING_DURATION),
@@ -949,6 +970,90 @@ impl ZealGuiApp {
                 acp_agent: self.state.acp_agent.clone(),
                 reasoning_effort: wire_effort,
             });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn start_project_pointer_down(
+        &mut self,
+        workspace_root: String,
+        display_name: String,
+        pointer_y: Pixels,
+        project_order: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let was_collapsed = self.state.left_pane.is_project_collapsed(&workspace_root);
+        let initial_idx = project_order
+            .iter()
+            .position(|w| {
+                w.replace('\\', "/").to_lowercase()
+                    == workspace_root.replace('\\', "/").to_lowercase()
+            })
+            .unwrap_or(0);
+        self.project_drag = Some(ProjectDragState {
+            workspace_root,
+            display_name,
+            start_y: f32::from(pointer_y),
+            current_y: f32::from(pointer_y),
+            active: false,
+            was_collapsed,
+            target_index: initial_idx,
+            project_order,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn update_project_drag(&mut self, pointer_y: Pixels, cx: &mut Context<Self>) {
+        let y = f32::from(pointer_y);
+        let Some(drag) = self.project_drag.as_mut() else {
+            return;
+        };
+        drag.current_y = y;
+        if !drag.active && (y - drag.start_y).abs() > 5.0 {
+            drag.active = true;
+            // Smoothly retract chats inside the project while dragging.
+            let key = drag.workspace_root.replace('\\', "/").to_lowercase();
+            self.state.left_pane.collapsed_projects.insert(key);
+            self.state.left_pane.close_project_menu();
+            self.state.left_pane.close_thread_menu();
+        }
+        if drag.active {
+            let bounds = self.project_header_bounds.borrow();
+            if !bounds.is_empty() {
+                let mut target = bounds.len().saturating_sub(1);
+                for (idx, (_, top, height)) in bounds.iter().enumerate() {
+                    let mid = top + height * 0.5;
+                    if y < mid {
+                        target = idx;
+                        break;
+                    }
+                }
+                drag.target_index = target;
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn finish_project_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.project_drag.take() else {
+            return;
+        };
+        if drag.active {
+            self.state.left_pane.reorder_project(
+                &drag.project_order,
+                &drag.workspace_root,
+                drag.target_index,
+            );
+            // Smoothly re-expand the project if it was expanded before dragging.
+            if !drag.was_collapsed {
+                let key = drag.workspace_root.replace('\\', "/").to_lowercase();
+                self.state.left_pane.collapsed_projects.remove(&key);
+            }
+        } else {
+            // Short click without dragging: toggle expand/collapse smoothly.
+            self.state
+                .left_pane
+                .toggle_project_collapsed(&drag.workspace_root);
         }
         cx.notify();
     }
@@ -2269,11 +2374,38 @@ impl Render for ZealGuiApp {
             self.reasoning_wave_phase = 0.0;
         }
 
+        // Update smooth expand/collapse animations for every visible project.
+        let mut any_project_anim = false;
+        let grouped_keys: Vec<String> = self
+            .state
+            .left_pane
+            .unpinned_sessions_by_workspace(&self.state.sessions)
+            .into_iter()
+            .map(|(ws, _)| ws.replace('\\', "/").to_lowercase())
+            .collect();
+        self.project_expand_values.clear();
+        for key in grouped_keys {
+            let collapsed = self.state.left_pane.collapsed_projects.contains(&key);
+            let target = if collapsed { 0.0 } else { 1.0 };
+            let anim = self
+                .project_expand_anims
+                .entry(key.clone())
+                .or_insert_with(|| SmoothValue::new(target, PANE_SLIDE_DURATION));
+            anim.set_target_at(target, now, reduced_motion);
+            let val = anim.value_at(now);
+            if anim.is_animating(now) {
+                any_project_anim = true;
+            }
+            anim.settle_if_done(now);
+            self.project_expand_values.insert(key, val);
+        }
+
         let any_animating = self.left_pane_anim.is_animating(now)
             || self.right_pane_anim.is_animating(now)
             || self.context_gauge_anim.is_animating(now)
             || self.reasoning_thumb_anim.is_animating(now)
-            || wave_active;
+            || wave_active
+            || any_project_anim;
         self.left_pane_anim.settle_if_done(now);
         self.right_pane_anim.settle_if_done(now);
         self.context_gauge_anim.settle_if_done(now);
@@ -2347,6 +2479,14 @@ impl Render for ZealGuiApp {
                 }),
             )
             .on_mouse_move(cx.listener(|app, ev: &MouseMoveEvent, window, cx| {
+                if app.project_drag.is_some() {
+                    if !ev.dragging() {
+                        app.finish_project_drag(cx);
+                    } else {
+                        app.update_project_drag(ev.position.y, cx);
+                    }
+                    return;
+                }
                 if app.opacity_dragging {
                     if !ev.dragging() {
                         app.finish_opacity_drag(cx);
@@ -2405,6 +2545,9 @@ impl Render for ZealGuiApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|app, _ev, _w, cx| {
+                    if app.project_drag.is_some() {
+                        app.finish_project_drag(cx);
+                    }
                     if app.opacity_dragging {
                         app.finish_opacity_drag(cx);
                     }
@@ -2424,6 +2567,9 @@ impl Render for ZealGuiApp {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|app, _ev, _w, cx| {
+                    if app.project_drag.is_some() {
+                        app.finish_project_drag(cx);
+                    }
                     if app.opacity_dragging {
                         app.finish_opacity_drag(cx);
                     }
@@ -2734,6 +2880,10 @@ impl Render for ZealGuiApp {
                     cx,
                 ),
                 |el, menu| el.child(menu),
+            )
+            .when_some(
+                left_pane::render_project_drag_ghost(self, &tokens),
+                |el, ghost| el.child(ghost),
             )
             .when_some(
                 left_pane::render_project_menu_overlay(

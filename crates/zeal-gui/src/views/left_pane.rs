@@ -9,34 +9,14 @@ use crate::shortcuts::ShortcutAction;
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
-    Animation, AnimationExt, ClickEvent, Context, FontWeight, IntoElement, ParentElement, Styled,
-    div, prelude::*, px, uniform_list,
+    Animation, AnimationExt, BoxShadow, ClickEvent, Context, FontWeight, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Styled, canvas, div, point, prelude::*, px, rgba,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
-use zeal_protocol::TaskStatus;
+use zeal_protocol::{SessionSummary, TaskStatus};
 
 /// Most tasks and subagents that are drawn.
 const MAX_ROWS: usize = 50;
-
-#[derive(Clone)]
-enum ThreadListRow {
-    PinnedHeader,
-    WorkspaceHeader {
-        workspace_root: String,
-        display_name: String,
-        pinned: bool,
-    },
-    ArchivedHeader {
-        count: usize,
-        expanded: bool,
-    },
-    Session {
-        session_id: String,
-        title: String,
-        relative_time: String,
-        active: bool,
-    },
-}
 
 pub(crate) fn render_left_pane(
     app: &ZealGuiApp,
@@ -55,55 +35,7 @@ pub(crate) fn render_left_pane(
         .left_pane
         .unpinned_sessions_by_workspace(&state.sessions);
     let archived = state.left_pane.archived_sessions(&state.sessions);
-    let mut rows: Vec<ThreadListRow> = Vec::new();
-    if !pinned.is_empty() {
-        rows.push(ThreadListRow::PinnedHeader);
-        for s in pinned {
-            rows.push(ThreadListRow::Session {
-                session_id: s.session_id.clone(),
-                title: sanitize_single_line(&s.title),
-                relative_time: format_relative_time(session_activity_ts(s), now_unix),
-                active: state.active_session_id.as_deref() == Some(s.session_id.as_str()),
-            });
-        }
-    }
-    for (ws_root, sessions) in grouped {
-        let display_name = state.left_pane.project_display_name(&ws_root);
-        let pinned = state.left_pane.is_project_pinned(&ws_root);
-        rows.push(ThreadListRow::WorkspaceHeader {
-            workspace_root: ws_root,
-            display_name,
-            pinned,
-        });
-        for s in sessions {
-            rows.push(ThreadListRow::Session {
-                session_id: s.session_id.clone(),
-                title: sanitize_single_line(&s.title),
-                relative_time: format_relative_time(session_activity_ts(s), now_unix),
-                active: state.active_session_id.as_deref() == Some(s.session_id.as_str()),
-            });
-        }
-    }
-    if !archived.is_empty() {
-        let expanded = state.left_pane.show_archived;
-        rows.push(ThreadListRow::ArchivedHeader {
-            count: archived.len(),
-            expanded,
-        });
-        if expanded {
-            for s in archived {
-                rows.push(ThreadListRow::Session {
-                    session_id: s.session_id.clone(),
-                    title: sanitize_single_line(&s.title),
-                    relative_time: format_relative_time(session_activity_ts(s), now_unix),
-                    active: state.active_session_id.as_deref() == Some(s.session_id.as_str()),
-                });
-            }
-        }
-    }
 
-    let row_count = rows.len();
-    let tokens_copy = *tokens;
     let open_menu_sid = state.left_pane.thread_menu_session_id.clone();
     let open_proj_ws = state.left_pane.project_menu_workspace.clone();
     let renaming_sid = state.left_pane.renaming_session_id.clone();
@@ -117,7 +49,157 @@ pub(crate) fn render_left_pane(
         30.0
     };
 
-    let threads_section = if row_count == 0 {
+    let active_drag = app.project_drag.as_ref().filter(|d| d.active);
+    let project_order_snapshot: Vec<String> = grouped.iter().map(|(ws, _)| ws.clone()).collect();
+    app.project_header_bounds.borrow_mut().clear();
+
+    let has_any_rows = !pinned.is_empty() || !grouped.is_empty() || !archived.is_empty();
+    let mut row_uid = 0usize;
+
+    let render_session_row =
+        |s: &SessionSummary, uid: usize, cx: &mut Context<ZealGuiApp>| -> gpui::AnyElement {
+            let session_id = &s.session_id;
+            let title = sanitize_single_line(&s.title);
+            let relative_time = format_relative_time(session_activity_ts(s), now_unix);
+            let active = state.active_session_id.as_deref() == Some(session_id.as_str());
+            let is_renaming = renaming_sid.as_deref() == Some(session_id.as_str());
+            if is_renaming {
+                let draft_display = if rename_draft.is_empty() {
+                    "Enter title…".to_string()
+                } else {
+                    sanitize_single_line(&rename_draft)
+                };
+                return div()
+                    .id(("thread-rename-row", uid))
+                    .w_full()
+                    .h(px(row_h))
+                    .px_1()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(radius::CONTROL))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_focus))
+                            .bg(ThemeTokens::color(tokens.surface_canvas))
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(if rename_draft.is_empty() {
+                                tokens.text_muted
+                            } else {
+                                tokens.text_primary
+                            }))
+                            .when(rename_draft.is_empty(), |row| {
+                                row.child(caret_bar(caret_visible, 13.0, tokens))
+                                    .child(draft_display.clone())
+                            })
+                            .when(!rename_draft.is_empty(), |row| {
+                                row.child(div().min_w_0().truncate().child(draft_display))
+                                    .child(caret_bar(caret_visible, 13.0, tokens))
+                            }),
+                    )
+                    .into_any_element();
+            }
+
+            let sid = session_id.clone();
+            let menu_sid = session_id.clone();
+            let menu_open = open_menu_sid.as_deref() == Some(session_id.as_str());
+            let grp = format!("thread-row-grp-{uid}");
+            div()
+                .id(("thread-row", uid))
+                .group(grp.clone())
+                .cursor_pointer()
+                .w_full()
+                .h(px(row_h))
+                .px_2p5()
+                .rounded(px(radius::ROW))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .when(active, |row| {
+                    row.bg(ThemeTokens::color(tokens.surface_active_item))
+                })
+                .when(!active, |row| {
+                    row.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                })
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    app.state.left_pane.close_thread_menu();
+                    app.switch_to_session(sid.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(font_size::BASE))
+                        .font_weight(if active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(ThemeTokens::color(if active {
+                            tokens.text_primary
+                        } else {
+                            tokens.text_secondary
+                        }))
+                        .truncate()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child(relative_time),
+                        )
+                        .child(
+                            div()
+                                .id(("thread-menu-btn", uid))
+                                .cursor_pointer()
+                                .p_0p5()
+                                .rounded(px(radius::KEYCAP))
+                                .tooltip(text_tooltip("Chat options", tokens))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(if menu_open { 1.0 } else { 0.0 })
+                                .group_hover(grp, |s| s.opacity(1.0))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                .child(lucide_icon(Icon::Ellipsis, 13.0, tokens.text_secondary))
+                                .on_click(cx.listener(move |app, ev: &ClickEvent, _w, cx| {
+                                    cx.stop_propagation();
+                                    app.state.left_pane.close_project_menu();
+                                    if app.state.left_pane.thread_menu_session_id.as_deref()
+                                        == Some(menu_sid.as_str())
+                                    {
+                                        app.state.left_pane.close_thread_menu();
+                                    } else {
+                                        let pos = ev.position();
+                                        app.state.left_pane.thread_menu_session_id =
+                                            Some(menu_sid.clone());
+                                        app.state.left_pane.thread_menu_anchor = Some((
+                                            f32::from(pos.x).round() as i32,
+                                            f32::from(pos.y).round() as i32,
+                                        ));
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element()
+        };
+
+    let threads_section = if !has_any_rows {
         div()
             .flex_1()
             .min_h_0()
@@ -132,436 +214,331 @@ pub(crate) fn render_left_pane(
             })
             .into_any_element()
     } else {
-        uniform_list(
-            "left-threads-list",
-            row_count,
-            cx.processor(move |_app, range: std::ops::Range<usize>, _window, cx| {
-                range
-                    .map(|idx| match &rows[idx] {
-                        ThreadListRow::PinnedHeader => div()
-                            .id(("pinned-hdr", idx))
-                            .w_full()
-                            .h(px(row_h))
-                            .px_2p5()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_size(px(font_size::SECTION_HEADER))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ThemeTokens::color(tokens_copy.text_muted))
-                            .child(lucide_icon(Icon::Pin, 11.0, tokens_copy.text_muted))
-                            .child("Pinned")
-                            .into_any_element(),
-                        ThreadListRow::WorkspaceHeader {
-                            workspace_root,
-                            display_name,
-                            pinned,
-                        } => {
-                            let is_renaming =
-                                renaming_proj_ws.as_deref() == Some(workspace_root.as_str());
-                            if is_renaming {
-                                let draft_display = if proj_rename_draft.is_empty() {
-                                    "Project name…".to_string()
-                                } else {
-                                    sanitize_single_line(&proj_rename_draft)
-                                };
-                                return div()
-                                    .id(("ws-rename-row", idx))
-                                    .w_full()
-                                    .h(px(row_h))
-                                    .px_1()
-                                    .flex()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded(px(radius::CONTROL))
-                                            .border_1()
-                                            .border_color(ThemeTokens::color(
-                                                tokens_copy.border_focus,
-                                            ))
-                                            .bg(ThemeTokens::color(tokens_copy.surface_canvas))
-                                            .flex()
-                                            .items_center()
-                                            .text_xs()
-                                            .text_color(ThemeTokens::color(
-                                                if proj_rename_draft.is_empty() {
-                                                    tokens_copy.text_muted
-                                                } else {
-                                                    tokens_copy.text_primary
-                                                },
-                                            ))
-                                            .when(proj_rename_draft.is_empty(), |row| {
-                                                row.child(caret_bar(
-                                                    caret_visible,
-                                                    13.0,
-                                                    &tokens_copy,
-                                                ))
-                                                .child(draft_display.clone())
-                                            })
-                                            .when(!proj_rename_draft.is_empty(), |row| {
-                                                row.child(
-                                                    div().min_w_0().truncate().child(draft_display),
-                                                )
-                                                .child(caret_bar(caret_visible, 13.0, &tokens_copy))
-                                            }),
-                                    )
-                                    .into_any_element();
-                            }
+        let mut scroll = div()
+            .id("left-threads-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_0p5();
 
-                            let grp = format!("ws-hdr-grp-{idx}");
-                            let ws_for_plus = workspace_root.clone();
-                            let ws_for_menu = workspace_root.clone();
-                            let menu_open =
-                                open_proj_ws.as_deref() == Some(workspace_root.as_str());
-                            div()
-                                .id(("ws-hdr", idx))
-                                .group(grp.clone())
-                                .w_full()
-                                .h(px(row_h))
-                                .px_2p5()
-                                .rounded(px(radius::ROW))
-                                .hover(|s| s.bg(ThemeTokens::color(tokens_copy.surface_row_hover)))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .when(*pinned, |row| {
-                                            row.child(lucide_icon(
-                                                Icon::Pin,
-                                                11.0,
-                                                tokens_copy.accent_text,
-                                            ))
-                                        })
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .text_size(px(font_size::SECTION_HEADER))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(ThemeTokens::color(
-                                                    tokens_copy.text_muted,
-                                                ))
-                                                .truncate()
-                                                .child(display_name.clone()),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap_0p5()
-                                        .opacity(if menu_open { 1.0 } else { 0.0 })
-                                        .group_hover(grp, |s| s.opacity(1.0))
-                                        .child(
-                                            div()
-                                                .id(("ws-new-chat-btn", idx))
-                                                .cursor_pointer()
-                                                .w(px(20.0))
-                                                .h(px(20.0))
-                                                .rounded(px(radius::KEYCAP))
-                                                .hover(|s| {
-                                                    s.bg(ThemeTokens::color(
-                                                        tokens_copy.surface_subtle,
-                                                    ))
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .tooltip(text_tooltip(
-                                                    "New chat in project",
-                                                    &tokens_copy,
-                                                ))
-                                                .child(lucide_icon(
-                                                    Icon::Plus,
-                                                    12.5,
-                                                    tokens_copy.text_secondary,
-                                                ))
-                                                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                                    cx.stop_propagation();
-                                                    app.create_new_session_in_workspace(
-                                                        ws_for_plus.clone(),
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("ws-menu-btn", idx))
-                                                .cursor_pointer()
-                                                .w(px(20.0))
-                                                .h(px(20.0))
-                                                .rounded(px(radius::KEYCAP))
-                                                .hover(|s| {
-                                                    s.bg(ThemeTokens::color(
-                                                        tokens_copy.surface_subtle,
-                                                    ))
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .tooltip(text_tooltip(
-                                                    "Project options",
-                                                    &tokens_copy,
-                                                ))
-                                                .child(lucide_icon(
-                                                    Icon::Ellipsis,
-                                                    12.5,
-                                                    tokens_copy.text_secondary,
-                                                ))
-                                                .on_click(cx.listener(
-                                                    move |app, ev: &ClickEvent, _w, cx| {
-                                                        cx.stop_propagation();
-                                                        app.state.left_pane.close_thread_menu();
-                                                        if app
-                                                            .state
-                                                            .left_pane
-                                                            .project_menu_workspace
-                                                            .as_deref()
-                                                            == Some(ws_for_menu.as_str())
-                                                        {
-                                                            app.state
-                                                                .left_pane
-                                                                .close_project_menu();
-                                                        } else {
-                                                            let pos = ev.position();
-                                                            app.state
-                                                                .left_pane
-                                                                .project_menu_workspace =
-                                                                Some(ws_for_menu.clone());
-                                                            app.state
-                                                                .left_pane
-                                                                .project_menu_anchor = Some((
-                                                                f32::from(pos.x).round() as i32,
-                                                                f32::from(pos.y).round() as i32,
-                                                            ));
-                                                        }
-                                                        cx.notify();
-                                                    },
-                                                )),
-                                        ),
-                                )
-                                .into_any_element()
-                        }
-                        ThreadListRow::ArchivedHeader { count, expanded } => div()
-                            .id(("archived-hdr", idx))
-                            .cursor_pointer()
-                            .w_full()
-                            .h(px(row_h))
-                            .px_2p5()
-                            .rounded(px(radius::ROW))
-                            .hover(|s| s.bg(ThemeTokens::color(tokens_copy.surface_subtle)))
+        if !pinned.is_empty() {
+            scroll = scroll.child(
+                div()
+                    .id("pinned-hdr")
+                    .w_full()
+                    .h(px(row_h))
+                    .px_2p5()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_size(px(font_size::SECTION_HEADER))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child(lucide_icon(Icon::Pin, 11.0, tokens.text_muted))
+                    .child("Pinned"),
+            );
+            for s in pinned {
+                let uid = row_uid;
+                row_uid += 1;
+                scroll = scroll.child(render_session_row(s, uid, cx));
+            }
+        }
+
+        for (proj_idx, (ws_root, sessions)) in grouped.into_iter().enumerate() {
+            let norm_key = ws_root.replace('\\', "/").to_lowercase();
+            let display_name = state.left_pane.project_display_name(&ws_root);
+            let is_pinned = state.left_pane.is_project_pinned(&ws_root);
+            let is_collapsed = state.left_pane.is_project_collapsed(&ws_root);
+            let expand_progress = app
+                .project_expand_values
+                .get(&norm_key)
+                .copied()
+                .unwrap_or(if is_collapsed { 0.0 } else { 1.0 })
+                .clamp(0.0, 1.0);
+            let is_being_dragged = active_drag
+                .is_some_and(|d| d.workspace_root.replace('\\', "/").to_lowercase() == norm_key);
+            let show_drop_before = active_drag.is_some_and(|d| d.target_index == proj_idx);
+
+            if show_drop_before {
+                scroll = scroll.child(
+                    div()
+                        .w_full()
+                        .h(px(2.0))
+                        .my(px(2.0))
+                        .rounded_full()
+                        .bg(ThemeTokens::color(tokens.accent)),
+                );
+            }
+
+            let is_renaming = renaming_proj_ws.as_deref() == Some(ws_root.as_str());
+            let header_el = if is_renaming {
+                let draft_display = if proj_rename_draft.is_empty() {
+                    "Project name…".to_string()
+                } else {
+                    sanitize_single_line(&proj_rename_draft)
+                };
+                div()
+                    .id(("ws-rename-row", proj_idx))
+                    .w_full()
+                    .h(px(row_h))
+                    .px_1()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(radius::CONTROL))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_focus))
+                            .bg(ThemeTokens::color(tokens.surface_canvas))
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(if proj_rename_draft.is_empty() {
+                                tokens.text_muted
+                            } else {
+                                tokens.text_primary
+                            }))
+                            .when(proj_rename_draft.is_empty(), |row| {
+                                row.child(caret_bar(caret_visible, 13.0, tokens))
+                                    .child(draft_display.clone())
+                            })
+                            .when(!proj_rename_draft.is_empty(), |row| {
+                                row.child(div().min_w_0().truncate().child(draft_display))
+                                    .child(caret_bar(caret_visible, 13.0, tokens))
+                            }),
+                    )
+                    .into_any_element()
+            } else {
+                let grp = format!("ws-hdr-grp-{proj_idx}");
+                let ws_for_plus = ws_root.clone();
+                let ws_for_menu = ws_root.clone();
+                let ws_for_drag = ws_root.clone();
+                let name_for_drag = display_name.clone();
+                let order_for_drag = project_order_snapshot.clone();
+                let ws_for_bounds = ws_root.clone();
+                let bounds_slot = app.project_header_bounds.clone();
+                let menu_open = open_proj_ws.as_deref() == Some(ws_root.as_str());
+
+                div()
+                    .id(("ws-hdr", proj_idx))
+                    .group(grp.clone())
+                    .relative()
+                    .cursor_pointer()
+                    .w_full()
+                    .h(px(row_h))
+                    .px_2()
+                    .rounded(px(radius::ROW))
+                    .opacity(if is_being_dragged { 0.35 } else { 1.0 })
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |app, ev: &MouseDownEvent, _w, cx| {
+                            app.start_project_pointer_down(
+                                ws_for_drag.clone(),
+                                name_for_drag.clone(),
+                                ev.position.y,
+                                order_for_drag.clone(),
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(
+                        canvas(
+                            move |bounds, _w, _cx| {
+                                bounds_slot.borrow_mut().push((
+                                    ws_for_bounds.clone(),
+                                    f32::from(bounds.origin.y),
+                                    f32::from(bounds.size.height),
+                                ));
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap_1()
-                            .text_size(px(font_size::SECTION_HEADER))
-                            .text_color(ThemeTokens::color(tokens_copy.text_muted))
                             .child(lucide_icon(
-                                if *expanded {
-                                    Icon::ChevronDown
-                                } else {
+                                if is_collapsed {
                                     Icon::ChevronRight
+                                } else {
+                                    Icon::ChevronDown
                                 },
                                 12.0,
-                                tokens_copy.text_muted,
+                                tokens.text_muted,
                             ))
-                            .child(lucide_icon(Icon::Archive, 11.0, tokens_copy.text_muted))
-                            .child(format!("Archived ({count})"))
-                            .on_click(cx.listener(|app, _ev, _w, cx| {
-                                app.state.left_pane.show_archived =
-                                    !app.state.left_pane.show_archived;
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                        ThreadListRow::Session {
-                            session_id,
-                            title,
-                            relative_time,
-                            active,
-                        } => {
-                            let is_renaming = renaming_sid.as_deref() == Some(session_id.as_str());
-                            if is_renaming {
-                                let draft_display = if rename_draft.is_empty() {
-                                    "Enter title…".to_string()
-                                } else {
-                                    sanitize_single_line(&rename_draft)
-                                };
-                                return div()
-                                    .id(("thread-rename-row", idx))
-                                    .w_full()
-                                    .h(px(row_h))
-                                    .px_1()
+                            .when(is_pinned, |row| {
+                                row.child(lucide_icon(Icon::Pin, 11.0, tokens.accent_text))
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(font_size::SECTION_HEADER))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .truncate()
+                                    .child(display_name.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .opacity(if menu_open { 1.0 } else { 0.0 })
+                            .group_hover(grp, |s| s.opacity(1.0))
+                            .child(
+                                div()
+                                    .id(("ws-new-chat-btn", proj_idx))
+                                    .cursor_pointer()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(radius::KEYCAP))
+                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                                     .flex()
                                     .items_center()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_lg()
-                                            .border_1()
-                                            .border_color(ThemeTokens::color(
-                                                tokens_copy.border_hairline,
-                                            ))
-                                            .bg(ThemeTokens::color(tokens_copy.bg_canvas))
-                                            .flex()
-                                            .items_center()
-                                            .text_xs()
-                                            .text_color(ThemeTokens::color(
-                                                if rename_draft.is_empty() {
-                                                    tokens_copy.text_muted
-                                                } else {
-                                                    tokens_copy.text_primary
-                                                },
-                                            ))
-                                            .when(rename_draft.is_empty(), |row| {
-                                                row.child(caret_bar(
-                                                    caret_visible,
-                                                    13.0,
-                                                    &tokens_copy,
-                                                ))
-                                                .child(draft_display.clone())
-                                            })
-                                            .when(!rename_draft.is_empty(), |row| {
-                                                row.child(
-                                                    div().min_w_0().truncate().child(draft_display),
-                                                )
-                                                .child(caret_bar(caret_visible, 13.0, &tokens_copy))
-                                            }),
+                                    .justify_center()
+                                    .tooltip(text_tooltip("New chat in project", tokens))
+                                    .child(lucide_icon(Icon::Plus, 12.5, tokens.text_secondary))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                                            cx.stop_propagation();
+                                        }),
                                     )
-                                    .into_any_element();
-                            }
+                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        app.create_new_session_in_workspace(
+                                            ws_for_plus.clone(),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id(("ws-menu-btn", proj_idx))
+                                    .cursor_pointer()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(radius::KEYCAP))
+                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(text_tooltip("Project options", tokens))
+                                    .child(lucide_icon(Icon::Ellipsis, 12.5, tokens.text_secondary))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .on_click(cx.listener(move |app, ev: &ClickEvent, _w, cx| {
+                                        cx.stop_propagation();
+                                        app.state.left_pane.close_thread_menu();
+                                        if app.state.left_pane.project_menu_workspace.as_deref()
+                                            == Some(ws_for_menu.as_str())
+                                        {
+                                            app.state.left_pane.close_project_menu();
+                                        } else {
+                                            let pos = ev.position();
+                                            app.state.left_pane.project_menu_workspace =
+                                                Some(ws_for_menu.clone());
+                                            app.state.left_pane.project_menu_anchor = Some((
+                                                f32::from(pos.x).round() as i32,
+                                                f32::from(pos.y).round() as i32,
+                                            ));
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            };
 
-                            let sid = session_id.clone();
-                            let menu_sid = session_id.clone();
-                            let menu_open = open_menu_sid.as_deref() == Some(session_id.as_str());
-                            let grp = format!("thread-row-grp-{idx}");
-                            div()
-                                .id(("thread-row", idx))
-                                .group(grp.clone())
-                                .cursor_pointer()
-                                .w_full()
-                                .h(px(row_h))
-                                .px_2p5()
-                                .rounded(px(radius::ROW))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_1p5()
-                                .when(*active, |row| {
-                                    row.bg(ThemeTokens::color(tokens_copy.surface_active_item))
-                                })
-                                .when(!*active, |row| {
-                                    row.hover(|s| {
-                                        s.bg(ThemeTokens::color(tokens_copy.surface_subtle))
-                                    })
-                                })
-                                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                    app.state.left_pane.close_thread_menu();
-                                    app.switch_to_session(sid.clone(), cx);
-                                }))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(font_size::BASE))
-                                        .font_weight(if *active {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(ThemeTokens::color(if *active {
-                                            tokens_copy.text_primary
-                                        } else {
-                                            tokens_copy.text_secondary
-                                        }))
-                                        .truncate()
-                                        .child(title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(ThemeTokens::color(
-                                                    tokens_copy.text_muted,
-                                                ))
-                                                .child(relative_time.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("thread-menu-btn", idx))
-                                                .cursor_pointer()
-                                                .p_0p5()
-                                                .rounded_md()
-                                                .tooltip(text_tooltip("Chat options", &tokens_copy))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .opacity(if menu_open { 1.0 } else { 0.0 })
-                                                .group_hover(grp, |s| s.opacity(1.0))
-                                                .hover(|s| {
-                                                    s.bg(ThemeTokens::color(tokens_copy.bg_pill))
-                                                })
-                                                .child(lucide_icon(
-                                                    Icon::Ellipsis,
-                                                    13.0,
-                                                    tokens_copy.text_secondary,
-                                                ))
-                                                .on_click(cx.listener(
-                                                    move |app, ev: &ClickEvent, _w, cx| {
-                                                        cx.stop_propagation();
-                                                        if app
-                                                            .state
-                                                            .left_pane
-                                                            .thread_menu_session_id
-                                                            .as_deref()
-                                                            == Some(menu_sid.as_str())
-                                                        {
-                                                            app.state.left_pane.close_thread_menu();
-                                                        } else {
-                                                            let pos = ev.position();
-                                                            app.state
-                                                                .left_pane
-                                                                .thread_menu_session_id =
-                                                                Some(menu_sid.clone());
-                                                            app.state
-                                                                .left_pane
-                                                                .thread_menu_anchor = Some((
-                                                                f32::from(pos.x).round() as i32,
-                                                                f32::from(pos.y).round() as i32,
-                                                            ));
-                                                        }
-                                                        cx.notify();
-                                                    },
-                                                )),
-                                        ),
-                                )
-                                .into_any_element()
-                        }
-                    })
-                    .collect()
-            }),
-        )
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .into_any_element()
+            scroll = scroll.child(header_el);
+
+            // Smoothly animated expand/retract container for this project's chats
+            if expand_progress > 0.005 {
+                let full_h = (sessions.len() as f32) * (row_h + 2.0);
+                let mut sessions_col = div()
+                    .w_full()
+                    .h(px((full_h * expand_progress).round()))
+                    .overflow_hidden()
+                    .opacity(expand_progress)
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0));
+                for s in sessions {
+                    let uid = row_uid;
+                    row_uid += 1;
+                    sessions_col = sessions_col.child(render_session_row(s, uid, cx));
+                }
+                scroll = scroll.child(sessions_col);
+            }
+        }
+
+        if !archived.is_empty() {
+            let expanded = state.left_pane.show_archived;
+            scroll = scroll.child(
+                div()
+                    .id("archived-hdr")
+                    .cursor_pointer()
+                    .w_full()
+                    .h(px(row_h))
+                    .px_2p5()
+                    .rounded(px(radius::ROW))
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_size(px(font_size::SECTION_HEADER))
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child(lucide_icon(
+                        if expanded {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronRight
+                        },
+                        12.0,
+                        tokens.text_muted,
+                    ))
+                    .child(lucide_icon(Icon::Archive, 11.0, tokens.text_muted))
+                    .child(format!("Archived ({})", archived.len()))
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        app.state.left_pane.show_archived = !app.state.left_pane.show_archived;
+                        cx.notify();
+                    })),
+            );
+            if expanded {
+                for s in archived {
+                    let uid = row_uid;
+                    row_uid += 1;
+                    scroll = scroll.child(render_session_row(s, uid, cx));
+                }
+            }
+        }
+
+        scroll.into_any_element()
     };
 
     let mut tasks_list = div()
@@ -1133,6 +1110,49 @@ pub(crate) fn render_thread_menu_overlay(
                         Animation::new(dur).with_easing(ease_out_cubic),
                         move |el, delta| el.opacity(delta).left(px(left_px - (1.0 - delta) * 6.0)),
                     ),
+            ),
+    )
+}
+
+/// Sticky floating ghost pill following the pointer while dragging a project to reorder.
+pub(crate) fn render_project_drag_ghost(
+    app: &ZealGuiApp,
+    tokens: &ThemeTokens,
+) -> Option<impl IntoElement> {
+    let drag = app.project_drag.as_ref().filter(|d| d.active)?;
+    let top_px = (drag.current_y - 16.0).max(44.0);
+    Some(
+        div()
+            .id("project-drag-ghost")
+            .absolute()
+            .left(px(12.0))
+            .top(px(top_px))
+            .w(px(210.0))
+            .h(px(32.0))
+            .px_2p5()
+            .rounded(px(radius::ROW))
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .bg(ThemeTokens::color(tokens.popover_bg()))
+            .shadow(vec![BoxShadow {
+                color: rgba(0x0000_0052).into(),
+                offset: point(px(0.0), px(8.0)),
+                blur_radius: px(20.0),
+                spread_radius: px(0.0),
+            }])
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(lucide_icon(Icon::Folder, 13.5, tokens.text_secondary))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(font_size::BASE))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .truncate()
+                    .child(drag.display_name.clone()),
             ),
     )
 }
