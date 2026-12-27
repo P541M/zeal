@@ -8,11 +8,11 @@ use std::borrow::Cow;
 pub use lucide_static_svg::Icon;
 
 /// Crisp embedded monochrome vector logos for connected LLM & CLI providers.
-const PROVIDER_ANTHROPIC_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M13.83 4.5h3.05L22 19.5h-3.05l-5.12-15zm-6.71 0h3.15l5.12 15h-3.05l-1.08-3.32H6.11L5.04 19.5H2l5.12-15zm-.08 9.02h3.32L8.7 8.43l-1.66 5.09z"/></svg>"#;
+const PROVIDER_ANTHROPIC_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M13.65 4h2.85l5.5 16h-2.9l-5.45-16zm-6.15 0h2.85l5.5 16h-2.9l-1.15-3.55H6.1L4.95 20H2.05L7.5 4zm-.55 9.85h3.95L8.92 7.8 6.95 13.85z"/></svg>"#;
 
-const PROVIDER_GEMINI_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2c.65 5.15 4.85 9.35 10 10-5.15.65-9.35 4.85-10 10-.65-5.15-4.85-9.35-10-10 5.15-.65 9.35-4.85 10-10z"/></svg>"#;
+const PROVIDER_GEMINI_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5C12.95 7.85 16.15 11.05 21.5 12c-5.35.95-8.55 4.15-9.5 9.5-.95-5.35-4.15-8.55-9.5-9.5 5.35-.95 8.55-4.15 9.5-9.5z"/></svg>"#;
 
-const PROVIDER_OPENAI_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.2a4.4 4.4 0 0 1 4.1 2.8 4.4 4.4 0 0 1 4.2 5.7 4.4 4.4 0 0 1-1.9 6.6 4.4 4.4 0 0 1-6.4 2.5 4.4 4.4 0 0 1-6.4-2.5 4.4 4.4 0 0 1-1.9-6.6A4.4 4.4 0 0 1 7.9 6 4.4 4.4 0 0 1 12 3.2z"/><polygon points="12 8.2 15.3 10.1 15.3 13.9 12 15.8 8.7 13.9 8.7 10.1"/></svg>"#;
+const PROVIDER_OPENAI_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.75a4.6 4.6 0 0 1 4.35 3.1 4.6 4.6 0 0 1 3.8 6.2 4.6 4.6 0 0 1-2.25 6.4 4.6 4.6 0 0 1-5.9 2.8 4.6 4.6 0 0 1-5.9-2.8 4.6 4.6 0 0 1-2.25-6.4 4.6 4.6 0 0 1 3.8-6.2A4.6 4.6 0 0 1 12 2.75z"/><polygon points="12 8.4 15.1 10.2 15.1 13.8 12 15.6 8.9 13.8 8.9 10.2"/></svg>"#;
 
 const PROVIDER_CLAUDE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="12" y1="2.5" x2="12" y2="21.5"/><line x1="2.5" y1="12" x2="21.5" y2="12"/><line x1="5.3" y1="5.3" x2="18.7" y2="18.7"/><line x1="18.7" y1="5.3" x2="5.3" y2="18.7"/></svg>"#;
 
