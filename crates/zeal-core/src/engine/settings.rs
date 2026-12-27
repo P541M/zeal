@@ -9,6 +9,7 @@ use crate::instructions::{
 };
 use crate::permissions::PermissionBroker;
 use crate::queue::TaskQueueScheduler;
+use crate::sandbox::SandboxNetwork;
 use crate::settings;
 use crate::storage::{clean_up_worktrees, disk_usage};
 use crate::store::EventStore;
@@ -87,6 +88,7 @@ struct SettingsChange {
     lsp: Option<Arc<LspManager>>,
     extensions: Option<Arc<Extensions>>,
     browser: Option<Arc<BrowserService>>,
+    sandbox_network: Arc<SandboxNetwork>,
 }
 
 struct SettingsState {
@@ -253,6 +255,7 @@ impl SettingsChange {
         let catalog = load_plugins(&config, &self.source.config_dir);
         self.backends.set_plugin_skills(plugin_skill_dirs(&catalog));
         self.live.replace(config.clone());
+        self.sandbox_network.settings_changed(&config.sandbox);
         if let Some(browser) = &self.browser {
             browser.refresh();
         }
@@ -322,6 +325,7 @@ impl CoreEngine {
             lsp: self.lsp.clone(),
             extensions: self.extensions.clone(),
             browser: self.browser.clone(),
+            sandbox_network: Arc::clone(&self.sandbox_network),
         })
     }
 

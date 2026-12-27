@@ -271,22 +271,22 @@ impl CoreEngine {
         }
         let _guard = ReviewTokenGuard(Arc::clone(&self.capabilities), reviewer_agent_id.clone());
 
-        let bridge_endpoint = self
-            .bridge_url
-            .get()
-            .cloned()
-            .map(|url| BridgeEndpointConfig {
-                url,
-                bearer_token: token.as_str().to_string(),
-            });
-
-        let sandbox_policy = build_review_sandbox_policy(
+        let mut sandbox_policy = build_review_sandbox_policy(
             &config.sandbox,
             chosen_kind,
             &wt_path,
             &self.state_dir,
             &reviewer_agent_id,
         );
+        let bridge_url = self.sandbox_network.apply_for_agent(
+            &config.sandbox,
+            self.bridge_url.get().cloned(),
+            &mut sandbox_policy,
+        );
+        let bridge_endpoint = bridge_url.map(|url| BridgeEndpointConfig {
+            url,
+            bearer_token: token.as_str().to_string(),
+        });
 
         let protected_globs: Vec<String> = self.broker.protected_globs(&trust.policy.overlay);
 

@@ -7,7 +7,7 @@ use crate::bridge::{AgentCapability, CapabilityRegistry};
 use crate::config::{CheckpointConfig, LiveConfig, SandboxSettings, ZealConfig};
 use crate::engine::{BackendRegistry, resolve_acp_agent_config};
 use crate::permissions::{BrokerVerdict, PermissionBroker, ToolPermissionRequest, redact_secrets};
-use crate::sandbox::build_child_sandbox_policy;
+use crate::sandbox::{SandboxNetwork, build_child_sandbox_policy};
 use crate::storage::{RootUse, WorktreeUse, WorktreeUses};
 use crate::store::{AgentRecord, EventStore, WorktreeRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
@@ -86,6 +86,7 @@ pub struct Orchestrator {
     state_dir: PathBuf,
     config: LiveConfig,
     worktree_uses: Arc<WorktreeUses>,
+    sandbox_network: Arc<SandboxNetwork>,
     tx: broadcast::Sender<EventEnvelope>,
     active_children: Arc<Mutex<ActiveChildrenMap>>,
 }
@@ -117,6 +118,7 @@ impl Orchestrator {
             broker: None,
             child_pid_hook: None,
             child_pid_exit_hook: None,
+            sandbox_network: SandboxNetwork::new(state_dir.clone()),
             state_dir,
             config: config.into(),
             worktree_uses: Arc::default(),
@@ -136,6 +138,13 @@ impl Orchestrator {
     #[must_use]
     pub(crate) fn with_worktree_uses(mut self, uses: Arc<WorktreeUses>) -> Self {
         self.worktree_uses = uses;
+        self
+    }
+
+    /// Shares the proxy of the engine.
+    #[must_use]
+    pub(crate) fn with_sandbox_network(mut self, network: Arc<SandboxNetwork>) -> Self {
+        self.sandbox_network = network;
         self
     }
 
@@ -491,14 +500,18 @@ impl Orchestrator {
                 .await;
         self.emit_subagent(&agent_record, "running").await;
 
-        let sandbox_policy = build_child_sandbox_policy(
-            &self.config.current().sandbox,
+        let config = self.config.current();
+        let mut sandbox_policy = build_child_sandbox_policy(
+            &config.sandbox,
             backend_kind,
             &work_dir,
             &self.state_dir,
             &child_agent_id,
             read_only,
         );
+        let bridge_url =
+            self.sandbox_network
+                .apply_for_agent(&config.sandbox, bridge_url, &mut sandbox_policy);
         let bridge_endpoint = bridge_url.map(|url| BridgeEndpointConfig {
             url,
             bearer_token: token.as_str().to_string(),

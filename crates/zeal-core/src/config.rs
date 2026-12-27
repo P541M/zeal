@@ -1,4 +1,5 @@
 use crate::CoreError;
+use crate::permissions::redact_secrets;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
@@ -207,6 +208,67 @@ pub struct SandboxSettings {
     pub max_memory_mb: Option<u64>,
     /// Optional per-job active process count limit (Windows Job Objects).
     pub max_processes: Option<u32>,
+    /// The only hosts that sandboxed processes may reach, as `host[:port]` or `*.host`.
+    /// Empty: no limit. Refused where the system cannot enforce it.
+    pub network_allowlist: Vec<String>,
+    /// Linux system call filter. Absent: on where possible; `true`: refused where not.
+    pub syscall_filter: Option<bool>,
+    /// Runs sandboxed processes in a Windows AppContainer.
+    pub app_container: bool,
+    /// Folders that the container may read, such as toolchains.
+    pub app_container_read_roots: Vec<PathBuf>,
+}
+
+impl SandboxSettings {
+    /// The entries of `network_allowlist`, or why the first unreadable one is that.
+    pub(crate) fn allowlist(&self) -> Result<Vec<HostPattern>, String> {
+        self.network_allowlist
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                entry.parse::<HostPattern>().map_err(|_| {
+                    format!(
+                        "network_allowlist: entry {} ('{}') is not a host or host:port",
+                        index + 1,
+                        without_secrets(entry)
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        self.allowlist()?;
+        // With the sandbox off, nothing would enforce these.
+        let limits = [
+            ("network_allowlist", !self.network_allowlist.is_empty()),
+            ("syscall_filter = true", self.syscall_filter == Some(true)),
+            ("app_container", self.app_container),
+        ];
+        match limits.iter().find(|(_, set)| *set) {
+            Some((name, _)) if self.mode == SandboxMode::Off => {
+                Err(format!("{name} cannot be enforced with mode = \"off\""))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// What of an unreadable host entry can be shown: not the user name, path or query of a
+/// URL, which can hold a token.
+fn without_secrets(entry: &str) -> String {
+    let (scheme, rest) = match entry.find("://") {
+        Some(at) => entry.split_at(at + 3),
+        None => ("", entry),
+    };
+    let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let cut = if host.len() < rest.len() { "…" } else { "" };
+    let shown: String = format!("{scheme}{host}{cut}").chars().take(100).collect();
+    redact_secrets(&shown)
 }
 
 impl Default for SandboxSettings {
@@ -218,6 +280,10 @@ impl Default for SandboxSettings {
             max_memory_mb: None,
             // High enough for parallel builds, low enough to stop a fork bomb.
             max_processes: Some(512),
+            network_allowlist: Vec::new(),
+            syscall_filter: None,
+            app_container: false,
+            app_container_read_roots: Vec::new(),
         }
     }
 }
@@ -705,6 +771,7 @@ impl ZealConfig {
             zeal_mcp::config::validate(name, server, Origin::Global)?;
         }
         self.browser.patterns().map_err(section("browser"))?;
+        self.sandbox.validate().map_err(section("sandbox"))?;
         self.appearance.validate().map_err(section("appearance"))?;
         self.keybindings.validate().map_err(section("keybindings"))
     }

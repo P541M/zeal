@@ -326,3 +326,31 @@ fn blocked_addresses_are_compared_in_one_form() {
     assert!(blocked("localhost", "127.0.0.1", 5001));
     assert!(blocked("alias.example.com", "127.0.0.1", 5000));
 }
+
+#[test]
+fn a_pattern_covers_what_it_allows() {
+    let pattern = |text: &str| text.parse::<HostPattern>().expect(text);
+    for (outer, inner) in [
+        ("a.test", "a.test"),
+        ("a.test", "a.test:443"),
+        ("a.test:8443", "a.test:8443"),
+        ("*.a.test", "b.a.test"),
+        ("*.a.test", "*.a.test"),
+        ("*.a.test", "*.b.a.test"),
+        ("localhost", "localhost:3000"),
+        ("10.0.0.1", "10.0.0.1"),
+    ] {
+        assert!(pattern(outer).covers(&pattern(inner)), "{outer} {inner}");
+    }
+    for (outer, inner) in [
+        ("a.test", "b.a.test"),
+        ("a.test", "a.test:8443"),
+        ("a.test:443", "a.test"),
+        ("*.a.test", "a.test"),
+        ("a.test", "*.a.test"),
+        ("*.b.a.test", "*.a.test"),
+        ("10.0.0.1", "10.0.0.2"),
+    ] {
+        assert!(!pattern(outer).covers(&pattern(inner)), "{outer} {inner}");
+    }
+}

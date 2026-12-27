@@ -62,6 +62,16 @@ impl Drop for OwnedHandle {
 #[must_use]
 pub fn capabilities() -> SandboxCapabilities {
     SandboxCapabilities {
+        app_container: crate::exec::launcher().is_some()
+            && crate::appcontainer::check_container().available,
+        ..capabilities_without_container()
+    }
+}
+
+/// The capabilities that are known without running a container.
+#[must_use]
+pub fn capabilities_without_container() -> SandboxCapabilities {
+    SandboxCapabilities {
         process_tree_kill: true,
         resource_quotas: true,
         restricted_token: false,
@@ -69,8 +79,7 @@ pub fn capabilities() -> SandboxCapabilities {
         network_block: false,
         network_allowlist: false,
         syscall_filter: false,
-        app_container: crate::exec::launcher().is_some()
-            && crate::appcontainer::check_container().available,
+        app_container: false,
     }
 }
 
@@ -256,28 +265,37 @@ pub(crate) fn wrap_command_argv(
     program: &str,
     args: &[String],
 ) -> Option<(String, Vec<String>)> {
-    if !contained(policy) {
-        return None;
-    }
-    let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
-    let prepared = crate::SandboxRunner::validate_policy(policy)
-        .and_then(|()| crate::SandboxRunner::create_private_temp_dir(&policy.temp_dir))
-        .and_then(|()| launch_argv(policy, OsStr::new(program), &args));
-    let text = |arg: OsString| arg.to_string_lossy().into_owned();
-    Some(match prepared {
-        Ok(launch) => (
-            launch.launcher.to_string_lossy().into_owned(),
-            launch.args.into_iter().map(text).collect(),
-        ),
+    match try_wrap_command_argv(policy, program, args) {
+        Ok(wrapped) => wrapped,
         // Never the program itself: what cannot be contained does not run.
-        Err(err) => (
+        Err(err) => Some((
             crate::exec::launcher()
                 .map_or_else(|| "zeal".into(), |path| path.to_string_lossy().into_owned()),
             [crate::EXEC_SUBCOMMAND, "--refuse", &err.to_string()]
                 .map(str::to_string)
                 .into(),
-        ),
-    })
+        )),
+    }
+}
+
+/// Like [`wrap_command_argv`], with the reason if the container cannot be prepared.
+pub(crate) fn try_wrap_command_argv(
+    policy: &SandboxPolicy,
+    program: &str,
+    args: &[String],
+) -> Result<Option<(String, Vec<String>)>, SandboxError> {
+    if !contained(policy) {
+        return Ok(None);
+    }
+    let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    crate::SandboxRunner::validate_policy(policy)?;
+    crate::SandboxRunner::create_private_temp_dir(&policy.temp_dir)?;
+    let launch = launch_argv(policy, OsStr::new(program), &args)?;
+    let text = |arg: OsString| arg.to_string_lossy().into_owned();
+    Ok(Some((
+        launch.launcher.to_string_lossy().into_owned(),
+        launch.args.into_iter().map(text).collect(),
+    )))
 }
 
 /// The command that runs `cmd` in a container. Its standard streams are pipes.

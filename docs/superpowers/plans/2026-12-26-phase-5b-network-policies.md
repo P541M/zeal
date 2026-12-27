@@ -229,7 +229,7 @@ impl SandboxNetwork { pub(crate) fn new(state_dir: PathBuf) -> Arc<Self>;
 
 `apply`: empty list → unchanged. List and `allow_network` → start the proxy if needed, set `policy.proxy`. Start fails → `policy.allow_network = false`, `warn!`, so the process is blocked or refused. Socket: `<state_dir>/sandbox/net.sock`, made readable for the sandbox by the bind only; pipe: `\\.\pipe\zeal-net-<random>`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
   - `config`: `a_list_with_mode_off_is_an_error`, `app_container_with_mode_off_is_an_error`, `an_unreadable_entry_names_its_text`, `a_project_file_cannot_set_network_keys`, `old_files_load_unchanged`.
   - `every_policy_gets_the_network_plan`: turn, terminal, child, queue, review, gate and MCP server; none has `proxy: None` with a list.
   - `an_external_turn_is_refused_where_the_list_cannot_be_enforced`: with injected capabilities; the message reaches the user as the turn's error and names `network_allowlist`.
@@ -238,9 +238,9 @@ impl SandboxNetwork { pub(crate) fn new(state_dir: PathBuf) -> Arc<Self>;
   - `a_changed_list_applies_without_restart`.
   - `the_browser_follows_the_list`: `NetDefault::Deny` and `allow` = list + `allowed_origins` that the list contains; empty list → `Public`.
   - `defaults_are_unchanged`: a policy from default settings equals today's in every old field.
-- [ ] **Step 2:** `cargo test -p zeal-core --test network_policy` → does not compile.
-- [ ] **Step 3: Implement** §4.6. `restart_required` stays false for these keys. `remove_stale_profiles()` runs at engine start on Windows. If a terminal cannot attach in a container (spec §6), refuse terminals with `app_container = true`: "The terminal is not available with app_container".
-- [ ] **Step 4:** Checks. **Step 5:** `git commit -m "feat(core): apply the network allowlist to every sandboxed process"`
+- [x] **Step 2:** `cargo test -p zeal-core --test network_policy` → does not compile.
+- [x] **Step 3: Implement** §4.6. `restart_required` stays false for these keys. `remove_stale_profiles()` runs at engine start on Windows. If a terminal cannot attach in a container (spec §6), refuse terminals with `app_container = true`: "The terminal is not available with app_container".
+- [x] **Step 4:** Checks. **Step 5:** `git commit -m "feat(core): apply the network allowlist to every sandboxed process"`
 
 ### Task 6: Health, settings, documents
 
