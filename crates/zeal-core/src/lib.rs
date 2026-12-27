@@ -20,6 +20,7 @@ pub mod paths;
 pub mod permissions;
 pub mod pins;
 pub mod profile;
+mod questions;
 pub mod queue;
 pub mod review;
 pub mod routing;
@@ -31,6 +32,7 @@ pub mod store;
 pub mod terminal;
 pub mod transport;
 pub mod trust;
+pub mod updates;
 pub mod usage;
 
 use std::path::PathBuf;
@@ -38,16 +40,18 @@ use thiserror::Error;
 
 pub use acl::{restrict_path_to_owner, write_owner_only_file};
 pub use bridge::{
-    AgentCapability, BridgeDispatcher, BridgeToken, CapabilityRegistry, InternalMcpBridge,
+    AgentCapability, BridgeDispatcher, BridgeToken, BridgeToolOutput, CapabilityRegistry,
+    InternalMcpBridge,
 };
 pub use config::{
-    AcpAgentEntry, AcpSettings, AppearanceConfig, CheckpointConfig, CodexSettings, ContextConfig,
-    DaemonConfig, KeybindingsConfig, LiveConfig, LlmConfig, LoggingConfig, LspConfig,
-    LspServerConfig, McpConfig, MemoryConfig, NotificationConfig, PermissionsConfig,
-    PluginSettings, QueueConfig, RepoMapConfig, ReviewConfig, RoutingConfig, SandboxSettings,
-    SideChatConfig, ZealConfig,
+    AcpAgentEntry, AcpSettings, AppearanceConfig, BrowserSettings, BrowserViewport,
+    CheckpointConfig, CodexSettings, ContextConfig, DaemonConfig, KeybindingsConfig, LiveConfig,
+    LlmConfig, LoggingConfig, LspConfig, LspServerConfig, McpConfig, MemoryConfig,
+    NotificationConfig, PermissionsConfig, PluginSettings, QueueConfig, RepoMapConfig,
+    ReviewConfig, RoutingConfig, SandboxSettings, SideChatConfig, UpdateChannel, UpdateSettings,
+    ZealConfig,
 };
-pub use engine::{BackendRegistry, CommandOutcome, CoreEngine};
+pub use engine::{BackendRegistry, BrowserWatcher, CommandOutcome, CoreEngine, EngineActivity};
 pub use handoff::{HandoffRecord, MAX_HANDOFF_BYTES, build_handoff_bundle};
 pub use hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
 pub use instructions::{DisabledSkills, InstructionFile, ProjectContext, SkillMeta};
@@ -55,8 +59,8 @@ pub use native_agent::{NativeAgentBackend, native_tool_definitions};
 pub use orchestrator::{DelegationRequest, DelegationResult, Orchestrator};
 pub use paths::ZealPaths;
 pub use permissions::{
-    BrokerVerdict, PermissionBroker, PolicyOverlay, ToolActionKind, ToolPermissionRequest,
-    canonicalize_with_ancestors, redact_secrets,
+    BrokerVerdict, BrowserAccess, BrowserActionKind, PermissionBroker, PolicyOverlay,
+    ToolActionKind, ToolPermissionRequest, canonicalize_with_ancestors, redact_secrets,
 };
 pub use queue::{NoopNotifier, Notifier, OsNotifier, TaskQueueScheduler};
 pub use review::{parse_review_findings, select_reviewer_backend};
@@ -67,6 +71,7 @@ pub use store::{
 };
 pub use transport::InProcessClient;
 pub use trust::{ProjectLsp, ProjectPolicy, WorkspaceTrust, workspace_key};
+pub use updates::{ReleaseCheck, UpdateCheck, UpdateOutcome};
 pub use zeal_protocol::PROTOCOL_VERSION;
 
 /// Errors returned by `zeal-core` operations.

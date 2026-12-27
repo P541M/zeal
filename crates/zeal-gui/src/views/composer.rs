@@ -7,7 +7,7 @@ use crate::actions::{KeyTarget, sanitize_single_line};
 use crate::anim::{
     MODEL_POPUP_DURATION, context_ring_color, ease_out_cubic, nearest_stop_index, popup_duration,
     slider_fraction_from_x, stop_fraction, thermal_color_at_fraction, thermal_matrix_cell,
-    thermal_reasoning_color, with_packed_alpha,
+    thermal_text_color, with_packed_alpha,
 };
 use crate::icons::{Icon, lucide_icon, provider_logo};
 use crate::models::{ReasoningLevel, filter_provider_groups, has_any_connected_provider};
@@ -922,7 +922,7 @@ fn render_thermal_matrix_slider(
     let label_color = if active_lvl == ReasoningLevel::Off {
         tokens.text_primary
     } else {
-        thermal_reasoning_color(active_lvl, theme_mode, tokens)
+        thermal_text_color(active_lvl, theme_mode, tokens)
     };
     let intensity = active_lvl.thermal_intensity();
     let wave_phase = app.reasoning_wave_phase;

@@ -215,6 +215,12 @@ fn build_request_body(req: &LlmRequest) -> Value {
                             "args": input,
                         }
                     }),
+                    ContentBlock::Image {
+                        media_type,
+                        data_base64,
+                    } => json!({
+                        "inlineData": { "mimeType": media_type, "data": data_base64 }
+                    }),
                     ContentBlock::ToolResult {
                         tool_use_id,
                         content,

@@ -5,7 +5,7 @@
 
 A fast, native Rust coding agent workspace (interactive `ratatui` TUI, headless CLI, and native `gpui` desktop app) that treats its own native Rust agent engine and subscribed CLI agents (**Claude Code**, **Codex CLI**, **Gemini CLI**, **OpenCode**, and custom ACP agents) as equal, first-class peers.
 
-> **Status:** Early development — **Phases 0–4 complete**, next up **Phase 5 (browser automation, network policies, packaging & release)**.
+> **Status:** Early development — **Phases 0–5 built** (browser automation, network policies, packaging & release are the newest); no release is published yet.
 
 ## Why Zeal?
 
@@ -15,9 +15,48 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI, headless 
 - **Built-in Code Intelligence:** `tree-sitter` repo maps, live LSP diagnostics injected on edit, and in-process `ripgrep` search—shared with external agents via an Internal MCP Bridge.
 - **Windows-First, Cross-Platform Rust:** Built and tested on Windows first (named pipes, ConPTY, Job Objects), with macOS and Linux support. Zero Electron/Node runtime.
 
+## Install, Update, Uninstall
+
+Packages are made for Windows on x86_64. **Linux and macOS: build from source**
+(`cargo build --release -p zeal-cli`).
+
+**Install.** Download `zeal-<version>-setup.exe` from the
+[releases page](https://github.com/P541M/zeal/releases) and run it. It installs for your
+user only, without administrator rights, into `%LOCALAPPDATA%\Programs\Zeal`, adds a
+Start menu entry, and can add `zeal` to your `PATH`. Windows SmartScreen may warn that the
+publisher is unknown, because releases are not always code signed: check the file against
+`SHA256SUMS`, then choose *More info* and *Run anyway*. Until a first release is published,
+build from source.
+
+**Update.**
+
+```bash
+zeal update --check   # is there a newer version?
+zeal update           # install it
+```
+
+Zeal installs a newer release only if its signature and hash are right, and keeps the old
+program if replacing it fails. If turns, tasks or terminals are running, it changes nothing
+and says so; `zeal update --force` interrupts them. Open windows keep the old version until
+you close them. No request is made unless you ask. To be told about new versions, set the
+following in `config.toml`; Zeal then asks once a day (again after an hour if that failed)
+and never installs by itself.
+
+```toml
+[updates]
+channel = "stable"   # default: "off"
+```
+
+`zeal daemon stop` ends the background daemon (`--force` interrupts running work).
+
+**Uninstall.** Use *Installed apps* in the Windows settings. Your settings, sessions and
+keys stay: `.config\zeal` and `.local\state\zeal` in your user folder, and the Windows
+Credential Manager. Delete them yourself if you want them gone.
+
 ## Documentation
 
 - [Architecture & Feature Specification](docs/ARCHITECTURE_SPEC.md) — Full design, security model, protocol, and data schema.
+- [Releasing](docs/RELEASING.md) — How releases are built, signed, tested and published.
 - [Engineering Guidelines](AGENTS.md) — Crate boundaries, coding conventions, Windows-first rules, and testing standards.
 - [Phase 0 Implementation Plan](docs/superpowers/plans/2026-12-23-phase-0-workspace-and-daemon-ipc.md) — Completed task-by-task plan for Phase 0.
 - [Phase 1A Design](docs/superpowers/specs/2026-12-23-phase-1a-design.md) & [Phase 1A Implementation Plan](docs/superpowers/plans/2026-12-23-phase-1a-tui-broker-claude.md) — Completed design and task-by-task plan for Phase 1A.
@@ -51,7 +90,7 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI, headless 
 | **Phase 4A** | GPUI desktop shell (`zeal-gui`), daemon bridge, launchpad & streaming Markdown chat, FTS5 search, `@` autocomplete, Solid/Frosted themes | Complete |
 | **Phase 4B** | GPUI 3-pane Mission Control (Left Pane, Right Pane Side Chat/Diffs/Files/Checkpoints/Terminal), Focus Mode & Command Palette (`Ctrl+K`) | Complete |
 | **Phase 4C** | Settings hot-reload (`Ctrl+,`), Profile 90-day heatmap, Skills Hub, full Settings UI & TUI Settings/heatmap parity | Complete |
-| **Phase 5** | CDP browser automation (`zeal-browser`), advanced sandbox network policies, packaging & release | Planned |
+| **Phase 5** | CDP browser automation (`zeal-browser`), advanced sandbox network policies, packaging & release | Complete |
 
 ## Desktop App (`zeal gui`)
 
@@ -71,9 +110,25 @@ zeal gui --no-daemon --backend native
 - **Search & Mentions:** Full-text FTS5 thread search (`SearchSessions`) across titles and redacted messages, plus live `@` mention autocomplete (`ResolveMentionQuery`) across workspace files, symbols, Git diffs, and connected plugins (protected secret paths excluded).
 - **Themes, Presets & Translucent Surfaces:** Supports Light, Dark, and System modes with built-in Light & Dark presets (**Default**, **Catppuccin** Mocha/Latte, **Everforest** Dark/Light, **Gruvbox Material** Dark/Light, **One Dark Pro / One Light**, **Tokyo Night / Day**, **Nord**, **Rosé Pine / Dawn**, and **Solarized**), Solid and real Windows 11 DWM Acrylic **Frosted Glass** (`WindowBackgroundAppearance::Blurred`) surfaces, and a live **Window Opacity** slider (`35%–100%`).
 
+## Browser
+
+Agents can open, read and operate web pages in an installed Chrome, Edge, Brave or Chromium: the native agent has the `browser_*` tools, external agents get the same as `zeal_browser_*`. The browser uses its own profile for each workspace, never yours, opens no debugging port, and sends all traffic through Zeal's proxy. Every action goes through the permission broker, by origin: Zeal asks before it opens a public page, and running JavaScript asks in Auto-Workspace mode, on local pages too. Settings are under `[browser]` in your global `config.toml`.
+
+In the desktop app, the **Browser** tab of the Right Pane shows the page live, with its console and failed requests and a URL bar. **Take control** gives you the page, for example to sign in: your pointer and keys go to it, agents cannot act until you give it back, and pressing `Escape` twice gives it back. Frames and typed text are never stored by Zeal.
+
+Known limits:
+
+- A frame or script of a public site inside a **local** page can reach local servers, because the check looks at the top-level page. Browsers without local network checks behave the same. Use `blocked_origins` or a network allowlist to keep such content out.
+- Subresources of an approved page can go to any public host, unless a network allowlist is set.
+- An agent connected over ACP writes its own tool titles. They are stored as sent and may contain text that it typed into a page.
+- An external agent may show its own permission prompt for a browser tool, and then Zeal asks again.
+- Snapshots cover the main frame and same-origin frames only; closed shadow roots are missing.
+- A company policy that forbids remote debugging, or Linux without user namespaces, stops the browser from starting. Zeal never passes `--no-sandbox` and never falls back to a debugging port.
+- Some agents end a tool call after about 60 seconds while Zeal is still asking. The call then does nothing; "Allow for session" still counts when the agent tries again.
+
 ## Sandbox, Handoff & Rate Limits
 
-- **Sandbox:** every shell command, external agent, and `stdio` MCP server runs as one process tree that ends with its turn or server lifecycle, without `ZEAL_*` variables and with its own temporary directory. On Windows this limits the number of processes and, if set, the memory, but it does **not** limit file writes or network access. On macOS, and on Linux with `bwrap`, writes are limited to the workspace, the state of the agent in use (for agents, not MCP servers), package caches, and `extra_writable_roots`. That still includes places from which programs run later: the agent's own settings and hooks, `.git/hooks` in the workspace, and the caches. Reads are open except for Zeal's state, the temporary files of other sessions, the files of your MCP servers, `~/.ssh`, `~/.aws`, and `~/.gnupg`. `read_only` also closes the package caches, so `npx` and similar tools cannot download anything. The `verification_gate` of a queued task runs in the sandbox of the task. Hooks from `hooks.toml` and language servers are not covered yet. `zeal health` shows what your system enforces, and stricter settings that it cannot enforce fail closed instead of being ignored.
+- **Sandbox:** every shell command, external agent, `stdio` MCP server, and `verification_gate` of a queued task runs as one process tree that ends with its turn or server lifecycle, without `ZEAL_*` variables and with its own temporary directory. On Windows this limits the number of processes and, if set, the memory. By default it does **not** limit file writes or network access there. On macOS, and on Linux with `bwrap`, writes are limited to the workspace, the state of the agent in use (for agents, not MCP servers), package caches, and `extra_writable_roots`. That still includes places from which programs run later: the agent's own settings and hooks, `.git/hooks` in the workspace, and the caches. Reads are open except for Zeal's state, the temporary files of other sessions, the files of your MCP servers, `~/.ssh`, `~/.aws`, and `~/.gnupg`. `read_only` also closes the package caches, so `npx` and similar tools cannot download anything.
 
   ```toml
   [sandbox]
@@ -82,9 +137,61 @@ zeal gui --no-daemon --backend native
   max_processes = 512
   # max_memory_mb = 8192
   # extra_writable_roots = ["/home/me/.gradle"]
+  # The only hosts that sandboxed processes may reach. Here: Claude Code and two tools.
+  # network_allowlist = ["api.anthropic.com", "github.com", "*.crates.io"]
+  # syscall_filter = false                  # Linux; absent means on where possible
+  # app_container = true                    # Windows
+  # app_container_read_roots = ["C:/Users/me/.cargo", "C:/Users/me/.rustup"]
   ```
+
 - **Handoff:** `Ctrl+H` moves an idle session to another agent. The new agent gets a summary that Zeal builds itself: the goal, recent messages, tools used, `git diff --stat`, and the last reply.
 - **Rate limits:** when an agent reports a limit, the status bar counts down until it resets. Interactive switching is manual via `Ctrl+H`; the background task queue automatically falls back along `[routing].fallback_order` when a task uses `--backend auto`.
+
+### What is enforced
+
+A setting that the system cannot enforce is **refused**: the process does not start, and the message names the setting. `zeal health` and the desktop settings show what your system can enforce. A project's configuration cannot set any of the network or container keys.
+
+| | Linux with `bwrap` | macOS | Windows, default | Windows, `app_container` |
+| :--- | :--- | :--- | :--- | :--- |
+| `allow_network = false` | Yes (network namespace, no Unix sockets) | Direct connections only (Seatbelt) | **Refused** | Yes (no network capability) |
+| `network_allowlist` | Yes: only a socket to Zeal's proxy leads out | Direct connections only: Zeal's ports on `localhost` | **Refused** | Yes: only a pipe to Zeal's proxy leads out |
+| Write limit | Yes | Yes | No | Yes, by file permissions |
+| `read_only` | Yes | Yes | **Refused** | **Refused** |
+| System call filter | Yes (x86_64, aarch64) | – | – | – |
+
+Both network settings apply to every program that Zeal starts in the sandbox, with these limits:
+
+- **Linux:** while the network is limited, programs cannot open Unix sockets, because a service behind one (D-Bus, Docker, `tmux`) could connect for them. Docker, `ssh-agent`, and databases that are reached through a socket file therefore do not work. This holds with `syscall_filter = false` too. On processors other than x86_64 and aarch64 a limited network is refused.
+- **macOS:** a program can still ask other programs and system services to connect for it. The common ways (`open`, Apple events, `launchctl`) are blocked, but not all of them.
+- These limits have not been tried on a real Linux or macOS system yet: the automated tests run on Windows and check only the rules that Zeal generates.
+
+Linux without `bwrap` behaves like "Windows, default". `mode = "off"` together with a list, `app_container = true`, or `syscall_filter = true` is a configuration error.
+
+### Network allowlist
+
+- Entries are `host`, `host:port`, `*.host`, or an IP address. Without a port they allow 80 and 443 (every port for loopback). `*.example.com` does not match `example.com`. A host with a private address must be listed by its exact name. Non-ASCII names are written in punycode.
+- List the provider's hosts of every external agent that you use, such as `api.anthropic.com` for Claude Code. Which hosts an agent needs depends on the agent and on how you signed in. A refused request gets `403` with `Zeal network policy: <host:port> is not allowed`, and the daemon logs it.
+- The way out is an HTTP proxy, set through `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY`. A program that ignores these variables has no network. On macOS, sandboxed programs cannot reach other servers on your loopback ports.
+- Processes that already run when a list is first set keep an open network until they end. `stdio` MCP servers restart at the next turn. A changed list applies at once to new connections of processes that already use the proxy.
+- The browser uses the list too: with a list, it opens only listed hosts and local pages.
+
+**Not covered:** hooks from `hooks.toml`, language servers, and the requests of Zeal itself (model providers of the native agent, HTTP MCP servers, the update check). The proxy sees host names, not content: a CDN that serves several hosts can carry traffic for a host that is not listed (domain fronting), and an allowed host can forward data.
+
+### System call filter (Linux)
+
+Sandboxed processes cannot trace other processes, mount, create namespaces, or load kernel code, among other calls. Debuggers, and browsers with a sandbox of their own, need `syscall_filter = false`. `true` refuses to start a process where the filter is not possible.
+
+### AppContainer (Windows)
+
+`app_container = true` runs sandboxed processes in a Windows AppContainer, which limits network and writes without administrator rights. Read this before you turn it on:
+
+- **Git and Git Bash do not work in it on Windows 10**, because the container cannot open the `NUL` device. `zeal health` shows whether your system can.
+- The terminal is refused, and so is `read_only`.
+- A container has no network of its own. Without a list it still uses Zeal's proxy, which then allows every public host and no private address.
+- Apart from Windows' own files, it reads only what it was given: the workspace and other writable folders, and `app_container_read_roots` for toolchains and agent programs. A drive, your user folder, `%WINDIR%`, and Zeal's state directory are not accepted.
+- Zeal **changes the file permissions** of the granted folders and records each change. `zeal sandbox revoke` removes them again, and names files and folders that were replaced in the meantime, which it does not touch. The first preparation of a large folder can take a while.
+- The container's own app data folder is deleted after each run.
+- No external agent has been tested in a container yet.
 
 ## Orchestration, Background Queue & Cross-Agent Review
 
@@ -117,9 +224,31 @@ zeal gui --no-daemon --backend native
 
 **Settings.** Press `Ctrl+,` in the TUI or the desktop app, or type `/settings` or `/profile` in the TUI. The page shows your activity of the last 90 days, turns skills on and off, stores API keys in the keychain of your system, edits `config.toml`, and removes worktrees that hold no work of their own. The desktop app also has controls for the common settings, an editor for your own skills, the audit log, and your memories. The daemon refuses a file that is invalid, contains a secret, or was changed elsewhere since you opened it. An accepted change reaches every attached client at once and applies to the next turn; the few settings that need a restart are named. If you edit `config.toml` with another program, the change takes effect the next time a settings page is opened; until an invalid file is corrected, the last valid settings stay in effect.
 
-The shortcuts of the desktop app can be changed in `config.toml`. The names are `settings`, `palette`, `new_session`, `left_pane`, `right_pane`, and `focus_mode`:
+**Keybindings.** `preset` under `[keybindings]` in `config.toml` is `standard`, `vim`, or `emacs`. It applies at once, in the desktop app and in the TUI.
+
+| Action of the desktop app | Name | Standard | Vim | Emacs |
+| :--- | :--- | :--- | :--- | :--- |
+| Settings | `settings` | `Ctrl+,` | `Ctrl+,` | `Ctrl+,` |
+| Command palette | `palette` | `Ctrl+K` | `Ctrl+P` | `Ctrl+Shift+X` |
+| New session | `new_session` | `Ctrl+N` | `Ctrl+T` | `Ctrl+Shift+N` |
+| Left pane | `left_pane` | `Ctrl+B` | `Ctrl+H` | `Ctrl+Shift+B` |
+| Right pane | `right_pane` | `Ctrl+J` | `Ctrl+L` | `Ctrl+Shift+J` |
+| Focus mode | `focus_mode` | `Ctrl+Shift+F` | `Ctrl+Shift+F` | `Ctrl+Shift+F` |
+
+| Movement, never while typing text | Vim | Emacs |
+| :--- | :--- | :--- |
+| Down / up | `j` / `k` | `Ctrl+N` / `Ctrl+P` |
+| Page down / up | `Ctrl+D` / `Ctrl+U` | `Ctrl+V` / `Alt+V` |
+| First / last | `g` / `G` | `Alt+<` / `Alt+>` |
+
+In the TUI the movement keys work in lists and drawers, which get them before the global `Ctrl` keys; the global keys themselves are the same in every preset, and arrow and page keys always work. A letter that a list already uses keeps its meaning (`g` and `G` on the Config tab of the settings store and delete the Gemini key), and no movement key works while a permission question is shown. In the desktop app they scroll the settings page and the conversation: click the conversation, or press `Escape` in the composer, and type anything else (or press `Escape`) to go back.
+
+Single shortcuts of the desktop app can be changed. A shortcut that is taken falls back to the one of the preset, and Settings → Keybindings says so:
 
 ```toml
+[keybindings]
+preset = "vim"
+
 [keybindings.bindings]
 palette = "ctrl+shift+p"
 ```

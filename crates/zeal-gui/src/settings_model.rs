@@ -7,9 +7,10 @@ use crate::text_cursor::TextCursor;
 use std::fmt;
 use zeal_core::ZealConfig;
 use zeal_protocol::{
-    ApiKeySource, AuditLogEntry, ClientCommand, DailyActivityBucket, DiskUsageReport,
-    ExtensionScope, KeptWorktree, LlmProviderKind, McpServerInfo, MemoryEntry, PluginInfo,
-    ProfileStats, ProviderKeyStatus, SecretText, SkillInfo, SkillState, UsageRow, redact_secrets,
+    ApiKeySource, AuditLogEntry, ClientCommand, DailyActivityBucket, DetectedBrowser,
+    DiskUsageReport, ExtensionScope, KeptWorktree, LlmProviderKind, McpServerInfo, MemoryEntry,
+    PluginInfo, ProfileStats, ProviderKeyStatus, SandboxSupport, SecretText, SkillInfo, SkillState,
+    UsageRow, redact_secrets,
 };
 
 /// Longest time that the daemon reports usage for.
@@ -147,7 +148,7 @@ impl SettingsSection {
             Self::Permissions => "Permissions",
             Self::Hooks => "Hooks",
             Self::ContextMemory => "Context & Memory",
-            Self::BrowserPreview => "Browser (Phase 5)",
+            Self::BrowserPreview => "Browser",
             Self::Usage => "Usage & Export",
             Self::Keybindings => "Keybindings",
             Self::DataStorage => "Data & Storage",
@@ -160,7 +161,7 @@ impl SettingsSection {
         match self {
             Self::Profile => "profile activity heatmap tokens sessions chats streak stats",
             Self::General => {
-                "general default backend autonomy workspace checkout worktree logging daemon"
+                "general default backend autonomy workspace checkout worktree logging daemon update version"
             }
             Self::Appearance => {
                 "appearance theme mode dark light system window surface solid frosted glass accent color font size monospace density compact comfortable reduced motion"
@@ -173,10 +174,14 @@ impl SettingsSection {
             Self::SkillsHub => "skills hub skill.md custom prompt new skill",
             Self::Plugins => "plugins extensions marketplace",
             Self::McpServers => "mcp model context protocol servers stdio http restart",
-            Self::Permissions => "permissions sandbox workspace trust audit log policy allow deny",
+            Self::Permissions => {
+                "permissions sandbox network allowlist hosts appcontainer syscall filter workspace trust audit log policy allow deny"
+            }
             Self::Hooks => "hooks pre post tool lifecycle",
             Self::ContextMemory => "context memory compaction pin memories",
-            Self::BrowserPreview => "browser preview web automation",
+            Self::BrowserPreview => {
+                "browser preview web automation chromium viewport headless profile allowed blocked origins javascript"
+            }
             Self::Usage => "usage export csv json cost tokens analytics spend",
             Self::Keybindings => "keybindings shortcuts hotkeys keyboard",
             Self::DataStorage => "data storage disk cleanup orphan worktrees database sqlite",
@@ -214,8 +219,50 @@ pub enum SettingsFocus {
     NewSkillBody,
     AccentHex,
     DefaultModel,
+    AllowlistHost,
     MemoryFilter,
     AuditFilter,
+    AllowedOrigin,
+    BlockedOrigin,
+}
+
+/// One of the two address lists of `[browser]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OriginList {
+    Allowed,
+    Blocked,
+}
+
+impl OriginList {
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed_origins",
+            Self::Blocked => "blocked_origins",
+        }
+    }
+}
+
+/// One entry of the browser selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserChoice {
+    pub label: String,
+    /// The value of `[browser] executable`; `None` is automatic.
+    pub path: Option<String>,
+    pub selected: bool,
+}
+
+/// A quick check of a typed origin. The daemon decides what an entry may be.
+pub fn check_origin_entry(text: &str) -> Result<(), String> {
+    let entry = text.trim();
+    if entry.is_empty() {
+        Err("Type a host or host:port first.".to_string())
+    } else if entry.contains("://") {
+        Err("Leave out the scheme: type a host or host:port.".to_string())
+    } else if entry.chars().any(char::is_whitespace) {
+        Err("An entry cannot contain spaces.".to_string())
+    } else {
+        Ok(())
+    }
 }
 
 /// A string value redacted in [`fmt::Debug`] output so sensitive buffers never appear in logs.
@@ -1253,6 +1300,11 @@ pub struct SettingsViewState {
     raw_editor_sent: Option<HiddenString>,
     pub accent_input: String,
     pub default_model_input: String,
+    /// The host that is being typed for the network allowlist.
+    pub host_input: String,
+    /// The entry that was sent to be saved. The field keeps it until the file holds it.
+    pub(crate) host_sent: Option<String>,
+    pub sandbox_support: Option<SandboxSupport>,
 
     // Masked API key entry
     pub api_key_entry: Option<ApiKeyEntry>,
@@ -1279,6 +1331,16 @@ pub struct SettingsViewState {
     // Context & Memory
     pub memories: Vec<MemoryEntry>,
     pub memory_filter: String,
+
+    // Browser
+    /// Detected browsers and the profile size of the workspace; `None` until the reply.
+    pub browser_info: Option<(Vec<DetectedBrowser>, Option<u64>)>,
+    pub allowed_origin_input: String,
+    pub blocked_origin_input: String,
+    /// The entry that is being saved; its field empties when the file holds it.
+    origin_sent: Option<(OriginList, String)>,
+    /// The workspace whose profile the next click on "Clear profile" deletes.
+    clear_profile_armed: Option<String>,
 
     // Data & Storage
     pub disk_usage: Option<DiskUsageReport>,
@@ -1340,6 +1402,9 @@ impl Default for SettingsViewState {
             raw_editor_sent: None,
             accent_input: String::new(),
             default_model_input: ZealConfig::default().llm.default_model,
+            host_input: String::new(),
+            host_sent: None,
+            sandbox_support: None,
             api_key_entry: None,
             skills: Vec::new(),
             plugins: Vec::new(),
@@ -1357,6 +1422,11 @@ impl Default for SettingsViewState {
             audit_filter: String::new(),
             memories: Vec::new(),
             memory_filter: String::new(),
+            browser_info: None,
+            allowed_origin_input: String::new(),
+            blocked_origin_input: String::new(),
+            origin_sent: None,
+            clear_profile_armed: None,
             disk_usage: None,
             last_cleanup: None,
             saving_config: false,
@@ -1443,6 +1513,12 @@ impl SettingsViewState {
         self.skill_editor_text = self.skill_editor_original.clone();
         self.new_skill_open = false;
         self.new_skill_form.clear();
+        self.allowed_origin_input.clear();
+        self.blocked_origin_input.clear();
+        self.origin_sent = None;
+        self.host_input.clear();
+        self.host_sent = None;
+        self.clear_profile_armed = None;
         self.feedback_message = None;
         self.feedback_is_error = false;
     }
@@ -1457,7 +1533,9 @@ impl SettingsViewState {
         self.plugins.clear();
         self.mcp_servers.clear();
         self.memories.clear();
+        self.clear_profile_armed = None;
         if workspace_changed {
+            self.browser_info = None;
             self.stale_storage += self.pending_storage;
             self.pending_storage = 0;
             self.storage_workspace = None;
@@ -1493,6 +1571,9 @@ impl SettingsViewState {
         // Unsaved text of the raw editor stays until it is opened again.
         self.raw_editor_open = false;
         self.focus = SettingsFocus::None;
+        self.clear_profile_armed = None;
+        // The size may have changed since the section was shown.
+        self.browser_info = None;
         self.refresh_commands(session_id, workspace_root)
     }
 
@@ -1554,7 +1635,13 @@ impl SettingsViewState {
                     });
                 }
             }
-            SettingsSection::BrowserPreview => {}
+            SettingsSection::BrowserPreview => {
+                cmds.push(ClientCommand::GetSettings);
+                cmds.push(ClientCommand::GetBrowserInfo {
+                    workspace_root: (!workspace_root.is_empty())
+                        .then(|| workspace_root.to_string()),
+                });
+            }
             SettingsSection::Usage => {
                 cmds.push(ClientCommand::GetUsage {
                     session_id: None,
@@ -1628,7 +1715,7 @@ impl SettingsViewState {
         })
     }
 
-    fn show_error(&mut self, message: &str) {
+    pub(crate) fn show_error(&mut self, message: &str) {
         self.feedback_message = Some(message.to_string());
         self.feedback_is_error = true;
     }
@@ -1756,6 +1843,7 @@ impl SettingsViewState {
         key: &str,
         value_literal: &str,
     ) -> Option<ClientCommand> {
+        self.clear_profile_armed = None;
         if !self.can_save_config() {
             return None;
         }
@@ -1784,6 +1872,7 @@ impl SettingsViewState {
         table: &str,
         key: &str,
     ) -> Option<ClientCommand> {
+        self.clear_profile_armed = None;
         if !self.can_save_config() {
             return None;
         }
@@ -1804,6 +1893,128 @@ impl SettingsViewState {
                 None
             }
         }
+    }
+
+    /// Stores a `browser_info` reply. It changes nothing that the user types.
+    pub fn apply_browser_info(&mut self, detected: &[DetectedBrowser], profile_bytes: Option<u64>) {
+        self.browser_info = Some((detected.to_vec(), profile_bytes));
+    }
+
+    /// "Automatic", the detected browsers, and the configured program if it is none of
+    /// them.
+    #[must_use]
+    pub fn browser_choices(&self) -> Vec<BrowserChoice> {
+        let configured = self.parsed_config.browser.executable.as_deref();
+        let mut choices = vec![BrowserChoice {
+            label: "Automatic".to_string(),
+            path: None,
+            selected: configured.is_none(),
+        }];
+        let detected = self.browser_info.iter().flat_map(|info| &info.0);
+        choices.extend(detected.map(|browser| BrowserChoice {
+            label: browser.name.clone(),
+            path: Some(browser.path.clone()),
+            selected: configured == Some(std::path::Path::new(&browser.path)),
+        }));
+        if let Some(path) = configured
+            && !choices.iter().any(|choice| choice.selected)
+        {
+            choices.push(BrowserChoice {
+                label: "Configured".to_string(),
+                path: Some(path.to_string_lossy().into_owned()),
+                selected: true,
+            });
+        }
+        choices
+    }
+
+    /// Saves `[browser] executable`; `None` removes it, which means automatic.
+    pub fn select_browser(&mut self, path: Option<&str>) -> Option<ClientCommand> {
+        match path {
+            Some(path) => {
+                let literal = toml::Value::String(path.to_string()).to_string();
+                self.build_set_config_value_command("browser", "executable", &literal)
+            }
+            None => self.build_remove_config_key_command("browser", "executable"),
+        }
+    }
+
+    fn origins(&self, list: OriginList) -> &[String] {
+        match list {
+            OriginList::Allowed => &self.parsed_config.browser.allowed_origins,
+            OriginList::Blocked => &self.parsed_config.browser.blocked_origins,
+        }
+    }
+
+    fn origin_input(&mut self, list: OriginList) -> &mut String {
+        match list {
+            OriginList::Allowed => &mut self.allowed_origin_input,
+            OriginList::Blocked => &mut self.blocked_origin_input,
+        }
+    }
+
+    fn save_origins(&mut self, list: OriginList, entries: Vec<String>) -> Option<ClientCommand> {
+        let values = entries.into_iter().map(toml::Value::String).collect();
+        let literal = toml::Value::Array(values).to_string();
+        self.build_set_config_value_command("browser", list.key(), &literal)
+    }
+
+    /// Saves the typed entry of `list`. The text stays until the daemon has saved it.
+    pub fn add_origin(&mut self, list: OriginList) -> Option<ClientCommand> {
+        self.clear_profile_armed = None;
+        let typed = self.origin_input(list).clone();
+        let entry = typed.trim().to_string();
+        let problem = check_origin_entry(&entry).err().or_else(|| {
+            self.origins(list)
+                .contains(&entry)
+                .then(|| "That entry is in the list already.".to_string())
+        });
+        if let Some(problem) = problem {
+            self.feedback_message = Some(problem);
+            self.feedback_is_error = true;
+            return None;
+        }
+        let mut entries = self.origins(list).to_vec();
+        entries.push(entry);
+        let command = self.save_origins(list, entries);
+        if command.is_some() {
+            self.origin_sent = Some((list, typed));
+        }
+        command
+    }
+
+    pub fn remove_origin(&mut self, list: OriginList, entry: &str) -> Option<ClientCommand> {
+        let mut entries = self.origins(list).to_vec();
+        entries.retain(|existing| existing != entry);
+        self.save_origins(list, entries)
+    }
+
+    /// Whether the next click deletes the profile of `workspace_root`.
+    #[must_use]
+    pub fn clear_profile_armed(&self, workspace_root: &str) -> bool {
+        self.clear_profile_armed.as_deref() == Some(workspace_root)
+    }
+
+    /// The first click arms, the second deletes the profile and asks for the new size.
+    pub fn click_clear_profile(&mut self, workspace_root: &str) -> Vec<ClientCommand> {
+        if workspace_root.is_empty() {
+            return Vec::new();
+        }
+        if !self.clear_profile_armed(workspace_root) {
+            self.clear_profile_armed = Some(workspace_root.to_string());
+            return Vec::new();
+        }
+        self.clear_profile_armed = None;
+        self.feedback_message = None;
+        self.feedback_is_error = false;
+        vec![
+            ClientCommand::ClearBrowserProfile {
+                workspace_root: workspace_root.to_string(),
+            },
+            ClientCommand::GetBrowserInfo {
+                workspace_root: Some(workspace_root.to_string()),
+            },
+        ]
     }
 
     /// Starts masked API key entry for `provider`.
@@ -1964,6 +2175,16 @@ impl SettingsViewState {
             if self.focus != SettingsFocus::DefaultModel {
                 self.default_model_input = cfg.llm.default_model.clone();
             }
+            if let Some((list, typed)) = self.origin_sent.clone()
+                && self.origins(list).iter().any(|entry| entry == typed.trim())
+            {
+                self.origin_sent = None;
+                // Text typed since then is a new entry.
+                if *self.origin_input(list) == typed {
+                    self.origin_input(list).clear();
+                }
+            }
+            self.host_saved(&cfg.sandbox.network_allowlist);
         }
 
         let own_save = self
@@ -2148,6 +2369,8 @@ impl SettingsViewState {
         self.saving_skill = false;
         self.saving_api_key = false;
         self.cleaning_worktrees = false;
+        self.origin_sent = None;
+        self.clear_profile_armed = None;
         self.feedback_message = Some(format!("Refused: {}", sanitize_single_line(reason)));
         self.feedback_is_error = true;
     }
@@ -2169,6 +2392,8 @@ impl SettingsViewState {
         self.skill_sent = None;
         self.new_skill_sent = None;
         self.expected_skill_name = None;
+        self.origin_sent = None;
+        self.clear_profile_armed = None;
         // No reply comes any more.
         self.forget_requests();
         self.saving_skill = false;

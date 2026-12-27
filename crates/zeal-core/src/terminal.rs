@@ -16,9 +16,7 @@ use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::warn;
-#[cfg(windows)]
-use zeal_protocol::SandboxMode;
-use zeal_protocol::{EventEnvelope, ServerEvent};
+use zeal_protocol::{EventEnvelope, SandboxMode, ServerEvent};
 use zeal_sandbox::{SandboxPolicy, SandboxRunner};
 
 /// Minimum allowed terminal columns or rows.
@@ -345,6 +343,11 @@ impl TerminalManager {
             ));
         }
 
+        // The shell would be started first and contained afterwards, and it is not known
+        // whether it can use a pseudo console in a container. So nothing is started.
+        if cfg!(windows) && policy.app_container && policy.mode != SandboxMode::Off {
+            return Err("The terminal is not available with app_container".to_string());
+        }
         SandboxRunner::validate_policy(policy).map_err(|err| err.to_string())?;
         #[cfg(windows)]
         let sandbox_enabled = policy.mode != SandboxMode::Off;
@@ -650,6 +653,16 @@ impl TerminalManager {
         session.resize(cols, rows)
     }
 
+    /// Terminals that are open.
+    #[must_use]
+    pub fn running_count(&self) -> usize {
+        self.sessions.lock().map_or(0, |map| {
+            map.values()
+                .filter(|session| !session.closed.load(Ordering::SeqCst))
+                .count()
+        })
+    }
+
     /// Closes `session_id`'s terminal and terminates its process tree.
     pub fn close(&self, session_id: &str) {
         let removed = self
@@ -861,6 +874,40 @@ mod tests {
         assert_eq!(dsr3, 1);
 
         assert_eq!(dec.finish(), "");
+    }
+
+    #[tokio::test]
+    async fn a_terminal_with_app_container_starts_nothing() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let mut policy = SandboxPolicy::for_workspace(
+            SandboxMode::WorkspaceWrite,
+            dir.path().to_path_buf(),
+            dir.path().join("tmp"),
+        );
+        policy.app_container = true;
+        let manager = TerminalManager::new(broadcast::channel(4).0);
+        let started = Arc::new(AtomicBool::new(false));
+        let on_spawn: TerminalPidCallback = {
+            let started = Arc::clone(&started);
+            Arc::new(move |_| started.store(true, Ordering::SeqCst))
+        };
+        let err = manager
+            .start(
+                "s",
+                dir.path(),
+                80,
+                24,
+                &policy,
+                on_spawn,
+                Arc::new(|_| {}),
+                tokio::runtime::Handle::current(),
+            )
+            .expect_err("no terminal in a container");
+        assert!(err.contains("app_container"), "{err}");
+        assert!(!started.load(Ordering::SeqCst));
+        assert_eq!(manager.running_count(), 0);
+        // The refusal comes before the temporary directory of the shell is made.
+        assert!(!dir.path().join("tmp").exists());
     }
 
     #[test]

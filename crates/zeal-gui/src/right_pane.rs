@@ -1,6 +1,7 @@
 //! Pure headless-testable state models for the Left and Right Mission Control panes.
 
 use crate::actions::{reveal_hidden_characters, sanitize_single_line, wrap_columns};
+use crate::browser_model::BrowserView;
 use crate::terminal_model::TerminalScreen;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -32,6 +33,7 @@ pub enum RightPaneTab {
     Files,
     Checkpoints,
     Terminal,
+    Browser,
 }
 
 impl RightPaneTab {
@@ -1444,6 +1446,7 @@ pub struct RightPaneState {
     files_by_tab: HashMap<u64, FileViewerState>,
     diffs_by_tab: HashMap<u64, DiffPanelState>,
     pub terminals: HashMap<String, TerminalScreen>,
+    pub browser: BrowserView,
     /// Which output each terminal screen shows.
     terminal_positions: HashMap<String, TerminalPosition>,
 }
@@ -1465,6 +1468,7 @@ impl Default for RightPaneState {
             files_by_tab: HashMap::new(),
             diffs_by_tab: HashMap::new(),
             terminals: HashMap::new(),
+            browser: BrowserView::default(),
             terminal_positions: HashMap::new(),
         }
     }
@@ -1506,7 +1510,7 @@ impl RightPaneState {
                 let state = std::mem::take(&mut self.diffs);
                 self.diffs_by_tab.insert(active_id, state);
             }
-            RightPaneTab::Terminal | RightPaneTab::Checkpoints => {}
+            RightPaneTab::Terminal | RightPaneTab::Checkpoints | RightPaneTab::Browser => {}
         }
     }
 
@@ -1521,7 +1525,7 @@ impl RightPaneState {
             RightPaneTab::Diffs => {
                 self.diffs = self.diffs_by_tab.remove(&entry.id).unwrap_or_default();
             }
-            RightPaneTab::Terminal | RightPaneTab::Checkpoints => {}
+            RightPaneTab::Terminal | RightPaneTab::Checkpoints | RightPaneTab::Browser => {}
         }
     }
 
@@ -1550,7 +1554,7 @@ impl RightPaneState {
     }
 
     /// Opens a fresh tab instance for `tab` when `tab.allows_multiple()`, or
-    /// focuses the existing tab for singleton kinds (`Checkpoints`).
+    /// focuses the existing tab for singleton kinds (`Checkpoints`, `Browser`).
     pub fn open_new_tab(&mut self, tab: RightPaneTab) -> u64 {
         if !tab.allows_multiple()
             && let Some(existing) = self.tab_entries.iter().find(|e| e.kind == tab).copied()
@@ -1628,7 +1632,7 @@ impl RightPaneState {
                 RightPaneTab::SideChat => self.side_chat.clear(),
                 RightPaneTab::Files => self.files.reset(),
                 RightPaneTab::Diffs => self.diffs.reset(),
-                RightPaneTab::Terminal | RightPaneTab::Checkpoints => {}
+                RightPaneTab::Terminal | RightPaneTab::Checkpoints | RightPaneTab::Browser => {}
             }
             self.active_tab_id = None;
         }
@@ -1724,6 +1728,15 @@ impl RightPaneState {
         self.side_chats_by_tab.clear();
         self.files_by_tab.clear();
         self.diffs_by_tab.clear();
+        self.reset_browser();
+    }
+
+    /// Forgets the page of the Browser tab, also what was typed into its URL bar. The
+    /// chosen list stays.
+    pub fn reset_browser(&mut self) {
+        let sub_tab = self.browser.sub_tab;
+        self.browser = BrowserView::default();
+        self.browser.sub_tab = sub_tab;
     }
 
     /// Returns the terminal screen for `session_id`, if present.

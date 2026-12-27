@@ -1,14 +1,15 @@
 //! Headless-testable UI state reducer for `zeal-gui`.
 
 use crate::actions::{InputFocus, KeyTarget, PendingConfirmation};
+use crate::browser_model::{complete_url, key_to_input};
 use crate::models::{
     ModelSpec, ProviderGroup, ReasoningLevel, effective_reasoning_level, resolve_active_model,
     visible_provider_groups,
 };
 use crate::palette::CommandPaletteState;
 use crate::right_pane::{LeftPaneState, RightPaneState, RightPaneTab};
-use crate::settings_model::{SettingsSection, SettingsViewState};
-use crate::shortcuts::Shortcuts;
+use crate::settings_model::{SettingsFocus, SettingsSection, SettingsViewState};
+use crate::shortcuts::{Movement, Preset, Shortcuts, movement_for};
 use crate::terminal_model::TerminalScreen;
 use crate::theme::{
     GuiAppearance, SurfaceStyle, ThemeMode, ThemePreference, ThemePreset, ThemeTokens, UiDensity,
@@ -17,10 +18,10 @@ use std::collections::VecDeque;
 use std::time::Instant;
 use zeal_core::AppearanceConfig;
 use zeal_protocol::{
-    AutonomyMode, BackendAvailability, BackendKind, CheckoutMode, ClientCommand, EventEnvelope,
-    MemoryChange, MentionSuggestion, MentionSuggestionKind, PermissionDecision, ProjectConfigFile,
-    ServerEvent, SessionSearchMatch, SessionSummary, WorkspaceTrustState, WorktreeStatus,
-    WorktreeSummary,
+    AutonomyMode, BackendAvailability, BackendKind, BrowserInput, CheckoutMode, ClientCommand,
+    EventEnvelope, MemoryChange, MentionSuggestion, MentionSuggestionKind, PermissionDecision,
+    ProjectConfigFile, ServerEvent, SessionSearchMatch, SessionSummary, WorkspaceTrustState,
+    WorktreeStatus, WorktreeSummary,
 };
 
 /// Default context window budget assumed by the composer gauge ring before
@@ -226,6 +227,13 @@ pub struct PendingApproval {
     pub tool_name: String,
     pub summary: String,
     pub detail: String,
+}
+
+/// A newer release that the daemon found. `zeal update` installs it, never the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateNotice {
+    pub latest: Option<String>,
+    pub message: String,
 }
 
 /// Repo-local workspace trust banner state (D19).
@@ -533,6 +541,8 @@ pub struct GuiState {
     pub palette: CommandPaletteState,
     pub left_pane: LeftPaneState,
     pub right_pane: RightPaneState,
+    /// The session whose page the daemon was asked to send pictures of.
+    browser_watching: Option<String>,
     pub left_pane_open: bool,
     pub right_pane_open: bool,
     pub saved_panes_before_focus: Option<(bool, bool)>,
@@ -553,6 +563,13 @@ pub struct GuiState {
     pub replaying: bool,
     pub disconnected: Option<String>,
     pub status_message: Option<String>,
+    /// The notice about a newer version, until it is dismissed.
+    pub update: Option<UpdateNotice>,
+    /// The last thing the daemon said about new versions.
+    pub update_result: Option<String>,
+    pub update_check_pending: bool,
+    /// The version of the last notice, which is not shown a second time.
+    announced_update: Option<String>,
 }
 
 impl GuiState {
@@ -602,6 +619,7 @@ impl GuiState {
             palette: CommandPaletteState::default(),
             left_pane: LeftPaneState::default(),
             right_pane: RightPaneState::default(),
+            browser_watching: None,
             left_pane_open: false,
             right_pane_open: false,
             saved_panes_before_focus: None,
@@ -621,6 +639,10 @@ impl GuiState {
             replaying: false,
             disconnected: None,
             status_message: None,
+            update: None,
+            update_result: None,
+            update_check_pending: false,
+            announced_update: None,
         }
     }
 
@@ -792,7 +814,14 @@ impl GuiState {
         }
         match self.input_focus {
             InputFocus::Terminal if shows(RightPaneTab::Terminal) => KeyTarget::Terminal,
+            InputFocus::BrowserAddress if shows(RightPaneTab::Browser) => KeyTarget::BrowserAddress,
+            InputFocus::BrowserPage
+                if shows(RightPaneTab::Browser) && self.right_pane.browser.taken_over =>
+            {
+                KeyTarget::BrowserPage
+            }
             InputFocus::SideChatInput if shows(RightPaneTab::SideChat) => KeyTarget::SideChat,
+            InputFocus::Conversation if self.can_focus_conversation() => KeyTarget::Conversation,
             InputFocus::Search if self.search_open => KeyTarget::Search,
             InputFocus::ThreadFilter if self.left_pane_open => KeyTarget::ThreadFilter,
             InputFocus::ThreadRename
@@ -810,6 +839,59 @@ impl GuiState {
         }
     }
 
+    /// Standard has no movement keys, so there the composer keeps the keys.
+    fn can_focus_conversation(&self) -> bool {
+        self.shortcuts.preset() != Preset::Standard && !self.is_launchpad()
+    }
+
+    /// Takes the keys away from the composer, so that the movement keys scroll the
+    /// conversation. A rename that is open stays.
+    pub fn focus_conversation(&mut self) {
+        if self.can_focus_conversation() && self.left_pane.renaming_session_id.is_none() {
+            self.focus_composer();
+            self.input_focus = InputFocus::Conversation;
+        }
+    }
+
+    /// What a key moves. `None` wherever text can be typed or a question is open.
+    #[must_use]
+    pub fn movement(&self, key: &str, ctrl: bool, alt: bool, shift: bool) -> Option<Movement> {
+        let can_move = match self.key_target() {
+            KeyTarget::Conversation => true,
+            KeyTarget::Settings => {
+                self.settings.focus == SettingsFocus::None && !self.settings.raw_editor_open
+            }
+            _ => false,
+        };
+        if !can_move {
+            return None;
+        }
+        movement_for(self.shortcuts.preset(), key, ctrl, alt, shift)
+    }
+
+    /// The command of "Check now". `None` while a check runs or without a connection.
+    #[must_use]
+    pub fn check_for_update(&mut self) -> Option<ClientCommand> {
+        if self.update_check_pending || self.disconnected.is_some() {
+            return None;
+        }
+        self.update_check_pending = true;
+        Some(ClientCommand::CheckForUpdate)
+    }
+
+    pub fn dismiss_update(&mut self) {
+        self.update = None;
+    }
+
+    fn apply_update_status(&mut self, latest: Option<String>, message: String) {
+        self.update_check_pending = false;
+        self.update_result = Some(message.clone());
+        if latest.is_some() && self.announced_update != latest {
+            self.announced_update.clone_from(&latest);
+            self.update = Some(UpdateNotice { latest, message });
+        }
+    }
+
     /// Records the end of the connection. No result arrives for anything that was sent.
     pub fn disconnect(&mut self, reason: String) {
         self.disconnected = Some(reason);
@@ -819,6 +901,7 @@ impl GuiState {
         self.in_flight = None;
         self.worktree_pending = false;
         self.mention_query_in_flight = None;
+        self.update_check_pending = false;
         self.settings.apply_disconnect();
     }
 
@@ -884,9 +967,7 @@ impl GuiState {
         self.right_pane_open = !self.right_pane_open;
         if self.right_pane_open {
             self.saved_panes_before_focus = None;
-        } else if self.input_focus == InputFocus::Terminal
-            || self.input_focus == InputFocus::SideChatInput
-        {
+        } else if self.input_focus.is_in_right_pane() {
             self.input_focus = InputFocus::Composer;
         }
     }
@@ -904,9 +985,7 @@ impl GuiState {
             self.saved_panes_before_focus = Some((self.left_pane_open, self.right_pane_open));
             self.left_pane_open = false;
             self.right_pane_open = false;
-            if self.input_focus == InputFocus::Terminal
-                || self.input_focus == InputFocus::SideChatInput
-            {
+            if self.input_focus.is_in_right_pane() {
                 self.input_focus = InputFocus::Composer;
             }
         } else {
@@ -993,6 +1072,133 @@ impl GuiState {
             _ => {}
         }
         confirmed.into_commands()
+    }
+
+    fn apply_browser_event(&mut self, event: &ServerEvent) {
+        let had_control = self.right_pane.browser.taken_over;
+        self.right_pane.browser.apply(event);
+        let browser = &mut self.right_pane.browser;
+        if browser.taken_over && !had_control && std::mem::take(&mut browser.takeover_requested) {
+            self.input_focus = InputFocus::BrowserPage;
+        } else if !browser.taken_over && self.input_focus == InputFocus::BrowserPage {
+            self.input_focus = InputFocus::Composer;
+        }
+    }
+
+    /// The session whose page is visible in the Browser tab.
+    #[must_use]
+    pub fn visible_browser_session(&self) -> Option<&str> {
+        let visible = self.disconnected.is_none()
+            && self.right_pane_open
+            && !self.settings.open
+            && self.right_pane.is_showing_tab(RightPaneTab::Browser);
+        self.active_session_id.as_deref().filter(|_| visible)
+    }
+
+    /// The commands that make the daemon send live pictures of exactly the page that is
+    /// visible. Call it after every change of what is shown.
+    pub fn sync_browser_watch(&mut self) -> Vec<ClientCommand> {
+        // The daemon forgets what a lost connection watched.
+        if self.disconnected.is_some() {
+            self.browser_watching = None;
+            return Vec::new();
+        }
+        let visible = self.visible_browser_session().map(str::to_string);
+        if visible == self.browser_watching {
+            return Vec::new();
+        }
+        let mut commands = self.close_browser_watch();
+        if let Some(session_id) = visible {
+            self.browser_watching = Some(session_id.clone());
+            commands.push(ClientCommand::WatchBrowser {
+                session_id,
+                watch: true,
+            });
+            commands.push(ClientCommand::GetBrowserInfo {
+                workspace_root: None,
+            });
+        }
+        commands
+    }
+
+    /// The command that stops the live pictures, for a window that closes.
+    pub fn close_browser_watch(&mut self) -> Vec<ClientCommand> {
+        self.browser_watching
+            .take()
+            .map(|session_id| ClientCommand::WatchBrowser {
+                session_id,
+                watch: false,
+            })
+            .into_iter()
+            .collect()
+    }
+
+    /// Forgets the page and what was watched, after a new connection to the daemon or a
+    /// command that could not be sent.
+    pub fn forget_browser(&mut self) {
+        self.browser_watching = None;
+        self.right_pane.reset_browser();
+    }
+
+    /// Asks for control of the visible page (`take`), or gives it back.
+    pub fn take_control_command(&mut self, take: bool) -> Option<ClientCommand> {
+        let session_id = self.visible_browser_session()?.to_string();
+        self.right_pane.browser.takeover_requested = take;
+        Some(ClientCommand::BrowserTakeover { session_id, take })
+    }
+
+    /// The command for input to the visible page. `None` until the daemon has confirmed
+    /// that the user has control.
+    #[must_use]
+    pub fn browser_input(&self, input: BrowserInput) -> Option<ClientCommand> {
+        let session_id = self.visible_browser_session()?.to_string();
+        self.right_pane
+            .browser
+            .taken_over
+            .then_some(ClientCommand::BrowserUserInput { session_id, input })
+    }
+
+    /// The command for a key pressed for the page. The second `Escape` in a row gives
+    /// control back.
+    pub fn browser_key(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        ctrl: bool,
+        shift: bool,
+        held: bool,
+        now: Instant,
+    ) -> Option<ClientCommand> {
+        if !self.right_pane.browser.taken_over {
+            return None;
+        }
+        if self
+            .right_pane
+            .browser
+            .escape_twice(key == "escape", held, now)
+        {
+            return self.take_control_command(false);
+        }
+        self.browser_input(key_to_input(key, key_char, ctrl, shift)?)
+    }
+
+    /// Sends keys to the URL bar.
+    pub fn focus_address(&mut self) {
+        self.focus_composer();
+        self.right_pane.browser.address_reset();
+        self.input_focus = InputFocus::BrowserAddress;
+    }
+
+    /// The command that opens what was typed into the URL bar.
+    pub fn navigate_command(&mut self) -> Option<ClientCommand> {
+        let typed = self.right_pane.browser.take_address();
+        self.input_focus = InputFocus::Composer;
+        let url = complete_url(typed?.expose());
+        let session_id = self.visible_browser_session()?.to_string();
+        (!url.is_empty()).then(|| ClientCommand::BrowserNavigate {
+            session_id,
+            url: url.into(),
+        })
     }
 
     /// Returns the terminal key for the active session and active Terminal tab.
@@ -1182,6 +1388,27 @@ impl GuiState {
 
     /// Deterministic event reducer shared across live streaming and session replay.
     pub fn apply_event(&mut self, envelope: EventEnvelope) {
+        // Live only: these are not part of the history of a session and have no place
+        // in it.
+        match &envelope.event {
+            ServerEvent::BrowserStatus { session_id, .. }
+            | ServerEvent::BrowserFrame { session_id, .. }
+            | ServerEvent::BrowserConsoleEvent { session_id, .. } => {
+                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    self.apply_browser_event(&envelope.event);
+                }
+                return;
+            }
+            ServerEvent::BrowserInfo {
+                detected,
+                profile_bytes,
+            } => {
+                self.settings.apply_browser_info(detected, *profile_bytes);
+                self.right_pane.browser.apply(&envelope.event);
+                return;
+            }
+            _ => {}
+        }
         let is_global = matches!(
             envelope.event,
             ServerEvent::SessionList { .. }
@@ -1470,6 +1697,9 @@ impl GuiState {
                 self.in_flight = None;
                 self.worktree_pending = false;
                 self.settings.apply_rejection(&reason);
+                if std::mem::take(&mut self.update_check_pending) {
+                    self.update_result = Some(format!("Rejected: {reason}"));
+                }
                 self.status_message = Some(format!("Rejected: {reason}"));
             }
             ServerEvent::WorkspaceTrustStatus {
@@ -1787,7 +2017,9 @@ impl GuiState {
                 available_backends,
                 restart_required,
                 problem,
+                sandbox_support,
             } => {
+                self.settings.sandbox_support = sandbox_support;
                 self.available_backends = available_backends;
                 let has_appearance_section = toml::from_str::<toml::Table>(raw_toml.expose())
                     .ok()
@@ -1801,7 +2033,10 @@ impl GuiState {
                     false,
                 ) {
                     self.auto_mode_acknowledged |= cfg.permissions.auto_mode_acknowledged;
-                    self.shortcuts = Shortcuts::from_bindings(&cfg.keybindings.bindings);
+                    self.shortcuts = Shortcuts::from_config(
+                        Preset::from_name(&cfg.keybindings.preset),
+                        &cfg.keybindings.bindings,
+                    );
                     if has_appearance_section {
                         self.apply_appearance_config(&cfg.appearance);
                     }
@@ -1815,7 +2050,9 @@ impl GuiState {
                 available_backends,
                 restart_required,
                 problem,
+                sandbox_support,
             } => {
+                self.settings.sandbox_support = sandbox_support;
                 self.available_backends = available_backends;
                 if let Some(cfg) = self.settings.apply_settings_update(
                     raw_toml,
@@ -1826,7 +2063,10 @@ impl GuiState {
                     true,
                 ) {
                     self.auto_mode_acknowledged |= cfg.permissions.auto_mode_acknowledged;
-                    self.shortcuts = Shortcuts::from_bindings(&cfg.keybindings.bindings);
+                    self.shortcuts = Shortcuts::from_config(
+                        Preset::from_name(&cfg.keybindings.preset),
+                        &cfg.keybindings.bindings,
+                    );
                     self.apply_appearance_config(&cfg.appearance);
                 }
                 self.sync_context_window_for_active_model();
@@ -1907,10 +2147,20 @@ impl GuiState {
                 }
                 self.settings.apply_orphan_cleanup(removed, kept);
             }
+            ServerEvent::UpdateStatus {
+                latest_version,
+                message,
+                ..
+            } => self.apply_update_status(latest_version, message),
             ServerEvent::CheckpointFailed { .. }
             | ServerEvent::ContextTainted { .. }
             | ServerEvent::PinnedContext { .. }
-            | ServerEvent::ContextAttached { .. } => {}
+            | ServerEvent::ContextAttached { .. }
+            | ServerEvent::BrowserStatus { .. }
+            | ServerEvent::BrowserFrame { .. }
+            | ServerEvent::BrowserConsoleEvent { .. }
+            | ServerEvent::BrowserInfo { .. }
+            | ServerEvent::DaemonStopping { .. } => {}
         }
     }
 

@@ -1,6 +1,9 @@
+use zeal_gui::settings_model::SettingsSection;
 use zeal_gui::state::{ChatBlock, GuiState, ToolRowKind};
-use zeal_gui::theme::{SurfaceStyle, ThemeMode, ThemeTokens};
-use zeal_protocol::{EventEnvelope, PermissionDecision, ServerEvent, WorkspaceTrustState};
+use zeal_gui::theme::{SurfaceStyle, ThemeMode, ThemePreset, ThemeTokens, contrast_ratio};
+use zeal_protocol::{
+    ClientCommand, EventEnvelope, PermissionDecision, ServerEvent, WorkspaceTrustState,
+};
 
 fn env(session_id: &str, seq: u64, event: ServerEvent) -> EventEnvelope {
     EventEnvelope {
@@ -485,4 +488,182 @@ fn review_fixes_autofold_once_concurrent_approvals_stale_search_and_tool_kinds()
         },
     ));
     assert_eq!(state.active_worktree_id.as_deref(), Some("wt-1"));
+}
+
+const THEMES: [(ThemeMode, SurfaceStyle); 4] = [
+    (ThemeMode::Light, SurfaceStyle::Solid),
+    (ThemeMode::Light, SurfaceStyle::Frosted),
+    (ThemeMode::Dark, SurfaceStyle::Solid),
+    (ThemeMode::Dark, SurfaceStyle::Frosted),
+];
+
+/// Stands for what is behind a frosted window.
+const BACKDROP: u32 = 0x808080FF;
+
+fn backgrounds(tokens: &ThemeTokens) -> [u32; 3] {
+    [
+        tokens.surface_chrome,
+        tokens.surface_canvas,
+        tokens.surface_raised,
+    ]
+}
+
+fn assert_readable(name: &str, color: u32, tokens: &ThemeTokens, theme: (ThemeMode, SurfaceStyle)) {
+    for background in backgrounds(tokens) {
+        let ratio = contrast_ratio(color, background, BACKDROP);
+        assert!(
+            ratio >= 4.5,
+            "{name} {color:08X} on {background:08X} in {theme:?}: {ratio:.2}"
+        );
+    }
+}
+
+#[test]
+fn contrast_ratio_matches_known_values() {
+    let black_on_white = contrast_ratio(0x000000FF, 0xFFFFFFFF, BACKDROP);
+    assert!((black_on_white - 21.0).abs() < 0.001, "{black_on_white}");
+    let grey_on_white = contrast_ratio(0x777777FF, 0xFFFFFFFF, BACKDROP);
+    assert!((grey_on_white - 4.48).abs() <= 0.01, "{grey_on_white}");
+    // A colour that lets all through is the backdrop.
+    let through = contrast_ratio(0x00000000, 0x00000000, 0xFFFFFFFF);
+    assert!((through - 1.0).abs() < 0.001, "{through}");
+}
+
+#[test]
+fn main_text_is_readable_in_the_default_theme() {
+    for theme in THEMES.map(|(mode, _)| (mode, SurfaceStyle::Solid)) {
+        let t = ThemeTokens::for_mode(theme.0, theme.1);
+        assert_readable("text_primary", t.text_primary, &t, theme);
+        assert_readable("accent_text", t.accent_text, &t, theme);
+    }
+}
+
+#[test]
+fn accent_text_is_readable_for_every_user_accent() {
+    for preset in ThemePreset::ALL {
+        for theme in THEMES {
+            for opacity in [35, 100] {
+                let base = ThemeTokens::for_preset(preset, theme.0, theme.1, opacity);
+                for accent in ["#FFFF00", "#000000", "#FFFFFF", "#0000FF", "#808080"] {
+                    let t = base.with_accent(accent, theme.0, theme.1);
+                    assert_readable("accent_text", t.accent_text, &t, theme);
+                }
+                assert_eq!(base.with_accent("", theme.0, theme.1), base);
+            }
+        }
+    }
+    // An accent whose text colour is readable already gets no extra white.
+    let (mode, surface) = (ThemeMode::Dark, SurfaceStyle::Solid);
+    let blue = ThemeTokens::for_mode(mode, surface).with_accent("#4c8bf5", mode, surface);
+    assert_eq!(blue.accent_text, 0x7CA8F3FF);
+}
+
+fn update_status(latest: Option<&str>, message: &str) -> EventEnvelope {
+    env(
+        "",
+        0,
+        ServerEvent::UpdateStatus {
+            current_version: "0.1.0".to_string(),
+            latest_version: latest.map(str::to_string),
+            message: message.to_string(),
+        },
+    )
+}
+
+const AVAILABLE: &str = "Zeal 9.9.9 is available. Run `zeal update`.";
+
+#[test]
+fn an_update_is_shown_once_and_never_installed() {
+    let mut state = GuiState::new("ws".to_string());
+    state.apply_event(update_status(None, "Zeal 0.1.0 is up to date."));
+    assert_eq!(state.update, None, "nobody asked");
+
+    state.apply_event(update_status(Some("9.9.9"), AVAILABLE));
+    let notice = state.update.clone().expect("notice");
+    assert_eq!(notice.latest.as_deref(), Some("9.9.9"));
+    assert_eq!(notice.message, AVAILABLE);
+
+    state.dismiss_update();
+    state.apply_event(update_status(Some("9.9.9"), AVAILABLE));
+    let _ = state.open_settings(SettingsSection::General);
+    state.disconnect("gone".to_string());
+    state.disconnected = None;
+    state.apply_event(update_status(Some("9.9.9"), AVAILABLE));
+    assert_eq!(state.update, None, "the same version only once");
+    assert_eq!(state.update_result.as_deref(), Some(AVAILABLE));
+
+    state.apply_event(update_status(Some("10.0.0"), "newer"));
+    assert_eq!(
+        state.update.and_then(|notice| notice.latest).as_deref(),
+        Some("10.0.0")
+    );
+}
+
+#[test]
+fn check_now_sends_check_for_update() {
+    let mut state = GuiState::new("ws".to_string());
+    assert_eq!(
+        state.check_for_update(),
+        Some(ClientCommand::CheckForUpdate)
+    );
+    assert!(state.update_check_pending);
+    assert_eq!(state.check_for_update(), None, "one at a time");
+
+    state.apply_event(update_status(None, "Zeal 0.1.0 is up to date."));
+    assert!(!state.update_check_pending);
+    assert_eq!(
+        state.update_result.as_deref(),
+        Some("Zeal 0.1.0 is up to date.")
+    );
+
+    assert!(state.check_for_update().is_some());
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::CommandRejected {
+            reason: "this program cannot check for updates".to_string(),
+        },
+    ));
+    assert!(!state.update_check_pending);
+    assert_eq!(
+        state.update_result.as_deref(),
+        Some("Rejected: this program cannot check for updates")
+    );
+
+    assert!(state.check_for_update().is_some());
+    state.disconnect("gone".to_string());
+    assert!(!state.update_check_pending, "no answer comes any more");
+    assert_eq!(state.check_for_update(), None, "not connected");
+}
+
+#[test]
+fn the_channel_is_saved_as_off_or_stable() {
+    for channel in ["off", "stable"] {
+        let mut state = GuiState::new("ws".to_string());
+        state.apply_event(env(
+            "",
+            0,
+            ServerEvent::SettingsSnapshot {
+                raw_toml: "# mine\n[updates]\nchannel = \"off\"\n".into(),
+                sha256: "abc".to_string(),
+                provider_keys: Vec::new(),
+                available_backends: Vec::new(),
+                restart_required: Vec::new(),
+                problem: None,
+                sandbox_support: None,
+            },
+        ));
+        let command = state.settings.build_set_config_value_command(
+            "updates",
+            "channel",
+            &format!("\"{channel}\""),
+        );
+        let Some(ClientCommand::UpdateSettings { raw_toml, .. }) = command else {
+            panic!("expected UpdateSettings, got {command:?}");
+        };
+        assert_eq!(
+            raw_toml.expose(),
+            format!("# mine\n[updates]\nchannel = \"{channel}\"\n")
+        );
+    }
 }

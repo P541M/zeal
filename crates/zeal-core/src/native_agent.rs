@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use zeal_agents::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
     BackendTurnRequest, ChildPidCallback, ExternalToolSet, PermissionCallback, SideQuestion,
-    SideReply, ToolResultCallback,
+    SideReply, ToolImage, ToolResultCallback,
 };
 use zeal_llm::{
     AnthropicProvider, ContentBlock, GeminiProvider, LlmError, LlmMessage, LlmProvider, LlmRequest,
@@ -710,19 +710,23 @@ impl AgentBackend for NativeAgentBackend {
                     });
                     let tool_results = join_all(futs).await;
                     let mut out = Vec::with_capacity(tool_results.len());
+                    let mut images = Vec::new();
                     for res in tool_results {
-                        let (block, call_tainted) = res?;
+                        let (block, image, call_tainted) = res?;
                         tainted |= call_tainted;
                         out.push(block);
+                        images.extend(image);
                     }
+                    out.append(&mut images);
                     out
                 } else {
                     let mut out = Vec::with_capacity(tool_calls.len());
+                    let mut images = Vec::new();
                     for (id, name, input) in tool_calls {
                         if cancel.is_cancelled() {
                             return Err(AgentError::Cancelled);
                         }
-                        let (block, call_tainted) = execute_single_tool(
+                        let (block, image, call_tainted) = execute_single_tool(
                             id,
                             name,
                             input,
@@ -746,7 +750,9 @@ impl AgentBackend for NativeAgentBackend {
                         .await?;
                         tainted |= call_tainted;
                         out.push(block);
+                        images.extend(image);
                     }
+                    out.append(&mut images);
                     out
                 };
                 let result_msg = LlmMessage {
@@ -1042,7 +1048,7 @@ async fn execute_single_tool(
     after_tool: &Option<ToolResultCallback>,
     sandbox_policy: Option<&zeal_sandbox::SandboxPolicy>,
     cancel: &CancellationToken,
-) -> Result<(ContentBlock, bool), AgentError> {
+) -> Result<(ContentBlock, Option<ContentBlock>, bool), AgentError> {
     if cancel.is_cancelled() {
         return Err(AgentError::Cancelled);
     }
@@ -1054,6 +1060,7 @@ async fn execute_single_tool(
                 content: format!("tool '{tool_name}' is not available in this turn"),
                 is_error: true,
             },
+            None,
             false,
         ));
     }
@@ -1073,6 +1080,7 @@ async fn execute_single_tool(
                 content: format!("Permission denied: {message}"),
                 is_error: true,
             },
+            None,
             false,
         ));
     }
@@ -1084,7 +1092,8 @@ async fn execute_single_tool(
         _ => input,
     };
 
-    let input_summary = summarize_input(&effective_input);
+    let input_summary = browser_summary(&tool_name, &effective_input)
+        .unwrap_or_else(|| summarize_input(&effective_input));
     let mut call_tainted = {
         let (name, input, root) = (
             tool_name.clone(),
@@ -1110,7 +1119,7 @@ async fn execute_single_tool(
         })
         .await;
 
-    let (mut output, is_error, result_tainted) = run_tool_dispatch(
+    let (mut output, is_error, result_tainted, image) = run_tool_dispatch(
         &call_id,
         &tool_name,
         &effective_input,
@@ -1166,6 +1175,10 @@ async fn execute_single_tool(
             content: output,
             is_error,
         },
+        image.map(|image| ContentBlock::Image {
+            media_type: image.media_type,
+            data_base64: image.data_base64,
+        }),
         call_tainted,
     ))
 }
@@ -1188,15 +1201,15 @@ async fn run_tool_dispatch(
     on_spawn: &Option<ChildPidCallback>,
     sandbox_policy: Option<&zeal_sandbox::SandboxPolicy>,
     cancel: &CancellationToken,
-) -> (String, bool, bool) {
+) -> (String, bool, bool, Option<ToolImage>) {
     let ws = workspace_root.to_path_buf();
     let input_owned = input.clone();
     if tool_name == "search_memory" {
         if !memory_enabled {
-            return ("memory tools are disabled".to_string(), true, false);
+            return ("memory tools are disabled".to_string(), true, false, None);
         }
         let store = Arc::clone(store);
-        return tokio::task::spawn_blocking(move || {
+        let (output, is_error, tainted) = tokio::task::spawn_blocking(move || {
             match serde_json::from_value::<SearchMemoryArgs>(input_owned) {
                 Ok(args) => {
                     let ws_str = ws.to_string_lossy();
@@ -1244,8 +1257,10 @@ async fn run_tool_dispatch(
         })
         .await
         .unwrap_or_else(|err| (format!("tool task failed: {err}"), true, false));
+        return (output, is_error, tainted, None);
     }
 
+    let mut image = None;
     let (output, is_error) = match tool_name {
         "read_file" => {
             spawn_tool_blocking(
@@ -1359,6 +1374,7 @@ async fn run_tool_dispatch(
                     "invalid load_skill arguments: missing 'name'".to_string(),
                     true,
                     false,
+                    None,
                 );
             };
             match project_ctx.load_skill_body(&name) {
@@ -1409,7 +1425,7 @@ async fn run_tool_dispatch(
         },
         "save_memory" => {
             if !memory_enabled {
-                return ("memory tools are disabled".to_string(), true, false);
+                return ("memory tools are disabled".to_string(), true, false, None);
             }
             let store = Arc::clone(store);
             let sid = session_id.to_string();
@@ -1448,12 +1464,13 @@ async fn run_tool_dispatch(
         other => match external_tool(external_tools, other) {
             Some(tools) => {
                 let result = tools.call(other, input_owned, cancel.clone()).await;
+                image = result.image;
                 (result.content, result.is_error)
             }
             None => (format!("unknown native tool: '{other}'"), true),
         },
     };
-    (output, is_error, false)
+    (output, is_error, false, image)
 }
 
 /// The set of this turn if it has a tool called `name`.
@@ -1484,6 +1501,34 @@ pub(crate) fn is_read_only_tool(name: &str) -> bool {
             | "ast_outline"
             | "search_memory"
     )
+}
+
+/// What is stored of a browser call: never typed text, an expression or a query.
+fn browser_summary(tool_name: &str, input: &Value) -> Option<String> {
+    if !crate::permissions::BROWSER_TOOLS.contains(&tool_name) {
+        return None;
+    }
+    let characters = |key: &str| {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|text| format!("{} characters", text.chars().count()))
+    };
+    let summary = match tool_name {
+        "browser_open" => input
+            .get("url")
+            .and_then(Value::as_str)
+            .map(zeal_browser::url_policy::display_url),
+        "browser_click" => input.get("ref").map(|value| {
+            value
+                .as_u64()
+                .map_or_else(String::new, |value| format!("ref={value}"))
+        }),
+        "browser_type" => characters("text"),
+        "browser_eval_js" => characters("expression"),
+        _ => None,
+    };
+    Some(summary.unwrap_or_default())
 }
 
 fn summarize_input(input: &Value) -> String {

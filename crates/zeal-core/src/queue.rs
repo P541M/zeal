@@ -11,10 +11,12 @@ use crate::handoff::{HandoffRecord, build_handoff_bundle};
 use crate::hooks::{Hook, HookContext, HookSource, run_hook_in};
 use crate::orchestrator::Orchestrator;
 use crate::permissions::{
-    BrokerVerdict, PermissionBroker, PolicyOverlay, ToolPermissionRequest, redact_secrets,
+    BrokerVerdict, PermissionBroker, PolicyOverlay, ToolPermissionRequest, live_detail,
+    redact_secrets,
 };
+use crate::questions::{self, LiveQuestions, Question};
 use crate::routing::RateLimitTracker;
-use crate::sandbox::{build_queue_sandbox_policy, gate_sandbox_policy};
+use crate::sandbox::{SandboxNetwork, build_queue_sandbox_policy, gate_sandbox_policy};
 use crate::storage::WorktreeUses;
 use crate::store::{EventStore, TaskRecord, WorktreeRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
@@ -121,6 +123,7 @@ pub(crate) struct QueueDeps {
     pub(crate) tx: broadcast::Sender<EventEnvelope>,
     pub(crate) backends: Arc<BackendRegistry>,
     pub(crate) broker: Arc<PermissionBroker>,
+    pub(crate) live_questions: LiveQuestions,
     pub(crate) pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
     pub(crate) rate_limits: Arc<RateLimitTracker>,
     pub(crate) capabilities: Arc<CapabilityRegistry>,
@@ -128,6 +131,7 @@ pub(crate) struct QueueDeps {
     pub(crate) child_pid_hook: Arc<std::sync::Mutex<Option<zeal_agents::ChildPidCallback>>>,
     pub(crate) child_pid_exit_hook: Arc<std::sync::Mutex<Option<zeal_agents::ChildPidCallback>>>,
     pub(crate) bridge_url: Arc<tokio::sync::OnceCell<String>>,
+    pub(crate) sandbox_network: Arc<SandboxNetwork>,
     pub(crate) state_dir: PathBuf,
     pub(crate) config: LiveConfig,
     pub(crate) worktree_uses: Arc<WorktreeUses>,
@@ -209,6 +213,11 @@ impl TaskQueueScheduler {
         tokio::spawn(async move {
             scheduler.run_loop().await;
         });
+    }
+
+    /// Tasks that are running or wait for an approval.
+    pub(crate) async fn running_count(&self) -> usize {
+        self.state.lock().await.running.len()
     }
 
     /// Stops the scheduler loop and cancels all active background tasks.
@@ -739,23 +748,23 @@ impl TaskQueueScheduler {
             }
             let _token_guard = TokenGuard(Arc::clone(&self.deps.capabilities), agent_id);
 
-            let sandbox_policy = build_queue_sandbox_policy(
+            let mut sandbox_policy = build_queue_sandbox_policy(
                 &config.sandbox,
                 current_backend,
                 &work_dir,
                 &self.deps.state_dir,
                 &task.id,
             );
+            let bridge_url = self.deps.sandbox_network.apply_for_agent(
+                &config.sandbox,
+                self.deps.bridge_url.get().cloned(),
+                &mut sandbox_policy,
+            );
             let gate_policy = gate_sandbox_policy(&sandbox_policy);
-            let bridge_endpoint =
-                self.deps
-                    .bridge_url
-                    .get()
-                    .cloned()
-                    .map(|url| BridgeEndpointConfig {
-                        url,
-                        bearer_token: token.as_str().to_string(),
-                    });
+            let bridge_endpoint = bridge_url.map(|url| BridgeEndpointConfig {
+                url,
+                bearer_token: token.as_str().to_string(),
+            });
 
             let effective_mode = trust.policy.overlay.clamp(task.autonomy_mode);
             let protected_globs: Vec<String> =
@@ -1101,6 +1110,12 @@ impl TaskQueueScheduler {
                     BrokerVerdict::Ask {
                         summary, detail, ..
                     } => {
+                        let live = live_detail(&req.backend, &query.tool_name, &query.input);
+                        // The user must see what would run, also what is never stored.
+                        let (detail, stored_detail) = match live {
+                            Some(live) => (live, Some(detail)),
+                            None => (detail, None),
+                        };
                         let request_id = Uuid::new_v4().to_string();
                         let (resp_tx, resp_rx) = oneshot::channel();
                         {
@@ -1115,17 +1130,18 @@ impl TaskQueueScheduler {
                                 },
                             );
                         }
-                        emit_session_event(
+                        let open = questions::ask(
                             &scheduler.deps.store,
                             &scheduler.deps.write_lock,
                             &scheduler.deps.tx,
-                            &session_id,
-                            ServerEvent::PermissionRequested {
-                                request_id: request_id.clone(),
+                            &scheduler.deps.live_questions,
+                            Question {
                                 session_id: session_id.clone(),
+                                request_id: request_id.clone(),
                                 tool_name: query.tool_name,
                                 summary: summary.clone(),
-                                detail: redact_secrets(&detail),
+                                detail,
+                                stored_detail,
                             },
                         )
                         .await;
@@ -1145,6 +1161,7 @@ impl TaskQueueScheduler {
                                 Err(_) => (PermissionDecision::Deny, Some("permission channel closed".to_string()), "cancelled"),
                             }
                         };
+                        drop(open);
 
                         emit_session_event(
                             &scheduler.deps.store,

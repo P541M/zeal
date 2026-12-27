@@ -1,10 +1,11 @@
 //! Internal MCP Bridge dispatcher and native `spawn_agent` tool wiring.
 
-use super::{CommandOutcome, CoreEngine, EngineShared, blocking};
+use super::{CommandOutcome, CoreEngine, EngineShared, blocking, browser};
 use crate::CoreError;
 use crate::activity;
 use crate::bridge::{
-    AgentCapability, BridgeDispatcher, DEFAULT_MAX_DELEGATION_DEPTH, InternalMcpBridge,
+    AgentCapability, BridgeDispatcher, BridgeToolOutput, DEFAULT_MAX_DELEGATION_DEPTH,
+    InternalMcpBridge,
 };
 use crate::memory::NewMemory;
 use crate::orchestrator::{DelegationRequest, Orchestrator};
@@ -19,7 +20,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use zeal_agents::{ExternalToolDef, ExternalToolOutput, ExternalToolSet, ExternalTools};
-use zeal_protocol::{ActivityKind, AutonomyMode, BackendKind, MemoryProvenance, MemoryScope};
+use zeal_protocol::{
+    ActivityKind, AutonomyMode, BackendKind, MemoryProvenance, MemoryScope, ServerEvent,
+};
 use zeal_tools::lsp::LspManager;
 
 /// Wires live Zeal subsystems (Orchestrator, SymbolIndexes, LspManager, Memory)
@@ -77,8 +80,49 @@ impl CoreBridgeDispatcher {
     }
 }
 
-impl BridgeDispatcher for CoreBridgeDispatcher {
-    fn call_tool<'a>(
+impl CoreBridgeDispatcher {
+    fn call_browser<'a>(
+        &'a self,
+        cap: &'a AgentCapability,
+        tool: &'static str,
+        args: Value,
+        client_gone: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<BridgeToolOutput, String>> + Send + 'a>> {
+        Box::pin(async move {
+            // Ends an open question when the engine stops or the agent is gone.
+            let token = self.cancel.child_token();
+            let call = browser::call_from_bridge(&self.shared, cap, tool, args, &token);
+            tokio::pin!(call);
+            let reply = tokio::select! {
+                biased;
+                () = client_gone.cancelled() => {
+                    token.cancel();
+                    call.await
+                }
+                reply = &mut call => reply,
+            };
+            if reply.from_page {
+                self.shared
+                    .emit(
+                        &cap.session_id,
+                        ServerEvent::ContextTainted {
+                            source: format!("zeal_{tool}"),
+                        },
+                    )
+                    .await;
+            }
+            if reply.is_error {
+                return Err(reply.text);
+            }
+            Ok(BridgeToolOutput {
+                value: json!({ "content": reply.text }),
+                image: reply.image,
+            })
+        })
+    }
+
+    /// The JSON result of one bridge tool.
+    fn call_value<'a>(
         &'a self,
         cap: &'a AgentCapability,
         tool_name: &'a str,
@@ -321,13 +365,49 @@ impl BridgeDispatcher for CoreBridgeDispatcher {
             }
         })
     }
+}
 
+impl BridgeDispatcher for CoreBridgeDispatcher {
+    fn call_tool<'a>(
+        &'a self,
+        cap: &'a AgentCapability,
+        tool_name: &'a str,
+        args: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<BridgeToolOutput, String>> + Send + 'a>> {
+        if let Some(tool) = browser::bridge_tool(tool_name) {
+            return self.call_browser(cap, tool, args, CancellationToken::new());
+        }
+        let value = self.call_value(cap, tool_name, args);
+        Box::pin(async move { value.await.map(BridgeToolOutput::from) })
+    }
+    fn call_tool_cancellable<'a>(
+        &'a self,
+        cap: &'a AgentCapability,
+        tool_name: &'a str,
+        args: Value,
+        client_gone: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<BridgeToolOutput, String>> + Send + 'a>> {
+        match browser::bridge_tool(tool_name) {
+            Some(tool) => self.call_browser(cap, tool, args, client_gone),
+            None => self.call_tool(cap, tool_name, args),
+        }
+    }
     fn extra_tools(&self, cap: &AgentCapability) -> Vec<Value> {
-        self.shared
+        let mut tools = self
+            .shared
             .extensions
             .as_ref()
             .map(|ext| ext.plugin_bridge_tools(&cap.workspace_root, &cap.enabled_plugins))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if self
+            .shared
+            .browser
+            .as_ref()
+            .is_some_and(|browser| browser.unavailable().is_none())
+        {
+            tools.extend(browser::bridge_definitions());
+        }
+        tools
     }
 }
 
@@ -459,12 +539,7 @@ impl ExternalTools for SpawnAgentToolSet {
             if let Some(ref inner) = self.inner {
                 return inner.call(name, input, cancel);
             }
-            return Box::pin(async move {
-                ExternalToolOutput {
-                    content: "unknown tool".to_string(),
-                    is_error: true,
-                }
-            });
+            return Box::pin(async move { ExternalToolOutput::error("unknown tool".to_string()) });
         }
         if name == "message_agent" {
             return Box::pin(async move {
@@ -479,10 +554,9 @@ impl ExternalTools for SpawnAgentToolSet {
                     .unwrap_or("")
                     .trim();
                 if agent_id.is_empty() || message.is_empty() {
-                    return ExternalToolOutput {
-                        content: "agent_id and message are required".to_string(),
-                        is_error: true,
-                    };
+                    return ExternalToolOutput::error(
+                        "agent_id and message are required".to_string(),
+                    );
                 }
                 match self
                     .orchestrator
@@ -503,39 +577,30 @@ impl ExternalTools for SpawnAgentToolSet {
                             "branch": res.branch,
                             "diff_stat": res.diff_stat,
                         });
-                        ExternalToolOutput {
-                            content: serde_json::to_string_pretty(&payload)
+                        ExternalToolOutput::text(
+                            serde_json::to_string_pretty(&payload)
                                 .unwrap_or_else(|_| payload.to_string()),
-                            is_error: false,
-                        }
+                        )
                     }
-                    Err(err) => ExternalToolOutput {
-                        content: err.to_string(),
-                        is_error: true,
-                    },
+                    Err(err) => ExternalToolOutput::error(err.to_string()),
                 }
             });
         }
         Box::pin(async move {
             let Some(prompt) = input.get("prompt").and_then(Value::as_str) else {
-                return ExternalToolOutput {
-                    content: "missing required string argument 'prompt'".to_string(),
-                    is_error: true,
-                };
+                return ExternalToolOutput::error(
+                    "missing required string argument 'prompt'".to_string(),
+                );
             };
             let Some(backend_str) = input.get("backend").and_then(Value::as_str) else {
-                return ExternalToolOutput {
-                    content: "missing required string argument 'backend'".to_string(),
-                    is_error: true,
-                };
+                return ExternalToolOutput::error(
+                    "missing required string argument 'backend'".to_string(),
+                );
             };
             let backend = match parse_backend(backend_str) {
                 Ok(b) => b,
                 Err(err) => {
-                    return ExternalToolOutput {
-                        content: err,
-                        is_error: true,
-                    };
+                    return ExternalToolOutput::error(err);
                 }
             };
             let read_only = input
@@ -570,16 +635,12 @@ impl ExternalTools for SpawnAgentToolSet {
                         "branch": res.branch,
                         "diff_stat": res.diff_stat,
                     });
-                    ExternalToolOutput {
-                        content: serde_json::to_string_pretty(&payload)
+                    ExternalToolOutput::text(
+                        serde_json::to_string_pretty(&payload)
                             .unwrap_or_else(|_| payload.to_string()),
-                        is_error: false,
-                    }
+                    )
                 }
-                Err(err) => ExternalToolOutput {
-                    content: err.to_string(),
-                    is_error: true,
-                },
+                Err(err) => ExternalToolOutput::error(err.to_string()),
             }
         })
     }
@@ -602,6 +663,10 @@ impl CoreEngine {
         let bridge =
             InternalMcpBridge::start(Arc::clone(&self.capabilities), dispatcher, cancel).await?;
         let url = bridge.endpoint_url().to_string();
+        // Before any token exists: no page may reach the bridge.
+        if let Some(browser) = &self.browser {
+            browser.set_bridge_port(bridge.port());
+        }
         let _ = self.bridge_url.set(url.clone());
         *guard = Some(bridge);
         Ok(url)

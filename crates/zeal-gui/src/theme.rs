@@ -340,6 +340,40 @@ fn blend_rgb(base: u32, target: u32, weight: f32, alpha: u8) -> u32 {
     pack_rgba(mix(br, tr), mix(bg, tg), mix(bb, tb), alpha)
 }
 
+/// What is behind a frosted window is unknown, so text is measured over mid grey.
+const FROSTED_BACKDROP: u32 = 0x8080_80FF;
+/// Contrast that WCAG 2 asks of normal text.
+const MIN_TEXT_CONTRAST: f32 = 4.5;
+
+/// Draws `top` over the opaque colour `under`, according to the alpha of `top`.
+fn over(top: u32, under: u32) -> u32 {
+    let alpha = f32::from((top & 0xFF) as u8) / 255.0;
+    blend_rgb(under, top, alpha, 0xFF)
+}
+
+/// Relative luminance of WCAG 2.
+fn luminance(color: u32) -> f32 {
+    let linear = |channel: u8| {
+        let c = f32::from(channel) / 255.0;
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let (r, g, b) = unpack_rgb(color);
+    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+}
+
+/// Contrast ratio of WCAG 2 between text `fg` and its background `bg`, both
+/// `0xRRGGBBAA`, on a window whose background is the opaque colour `backdrop`.
+#[must_use]
+pub fn contrast_ratio(fg: u32, bg: u32, backdrop: u32) -> f32 {
+    let bg = over(bg, backdrop);
+    let (a, b) = (luminance(over(fg, bg)), luminance(bg));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
 /// Radii tokens (px) on a smooth, rounded hierarchy:
 /// - `13px` for softly rounded inset workspace panes
 /// - `8px` for controls, buttons, inputs, active nav pills
@@ -1235,7 +1269,30 @@ impl ThemeTokens {
         }
     }
 
-    /// Returns a palette with an optional `#rrggbb` accent override applied.
+    /// `text`, mixed with black (light) or white (dark) in steps of 2 % until it is
+    /// readable on every background. The last step is plain black or white.
+    fn readable(&self, text: u32, mode: ThemeMode) -> u32 {
+        let toward = match mode {
+            ThemeMode::Light => 0x0000_00FF,
+            ThemeMode::Dark => 0xFFFF_FFFF,
+        };
+        let backgrounds = [
+            self.surface_chrome,
+            self.surface_canvas,
+            self.surface_raised,
+        ];
+        (0..=50u8)
+            .map(|step| blend_rgb(text, toward, f32::from(step) * 0.02, 0xFF))
+            .find(|&color| {
+                backgrounds.iter().all(|&background| {
+                    contrast_ratio(color, background, FROSTED_BACKDROP) >= MIN_TEXT_CONTRAST
+                })
+            })
+            .unwrap_or(toward)
+    }
+
+    /// Returns a palette with an optional `#rrggbb` accent override applied. The text
+    /// colour made from it is readable whatever the user chose.
     #[must_use]
     pub fn with_accent(
         mut self,
@@ -1247,10 +1304,11 @@ impl ThemeTokens {
             let accent = pack_rgba(r, g, b, 0xFF);
             self.accent = accent;
             self.accent_soft = pack_rgba(r, g, b, 0x29);
-            self.accent_text = match mode {
+            let text = match mode {
                 ThemeMode::Dark => blend_rgb(accent, 0xECECEFFF, 0.30, 0xFF),
                 ThemeMode::Light => blend_rgb(accent, 0x18181BFF, 0.22, 0xFF),
             };
+            self.accent_text = self.readable(text, mode);
         }
         self
     }

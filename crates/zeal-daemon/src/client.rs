@@ -1,7 +1,7 @@
 //! Authenticated local IPC client and daemon auto-spawn helper.
 
-use crate::DaemonError;
 use crate::ipc::{self, IpcStream};
+use crate::{BUSY_PREFIX, DaemonError};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -11,8 +11,8 @@ use tokio::task::JoinHandle;
 use zeal_core::ZealPaths;
 use zeal_core::paths::{ENV_CONFIG_DIR, ENV_IPC_ENDPOINT, ENV_STATE_DIR};
 use zeal_protocol::{
-    ClientCommand, ClientKind, EventEnvelope, Hello, HelloResponse, PROTOCOL_VERSION, read_frame,
-    write_frame,
+    ClientCommand, ClientKind, EventEnvelope, Hello, HelloResponse, PROTOCOL_VERSION, ServerEvent,
+    read_frame, write_frame,
 };
 
 /// Maximum duration to wait for an auto-spawned daemon to accept connections.
@@ -26,6 +26,15 @@ const SPAWN_MAX_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Capacity of the background IPC reader event channel.
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
+
+/// Result of [`DaemonClient::stop_daemon`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopOutcome {
+    NotRunning,
+    Stopped,
+    /// The daemon keeps running because of the work it names.
+    Busy(String),
+}
 
 /// Authenticated IPC client connected to a running `zeal-daemon`.
 pub struct DaemonClient {
@@ -65,7 +74,11 @@ impl DaemonClient {
         let daemon_pid = match response {
             Some(HelloResponse::Accepted { daemon_pid }) => daemon_pid,
             Some(HelloResponse::Rejected { reason }) => {
-                return Err(DaemonError::AuthRejected(reason));
+                return Err(if reason.contains("unsupported protocol version") {
+                    DaemonError::Updated
+                } else {
+                    DaemonError::AuthRejected(reason)
+                });
             }
             None => return Err(DaemonError::Closed),
         };
@@ -139,6 +152,73 @@ impl DaemonClient {
         }
     }
 
+    /// Asks the daemon of `paths` to stop and waits until it has ended, at most `wait`.
+    /// With `force`, running turns, tasks and terminals are interrupted.
+    pub async fn stop_daemon(
+        paths: &ZealPaths,
+        force: bool,
+        wait: Duration,
+    ) -> Result<StopOutcome, DaemonError> {
+        let deadline = Instant::now() + wait;
+        tokio::time::timeout(wait, Self::stop(paths, force, deadline))
+            .await
+            .unwrap_or(Err(DaemonError::StopTimeout))
+    }
+
+    async fn stop(
+        paths: &ZealPaths,
+        force: bool,
+        deadline: Instant,
+    ) -> Result<StopOutcome, DaemonError> {
+        // Asked of the endpoint itself: a missing token file must not look like a stopped
+        // daemon.
+        match ipc::connect_raw(&paths.ipc_endpoint).await {
+            Ok(probe) => drop(probe),
+            Err(DaemonError::Io(err))
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(StopOutcome::NotRunning);
+            }
+            Err(err) => return Err(err),
+        }
+
+        let mut client = Self::connect(paths, ClientKind::Cli).await?;
+        // Opened before the request, so that the process ID cannot be of a new process.
+        let process = if client.daemon_pid == std::process::id() {
+            None
+        } else {
+            process_end::Watch::open(client.daemon_pid)?
+        };
+        client
+            .send_command(ClientCommand::ShutdownDaemon { force })
+            .await?;
+        // The daemon closes the connection after its work has ended.
+        while let Ok(Some(envelope)) = client.recv_event().await {
+            if let ServerEvent::CommandRejected { reason } = envelope.event {
+                return if reason.starts_with(BUSY_PREFIX) {
+                    Ok(StopOutcome::Busy(reason))
+                } else {
+                    Err(DaemonError::Rejected(reason))
+                };
+            }
+        }
+        drop(client);
+
+        if let Some(process) = process {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let ended = tokio::task::spawn_blocking(move || process.wait(left))
+                .await
+                .unwrap_or(false);
+            if !ended {
+                return Err(DaemonError::StopTimeout);
+            }
+        }
+        Ok(StopOutcome::Stopped)
+    }
+
     /// Returns the OS process ID of the connected daemon.
     #[must_use]
     pub fn daemon_pid(&self) -> u32 {
@@ -162,6 +242,73 @@ impl DaemonClient {
             Some(Ok(envelope)) => Ok(Some(envelope)),
             Some(Err(err)) => Err(err),
             None => Ok(None),
+        }
+    }
+}
+
+/// Waiting for the end of a process that is not a child of this one.
+#[cfg(windows)]
+mod process_end {
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    pub struct Watch(HANDLE);
+
+    // SAFETY: a process handle may be used and closed from any thread.
+    unsafe impl Send for Watch {}
+
+    impl Watch {
+        /// `None` if the process has ended already.
+        pub fn open(pid: u32) -> std::io::Result<Option<Self>> {
+            // SAFETY: no pointers are passed; the result is checked.
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            if !handle.is_null() {
+                return Ok(Some(Self(handle)));
+            }
+            // SAFETY: reads the error of the call above on the same thread.
+            if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
+                return Ok(None);
+            }
+            Err(std::io::Error::last_os_error())
+        }
+
+        /// Returns `true` if the process ended within `limit`.
+        pub fn wait(self, limit: Duration) -> bool {
+            let millis = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX - 1);
+            // SAFETY: the handle is open until `self` is dropped.
+            unsafe { WaitForSingleObject(self.0, millis) == WAIT_OBJECT_0 }
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            // SAFETY: the handle was opened by `open` and is closed once.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Elsewhere a running program can be replaced, so the closed connection is enough.
+#[cfg(not(windows))]
+mod process_end {
+    use std::time::Duration;
+
+    pub struct Watch;
+
+    impl Watch {
+        pub fn open(_pid: u32) -> std::io::Result<Option<Self>> {
+            Ok(None)
+        }
+
+        pub fn wait(self, _limit: Duration) -> bool {
+            true
         }
     }
 }

@@ -99,6 +99,7 @@ impl ExternalTools for FakeTools {
             ExternalToolOutput {
                 content: "RESULT_FROM_SERVER".to_string(),
                 is_error: name.ends_with("fails"),
+                image: None,
             }
         })
     }

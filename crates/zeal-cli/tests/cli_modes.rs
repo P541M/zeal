@@ -624,8 +624,12 @@ fn set_secret_rejects_an_empty_value_and_never_prints_it() {
             .stderr(Stdio::piped())
             .spawn()
             .expect("start");
-        std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), input.as_bytes())
-            .expect("write");
+        // A refused name ends the program before it reads: the pipe may be closed then.
+        if let Err(err) =
+            std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), input.as_bytes())
+        {
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe, "write: {err}");
+        }
         let output = child.wait_with_output().expect("output");
         let text = [output.stdout, output.stderr].concat();
         (
@@ -683,4 +687,35 @@ fn cli_help_lists_gui_subcommand() {
             "zeal gui --help missing `{expected}`:\n{gui_stdout}"
         );
     }
+}
+
+#[test]
+fn browser_host_without_arguments_exits_2_and_prints_nothing_to_stdout() {
+    let output = Command::new(zeal_bin())
+        .arg("browser-host")
+        .output()
+        .expect("run zeal browser-host");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "expected exit code 2, got {:?}, stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "expected empty stdout, got {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let help = Command::new(zeal_bin())
+        .arg("--help")
+        .output()
+        .expect("run zeal --help");
+    assert!(help.status.success());
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        !stdout.contains("browser-host"),
+        "helper subcommand must not appear in --help:\n{stdout}"
+    );
 }

@@ -170,3 +170,59 @@ fn trust_is_granted_through_the_daemon_for_the_reviewed_hash_only() {
             .success()
     );
 }
+
+/// `zeal health` runs a container on Windows, which can take a while. Only guards against
+/// hanging.
+fn health(env: &Env, args: &[&str]) -> String {
+    let mut command = env.command(&["health", "--no-daemon"]);
+    command.args(args);
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(command.output()));
+    let out = finished
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .expect("in time")
+        .expect("run zeal");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    text(&out.stdout)
+}
+
+#[test]
+fn health_json_lists_network_and_filter_capabilities() {
+    let env = Env::new();
+    let report: serde_json::Value = serde_json::from_str(&health(&env, &["--json"])).expect("JSON");
+    let capabilities = &report["sandbox"]["capabilities"];
+    for key in [
+        "network_block",
+        "network_allowlist",
+        "syscall_filter",
+        "app_container",
+    ] {
+        assert!(capabilities[key].is_boolean(), "{key}: {capabilities}");
+    }
+    assert_eq!(
+        capabilities["nul_device"].is_boolean(),
+        cfg!(windows),
+        "{capabilities}"
+    );
+    assert_eq!(report["sandbox"]["not_enforceable"], serde_json::json!([]));
+}
+
+#[test]
+fn health_says_when_a_configured_limit_is_not_enforceable() {
+    let env = Env::new();
+    fs::write(
+        env.dir.path().join("config").join("config.toml"),
+        "[sandbox]\nnetwork_allowlist = [\"a.test\"]\n",
+    )
+    .expect("write");
+    let report: serde_json::Value = serde_json::from_str(&health(&env, &["--json"])).expect("JSON");
+    let enforced = report["sandbox"]["capabilities"]["network_allowlist"] == true;
+    // By default Windows cannot, with or without containers on the machine.
+    assert!(!(cfg!(windows) && enforced));
+
+    let shown = health(&env, &[]);
+    let warned = shown
+        .lines()
+        .any(|line| line.contains("network_allowlist") && line.contains("cannot be enforced"));
+    assert_eq!(warned, !enforced, "{shown}");
+}

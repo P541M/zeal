@@ -1,4 +1,5 @@
 use crate::CoreError;
+use crate::permissions::redact_secrets;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
@@ -6,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 use zeal_mcp::{McpServerConfig, Origin, ValueRef};
 use zeal_protocol::{AutonomyMode, BackendKind, SandboxMode};
+use zeal_sandbox::net_policy::HostPattern;
 
 /// Default daemon idle shutdown timeout in seconds (5 minutes).
 pub const DEFAULT_IDLE_SHUTDOWN_SECS: u64 = 300;
@@ -206,6 +208,67 @@ pub struct SandboxSettings {
     pub max_memory_mb: Option<u64>,
     /// Optional per-job active process count limit (Windows Job Objects).
     pub max_processes: Option<u32>,
+    /// The only hosts that sandboxed processes may reach, as `host[:port]` or `*.host`.
+    /// Empty: no limit. Refused where the system cannot enforce it.
+    pub network_allowlist: Vec<String>,
+    /// Linux system call filter. Absent: on where possible; `true`: refused where not.
+    pub syscall_filter: Option<bool>,
+    /// Runs sandboxed processes in a Windows AppContainer.
+    pub app_container: bool,
+    /// Folders that the container may read, such as toolchains.
+    pub app_container_read_roots: Vec<PathBuf>,
+}
+
+impl SandboxSettings {
+    /// The entries of `network_allowlist`, or why the first unreadable one is that.
+    pub(crate) fn allowlist(&self) -> Result<Vec<HostPattern>, String> {
+        self.network_allowlist
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                entry.parse::<HostPattern>().map_err(|_| {
+                    format!(
+                        "network_allowlist: entry {} ('{}') is not a host or host:port",
+                        index + 1,
+                        without_secrets(entry)
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        self.allowlist()?;
+        // With the sandbox off, nothing would enforce these.
+        let limits = [
+            ("network_allowlist", !self.network_allowlist.is_empty()),
+            ("syscall_filter = true", self.syscall_filter == Some(true)),
+            ("app_container", self.app_container),
+        ];
+        match limits.iter().find(|(_, set)| *set) {
+            Some((name, _)) if self.mode == SandboxMode::Off => {
+                Err(format!("{name} cannot be enforced with mode = \"off\""))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// What of an unreadable host entry can be shown: not the user name, path or query of a
+/// URL, which can hold a token.
+fn without_secrets(entry: &str) -> String {
+    let (scheme, rest) = match entry.find("://") {
+        Some(at) => entry.split_at(at + 3),
+        None => ("", entry),
+    };
+    let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let cut = if host.len() < rest.len() { "…" } else { "" };
+    let shown: String = format!("{scheme}{host}{cut}").chars().take(100).collect();
+    redact_secrets(&shown)
 }
 
 impl Default for SandboxSettings {
@@ -217,6 +280,10 @@ impl Default for SandboxSettings {
             max_memory_mb: None,
             // High enough for parallel builds, low enough to stop a fork bomb.
             max_processes: Some(512),
+            network_allowlist: Vec::new(),
+            syscall_filter: None,
+            app_container: false,
+            app_container_read_roots: Vec::new(),
         }
     }
 }
@@ -573,7 +640,7 @@ impl Default for NotificationConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeybindingsConfig {
-    /// `standard`, `vim`, or `emacs`. All have the same shortcuts so far.
+    /// `standard`, `vim`, or `emacs`; see the README for the keys.
     pub preset: String,
     /// Shortcuts by action name, such as `palette = "ctrl+shift+p"`, which replace those of
     /// the preset.
@@ -603,6 +670,82 @@ impl KeybindingsConfig {
     }
 }
 
+/// Viewport preset for the managed browser (`[browser] viewport`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserViewport {
+    #[default]
+    Desktop,
+    Mobile,
+}
+
+/// Managed browser configuration (`[browser]`, global config only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserSettings {
+    pub enabled: bool,
+    pub executable: Option<PathBuf>,
+    pub viewport: BrowserViewport,
+    pub headless: bool,
+    pub ephemeral_profile: bool,
+    pub allowed_origins: Vec<String>,
+    pub blocked_origins: Vec<String>,
+    pub attach_errors: bool,
+}
+
+impl Default for BrowserSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            executable: None,
+            viewport: BrowserViewport::Desktop,
+            headless: true,
+            ephemeral_profile: false,
+            allowed_origins: Vec::new(),
+            blocked_origins: Vec::new(),
+            attach_errors: true,
+        }
+    }
+}
+
+impl BrowserSettings {
+    /// The entries of `allowed_origins` and `blocked_origins`.
+    pub(crate) fn patterns(&self) -> Result<(Vec<HostPattern>, Vec<HostPattern>), String> {
+        let parse = |name: &str, entries: &[String]| {
+            entries
+                .iter()
+                .enumerate()
+                // The message names no value: an entry can hold a token.
+                .map(|(index, entry)| {
+                    entry.parse::<HostPattern>().map_err(|_| {
+                        format!("{name}: entry {} is not a host or host:port", index + 1)
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        Ok((
+            parse("allowed_origins", &self.allowed_origins)?,
+            parse("blocked_origins", &self.blocked_origins)?,
+        ))
+    }
+}
+
+/// Release channel for signed update checks (`[updates] channel`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    #[default]
+    Off,
+    Stable,
+}
+
+/// Signed update check configuration (`[updates]`, global config only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateSettings {
+    pub channel: UpdateChannel,
+}
+
 /// Top-level Zeal configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -628,6 +771,8 @@ pub struct ZealConfig {
     pub appearance: AppearanceConfig,
     pub notifications: NotificationConfig,
     pub keybindings: KeybindingsConfig,
+    pub browser: BrowserSettings,
+    pub updates: UpdateSettings,
 }
 
 impl ZealConfig {
@@ -672,6 +817,8 @@ impl ZealConfig {
         for (name, server) in &self.mcp.servers {
             zeal_mcp::config::validate(name, server, Origin::Global)?;
         }
+        self.browser.patterns().map_err(section("browser"))?;
+        self.sandbox.validate().map_err(section("sandbox"))?;
         self.appearance.validate().map_err(section("appearance"))?;
         self.keybindings.validate().map_err(section("keybindings"))
     }

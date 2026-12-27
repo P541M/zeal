@@ -22,6 +22,8 @@ const REMOVED_OUTPUT_PLACEHOLDER: &str =
 const TRUNCATED_RESULT_NOTE: &str = "\n[output truncated to fit context; re-run with a smaller range, offset, or filter to get the rest]";
 const REMOVED_ACTION_PLACEHOLDER: &str = "[output removed to save context; this call has already run, so do not repeat it only to see its output]";
 const TRUNCATED_ACTION_NOTE: &str = "\n[middle of the output omitted to fit context; this call has already run, so do not repeat it only to see its output]\n";
+const IMAGE_TOKENS: u64 = 1_600;
+const REMOVED_IMAGE_PLACEHOLDER: &str = "[screenshot removed]";
 const HISTORY_OMITTED_SUFFIX: &str = " older history messages omitted to fit context]";
 const STEPS_OMITTED_SUFFIX: &str = " earlier tool steps omitted to fit context]";
 const SUMMARY_OMITTED_MARKER: &str = "omitted to fit context as a last resort]";
@@ -53,6 +55,7 @@ pub fn estimate_messages(messages: &[LlmMessage]) -> u64 {
                     estimate_tokens(name).saturating_add(estimate_tokens(&input.to_string()))
                 }
                 ContentBlock::ToolResult { content, .. } => estimate_tokens(content),
+                ContentBlock::Image { .. } => IMAGE_TOKENS,
             };
             acc.saturating_add(block_tokens)
         })
@@ -685,6 +688,15 @@ pub fn fit(
         return Ok(());
     }
 
+    // 0. Over threshold: drop pictures, oldest first. They cost the most. Those of the last
+    // message stay for now: the model has not seen them yet.
+    let last_message = conversation.messages.len().saturating_sub(1);
+    if drop_images(conversation, 0..last_message, |conv| {
+        current_tokens(conv) <= budget.threshold
+    }) {
+        return Ok(());
+    }
+
     // 1. Over threshold: replace ToolResult bodies of all but the last 2 steps, oldest first.
     let step_indices = collect_step_starts(conversation);
     let shorten_count = step_indices
@@ -713,6 +725,15 @@ pub fn fit(
     }
 
     if current_tokens(conversation) <= budget.usable {
+        return Ok(());
+    }
+
+    // Still over usable: now also the pictures of the last message.
+    if drop_images(
+        conversation,
+        last_message..conversation.messages.len(),
+        |conv| current_tokens(conv) <= budget.usable,
+    ) {
         return Ok(());
     }
 
@@ -816,6 +837,28 @@ pub fn fit(
     }
 
     Ok(())
+}
+
+/// Replaces the pictures of `messages` by a note until `fits`. Returns whether it does.
+fn drop_images(
+    conversation: &mut Conversation,
+    messages: std::ops::Range<usize>,
+    fits: impl Fn(&Conversation) -> bool,
+) -> bool {
+    for message_idx in messages {
+        for block_idx in 0..conversation.messages[message_idx].content.len() {
+            let block = &mut conversation.messages[message_idx].content[block_idx];
+            if matches!(block, ContentBlock::Image { .. }) {
+                *block = ContentBlock::Text {
+                    text: REMOVED_IMAGE_PLACEHOLDER.to_string(),
+                };
+                if fits(conversation) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_framed_block(text: &str) -> bool {

@@ -1,5 +1,6 @@
 //! GPUI views composing the 3-Pane Mission Control desktop shell.
 
+mod browser;
 mod chat;
 mod composer;
 mod launchpad;
@@ -28,8 +29,8 @@ use crate::icons::{Icon, lucide_icon};
 use crate::models::{ModelSpec, ProviderBrand, ReasoningLevel, clamp_reasoning_for_switch};
 use crate::palette::{PaletteAction, build_palette_items};
 use crate::right_pane::RightPaneTab;
-use crate::settings_model::{SettingsFocus, SettingsSection};
-use crate::shortcuts::ShortcutAction;
+use crate::settings_model::{OriginList, SettingsFocus, SettingsSection};
+use crate::shortcuts::{Movement, ShortcutAction, scrolled};
 use crate::state::{GuiState, NewProjectField, NewProjectMode, format_prompt_with_attachments};
 use crate::terminal_model::TerminalModifiers;
 use crate::text_cursor::{CursorStep, TextCursor};
@@ -183,6 +184,8 @@ pub struct ZealGuiApp {
     pub(crate) code_cell_width: f32,
     /// Scroll position of the text editor in Settings.
     pub(crate) editor_scroll: ScrollHandle,
+    pub(crate) chat_scroll: ScrollHandle,
+    pub(crate) settings_scroll: ScrollHandle,
     last_applied_surface: SurfaceStyle,
     last_applied_theme_mode: ThemeMode,
     last_applied_window_opacity: u8,
@@ -220,6 +223,7 @@ pub struct ZealGuiApp {
     pub(crate) composer_layout: Rc<RefCell<Option<TextLayout>>>,
     pub(crate) composer_selection: Option<(usize, usize)>,
     pub(crate) composer_selecting: bool,
+    browser_surface: browser::BrowserSurface,
     _poller: gpui::Task<()>,
 }
 
@@ -292,6 +296,12 @@ impl ZealGuiApp {
         let right_init = if state.right_pane_open { 1.0 } else { 0.0 };
         let gauge_init = state.context_gauge.fill_fraction();
         let poller = Self::spawn_event_loop(bridge.wake_handle(), cx);
+        let app = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            // A window that is already gone has nothing left to stop.
+            let _ = app.update(cx, |app, _cx| app.close_browser_watch());
+            true
+        });
 
         Self {
             bridge,
@@ -311,6 +321,8 @@ impl ZealGuiApp {
             terminal_area: None,
             code_cell_width: 7.0,
             editor_scroll: ScrollHandle::new(),
+            chat_scroll: ScrollHandle::new(),
+            settings_scroll: ScrollHandle::new(),
             last_applied_surface,
             last_applied_theme_mode,
             last_applied_window_opacity,
@@ -348,6 +360,7 @@ impl ZealGuiApp {
             composer_layout: Rc::new(RefCell::new(None)),
             composer_selection: None,
             composer_selecting: false,
+            browser_surface: browser::BrowserSurface::default(),
             _poller: poller,
         }
     }
@@ -389,7 +402,9 @@ impl ZealGuiApp {
                         } else if !app.state.appearance.reduced_motion
                             && !matches!(
                                 app.state.key_target(),
-                                KeyTarget::Terminal | KeyTarget::Confirmation
+                                KeyTarget::Terminal
+                                    | KeyTarget::BrowserPage
+                                    | KeyTarget::Confirmation
                             )
                         {
                             CARET_BLINK_INTERVAL
@@ -563,6 +578,7 @@ impl ZealGuiApp {
                 self.state.status_message = Some("Reconnected to daemon".to_string());
                 self._poller = Self::spawn_event_loop(wake, cx);
                 self.state.right_pane.forget_terminals();
+                self.state.forget_browser();
                 self.state.right_pane.diffs.mark_outdated();
                 self.send(ClientCommand::ListSessions);
                 if let Some(session_id) = self.state.active_session_id.clone() {
@@ -912,6 +928,10 @@ impl ZealGuiApp {
         } else {
             None
         };
+        // Before the session is gone, which the daemon needs to know it.
+        if self.state.visible_browser_session() == Some(session_id.as_str()) {
+            self.close_browser_watch();
+        }
         self.send(ClientCommand::DeleteSession { session_id });
         if deleting_active {
             if let Some(next_id) = next_session {
@@ -1571,6 +1591,24 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    pub(crate) fn add_allowlist_host(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.settings.build_add_host_command()
+            && !self.send(cmd)
+        {
+            self.state.settings.saving_config = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn remove_allowlist_host(&mut self, host: &str, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.settings.build_remove_host_command(host)
+            && !self.send(cmd)
+        {
+            self.state.settings.saving_config = false;
+        }
+        cx.notify();
+    }
+
     pub(crate) fn apply_accent_input(&mut self, cx: &mut Context<Self>) {
         let raw = self.state.settings.accent_input.trim().to_string();
         if !raw.is_empty() && parse_hex_rgb(&raw).is_none() {
@@ -1707,7 +1745,11 @@ impl ZealGuiApp {
     fn after_right_tab_activated(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {
         if tab == RightPaneTab::Terminal {
             self.state.input_focus = InputFocus::Terminal;
-        } else if self.state.input_focus == InputFocus::Terminal {
+        } else if matches!(
+            self.state.input_focus,
+            InputFocus::Terminal | InputFocus::BrowserAddress | InputFocus::BrowserPage
+        ) && tab != RightPaneTab::Browser
+        {
             self.state.input_focus = InputFocus::Composer;
         }
         let (rows, cols) = self.terminal_grid();
@@ -1734,9 +1776,9 @@ impl ZealGuiApp {
                 self.state.input_focus = InputFocus::Terminal;
             }
             Some(next) => {
-                if self.state.input_focus == InputFocus::Terminal
-                    || (self.state.input_focus == InputFocus::SideChatInput
-                        && next != RightPaneTab::SideChat)
+                if self.state.input_focus.is_in_right_pane()
+                    && !(self.state.input_focus == InputFocus::SideChatInput
+                        && next == RightPaneTab::SideChat)
                 {
                     self.state.input_focus = InputFocus::Composer;
                 }
@@ -1745,10 +1787,7 @@ impl ZealGuiApp {
                 self.send_commands(cmds);
             }
             None => {
-                if matches!(
-                    self.state.input_focus,
-                    InputFocus::Terminal | InputFocus::SideChatInput
-                ) {
+                if self.state.input_focus.is_in_right_pane() {
                     self.state.input_focus = InputFocus::Composer;
                 }
             }
@@ -1766,10 +1805,7 @@ impl ZealGuiApp {
             }
         } else {
             self.state.right_pane.show_launcher();
-            if matches!(
-                self.state.input_focus,
-                InputFocus::Terminal | InputFocus::SideChatInput
-            ) {
+            if self.state.input_focus.is_in_right_pane() {
                 self.state.input_focus = InputFocus::Composer;
             }
             cx.notify();
@@ -1946,7 +1982,13 @@ impl ZealGuiApp {
                 self.schedule_mention_refresh();
             }
             KeyTarget::Settings => self.edit_settings_text(edit),
-            KeyTarget::Confirmation | KeyTarget::NewProjectModal | KeyTarget::Terminal => return,
+            // The URL bar and the page get their keys in `views/browser.rs`.
+            KeyTarget::Confirmation
+            | KeyTarget::NewProjectModal
+            | KeyTarget::Terminal
+            | KeyTarget::BrowserAddress
+            | KeyTarget::BrowserPage
+            | KeyTarget::Conversation => return,
         }
         cx.notify();
     }
@@ -1962,8 +2004,11 @@ impl ZealGuiApp {
             }
             SettingsFocus::AccentHex => edit(&mut self.state.settings.accent_input),
             SettingsFocus::DefaultModel => edit(&mut self.state.settings.default_model_input),
+            SettingsFocus::AllowlistHost => edit(&mut self.state.settings.host_input),
             SettingsFocus::MemoryFilter => edit(&mut self.state.settings.memory_filter),
             SettingsFocus::AuditFilter => edit(&mut self.state.settings.audit_filter),
+            SettingsFocus::AllowedOrigin => edit(&mut self.state.settings.allowed_origin_input),
+            SettingsFocus::BlockedOrigin => edit(&mut self.state.settings.blocked_origin_input),
             SettingsFocus::SectionSearch => edit(&mut self.state.settings.section_search),
         }
     }
@@ -1996,6 +2041,15 @@ impl ZealGuiApp {
                 self.request_close_settings(cx);
                 return;
             }
+            // Ctrl+D and the like, which scroll where no text is typed.
+            if let Some(movement) =
+                self.state
+                    .movement(key, ks.modifiers.control, false, ks.modifiers.shift)
+            {
+                scroll_by(&self.settings_scroll, movement);
+                cx.notify();
+                return;
+            }
             if key.eq_ignore_ascii_case("s") {
                 if self.state.settings.raw_editor_open {
                     self.save_raw_settings_editor(cx);
@@ -2020,6 +2074,18 @@ impl ZealGuiApp {
                 return;
             }
             return;
+        }
+
+        let modifiers = ks.modifiers;
+        if !modifiers.platform {
+            let movement =
+                self.state
+                    .movement(key, modifiers.control, modifiers.alt, modifiers.shift);
+            if let Some(movement) = movement {
+                scroll_by(&self.settings_scroll, movement);
+                cx.notify();
+                return;
+            }
         }
 
         let step = match key {
@@ -2076,6 +2142,9 @@ impl ZealGuiApp {
                 SettingsFocus::ApiKey(_) => self.submit_api_key(cx),
                 SettingsFocus::AccentHex => self.apply_accent_input(cx),
                 SettingsFocus::DefaultModel => self.apply_default_model_input(cx),
+                SettingsFocus::AllowedOrigin => self.add_origin(OriginList::Allowed, cx),
+                SettingsFocus::BlockedOrigin => self.add_origin(OriginList::Blocked, cx),
+                SettingsFocus::AllowlistHost => self.add_allowlist_host(cx),
                 SettingsFocus::MemoryFilter => {
                     if let Some(sid) = self.state.active_session_id.clone() {
                         let cmd = self.state.settings.build_list_memories_command(&sid);
@@ -2104,7 +2173,8 @@ impl ZealGuiApp {
         let key = ks.key.as_str();
         let shift = ks.modifiers.shift;
         let primary_mod = ks.modifiers.control || ks.modifiers.platform;
-        let target = self.state.key_target();
+        let mut target = self.state.key_target();
+        let menu_was_open = self.state.autonomy_menu_open || self.state.model_menu_open;
         self.last_caret_activity = Instant::now();
         self.caret_visible = true;
         if self.state.autonomy_menu_open {
@@ -2175,6 +2245,21 @@ impl ZealGuiApp {
             self.handle_settings_key(event, cx);
             return;
         }
+        // A page under the user's control gets every key but the one that hides it.
+        if target == KeyTarget::BrowserPage
+            && !(primary_mod
+                && !ks.modifiers.alt
+                && self.state.shortcuts.action_for(key, shift) == Some(ShortcutAction::RightPane))
+        {
+            self.handle_page_key(event, cx);
+            return;
+        }
+        if target == KeyTarget::BrowserAddress {
+            if !(primary_mod && !ks.modifiers.alt && self.handle_global_shortcut(key, shift, cx)) {
+                self.handle_address_key(event, cx);
+            }
+            return;
+        }
         // The terminal gets all other keys, also Ctrl+C, Ctrl+K, Tab and Escape.
         if target == KeyTarget::Terminal && self.handle_terminal_key(event, cx) {
             return;
@@ -2184,6 +2269,16 @@ impl ZealGuiApp {
         }
         if target == KeyTarget::Terminal {
             return;
+        }
+
+        if target == KeyTarget::Conversation {
+            if self.handle_conversation_key(event, cx) {
+                return;
+            }
+            // Any other key is for the composer again.
+            self.state.focus_composer();
+            target = KeyTarget::Composer;
+            cx.notify();
         }
 
         if target == KeyTarget::Composer && primary_mod {
@@ -2232,10 +2327,19 @@ impl ZealGuiApp {
         }
         match key {
             "escape" => {
+                // With nothing to close, Escape leaves the composer for the conversation.
+                let nothing_open = target == KeyTarget::Composer
+                    && !menu_was_open
+                    && self.composer_selection.is_none()
+                    && self.state.mention_suggestions.is_empty()
+                    && !self.state.slash_open;
                 self.composer_selection = None;
                 self.state.focus_composer();
                 self.state.mention_suggestions.clear();
                 self.state.slash_open = false;
+                if nothing_open {
+                    self.state.focus_conversation();
+                }
                 cx.notify();
             }
             "backspace" => {
@@ -2267,6 +2371,40 @@ impl ZealGuiApp {
                 }
             }
         }
+    }
+
+    /// Keys while the conversation has them. Returns `false` for keys that are for the
+    /// composer.
+    fn handle_conversation_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+        let modifiers = ks.modifiers;
+        let plain = !modifiers.control && !modifiers.alt && !modifiers.platform;
+        let movement = if modifiers.platform {
+            None
+        } else {
+            self.state
+                .movement(key, modifiers.control, modifiers.alt, modifiers.shift)
+        };
+        let movement = movement.or(match key {
+            "down" if plain => Some(Movement::Down),
+            "up" if plain => Some(Movement::Up),
+            "pagedown" if plain => Some(Movement::PageDown),
+            "pageup" if plain => Some(Movement::PageUp),
+            "home" if plain => Some(Movement::First),
+            "end" if plain => Some(Movement::Last),
+            _ => None,
+        });
+        if let Some(movement) = movement {
+            scroll_by(&self.chat_scroll, movement);
+        } else if matches!(key, "escape" | "enter" | "tab") {
+            // Only back to the composer: Enter must not send what waits there.
+            self.state.focus_composer();
+        } else {
+            return false;
+        }
+        cx.notify();
+        true
     }
 
     /// Returns `false` for keys that are not for the shell.
@@ -2411,6 +2549,17 @@ impl ZealGuiApp {
     }
 }
 
+fn scroll_by(handle: &ScrollHandle, movement: Movement) {
+    let offset = handle.offset();
+    let y = scrolled(
+        f32::from(offset.y),
+        f32::from(handle.max_offset().height),
+        f32::from(handle.bounds().size.height),
+        movement,
+    );
+    handle.set_offset(gpui::point(offset.x, px(y)));
+}
+
 impl Render for ZealGuiApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_system_dark = matches!(
@@ -2418,6 +2567,9 @@ impl Render for ZealGuiApp {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         self.state.set_system_dark(is_system_dark);
+        // Every change of what is visible ends here.
+        self.sync_browser_watch();
+        self.sync_browser_picture(window, cx);
 
         if self.state.surface_style != self.last_applied_surface
             || self.state.theme_mode != self.last_applied_theme_mode
@@ -2789,6 +2941,42 @@ impl Render for ZealGuiApp {
                                             })),
                                     )
                                 }),
+                        )
+                    })
+                    .when_some(self.state.update.clone(), |el, notice| {
+                        el.child(
+                            div()
+                                .mx_2()
+                                .mb_1p5()
+                                .rounded(px(radius::CONTROL))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_3()
+                                .py_1p5()
+                                .bg(ThemeTokens::color(tokens.surface_raised))
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .text_color(ThemeTokens::color(tokens.text_primary))
+                                        .truncate()
+                                        .child(sanitize_single_line(&notice.message)),
+                                )
+                                .child(
+                                    div()
+                                        .id("dismiss-update")
+                                        .cursor_pointer()
+                                        .px_1p5()
+                                        .flex()
+                                        .items_center()
+                                        .child(lucide_icon(Icon::X, 13.0, tokens.text_muted))
+                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            app.state.dismiss_update();
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                     })
                     .child(

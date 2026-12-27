@@ -2,6 +2,7 @@
 //! profile/argv generators.
 
 use crate::SandboxError;
+use crate::exec::{ExecSpec, exec_argv, proxy_env};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,37 @@ pub struct SandboxCapabilities {
     pub resource_quotas: bool,
     pub restricted_token: bool,
     pub fs_write_isolation: bool,
+    /// `allow_network = false` is enforced for every process.
+    pub network_block: bool,
+    /// A sandbox can be left with no way out but the proxy.
+    pub network_allowlist: bool,
+    pub syscall_filter: bool,
+    pub app_container: bool,
+}
+
+/// The way out of a sandbox whose network is limited to the hosts that a proxy allows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyEndpoint {
+    /// The loopback port of the proxy, on the host and inside the sandbox.
+    pub port: u16,
+    /// The Unix socket or named pipe of the proxy, for a sandbox with its own loopback.
+    pub local: Option<PathBuf>,
+    /// Loopback ports of the host that stay reachable.
+    pub passthrough: Vec<u16>,
+}
+
+impl ProxyEndpoint {
+    /// The loopback ports that a sandbox may use: that of the proxy first.
+    pub(crate) fn ports(&self) -> Vec<u16> {
+        let mut ports = vec![self.port];
+        for port in &self.passthrough {
+            if !ports.contains(port) {
+                ports.push(*port);
+            }
+        }
+        ports
+    }
 }
 
 /// Cross-platform sandbox policy applied to a spawned child process tree.
@@ -36,6 +68,19 @@ pub struct SandboxPolicy {
     pub allow_network: bool,
     pub max_memory_bytes: Option<u64>,
     pub max_processes: Option<u32>,
+    /// Limits the network to what this proxy allows. Without effect if `allow_network` is
+    /// false, which leaves no way out at all.
+    pub proxy: Option<ProxyEndpoint>,
+    /// `None`: the system call filter where there is one. `Some(true)`: refused where there
+    /// is none. `Some(false)`: no filter.
+    pub syscall_filter: Option<bool>,
+    /// Runs the process in an AppContainer (Windows).
+    pub app_container: bool,
+    /// Folders that the container may read.
+    pub app_container_read_roots: Vec<PathBuf>,
+    /// The state directory of Zeal, which no container is given. The file permissions that a
+    /// container needs are recorded in it, so there is none without it.
+    pub state_dir: Option<PathBuf>,
 }
 
 impl SandboxPolicy {
@@ -54,6 +99,11 @@ impl SandboxPolicy {
             allow_network: true,
             max_memory_bytes: None,
             max_processes: None,
+            proxy: None,
+            syscall_filter: None,
+            app_container: false,
+            app_container_read_roots: Vec::new(),
+            state_dir: None,
         }
     }
 
@@ -72,12 +122,26 @@ impl SandboxPolicy {
             allow_network: true,
             max_memory_bytes: None,
             max_processes: None,
+            proxy: None,
+            syscall_filter: None,
+            app_container: false,
+            app_container_read_roots: Vec::new(),
+            state_dir: None,
         }
+    }
+
+    /// Whether the process may reach less than the whole network.
+    pub(crate) fn limits_network(&self) -> bool {
+        !self.allow_network || self.proxy.is_some()
+    }
+
+    /// The proxy through which the process gets out, if it may get out at all.
+    pub(crate) fn active_proxy(&self) -> Option<&ProxyEndpoint> {
+        self.proxy.as_ref().filter(|_| self.allow_network)
     }
 
     /// The policy with the real path of everything it names, for the process that is about
     /// to start. Leaves out writable roots that do not exist, on which `bwrap` fails.
-    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn resolved(&self) -> Self {
         let canon =
             |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -103,6 +167,15 @@ impl SandboxPolicy {
             extra_writable_roots: writable(&self.extra_writable_roots),
             always_writable_roots: writable(&self.always_writable_roots),
             denied_read_paths: self.denied_read_paths.iter().map(|p| canon(p)).collect(),
+            proxy: self.proxy.clone().map(|proxy| ProxyEndpoint {
+                // Opening a named pipe to resolve it would connect to it.
+                local: if cfg!(windows) {
+                    proxy.local
+                } else {
+                    proxy.local.as_deref().map(canon)
+                },
+                ..proxy
+            }),
             ..self.clone()
         }
     }
@@ -171,21 +244,47 @@ pub fn check_enforceable(
     policy: &SandboxPolicy,
     capabilities: SandboxCapabilities,
 ) -> Result<(), SandboxError> {
-    // The wrapper that isolates writes is also the one that cuts the network.
-    if policy.mode == SandboxMode::Off || capabilities.fs_write_isolation {
+    if policy.mode == SandboxMode::Off {
         return Ok(());
     }
-    if policy.mode == SandboxMode::ReadOnly {
+    if policy.mode == SandboxMode::ReadOnly && !capabilities.fs_write_isolation {
         return Err(SandboxError::SetupFailed(
             "sandbox mode 'read_only' cannot be enforced on this system".to_string(),
         ));
     }
-    if !policy.allow_network {
-        return Err(SandboxError::SetupFailed(
-            "sandbox setting 'allow_network = false' cannot be enforced on this system".to_string(),
-        ));
+    // A container limits the network too, but only of a policy that asks for one.
+    let container = policy.app_container && capabilities.app_container;
+    let limits = [
+        (
+            "allow_network = false",
+            !policy.allow_network,
+            capabilities.network_block || container,
+        ),
+        (
+            "network_allowlist",
+            policy.proxy.is_some(),
+            capabilities.network_allowlist || container,
+        ),
+        (
+            "syscall_filter",
+            policy.syscall_filter == Some(true),
+            capabilities.syscall_filter,
+        ),
+        (
+            "app_container",
+            policy.app_container,
+            capabilities.app_container,
+        ),
+    ];
+    match limits
+        .iter()
+        .find(|(_, wanted, possible)| *wanted && !possible)
+    {
+        Some((name, _, _)) => Err(SandboxError::SetupFailed(format!(
+            "sandbox setting '{name}' cannot be enforced on this system"
+        ))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Whether `root` is a worktree that Zeal made, but a link by now. An agent that works in the
@@ -348,6 +447,17 @@ fn path_rules(policy: &SandboxPolicy) -> Vec<PathRule<'_>> {
     rules
 }
 
+/// Ways to have another program do what the sandbox may not, such as `open https://…` and
+/// `launchctl submit`. The profile allows all other services of the system, so this list
+/// is not complete.
+const MACOS_HELPERS: [&str; 4] = [
+    "(deny lsopen)",
+    "(deny appleevent-send)",
+    "(deny job-creation)",
+    "(deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\") \
+     (global-name \"com.apple.lsd.open\"))",
+];
+
 /// Generates a macOS Seatbelt (`sandbox-exec -p`) profile scoping writes to the
 /// workspace (in `WorkspaceWrite` mode) plus temp/extra roots, denying configured
 /// secret read paths, and optionally denying network access.
@@ -436,11 +546,41 @@ pub fn build_seatbelt_profile(policy: &SandboxPolicy) -> String {
             .map(|path| literal("deny", "file-write-unlink", path)),
     );
 
-    if !policy.allow_network {
+    let proxy = policy.active_proxy();
+    if policy.limits_network() {
         lines.push("(deny network*)".to_string());
+        lines.extend(MACOS_HELPERS.map(str::to_string));
+    }
+    // The last matching rule applies, so these open the ports again.
+    for port in proxy.map(ProxyEndpoint::ports).unwrap_or_default() {
+        lines.push(format!(
+            "(allow network-outbound (remote ip \"localhost:{port}\"))"
+        ));
     }
 
     lines.join("\n")
+}
+
+/// Arguments of `sandbox-exec` for `program`. With a proxy, it starts through `env`, which
+/// sets the proxy variables.
+#[must_use]
+pub fn build_seatbelt_args(policy: &SandboxPolicy, program: &str, args: &[String]) -> Vec<String> {
+    let mut out = vec!["-p".to_string(), build_seatbelt_profile(policy)];
+    if let Some(proxy) = policy.active_proxy() {
+        out.push("/usr/bin/env".to_string());
+        out.extend(
+            proxy_env(proxy.port)
+                .into_iter()
+                .map(|(name, value)| format!("{name}={value}")),
+        );
+        // `env` would read such a name as one more variable.
+        if program.contains('=') {
+            out.extend(["/bin/sh", "-c", r#"exec "$0" "$@""#].map(str::to_string));
+        }
+    }
+    out.push(program.to_string());
+    out.extend(args.iter().cloned());
+    out
 }
 
 fn escape_seatbelt_path(path: &Path) -> String {
@@ -477,13 +617,56 @@ pub fn build_bwrap_args(policy: &SandboxPolicy, program: &str, args: &[String]) 
         }
     }
 
-    if !policy.allow_network {
+    // This leaves Unix sockets with a path, which the launcher refuses.
+    if policy.limits_network() {
         out.push("--unshare-net".to_string());
+    }
+    if let Some(socket) = policy.active_proxy().and_then(|proxy| proxy.local.as_ref()) {
+        let socket = socket.to_string_lossy().into_owned();
+        out.extend(["--bind".to_string(), socket.clone(), socket]);
     }
 
     out.push("--".to_string());
     out.push(program.to_string());
     out.extend(args.iter().cloned());
+    out
+}
+
+/// Like [`build_bwrap_args`], with the launcher inside the sandbox where a limited network or
+/// the system call filter needs it.
+#[must_use]
+pub fn build_bwrap_launch_args(
+    policy: &SandboxPolicy,
+    launcher: &Path,
+    syscall_filter: bool,
+    program: &str,
+    args: &[String],
+) -> Vec<String> {
+    let proxy = policy.active_proxy().cloned();
+    let no_unix_sockets = policy.limits_network();
+    if !no_unix_sockets && !syscall_filter {
+        return build_bwrap_args(policy, program, args);
+    }
+    let spec = ExecSpec {
+        proxy,
+        syscall_filter,
+        no_unix_sockets,
+        container: None,
+    };
+    let argv = exec_argv(launcher, &spec, program, args);
+    let mut out = build_bwrap_args(policy, &argv[0], &argv[1..]);
+    // A masked folder hides the launcher too.
+    let masked = policy
+        .denied_read_paths
+        .iter()
+        .any(|path| !path.as_os_str().is_empty() && launcher.starts_with(path));
+    if masked && let Some(end) = out.iter().position(|arg| arg == "--") {
+        let launcher = argv[0].clone();
+        out.splice(
+            end..end,
+            ["--ro-bind".to_string(), launcher.clone(), launcher],
+        );
+    }
     out
 }
 
@@ -502,6 +685,10 @@ mod tests {
             resource_quotas: true,
             restricted_token: false,
             fs_write_isolation,
+            network_block: fs_write_isolation,
+            network_allowlist: false,
+            syscall_filter: false,
+            app_container: false,
         };
         for (mode, allow_network) in [
             (SandboxMode::ReadOnly, true),
@@ -516,6 +703,103 @@ mod tests {
         }
         for mode in [SandboxMode::Off, SandboxMode::WorkspaceWrite] {
             assert!(check_enforceable(&policy(mode, true), system(false)).is_ok());
+        }
+    }
+
+    #[test]
+    fn strict_settings_without_support_are_refused() {
+        type Setting = fn(&mut SandboxPolicy);
+        let system = |edit: fn(&mut SandboxCapabilities)| {
+            let mut capabilities = SandboxCapabilities {
+                process_tree_kill: true,
+                resource_quotas: true,
+                restricted_token: false,
+                fs_write_isolation: false,
+                network_block: false,
+                network_allowlist: false,
+                syscall_filter: false,
+                app_container: false,
+            };
+            edit(&mut capabilities);
+            capabilities
+        };
+        let none = system(|_| {});
+        let linux = system(|c| {
+            (c.fs_write_isolation, c.network_block) = (true, true);
+            (c.network_allowlist, c.syscall_filter) = (true, true);
+        });
+        let linux_without_launcher = system(|c| c.fs_write_isolation = true);
+        let macos = system(|c| {
+            (c.fs_write_isolation, c.network_block) = (true, true);
+            c.network_allowlist = true;
+        });
+        let container = system(|c| c.app_container = true);
+
+        let listed: Setting = |p| {
+            p.proxy = Some(ProxyEndpoint {
+                port: 1,
+                local: None,
+                passthrough: Vec::new(),
+            });
+        };
+        let offline: Setting = |p| p.allow_network = false;
+        let filter: Setting = |p| p.syscall_filter = Some(true);
+        let boxed: Setting = |p| p.app_container = true;
+        let boxed_offline: Setting = |p| (p.app_container, p.allow_network) = (true, false);
+        let boxed_listed: Setting = |p| {
+            p.app_container = true;
+            p.proxy = Some(ProxyEndpoint {
+                port: 1,
+                local: None,
+                passthrough: Vec::new(),
+            });
+        };
+        let optional: Setting = |p| p.syscall_filter = Some(false);
+
+        let table: [(SandboxCapabilities, Setting, Option<&str>); 20] = [
+            (none, |_| {}, None),
+            (none, optional, None),
+            (none, offline, Some("allow_network = false")),
+            (none, listed, Some("network_allowlist")),
+            (none, filter, Some("syscall_filter")),
+            (none, boxed, Some("app_container")),
+            (none, boxed_offline, Some("allow_network = false")),
+            (none, boxed_listed, Some("network_allowlist")),
+            (linux, offline, None),
+            (linux, listed, None),
+            (linux, filter, None),
+            (linux, boxed, Some("app_container")),
+            (
+                linux_without_launcher,
+                offline,
+                Some("allow_network = false"),
+            ),
+            (linux_without_launcher, listed, Some("network_allowlist")),
+            (linux_without_launcher, filter, Some("syscall_filter")),
+            (macos, listed, None),
+            (macos, filter, Some("syscall_filter")),
+            (container, boxed_offline, None),
+            (container, boxed_listed, None),
+            // A container cuts the network only for a policy that asks for one.
+            (container, offline, Some("allow_network = false")),
+        ];
+        for (row, (capabilities, setting, refused)) in table.into_iter().enumerate() {
+            let mut policy = SandboxPolicy::for_workspace(
+                SandboxMode::WorkspaceWrite,
+                PathBuf::from("ws"),
+                PathBuf::from("tmp"),
+            );
+            setting(&mut policy);
+            let result = check_enforceable(&policy, capabilities).map_err(|err| err.to_string());
+            let expected = refused.map_or(Ok(()), |name| {
+                Err(format!(
+                    "sandbox setup failed: sandbox setting '{name}' cannot be enforced on this \
+                     system"
+                ))
+            });
+            assert_eq!(result, expected, "row {row}");
+            policy.mode = SandboxMode::Off;
+            assert!(check_enforceable(&policy, capabilities).is_ok());
         }
     }
 

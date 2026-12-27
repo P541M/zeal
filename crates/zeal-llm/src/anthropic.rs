@@ -356,6 +356,13 @@ fn encode_message(msg: &LlmMessage) -> Value {
                 "content": content,
                 "is_error": is_error,
             }),
+            ContentBlock::Image {
+                media_type,
+                data_base64,
+            } => json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": media_type, "data": data_base64 },
+            }),
         })
         .collect();
     json!({ "role": role, "content": blocks })

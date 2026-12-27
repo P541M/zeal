@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod diff_view;
+mod keys;
 pub mod markdown;
 pub mod queue_view;
 pub mod settings_view;
@@ -212,6 +213,11 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                 && key.modifiers.contains(KeyModifiers::CONTROL)
             {
                 return UiAction::Quit;
+            }
+
+            // An open list gets the movement keys of the preset before the global ones.
+            if app.move_in_list(key) {
+                return UiAction::None;
             }
 
             if matches!(key.code, KeyCode::Char(','))
@@ -665,6 +671,8 @@ pub async fn run_tui(mut conn: ClientConnection, opts: TuiLaunchOptions) -> Resu
     }
     conn.send_command(ClientCommand::CheckProviderHealth)
         .await?;
+    // For the keybinding preset.
+    conn.send_command(ClientCommand::GetSettings).await?;
 
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Event>();
     let _input_guard = InputThreadGuard::spawn(input_tx);
@@ -1688,6 +1696,7 @@ mod tests {
             available_backends: Vec::new(),
             restart_required: Vec::new(),
             problem: None,
+            sandbox_support: None,
         }));
         let screen = draw_app(&app, 80, 24);
         assert!(screen.contains("# from another client"), "{screen}");

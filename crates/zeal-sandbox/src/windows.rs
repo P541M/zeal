@@ -1,9 +1,12 @@
 //! Windows baseline sandbox: Job Object kill-on-close + memory/process quotas
 //! and a verified Restricted Token helper (D20).
 
+use crate::appcontainer::{OwnedProfile, launch_argv};
 use crate::policy::{SandboxCapabilities, SandboxPolicy};
 use crate::{SandboxError, SandboxedChild};
+use std::ffi::{OsStr, OsString};
 use std::mem::size_of;
+use std::process::Stdio;
 use std::ptr::{null, null_mut};
 use tokio::process::{Child, Command};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -54,15 +57,29 @@ impl Drop for OwnedHandle {
 
 /// Honest Windows capabilities for the baseline runner.
 ///
-/// `restricted_token` and `fs_write_isolation` are reported as `false` until
-/// `CreateProcessAsUserW` / AppContainer integration lands in Phase 5.
+/// A container limits writes and the network of the policies that ask for one, so
+/// `network_block` and `fs_write_isolation` stay `false`.
 #[must_use]
 pub fn capabilities() -> SandboxCapabilities {
+    SandboxCapabilities {
+        app_container: crate::exec::launcher().is_some()
+            && crate::appcontainer::check_container().available,
+        ..capabilities_without_container()
+    }
+}
+
+/// The capabilities that are known without running a container.
+#[must_use]
+pub fn capabilities_without_container() -> SandboxCapabilities {
     SandboxCapabilities {
         process_tree_kill: true,
         resource_quotas: true,
         restricted_token: false,
         fs_write_isolation: false,
+        network_block: false,
+        network_allowlist: false,
+        syscall_filter: false,
+        app_container: false,
     }
 }
 
@@ -127,10 +144,22 @@ pub fn attach_pid_to_sandbox_job(
         )));
     }
     let _proc_guard = OwnedHandle(proc_handle);
+    // A caller that starts its process itself must have started the launcher of the
+    // container. Anything else would run without one.
+    if contained(policy) && !crate::appcontainer::is_launcher_process(pid) {
+        return Err(SandboxError::SetupFailed(
+            "sandbox setting 'app_container' cannot be enforced on this system for this process"
+                .to_string(),
+        ));
+    }
     attach_handle_to_sandbox_job(proc_handle, policy)
 }
 
-fn attach_handle_to_sandbox_job(
+fn contained(policy: &SandboxPolicy) -> bool {
+    policy.mode != SandboxMode::Off && policy.app_container
+}
+
+pub(crate) fn attach_handle_to_sandbox_job(
     proc_handle: HANDLE,
     policy: &SandboxPolicy,
 ) -> Result<JobObjectGuard, SandboxError> {
@@ -155,8 +184,10 @@ fn attach_handle_to_sandbox_job(
             info.JobMemoryLimit = limit;
         }
         if let Some(max_procs) = policy.max_processes {
+            // The two launchers of a container are not the processes that the limit is for.
+            let launchers = if policy.app_container { 2 } else { 0 };
             flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-            info.BasicLimitInformation.ActiveProcessLimit = max_procs;
+            info.BasicLimitInformation.ActiveProcessLimit = max_procs.saturating_add(launchers);
         }
     }
     info.BasicLimitInformation.LimitFlags = flags;
@@ -198,7 +229,12 @@ pub(crate) fn spawn_platform(
     cmd: &mut Command,
     policy: &SandboxPolicy,
 ) -> Result<SandboxedChild, SandboxError> {
-    let mut child: Child = cmd.spawn()?;
+    let (mut wrapped, profile) = match contained(policy).then(|| contain(cmd, policy)) {
+        Some(Err(err)) => return Err(err),
+        Some(Ok((wrapped, profile))) => (Some(wrapped), Some(profile)),
+        None => (None, None),
+    };
+    let mut child: Child = wrapped.as_mut().unwrap_or(cmd).spawn()?;
     let Some(raw_proc) = child.raw_handle() else {
         let _ = child.start_kill();
         return Err(SandboxError::SetupFailed(
@@ -218,7 +254,73 @@ pub(crate) fn spawn_platform(
     Ok(SandboxedChild {
         child,
         job: Some(job),
+        container: profile,
     })
+}
+
+/// The launcher command that runs `program` in the container of `policy`, for a caller that
+/// starts it itself. The profile is deleted by the launcher.
+pub(crate) fn wrap_command_argv(
+    policy: &SandboxPolicy,
+    program: &str,
+    args: &[String],
+) -> Option<(String, Vec<String>)> {
+    match try_wrap_command_argv(policy, program, args) {
+        Ok(wrapped) => wrapped,
+        // Never the program itself: what cannot be contained does not run.
+        Err(err) => Some((
+            crate::exec::launcher()
+                .map_or_else(|| "zeal".into(), |path| path.to_string_lossy().into_owned()),
+            [crate::EXEC_SUBCOMMAND, "--refuse", &err.to_string()]
+                .map(str::to_string)
+                .into(),
+        )),
+    }
+}
+
+/// Like [`wrap_command_argv`], with the reason if the container cannot be prepared.
+pub(crate) fn try_wrap_command_argv(
+    policy: &SandboxPolicy,
+    program: &str,
+    args: &[String],
+) -> Result<Option<(String, Vec<String>)>, SandboxError> {
+    if !contained(policy) {
+        return Ok(None);
+    }
+    let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    crate::SandboxRunner::validate_policy(policy)?;
+    crate::SandboxRunner::create_private_temp_dir(&policy.temp_dir)?;
+    let launch = launch_argv(policy, OsStr::new(program), &args)?;
+    let text = |arg: OsString| arg.to_string_lossy().into_owned();
+    Ok(Some((
+        launch.launcher.to_string_lossy().into_owned(),
+        launch.args.into_iter().map(text).collect(),
+    )))
+}
+
+/// The command that runs `cmd` in a container. Its standard streams are pipes.
+fn contain(cmd: &Command, policy: &SandboxPolicy) -> Result<(Command, OwnedProfile), SandboxError> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let original = cmd.as_std();
+    let args: Vec<&OsStr> = original.get_args().collect();
+    let launch = launch_argv(policy, original.get_program(), &args)?;
+    let mut wrapped = Command::new(&launch.launcher);
+    wrapped
+        .args(&launch.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .env_clear();
+    for (name, value) in original.get_envs() {
+        if let Some(value) = value {
+            wrapped.env(name, value);
+        }
+    }
+    if let Some(cwd) = original.get_current_dir() {
+        wrapped.current_dir(cwd);
+    }
+    Ok((wrapped, launch.profile))
 }
 
 #[cfg(test)]

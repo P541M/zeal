@@ -1,9 +1,12 @@
 //! Authoritative permission broker, canonical path checks, and secret redaction.
 
 use crate::config::{LiveConfig, PermissionsConfig, ZealConfig};
+use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Mutex;
+use zeal_browser::url_policy::display_url;
 use zeal_protocol::AutonomyMode;
 use zeal_workspace::matches_protected_glob;
 
@@ -59,6 +62,142 @@ pub enum BrokerVerdict {
         detail: String,
         rule_matched: String,
     },
+}
+
+/// The browser tools of the native agent. External agents call them with `zeal_` in front.
+pub(crate) const BROWSER_TOOLS: [&str; 9] = [
+    "browser_open",
+    "browser_click",
+    "browser_type",
+    "browser_scroll",
+    "browser_screenshot",
+    "browser_dom_snapshot",
+    "browser_eval_js",
+    "browser_console_logs",
+    "browser_network_requests",
+];
+
+/// The browser tool that an agent of an external program names, if it is one of the bridge:
+/// `zeal_browser_…`, also as the MCP tool `mcp__zeal__zeal_browser_…`. Zeal registers its
+/// bridge as the server `zeal`; a tool of another server with such a name is not one.
+#[must_use]
+pub(crate) fn bridge_browser_tool(tool_name: &str) -> Option<&'static str> {
+    let name = match tool_name.strip_prefix("mcp__") {
+        Some(rest) => rest.strip_prefix("zeal__")?,
+        None => tool_name,
+    };
+    let name = name.strip_prefix("zeal_")?;
+    BROWSER_TOOLS.into_iter().find(|tool| *tool == name)
+}
+
+/// Whether `args` has the form of the arguments of a browser tool that carries private text.
+/// An agent over ACP names a tool only by its kind, so the form is all there is to see.
+fn looks_like_browser_args(args: &Map<String, Value>) -> bool {
+    let only = |keys: &[&str]| args.keys().all(|key| keys.contains(&key.as_str()));
+    (args.contains_key("ref") && args.contains_key("text") && only(&["ref", "text", "submit"]))
+        || (args.contains_key("expression") && only(&["expression"]))
+        || (args.contains_key("url") && only(&["url"]))
+}
+
+/// Whether the call is known to be one of Zeal's own browser tools.
+#[must_use]
+pub(crate) fn is_browser_call(backend: &str, tool_name: &str) -> bool {
+    if backend == "native" {
+        BROWSER_TOOLS.contains(&tool_name)
+    } else {
+        bridge_browser_tool(tool_name).is_some()
+    }
+}
+
+/// The arguments of a tool call as they may be asked about, audited and stored. For browser
+/// tools, typed text and expressions become their length, and an address loses its query and
+/// fragment. Those of other tools stay as they are.
+#[must_use]
+pub(crate) fn storable_args<'a>(backend: &str, tool_name: &str, raw: &'a str) -> Cow<'a, str> {
+    let is_browser = is_browser_call(backend, tool_name);
+    let parsed = serde_json::from_str::<Value>(raw).ok();
+    let args = parsed.as_ref().and_then(Value::as_object);
+    if !is_browser && !(backend == "acp" && args.is_some_and(looks_like_browser_args)) {
+        return Cow::Borrowed(raw);
+    }
+    let mut kept = Map::new();
+    for (key, value) in args.into_iter().flatten() {
+        let (key, value) = match (key.as_str(), value) {
+            ("text" | "expression", Value::String(text)) => (
+                format!("{key}_characters"),
+                Value::from(text.chars().count()),
+            ),
+            ("url", Value::String(url)) => (key.clone(), Value::from(display_url(url))),
+            ("ref" | "dy" | "text_characters" | "expression_characters", Value::Number(_))
+            | ("submit", Value::Bool(_)) => (key.clone(), value.clone()),
+            // Named, so that nothing is hidden from whoever approves the call.
+            (_, other) => (
+                format!("{key}_characters"),
+                Value::from(other.to_string().chars().count()),
+            ),
+        };
+        kept.insert(key, value);
+    }
+    Cow::Owned(Value::Object(kept).to_string())
+}
+
+/// What the user must see of a call before it runs, if [`storable_args`] leaves it out.
+#[must_use]
+pub(crate) fn live_detail(backend: &str, tool_name: &str, input: &Value) -> Option<String> {
+    let raw = input.to_string();
+    if matches!(storable_args(backend, tool_name, &raw), Cow::Borrowed(_)) {
+        return None;
+    }
+    // Over ACP the call may be of any tool, so all of it is shown.
+    if !is_browser_call(backend, tool_name) {
+        return Some(raw);
+    }
+    input
+        .get("expression")
+        .and_then(Value::as_str)
+        .map(|expression| format!("Run in the page:\n{expression}"))
+}
+
+/// What a browser call does, as one group of "Allow for session".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BrowserActionKind {
+    /// Snapshot, screenshot, scroll and the logs.
+    Read,
+    Open,
+    /// Click and type.
+    Act,
+    Eval,
+}
+
+impl BrowserActionKind {
+    const fn group(self) -> &'static str {
+        match self {
+            Self::Read => "browser_read",
+            Self::Open => "browser_open",
+            Self::Act => "browser_act",
+            Self::Eval => "browser_eval",
+        }
+    }
+
+    /// The name under which "Allow for session" is kept for `origin`.
+    #[must_use]
+    pub fn grant_name(self, origin: &str) -> String {
+        format!("{}@{origin}", self.group())
+    }
+}
+
+/// One browser call evaluated by [`PermissionBroker::evaluate_browser`].
+#[derive(Debug, Clone, Copy)]
+pub struct BrowserAccess<'a> {
+    pub session_id: &'a str,
+    pub action: BrowserActionKind,
+    /// The origin that is opened, or the one of the current page.
+    pub origin: &'a str,
+    pub local: bool,
+    /// In `allowed_origins`, and not in `blocked_origins`.
+    pub listed: bool,
+    /// Approved for this session, for example because the agent opened it.
+    pub opened: bool,
 }
 
 /// Restrictions a trusted project configuration adds to the user's policy.
@@ -262,6 +401,65 @@ impl PermissionBroker {
         }
     }
 
+    /// Decides about a browser call by its action and origin (Phase 5A §3.3). Addresses that
+    /// are refused to everyone never get here.
+    #[must_use]
+    pub fn evaluate_browser(
+        &self,
+        mode: AutonomyMode,
+        access: &BrowserAccess<'_>,
+        overlay: &PolicyOverlay,
+    ) -> BrokerVerdict {
+        use BrowserActionKind::{Act, Eval, Open, Read};
+        let mode = overlay.clamp(mode);
+        let approved = access.opened || access.local || access.listed;
+        let grant = access.action.grant_name(access.origin);
+        let rule = |name: &str| format!("browser:{name}");
+        // Plan mode reads local pages, and no grant changes that.
+        if mode == AutonomyMode::Plan {
+            return if access.action == Read && access.local {
+                BrokerVerdict::Allow {
+                    rule_matched: rule("plan_local_read"),
+                }
+            } else {
+                BrokerVerdict::Deny {
+                    reason: "this browser action is disabled in Plan mode".to_string(),
+                    rule_matched: rule("plan"),
+                }
+            };
+        }
+        if self.has_session_grant(access.session_id, &grant, ToolActionKind::External) {
+            return BrokerVerdict::Allow {
+                rule_matched: format!("session_allow:{grant}"),
+            };
+        }
+        let allowed = match (access.action, mode) {
+            (Read, _) => approved,
+            (_, AutonomyMode::Supervised | AutonomyMode::Plan) => false,
+            (Open, _) => approved,
+            (Act, AutonomyMode::AutoWorkspace) => access.local || access.listed,
+            // A script can send data to any host that the network rules let the page reach.
+            (Eval, AutonomyMode::AutoWorkspace) => false,
+            (Act | Eval, AutonomyMode::Yolo) => approved,
+        };
+        if allowed {
+            return BrokerVerdict::Allow {
+                rule_matched: rule("origin"),
+            };
+        }
+        let what = match access.action {
+            Read => "read",
+            Open => "open",
+            Act => "click or type on",
+            Eval => "run JavaScript on",
+        };
+        BrokerVerdict::Ask {
+            summary: format!("Browser: {what} {}", access.origin),
+            detail: String::new(),
+            rule_matched: rule("ask"),
+        }
+    }
+
     /// Evaluates `req` under `mode` and `workspace_root`.
     #[must_use]
     pub fn evaluate(
@@ -285,6 +483,20 @@ impl PermissionBroker {
         let mode = overlay.clamp(mode);
         // One decision follows one version of the settings.
         let config = self.config.current();
+        // The prompt that an external program raises for a browser tool shows no more than
+        // the audit does.
+        let storable = storable_args(&req.backend, &req.tool_name, &req.raw_args_json);
+        let redacted;
+        let req = match storable {
+            Cow::Borrowed(_) => req,
+            Cow::Owned(raw_args_json) => {
+                redacted = ToolPermissionRequest {
+                    raw_args_json,
+                    ..req.clone()
+                };
+                &redacted
+            }
+        };
 
         // 0. Native `save_memory` rule (spec §4): global or unreadable scope always asks
         // in every mode (including YOLO and after "Allow session"); Plan mode denies all.

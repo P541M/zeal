@@ -7,8 +7,8 @@ use crate::state::{ChatBlock, ToolActivityGroup, WorkspaceTrustBanner};
 use crate::theme::ThemeTokens;
 use crate::views::{ZealGuiApp, composer};
 use gpui::{
-    Context, FontStyle, FontWeight, HighlightStyle, IntoElement, ParentElement, Styled, StyledText,
-    div, prelude::*, px,
+    Context, FontStyle, FontWeight, HighlightStyle, IntoElement, MouseButton, ParentElement,
+    Styled, StyledText, div, prelude::*, px,
 };
 use std::ops::Range;
 use std::time::Instant;
@@ -113,6 +113,14 @@ pub(crate) fn render_chat_canvas(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .track_scroll(&app.chat_scroll)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|app, _ev, _w, cx| {
+                        app.state.focus_conversation();
+                        cx.notify();
+                    }),
+                )
                 .flex()
                 .justify_center()
                 .px_6()
@@ -301,7 +309,7 @@ fn styled_inline_text(spans: &[InlineSpan], tokens: &ThemeTokens) -> StyledText 
     let mut text = String::new();
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let code_bg = ThemeTokens::color(tokens.bg_code);
-    let accent = ThemeTokens::color(tokens.accent);
+    let accent = ThemeTokens::color(tokens.accent_text);
 
     for span in spans {
         let start = text.len();
@@ -618,7 +626,7 @@ fn render_permission_card(
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ThemeTokens::color(tokens.accent))
+                        .text_color(ThemeTokens::color(tokens.accent_text))
                         .child(format!("Permission required: {}", approval.tool_name)),
                 )
                 .when(queue_len > 1, |el| {

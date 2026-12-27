@@ -323,6 +323,7 @@ async fn update_settings_validates_rejects_secrets_and_broadcasts_reloaded() {
         available_backends: _,
         restart_required,
         problem: None,
+        sandbox_support: _,
     } = hub.direct(ClientCommand::GetSettings).await
     else {
         panic!("expected SettingsSnapshot");

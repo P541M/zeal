@@ -2,20 +2,21 @@ use zeal_gui::actions::{
     InputFocus, KeyTarget, PendingConfirmation, apply_palette_action, commands_for_session,
 };
 use zeal_gui::palette::{PaletteAction, build_palette_items};
+use zeal_gui::right_pane::RightPaneTab;
 use zeal_gui::settings_model::{
-    HeatmapGrid, NewSkillForm, SettingsFocus, SettingsSection, TomlEditError, can_edit_skill,
-    editor_lines, export_usage_csv, export_usage_json, set_toml_value, step_value,
-    validate_skill_markdown, weekday_from_iso,
+    HeatmapGrid, NewSkillForm, OriginList, SettingsFocus, SettingsSection, TomlEditError,
+    can_edit_skill, check_origin_entry, editor_lines, export_usage_csv, export_usage_json,
+    set_toml_value, step_value, validate_skill_markdown, weekday_from_iso,
 };
-use zeal_gui::shortcuts::ShortcutAction;
-use zeal_gui::state::GuiState;
+use zeal_gui::shortcuts::{Movement, ShortcutAction};
+use zeal_gui::state::{ChatBlock, GuiState};
 use zeal_gui::theme::{SurfaceStyle, ThemeMode, ThemePreference, ThemeTokens, UiDensity};
 use zeal_protocol::{
-    ApiKeySource, AuditLogEntry, BackendKind, ClientCommand, DailyActivityBucket, DiskUsageReport,
-    EventEnvelope, ExtensionScope, KeptWorktree, LlmProviderKind, McpServerInfo, McpServerState,
-    MemoryChange, MemoryEntry, MemoryProvenance, MemoryScope, NamedCount, PermissionDecision,
-    PluginInfo, ProfileStats, ProviderKeyStatus, SecretText, ServerEvent, SkillInfo, SkillState,
-    UsageRow,
+    ApiKeySource, AuditLogEntry, BackendKind, ClientCommand, DailyActivityBucket, DetectedBrowser,
+    DiskUsageReport, EventEnvelope, ExtensionScope, KeptWorktree, LlmProviderKind, McpServerInfo,
+    McpServerState, MemoryChange, MemoryEntry, MemoryProvenance, MemoryScope, NamedCount,
+    PermissionDecision, PluginInfo, ProfileStats, ProviderKeyStatus, SecretText, ServerEvent,
+    SkillInfo, SkillState, UsageRow,
 };
 
 fn env(session_id: &str, seq: u64, event: ServerEvent) -> EventEnvelope {
@@ -216,6 +217,7 @@ reduced_motion = true
         available_backends: Vec::new(),
         restart_required: vec![],
         problem: None,
+        sandbox_support: None,
     }));
 
     assert_eq!(state.theme_preference, ThemePreference::Light);
@@ -247,6 +249,7 @@ surface_style = "solid"
         available_backends: Vec::new(),
         restart_required: vec![],
         problem: None,
+        sandbox_support: None,
     }));
     assert_eq!(state.theme_preference, ThemePreference::System);
     state.set_system_dark(true);
@@ -322,7 +325,7 @@ fn opening_settings_sections_dispatches_expected_commands() {
 
     // All 16 sections exist, including BrowserPreview placeholder.
     assert_eq!(SettingsSection::ALL.len(), 16);
-    assert_eq!(SettingsSection::BrowserPreview.label(), "Browser (Phase 5)");
+    assert_eq!(SettingsSection::BrowserPreview.label(), "Browser");
 
     let profile_cmds = state.open_settings(SettingsSection::Profile);
     assert!(state.settings.open);
@@ -381,7 +384,10 @@ fn opening_settings_sections_dispatches_expected_commands() {
     )));
 
     let browser_cmds = state.select_settings_section(SettingsSection::BrowserPreview);
-    assert!(browser_cmds.is_empty());
+    assert!(browser_cmds.iter().any(|c| matches!(
+        c,
+        ClientCommand::GetBrowserInfo { workspace_root: Some(root) } if root == "E:\\workspace\\zeal"
+    )));
 
     // Command Palette exposes Open Settings and dispatches it cleanly.
     state.close_settings_force();
@@ -558,6 +564,7 @@ fn settings_concurrency_unsaved_edits_rejection_and_disconnect() {
         available_backends: Vec::new(),
         restart_required: vec![],
         problem: None,
+        sandbox_support: None,
     }));
 
     state.settings.open_raw_editor();
@@ -591,6 +598,7 @@ fn settings_concurrency_unsaved_edits_rejection_and_disconnect() {
         available_backends: Vec::new(),
         restart_required: vec!["logging.level".to_string()],
         problem: None,
+        sandbox_support: None,
     }));
     assert!(!state.settings.saving_config);
     assert!(state.settings.raw_editor_outdated);
@@ -658,6 +666,7 @@ fn api_key_entry_is_masked_never_logged_and_cleared_on_send_and_close() {
         available_backends: Vec::new(),
         restart_required: vec![],
         problem: None,
+        sandbox_support: None,
     }));
 
     state.settings.begin_api_key_entry(LlmProviderKind::Gemini);
@@ -883,6 +892,7 @@ fn snapshot(raw: &str, sha: &str) -> EventEnvelope {
         available_backends: Vec::new(),
         restart_required: vec![],
         problem: None,
+        sandbox_support: None,
     })
 }
 
@@ -958,6 +968,7 @@ fn unsaved_config_text_survives_other_pages_and_typing_while_saving() {
         available_backends: Vec::new(),
         restart_required: vec![],
         problem: None,
+        sandbox_support: None,
     }));
     assert!(!state.settings.raw_editor_outdated);
     assert!(state.settings.raw_editor_dirty);
@@ -1226,4 +1237,281 @@ fn shortcuts_of_the_config_apply_live() {
         Some(ShortcutAction::Palette)
     );
     assert_eq!(state.shortcuts.action_for("k", false), None);
+}
+
+#[test]
+fn movement_is_ignored_while_typing() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.apply_event(snapshot("[keybindings]\npreset = \"vim\"\n", "h1"));
+    let down = |state: &GuiState| state.movement("j", false, false, false);
+
+    state.right_pane_open = true;
+    state.left_pane_open = true;
+    assert_eq!(state.key_target(), KeyTarget::Composer);
+    assert_eq!(down(&state), None);
+    state.toggle_search();
+    assert_eq!(state.key_target(), KeyTarget::Search);
+    assert_eq!(down(&state), None);
+    state.focus_composer();
+    state.right_pane.open_tab(RightPaneTab::Browser);
+    state.input_focus = InputFocus::BrowserAddress;
+    assert_eq!(state.key_target(), KeyTarget::BrowserAddress);
+    assert_eq!(down(&state), None);
+    state.right_pane.browser.taken_over = true;
+    state.input_focus = InputFocus::BrowserPage;
+    assert_eq!(state.key_target(), KeyTarget::BrowserPage);
+    assert_eq!(down(&state), None);
+    state.right_pane.open_tab(RightPaneTab::Terminal);
+    state.input_focus = InputFocus::Terminal;
+    assert_eq!(state.key_target(), KeyTarget::Terminal);
+    assert_eq!(down(&state), None);
+    let _ = state.open_settings(SettingsSection::General);
+    assert_eq!(down(&state), Some(Movement::Down));
+    state.settings.focus = SettingsFocus::SectionSearch;
+    assert_eq!(down(&state), None);
+    state.settings.open_raw_editor();
+    state.settings.focus = SettingsFocus::None;
+    assert_eq!(down(&state), None, "the raw editor is open");
+}
+
+#[test]
+fn the_conversation_takes_movement_keys_and_no_permission_question_does() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.apply_event(snapshot("[keybindings]\npreset = \"vim\"\n", "h1"));
+    state.focus_conversation();
+    assert_eq!(
+        state.key_target(),
+        KeyTarget::Composer,
+        "nothing to scroll yet"
+    );
+    state
+        .blocks
+        .push(ChatBlock::SystemNotice("hello".to_string()));
+    state.focus_conversation();
+    assert_eq!(state.key_target(), KeyTarget::Conversation);
+    assert_eq!(
+        state.movement("j", false, false, false),
+        Some(Movement::Down)
+    );
+    state.pending_confirmation = Some(PendingConfirmation::DiscardWorktree {
+        worktree_id: "w".to_string(),
+    });
+    assert_eq!(state.key_target(), KeyTarget::Confirmation);
+    assert_eq!(state.movement("j", false, false, false), None);
+}
+
+#[test]
+fn a_changed_preset_applies_at_once() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state
+        .blocks
+        .push(ChatBlock::SystemNotice("hello".to_string()));
+    state.focus_conversation();
+    assert_eq!(
+        state.key_target(),
+        KeyTarget::Composer,
+        "standard has no such focus"
+    );
+    state.apply_event(snapshot("[keybindings]\npreset = \"vim\"\n", "h1"));
+    assert_eq!(state.shortcuts.label(ShortcutAction::Palette), "Ctrl+P");
+    state.focus_conversation();
+    assert_eq!(state.key_target(), KeyTarget::Conversation);
+    state.apply_event(global_env(ServerEvent::SettingsReloaded {
+        raw_toml: SecretText::new("[keybindings]\npreset = \"standard\"\n".to_string()),
+        sha256: "h2".to_string(),
+        provider_keys: Vec::new(),
+        available_backends: Vec::new(),
+        restart_required: Vec::new(),
+        problem: None,
+        sandbox_support: None,
+    }));
+    assert_eq!(state.shortcuts.label(ShortcutAction::Palette), "Ctrl+K");
+    assert_eq!(state.key_target(), KeyTarget::Composer);
+}
+
+fn browser_info(detected: &[(&str, &str)], profile_bytes: Option<u64>) -> EventEnvelope {
+    global_env(ServerEvent::BrowserInfo {
+        detected: detected
+            .iter()
+            .map(|(name, path)| DetectedBrowser {
+                name: (*name).to_string(),
+                path: (*path).to_string(),
+            })
+            .collect(),
+        profile_bytes,
+    })
+}
+
+fn browser_settings(config: &str) -> GuiState {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    let _ = state.open_settings(SettingsSection::BrowserPreview);
+    state.apply_event(snapshot(config, "h1"));
+    state
+}
+
+fn saved_toml(command: Option<ClientCommand>) -> String {
+    match command {
+        Some(ClientCommand::UpdateSettings { raw_toml, .. }) => raw_toml.expose().to_string(),
+        other => panic!("expected UpdateSettings, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_browser_section_asks_for_browser_info() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    let commands = state.open_settings(SettingsSection::BrowserPreview);
+    assert!(commands.contains(&ClientCommand::GetSettings));
+    assert!(commands.contains(&ClientCommand::GetBrowserInfo {
+        workspace_root: Some("E:\\repo".to_string()),
+    }));
+
+    let mut state = GuiState::new(String::new());
+    let commands = state.open_settings(SettingsSection::BrowserPreview);
+    assert!(commands.contains(&ClientCommand::GetBrowserInfo {
+        workspace_root: None,
+    }));
+}
+
+#[test]
+fn browser_info_fills_the_selector_with_automatic_first() {
+    let mut state = browser_settings("");
+    state.apply_event(browser_info(&[("Edge", "C:\\edge.exe")], Some(2048)));
+    state.apply_event(browser_info(&[("Edge", "C:\\edge.exe")], Some(2048)));
+    let choices = state.settings.browser_choices();
+    assert_eq!(choices.len(), 2);
+    assert_eq!(choices[0].label, "Automatic");
+    assert_eq!(choices[0].path, None);
+    assert!(choices[0].selected);
+    assert_eq!(choices[1].label, "Edge");
+    assert!(!choices[1].selected);
+    assert_eq!(
+        state.settings.browser_info.as_ref().and_then(|info| info.1),
+        Some(2048)
+    );
+
+    let chosen = state.settings.select_browser(Some("C:\\edge.exe"));
+    let raw = saved_toml(chosen);
+    let config: zeal_core::config::ZealConfig = toml::from_str(&raw).expect("config");
+    assert_eq!(config.browser.executable, Some("C:\\edge.exe".into()));
+
+    // A configured program that was not detected stays visible and selected.
+    state.apply_event(snapshot(
+        "[browser]\nexecutable = 'D:\\my\\chrome.exe'\n",
+        "h2",
+    ));
+    let choices = state.settings.browser_choices();
+    assert_eq!(choices.len(), 3);
+    assert_eq!(choices[2].path.as_deref(), Some("D:\\my\\chrome.exe"));
+    assert!(choices[2].selected);
+    assert!(!choices[0].selected);
+    let automatic = saved_toml(state.settings.select_browser(None));
+    assert!(!automatic.contains("executable"), "{automatic}");
+
+    // A late reply changes no edit, also when the view is closed.
+    state.settings.allowed_origin_input = "typed".to_string();
+    state.apply_event(browser_info(&[], None));
+    assert_eq!(state.settings.allowed_origin_input, "typed");
+    state.close_settings_force();
+    state.apply_event(browser_info(&[], None));
+    assert!(!state.settings.open);
+}
+
+#[test]
+fn origin_entries_are_checked_before_saving() {
+    assert!(check_origin_entry("example.com").is_ok());
+    assert!(check_origin_entry(" localhost:3000 ").is_ok());
+    assert!(check_origin_entry("*.example.com").is_ok());
+    for bad in ["", "  ", "http://example.com", "a b"] {
+        assert!(check_origin_entry(bad).is_err(), "{bad:?}");
+    }
+
+    let mut state = browser_settings("[browser]\nallowed_origins = [\"a.test\"]\n");
+    for bad in ["http://b.test", "a.test"] {
+        state.settings.allowed_origin_input = bad.to_string();
+        assert_eq!(state.settings.add_origin(OriginList::Allowed), None);
+        assert!(state.settings.feedback_is_error);
+        assert_eq!(state.settings.allowed_origin_input, bad);
+    }
+
+    // The daemon decides: what it refuses stays in the field.
+    state.settings.allowed_origin_input = "b.test/x".to_string();
+    let raw = saved_toml(state.settings.add_origin(OriginList::Allowed));
+    assert!(raw.contains("b.test/x"), "{raw}");
+    state.apply_event(global_env(ServerEvent::CommandRejected {
+        reason: "allowed_origins: entry 2 is not a host or host:port".to_string(),
+    }));
+    assert_eq!(state.settings.allowed_origin_input, "b.test/x");
+    assert!(
+        state
+            .settings
+            .feedback_message
+            .as_deref()
+            .is_some_and(|message| message.contains("entry 2"))
+    );
+
+    // The field empties when the daemon has saved the entry.
+    state.settings.blocked_origin_input = " ads.test ".to_string();
+    let raw = saved_toml(state.settings.add_origin(OriginList::Blocked));
+    assert_eq!(state.settings.blocked_origin_input, " ads.test ");
+    state.apply_event(snapshot(&raw, "h2"));
+    assert_eq!(state.settings.blocked_origin_input, "");
+    assert_eq!(
+        state.settings.parsed_config.browser.blocked_origins,
+        ["ads.test"]
+    );
+    assert_eq!(state.settings.allowed_origin_input, "b.test/x");
+
+    let raw = saved_toml(state.settings.remove_origin(OriginList::Allowed, "a.test"));
+    assert!(raw.contains("allowed_origins = []"), "{raw}");
+}
+
+#[test]
+fn clearing_the_profile_needs_a_second_click() {
+    let clear = vec![
+        ClientCommand::ClearBrowserProfile {
+            workspace_root: "E:\\repo".to_string(),
+        },
+        ClientCommand::GetBrowserInfo {
+            workspace_root: Some("E:\\repo".to_string()),
+        },
+    ];
+    let mut state = browser_settings("");
+    assert!(state.settings.click_clear_profile("E:\\repo").is_empty());
+    assert!(state.settings.clear_profile_armed("E:\\repo"));
+    assert_eq!(state.settings.click_clear_profile("E:\\repo"), clear);
+    assert!(!state.settings.clear_profile_armed("E:\\repo"));
+
+    // Another workspace, another section, a closed view and another action start again.
+    let _ = state.settings.click_clear_profile("E:\\repo");
+    assert!(state.settings.click_clear_profile("E:\\other").is_empty());
+    let _ = state.settings.click_clear_profile("E:\\repo");
+    let _ = state.select_settings_section(SettingsSection::Usage);
+    let _ = state.select_settings_section(SettingsSection::BrowserPreview);
+    assert!(state.settings.click_clear_profile("E:\\repo").is_empty());
+    state.close_settings_force();
+    assert!(!state.settings.clear_profile_armed("E:\\repo"));
+    let _ = state.open_settings(SettingsSection::BrowserPreview);
+    let _ = state.settings.click_clear_profile("E:\\repo");
+    assert!(
+        state
+            .settings
+            .build_set_config_value_command("browser", "headless", "false")
+            .is_some()
+    );
+    assert!(!state.settings.clear_profile_armed("E:\\repo"));
+
+    assert!(state.settings.click_clear_profile("").is_empty());
+    assert!(!state.settings.clear_profile_armed(""));
+
+    state.apply_event(global_env(ServerEvent::CommandRejected {
+        reason: "close the browser before its profile is deleted".to_string(),
+    }));
+    assert!(state.settings.feedback_is_error);
+    assert!(
+        state
+            .settings
+            .feedback_message
+            .as_deref()
+            .is_some_and(|message| message.contains("close the browser"))
+    );
 }

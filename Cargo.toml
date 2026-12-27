@@ -10,6 +10,8 @@ members = [
     "crates/zeal-agents",
     "crates/zeal-mcp",
     "crates/zeal-plugins",
+    "crates/zeal-browser",
+    "crates/zeal-update",
     "crates/zeal-core",
     "crates/zeal-daemon",
     "crates/zeal-tui",
@@ -34,11 +36,16 @@ zeal-workspace = { path = "crates/zeal-workspace" }
 zeal-agents = { path = "crates/zeal-agents" }
 zeal-mcp = { path = "crates/zeal-mcp" }
 zeal-plugins = { path = "crates/zeal-plugins" }
+zeal-browser = { path = "crates/zeal-browser" }
+zeal-update = { path = "crates/zeal-update" }
 zeal-core = { path = "crates/zeal-core" }
 zeal-daemon = { path = "crates/zeal-daemon" }
 zeal-tui = { path = "crates/zeal-tui" }
 zeal-gui = { path = "crates/zeal-gui" }
 gpui = "0.2.2"
+base64 = "0.22"
+ring = "0.17"
+semver = "1"
 lucide-static-svg = "1.96.0"
 eventsource-stream = "0.2"
 futures-util = "0.3"
@@ -81,3 +88,9 @@ unsafe_op_in_unsafe_fn = "warn"
 
 [workspace.lints.clippy]
 all = "warn"
+
+# Unwinding stays: a panic in one task must not end the daemon.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

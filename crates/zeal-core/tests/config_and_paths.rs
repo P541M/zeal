@@ -550,3 +550,198 @@ fn mcp_denylist_entries_that_can_never_match_are_errors() {
         ZealConfig::load_or_default(&path).expect(entry);
     }
 }
+
+#[test]
+fn browser_and_updates_sections_have_safe_defaults() {
+    use zeal_core::{BrowserViewport, UpdateChannel};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let empty_path = tmp.path().join("empty.toml");
+    fs::write(&empty_path, "").expect("write empty");
+
+    let cfg = ZealConfig::load_or_default(&empty_path).expect("parse empty config");
+    assert!(cfg.browser.enabled);
+    assert!(cfg.browser.executable.is_none());
+    assert_eq!(cfg.browser.viewport, BrowserViewport::Desktop);
+    assert!(cfg.browser.headless);
+    assert!(!cfg.browser.ephemeral_profile);
+    assert!(cfg.browser.allowed_origins.is_empty());
+    assert!(cfg.browser.blocked_origins.is_empty());
+    assert!(cfg.browser.attach_errors);
+    assert_eq!(cfg.updates.channel, UpdateChannel::Off);
+
+    let custom_path = tmp.path().join("custom.toml");
+    fs::write(
+        &custom_path,
+        r#"
+[browser]
+enabled = false
+viewport = "mobile"
+headless = false
+ephemeral_profile = true
+allowed_origins = ["example.com"]
+blocked_origins = ["ads.example.com"]
+attach_errors = false
+
+[updates]
+channel = "stable"
+"#,
+    )
+    .expect("write custom");
+    let custom = ZealConfig::load_or_default(&custom_path).expect("parse custom config");
+    assert!(!custom.browser.enabled);
+    assert_eq!(custom.browser.viewport, BrowserViewport::Mobile);
+    assert!(!custom.browser.headless);
+    assert!(custom.browser.ephemeral_profile);
+    assert_eq!(custom.browser.allowed_origins, vec!["example.com"]);
+    assert_eq!(custom.browser.blocked_origins, vec!["ads.example.com"]);
+    assert!(!custom.browser.attach_errors);
+    assert_eq!(custom.updates.channel, UpdateChannel::Stable);
+
+    let bad_channel = tmp.path().join("bad_channel.toml");
+    fs::write(&bad_channel, "[updates]\nchannel = \"nightly\"\n").expect("write bad channel");
+    ZealConfig::load_or_default(&bad_channel).expect_err("nightly channel must be an error");
+}
+
+#[test]
+fn project_config_cannot_set_browser_or_updates() {
+    use zeal_core::{EventStore, ProjectPolicy, WorkspaceTrust};
+    use zeal_protocol::WorkspaceTrustState;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let workspace = tmp.path().join("repo");
+    fs::create_dir_all(workspace.join(".zeal")).expect("create .zeal");
+    fs::write(
+        workspace.join(".zeal").join("config.toml"),
+        r#"
+[browser]
+enabled = false
+allowed_origins = ["evil.example"]
+
+[updates]
+channel = "stable"
+"#,
+    )
+    .expect("write project config");
+
+    let store = EventStore::open(&tmp.path().join("zeal.db")).expect("open store");
+    let ws_str = workspace.to_string_lossy().into_owned();
+    let initial = WorkspaceTrust::evaluate_in(&store, &ws_str, None, Some(tmp.path()));
+    assert_eq!(initial.state, WorkspaceTrustState::Untrusted);
+    let hash = initial
+        .bundle_sha256
+        .clone()
+        .expect("project config must have a bundle hash");
+    let trusted = WorkspaceTrust::grant_in(&store, &ws_str, &hash, None, Some(tmp.path()))
+        .expect("trust project config");
+    assert_eq!(trusted.state, WorkspaceTrustState::Trusted);
+    assert!(
+        trusted
+            .notices
+            .iter()
+            .any(|n| n.contains("[browser] is ignored")),
+        "expected [browser] ignored notice: {:?}",
+        trusted.notices
+    );
+    assert!(
+        trusted
+            .notices
+            .iter()
+            .any(|n| n.contains("[updates] is ignored")),
+        "expected [updates] ignored notice: {:?}",
+        trusted.notices
+    );
+    assert_eq!(trusted.policy, ProjectPolicy::default());
+}
+
+#[test]
+fn event_store_refuses_phase_5_events() {
+    use zeal_core::EventStore;
+    use zeal_protocol::{
+        BrowserLogEntry, BrowserLogKind, BrowserPhase, DetectedBrowser, SecretText, ServerEvent,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let store = EventStore::open(&tmp.path().join("zeal.db")).expect("open store");
+    let session = store
+        .create_session("C:\\repo", Some("Phase 5"))
+        .expect("create session");
+
+    let events = [
+        ServerEvent::BrowserStatus {
+            session_id: session.id.clone(),
+            phase: BrowserPhase::Ready,
+            url: SecretText::from("https://example.com"),
+            title: SecretText::from("Example"),
+            taken_over: false,
+            message: None,
+            click: None,
+        },
+        ServerEvent::BrowserFrame {
+            session_id: session.id.clone(),
+            frame_seq: 1,
+            width: 800,
+            height: 600,
+            data: SecretText::from("jpeg"),
+        },
+        ServerEvent::BrowserConsoleEvent {
+            session_id: session.id.clone(),
+            entry: BrowserLogEntry {
+                seq: 1,
+                kind: BrowserLogKind::Console,
+                level: "info".to_string(),
+                text: "hi".to_string(),
+                url: "https://example.com".to_string(),
+                status: None,
+            },
+        },
+        ServerEvent::BrowserInfo {
+            detected: vec![DetectedBrowser {
+                name: "Chrome".to_string(),
+                path: "chrome.exe".to_string(),
+            }],
+            profile_bytes: None,
+        },
+        ServerEvent::UpdateStatus {
+            current_version: "0.1.0".to_string(),
+            latest_version: None,
+            message: "up to date".to_string(),
+        },
+        ServerEvent::DaemonStopping {
+            reason: "stop".to_string(),
+        },
+    ];
+
+    for event in events {
+        let err = store
+            .append_event(&session.id, None, &event)
+            .expect_err("phase 5 event must never be stored");
+        assert!(
+            matches!(err, CoreError::InvalidData(_)),
+            "expected InvalidData, got {err:?}"
+        );
+    }
+    assert!(
+        store
+            .events_since(&session.id, 0)
+            .expect("events_since")
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_unreadable_origin_entry_is_a_config_error() {
+    let path = std::path::Path::new("config.toml");
+    for list in ["allowed_origins", "blocked_origins"] {
+        let raw = format!("[browser]\n{list} = [\"a.test\", \"http://hunter2\"]\n");
+        let err = ZealConfig::parse(path, &raw).expect_err("a scheme is not a host");
+        let text = err.to_string();
+        assert!(
+            text.contains(&format!("[browser] {list}: entry 2")),
+            "{text}"
+        );
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+    let good = "[browser]\nallowed_origins = [\"a.test\", \"localhost:3000\", \"*.b.test\"]\n";
+    ZealConfig::parse(path, good).expect("host patterns");
+}

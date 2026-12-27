@@ -1,24 +1,27 @@
 //! Pure state reducer and ratatui renderer for the Zeal TUI.
 
 use crate::diff_view::DiffReviewState;
+use crate::keys::{Movement, Preset, movement_for};
 use crate::markdown::render_markdown_lines;
 use crate::queue_view::QueueDrawerState;
 use crate::settings_view::{SettingsContext, SettingsModalState, SettingsTab};
 use crate::side_view::SideChatView;
 use crate::slash::ExtensionSection;
 use crate::trust_view::{TrustReview, escape_untrusted};
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use std::cell::Cell;
+use std::path::Path;
+use zeal_core::config::ZealConfig;
 use zeal_protocol::{
     AttachedItem, AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, ClientCommand,
     EventEnvelope, ExtensionScope, McpServerInfo, McpServerState, MemoryChange, MemoryEntry,
     MemoryProvenance, MemoryScope, PinSource, PinnedItem, PluginInfo, ProviderHealthEntry,
-    ProviderHealthStatus, ServerEvent, SessionSummary, SkillInfo, SkillState, UsageRow,
+    ProviderHealthStatus, SecretText, ServerEvent, SessionSummary, SkillInfo, SkillState, UsageRow,
     WorkspaceRef, WorkspaceTrustState,
 };
 
@@ -231,12 +234,17 @@ pub struct TuiApp {
     checkpoints: Option<Vec<CheckpointSummary>>,
     diff_review: DiffReviewState,
     queue_drawer: QueueDrawerState,
+    preset: Preset,
     settings: SettingsModalState,
     active_modal: ActiveModal,
     /// Commands that follow from received events, sent by the event loop.
     outbox: Vec<ClientCommand>,
     /// History is being replayed; only live events may trigger commands.
     replaying: bool,
+    /// The version of the last update notice, which is not shown a second time.
+    announced_update: Option<String>,
+    /// An update notice that waits for the end of the replay.
+    pending_update_line: Option<String>,
     trust: Option<TrustReview>,
     /// Review the user closed without trusting. It does not open by itself again.
     dismissed_trust: Option<TrustReview>,
@@ -281,10 +289,13 @@ impl TuiApp {
             checkpoints: None,
             diff_review: DiffReviewState::default(),
             queue_drawer: QueueDrawerState::default(),
+            preset: Preset::default(),
             settings: SettingsModalState::default(),
             active_modal: ActiveModal::None,
             outbox: Vec::new(),
             replaying: true,
+            announced_update: None,
+            pending_update_line: None,
             trust: None,
             dismissed_trust: None,
             trust_requested: false,
@@ -584,6 +595,60 @@ impl TuiApp {
         self.outbox.extend(self.settings.open(tab, context));
     }
 
+    /// Takes the preset of settings that are in effect. Text with a problem changes nothing.
+    fn apply_preset(&mut self, raw_toml: &SecretText, problem: Option<&str>) {
+        if problem.is_none()
+            && let Ok(config) = ZealConfig::parse(Path::new("config.toml"), raw_toml.expose())
+        {
+            self.preset = Preset::from_name(&config.keybindings.preset);
+        }
+    }
+
+    /// Applies a movement key of the preset to the open list. `false` if it is not one, or
+    /// if the key has another meaning now: no list is open, a permission question is shown,
+    /// text is typed, or the list uses that letter itself.
+    pub(crate) fn move_in_list(&mut self, key: KeyEvent) -> bool {
+        /// As far as a page key goes in the lists and drawers.
+        const PAGE_ROWS: usize = 10;
+        /// More rows than any list has.
+        const ALL_ROWS: usize = 10_000;
+
+        if self.active_modal == ActiveModal::None || self.pending_approval.is_some() {
+            return false;
+        }
+        let Some(movement) = movement_for(self.preset, &key) else {
+            return false;
+        };
+        let (code, rows) = match movement {
+            Movement::Down => (KeyCode::Down, 1),
+            Movement::Up => (KeyCode::Up, 1),
+            Movement::PageDown => (KeyCode::PageDown, PAGE_ROWS),
+            Movement::PageUp => (KeyCode::PageUp, PAGE_ROWS),
+            Movement::First => (KeyCode::Up, ALL_ROWS),
+            Movement::Last => (KeyCode::Down, ALL_ROWS),
+        };
+        let down = matches!(code, KeyCode::Down | KeyCode::PageDown);
+        if self.active_modal == ActiveModal::Settings {
+            if self.settings.takes_text() || self.settings.uses_key(key) {
+                return false;
+            }
+            // Like the arrow and page keys, which also answer a question there with no.
+            self.settings_key(KeyEvent::new(code, KeyModifiers::NONE));
+            if rows == ALL_ROWS {
+                self.settings.move_to_end(down);
+            }
+            return true;
+        }
+        for _ in 0..rows {
+            if down {
+                self.modal_move_down();
+            } else {
+                self.modal_move_up();
+            }
+        }
+        true
+    }
+
     /// Handles a key while the settings are open. They see every key first, so that no
     /// typed secret can end up in the composer or trigger a shortcut.
     pub(crate) fn settings_key(&mut self, key: KeyEvent) {
@@ -757,6 +822,9 @@ impl TuiApp {
             }
             ServerEvent::ReplayComplete { .. } => {
                 self.replaying = false;
+                if let Some(line) = self.pending_update_line.take() {
+                    self.push_system(line);
+                }
                 self.query_trust();
             }
             ServerEvent::UserMessage { content } => {
@@ -1161,7 +1229,9 @@ impl TuiApp {
                 available_backends: _,
                 restart_required,
                 problem,
+                ..
             } => {
+                self.apply_preset(&raw_toml, problem.as_deref());
                 self.settings.set_config(
                     raw_toml,
                     sha256,
@@ -1178,7 +1248,9 @@ impl TuiApp {
                 available_backends: _,
                 restart_required,
                 problem,
+                ..
             } => {
+                self.apply_preset(&raw_toml, problem.as_deref());
                 self.settings.set_config(
                     raw_toml,
                     sha256,
@@ -1187,6 +1259,23 @@ impl TuiApp {
                     problem,
                     true,
                 );
+            }
+            ServerEvent::UpdateStatus {
+                latest_version,
+                message,
+                ..
+            } => {
+                if latest_version.is_some() && self.announced_update != latest_version {
+                    self.announced_update = latest_version;
+                    let line = escape_untrusted(&message);
+                    // A replay would push the line out of sight, or clear it.
+                    if self.replaying {
+                        self.pending_update_line = Some(line);
+                    } else {
+                        self.push_system(line);
+                    }
+                }
+                self.settings.set_update_result(message);
             }
             ServerEvent::ProfileStatsReport { stats } => self.settings.set_stats(stats),
             ServerEvent::DiskUsageReportEvent { report } => self.settings.set_storage(report),
@@ -1203,7 +1292,12 @@ impl TuiApp {
             | ServerEvent::TerminalExited { .. }
             | ServerEvent::SkillSaved { .. }
             | ServerEvent::SkillContent { .. }
-            | ServerEvent::AuditLogReport { .. } => {}
+            | ServerEvent::AuditLogReport { .. }
+            | ServerEvent::BrowserStatus { .. }
+            | ServerEvent::BrowserFrame { .. }
+            | ServerEvent::BrowserConsoleEvent { .. }
+            | ServerEvent::BrowserInfo { .. }
+            | ServerEvent::DaemonStopping { .. } => {}
         }
     }
 
@@ -3763,6 +3857,95 @@ mod tests {
         assert!(
             rendered.contains("\\u{1b}") && rendered.contains("\\u{202e}"),
             "control/bidi sequences must be escaped visibly:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn an_update_is_shown_once_and_never_installed() {
+        let status = |latest: Option<&str>, message: &str| {
+            direct(ServerEvent::UpdateStatus {
+                current_version: "0.1.0".to_string(),
+                latest_version: latest.map(str::to_string),
+                message: message.to_string(),
+            })
+        };
+        let available = || {
+            status(
+                Some("9.9.9"),
+                "Zeal 9.9.9 is available. Run `zeal update`.\u{202e}",
+            )
+        };
+        let shown = |app: &TuiApp| {
+            render_to_string(app, 100, 30)
+                .matches("Run `zeal update`")
+                .count()
+        };
+        let replayed = || {
+            direct(ServerEvent::ReplayComplete {
+                session_id: "s1".to_string(),
+                last_seq: 1,
+            })
+        };
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+
+        // A history that is still to come would push the line away or clear it.
+        app.apply_event(available());
+        app.apply_event(live(ServerEvent::SessionCreated {
+            session_id: "s1".to_string(),
+            title: "t".to_string(),
+        }));
+        app.apply_event(replayed());
+        app.take_commands();
+        assert_eq!(shown(&app), 1);
+        assert!(
+            render_to_string(&app, 100, 30).contains("\\u{202e}"),
+            "text of the daemon is escaped"
+        );
+
+        app.apply_event(available());
+        assert_eq!(shown(&app), 1);
+        assert!(app.take_commands().is_empty(), "nothing is installed");
+
+        app.reset_for_session(Some("s1".to_string()));
+        app.apply_event(replayed());
+        app.apply_event(available());
+        assert_eq!(shown(&app), 0, "also after the transcript was cleared");
+
+        app.apply_event(status(None, "Zeal 0.1.0 is up to date."));
+        assert!(!render_to_string(&app, 100, 30).contains("up to date"));
+
+        app.apply_event(status(
+            Some("10.0.0"),
+            "Zeal 10.0.0 is available. Run `zeal update`.",
+        ));
+        assert_eq!(shown(&app), 1);
+    }
+
+    #[test]
+    fn the_config_tab_shows_the_last_update_result() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        app.open_settings_modal(SettingsTab::Config);
+        app.apply_event(direct(ServerEvent::SettingsSnapshot {
+            raw_toml: "".into(),
+            sha256: String::new(),
+            provider_keys: Vec::new(),
+            available_backends: Vec::new(),
+            restart_required: Vec::new(),
+            problem: None,
+            sandbox_support: None,
+        }));
+        let rendered = render_to_string(&app, 100, 30);
+        assert!(rendered.contains("Updates: no result yet"), "{rendered}");
+
+        app.apply_event(direct(ServerEvent::UpdateStatus {
+            current_version: "0.1.0".to_string(),
+            latest_version: None,
+            message: "Zeal 0.1.0 is up to date.\u{1b}".to_string(),
+        }));
+        let rendered = render_to_string(&app, 100, 30);
+        assert!(
+            rendered.contains("Updates: Zeal 0.1.0 is up to date.\\u{1b}"),
+            "{rendered}"
         );
     }
 }

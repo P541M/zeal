@@ -1,10 +1,13 @@
 mod bridge_dispatch;
+mod browser;
 mod review_dispatch;
 mod settings;
 mod side;
 mod turn_context;
 
 use self::bridge_dispatch::{SpawnAgentToolSet, root_capability_for_turn};
+pub use self::browser::BrowserWatcher;
+use self::browser::{BrowserService, BrowserToolSet};
 use self::settings::SettingsSource;
 use self::side::{SideChats, SideTasks};
 use self::turn_context::{MentionPlace, MentionUse, prompt_with_blocks, without_mentions};
@@ -26,10 +29,11 @@ use crate::permissions::{
     canonicalize_with_ancestors, redact_secrets,
 };
 use crate::pins;
+use crate::questions::{self, LiveQuestion, LiveQuestions, Question};
 use crate::queue::{EnqueueTaskRequest, NoopNotifier, Notifier, QueueDeps, TaskQueueScheduler};
 use crate::routing::{RateLimitTracker, TRACKED_PROVIDERS};
 use crate::sandbox::{
-    SANDBOX_TEMP_MAX_AGE, build_terminal_sandbox_policy, build_turn_sandbox_policy,
+    SANDBOX_TEMP_MAX_AGE, SandboxNetwork, build_terminal_sandbox_policy, build_turn_sandbox_policy,
     remove_old_sandbox_temp_dirs, sandbox_temp_root,
 };
 use crate::side_chat::promoted_blocks;
@@ -40,6 +44,7 @@ use crate::store::{
 };
 use crate::terminal::{TERMINAL_BROADCAST_CAPACITY, TerminalFollower, TerminalManager};
 use crate::trust::{ProjectPolicy, WorkspaceTrust};
+use crate::updates::{UpdateCheck, Updates, publish};
 use crate::usage::{LedgerEntry, TurnUsage};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -58,6 +63,8 @@ use zeal_agents::{
     ClaudeCodeConfig, CodexBackend, CodexConfig, EchoBackend, PermissionCallback,
     ToolResultCallback, builtin_acp_presets,
 };
+use zeal_browser::host::ProcessCallbacks;
+use zeal_browser::manager::{Launcher, ProcessLauncher};
 use zeal_llm::{SecretStore, parse_provider_and_model};
 use zeal_mcp::{Limits, ManagerHooks};
 use zeal_protocol::{
@@ -261,8 +268,16 @@ struct EngineShared {
     symbols: Arc<SymbolIndexes>,
     capabilities: Arc<CapabilityRegistry>,
     orchestrator: Arc<Orchestrator>,
+    sandbox_network: Arc<SandboxNetwork>,
     bridge_url: Arc<tokio::sync::OnceCell<String>>,
+    browser: Option<Arc<BrowserService>>,
+    /// Running turns of external agents by the agent id of their bridge token.
+    browser_turns: BrowserTurns,
+    live_questions: LiveQuestions,
 }
+
+/// See `EngineShared::browser_turns`.
+type BrowserTurns = Arc<std::sync::Mutex<HashMap<String, Arc<TurnScope>>>>;
 
 impl EngineShared {
     /// The same handles with the current settings, which the turn keeps to its end.
@@ -271,6 +286,26 @@ impl EngineShared {
             config: self.live_config.current(),
             ..self.clone()
         }
+    }
+
+    /// The PID hooks that are installed now.
+    fn pid_hooks(&self) -> (PidCallback, PidCallback) {
+        (
+            forward_pid(&self.child_pid_hook),
+            forward_pid(&self.child_pid_exit_hook),
+        )
+    }
+
+    /// See [`questions::ask`]. The question is open until the result is dropped.
+    async fn ask_permission(&self, question: Question) -> Option<LiveQuestion> {
+        questions::ask(
+            &self.store,
+            &self.write_lock,
+            &self.tx,
+            &self.live_questions,
+            question,
+        )
+        .await
     }
 
     /// The checkpoint service, if checkpoints are on.
@@ -974,6 +1009,17 @@ struct QueuedTurn {
 
 type PidCallback = Arc<dyn Fn(u32) + Send + Sync>;
 
+/// Calls the hook that is installed in `slot` at the time of the call.
+fn forward_pid(slot: &Arc<std::sync::Mutex<Option<ChildPidCallback>>>) -> PidCallback {
+    let slot = Arc::clone(slot);
+    Arc::new(move |pid| {
+        let hook = slot.lock().ok().and_then(|slot| slot.clone());
+        if let Some(hook) = hook {
+            hook(pid);
+        }
+    })
+}
+
 enum QueuedWork {
     Turn(QueuedTurn),
     Compact {
@@ -1085,6 +1131,20 @@ impl Drop for PendingPermissionGuard {
     }
 }
 
+/// Longest time [`CoreEngine::shutdown`] waits for turns and tasks to end.
+const SHUTDOWN_WORK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Work that would be interrupted by stopping the engine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EngineActivity {
+    /// Sessions with a running or queued turn, and running side questions.
+    pub turns: usize,
+    /// Running or parked background tasks, and running subagents.
+    pub tasks: usize,
+    /// Open terminals.
+    pub terminals: usize,
+}
+
 /// Core session command processor backed by [`EventStore`], [`PermissionBroker`],
 /// [`BackendRegistry`], and live broadcast.
 pub struct CoreEngine {
@@ -1118,11 +1178,21 @@ pub struct CoreEngine {
     capabilities: Arc<CapabilityRegistry>,
     orchestrator: Arc<Orchestrator>,
     bridge: Arc<Mutex<Option<InternalMcpBridge>>>,
+    /// The network part of every sandbox policy.
+    sandbox_network: Arc<SandboxNetwork>,
     bridge_url: Arc<tokio::sync::OnceCell<String>>,
     bridge_cancel: CancellationToken,
     queue: Arc<TaskQueueScheduler>,
     terminal_tx: broadcast::Sender<EventEnvelope>,
     terminals: Arc<TerminalManager>,
+    /// Cancels every turn, and keeps new ones from starting, when the engine ends.
+    turns_stop: CancellationToken,
+    updates: Option<Arc<Updates>>,
+    browser: Option<Arc<BrowserService>>,
+    /// Live page events. Bounded and never stored.
+    browser_tx: broadcast::Sender<EventEnvelope>,
+    browser_turns: BrowserTurns,
+    live_questions: LiveQuestions,
 }
 
 impl CoreEngine {
@@ -1186,6 +1256,7 @@ impl CoreEngine {
         let worktree_uses = Arc::new(WorktreeUses::default());
         let child_pid_hook = Arc::new(std::sync::Mutex::new(None));
         let child_pid_exit_hook = Arc::new(std::sync::Mutex::new(None));
+        let sandbox_network = SandboxNetwork::new(state_dir.clone());
         let orchestrator = Arc::new(
             Orchestrator::new(
                 Arc::clone(&store),
@@ -1198,14 +1269,17 @@ impl CoreEngine {
             )
             .with_live_config(config.clone())
             .with_worktree_uses(Arc::clone(&worktree_uses))
+            .with_sandbox_network(Arc::clone(&sandbox_network))
             .with_broker(Arc::clone(&broker))
             .with_pid_hooks(
                 Arc::clone(&child_pid_hook),
                 Arc::clone(&child_pid_exit_hook),
             ),
         );
+        let live_questions = LiveQuestions::default();
         let queue = Arc::new(TaskQueueScheduler::new(
             QueueDeps {
+                live_questions: live_questions.clone(),
                 store: Arc::clone(&store),
                 write_lock: Arc::clone(&write_lock),
                 tx: tx.clone(),
@@ -1218,6 +1292,7 @@ impl CoreEngine {
                 child_pid_hook: Arc::clone(&child_pid_hook),
                 child_pid_exit_hook: Arc::clone(&child_pid_exit_hook),
                 bridge_url: Arc::clone(&bridge_url),
+                sandbox_network: Arc::clone(&sandbox_network),
                 state_dir: state_dir.clone(),
                 config: config.clone(),
                 worktree_uses: Arc::clone(&worktree_uses),
@@ -1252,11 +1327,100 @@ impl CoreEngine {
             capabilities,
             orchestrator,
             bridge: Arc::new(Mutex::new(None)),
+            sandbox_network,
             bridge_url,
             bridge_cancel: CancellationToken::new(),
             queue,
             terminal_tx,
             terminals,
+            turns_stop: CancellationToken::new(),
+            updates: None,
+            browser: None,
+            browser_tx: broadcast::channel(browser::EVENT_CAPACITY).0,
+            browser_turns: BrowserTurns::default(),
+            live_questions,
+        }
+    }
+
+    /// Enables the managed browser while `[browser]` has it enabled. `host_exe` is the
+    /// program that starts it, the `zeal` binary itself.
+    #[must_use]
+    pub fn with_browser(self, host_exe: PathBuf) -> Self {
+        let (on_spawn, on_exit) = self.process_callbacks();
+        self.with_browser_launcher(Arc::new(ProcessLauncher {
+            host_exe,
+            callbacks: ProcessCallbacks { on_spawn, on_exit },
+        }))
+    }
+
+    /// Like [`Self::with_browser`], with another way to start browsers.
+    #[must_use]
+    pub fn with_browser_launcher(mut self, launcher: Arc<dyn Launcher>) -> Self {
+        self.browser = Some(Arc::new(BrowserService::new(
+            self.state_dir.clone(),
+            self.config.clone(),
+            launcher,
+            self.browser_tx.clone(),
+        )));
+        self
+    }
+
+    /// Live browser events: status, frames and console entries. They are never stored.
+    #[must_use]
+    pub fn subscribe_browser_events(&self) -> broadcast::Receiver<EventEnvelope> {
+        if let Some(browser) = &self.browser {
+            browser.start();
+        }
+        self.browser_tx.subscribe()
+    }
+
+    /// The latest browser status of `session_id`, for a client that missed events.
+    #[must_use]
+    pub fn browser_status(&self, session_id: &str) -> Option<EventEnvelope> {
+        self.browser.as_ref()?.latest_status(session_id)
+    }
+
+    /// Enables `CheckForUpdate` and the daily check. The `zeal` binary always calls this.
+    #[must_use]
+    pub fn with_updates(mut self, checker: Arc<dyn UpdateCheck>) -> Self {
+        self.updates = Some(Arc::new(Updates::new(checker, &self.state_dir)));
+        self
+    }
+
+    /// Checks for new versions as long as `[updates] channel` asks for it. Returns only
+    /// for an engine without update checks; the daemon runs this until it stops.
+    pub async fn run_update_checks(&self) {
+        if let Some(updates) = &self.updates {
+            updates.run(&self.config, &self.tx).await;
+        }
+    }
+
+    /// What a client that asked for the settings is also told: the newer version that the
+    /// last check found. A client that connects after a check would not know of it
+    /// until the next one.
+    #[must_use]
+    pub fn stored_update(&self) -> Option<EventEnvelope> {
+        Some(EventEnvelope {
+            session_id: String::new(),
+            seq: 0,
+            event: self.updates.as_ref()?.newer()?,
+        })
+    }
+
+    /// Counts the running work.
+    pub async fn activity(&self) -> EngineActivity {
+        let busy_sessions = self
+            .session_turns
+            .lock()
+            .await
+            .values()
+            .filter(|state| Arc::strong_count(&state.busy) > 1)
+            .count();
+        let side_questions = self.side_chats.lock().map_or(0, |running| running.len());
+        EngineActivity {
+            turns: busy_sessions + side_questions,
+            tasks: self.queue.running_count().await + self.orchestrator.running_count(),
+            terminals: self.terminals.running_count(),
         }
     }
 
@@ -1281,7 +1445,11 @@ impl CoreEngine {
             self.state_dir.clone(),
         )));
         let temp_root = sandbox_temp_root(&self.state_dir);
+        SandboxNetwork::warm_up(&self.config().sandbox);
         std::thread::spawn(move || {
+            // Container profiles of runs that ended without removing them.
+            #[cfg(windows)]
+            zeal_sandbox::remove_stale_profiles();
             remove_old_sandbox_temp_dirs(&temp_root, SANDBOX_TEMP_MAX_AGE);
         });
         self
@@ -1328,14 +1496,16 @@ impl CoreEngine {
                 broker.revoke_tool_grants(&format!("mcp__{server}__"));
             }),
         };
-        self.extensions = Some(Arc::new(Extensions::new(
+        let extensions = Extensions::new(
             &config,
             Arc::new(load_plugins(&config, &config_dir)),
             &self.state_dir,
             Arc::clone(&secrets),
             hooks,
             limits,
-        )));
+        )
+        .with_sandbox_network(Arc::clone(&self.sandbox_network));
+        self.extensions = Some(Arc::new(extensions));
         self.settings = Some(SettingsSource::new(config_dir.clone(), secrets, config));
         self.config_dir = Some(config_dir);
         self
@@ -1344,18 +1514,9 @@ impl CoreEngine {
     /// Callbacks for long-lived child processes. They use the hooks installed at the time
     /// of the call.
     fn process_callbacks(&self) -> (PidCallback, PidCallback) {
-        let forward = |slot: &Arc<std::sync::Mutex<Option<ChildPidCallback>>>| -> PidCallback {
-            let slot = Arc::clone(slot);
-            Arc::new(move |pid| {
-                let hook = slot.lock().ok().and_then(|slot| slot.clone());
-                if let Some(hook) = hook {
-                    hook(pid);
-                }
-            })
-        };
         (
-            forward(&self.child_pid_hook),
-            forward(&self.child_pid_exit_hook),
+            forward_pid(&self.child_pid_hook),
+            forward_pid(&self.child_pid_exit_hook),
         )
     }
 
@@ -1371,13 +1532,31 @@ impl CoreEngine {
         self.queue.list().await
     }
 
-    /// Cancels side questions, background tasks, terminals, the Internal MCP Bridge, and all MCP servers.
-    /// Call this before the process ends.
+    /// Cancels turns, side questions, background tasks, terminals, the Internal MCP Bridge,
+    /// and all MCP servers. Call this before the process ends.
     pub async fn shutdown(&self) {
+        self.turns_stop.cancel();
+        let waiting: Vec<PendingPermission> = self
+            .pending_permissions
+            .lock()
+            .await
+            .drain()
+            .map(|(_, pending)| pending)
+            .collect();
+        for pending in waiting {
+            let _ = pending.responder.send((
+                PermissionDecision::Deny,
+                Some("Zeal is stopping".to_string()),
+                "cancelled",
+            ));
+        }
         // Closing a terminal can block.
         let terminals = Arc::clone(&self.terminals);
         let closing = tokio::task::spawn_blocking(move || terminals.close_all());
         self.orchestrator.cancel_all();
+        if let Some(browser) = &self.browser {
+            browser.shutdown().await;
+        }
         self.queue.shutdown().await;
         self.bridge_cancel.cancel();
         if let Some(bridge) = self.bridge.lock().await.take() {
@@ -1389,6 +1568,20 @@ impl CoreEngine {
         }
         if let Err(err) = closing.await {
             warn!(error = %err, "failed to close the terminals");
+        }
+        // A cancelled turn ends its child processes before it reports that it is done.
+        let ended = tokio::time::timeout(SHUTDOWN_WORK_TIMEOUT, async {
+            loop {
+                let activity = self.activity().await;
+                if activity.turns == 0 && activity.tasks == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        if ended.is_err() {
+            warn!("some work did not end in time");
         }
     }
 
@@ -1449,9 +1642,12 @@ impl CoreEngine {
     ) -> Result<Vec<EventEnvelope>, CoreError> {
         let store = Arc::clone(&self.store);
         let session_id = session_id.to_string();
-        tokio::task::spawn_blocking(move || store.events_since(&session_id, last_seen_seq))
-            .await
-            .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))?
+        let mut events =
+            tokio::task::spawn_blocking(move || store.events_since(&session_id, last_seen_seq))
+                .await
+                .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))??;
+        self.live_questions.restore(&mut events);
+        Ok(events)
     }
 
     /// Lists all persisted sessions.
@@ -3058,12 +3254,45 @@ impl CoreEngine {
                     stats,
                 }))
             }
+
+            ClientCommand::CheckForUpdate => {
+                let Some(updates) = self.updates.clone() else {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: "this program cannot check for updates".to_string(),
+                    });
+                };
+                // A request can take a while, and the caller's connection must not wait.
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    if let Some(event) = updates.check_on_request().await {
+                        publish(&tx, event);
+                    }
+                });
+                Ok(CommandOutcome::Accepted { session_id: None })
+            }
+
+            // The daemon answers this itself and never passes it on.
+            ClientCommand::ShutdownDaemon { .. } => Ok(CommandOutcome::Rejected {
+                reason: "There is no daemon to stop.".to_string(),
+            }),
+
+            command @ (ClientCommand::BrowserNavigate { .. }
+            | ClientCommand::BrowserUserInput { .. }
+            | ClientCommand::BrowserTakeover { .. }
+            | ClientCommand::WatchBrowser { .. }
+            | ClientCommand::CloseBrowser { .. }
+            | ClientCommand::ClearBrowserProfile { .. }
+            | ClientCommand::GetBrowserInfo { .. }) => self.handle_browser_command(command).await,
         }
     }
 
     /// Builds the sandbox policy for an interactive terminal in `cwd`.
     fn terminal_sandbox_policy(&self, cwd: &Path, session_id: &str) -> SandboxPolicy {
-        build_terminal_sandbox_policy(&self.config().sandbox, cwd, &self.state_dir, session_id)
+        let settings = &self.config().sandbox;
+        let mut policy = build_terminal_sandbox_policy(settings, cwd, &self.state_dir, session_id);
+        // The bridge is for agents, not for the user's shell.
+        self.sandbox_network.apply(settings, None, &mut policy);
+        policy
     }
 
     async fn list_extensions(&self, session_id: String) -> Result<CommandOutcome, CoreError> {
@@ -3294,7 +3523,11 @@ impl CoreEngine {
             symbols: self.backends.symbol_indexes(),
             capabilities: Arc::clone(&self.capabilities),
             orchestrator: Arc::clone(&self.orchestrator),
+            sandbox_network: Arc::clone(&self.sandbox_network),
             bridge_url: Arc::clone(&self.bridge_url),
+            browser: self.browser.clone(),
+            browser_turns: Arc::clone(&self.browser_turns),
+            live_questions: self.live_questions.clone(),
         }
     }
 
@@ -3323,11 +3556,16 @@ impl CoreEngine {
         let shared = self.shared();
         let session_turns = Arc::downgrade(&self.session_turns);
         let sid_worker = session_id.to_string();
+        let turns_stop = self.turns_stop.clone();
 
         tokio::spawn(async move {
             while let Some(queued) = queue_rx.recv().await {
+                if turns_stop.is_cancelled() {
+                    // Dropping the work releases its guards.
+                    continue;
+                }
                 let shared = shared.for_next_turn();
-                let cancel = CancellationToken::new();
+                let cancel = turns_stop.child_token();
                 if let Some(turns_arc) = session_turns.upgrade() {
                     let mut turns = turns_arc.lock().await;
                     if let Some(state) = turns.get_mut(&sid_worker) {
@@ -3823,6 +4061,12 @@ async fn run_single_turn(
     let cleanup_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
 
+    // `call_browser_tool` asks and audits these itself, so the generic path must not.
+    let browser_offered = scope.is_native()
+        && shared
+            .browser
+            .as_ref()
+            .is_some_and(|browser| browser.unavailable().is_none());
     let on_permission: PermissionCallback = {
         let shared = shared.clone();
         let scope = Arc::clone(&scope);
@@ -3834,6 +4078,11 @@ async fn run_single_turn(
             let cleanup_tasks = Arc::clone(&cleanup_tasks);
             let cancel = cancel.clone();
             Box::pin(async move {
+                if browser_offered && browser::is_browser_tool(&query.tool_name) {
+                    return BackendPermissionReply::Allow {
+                        updated_input: Some(query.input),
+                    };
+                }
                 let tool_name = query.tool_name.clone();
                 let original_input = query.input.clone();
                 let reply = evaluate_and_await_permission(
@@ -3944,12 +4193,17 @@ async fn run_single_turn(
         shared.withdraw_if_trust_ended(&trust).await;
     }
 
-    let sandbox_policy = build_turn_sandbox_policy(
+    let mut sandbox_policy = build_turn_sandbox_policy(
         &shared.config.sandbox,
         backend_kind,
         &workspace_root,
         &shared.state_dir,
         sid_task,
+    );
+    let turn_bridge_url = shared.sandbox_network.apply_for_agent(
+        &shared.config.sandbox,
+        shared.bridge_url.get().cloned(),
+        &mut sandbox_policy,
     );
     let enabled_plugins_for_turn: HashSet<String> = shared
         .extensions
@@ -3968,54 +4222,74 @@ async fn run_single_turn(
         if has_work_dir_override {
             root_cap.worktree_path = Some(workspace_root.clone());
         }
-        Some(SpawnAgentToolSet::wrap(
+        let tools = SpawnAgentToolSet::wrap(
             trusted_mcp_tools,
             Arc::clone(&shared.orchestrator),
             root_cap,
             shared.bridge_url.get().cloned(),
-        ))
+        );
+        Some(if browser_offered {
+            BrowserToolSet::wrap(
+                tools,
+                shared.clone(),
+                Arc::clone(&scope),
+                session_workspace_root.clone(),
+            )
+        } else {
+            tools
+        })
     } else {
         trusted_mcp_tools
     };
     struct RootBridgeTokenGuard {
         registry: Arc<CapabilityRegistry>,
+        turns: BrowserTurns,
         agent_id: String,
     }
     impl Drop for RootBridgeTokenGuard {
         fn drop(&mut self) {
             self.registry.revoke(&self.agent_id);
+            self.turns
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.agent_id);
         }
     }
-    let (bridge_endpoint, _root_bridge_guard) =
-        if is_external && let Some(url) = shared.bridge_url.get().cloned() {
-            let root_agent_id = format!(
-                "root-turn-{sid_task}-{}",
-                &Uuid::new_v4().simple().to_string()[..8]
-            );
-            let mut root_cap = root_capability_for_turn(
-                sid_task,
-                &session_workspace_root,
-                effective_mode_for_turn,
-                enabled_plugins_for_turn,
-            );
-            if has_work_dir_override {
-                root_cap.worktree_path = Some(workspace_root.clone());
-            }
-            root_cap.agent_id = root_agent_id.clone();
-            let token = shared.capabilities.issue(root_cap);
-            (
-                Some(zeal_agents::BridgeEndpointConfig {
-                    url,
-                    bearer_token: token.as_str().to_string(),
-                }),
-                Some(RootBridgeTokenGuard {
-                    registry: Arc::clone(&shared.capabilities),
-                    agent_id: root_agent_id,
-                }),
-            )
-        } else {
-            (None, None)
-        };
+    let (bridge_endpoint, _root_bridge_guard) = if is_external && let Some(url) = turn_bridge_url {
+        let root_agent_id = format!(
+            "root-turn-{sid_task}-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        );
+        let mut root_cap = root_capability_for_turn(
+            sid_task,
+            &session_workspace_root,
+            effective_mode_for_turn,
+            enabled_plugins_for_turn,
+        );
+        if has_work_dir_override {
+            root_cap.worktree_path = Some(workspace_root.clone());
+        }
+        root_cap.agent_id = root_agent_id.clone();
+        let token = shared.capabilities.issue(root_cap);
+        shared
+            .browser_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(root_agent_id.clone(), Arc::clone(&scope));
+        (
+            Some(zeal_agents::BridgeEndpointConfig {
+                url,
+                bearer_token: token.as_str().to_string(),
+            }),
+            Some(RootBridgeTokenGuard {
+                registry: Arc::clone(&shared.capabilities),
+                turns: Arc::clone(&shared.browser_turns),
+                agent_id: root_agent_id,
+            }),
+        )
+    } else {
+        (None, None)
+    };
     let request = BackendTurnRequest {
         session_id: sid_task.to_string(),
         workspace_root,
@@ -4317,13 +4591,19 @@ async fn run_backend(
                                 .await;
                         }
                     }
+                    // An external agent summarizes its input, typed text and all.
+                    let input_summary = if browser::bridge_tool(&tool_name).is_some() {
+                        String::new()
+                    } else {
+                        redact_secrets(&input_summary)
+                    };
                     forward
                         .emit(
                             &forward_sid,
                             ServerEvent::ToolCallStarted {
                                 call_id,
                                 tool_name,
-                                input_summary: redact_secrets(&input_summary),
+                                input_summary,
                             },
                         )
                         .await;
@@ -4590,7 +4870,21 @@ async fn evaluate_and_await_permission(
     let session_id = scope.session_id.clone();
     let backend_name = scope.backend_name.clone();
     let (action, target_paths, command) = scope.classify(&query.tool_name, &query.input);
-    let raw_args_json = query.input.to_string();
+    // Hooks, the audit and stored events see no typed text, expression or query of a
+    // browser call. The call itself keeps its input.
+    let raw = query.input.to_string();
+    let storable = crate::permissions::storable_args(&backend_name, &query.tool_name, &raw);
+    let safe_input = match &storable {
+        std::borrow::Cow::Borrowed(_) => None,
+        std::borrow::Cow::Owned(safe) => serde_json::from_str(safe).ok(),
+    };
+    // An agent over ACP names a browser tool only by the form of its arguments, which other
+    // tools can have too. So hooks and the person who is asked get the input as it is.
+    let known = crate::permissions::is_browser_call(&backend_name, &query.tool_name);
+    let live_detail =
+        crate::permissions::live_detail(&backend_name, &query.tool_name, &query.input);
+    let safe_input = safe_input.filter(|_: &serde_json::Value| known);
+    let raw_args_json = storable.into_owned();
     let perm_req = ToolPermissionRequest {
         session_id: session_id.clone(),
         agent_id: None,
@@ -4610,7 +4904,12 @@ async fn evaluate_and_await_permission(
     );
     if !matches!(verdict, BrokerVerdict::Deny { .. })
         && let Some(denial) = shared
-            .denied_by_hook(&scope, action, &query.tool_name, &query.input)
+            .denied_by_hook(
+                &scope,
+                action,
+                &query.tool_name,
+                safe_input.as_ref().unwrap_or(&query.input),
+            )
             .await
     {
         verdict = denial;
@@ -4705,20 +5004,21 @@ async fn evaluate_and_await_permission(
                 completed: false,
             };
 
-            let _ = persist_and_broadcast(
-                &store,
-                &write_lock,
-                &tx,
-                &session_id,
-                ServerEvent::PermissionRequested {
-                    request_id: request_id.clone(),
+            // The user must see what would run, also what is never stored.
+            let (detail, stored_detail) = match live_detail {
+                Some(live) => (live, Some(detail)),
+                None => (detail, None),
+            };
+            let open = shared
+                .ask_permission(Question {
                     session_id: session_id.clone(),
+                    request_id: request_id.clone(),
                     tool_name: query.tool_name.clone(),
                     summary,
-                    detail: redact_secrets(&detail),
-                },
-            )
-            .await;
+                    detail,
+                    stored_detail,
+                })
+                .await;
 
             let (decision, deny_reason, decided_by) = tokio::select! {
                 () = cancel.cancelled() => {
@@ -4733,6 +5033,7 @@ async fn evaluate_and_await_permission(
             };
 
             guard.completed = true;
+            drop(open);
 
             // Files may have changed while the prompt was open.
             if decision != PermissionDecision::Deny

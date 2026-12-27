@@ -1888,7 +1888,9 @@ impl EventStore {
 
     /// Persists a permission audit entry after redacting secrets in `args_json`.
     pub fn record_permission_audit(&self, entry: &PermissionAuditRecord) -> Result<(), CoreError> {
-        let redacted_args = redact_secrets(&entry.args_json);
+        let storable =
+            crate::permissions::storable_args(&entry.backend, &entry.tool_name, &entry.args_json);
+        let redacted_args = redact_secrets(&storable);
         let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO permission_audit (
@@ -2538,6 +2540,20 @@ fn insert_event(
     agent_id: Option<&str>,
     event: &ServerEvent,
 ) -> Result<EventEnvelope, CoreError> {
+    if matches!(
+        event,
+        ServerEvent::BrowserStatus { .. }
+            | ServerEvent::BrowserFrame { .. }
+            | ServerEvent::BrowserConsoleEvent { .. }
+            | ServerEvent::BrowserInfo { .. }
+            | ServerEvent::UpdateStatus { .. }
+            | ServerEvent::DaemonStopping { .. }
+    ) {
+        return Err(CoreError::InvalidData(format!(
+            "event '{}' must not be stored",
+            server_event_type(event)
+        )));
+    }
     let session_exists: Option<i64> = tx
         .query_row(
             "SELECT 1 FROM sessions WHERE id = ?1",
@@ -3395,6 +3411,12 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::AuditLogReport { .. } => "audit_log_report",
         ServerEvent::DiskUsageReportEvent { .. } => "disk_usage_report",
         ServerEvent::OrphanWorktreesCleaned { .. } => "orphan_worktrees_cleaned",
+        ServerEvent::BrowserStatus { .. } => "browser_status",
+        ServerEvent::BrowserFrame { .. } => "browser_frame",
+        ServerEvent::BrowserConsoleEvent { .. } => "browser_console_event",
+        ServerEvent::BrowserInfo { .. } => "browser_info",
+        ServerEvent::UpdateStatus { .. } => "update_status",
+        ServerEvent::DaemonStopping { .. } => "daemon_stopping",
     }
 }
 

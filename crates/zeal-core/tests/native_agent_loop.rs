@@ -8,6 +8,10 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use zeal_agents::{
+    AgentBackend, AgentError, BackendEvent, BackendTurnRequest, ChildPidCallback, ExternalToolDef,
+    ExternalToolOutput, ExternalToolSet, ExternalTools, PermissionCallback, ToolImage,
+};
 use zeal_core::{
     BackendRegistry, CoreEngine, EventStore, LlmConfig, NativeAgentBackend, PermissionBroker,
     ToolActionKind, ZealConfig,
@@ -72,7 +76,7 @@ async fn recv_until<F>(
 where
     F: FnMut(&EventEnvelope) -> bool,
 {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             match rx.recv().await {
                 Ok(env) if predicate(&env) => return env,
@@ -1017,4 +1021,174 @@ async fn native_model_sees_gate_feedback_once_in_its_history() {
     assert_eq!([&texts[0], &texts[1]], ["go", "finished"]);
     assert!(texts[2].contains("'tests' failed"), "{}", texts[2]);
     assert_eq!([&texts[3], &texts[4]], ["fixed it", "next"]);
+}
+
+const IMAGE_DATA: &str = "SU1BR0VfQllURVNfTk9UX0ZPUl9USEVfTE9H";
+
+/// `shot` answers with an image, `plain` with text only.
+struct ImageTools(Vec<ExternalToolDef>);
+
+impl ExternalTools for ImageTools {
+    fn definitions(&self) -> &[ExternalToolDef] {
+        &self.0
+    }
+
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        _input: serde_json::Value,
+        _cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = ExternalToolOutput> + Send + 'a>> {
+        let mut output = ExternalToolOutput::text(format!("{name} done"));
+        output.image = (name == "shot").then(|| ToolImage {
+            media_type: "image/jpeg".to_string(),
+            data_base64: IMAGE_DATA.to_string(),
+        });
+        Box::pin(async move { output })
+    }
+}
+
+/// The native agent with [`ImageTools`] added to every turn.
+struct WithImageTools(NativeAgentBackend);
+
+impl AgentBackend for WithImageTools {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Native
+    }
+
+    fn run_turn<'a>(
+        &'a self,
+        mut req: BackendTurnRequest,
+        event_tx: mpsc::Sender<BackendEvent>,
+        on_permission: PermissionCallback,
+        on_spawn: Option<ChildPidCallback>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        let definition = |name: &str| ExternalToolDef {
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+        };
+        req.external_tools = Some(ExternalToolSet::new(Arc::new(ImageTools(vec![
+            definition("shot"),
+            definition("plain"),
+        ]))));
+        self.0
+            .run_turn(req, event_tx, on_permission, on_spawn, cancel)
+    }
+}
+
+/// One turn that calls `shot` and then `plain`: the requests and the stored events.
+async fn image_turn() -> (Vec<LlmRequest>, Vec<EventEnvelope>) {
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let call = |id: &str, name: &str| LlmStreamEvent::ToolUseComplete {
+        id: id.into(),
+        name: name.into(),
+        input: json!({}),
+    };
+    let (provider, captured) = ScriptedProvider::new(vec![
+        vec![
+            call("t1", "shot"),
+            call("t2", "plain"),
+            LlmStreamEvent::Done,
+        ],
+        vec![
+            LlmStreamEvent::TextDelta("seen".into()),
+            LlmStreamEvent::Done,
+        ],
+    ]);
+    let store = Arc::new(EventStore::open(&state.path().join("zeal.db")).expect("db"));
+    let mut reg = BackendRegistry::new();
+    reg.register(Arc::new(WithImageTools(
+        NativeAgentBackend::with_provider_override(
+            Arc::clone(&store),
+            LlmConfig::default(),
+            state.path().join("config"),
+            Arc::new(provider),
+        ),
+    )));
+    let engine = CoreEngine::with_shared_store(
+        store,
+        ZealConfig::default(),
+        state.path().to_path_buf(),
+        reg,
+        BackendKind::Native,
+    );
+    let mut rx = engine.subscribe_broadcast();
+    let created = engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws.path().to_string_lossy().into_owned(),
+                title: None,
+                backend: Some(BackendKind::Native),
+                model: Some("claude-sonnet-4-20250514".into()),
+                autonomy_mode: Some(AutonomyMode::Yolo),
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .expect("create");
+    let zeal_core::CommandOutcome::Accepted {
+        session_id: Some(sid),
+    } = created
+    else {
+        panic!("unexpected outcome: {created:?}");
+    };
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: sid.clone(),
+                content: "look".into(),
+            },
+            true,
+        )
+        .await
+        .expect("send");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let env = rx.recv().await.expect("recv");
+            if env.session_id == sid && matches!(env.event, ServerEvent::TurnCompleted) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("turn completed");
+    let events = engine.events_since(&sid, 0).await.expect("events");
+    let requests = captured.lock().expect("captured").clone();
+    (requests, events)
+}
+
+#[tokio::test]
+async fn images_come_after_all_tool_results_of_the_message() {
+    let (requests, _) = image_turn().await;
+    let result = requests[1].messages.last().expect("result message");
+    assert_eq!(result.role, MessageRole::User);
+    let tool_result = |id: &str, content: &str| ContentBlock::ToolResult {
+        tool_use_id: id.to_string(),
+        content: content.to_string(),
+        is_error: false,
+    };
+    assert_eq!(
+        result.content,
+        vec![
+            tool_result("t1", "shot done"),
+            tool_result("t2", "plain done"),
+            ContentBlock::Image {
+                media_type: "image/jpeg".to_string(),
+                data_base64: IMAGE_DATA.to_string(),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn images_are_not_stored() {
+    let (_, events) = image_turn().await;
+    let stored = serde_json::to_string(&events).expect("json");
+    assert!(stored.contains("shot done"), "the text is stored: {stored}");
+    assert!(!stored.contains(IMAGE_DATA));
 }

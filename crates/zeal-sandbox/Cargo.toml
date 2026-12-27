@@ -8,15 +8,23 @@ rust-version.workspace = true
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["process", "rt", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 zeal-protocol.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+uuid.workspace = true
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_JobObjects",
+    "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
 
@@ -25,7 +33,16 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "test-util", "time"] }
+
+# The test binary is also the launcher and the program that it starts.
+[[test]]
+name = "launcher"
+harness = false
+
+[[test]]
+name = "appcontainer"
+harness = false
 
 [lints]
 workspace = true

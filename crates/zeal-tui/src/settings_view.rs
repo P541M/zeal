@@ -12,6 +12,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use std::cell::Cell;
 use std::fmt;
+use std::path::Path;
+use zeal_core::config::{BrowserViewport, ZealConfig};
 use zeal_protocol::{
     ApiKeySource, ClientCommand, DiskUsageReport, ExtensionScope, KeptWorktree, LlmProviderKind,
     NamedCount, ProfileStats, ProviderKeyStatus, SecretText, SkillInfo, SkillState, UsageRow,
@@ -330,6 +332,8 @@ pub struct SettingsModalState {
     /// Extension lists of an earlier session that are still on their way.
     stale_lists: usize,
     config: Option<Config>,
+    /// The last thing the daemon said about new versions.
+    update_result: Option<String>,
     editor: Option<Editor>,
     key_entry: Option<KeyEntry>,
     confirm: Option<Confirm>,
@@ -360,6 +364,23 @@ impl SettingsModalState {
         self.key_entry = None;
         self.confirm = None;
         self.message = None;
+    }
+
+    /// `true` while the modal is reading typed text (an API key or an open editor).
+    pub(crate) fn takes_text(&self) -> bool {
+        self.key_entry.is_some() || self.editor.is_some()
+    }
+
+    /// Whether the open tab uses the letter of `key` itself.
+    pub(crate) fn uses_key(&self, key: KeyEvent) -> bool {
+        self.tab == SettingsTab::Config
+            && is_text(key.modifiers)
+            && matches!(key.code, KeyCode::Char('g' | 'G'))
+    }
+
+    /// Goes to the first or the last row of the open tab.
+    pub(crate) fn move_to_end(&mut self, last: bool) {
+        self.move_rows(if last { isize::MAX } else { isize::MIN });
     }
 
     /// Drops what belongs to the workspace of the previous session.
@@ -638,6 +659,10 @@ impl SettingsModalState {
         });
     }
 
+    pub(crate) fn set_update_result(&mut self, message: String) {
+        self.update_result = Some(message);
+    }
+
     pub(crate) fn set_storage(&mut self, report: DiskUsageReport) {
         self.storage = Some(report);
     }
@@ -907,6 +932,13 @@ impl SettingsModalState {
                 Style::default().fg(Color::Yellow),
             ));
         }
+        lines.push(match &self.update_result {
+            Some(result) => Line::from(format!("Updates: {}", escape_untrusted(result))),
+            None => Line::from("Updates: no result yet (see [updates] channel in config.toml)"),
+        });
+        if config.problem.is_none() {
+            lines.extend(browser_lines(config.text.expose()));
+        }
         lines.push(heading("config.toml"));
         if let Some(problem) = &config.problem {
             lines.push(Line::styled(
@@ -972,6 +1004,48 @@ const fn provider_label(provider: LlmProviderKind) -> &'static str {
         LlmProviderKind::OpenAi => "OpenAI",
         LlmProviderKind::Gemini => "Gemini",
     }
+}
+
+/// The `[browser]` settings in effect; nothing if the text cannot be read.
+fn browser_lines(raw: &str) -> Vec<Line<'static>> {
+    let Ok(config) = ZealConfig::parse(Path::new("config.toml"), raw) else {
+        return Vec::new();
+    };
+    let browser = config.browser;
+    let shown = |text: &str| escape_untrusted(&redact_secrets(text));
+    let list = |entries: &[String]| {
+        if entries.is_empty() {
+            "(none)".to_string()
+        } else {
+            shown(&entries.join(", "))
+        }
+    };
+    let executable = browser.executable.as_ref().map_or_else(
+        || "automatic".to_string(),
+        |path| shown(&path.to_string_lossy()),
+    );
+    let viewport = match browser.viewport {
+        BrowserViewport::Desktop => "desktop",
+        BrowserViewport::Mobile => "mobile",
+    };
+    let mut lines = vec![heading("Browser")];
+    lines.extend(
+        [
+            format!("enabled: {}  viewport: {viewport}", browser.enabled),
+            format!("executable: {executable}"),
+            format!(
+                "headless: {}  ephemeral_profile: {}  attach_errors: {}",
+                browser.headless, browser.ephemeral_profile, browser.attach_errors
+            ),
+            format!("allowed_origins: {}", list(&browser.allowed_origins)),
+            format!("blocked_origins: {}", list(&browser.blocked_origins)),
+            "enabled and the lists apply at once, the rest at the next browser start.".to_string(),
+            "Page JavaScript asks first, also in Auto-Workspace; only YOLO does not.".to_string(),
+        ]
+        .into_iter()
+        .map(|line| Line::from(format!("  {line}"))),
+    );
+    lines
 }
 
 fn heading(text: &str) -> Line<'static> {
@@ -1378,6 +1452,28 @@ mod tests {
     }
 
     #[test]
+    fn the_config_tab_shows_the_browser_section() {
+        let state =
+            with_config("[browser]\nviewport = \"mobile\"\nblocked_origins = [\"ads.test\"]\n");
+        let screen = draw(&state, 120, 40);
+        for text in [
+            "Browser",
+            "enabled: true",
+            "executable: automatic",
+            "viewport: mobile",
+            "headless: true",
+            "ephemeral_profile: false",
+            "attach_errors: true",
+            "allowed_origins: (none)",
+            "blocked_origins: ads.test",
+            "at the next browser start",
+            "only YOLO",
+        ] {
+            assert!(screen.contains(text), "no {text:?} in\n{screen}");
+        }
+    }
+
+    #[test]
     fn the_range_changes_with_a_key() {
         let mut state = open(SettingsTab::Profile);
         for days in [30, 7, 0, 90] {
@@ -1721,5 +1817,23 @@ mod tests {
         assert!(state.drop_stale_list());
         assert!(!state.drop_stale_list());
         assert!(state.take_skills(&[skill("deploy", SkillState::Active)]));
+    }
+
+    #[test]
+    fn settings_know_when_they_take_text() {
+        let mut state = with_config("a = 1\n");
+        assert!(!state.takes_text());
+
+        // Opening the config editor takes text.
+        type_text(&mut state, "e");
+        assert!(state.takes_text());
+        state.handle_key(press(KeyCode::Esc), CONTEXT);
+        assert!(!state.takes_text());
+
+        // Entering an API key takes text.
+        type_text(&mut state, "a");
+        assert!(state.takes_text());
+        state.handle_key(press(KeyCode::Esc), CONTEXT);
+        assert!(!state.takes_text());
     }
 }

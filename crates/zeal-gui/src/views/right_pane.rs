@@ -14,6 +14,7 @@ use crate::right_pane::{
 use crate::syntax::{SyntaxLang, highlight_code_line};
 use crate::terminal_model::TerminalCell;
 use crate::theme::{ThemeTokens, font_size, radius};
+use crate::views::browser::render_browser_tab;
 use crate::views::{
     PaneResizeSide, TERM_PADDING_PX, ZealGuiApp, caret_bar, composer, text_tooltip,
 };
@@ -59,18 +60,25 @@ const RIGHT_PANE_OPTIONS: &[RightPaneOptionMeta] = &[
         keycap: "3",
     },
     RightPaneOptionMeta {
+        tab: RightPaneTab::Browser,
+        icon: Icon::Globe,
+        launcher_label: "Browser",
+        tab_label: "Browser",
+        keycap: "4",
+    },
+    RightPaneOptionMeta {
         tab: RightPaneTab::SideChat,
         icon: Icon::MessageSquarePlus,
         launcher_label: "Side Question",
         tab_label: "Side Chat",
-        keycap: "4",
+        keycap: "5",
     },
     RightPaneOptionMeta {
         tab: RightPaneTab::Checkpoints,
         icon: Icon::Clock,
         launcher_label: "History",
         tab_label: "History",
-        keycap: "5",
+        keycap: "6",
     },
 ];
 
@@ -338,6 +346,7 @@ pub(crate) fn render_right_pane(
             render_checkpoints_tab(app, tokens, cx).into_any_element()
         }
         Some(RightPaneTab::Terminal) => render_terminal_tab(app, tokens, cx).into_any_element(),
+        Some(RightPaneTab::Browser) => render_browser_tab(app, tokens, cx).into_any_element(),
     };
 
     div()
@@ -991,7 +1000,7 @@ fn render_diffs_tab(
                                 let (mark, color) = if diffs.is_hunk_merged(&hunk_id) {
                                     ("merged", tokens_copy.success)
                                 } else if diffs.is_hunk_accepted(&hunk_id) {
-                                    ("[x]", tokens_copy.accent)
+                                    ("[x]", tokens_copy.accent_text)
                                 } else {
                                     ("[ ]", tokens_copy.text_muted)
                                 };
@@ -1017,7 +1026,7 @@ fn render_diffs_tab(
                                 let color = match severity {
                                     ReviewSeverity::Critical => tokens_copy.danger,
                                     ReviewSeverity::Warning => tokens_copy.warning,
-                                    ReviewSeverity::Info => tokens_copy.accent,
+                                    ReviewSeverity::Info => tokens_copy.accent_text,
                                 };
                                 code_row(tokens_copy.bg_surface_elevated, color, text.clone())
                                     .into_any_element()

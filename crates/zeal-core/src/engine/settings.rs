@@ -1,6 +1,6 @@
 //! Commands for the settings file, API keys, skills, and local storage.
 
-use super::{BackendRegistry, CommandOutcome, CoreEngine, blocking, lsp_idle_stop};
+use super::{BackendRegistry, BrowserService, CommandOutcome, CoreEngine, blocking, lsp_idle_stop};
 use crate::CoreError;
 use crate::config::{LiveConfig, ZealConfig};
 use crate::extensions::{Extensions, load_plugins, plugin_skill_dirs};
@@ -9,6 +9,7 @@ use crate::instructions::{
 };
 use crate::permissions::PermissionBroker;
 use crate::queue::TaskQueueScheduler;
+use crate::sandbox::SandboxNetwork;
 use crate::settings;
 use crate::storage::{clean_up_worktrees, disk_usage};
 use crate::store::EventStore;
@@ -23,8 +24,9 @@ use zeal_agents::{builtin_acp_presets, process::resolve_cli};
 use zeal_llm::{SecretStore, SecretString};
 use zeal_protocol::{
     ApiKeySource, BackendAvailability, BackendKind, EventEnvelope, LlmProviderKind,
-    ProviderKeyStatus, SecretText, ServerEvent, SkillState,
+    ProviderKeyStatus, SandboxSupport, SecretText, ServerEvent, SkillState,
 };
+use zeal_sandbox::SandboxRunner;
 use zeal_tools::lsp::LspManager;
 use zeal_tools::sha256_hex;
 
@@ -86,6 +88,8 @@ struct SettingsChange {
     backends: Arc<BackendRegistry>,
     lsp: Option<Arc<LspManager>>,
     extensions: Option<Arc<Extensions>>,
+    browser: Option<Arc<BrowserService>>,
+    sandbox_network: Arc<SandboxNetwork>,
 }
 
 struct SettingsState {
@@ -95,6 +99,7 @@ struct SettingsState {
     available_backends: Vec<BackendAvailability>,
     restart_required: Vec<String>,
     problem: Option<String>,
+    sandbox_support: SandboxSupport,
 }
 
 impl SettingsState {
@@ -109,6 +114,7 @@ impl SettingsState {
                 available_backends: self.available_backends,
                 restart_required: self.restart_required,
                 problem: self.problem,
+                sandbox_support: Some(self.sandbox_support),
             },
         }
     }
@@ -221,7 +227,19 @@ impl SettingsChange {
             .collect();
         let current_cfg = self.live.current();
         let available_backends = probe_available_backends(&current_cfg, &self.source.config_dir);
+        // Finding out whether there are containers runs one. Callers are on a blocking thread.
+        let capabilities = if current_cfg.sandbox.app_container {
+            SandboxRunner::capabilities()
+        } else {
+            SandboxRunner::capabilities_without_container()
+        };
         SettingsState {
+            sandbox_support: SandboxSupport {
+                network_block: capabilities.network_block,
+                network_allowlist: capabilities.network_allowlist,
+                syscall_filter: capabilities.syscall_filter,
+                app_container: capabilities.app_container,
+            },
             raw_toml: SecretText::new(raw),
             sha256,
             provider_keys,
@@ -252,6 +270,10 @@ impl SettingsChange {
         let catalog = load_plugins(&config, &self.source.config_dir);
         self.backends.set_plugin_skills(plugin_skill_dirs(&catalog));
         self.live.replace(config.clone());
+        self.sandbox_network.settings_changed(&config.sandbox);
+        if let Some(browser) = &self.browser {
+            browser.refresh();
+        }
         if let Some(extensions) = &self.extensions {
             for server in extensions.reload(&config, catalog) {
                 // The user approved tools of a server that is now another one.
@@ -317,6 +339,8 @@ impl CoreEngine {
             backends: Arc::clone(&self.backends),
             lsp: self.lsp.clone(),
             extensions: self.extensions.clone(),
+            browser: self.browser.clone(),
+            sandbox_network: Arc::clone(&self.sandbox_network),
         })
     }
 
@@ -346,6 +370,7 @@ impl CoreEngine {
             available_backends: state.available_backends,
             restart_required: state.restart_required,
             problem: state.problem,
+            sandbox_support: Some(state.sandbox_support),
         }))
     }
 

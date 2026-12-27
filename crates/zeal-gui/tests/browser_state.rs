@@ -1,0 +1,496 @@
+//! Headless tests of the Browser tab: its state, the watching of pages and the input of
+//! the user.
+
+use base64::Engine as _;
+use std::time::{Duration, Instant};
+use zeal_gui::actions::{InputFocus, KeyTarget};
+use zeal_gui::browser_model::{
+    BrowserView, MAX_FRAME_BYTES, complete_url, from_page_point, key_to_input, to_page_point,
+};
+use zeal_gui::right_pane::RightPaneTab;
+use zeal_gui::state::GuiState;
+use zeal_protocol::{
+    BrowserInput, BrowserKey, BrowserLogEntry, BrowserLogKind, BrowserPhase, ClientCommand,
+    EventEnvelope, SecretText, ServerEvent,
+};
+
+fn state() -> GuiState {
+    let mut state = GuiState::new("C:/work".to_string());
+    state.select_session("s1".to_string());
+    state
+}
+
+/// A state whose Browser tab is visible.
+fn browsing() -> GuiState {
+    let mut state = state();
+    state.right_pane_open = true;
+    state.right_pane.open_tab(RightPaneTab::Browser);
+    state
+}
+
+fn status_event(session: &str, phase: BrowserPhase, url: &str, taken_over: bool) -> ServerEvent {
+    ServerEvent::BrowserStatus {
+        session_id: session.to_string(),
+        phase,
+        url: url.into(),
+        title: "A page".into(),
+        taken_over,
+        message: None,
+        click: None,
+    }
+}
+
+fn apply(state: &mut GuiState, session: &str, event: ServerEvent) {
+    state.apply_event(EventEnvelope {
+        session_id: session.to_string(),
+        seq: 0,
+        event,
+    });
+}
+
+fn status(state: &mut GuiState, taken_over: bool) {
+    let event = status_event(
+        "s1",
+        BrowserPhase::Ready,
+        "http://localhost:3000/",
+        taken_over,
+    );
+    apply(state, "s1", event);
+}
+
+/// The smallest bytes that pass for a JPEG of this size.
+fn jpeg(width: u16, height: u16) -> Vec<u8> {
+    let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08];
+    bytes.extend(height.to_be_bytes());
+    bytes.extend(width.to_be_bytes());
+    bytes.extend([0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9]);
+    bytes
+}
+
+fn frame_of(seq: u64, data: &str) -> ServerEvent {
+    ServerEvent::BrowserFrame {
+        session_id: "s1".to_string(),
+        frame_seq: seq,
+        width: 1280,
+        height: 800,
+        data: data.into(),
+    }
+}
+
+fn frame(seq: u64, bytes: &[u8]) -> ServerEvent {
+    frame_of(
+        seq,
+        &base64::engine::general_purpose::STANDARD.encode(bytes),
+    )
+}
+
+fn log(kind: BrowserLogKind, text: &str) -> ServerEvent {
+    ServerEvent::BrowserConsoleEvent {
+        session_id: "s1".to_string(),
+        entry: BrowserLogEntry {
+            seq: 1,
+            kind,
+            level: "error".to_string(),
+            text: text.to_string(),
+            url: "http://localhost/app.js".to_string(),
+            status: None,
+        },
+    }
+}
+
+fn watch(session: &str, on: bool) -> ClientCommand {
+    ClientCommand::WatchBrowser {
+        session_id: session.to_string(),
+        watch: on,
+    }
+}
+
+fn info() -> ClientCommand {
+    ClientCommand::GetBrowserInfo {
+        workspace_root: None,
+    }
+}
+
+#[test]
+fn frames_replace_each_other_and_old_ones_are_ignored() {
+    let mut view = BrowserView::default();
+    assert!(view.apply(&frame(2, &jpeg(1280, 800))));
+    assert!(view.apply(&frame(3, &jpeg(640, 400))));
+    assert!(!view.apply(&frame(3, &jpeg(1280, 800))));
+    assert!(!view.apply(&frame(1, &jpeg(1280, 800))));
+    let shown = view.frame.as_ref().expect("frame");
+    assert_eq!((shown.seq, shown.width, shown.height), (3, 1280, 800));
+    assert_eq!(*shown.jpeg, jpeg(640, 400));
+
+    // A closed page has no picture, and the next page counts its frames from the start.
+    view.apply(&status_event("s1", BrowserPhase::Closed, "", false));
+    assert!(view.frame.is_none());
+    assert!(view.apply(&frame(1, &jpeg(1280, 800))));
+}
+
+#[test]
+fn a_bad_frame_keeps_the_last_picture() {
+    let mut view = BrowserView::default();
+    assert!(view.apply(&frame(1, &jpeg(1280, 800))));
+    let mut huge = jpeg(1280, 800);
+    huge.resize(MAX_FRAME_BYTES, 0);
+    huge.extend([0xFF, 0xD9]);
+    let cut = jpeg(1280, 800)[..8].to_vec();
+    for bad in [
+        frame_of(2, "not base64!"),
+        frame(3, b"PNG, not JPEG"),
+        frame(4, &cut),
+        frame(5, &jpeg(60_000, 60_000)),
+        frame(6, &jpeg(0, 800)),
+        frame(7, &huge),
+        frame(8, &[]),
+    ] {
+        assert!(!view.apply(&bad));
+    }
+    assert_eq!(view.frame.as_ref().map(|shown| shown.seq), Some(1));
+}
+
+#[test]
+fn logs_keep_200_entries() {
+    let mut view = BrowserView::default();
+    for index in 0..250 {
+        view.apply(&log(BrowserLogKind::Console, &format!("line {index}")));
+        view.apply(&log(BrowserLogKind::Request, &format!("GET {index}")));
+    }
+    view.apply(&log(BrowserLogKind::Exception, &"x\u{202E}\n".repeat(2000)));
+    assert_eq!(view.console.len(), 200);
+    assert_eq!(view.requests.len(), 200);
+    assert_eq!(
+        view.console.front().map(|e| e.text.as_str()),
+        Some("line 51")
+    );
+    assert_eq!(
+        view.requests.back().map(|e| e.text.as_str()),
+        Some("GET 249")
+    );
+    let long = &view.console.back().expect("entry").text;
+    assert!(long.chars().count() <= 500);
+    assert!(!long.contains(['\n', '\u{202E}']));
+}
+
+#[test]
+fn texts_of_pages_are_bounded_and_not_printed() {
+    let mut view = BrowserView::default();
+    view.apply(&ServerEvent::BrowserStatus {
+        session_id: "s1".to_string(),
+        phase: BrowserPhase::Ready,
+        url: "http://localhost/secret-path".into(),
+        title: SecretText::new("secret-title\n".repeat(100)),
+        taken_over: false,
+        message: Some("secret-message".repeat(100)),
+        click: None,
+    });
+    view.apply(&log(BrowserLogKind::Console, "secret-log"));
+    view.address_type("secret-typed");
+    assert!(view.title.chars().count() <= 200);
+    assert!(!view.title.contains('\n'));
+    assert!(
+        view.message
+            .as_ref()
+            .is_some_and(|m| m.chars().count() <= 500)
+    );
+    let printed = format!("{view:?}");
+    assert!(!printed.contains("secret"), "{printed}");
+}
+
+#[test]
+fn points_are_mapped_inside_the_letterbox() {
+    // A wide page in a square pane: bars above and below.
+    let pane = (100.0, 50.0, 640.0, 640.0);
+    let page = (1280, 800);
+    assert_eq!(to_page_point(pane, page, (100.0, 170.0)), Some((0, 0)));
+    assert_eq!(to_page_point(pane, page, (420.0, 370.0)), Some((640, 400)));
+    assert_eq!(to_page_point(pane, page, (739.9, 569.9)), Some((1279, 799)));
+    for outside in [
+        (99.0, 370.0),
+        (740.0, 370.0),
+        (420.0, 169.0),
+        (420.0, 570.0),
+    ] {
+        assert_eq!(to_page_point(pane, page, outside), None, "{outside:?}");
+    }
+    // A mobile page in a wide pane: bars left and right.
+    let pane = (0.0, 0.0, 1000.0, 422.0);
+    assert_eq!(to_page_point(pane, (390, 844), (402.5, 0.0)), Some((0, 0)));
+    assert_eq!(
+        to_page_point(pane, (390, 844), (500.0, 211.0)),
+        Some((195, 422))
+    );
+    assert_eq!(to_page_point(pane, (390, 844), (300.0, 211.0)), None);
+    assert_eq!(to_page_point(pane, (390, 844), (700.0, 211.0)), None);
+    assert_eq!(to_page_point((0.0, 0.0, 0.0, 0.0), page, (0.0, 0.0)), None);
+    assert_eq!(to_page_point(pane, (0, 0), (500.0, 211.0)), None);
+}
+
+#[test]
+fn a_click_of_the_agent_is_marked_where_the_page_shows_it() {
+    for (pane, page) in [
+        ((100.0, 50.0, 640.0, 640.0), (1280, 800)),
+        ((0.0, 0.0, 1000.0, 422.0), (390, 844)),
+    ] {
+        for point in [(0, 0), (195, 422), (389, 799)] {
+            let at = from_page_point(pane, page, point).expect("on the page");
+            assert_eq!(to_page_point(pane, page, at), Some(point));
+        }
+        for outside in [(-1, 0), (0, -1), (1280, 0), (0, 844)] {
+            assert_eq!(from_page_point(pane, page, outside), None, "{outside:?}");
+        }
+    }
+    assert_eq!(
+        from_page_point((0.0, 0.0, 0.0, 0.0), (10, 10), (1, 1)),
+        None
+    );
+    assert_eq!(from_page_point((0.0, 0.0, 9.0, 9.0), (0, 0), (0, 0)), None);
+
+    let mut view = BrowserView::default();
+    let mut event = status_event("s1", BrowserPhase::Ready, "http://localhost/", false);
+    if let ServerEvent::BrowserStatus { click, .. } = &mut event {
+        *click = Some((3, 4));
+    }
+    view.apply(&event);
+    assert_eq!(view.click, Some((3, 4)));
+    view.apply(&status_event(
+        "s1",
+        BrowserPhase::Loading,
+        "http://localhost/",
+        false,
+    ));
+    assert_eq!(view.click, None);
+}
+
+#[test]
+fn keys_become_input() {
+    let text = |value: &str| Some(BrowserInput::Text { text: value.into() });
+    let named = |key, shift| Some(BrowserInput::Key { key, shift });
+    assert_eq!(key_to_input("a", Some("a"), false, false), text("a"));
+    assert_eq!(key_to_input("a", Some("A"), false, true), text("A"));
+    assert_eq!(key_to_input("space", Some(" "), false, false), text(" "));
+    assert_eq!(
+        key_to_input("enter", None, false, false),
+        named(BrowserKey::Enter, false)
+    );
+    assert_eq!(
+        key_to_input("tab", None, false, true),
+        named(BrowserKey::Tab, true)
+    );
+    assert_eq!(
+        key_to_input("pagedown", None, false, false),
+        named(BrowserKey::PageDown, false)
+    );
+    assert_eq!(
+        key_to_input("a", None, true, false),
+        named(BrowserKey::SelectAll, false)
+    );
+    // Paste is handled with the clipboard, and other shortcuts do nothing.
+    assert_eq!(key_to_input("v", Some("v"), true, false), None);
+    assert_eq!(key_to_input("k", None, true, false), None);
+    assert_eq!(key_to_input("shift", None, false, true), None);
+    assert_eq!(key_to_input("f5", None, false, false), None);
+}
+
+#[test]
+fn watching_starts_and_stops_with_the_visible_tab() {
+    let mut state = state();
+    assert!(state.sync_browser_watch().is_empty());
+    state.right_pane_open = true;
+    state.right_pane.open_tab(RightPaneTab::Browser);
+    assert_eq!(state.sync_browser_watch(), vec![watch("s1", true), info()]);
+    assert!(state.sync_browser_watch().is_empty());
+
+    // Another tab, the launcher and a closed pane stop it.
+    state.right_pane.open_tab(RightPaneTab::Files);
+    assert_eq!(state.sync_browser_watch(), vec![watch("s1", false)]);
+    state.right_pane.open_tab(RightPaneTab::Browser);
+    assert_eq!(state.sync_browser_watch(), vec![watch("s1", true), info()]);
+    state.right_pane.show_launcher();
+    assert_eq!(state.sync_browser_watch(), vec![watch("s1", false)]);
+    state.right_pane.open_tab(RightPaneTab::Browser);
+    let _ = state.sync_browser_watch();
+    state.toggle_right_pane();
+    assert_eq!(state.sync_browser_watch(), vec![watch("s1", false)]);
+    state.toggle_right_pane();
+    assert_eq!(state.sync_browser_watch(), vec![watch("s1", true), info()]);
+
+    // Settings cover the tab.
+    state.settings.open = true;
+    assert_eq!(state.sync_browser_watch(), vec![watch("s1", false)]);
+    state.settings.open = false;
+    let _ = state.sync_browser_watch();
+
+    // Another session.
+    state.select_session("s2".to_string());
+    assert_eq!(
+        state.sync_browser_watch(),
+        vec![watch("s1", false), watch("s2", true), info()]
+    );
+
+    // Without a connection nothing is sent, and the page is watched again afterwards.
+    state.disconnect("gone".to_string());
+    assert!(state.sync_browser_watch().is_empty());
+    state.disconnected = None;
+    state.forget_browser();
+    assert_eq!(state.sync_browser_watch(), vec![watch("s2", true), info()]);
+
+    // The window closes.
+    assert_eq!(state.close_browser_watch(), vec![watch("s2", false)]);
+    assert!(state.close_browser_watch().is_empty());
+}
+
+#[test]
+fn browser_events_leave_the_session_alone() {
+    let mut state = browsing();
+    state.last_seq = 7;
+    state.replaying = true;
+    apply(&mut state, "s1", frame(1, &jpeg(1280, 800)));
+    status(&mut state, false);
+    assert_eq!((state.last_seq, state.replaying), (7, true));
+    assert!(state.blocks.is_empty());
+    assert!(state.right_pane.browser.frame.is_some());
+    assert_eq!(state.right_pane.browser.phase, BrowserPhase::Ready);
+
+    // Events of another session are not shown.
+    let other = status_event("s2", BrowserPhase::Ready, "http://localhost/other", true);
+    apply(&mut state, "s2", other);
+    assert_eq!(state.right_pane.browser.url, "http://localhost:3000/");
+    assert!(!state.right_pane.browser.taken_over);
+
+    state.right_pane.browser.address_type("typed");
+    state.select_session("s2".to_string());
+    assert!(state.right_pane.browser.frame.is_none());
+    assert!(state.right_pane.browser.url.is_empty());
+    assert!(state.right_pane.browser.address_text().is_empty());
+}
+
+#[test]
+fn input_is_only_sent_after_takeover() {
+    let mut state = browsing();
+    status(&mut state, false);
+    let now = Instant::now();
+    assert_eq!(
+        state.take_control_command(true),
+        Some(ClientCommand::BrowserTakeover {
+            session_id: "s1".to_string(),
+            take: true,
+        })
+    );
+    // The click alone gives nothing.
+    assert_eq!(state.browser_input(BrowserInput::Reload), None);
+    assert_eq!(
+        state.browser_key("a", Some("a"), false, false, false, now),
+        None
+    );
+    assert_eq!(state.key_target(), KeyTarget::Composer);
+
+    status(&mut state, true);
+    assert_eq!(state.key_target(), KeyTarget::BrowserPage);
+    assert_eq!(
+        state.browser_input(BrowserInput::Reload),
+        Some(ClientCommand::BrowserUserInput {
+            session_id: "s1".to_string(),
+            input: BrowserInput::Reload,
+        })
+    );
+    assert!(
+        state
+            .browser_key("a", Some("a"), false, false, false, now)
+            .is_some()
+    );
+
+    // A hidden page gets nothing.
+    state.right_pane.open_tab(RightPaneTab::Files);
+    assert_eq!(state.browser_input(BrowserInput::Reload), None);
+    assert_eq!(state.key_target(), KeyTarget::Composer);
+    state.right_pane.open_tab(RightPaneTab::Browser);
+
+    status(&mut state, false);
+    assert_eq!(state.browser_input(BrowserInput::Reload), None);
+    assert_eq!(state.input_focus, InputFocus::Composer);
+}
+
+#[test]
+fn escape_twice_gives_control_back() {
+    let mut state = browsing();
+    status(&mut state, true);
+    let start = Instant::now();
+    let escape = Some(ClientCommand::BrowserUserInput {
+        session_id: "s1".to_string(),
+        input: BrowserInput::Key {
+            key: BrowserKey::Escape,
+            shift: false,
+        },
+    });
+    let give_back = Some(ClientCommand::BrowserTakeover {
+        session_id: "s1".to_string(),
+        take: false,
+    });
+    let press = |state: &mut GuiState, key: &str, held, after| {
+        let at = start + Duration::from_millis(after);
+        state.browser_key(key, None, false, false, held, at)
+    };
+    assert_eq!(press(&mut state, "escape", false, 0), escape);
+    // A held key is not a second press.
+    assert_eq!(press(&mut state, "escape", true, 100), escape);
+    assert_eq!(press(&mut state, "escape", false, 200), give_back);
+    // Another key in between, or a long pause, starts again.
+    assert_eq!(press(&mut state, "escape", false, 5000), escape);
+    assert!(press(&mut state, "enter", false, 5100).is_some());
+    assert_eq!(press(&mut state, "escape", false, 5200), escape);
+    assert_eq!(press(&mut state, "escape", false, 9000), escape);
+}
+
+#[test]
+fn the_address_bar_opens_what_was_typed() {
+    let mut state = browsing();
+    status(&mut state, false);
+    state.focus_address();
+    assert_eq!(state.key_target(), KeyTarget::BrowserAddress);
+    assert_eq!(
+        state.right_pane.browser.address_text(),
+        "http://localhost:3000/"
+    );
+    // Nothing typed, nothing opened.
+    assert_eq!(state.navigate_command(), None);
+
+    state.focus_address();
+    state.right_pane.browser.address_type("example.comx");
+    state.right_pane.browser.address_backspace();
+    assert_eq!(
+        state.navigate_command(),
+        Some(ClientCommand::BrowserNavigate {
+            session_id: "s1".to_string(),
+            url: "https://example.com".into(),
+        })
+    );
+    assert_eq!(state.input_focus, InputFocus::Composer);
+    assert_eq!(
+        state.right_pane.browser.address_text(),
+        "http://localhost:3000/"
+    );
+}
+
+#[test]
+fn urls_are_completed() {
+    for (typed, url) in [
+        ("localhost:3000", "http://localhost:3000"),
+        (" 127.0.0.1/a ", "http://127.0.0.1/a"),
+        ("app.localhost?x=1", "http://app.localhost?x=1"),
+        ("[::1]:8080", "http://[::1]:8080"),
+        ("example.com", "https://example.com"),
+        (
+            "localhost.example.com:80",
+            "https://localhost.example.com:80",
+        ),
+        ("127.example.com", "https://127.example.com"),
+        ("http://example.com", "http://example.com"),
+        ("file:///c:/x", "file:///c:/x"),
+        ("about:blank", "about:blank"),
+        ("  ", ""),
+    ] {
+        assert_eq!(complete_url(typed), url, "{typed:?}");
+    }
+}
