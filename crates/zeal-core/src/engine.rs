@@ -33,7 +33,7 @@ use crate::questions::{self, LiveQuestion, LiveQuestions, Question};
 use crate::queue::{EnqueueTaskRequest, NoopNotifier, Notifier, QueueDeps, TaskQueueScheduler};
 use crate::routing::{RateLimitTracker, TRACKED_PROVIDERS};
 use crate::sandbox::{
-    SANDBOX_TEMP_MAX_AGE, build_terminal_sandbox_policy, build_turn_sandbox_policy,
+    SANDBOX_TEMP_MAX_AGE, SandboxNetwork, build_terminal_sandbox_policy, build_turn_sandbox_policy,
     remove_old_sandbox_temp_dirs, sandbox_temp_root,
 };
 use crate::side_chat::promoted_blocks;
@@ -268,6 +268,7 @@ struct EngineShared {
     symbols: Arc<SymbolIndexes>,
     capabilities: Arc<CapabilityRegistry>,
     orchestrator: Arc<Orchestrator>,
+    sandbox_network: Arc<SandboxNetwork>,
     bridge_url: Arc<tokio::sync::OnceCell<String>>,
     browser: Option<Arc<BrowserService>>,
     /// Running turns of external agents by the agent id of their bridge token.
@@ -1177,6 +1178,8 @@ pub struct CoreEngine {
     capabilities: Arc<CapabilityRegistry>,
     orchestrator: Arc<Orchestrator>,
     bridge: Arc<Mutex<Option<InternalMcpBridge>>>,
+    /// The network part of every sandbox policy.
+    sandbox_network: Arc<SandboxNetwork>,
     bridge_url: Arc<tokio::sync::OnceCell<String>>,
     bridge_cancel: CancellationToken,
     queue: Arc<TaskQueueScheduler>,
@@ -1253,6 +1256,7 @@ impl CoreEngine {
         let worktree_uses = Arc::new(WorktreeUses::default());
         let child_pid_hook = Arc::new(std::sync::Mutex::new(None));
         let child_pid_exit_hook = Arc::new(std::sync::Mutex::new(None));
+        let sandbox_network = SandboxNetwork::new(state_dir.clone());
         let orchestrator = Arc::new(
             Orchestrator::new(
                 Arc::clone(&store),
@@ -1265,6 +1269,7 @@ impl CoreEngine {
             )
             .with_live_config(config.clone())
             .with_worktree_uses(Arc::clone(&worktree_uses))
+            .with_sandbox_network(Arc::clone(&sandbox_network))
             .with_broker(Arc::clone(&broker))
             .with_pid_hooks(
                 Arc::clone(&child_pid_hook),
@@ -1287,6 +1292,7 @@ impl CoreEngine {
                 child_pid_hook: Arc::clone(&child_pid_hook),
                 child_pid_exit_hook: Arc::clone(&child_pid_exit_hook),
                 bridge_url: Arc::clone(&bridge_url),
+                sandbox_network: Arc::clone(&sandbox_network),
                 state_dir: state_dir.clone(),
                 config: config.clone(),
                 worktree_uses: Arc::clone(&worktree_uses),
@@ -1321,6 +1327,7 @@ impl CoreEngine {
             capabilities,
             orchestrator,
             bridge: Arc::new(Mutex::new(None)),
+            sandbox_network,
             bridge_url,
             bridge_cancel: CancellationToken::new(),
             queue,
@@ -1426,7 +1433,11 @@ impl CoreEngine {
             self.state_dir.clone(),
         )));
         let temp_root = sandbox_temp_root(&self.state_dir);
+        SandboxNetwork::warm_up(&self.config().sandbox);
         std::thread::spawn(move || {
+            // Container profiles of runs that ended without removing them.
+            #[cfg(windows)]
+            zeal_sandbox::remove_stale_profiles();
             remove_old_sandbox_temp_dirs(&temp_root, SANDBOX_TEMP_MAX_AGE);
         });
         self
@@ -1473,14 +1484,16 @@ impl CoreEngine {
                 broker.revoke_tool_grants(&format!("mcp__{server}__"));
             }),
         };
-        self.extensions = Some(Arc::new(Extensions::new(
+        let extensions = Extensions::new(
             &config,
             Arc::new(load_plugins(&config, &config_dir)),
             &self.state_dir,
             Arc::clone(&secrets),
             hooks,
             limits,
-        )));
+        )
+        .with_sandbox_network(Arc::clone(&self.sandbox_network));
+        self.extensions = Some(Arc::new(extensions));
         self.settings = Some(SettingsSource::new(config_dir.clone(), secrets, config));
         self.config_dir = Some(config_dir);
         self
@@ -3238,7 +3251,11 @@ impl CoreEngine {
 
     /// Builds the sandbox policy for an interactive terminal in `cwd`.
     fn terminal_sandbox_policy(&self, cwd: &Path, session_id: &str) -> SandboxPolicy {
-        build_terminal_sandbox_policy(&self.config().sandbox, cwd, &self.state_dir, session_id)
+        let settings = &self.config().sandbox;
+        let mut policy = build_terminal_sandbox_policy(settings, cwd, &self.state_dir, session_id);
+        // The bridge is for agents, not for the user's shell.
+        self.sandbox_network.apply(settings, None, &mut policy);
+        policy
     }
 
     async fn list_extensions(&self, session_id: String) -> Result<CommandOutcome, CoreError> {
@@ -3469,6 +3486,7 @@ impl CoreEngine {
             symbols: self.backends.symbol_indexes(),
             capabilities: Arc::clone(&self.capabilities),
             orchestrator: Arc::clone(&self.orchestrator),
+            sandbox_network: Arc::clone(&self.sandbox_network),
             bridge_url: Arc::clone(&self.bridge_url),
             browser: self.browser.clone(),
             browser_turns: Arc::clone(&self.browser_turns),
@@ -4138,12 +4156,17 @@ async fn run_single_turn(
         shared.withdraw_if_trust_ended(&trust).await;
     }
 
-    let sandbox_policy = build_turn_sandbox_policy(
+    let mut sandbox_policy = build_turn_sandbox_policy(
         &shared.config.sandbox,
         backend_kind,
         &workspace_root,
         &shared.state_dir,
         sid_task,
+    );
+    let turn_bridge_url = shared.sandbox_network.apply_for_agent(
+        &shared.config.sandbox,
+        shared.bridge_url.get().cloned(),
+        &mut sandbox_policy,
     );
     let enabled_plugins_for_turn: HashSet<String> = shared
         .extensions
@@ -4195,42 +4218,41 @@ async fn run_single_turn(
                 .remove(&self.agent_id);
         }
     }
-    let (bridge_endpoint, _root_bridge_guard) =
-        if is_external && let Some(url) = shared.bridge_url.get().cloned() {
-            let root_agent_id = format!(
-                "root-turn-{sid_task}-{}",
-                &Uuid::new_v4().simple().to_string()[..8]
-            );
-            let mut root_cap = root_capability_for_turn(
-                sid_task,
-                &session_workspace_root,
-                effective_mode_for_turn,
-                enabled_plugins_for_turn,
-            );
-            if has_work_dir_override {
-                root_cap.worktree_path = Some(workspace_root.clone());
-            }
-            root_cap.agent_id = root_agent_id.clone();
-            let token = shared.capabilities.issue(root_cap);
-            shared
-                .browser_turns
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(root_agent_id.clone(), Arc::clone(&scope));
-            (
-                Some(zeal_agents::BridgeEndpointConfig {
-                    url,
-                    bearer_token: token.as_str().to_string(),
-                }),
-                Some(RootBridgeTokenGuard {
-                    registry: Arc::clone(&shared.capabilities),
-                    turns: Arc::clone(&shared.browser_turns),
-                    agent_id: root_agent_id,
-                }),
-            )
-        } else {
-            (None, None)
-        };
+    let (bridge_endpoint, _root_bridge_guard) = if is_external && let Some(url) = turn_bridge_url {
+        let root_agent_id = format!(
+            "root-turn-{sid_task}-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        );
+        let mut root_cap = root_capability_for_turn(
+            sid_task,
+            &session_workspace_root,
+            effective_mode_for_turn,
+            enabled_plugins_for_turn,
+        );
+        if has_work_dir_override {
+            root_cap.worktree_path = Some(workspace_root.clone());
+        }
+        root_cap.agent_id = root_agent_id.clone();
+        let token = shared.capabilities.issue(root_cap);
+        shared
+            .browser_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(root_agent_id.clone(), Arc::clone(&scope));
+        (
+            Some(zeal_agents::BridgeEndpointConfig {
+                url,
+                bearer_token: token.as_str().to_string(),
+            }),
+            Some(RootBridgeTokenGuard {
+                registry: Arc::clone(&shared.capabilities),
+                turns: Arc::clone(&shared.browser_turns),
+                agent_id: root_agent_id,
+            }),
+        )
+    } else {
+        (None, None)
+    };
     let request = BackendTurnRequest {
         session_id: sid_task.to_string(),
         workspace_root,

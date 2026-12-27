@@ -33,7 +33,9 @@ pub use policy::{
     build_env, build_env_os, build_seatbelt_args, build_seatbelt_profile, clean_temp_path,
     validate_policy,
 };
-pub use proxy::{Dialer, NetProxy, ProxyShared, ProxyStream, SystemDialer, serve_connection};
+pub use proxy::{
+    Dialer, NetProxy, ProxyShared, ProxyStream, RefusalObserver, SystemDialer, serve_connection,
+};
 pub use relay::{relay, serve_relay};
 #[cfg(target_os = "linux")]
 pub use seccomp::apply_to_current_thread;
@@ -161,12 +163,31 @@ impl SandboxRunner {
         }
     }
 
+    /// Like [`Self::capabilities`], with `app_container` false. On Windows, finding out
+    /// whether there are containers runs one, so this is for callers that need none.
+    #[must_use]
+    pub fn capabilities_without_container() -> SandboxCapabilities {
+        #[cfg(windows)]
+        {
+            windows::capabilities_without_container()
+        }
+        #[cfg(not(windows))]
+        {
+            Self::capabilities()
+        }
+    }
+
     /// Validates `policy`, failing closed on empty/nonexistent workspace roots
     /// or invalid quotas when `mode != SandboxMode::Off`, and on limits that this
     /// system cannot enforce.
     pub fn validate_policy(policy: &SandboxPolicy) -> Result<(), SandboxError> {
         policy::validate_policy(policy)?;
-        policy::check_enforceable(policy, Self::capabilities())
+        let capabilities = if policy.app_container && policy.mode != SandboxMode::Off {
+            Self::capabilities()
+        } else {
+            Self::capabilities_without_container()
+        };
+        policy::check_enforceable(policy, capabilities)
     }
 
     /// Scrubs `ZEAL_*` env vars and redirects `TEMP`/`TMP`/`TMPDIR` to
@@ -224,6 +245,23 @@ impl SandboxRunner {
         {
             let _ = (policy, program, args);
             None
+        }
+    }
+
+    /// Like [`Self::wrap_command_argv`], for a caller that can report why a command cannot
+    /// be prepared, and then starts nothing.
+    pub fn try_wrap_command_argv(
+        policy: &SandboxPolicy,
+        program: &str,
+        args: &[String],
+    ) -> Result<Option<(String, Vec<String>)>, SandboxError> {
+        #[cfg(windows)]
+        {
+            windows::try_wrap_command_argv(policy, program, args)
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self::wrap_command_argv(policy, program, args))
         }
     }
 

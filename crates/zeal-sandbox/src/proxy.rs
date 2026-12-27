@@ -8,7 +8,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 #[cfg(windows)]
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -97,6 +97,9 @@ impl Dialer for SystemDialer {
     }
 }
 
+/// Told the host and port of each refused request, and nothing else of it.
+pub type RefusalObserver = Box<dyn Fn(&str, u16) + Send + Sync>;
+
 struct PolicyState {
     policy: NetPolicy,
     loopback_open: bool,
@@ -108,6 +111,7 @@ pub struct ProxyShared {
     dialer: Arc<dyn Dialer>,
     semaphore: Arc<Semaphore>,
     refusals: Mutex<VecDeque<String>>,
+    observer: OnceLock<RefusalObserver>,
     /// Changes each time the local gate closes.
     gate_closed: watch::Sender<u64>,
 }
@@ -125,6 +129,7 @@ impl ProxyShared {
             semaphore: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             refusals: Mutex::new(VecDeque::with_capacity(MAX_REFUSALS)),
             gate_closed: watch::Sender::new(0),
+            observer: OnceLock::new(),
         }
     }
 
@@ -134,6 +139,10 @@ impl ProxyShared {
             guard.pop_front();
         }
         guard.push_back(format!("{host}:{port}"));
+        drop(guard);
+        if let Some(observer) = self.observer.get() {
+            observer(host, port);
+        }
     }
 
     /// The rule for `host`, and whether only the open gate allows it. `None` if it is refused.
@@ -228,6 +237,11 @@ impl NetProxy {
         if !open {
             self.shared.gate_closed.send_modify(|count| *count += 1);
         }
+    }
+
+    /// Calls `observer` for every refusal from now on. The first call wins.
+    pub fn on_refusal(&self, observer: impl Fn(&str, u16) + Send + Sync + 'static) {
+        let _ = self.shared.observer.set(Box::new(observer));
     }
 
     /// Returns up to 50 recent refusals as `"host:port"`, newest last.

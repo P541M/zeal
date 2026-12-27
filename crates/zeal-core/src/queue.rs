@@ -16,7 +16,7 @@ use crate::permissions::{
 };
 use crate::questions::{self, LiveQuestions, Question};
 use crate::routing::RateLimitTracker;
-use crate::sandbox::{build_queue_sandbox_policy, gate_sandbox_policy};
+use crate::sandbox::{SandboxNetwork, build_queue_sandbox_policy, gate_sandbox_policy};
 use crate::storage::WorktreeUses;
 use crate::store::{EventStore, TaskRecord, WorktreeRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
@@ -131,6 +131,7 @@ pub(crate) struct QueueDeps {
     pub(crate) child_pid_hook: Arc<std::sync::Mutex<Option<zeal_agents::ChildPidCallback>>>,
     pub(crate) child_pid_exit_hook: Arc<std::sync::Mutex<Option<zeal_agents::ChildPidCallback>>>,
     pub(crate) bridge_url: Arc<tokio::sync::OnceCell<String>>,
+    pub(crate) sandbox_network: Arc<SandboxNetwork>,
     pub(crate) state_dir: PathBuf,
     pub(crate) config: LiveConfig,
     pub(crate) worktree_uses: Arc<WorktreeUses>,
@@ -747,23 +748,23 @@ impl TaskQueueScheduler {
             }
             let _token_guard = TokenGuard(Arc::clone(&self.deps.capabilities), agent_id);
 
-            let sandbox_policy = build_queue_sandbox_policy(
+            let mut sandbox_policy = build_queue_sandbox_policy(
                 &config.sandbox,
                 current_backend,
                 &work_dir,
                 &self.deps.state_dir,
                 &task.id,
             );
+            let bridge_url = self.deps.sandbox_network.apply_for_agent(
+                &config.sandbox,
+                self.deps.bridge_url.get().cloned(),
+                &mut sandbox_policy,
+            );
             let gate_policy = gate_sandbox_policy(&sandbox_policy);
-            let bridge_endpoint =
-                self.deps
-                    .bridge_url
-                    .get()
-                    .cloned()
-                    .map(|url| BridgeEndpointConfig {
-                        url,
-                        bearer_token: token.as_str().to_string(),
-                    });
+            let bridge_endpoint = bridge_url.map(|url| BridgeEndpointConfig {
+                url,
+                bearer_token: token.as_str().to_string(),
+            });
 
             let effective_mode = trust.policy.overlay.clamp(task.autonomy_mode);
             let protected_globs: Vec<String> =

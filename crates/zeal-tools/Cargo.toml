@@ -36,5 +36,10 @@ libc = "0.2"
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "test-util"] }
 
+# The test binary is also the launcher of its containers.
+[[test]]
+name = "shell_container"
+harness = false
+
 [lints]
 workspace = true

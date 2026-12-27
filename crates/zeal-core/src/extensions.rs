@@ -5,7 +5,7 @@ use crate::permissions::{
     BrokerVerdict, MAX_TOOL_NAME_LEN, PermissionBroker, ToolActionKind, ToolPermissionRequest,
     hashed_tool_name, provider_safe_name,
 };
-use crate::sandbox::{build_mcp_sandbox_policy, prepare_mcp_server_dir};
+use crate::sandbox::{SandboxNetwork, build_mcp_sandbox_policy, prepare_mcp_server_dir};
 use crate::trust::WorkspaceTrust;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -68,6 +68,8 @@ pub struct Extensions {
     /// Working directory of global and plugin servers: `npx` in the workspace would run
     /// programs from the repository.
     server_dir: PathBuf,
+    /// Puts the network plan into the policies of `stdio` servers.
+    network: Arc<SandboxNetwork>,
     state_dir: PathBuf,
     turn_wait: Duration,
     /// Problems already reported, by workspace, as server and kind of problem.
@@ -117,9 +119,17 @@ impl Extensions {
             manager: McpManager::new(hooks, value_resolver(secrets), limits),
             server_dir,
             state_dir: state_dir.to_path_buf(),
+            network: SandboxNetwork::new(state_dir.to_path_buf()),
             turn_wait,
             reported: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Shares the proxy of the engine.
+    #[must_use]
+    pub(crate) fn with_sandbox_network(mut self, network: Arc<SandboxNetwork>) -> Self {
+        self.network = network;
+        self
     }
 
     fn configured(&self) -> Arc<Configured> {
@@ -181,13 +191,15 @@ impl Extensions {
             .filter(|(name, _, _)| !trust.policy.mcp.disabled.contains(name))
             .map(|(name, config, origin)| {
                 let sandbox_policy = (!config.command.is_empty()).then(|| {
-                    build_mcp_sandbox_policy(
+                    let mut policy = build_mcp_sandbox_policy(
                         &configured.sandbox,
                         &root,
                         &self.state_dir,
                         &name,
                         origin,
-                    )
+                    );
+                    self.network.apply(&configured.sandbox, None, &mut policy);
+                    policy
                 });
                 ServerSpec {
                     name,
@@ -918,5 +930,18 @@ mod tests {
         assert_eq!(limit(), Some(7));
         extensions.reload(&config(9), catalog());
         assert_eq!(limit(), Some(9));
+
+        // A server gets the list too.
+        let has_proxy = || {
+            let specs = extensions.specs(&trust);
+            let spec = specs.iter().find(|spec| spec.name == "docs");
+            spec.and_then(|spec| spec.sandbox_policy.as_ref())
+                .is_some_and(|policy| policy.proxy.is_some() || !policy.allow_network)
+        };
+        assert!(!has_proxy());
+        let mut listed = config(9);
+        listed.sandbox.network_allowlist = vec!["a.test".to_string()];
+        extensions.reload(&listed, catalog());
+        assert!(has_proxy());
     }
 }

@@ -3,12 +3,15 @@
 use crate::config::SandboxSettings;
 use crate::permissions::canonicalize_with_ancestors;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tracing::warn;
+use tracing::{info, warn};
 use zeal_mcp::Origin;
 use zeal_protocol::{BackendKind, SandboxMode};
-use zeal_sandbox::{SandboxPolicy, SandboxRunner};
+use zeal_sandbox::{NetDefault, NetPolicy, NetProxy, ProxyEndpoint, SandboxPolicy, SandboxRunner};
 
 /// Where common toolchains keep their downloads, below the home directory.
 pub(crate) const TOOLCHAIN_CACHE_PATHS: &[&str] =
@@ -306,7 +309,9 @@ pub(crate) fn build_sandbox_policy_with_mode(
         fixed_roots.push(dir.clone());
         always_writable_roots.push(dir);
     }
-    if mode == SandboxMode::WorkspaceWrite && SandboxRunner::capabilities().fs_write_isolation {
+    if mode == SandboxMode::WorkspaceWrite
+        && SandboxRunner::capabilities_without_container().fs_write_isolation
+    {
         create_missing_caches(&extra_writable_roots[settings.extra_writable_roots.len()..]);
     }
 
@@ -325,11 +330,12 @@ pub(crate) fn build_sandbox_policy_with_mode(
             .max_memory_mb
             .map(|mb| mb.saturating_mul(1024 * 1024)),
         max_processes: settings.max_processes,
+        // Set by `SandboxNetwork`, which every caller passes the policy to.
         proxy: None,
-        syscall_filter: None,
-        app_container: false,
-        app_container_read_roots: Vec::new(),
-        state_dir: None,
+        syscall_filter: settings.syscall_filter,
+        app_container: settings.app_container,
+        app_container_read_roots: settings.app_container_read_roots.clone(),
+        state_dir: Some(state_dir.to_path_buf()),
     }
 }
 
@@ -345,7 +351,7 @@ pub(crate) fn build_turn_sandbox_policy(
     let mode = resolve_mode(
         settings.mode,
         SandboxRole::Turn,
-        SandboxRunner::capabilities().fs_write_isolation,
+        SandboxRunner::capabilities_without_container().fs_write_isolation,
     );
     build_sandbox_policy_with_mode(
         settings,
@@ -384,7 +390,7 @@ pub(crate) fn build_child_sandbox_policy(
     let mode = resolve_mode(
         settings.mode,
         SandboxRole::Child { read_only },
-        SandboxRunner::capabilities().fs_write_isolation,
+        SandboxRunner::capabilities_without_container().fs_write_isolation,
     );
     build_sandbox_policy_with_mode(
         settings,
@@ -408,7 +414,7 @@ pub(crate) fn build_queue_sandbox_policy(
     let mode = resolve_mode(
         settings.mode,
         SandboxRole::Queue,
-        SandboxRunner::capabilities().fs_write_isolation,
+        SandboxRunner::capabilities_without_container().fs_write_isolation,
     );
     build_sandbox_policy_with_mode(settings, mode, Some(backend), work_dir, state_dir, task_id)
 }
@@ -425,7 +431,7 @@ pub(crate) fn build_review_sandbox_policy(
     let mode = resolve_mode(
         settings.mode,
         SandboxRole::Review,
-        SandboxRunner::capabilities().fs_write_isolation,
+        SandboxRunner::capabilities_without_container().fs_write_isolation,
     );
     build_sandbox_policy_with_mode(
         settings,
@@ -495,9 +501,341 @@ pub(crate) fn gate_sandbox_policy(task: &SandboxPolicy) -> SandboxPolicy {
     }
 }
 
+/// Most hosts whose refusals are counted one by one.
+const MAX_COUNTED_HOSTS: usize = 256;
+
+/// Logs refused connections by host and port. A program that retries without end must not
+/// fill the log, so only the first refusal of a host is logged, then every tenfold count.
+#[derive(Default)]
+struct RefusalLog {
+    counts: HashMap<(String, u16), u64>,
+    /// Refusals of hosts beyond the first [`MAX_COUNTED_HOSTS`].
+    further: u64,
+}
+
+impl RefusalLog {
+    fn note(&mut self, host: &str, port: u16) {
+        // The name comes from the sandboxed program.
+        let host: String = host
+            .chars()
+            .filter(char::is_ascii_graphic)
+            .take(253)
+            .collect();
+        let is_full = self.counts.len() >= MAX_COUNTED_HOSTS;
+        let key = (host, port);
+        if is_full && !self.counts.contains_key(&key) {
+            self.further += 1;
+            if is_power_of_ten(self.further) {
+                info!(
+                    count = self.further,
+                    "network policy refused connections to further hosts"
+                );
+            }
+            return;
+        }
+        let host = key.0.clone();
+        let count = self.counts.entry(key).or_insert(0);
+        *count += 1;
+        if is_power_of_ten(*count) {
+            info!(host = %host, port, count = *count, "network policy refused a connection");
+        }
+    }
+}
+
+fn is_power_of_ten(count: u64) -> bool {
+    count
+        .checked_ilog10()
+        .is_some_and(|log| 10u64.pow(log) == count)
+}
+
+/// What the proxy of the sandboxes allows under `settings`.
+fn network_rules(settings: &SandboxSettings, bridge_port: Option<u16>) -> NetPolicy {
+    let mut rules = NetPolicy {
+        default: NetDefault::Deny,
+        allow: Vec::new(),
+        block: Vec::new(),
+        internal_allow: Vec::new(),
+        internal_deny: Vec::new(),
+    };
+    // Processes that still run lose their way out with the network.
+    if !settings.allow_network {
+        return rules;
+    }
+    // A list that cannot be read allows nothing.
+    let Ok(allow) = settings.allowlist() else {
+        return rules;
+    };
+    // No list, no limit: for processes that started while there was one.
+    if settings.network_allowlist.is_empty() {
+        rules.default = NetDefault::Public;
+    }
+    rules.allow = allow;
+    rules.internal_allow = bridge_port.into_iter().collect();
+    rules
+}
+
+struct RunningProxy {
+    proxy: NetProxy,
+    /// The socket or pipe for sandboxes with a loopback of their own.
+    local: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct NetworkState {
+    /// The settings of the latest change. A turn can hold older ones.
+    latest: Option<SandboxSettings>,
+    bridge_port: Option<u16>,
+    running: Option<RunningProxy>,
+}
+
+/// The network part of every sandbox policy of one engine, and the proxy that all their
+/// processes share.
+pub(crate) struct SandboxNetwork {
+    state_dir: PathBuf,
+    state: Mutex<NetworkState>,
+}
+
+impl SandboxNetwork {
+    #[must_use]
+    pub(crate) fn new(state_dir: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            state_dir,
+            state: Mutex::default(),
+        })
+    }
+
+    /// Puts the network plan of `settings` into `policy`. `bridge_port` is the loopback port
+    /// of Zeal that the process of the policy may reach.
+    ///
+    /// With a list, the process gets out through the proxy only. If there is no proxy, it
+    /// does not get out at all.
+    pub(crate) fn apply(
+        &self,
+        settings: &SandboxSettings,
+        bridge_port: Option<u16>,
+        policy: &mut SandboxPolicy,
+    ) {
+        if policy.mode == SandboxMode::Off
+            || !policy.allow_network
+            || settings.network_allowlist.is_empty()
+        {
+            return;
+        }
+        match self.endpoint(settings, bridge_port) {
+            Ok(endpoint) => policy.proxy = Some(endpoint),
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "network_allowlist: there is no proxy, so sandboxed processes get no network"
+                );
+                policy.allow_network = false;
+            }
+        }
+    }
+
+    /// [`Self::apply`] for the process of an agent. Returns the address of the Internal MCP
+    /// Bridge as that process reaches it.
+    pub(crate) fn apply_for_agent(
+        &self,
+        settings: &SandboxSettings,
+        bridge_url: Option<String>,
+        policy: &mut SandboxPolicy,
+    ) -> Option<String> {
+        let port = bridge_url.as_deref().and_then(url_port);
+        self.apply(settings, port, policy);
+        // A Windows container shares loopback ports with the host, so what is passed
+        // through to the host is on IPv6 inside it.
+        let contained = cfg!(windows) && policy.mode != SandboxMode::Off && policy.app_container;
+        bridge_url.map(|url| {
+            if contained {
+                url.replacen("//127.0.0.1:", "//[::1]:", 1)
+            } else {
+                url
+            }
+        })
+    }
+
+    /// Applies a changed list to the connections that are made from now on.
+    pub(crate) fn settings_changed(&self, settings: &SandboxSettings) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.latest = Some(settings.clone());
+        if let Some(running) = &state.running {
+            running
+                .proxy
+                .set_policy(network_rules(settings, state.bridge_port));
+        }
+        drop(state);
+        Self::warm_up(settings);
+    }
+
+    /// Finding out whether there are containers runs one, which takes a while. Done ahead,
+    /// so that no async thread waits for it.
+    pub(crate) fn warm_up(settings: &SandboxSettings) {
+        if cfg!(windows) && settings.app_container {
+            std::thread::spawn(SandboxRunner::capabilities);
+        }
+    }
+
+    /// The way to the proxy, which is started if it does not run yet.
+    fn endpoint(
+        &self,
+        settings: &SandboxSettings,
+        bridge_port: Option<u16>,
+    ) -> io::Result<ProxyEndpoint> {
+        settings.allowlist().map_err(io::Error::other)?;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let new_port = bridge_port.is_some() && state.bridge_port != bridge_port;
+        if new_port {
+            state.bridge_port = bridge_port;
+        }
+        let rules = network_rules(state.latest.as_ref().unwrap_or(settings), state.bridge_port);
+        let running = match state.running.take() {
+            Some(running) => {
+                if new_port {
+                    running.proxy.set_policy(rules);
+                }
+                running
+            }
+            None => self.start_proxy(rules)?,
+        };
+        let endpoint = ProxyEndpoint {
+            port: running.proxy.port(),
+            local: running.local.clone(),
+            passthrough: bridge_port.into_iter().collect(),
+        };
+        state.running = Some(running);
+        Ok(endpoint)
+    }
+
+    fn start_proxy(&self, rules: NetPolicy) -> io::Result<RunningProxy> {
+        let proxy = NetProxy::start(rules)?;
+        let log = Mutex::new(RefusalLog::default());
+        proxy.on_refusal(move |host, port| {
+            log.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .note(host, port);
+        });
+        let local = listen_local(&proxy, &self.state_dir)?;
+        Ok(RunningProxy { proxy, local })
+    }
+}
+
+/// A Windows container reaches the proxy through a named pipe.
+#[cfg(windows)]
+fn listen_local(proxy: &NetProxy, _state_dir: &Path) -> io::Result<Option<PathBuf>> {
+    let name = format!(r"\\.\pipe\zeal-net-{}", uuid::Uuid::new_v4().simple());
+    proxy.listen_pipe(&name)?;
+    Ok(Some(PathBuf::from(name)))
+}
+
+/// A Linux sandbox has no network at all, so it reaches the proxy through a Unix socket,
+/// which only the sandbox is given.
+#[cfg(target_os = "linux")]
+fn listen_local(proxy: &NetProxy, state_dir: &Path) -> io::Result<Option<PathBuf>> {
+    let dir = state_dir.join("sandbox");
+    SandboxRunner::create_private_temp_dir(&dir).map_err(io::Error::other)?;
+    let mut socket = dir.join("net.sock");
+    if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+        // Another engine on this state directory has it.
+        socket = dir.join(format!("net-{}.sock", std::process::id()));
+    }
+    match std::fs::remove_file(&socket) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    proxy.listen_unix(&socket)?;
+    Ok(Some(socket))
+}
+
+/// Seatbelt leaves the loopback port of the proxy open.
+#[cfg(not(any(windows, target_os = "linux")))]
+fn listen_local(_proxy: &NetProxy, _state_dir: &Path) -> io::Result<Option<PathBuf>> {
+    Ok(None)
+}
+
+/// The port of the address of the Internal MCP Bridge.
+fn url_port(url: &str) -> Option<u16> {
+    let (_, rest) = url.rsplit_once(':')?;
+    rest.split('/').next()?.parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn listed_settings(entry: &str) -> SandboxSettings {
+        SandboxSettings {
+            network_allowlist: vec![entry.to_string()],
+            ..SandboxSettings::default()
+        }
+    }
+
+    fn turn_policy(settings: &SandboxSettings) -> SandboxPolicy {
+        build_turn_sandbox_policy(
+            settings,
+            BackendKind::Claude,
+            Path::new("ws"),
+            Path::new("state/zeal"),
+            "s",
+        )
+    }
+
+    #[test]
+    fn a_proxy_that_cannot_start_closes_the_network() {
+        // Without a runtime there is no proxy.
+        for settings in [listed_settings("a.test"), listed_settings("not a host")] {
+            let mut policy = turn_policy(&settings);
+            SandboxNetwork::new(PathBuf::from("state/zeal")).apply(&settings, None, &mut policy);
+            assert_eq!(policy.proxy, None);
+            assert!(!policy.allow_network);
+        }
+    }
+
+    #[test]
+    fn default_settings_leave_a_policy_as_it_was() {
+        let settings = SandboxSettings::default();
+        let built = turn_policy(&settings);
+        let mut applied = built.clone();
+        let network = SandboxNetwork::new(PathBuf::from("state/zeal"));
+        let url = Some("http://127.0.0.1:5000/mcp".to_string());
+        assert_eq!(
+            network.apply_for_agent(&settings, url.clone(), &mut applied),
+            url
+        );
+        assert_eq!(applied, built);
+        assert_eq!(built.proxy, None);
+        assert!(built.allow_network && !built.app_container);
+    }
+
+    #[test]
+    fn rules_allow_nothing_that_the_settings_do_not() {
+        let closed = |settings: &SandboxSettings| {
+            let rules = network_rules(settings, Some(5000));
+            rules.default == NetDefault::Deny
+                && rules.allow.is_empty()
+                && rules.internal_allow.is_empty()
+        };
+        assert!(closed(&listed_settings("not a host")));
+        assert!(closed(&SandboxSettings {
+            allow_network: false,
+            ..listed_settings("a.test")
+        }));
+        let rules = network_rules(&listed_settings("a.test"), Some(5000));
+        assert_eq!(rules.default, NetDefault::Deny);
+        assert_eq!(rules.internal_allow, [5000]);
+    }
+
+    #[test]
+    fn refusals_of_many_hosts_are_counted_within_a_limit() {
+        let mut log = RefusalLog::default();
+        for index in 0..MAX_COUNTED_HOSTS + 5 {
+            log.note(&format!("h{index}.test"), 80);
+        }
+        assert_eq!(log.counts.len(), MAX_COUNTED_HOSTS);
+        assert_eq!(log.further, 5);
+        let ten: Vec<u64> = (0..=1000).filter(|&n| is_power_of_ten(n)).collect();
+        assert_eq!(ten, [1, 10, 100, 1000]);
+    }
 
     fn assert_common_invariants(policy: &SandboxPolicy, backend: BackendKind, state_dir: &Path) {
         let home = dirs::home_dir().expect("home");

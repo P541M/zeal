@@ -83,6 +83,30 @@ impl HostPattern {
         }
     }
 
+    /// Returns `true` if every request that `other` covers as an *allow* entry is covered
+    /// by this one too.
+    #[must_use]
+    pub fn covers(&self, other: &HostPattern) -> bool {
+        let host = match (&self.kind, &other.kind) {
+            (HostKind::Wildcard(suffix), HostKind::Wildcard(inner)) => {
+                inner == suffix || inner.ends_with(&format!(".{suffix}"))
+            }
+            (_, HostKind::Wildcard(_)) => false,
+            (_, HostKind::Domain(domain)) => self.matches_host(domain),
+            (_, HostKind::Ip(ip)) => self.matches_host(&ip.to_string()),
+        };
+        let ports = match other.port {
+            Some(port) => self
+                .port
+                .map_or(self.is_loopback() || port == 80 || port == 443, |own| {
+                    own == port
+                }),
+            // Without a port: 80 and 443, and every port of a loopback host.
+            None => self.port.is_none(),
+        };
+        host && ports
+    }
+
     /// Returns `true` if this pattern is a wildcard (`*.host`).
     #[must_use]
     pub fn is_wildcard(&self) -> bool {

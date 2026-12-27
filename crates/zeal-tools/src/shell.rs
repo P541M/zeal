@@ -101,7 +101,15 @@ pub async fn run_shell_sandboxed(
         })
         .map_err(|err| ToolError::Shell(format!("failed to open PTY: {err}")))?;
 
-    let (cmd, _script_guard) = build_shell_command(&args.command, &cwd, effective_policy)?;
+    // Preparing a container changes file permissions, which can take a while.
+    let (cmd, _script_guard) = if effective_policy.app_container && sandbox_enabled {
+        let (command, cwd, policy) = (args.command.clone(), cwd.clone(), effective_policy.clone());
+        tokio::task::spawn_blocking(move || build_shell_command(&command, &cwd, &policy))
+            .await
+            .map_err(|err| ToolError::Shell(format!("failed to prepare the shell: {err}")))??
+    } else {
+        build_shell_command(&args.command, &cwd, effective_policy)?
+    };
     let mut child = pair
         .slave
         .spawn_command(cmd)
@@ -347,12 +355,28 @@ fn build_shell_command(
         })?;
         drop(file);
 
-        let mut c = CommandBuilder::new("cmd.exe");
-        c.arg("/D");
-        c.arg("/Q");
-        c.arg("/C");
-        c.arg(&script_path);
-        (c, TempScriptGuard(script_path))
+        let guard = TempScriptGuard(script_path.clone());
+        let switches = ["/D", "/Q", "/C"];
+        let mut args: Vec<String> = switches.map(str::to_string).into();
+        // In a container, `cmd.exe` is denied access to a script that it is given by its
+        // path alone, but runs one that it calls.
+        args.push("call".to_string());
+        args.push(script_path.to_string_lossy().into_owned());
+        // The process is attached to its job only after it started. A container has to be
+        // there from the start, so what starts is its launcher.
+        let wrapped = SandboxRunner::try_wrap_command_argv(policy, "cmd.exe", &args)
+            .map_err(|err| ToolError::Shell(err.to_string()))?;
+        let c = if let Some((launcher, argv)) = wrapped {
+            let mut c = CommandBuilder::new(launcher);
+            c.args(argv);
+            c
+        } else {
+            let mut c = CommandBuilder::new("cmd.exe");
+            c.args(switches);
+            c.arg(&script_path);
+            c
+        };
+        (c, guard)
     };
     #[cfg(not(windows))]
     let (mut cmd, guard) = {
