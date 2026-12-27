@@ -4,16 +4,22 @@
 //! (`zeal-agents`) with scrubbed `ZEAL_*` env vars, isolated temp directories,
 //! process-tree kill-on-drop, and platform resource quotas.
 
+pub mod net_policy;
 mod policy;
+pub mod proxy;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
 
+pub use net_policy::{
+    AddressRule, HostPattern, HostVerdict, NetDefault, NetPolicy, PatternError, check_address,
+};
 pub use policy::{
     SandboxCapabilities, SandboxPolicy, build_bwrap_args, build_env, build_env_os,
     build_seatbelt_profile, clean_temp_path, validate_policy,
 };
+pub use proxy::{Dialer, NetProxy, ProxyShared, ProxyStream, SystemDialer, serve_connection};
 #[cfg(windows)]
 pub use windows::{JobObjectGuard, attach_pid_to_sandbox_job, create_restricted_token};
 
