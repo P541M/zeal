@@ -434,6 +434,22 @@ impl NetPolicy {
             NetDefault::Deny => HostVerdict::Deny,
         }
     }
+
+    /// Returns `true` if `ip`, an answer of the lookup for `host`, is a blocked address.
+    ///
+    /// [`Self::check_host`] sees only the text of the request. A blocked address can also be
+    /// written in another form (`1572395042`, `::ffff:93.184.216.34`) or stand behind a name.
+    #[must_use]
+    pub fn blocks_address(&self, host: &str, ip: IpAddr, port: u16) -> bool {
+        if is_local_host(host) && self.internal_allow.contains(&port) {
+            return false;
+        }
+        let ip = unpack_ipv4(ip);
+        self.block.iter().any(|pat| {
+            matches!(pat.kind, HostKind::Ip(blocked) if unpack_ipv4(blocked) == ip)
+                && pat.port.is_none_or(|p| p == port)
+        })
+    }
 }
 
 /// Unpacks IPv4 addresses embedded inside IPv6:

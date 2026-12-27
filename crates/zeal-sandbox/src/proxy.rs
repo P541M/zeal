@@ -144,6 +144,13 @@ impl ProxyShared {
             rule.loopback && !matches!(without_gate, HostVerdict::Allow(r) if r.loopback);
         Some((rule, needs_gate))
     }
+
+    fn blocks_any(&self, host: &str, addrs: &[SocketAddr]) -> bool {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        addrs
+            .iter()
+            .any(|addr| guard.policy.blocks_address(host, addr.ip(), addr.port()))
+    }
 }
 
 /// Running forward proxy that stops all listeners when dropped.
@@ -819,7 +826,9 @@ async fn forward<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
 
-    if !addrs.iter().all(|addr| check_address(addr.ip(), rule)) {
+    if !addrs.iter().all(|addr| check_address(addr.ip(), rule))
+        || shared.blocks_any(&req.host, &addrs)
+    {
         shared.record_refusal(&req.host, req.port);
         let msg = format!(
             "Zeal network policy: {}:{} is not allowed",

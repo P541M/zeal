@@ -788,3 +788,37 @@ async fn odd_targets_and_encodings_get_400() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_blocked_address_is_refused_under_every_name() {
+    let blocked: IpAddr = "93.184.216.34".parse().unwrap();
+    let mapped: IpAddr = "::ffff:93.184.216.34".parse().unwrap();
+    let names = [
+        ("1572395042", blocked),
+        ("0x5db8d822", blocked),
+        ("alias.example.com", blocked),
+        ("mapped.example.com", mapped),
+    ];
+    let answers = names
+        .iter()
+        .map(|(name, ip)| ((*name).to_string(), vec![vec![*ip]]))
+        .collect();
+    let dialer = FakeDialer::new(answers, |_addr| {
+        panic!("dialer.connect must not be called for a blocked address");
+    });
+    let policy = NetPolicy {
+        default: NetDefault::Public,
+        allow: vec![],
+        block: vec![HostPattern::from_str("93.184.216.34").unwrap()],
+        internal_allow: vec![],
+        internal_deny: vec![],
+    };
+    let proxy = NetProxy::start_with(policy, dialer.clone()).unwrap();
+
+    for (name, _) in names {
+        let request = format!("CONNECT {name}:8443 HTTP/1.1\r\nHost: {name}:8443\r\n\r\n");
+        let resp = send_and_read_all(proxy.port(), request.as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{name}: {resp}");
+    }
+    assert!(dialer.connected().is_empty());
+}

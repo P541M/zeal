@@ -291,3 +291,38 @@ fn a_block_entry_without_a_port_blocks_every_port() {
         HostVerdict::Deny
     );
 }
+
+#[test]
+fn blocked_addresses_are_compared_in_one_form() {
+    let policy = NetPolicy {
+        default: NetDefault::Public,
+        allow: vec![],
+        block: ["93.184.216.34", "[2606:4700::1]:443", "127.0.0.1"]
+            .iter()
+            .map(|entry| HostPattern::from_str(entry).unwrap())
+            .collect(),
+        internal_allow: vec![5000],
+        internal_deny: vec![],
+    };
+    let blocked = |host: &str, ip: &str, port| {
+        policy.blocks_address(host, IpAddr::from_str(ip).unwrap(), port)
+    };
+
+    for ip in [
+        "93.184.216.34",
+        "::ffff:93.184.216.34",
+        "64:ff9b::5db8:d822",
+    ] {
+        assert!(blocked("alias.example.com", ip, 8443), "{ip}");
+    }
+    assert!(!blocked("alias.example.com", "93.184.216.35", 443));
+
+    // An entry with a port blocks that port only.
+    assert!(blocked("alias.example.com", "2606:4700::1", 443));
+    assert!(!blocked("alias.example.com", "2606:4700::1", 8443));
+
+    // Zeal's own port stays reachable: `internal_allow` comes before `block`.
+    assert!(!blocked("localhost", "127.0.0.1", 5000));
+    assert!(blocked("localhost", "127.0.0.1", 5001));
+    assert!(blocked("alias.example.com", "127.0.0.1", 5000));
+}

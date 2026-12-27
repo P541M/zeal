@@ -69,7 +69,7 @@
 | Private, CGNAT, ULA | The pattern names the exact host (no wildcard) |
 | Other | The host is allowed |
 
-IPv4 addresses inside IPv6 (`::ffff:`, `64:ff9b::/96`, `2002::/16`) are unpacked first. If any answer is refused, the request is refused; the connection goes to a checked address, never to a second lookup.
+IPv4 addresses inside IPv6 (`::ffff:`, `64:ff9b::/96`, `2002::/16`) are unpacked first. An answer that is an address of the block list is refused too, whatever name or spelling was requested. If any answer is refused, the request is refused; the connection goes to a checked address, never to a second lookup.
 
 ### 4.2 Proxy (`zeal-sandbox::proxy`)
 HTTP/1.1 forward proxy on tokio, without new dependencies: `CONNECT host:port` and absolute-form requests (`GET http://…`). Head at most 16 KiB and 10 s; hop-by-hop headers removed, `Host` replaced by the checked authority, `Connection: close`, one request per connection. Both `Content-Length` and `Transfer-Encoding` in one request → 400. Refused → `403` with the text `Zeal network policy: <host:port> is not allowed`. At most 256 connections. It listens on `127.0.0.1:0`, on a Unix socket (`0600`), or on a named pipe with entries for the user and for the capability `zeal.net`, which every container of Zeal gets. Refusals are kept (last 50, host and port only) and logged at `info`.
