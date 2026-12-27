@@ -4,6 +4,7 @@
 
 use crate::actions::sanitize_single_line;
 use crate::icons::{Icon, lucide_icon};
+use crate::shortcuts::ShortcutAction;
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
@@ -142,6 +143,20 @@ pub(crate) fn render_titlebar(
                                 .tooltip(text_tooltip("Next chat", tokens))
                                 .on_click(cx.listener(|app, _ev, _w, cx| {
                                     app.navigate_forward(cx);
+                                })),
+                        )
+                        .child(
+                            title_icon_btn("titlebar-search", Icon::Search, true, tokens)
+                                .tooltip(text_tooltip(
+                                    format!(
+                                        "Search ({})",
+                                        state.shortcuts.label(ShortcutAction::Palette)
+                                    ),
+                                    tokens,
+                                ))
+                                .on_click(cx.listener(|app, _ev, window, cx| {
+                                    app.focus_handle.focus(window);
+                                    app.toggle_palette(cx);
                                 })),
                         ),
                 )
