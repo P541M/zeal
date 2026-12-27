@@ -329,6 +329,7 @@ pub(crate) fn build_sandbox_policy_with_mode(
         syscall_filter: None,
         app_container: false,
         app_container_read_roots: Vec::new(),
+        state_dir: None,
     }
 }
 

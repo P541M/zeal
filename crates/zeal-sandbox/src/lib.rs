@@ -4,6 +4,7 @@
 //! (`zeal-agents`) with scrubbed `ZEAL_*` env vars, isolated temp directories,
 //! process-tree kill-on-drop, and platform resource quotas.
 
+mod appcontainer;
 mod exec;
 pub mod net_policy;
 mod policy;
@@ -15,9 +16,14 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+pub use appcontainer::{
+    ContainerCheck, ContainerSpec, GrantRight, NET_CAPABILITY, capability_name, check_container,
+    plan_grants,
+};
+#[cfg(windows)]
+pub use appcontainer::{GrantLedger, remove_stale_profiles};
 pub use exec::{
-    ContainerSpec, EXEC_SUBCOMMAND, ExecSpec, exec_argv, launcher, proxy_env, register_launcher,
-    run_exec,
+    EXEC_SUBCOMMAND, ExecSpec, exec_argv, launcher, proxy_env, register_launcher, run_exec,
 };
 pub use net_policy::{
     AddressRule, HostPattern, HostVerdict, NetDefault, NetPolicy, PatternError, check_address,
@@ -65,6 +71,9 @@ pub struct SandboxedChild {
     pub(crate) child: Child,
     #[cfg(windows)]
     pub(crate) job: Option<windows::JobObjectGuard>,
+    /// The profile of the container, deleted after its processes ended.
+    #[cfg(windows)]
+    pub(crate) container: Option<appcontainer::OwnedProfile>,
     #[cfg(unix)]
     pub(crate) pgid: Option<i32>,
 }
@@ -74,6 +83,15 @@ impl SandboxedChild {
     #[must_use]
     pub fn id(&self) -> Option<u32> {
         self.child.id()
+    }
+
+    /// The name of the container that the process runs in.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn container_name(&self) -> Option<&str> {
+        self.container
+            .as_ref()
+            .map(appcontainer::OwnedProfile::name)
     }
 
     /// Returns a mutable reference to the inner [`Child`] (e.g., to take stdio pipes).
@@ -89,6 +107,7 @@ impl SandboxedChild {
                 drop(job);
             }
             let _ = self.child.start_kill();
+            drop(self.container.take());
         }
         #[cfg(unix)]
         {
@@ -184,8 +203,9 @@ impl SandboxRunner {
 
     /// Returns a wrapped `(program, args)` invocation using `sandbox-exec` (macOS)
     /// or `bwrap` (Linux) when `policy.mode != SandboxMode::Off` and the platform
-    /// sandbox binary is available. Returns `None` on Windows or when no Unix
-    /// sandbox wrapper binary is installed.
+    /// sandbox binary is available. Returns `None` when no Unix sandbox wrapper binary is
+    /// installed, and on Windows unless the policy asks for a container. There the command
+    /// is the launcher, or one that only fails if the container cannot be prepared.
     #[must_use]
     pub fn wrap_command_argv(
         policy: &SandboxPolicy,
@@ -196,7 +216,11 @@ impl SandboxRunner {
         {
             unix::wrap_command_argv(policy, program, args)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            windows::wrap_command_argv(policy, program, args)
+        }
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = (policy, program, args);
             None

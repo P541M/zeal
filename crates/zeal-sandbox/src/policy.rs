@@ -78,6 +78,9 @@ pub struct SandboxPolicy {
     pub app_container: bool,
     /// Folders that the container may read.
     pub app_container_read_roots: Vec<PathBuf>,
+    /// The state directory of Zeal, which no container is given. The file permissions that a
+    /// container needs are recorded in it, so there is none without it.
+    pub state_dir: Option<PathBuf>,
 }
 
 impl SandboxPolicy {
@@ -100,6 +103,7 @@ impl SandboxPolicy {
             syscall_filter: None,
             app_container: false,
             app_container_read_roots: Vec::new(),
+            state_dir: None,
         }
     }
 
@@ -122,6 +126,7 @@ impl SandboxPolicy {
             syscall_filter: None,
             app_container: false,
             app_container_read_roots: Vec::new(),
+            state_dir: None,
         }
     }
 
@@ -132,7 +137,6 @@ impl SandboxPolicy {
 
     /// The policy with the real path of everything it names, for the process that is about
     /// to start. Leaves out writable roots that do not exist, on which `bwrap` fails.
-    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn resolved(&self) -> Self {
         let canon =
             |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -159,7 +163,12 @@ impl SandboxPolicy {
             always_writable_roots: writable(&self.always_writable_roots),
             denied_read_paths: self.denied_read_paths.iter().map(|p| canon(p)).collect(),
             proxy: self.proxy.clone().map(|proxy| ProxyEndpoint {
-                local: proxy.local.as_deref().map(canon),
+                // Opening a named pipe to resolve it would connect to it.
+                local: if cfg!(windows) {
+                    proxy.local
+                } else {
+                    proxy.local.as_deref().map(canon)
+                },
                 ..proxy
             }),
             ..self.clone()

@@ -9,9 +9,13 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
+#[cfg(windows)]
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use thiserror::Error;
+#[cfg(windows)]
+use tokio::io::ReadBuf;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
@@ -156,7 +160,7 @@ impl ProxyShared {
 /// Running forward proxy that stops all listeners when dropped.
 pub struct NetProxy {
     port: u16,
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     handle: Handle,
     shared: Arc<ProxyShared>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -237,6 +241,40 @@ impl NetProxy {
         guard.iter().cloned().collect()
     }
 
+    /// Serves the named pipe `name`, which the user and the containers with
+    /// [`NET_CAPABILITY`](crate::NET_CAPABILITY) may open.
+    #[cfg(windows)]
+    pub fn listen_pipe(&self, name: &str) -> io::Result<()> {
+        // The pipe is tied to the runtime of the proxy.
+        let _runtime = self.handle.enter();
+        let (listener, mut server) = crate::appcontainer::listen_pipe(name)?;
+
+        let shared_for_loop = Arc::clone(&self.shared);
+        let handle_for_loop = self.handle.clone();
+        let task = self.handle.spawn(async move {
+            loop {
+                let connected = server.connect().await;
+                // The next instance comes first, so that clients always find one.
+                let next = loop {
+                    match listener.instance(false) {
+                        Ok(next) => break next,
+                        Err(_) => tokio::time::sleep(ACCEPT_RETRY).await,
+                    }
+                };
+                let stream = std::mem::replace(&mut server, next);
+                if connected.is_ok() {
+                    let shared = Arc::clone(&shared_for_loop);
+                    handle_for_loop.spawn(serve_connection(PipeStream(stream), shared));
+                }
+            }
+        });
+        self.tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(task);
+        Ok(())
+    }
+
     /// Binds an additional Unix domain socket listener (`0600`) that feeds into this proxy.
     #[cfg(unix)]
     pub fn listen_unix(&self, path: &std::path::Path) -> io::Result<()> {
@@ -274,6 +312,41 @@ impl Drop for NetProxy {
         for task in tasks.drain(..) {
             task.abort();
         }
+    }
+}
+
+/// A connection over a named pipe, which cannot be closed in one direction. A write of no
+/// bytes stands for that: the reader at the other end gets it as the end of the stream.
+#[cfg(windows)]
+struct PipeStream(tokio::net::windows::named_pipe::NamedPipeServer);
+
+#[cfg(windows)]
+impl AsyncRead for PipeStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+#[cfg(windows)]
+impl AsyncWrite for PipeStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_write(cx, &[]).map_ok(drop)
     }
 }
 

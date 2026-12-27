@@ -196,7 +196,7 @@ pub const NET_CAPABILITY: &str = "zeal.net";
 impl NetProxy { #[cfg(windows)] pub fn listen_pipe(&self, name: &str) -> io::Result<()>; }
 ```
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
   - Pure, every OS: `capability_names_do_not_depend_on_case_or_prefix`; `grants_for_dangerous_roots_are_refused` (drive, user folder, its parent, `%WINDIR%`, state directory, a root above a denied path).
   - Windows, with a real container; each begins with `if !check_container().available` → assert that `capabilities().app_container` is `false` **and** that `app_container = true` is refused, then return:
     - `a_container_writes_only_to_granted_folders` (workspace yes; sibling folder, user folder no);
@@ -206,10 +206,10 @@ impl NetProxy { #[cfg(windows)] pub fn listen_pipe(&self, name: &str) -> io::Res
     - `the_profile_is_deleted_after_the_run`; `the_job_ends_everything_in_the_container`.
   - `the_ledger_is_written_before_the_change` (fails if the file cannot be written); `revoke_removes_only_recorded_entries`: other entries of the folder stay the same, compared as SDDL.
   - `default_windows_policies_are_not_wrapped`: `wrap_command_argv` returns `None` as today.
-- [ ] **Step 2:** `cargo test -p zeal-sandbox --test appcontainer` → does not compile.
-- [ ] **Step 3: Implement** §4.5. Without an AppContainer profile `CreateProcessW` fails with error 2, so create the profile first. The outer launcher passes stdio, waits, returns the code, and deletes the profile also when the start fails. The inner one starts the program with `std::process::Command`, which quotes `.cmd` files safely. If the start fails with access denied, the message names `app_container_read_roots`. Capability `app_container` = Windows, launcher registered, `check_container().available`.
-- [ ] **Step 4:** Checks, and by hand: `zeal sandbox revoke` on an empty ledger prints `No file permissions to remove.`
-- [ ] **Step 5:** `git commit -m "feat(sandbox): add an optional appcontainer on windows"`
+- [x] **Step 2:** `cargo test -p zeal-sandbox --test appcontainer` → does not compile.
+- [x] **Step 3: Implement** §4.5. Without an AppContainer profile `CreateProcessW` fails with error 2, so create the profile first. The outer launcher passes stdio, waits, returns the code, and deletes the profile also when the start fails. The inner one starts the program with `std::process::Command`, which quotes `.cmd` files safely. If the start fails with access denied, the message names `app_container_read_roots`. Capability `app_container` = Windows, launcher registered, `check_container().available`.
+- [x] **Step 4:** Checks, and by hand: `zeal sandbox revoke` on an empty ledger prints `No file permissions to remove.`
+- [x] **Step 5:** `git commit -m "feat(sandbox): add an optional appcontainer on windows"`
 
 ### Task 5: Core wiring
 
