@@ -79,20 +79,23 @@ pub(crate) fn render_settings_overlay(
                 .split_whitespace()
                 .all(|t| "raw config.toml editor configuration".contains(&t.to_lowercase())));
 
+    let any_saving = settings.saving_config
+        || settings.saving_skill
+        || settings.saving_api_key
+        || settings.cleaning_worktrees;
+
     let search_box = div()
         .id("settings-section-search")
         .cursor_text()
         .mx_2p5()
-        .mb_1p5()
+        .mb_2()
         .px_2p5()
         .py_1p5()
         .rounded(px(radius::CONTROL))
-        .border_1()
-        .border_color(ThemeTokens::color(if search_focused {
-            tokens.border_focus
-        } else {
-            tokens.border_hairline
-        }))
+        .when(search_focused, |el| {
+            el.border_1()
+                .border_color(ThemeTokens::color(tokens.border_focus))
+        })
         .bg(ThemeTokens::color(tokens.surface_input_subtle))
         .flex()
         .items_center()
@@ -327,75 +330,96 @@ pub(crate) fn render_settings_overlay(
     }
 
     let rail = div()
-        .w(px(220.0))
+        .w(px(224.0))
         .flex_shrink_0()
         .min_h_0()
-        .pt_2p5()
-        .pb_2p5()
+        .pt_4()
+        .pb_3()
         .bg(ThemeTokens::color(tokens.surface_chrome))
-        .border_r_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
         .flex()
         .flex_col()
+        .child(
+            div()
+                .px_4()
+                .pb_3()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child("Settings"),
+                )
+                .when(any_saving, |row| {
+                    row.child(
+                        div()
+                            .px_2()
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .text_size(px(10.5))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child("Saving…"),
+                    )
+                }),
+        )
         .child(search_box)
         .child(rail_list)
         .child(
-            div()
-                .px_2()
-                .pt_2()
-                .border_t_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
-                .child(
-                    div()
-                        .id("toggle-raw-toml-btn")
-                        .cursor_pointer()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(px(radius::ROW))
-                        .when(settings.raw_editor_open, |el| {
-                            el.bg(ThemeTokens::color(tokens.surface_active_item))
-                        })
-                        .when(!settings.raw_editor_open, |el| {
-                            el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                        })
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_size(px(font_size::BASE))
-                        .font_weight(if settings.raw_editor_open {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(ThemeTokens::color(if settings.raw_editor_open {
+            div().px_2().pt_3().child(
+                div()
+                    .id("toggle-raw-toml-btn")
+                    .cursor_pointer()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(radius::ROW))
+                    .when(settings.raw_editor_open, |el| {
+                        el.bg(ThemeTokens::color(tokens.surface_active_item))
+                    })
+                    .when(!settings.raw_editor_open, |el| {
+                        el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(font_size::BASE))
+                    .font_weight(if settings.raw_editor_open {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(ThemeTokens::color(if settings.raw_editor_open {
+                        tokens.text_primary
+                    } else {
+                        tokens.text_secondary
+                    }))
+                    .child(lucide_icon(
+                        Icon::FileText,
+                        14.0,
+                        if settings.raw_editor_open {
                             tokens.text_primary
                         } else {
-                            tokens.text_secondary
-                        }))
-                        .child(lucide_icon(
-                            Icon::FileText,
-                            14.0,
-                            if settings.raw_editor_open {
-                                tokens.text_primary
-                            } else {
-                                tokens.text_muted
-                            },
-                        ))
-                        .child(if settings.raw_editor_open {
-                            "Back to Controls"
+                            tokens.text_muted
+                        },
+                    ))
+                    .child(if settings.raw_editor_open {
+                        "Back to Controls"
+                    } else {
+                        "Raw config.toml"
+                    })
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        if app.state.settings.raw_editor_open {
+                            app.state.settings.raw_editor_open = false;
+                            app.state.settings.focus = SettingsFocus::None;
                         } else {
-                            "Raw config.toml"
-                        })
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            if app.state.settings.raw_editor_open {
-                                app.state.settings.raw_editor_open = false;
-                                app.state.settings.focus = SettingsFocus::None;
-                            } else {
-                                app.state.settings.open_raw_editor();
-                            }
-                            cx.notify();
-                        })),
-                ),
+                            app.state.settings.open_raw_editor();
+                        }
+                        cx.notify();
+                    })),
+            ),
         );
 
     let body_content = if settings.raw_editor_open {
@@ -439,11 +463,6 @@ pub(crate) fn render_settings_overlay(
         }
     };
 
-    let any_saving = settings.saving_config
-        || settings.saving_skill
-        || settings.saving_api_key
-        || settings.cleaning_worktrees;
-
     let dur = popup_duration(app.state.appearance.reduced_motion);
 
     div()
@@ -453,7 +472,7 @@ pub(crate) fn render_settings_overlay(
         .top_0()
         .left_0()
         .size_full()
-        .bg(ThemeTokens::color(0x00000077))
+        .bg(ThemeTokens::color(tokens.modal_backdrop))
         .flex()
         .items_center()
         .justify_center()
@@ -464,6 +483,7 @@ pub(crate) fn render_settings_overlay(
         .child(
             div()
                 .id("settings-modal")
+                .relative()
                 .w_full()
                 .max_w(px(1060.0))
                 .h_full()
@@ -475,153 +495,105 @@ pub(crate) fn render_settings_overlay(
                 .shadow_lg()
                 .overflow_hidden()
                 .flex()
-                .flex_col()
+                .flex_row()
                 .on_click(cx.listener(|_app, _ev, _w, cx| {
                     cx.stop_propagation();
                 }))
-                // Clean flush top modal header separated by a single 1px hairline
+                .child(rail)
+                // Right content pane: subtle tonal separation, zero harsh divider lines
                 .child(
                     div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .bg(ThemeTokens::color(tokens.surface_canvas))
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_4()
-                        .py_2p5()
-                        .border_b_1()
-                        .border_color(ThemeTokens::color(tokens.border_hairline))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(px(font_size::BASE))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(ThemeTokens::color(tokens.text_primary))
-                                        .child("Settings"),
-                                )
-                                .when(any_saving, |row| {
-                                    row.child(
-                                        div()
-                                            .px_2()
-                                            .py(px(1.0))
-                                            .rounded_full()
-                                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                                            .text_size(px(10.5))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child("Saving…"),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("close-settings-btn")
-                                .cursor_pointer()
-                                .w(px(26.0))
-                                .h(px(26.0))
-                                .rounded(px(radius::CONTROL))
-                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(lucide_icon(Icon::X, 14.0, tokens.text_muted))
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
-                                    app.request_close_settings(cx);
-                                })),
-                        ),
-                )
-                // Restart-required banner
-                .when(!settings.restart_required.is_empty(), |el| {
-                    let keys = sanitize_single_line(&settings.restart_required.join(", "));
-                    el.child(
-                        div()
-                            .mx_3()
-                            .mb_1p5()
-                            .rounded_lg()
-                            .px_3()
-                            .py_1p5()
-                            .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                            .text_xs()
-                            .text_color(ThemeTokens::color(tokens.warning))
-                            .child(format!("Takes effect after restarting Zeal: {keys}")),
-                    )
-                })
-                .when_some(settings.config_problem.as_deref(), |el, problem| {
-                    el.child(
-                        div()
-                            .mx_3()
-                            .mb_1p5()
-                            .rounded_lg()
-                            .px_3()
-                            .py_1p5()
-                            .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                            .text_xs()
-                            .text_color(ThemeTokens::color(tokens.danger))
-                            .child(format!("config.toml: {}", sanitize_single_line(problem))),
-                    )
-                })
-                // Feedback banner
-                .when_some(settings.feedback_message.clone(), |el, msg| {
-                    let is_err = settings.feedback_is_error;
-                    el.child(
-                        div()
-                            .mx_3()
-                            .mb_1p5()
-                            .rounded_lg()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px_3()
-                            .py_1p5()
-                            .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                            .text_xs()
-                            .child(
+                        .flex_col()
+                        // Restart-required banner
+                        .when(!settings.restart_required.is_empty(), |el| {
+                            let keys = sanitize_single_line(&settings.restart_required.join(", "));
+                            el.child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_color(ThemeTokens::color(if is_err {
-                                        tokens.danger
-                                    } else {
-                                        tokens.accent
-                                    }))
-                                    .child(sanitize_single_line(&msg)),
+                                    .mx_6()
+                                    .mt_4()
+                                    .rounded(px(radius::CONTROL))
+                                    .px_3()
+                                    .py_1p5()
+                                    .bg(ThemeTokens::color(tokens.surface_raised))
+                                    .text_xs()
+                                    .text_color(ThemeTokens::color(tokens.warning))
+                                    .child(format!("Takes effect after restarting Zeal: {keys}")),
                             )
-                            .child(
+                        })
+                        .when_some(settings.config_problem.as_deref(), |el, problem| {
+                            el.child(
                                 div()
-                                    .id("dismiss-settings-feedback")
-                                    .cursor_pointer()
-                                    .px_1p5()
+                                    .mx_6()
+                                    .mt_4()
+                                    .rounded(px(radius::CONTROL))
+                                    .px_3()
+                                    .py_1p5()
+                                    .bg(ThemeTokens::color(tokens.surface_raised))
+                                    .text_xs()
+                                    .text_color(ThemeTokens::color(tokens.danger))
+                                    .child(format!(
+                                        "config.toml: {}",
+                                        sanitize_single_line(problem)
+                                    )),
+                            )
+                        })
+                        // Feedback banner
+                        .when_some(settings.feedback_message.clone(), |el, msg| {
+                            let is_err = settings.feedback_is_error;
+                            el.child(
+                                div()
+                                    .mx_6()
+                                    .mt_4()
+                                    .rounded(px(radius::CONTROL))
                                     .flex()
                                     .items_center()
-                                    .child(lucide_icon(Icon::X, 13.0, tokens.text_muted))
-                                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                                        app.state.settings.feedback_message = None;
-                                        app.state.settings.feedback_is_error = false;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                })
-                // Flush two-pane body: nav rail | scrollable content canvas (zero inner wrapper card)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .child(rail)
+                                    .justify_between()
+                                    .px_3()
+                                    .py_1p5()
+                                    .bg(ThemeTokens::color(tokens.surface_raised))
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(ThemeTokens::color(if is_err {
+                                                tokens.danger
+                                            } else {
+                                                tokens.accent_text
+                                            }))
+                                            .child(sanitize_single_line(&msg)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("dismiss-settings-feedback")
+                                            .cursor_pointer()
+                                            .px_1p5()
+                                            .flex()
+                                            .items_center()
+                                            .child(lucide_icon(Icon::X, 13.0, tokens.text_muted))
+                                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                                app.state.settings.feedback_message = None;
+                                                app.state.settings.feedback_is_error = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                        })
                         .child(
                             div()
                                 .id("settings-content-scroll")
                                 .flex_1()
                                 .min_w_0()
                                 .min_h_0()
-                                .bg(ThemeTokens::color(tokens.surface_canvas))
                                 .overflow_y_scroll()
-                                .px(px(32.0))
-                                .py(px(28.0))
+                                .px(px(36.0))
+                                .py(px(32.0))
                                 .child(
                                     div()
                                         .w_full()
@@ -629,6 +601,26 @@ pub(crate) fn render_settings_overlay(
                                         .mx_auto()
                                         .child(body_content),
                                 ),
+                        )
+                        // Floating top-right close button
+                        .child(
+                            div()
+                                .id("close-settings-btn")
+                                .cursor_pointer()
+                                .absolute()
+                                .top(px(14.0))
+                                .right(px(16.0))
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .rounded(px(radius::CONTROL))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(lucide_icon(Icon::X, 14.5, tokens.text_muted))
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                    app.request_close_settings(cx);
+                                })),
                         ),
                 )
                 .with_animation(
@@ -676,25 +668,23 @@ fn group_label(title: &str, tokens: &ThemeTokens) -> impl IntoElement {
         .child(title.to_string())
 }
 
-/// Unified Zeron-style rounded settings card holding hairline-separated rows.
+/// Unified tonal rounded settings card holding generously spaced rows (zero ruled dividers).
 fn grouped_card(tokens: &ThemeTokens) -> gpui::Div {
     div()
         .w_full()
+        .p_1p5()
         .rounded(px(radius::CARD))
         .border_1()
-        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .border_color(ThemeTokens::color(tokens.border_hairline))
         .bg(ThemeTokens::color(tokens.surface_raised))
         .overflow_hidden()
         .flex()
         .flex_col()
 }
 
-/// Crisp `1px` horizontal hairline separating rows inside a [`grouped_card`].
-fn row_divider(tokens: &ThemeTokens) -> gpui::Div {
-    div()
-        .w_full()
-        .h(px(1.0))
-        .bg(ThemeTokens::color(tokens.border_hairline))
+/// Subtle vertical breathing space between rows inside a [`grouped_card`] (no ruled lines).
+fn row_divider(_tokens: &ThemeTokens) -> gpui::Div {
+    div().w_full().h(px(2.0))
 }
 
 /// Standard horizontal setting row inside a [`grouped_card`]: title + optional
@@ -728,8 +718,10 @@ fn setting_row(
     }
     div()
         .w_full()
-        .px_4()
-        .py_3()
+        .px(px(14.0))
+        .py(px(12.0))
+        .rounded(px(radius::ROW))
+        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
         .flex()
         .flex_row()
         .items_center()
@@ -745,7 +737,7 @@ fn setting_card(tokens: &ThemeTokens) -> gpui::Div {
         .p_4()
         .rounded(px(radius::CARD))
         .border_1()
-        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .border_color(ThemeTokens::color(tokens.border_hairline))
         .bg(ThemeTokens::color(tokens.surface_raised))
         .flex()
         .flex_col()
@@ -1099,7 +1091,7 @@ fn render_appearance_section(
             div()
                 .id(("app-accent", idx))
                 .cursor_pointer()
-                .size(px(24.0))
+                .size(px(26.0))
                 .rounded_full()
                 .when(active, |el| {
                     el.border_2()
@@ -1152,65 +1144,108 @@ fn render_appearance_section(
                     tokens,
                 ))
                 .child(row_divider(tokens))
-                .child(setting_row(
-                    "Accent color",
-                    Some("Used for active switches, cursors, and semantic badges."),
+                .child(
                     div()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(12.0))
+                        .rounded(px(radius::ROW))
                         .flex()
-                        .items_center()
-                        .gap_2p5()
-                        .child(accent_row)
+                        .flex_col()
+                        .gap_3()
                         .child(
                             div()
-                                .id("accent-hex-input")
-                                .cursor_text()
-                                .w(px(88.0))
-                                .px_2()
-                                .py_1()
-                                .rounded(px(radius::CONTROL))
-                                .border_1()
-                                .border_color(ThemeTokens::color(if !accent_valid {
-                                    tokens.danger
-                                } else if accent_focused {
-                                    tokens.border_focus
-                                } else {
-                                    tokens.border_hairline
-                                }))
-                                .bg(ThemeTokens::color(tokens.surface_input_subtle))
                                 .flex()
                                 .items_center()
-                                .text_xs()
-                                .font_family(MONO_FONT)
-                                .text_color(ThemeTokens::color(if accent_input.is_empty() {
-                                    tokens.text_muted
-                                } else {
-                                    tokens.text_primary
-                                }))
-                                .when(accent_focused && accent_input.is_empty(), |row| {
-                                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
-                                })
-                                .child(if accent_input.is_empty() {
-                                    "#rrggbb".to_string()
-                                } else {
-                                    sanitize_single_line(accent_input)
-                                })
-                                .when(accent_focused && !accent_input.is_empty(), |row| {
-                                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
-                                })
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
-                                    app.state.settings.focus = SettingsFocus::AccentHex;
-                                    cx.notify();
-                                })),
+                                .justify_between()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(font_size::BASE))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                                .child("Accent color"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(font_size::TRIGGER))
+                                                .text_color(ThemeTokens::color(
+                                                    tokens.text_secondary,
+                                                ))
+                                                .child("Used for active switches, cursors, and badges."),
+                                        ),
+                                )
+                                .child(div().flex_shrink_0().child(accent_row)),
                         )
                         .child(
-                            option_pill(("accent-apply", 0), "Apply", false, tokens).on_click(
-                                cx.listener(|app, _ev, _w, cx| {
-                                    app.apply_accent_input(cx);
-                                }),
-                            ),
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("accent-hex-input")
+                                        .cursor_text()
+                                        .w(px(108.0))
+                                        .h(px(30.0))
+                                        .px_2p5()
+                                        .rounded(px(radius::CONTROL))
+                                        .when(!accent_valid || accent_focused, |el| {
+                                            el.border_1().border_color(ThemeTokens::color(
+                                                if !accent_valid {
+                                                    tokens.danger
+                                                } else {
+                                                    tokens.border_focus
+                                                },
+                                            ))
+                                        })
+                                        .bg(ThemeTokens::color(tokens.surface_canvas))
+                                        .flex()
+                                        .items_center()
+                                        .text_xs()
+                                        .font_family(MONO_FONT)
+                                        .text_color(ThemeTokens::color(
+                                            if accent_input.is_empty() {
+                                                tokens.text_muted
+                                            } else {
+                                                tokens.text_primary
+                                            },
+                                        ))
+                                        .when(accent_focused && accent_input.is_empty(), |row| {
+                                            row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                                        })
+                                        .child(if accent_input.is_empty() {
+                                            "#rrggbb".to_string()
+                                        } else {
+                                            sanitize_single_line(accent_input)
+                                        })
+                                        .when(accent_focused && !accent_input.is_empty(), |row| {
+                                            row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                                        })
+                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            app.state.settings.focus = SettingsFocus::AccentHex;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    option_pill(("accent-apply", 0), "Apply", false, tokens)
+                                        .h(px(30.0))
+                                        .flex()
+                                        .items_center()
+                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            app.apply_accent_input(cx);
+                                        })),
+                                ),
                         ),
-                    tokens,
-                )),
+                ),
         )
         .child(group_label("Typography & layout", tokens))
         .child(
@@ -1479,16 +1514,14 @@ fn render_models_section(
                                 .gap_2p5()
                                 .child(
                                     div()
-                                        .w(px(28.0))
-                                        .h(px(28.0))
-                                        .rounded_lg()
-                                        .border_1()
-                                        .border_color(ThemeTokens::color(tokens.border_hairline))
-                                        .bg(ThemeTokens::color(tokens.bg_canvas))
+                                        .w(px(32.0))
+                                        .h(px(32.0))
+                                        .rounded(px(radius::TILE))
+                                        .bg(ThemeTokens::color(tokens.surface_subtle))
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(provider_logo(brand, 14.0, brand_color)),
+                                        .child(provider_logo(brand, 15.0, brand_color)),
                                 )
                                 .child(
                                     div()
@@ -1676,18 +1709,20 @@ fn render_models_section(
                     div()
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap_2()
                         .child(
                             div()
                                 .id("default-model-input")
                                 .cursor_text()
-                                .w(px(210.0))
-                                .px_2p5()
-                                .py_1()
-                                .rounded_lg()
-                                .border_1()
-                                .border_color(ThemeTokens::color(tokens.border_hairline))
-                                .bg(ThemeTokens::color(tokens.bg_canvas))
+                                .w(px(220.0))
+                                .h(px(32.0))
+                                .px_3()
+                                .rounded(px(radius::CONTROL))
+                                .when(model_focused, |el| {
+                                    el.border_1()
+                                        .border_color(ThemeTokens::color(tokens.border_focus))
+                                })
+                                .bg(ThemeTokens::color(tokens.surface_canvas))
                                 .flex()
                                 .items_center()
                                 .text_xs()
@@ -1708,11 +1743,14 @@ fn render_models_section(
                                 })),
                         )
                         .child(
-                            option_pill(("save-default-model", 0), "Save", false, tokens).on_click(
-                                cx.listener(|app, _ev, _w, cx| {
+                            option_pill(("save-default-model", 0), "Save", false, tokens)
+                                .h(px(32.0))
+                                .px_3()
+                                .flex()
+                                .items_center()
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
                                     app.apply_default_model_input(cx);
-                                }),
-                            ),
+                                })),
                         ),
                     tokens,
                 ))
@@ -1796,28 +1834,28 @@ fn render_agents_section(
                 (BackendKind::Echo, _) => "Echo".to_string(),
             };
             let provider_tile = div()
-                .w(px(28.0))
-                .h(px(28.0))
-                .rounded(px(radius::CONTROL))
+                .w(px(32.0))
+                .h(px(32.0))
+                .rounded(px(radius::TILE))
                 .bg(ThemeTokens::color(tokens.surface_subtle))
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(match entry.backend {
                     BackendKind::Claude => {
-                        provider_logo(ProviderBrand::ClaudeCode, 14.0, tokens.text_secondary)
+                        provider_logo(ProviderBrand::ClaudeCode, 15.0, tokens.text_secondary)
                             .into_any_element()
                     }
                     BackendKind::Codex => {
-                        provider_logo(ProviderBrand::Codex, 14.0, tokens.text_secondary)
+                        provider_logo(ProviderBrand::Codex, 15.0, tokens.text_secondary)
                             .into_any_element()
                     }
                     BackendKind::Acp => {
-                        provider_logo(ProviderBrand::Acp, 14.0, tokens.text_secondary)
+                        provider_logo(ProviderBrand::Acp, 15.0, tokens.text_secondary)
                             .into_any_element()
                     }
                     BackendKind::Native | BackendKind::Echo => {
-                        lucide_icon(Icon::Bot, 14.0, tokens.text_secondary).into_any_element()
+                        lucide_icon(Icon::Bot, 15.0, tokens.text_secondary).into_any_element()
                     }
                 });
             let (status_text, status_bg, status_fg) = match &entry.status {
@@ -2547,15 +2585,35 @@ fn render_plugins_section(
             }
             let pid = plugin.id.clone();
             let enabled = plugin.enabled;
-            let mentions = if plugin.mentions.is_empty() {
-                "No mentions".to_string()
+            let mut mention_chips = div().flex().flex_wrap().items_center().gap_1().pt_0p5();
+            if plugin.mentions.is_empty() {
+                mention_chips = mention_chips.child(
+                    div()
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child("No mention triggers"),
+                );
             } else {
-                plugin.mentions.join(", ")
-            };
+                for mention in &plugin.mentions {
+                    mention_chips = mention_chips.child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded(px(radius::KEYCAP))
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .text_size(px(11.0))
+                            .font_family(MONO_FONT)
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(sanitize_single_line(mention)),
+                    );
+                }
+            }
             card = card.child(
                 div()
-                    .px_4()
-                    .py_3()
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .rounded(px(radius::ROW))
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2566,37 +2624,15 @@ fn render_plugins_section(
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap_1()
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(ThemeTokens::color(tokens.text_primary))
-                                            .child(sanitize_single_line(&plugin.name)),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .py(px(0.5))
-                                            .rounded_md()
-                                            .bg(ThemeTokens::color(tokens.bg_canvas))
-                                            .text_size(px(10.5))
-                                            .font_family(MONO_FONT)
-                                            .text_color(ThemeTokens::color(tokens.text_muted))
-                                            .child(sanitize_single_line(&plugin.id)),
-                                    ),
+                                    .text_size(px(font_size::BASE))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ThemeTokens::color(tokens.text_primary))
+                                    .child(sanitize_single_line(&plugin.name)),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child(sanitize_single_line(&mentions)),
-                            )
+                            .child(mention_chips)
                             .when_some(plugin.error.as_deref(), |col, err| {
                                 col.child(
                                     div()
@@ -3135,41 +3171,54 @@ fn render_context_memory_section(
                 .justify_between()
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(font_size::BASE))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.text_primary))
                         .child("Persistent Memory Browser"),
                 )
                 .child(
-                    option_pill(("mem-refresh", 0), "Search / Refresh", false, tokens).on_click(
-                        cx.listener(|app, _ev, _w, cx| {
+                    div()
+                        .id("mem-refresh")
+                        .cursor_pointer()
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded(px(radius::CONTROL))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(lucide_icon(Icon::RotateCcw, 14.0, tokens.text_secondary))
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
                             if let Some(sid) = app.state.active_session_id.clone() {
                                 let cmd = app.state.settings.build_list_memories_command(&sid);
                                 app.send(cmd);
                                 cx.notify();
                             }
-                        }),
-                    ),
+                        })),
                 ),
         )
         .child(
             div()
                 .id("memory-filter-input")
                 .cursor_text()
+                .h(px(34.0))
                 .px_3()
-                .py_1p5()
-                .rounded_xl()
-                .border_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
-                .bg(ThemeTokens::color(tokens.bg_canvas))
+                .rounded(px(radius::CONTROL))
+                .when(mem_focused, |el| {
+                    el.border_1()
+                        .border_color(ThemeTokens::color(tokens.border_focus))
+                })
+                .bg(ThemeTokens::color(tokens.surface_canvas))
                 .flex()
                 .items_center()
+                .gap_2()
                 .text_xs()
                 .text_color(ThemeTokens::color(if settings.memory_filter.is_empty() {
                     tokens.text_muted
                 } else {
                     tokens.text_primary
                 }))
+                .child(lucide_icon(Icon::Search, 13.0, tokens.text_muted))
                 .when(mem_focused && settings.memory_filter.is_empty(), |row| {
                     row.child(caret_bar(app.caret_visible, 13.0, tokens))
                 })
