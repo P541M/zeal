@@ -588,12 +588,31 @@ pub struct FileRow {
     pub text: String,
 }
 
-/// Pure state for the Files viewer tab with line-range `@` mention formatting.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+/// One visible node in the expandable left-side file explorer tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileTreeRow {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub depth: usize,
+    pub expanded: bool,
+    pub loading: bool,
+}
+
+/// Pure state for the Files explorer + code viewer tab with line-range `@` mention formatting.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileViewerState {
     pub current_dir: Option<String>,
     pub requested_dir: Option<Option<String>>,
     pub entries: Vec<WorkspaceFileEntry>,
+    /// Cached directory listings keyed by relative directory path (`None` = workspace root).
+    pub dir_cache: HashMap<Option<String>, Vec<WorkspaceFileEntry>>,
+    /// Relative directory paths currently expanded in the explorer tree.
+    pub expanded_dirs: HashSet<String>,
+    /// Directories with an in-flight `ListWorkspaceFiles` request.
+    pub pending_dirs: HashSet<Option<String>>,
+    /// Whether the left-side file explorer column is visible.
+    pub explorer_open: bool,
     pub open_path: Option<String>,
     pub requested_file: Option<String>,
     pub start_line: usize,
@@ -604,12 +623,37 @@ pub struct FileViewerState {
     rows: CachedRows<FileRow>,
 }
 
+impl Default for FileViewerState {
+    fn default() -> Self {
+        Self {
+            current_dir: None,
+            requested_dir: None,
+            entries: Vec::new(),
+            dir_cache: HashMap::new(),
+            expanded_dirs: HashSet::new(),
+            pending_dirs: HashSet::new(),
+            explorer_open: true,
+            open_path: None,
+            requested_file: None,
+            start_line: 0,
+            total_lines: 0,
+            truncated: false,
+            content: String::new(),
+            selected_lines: None,
+            rows: None,
+        }
+    }
+}
+
 impl FileViewerState {
     /// Clears all directory, open file, and selection state.
     pub fn reset(&mut self) {
         self.current_dir = None;
         self.requested_dir = None;
         self.entries.clear();
+        self.dir_cache.clear();
+        self.expanded_dirs.clear();
+        self.pending_dirs.clear();
         self.open_path = None;
         self.requested_file = None;
         self.start_line = 0;
@@ -689,7 +733,98 @@ impl FileViewerState {
     /// Records the directory currently requested so late responses for earlier
     /// directories are ignored.
     pub fn expect_dir(&mut self, path: Option<String>) {
-        self.requested_dir = Some(path);
+        self.requested_dir = Some(path.clone());
+        self.pending_dirs.insert(path);
+    }
+
+    /// Marks a subdirectory in the tree as having an in-flight listing request
+    /// without changing `current_dir`.
+    pub fn expect_tree_dir(&mut self, path: Option<String>) {
+        self.pending_dirs.insert(path);
+    }
+
+    /// Toggles expansion of `dir_path` in the explorer tree.
+    /// Returns `true` if the directory needs to be fetched from the daemon.
+    pub fn toggle_dir(&mut self, dir_path: &str) -> bool {
+        if self.expanded_dirs.remove(dir_path) {
+            false
+        } else {
+            self.expanded_dirs.insert(dir_path.to_string());
+            let key = Some(dir_path.to_string());
+            if self.dir_cache.contains_key(&key) {
+                false
+            } else {
+                self.pending_dirs.insert(key);
+                true
+            }
+        }
+    }
+
+    /// Collapses all expanded folders in the explorer tree.
+    pub fn collapse_all_dirs(&mut self) {
+        self.expanded_dirs.clear();
+    }
+
+    /// Clears cached directory listings and returns the list of directories
+    /// (current root + expanded subdirectories) to re-fetch.
+    pub fn prepare_refresh(&mut self) -> Vec<Option<String>> {
+        self.dir_cache.clear();
+        let mut dirs = vec![self.current_dir.clone()];
+        self.pending_dirs.insert(self.current_dir.clone());
+        self.requested_dir = Some(self.current_dir.clone());
+        let mut expanded: Vec<String> = self.expanded_dirs.iter().cloned().collect();
+        expanded.sort();
+        for dir in expanded {
+            let key = Some(dir);
+            self.pending_dirs.insert(key.clone());
+            dirs.push(key);
+        }
+        dirs
+    }
+
+    /// Builds the flattened visible tree rows starting from `current_dir`,
+    /// sorting directories before files alphabetically.
+    #[must_use]
+    pub fn flattened_tree(&self) -> Vec<FileTreeRow> {
+        let mut out = Vec::new();
+        self.push_tree_level(&self.current_dir, 0, &mut out);
+        out
+    }
+
+    fn push_tree_level(&self, dir: &Option<String>, depth: usize, out: &mut Vec<FileTreeRow>) {
+        let entries: &[WorkspaceFileEntry] = self
+            .dir_cache
+            .get(dir)
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| {
+                if dir == &self.current_dir {
+                    self.entries.as_slice()
+                } else {
+                    &[]
+                }
+            });
+        for entry in entries {
+            let name = entry
+                .path
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&entry.path)
+                .to_string();
+            let expanded = entry.is_dir && self.expanded_dirs.contains(&entry.path);
+            let loading = expanded && self.pending_dirs.contains(&Some(entry.path.clone()));
+            out.push(FileTreeRow {
+                path: entry.path.clone(),
+                name,
+                is_dir: entry.is_dir,
+                depth,
+                expanded,
+                loading,
+            });
+            if expanded && depth < 12 {
+                self.push_tree_level(&Some(entry.path.clone()), depth + 1, out);
+            }
+        }
     }
 
     /// Records the file currently requested so late responses for earlier files
@@ -700,15 +835,25 @@ impl FileViewerState {
     }
 
     /// Applies a `WorkspaceFileList` response unless it is stale.
-    pub fn apply_file_list(&mut self, path: Option<String>, entries: Vec<WorkspaceFileEntry>) {
-        if let Some(ref expected) = self.requested_dir
-            && expected != &path
-        {
+    pub fn apply_file_list(&mut self, path: Option<String>, mut entries: Vec<WorkspaceFileEntry>) {
+        let is_pending_tree = self.pending_dirs.remove(&path);
+        let matches_requested = self.requested_dir.as_ref() == Some(&path);
+        if !is_pending_tree && self.requested_dir.is_some() && !matches_requested {
             return;
         }
-        self.current_dir = path;
-        self.entries = entries;
-        self.requested_dir = None;
+        entries.sort_by(|a, b| {
+            b.is_dir.cmp(&a.is_dir).then_with(|| {
+                a.path
+                    .to_ascii_lowercase()
+                    .cmp(&b.path.to_ascii_lowercase())
+            })
+        });
+        self.dir_cache.insert(path.clone(), entries.clone());
+        if matches_requested || (self.requested_dir.is_none() && path == self.current_dir) {
+            self.current_dir = path;
+            self.entries = entries;
+            self.requested_dir = None;
+        }
     }
 
     /// Applies a `WorkspaceFileContent` response unless it is stale.
@@ -1867,5 +2012,64 @@ mod tests {
         let removed = right.close_tab_id(t2);
         assert_eq!(removed.map(|e| e.id), Some(t2));
         assert_eq!(right.count_tabs_of_kind(RightPaneTab::Terminal), 1);
+    }
+
+    #[test]
+    fn file_explorer_tree_sorts_dirs_first_and_expands_nested_folders() {
+        let mut files = FileViewerState::default();
+        assert!(files.explorer_open);
+
+        files.expect_dir(None);
+        files.apply_file_list(
+            None,
+            vec![
+                WorkspaceFileEntry {
+                    path: "README.md".to_string(),
+                    is_dir: false,
+                    size_bytes: Some(100),
+                },
+                WorkspaceFileEntry {
+                    path: "src".to_string(),
+                    is_dir: true,
+                    size_bytes: None,
+                },
+                WorkspaceFileEntry {
+                    path: "Cargo.toml".to_string(),
+                    is_dir: false,
+                    size_bytes: Some(200),
+                },
+            ],
+        );
+
+        let root_rows = files.flattened_tree();
+        assert_eq!(
+            root_rows
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["src", "Cargo.toml", "README.md"]
+        );
+
+        // Expanding `src` requests its children once and flattens them at depth 1.
+        assert!(files.toggle_dir("src"));
+        files.apply_file_list(
+            Some("src".to_string()),
+            vec![WorkspaceFileEntry {
+                path: "src/main.rs".to_string(),
+                is_dir: false,
+                size_bytes: Some(50),
+            }],
+        );
+
+        let expanded_rows = files.flattened_tree();
+        assert_eq!(expanded_rows.len(), 4);
+        assert_eq!(expanded_rows[0].name, "src");
+        assert!(expanded_rows[0].expanded);
+        assert_eq!(expanded_rows[1].name, "main.rs");
+        assert_eq!(expanded_rows[1].depth, 1);
+
+        // Collapsing all returns to the 3 root entries.
+        files.collapse_all_dirs();
+        assert_eq!(files.flattened_tree().len(), 3);
     }
 }

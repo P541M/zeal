@@ -7,7 +7,9 @@ use crate::actions::{
 };
 use crate::anim::{ease_out_cubic, popup_duration};
 use crate::icons::{Icon, lucide_icon};
-use crate::right_pane::{DiffRow, FileRow, MAX_LISTED_ENTRIES, RightPaneTab, RightPaneTabEntry};
+use crate::right_pane::{
+    DiffRow, FileRow, FileTreeRow, MAX_LISTED_ENTRIES, RightPaneTab, RightPaneTabEntry,
+};
 use crate::terminal_model::TerminalCell;
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{MONO_FONT, TERM_PADDING_PX, ZealGuiApp, caret_bar, text_tooltip};
@@ -107,7 +109,6 @@ pub(crate) fn render_right_pane(
     let has_tabs = !tab_entries.is_empty();
     let code_cols = |other: f32| ((width - other).max(0.0) / app.code_cell_width) as usize;
     let diff_cols = code_cols(CODE_ROW_PADDING);
-    let file_cols = code_cols(CODE_ROW_PADDING + LINE_NUMBER_WIDTH);
 
     let tab_bar = if has_tabs {
         let terminal_active = visible_tab == Some(RightPaneTab::Terminal);
@@ -327,9 +328,7 @@ pub(crate) fn render_right_pane(
         Some(RightPaneTab::Diffs) => {
             render_diffs_tab(app, diff_cols, tokens, cx).into_any_element()
         }
-        Some(RightPaneTab::Files) => {
-            render_files_tab(app, file_cols, tokens, cx).into_any_element()
-        }
+        Some(RightPaneTab::Files) => render_files_tab(app, width, tokens, cx).into_any_element(),
         Some(RightPaneTab::Checkpoints) => {
             render_checkpoints_tab(app, tokens, cx).into_any_element()
         }
@@ -978,91 +977,361 @@ fn render_diffs_tab(
 
 fn render_files_tab(
     app: &mut ZealGuiApp,
-    cols: usize,
+    pane_width: f32,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let rows = app.state.right_pane.files.rows(cols);
+    let explorer_open = app.state.right_pane.files.explorer_open;
+    let explorer_w = if explorer_open {
+        (pane_width * 0.36)
+            .clamp(156.0, 236.0)
+            .min((pane_width - 140.0).max(124.0))
+    } else {
+        0.0
+    };
+    let viewer_w = (pane_width - explorer_w).max(120.0);
+    let code_cols =
+        ((viewer_w - CODE_ROW_PADDING - LINE_NUMBER_WIDTH).max(0.0) / app.code_cell_width) as usize;
+
+    let rows = app.state.right_pane.files.rows(code_cols.max(20));
     let app = &*app;
     let files = &app.state.right_pane.files;
     let tokens_copy = *tokens;
 
-    let current_dir_label = files
+    let root_label = files
         .current_dir
         .as_deref()
         .map(sanitize_single_line)
-        .unwrap_or_else(|| "/".to_string());
+        .unwrap_or_else(|| {
+            app.state
+                .left_pane
+                .project_display_name(&app.state.workspace_root)
+        });
     let has_parent = files.current_dir.is_some();
+    let has_expanded = !files.expanded_dirs.is_empty();
+    let tree_rows = files.flattened_tree();
+    let tree_count = tree_rows.len();
+    let active_open_path = files.open_path.clone();
+    let more_entries = files.may_miss_entries();
 
-    let entries = files.entries.clone();
-    let entry_count = entries.len();
-
-    let tree_el = if entry_count == 0 {
-        div()
-            .p_2()
-            .text_xs()
-            .text_color(ThemeTokens::color(tokens.text_muted))
-            .child("No files listed")
-            .into_any_element()
-    } else {
-        uniform_list(
-            "files-tree-list",
-            entry_count,
-            cx.processor(move |_app, range: std::ops::Range<usize>, _window, cx| {
-                range
-                    .map(|idx| {
-                        let entry = &entries[idx];
-                        let path = entry.path.clone();
-                        let is_dir = entry.is_dir;
-                        let icon = if is_dir { Icon::Folder } else { Icon::File };
-                        let icon_color = if is_dir {
-                            tokens_copy.text_secondary
-                        } else {
-                            tokens_copy.text_muted
-                        };
-                        let display = sanitize_single_line(&entry.path);
-                        div()
-                            .id(("file-entry", idx))
-                            .cursor_pointer()
-                            .w_full()
-                            .h(px(28.0))
-                            .px_2p5()
-                            .rounded(px(radius::ROW))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .hover(|s| s.bg(ThemeTokens::color(tokens_copy.surface_subtle)))
-                            .text_size(px(font_size::BASE))
-                            .text_color(ThemeTokens::color(tokens_copy.text_primary))
-                            .child(lucide_icon(icon, 14.0, icon_color))
-                            .child(div().min_w_0().truncate().child(display))
-                            .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                if let Some(sid) = app.state.active_session_id.clone() {
-                                    if is_dir {
-                                        app.state.right_pane.files.expect_dir(Some(path.clone()));
-                                        app.send(ClientCommand::ListWorkspaceFiles {
-                                            session_id: sid,
-                                            path: Some(path.clone()),
-                                        });
-                                    } else {
-                                        let command = app.state.right_pane.files.read_page(
-                                            &sid,
-                                            path.clone(),
-                                            1,
-                                        );
-                                        app.send(command);
-                                    }
-                                    cx.notify();
+    let explorer_panel = if explorer_open {
+        let tree_body = if tree_count == 0 {
+            div()
+                .flex_1()
+                .min_h_0()
+                .px_3()
+                .py_4()
+                .text_xs()
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child(if files.pending_dirs.is_empty() {
+                    "No files in folder"
+                } else {
+                    "Loading files…"
+                })
+                .into_any_element()
+        } else {
+            let active_path_for_list = active_open_path.clone();
+            uniform_list(
+                "files-tree-list",
+                tree_count,
+                cx.processor(move |_app, range: std::ops::Range<usize>, _window, cx| {
+                    range
+                        .map(|idx| {
+                            let FileTreeRow {
+                                path,
+                                name,
+                                is_dir,
+                                depth,
+                                expanded,
+                                loading,
+                            } = tree_rows[idx].clone();
+                            let is_active =
+                                !is_dir && active_path_for_list.as_deref() == Some(path.as_str());
+                            let indent_px = 8.0 + (depth as f32) * 14.0;
+                            let icon = if is_dir {
+                                if expanded {
+                                    Icon::FolderOpen
+                                } else {
+                                    Icon::Folder
                                 }
-                            }))
-                            .into_any_element()
-                    })
-                    .collect()
-            }),
+                            } else {
+                                Icon::File
+                            };
+                            let icon_color = if is_active {
+                                tokens_copy.text_primary
+                            } else if is_dir {
+                                tokens_copy.text_secondary
+                            } else {
+                                tokens_copy.text_muted
+                            };
+                            let display = sanitize_single_line(&name);
+                            div()
+                                .id(("file-entry", idx))
+                                .cursor_pointer()
+                                .w_full()
+                                .h(px(26.0))
+                                .pl(px(indent_px))
+                                .pr_2()
+                                .rounded(px(radius::ROW))
+                                .when(is_active, |row| {
+                                    row.bg(ThemeTokens::color(tokens_copy.surface_active_item))
+                                })
+                                .when(!is_active, |row| {
+                                    row.hover(|s| {
+                                        s.bg(ThemeTokens::color(tokens_copy.surface_subtle))
+                                    })
+                                })
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(if is_dir {
+                                    lucide_icon(
+                                        if expanded {
+                                            Icon::ChevronDown
+                                        } else {
+                                            Icon::ChevronRight
+                                        },
+                                        11.0,
+                                        tokens_copy.text_muted,
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    div().w(px(11.0)).flex_shrink_0().into_any_element()
+                                })
+                                .child(lucide_icon(icon, 13.0, icon_color))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(font_size::TRIGGER))
+                                        .font_weight(if is_active {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(ThemeTokens::color(if is_active || is_dir {
+                                            tokens_copy.text_primary
+                                        } else {
+                                            tokens_copy.text_secondary
+                                        }))
+                                        .truncate()
+                                        .child(display),
+                                )
+                                .when(loading, |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(ThemeTokens::color(tokens_copy.text_muted))
+                                            .child("…"),
+                                    )
+                                })
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    if let Some(sid) = app.state.active_session_id.clone() {
+                                        if is_dir {
+                                            let needs_fetch =
+                                                app.state.right_pane.files.toggle_dir(&path);
+                                            if needs_fetch {
+                                                app.send(ClientCommand::ListWorkspaceFiles {
+                                                    session_id: sid,
+                                                    path: Some(path.clone()),
+                                                });
+                                            }
+                                        } else {
+                                            let command = app.state.right_pane.files.read_page(
+                                                &sid,
+                                                path.clone(),
+                                                1,
+                                            );
+                                            app.send(command);
+                                        }
+                                        cx.notify();
+                                    }
+                                }))
+                                .into_any_element()
+                        })
+                        .collect()
+                }),
+            )
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .into_any_element()
+        };
+
+        Some(
+            div()
+                .id("files-explorer-pane")
+                .w(px(explorer_w))
+                .flex_shrink_0()
+                .h_full()
+                .border_r_1()
+                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .bg(ThemeTokens::color(tokens.surface_chrome))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(34.0))
+                        .flex_shrink_0()
+                        .px_2p5()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .when(has_parent, |row| {
+                                    row.child(
+                                        div()
+                                            .id("files-up")
+                                            .cursor_pointer()
+                                            .w(px(20.0))
+                                            .h(px(20.0))
+                                            .rounded(px(radius::TRIGGER))
+                                            .hover(|s| {
+                                                s.bg(ThemeTokens::color(tokens.surface_subtle))
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .tooltip(text_tooltip("Parent folder", tokens))
+                                            .child(lucide_icon(
+                                                Icon::ArrowLeft,
+                                                12.0,
+                                                tokens.text_secondary,
+                                            ))
+                                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                                if let Some(sid) =
+                                                    app.state.active_session_id.clone()
+                                                {
+                                                    let parent = app
+                                                        .state
+                                                        .right_pane
+                                                        .files
+                                                        .current_dir
+                                                        .as_deref()
+                                                        .and_then(|p| p.rsplit_once('/'))
+                                                        .map(|(dir, _)| dir.to_string())
+                                                        .filter(|s| !s.is_empty());
+                                                    app.state
+                                                        .right_pane
+                                                        .files
+                                                        .expect_dir(parent.clone());
+                                                    app.send(ClientCommand::ListWorkspaceFiles {
+                                                        session_id: sid,
+                                                        path: parent,
+                                                    });
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(font_size::SECTION_HEADER))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ThemeTokens::color(tokens.text_muted))
+                                        .truncate()
+                                        .child(root_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_0p5()
+                                .when(has_expanded, |row| {
+                                    row.child(
+                                        div()
+                                            .id("files-collapse-all")
+                                            .cursor_pointer()
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .rounded(px(radius::TRIGGER))
+                                            .hover(|s| {
+                                                s.bg(ThemeTokens::color(tokens.surface_subtle))
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .tooltip(text_tooltip("Collapse all folders", tokens))
+                                            .child(lucide_icon(
+                                                Icon::ChevronsUpDown,
+                                                12.5,
+                                                tokens.text_muted,
+                                            ))
+                                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                                app.state.right_pane.files.collapse_all_dirs();
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("files-refresh")
+                                        .cursor_pointer()
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(radius::TRIGGER))
+                                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .tooltip(text_tooltip("Refresh files", tokens))
+                                        .child(lucide_icon(
+                                            Icon::RotateCcw,
+                                            12.5,
+                                            tokens.text_muted,
+                                        ))
+                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            if let Some(sid) = app.state.active_session_id.clone() {
+                                                let dirs =
+                                                    app.state.right_pane.files.prepare_refresh();
+                                                for dir in dirs {
+                                                    app.send(ClientCommand::ListWorkspaceFiles {
+                                                        session_id: sid.clone(),
+                                                        path: dir,
+                                                    });
+                                                }
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .px_1p5()
+                        .pb_2()
+                        .flex()
+                        .flex_col()
+                        .child(tree_body),
+                )
+                .when(more_entries, |el| {
+                    el.child(
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .text_size(px(10.5))
+                            .text_color(ThemeTokens::color(tokens.warning))
+                            .child(format!(
+                                "First {MAX_LISTED_ENTRIES} entries · Ctrl+K for more"
+                            )),
+                    )
+                }),
         )
-        .h(px(160.0))
-        .w_full()
-        .into_any_element()
+    } else {
+        None
     };
 
     let mention_preview = files.format_line_range_mention();
@@ -1071,22 +1340,194 @@ fn render_files_tab(
     let line_count = rows.len();
     let lines_label = match files.shown_lines() {
         Some((first, last)) => format!(
-            "Lines {first}–{last} of {}{}",
+            "{first}–{last} / {}{}",
             files.total_lines,
-            if files.truncated {
-                " · incomplete, file is too large"
-            } else {
-                ""
-            }
+            if files.truncated { " · truncated" } else { "" }
         ),
-        None => "Empty file".to_string(),
+        None => "Empty".to_string(),
     };
     let previous_page = files.previous_page();
     let next_page = files.next_page();
-    let more_entries = files.may_miss_entries();
 
-    let viewer_el = if let Some(path) = open_path {
-        let content_list = uniform_list(
+    let (crumb_dir, crumb_file) = match open_path.as_deref() {
+        Some(path) => {
+            let norm = path.replace('\\', "/");
+            match norm.rsplit_once('/') {
+                Some((dir, file)) => (Some(sanitize_single_line(dir)), sanitize_single_line(file)),
+                None => (None, sanitize_single_line(&norm)),
+            }
+        }
+        None => (None, String::new()),
+    };
+
+    let viewer_header = div()
+        .h(px(34.0))
+        .flex_shrink_0()
+        .px_2p5()
+        .border_b_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .id("files-toggle-explorer")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded(px(radius::TRIGGER))
+                        .when(explorer_open, |el| {
+                            el.bg(ThemeTokens::color(tokens.surface_subtle))
+                        })
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(text_tooltip(
+                            if explorer_open {
+                                "Hide file explorer"
+                            } else {
+                                "Show file explorer"
+                            },
+                            tokens,
+                        ))
+                        .child(lucide_icon(
+                            Icon::PanelLeft,
+                            13.0,
+                            if explorer_open {
+                                tokens.text_primary
+                            } else {
+                                tokens.text_muted
+                            },
+                        ))
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.state.right_pane.files.explorer_open =
+                                !app.state.right_pane.files.explorer_open;
+                            cx.notify();
+                        })),
+                )
+                .when(open_path.is_some(), |row| {
+                    row.when_some(crumb_dir, |r, dir| {
+                        r.child(
+                            div()
+                                .min_w_0()
+                                .max_w(px(140.0))
+                                .truncate()
+                                .text_size(px(font_size::TRIGGER))
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child(format!("{dir}/")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(font_size::TRIGGER))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.text_primary))
+                            .child(crumb_file),
+                    )
+                })
+                .when(open_path.is_none(), |row| {
+                    row.child(
+                        div()
+                            .text_size(px(font_size::TRIGGER))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child("Code viewer"),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .when_some(mention_preview, |row, mention| {
+                    let m_main = mention.clone();
+                    let m_side = mention;
+                    row.child(
+                        div()
+                            .id("attach-mention-main")
+                            .cursor_pointer()
+                            .tooltip(text_tooltip("Attach selected lines to main chat", tokens))
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(radius::TRIGGER))
+                            .bg(ThemeTokens::color(tokens.accent))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.bg_canvas))
+                            .child("@Main")
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                if !app.state.composer_text.is_empty()
+                                    && !app.state.composer_text.ends_with(' ')
+                                {
+                                    app.state.composer_text.push(' ');
+                                }
+                                app.state.composer_text.push_str(&m_main);
+                                app.state.composer_text.push(' ');
+                                app.state.focus_composer();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("attach-mention-side")
+                            .cursor_pointer()
+                            .tooltip(text_tooltip("Attach selected lines to side chat", tokens))
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(radius::TRIGGER))
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.accent_text))
+                            .child("@Side")
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                if !app.state.side_chat_input.is_empty()
+                                    && !app.state.side_chat_input.ends_with(' ')
+                                {
+                                    app.state.side_chat_input.push(' ');
+                                }
+                                app.state.side_chat_input.push_str(&m_side);
+                                app.state.side_chat_input.push(' ');
+                                app.state.right_pane.open_tab(RightPaneTab::SideChat);
+                                app.state.input_focus = InputFocus::SideChatInput;
+                                cx.notify();
+                            })),
+                    )
+                })
+                .when(open_path.is_some(), |row| {
+                    row.child(
+                        div()
+                            .pl_1()
+                            .text_size(px(font_size::CAPTION))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child(lines_label),
+                    )
+                    .when(
+                        previous_page.is_some() || next_page.is_some(),
+                        |r| {
+                            r.child(page_pill("file-prev", "Prev", previous_page, tokens, cx))
+                                .child(page_pill("file-next", "Next", next_page, tokens, cx))
+                        },
+                    )
+                }),
+        );
+
+    let viewer_body = if open_path.is_some() {
+        uniform_list(
             "file-content-list",
             line_count,
             cx.processor(move |app, range: std::ops::Range<usize>, _window, cx| {
@@ -1106,16 +1547,14 @@ fn render_files_tab(
                             .cursor_pointer()
                             .w_full()
                             .h(px(code_row_height))
-                            .px_2()
+                            .px_2p5()
                             .flex()
                             .items_center()
                             .font_family(MONO_FONT)
                             .text_size(px(mono_px))
-                            .bg(ThemeTokens::color(if is_sel {
-                                tokens_copy.accent_soft
-                            } else {
-                                tokens_copy.bg_code
-                            }))
+                            .when(is_sel, |el| {
+                                el.bg(ThemeTokens::color(tokens_copy.accent_soft))
+                            })
                             .on_click(cx.listener(move |app, ev: &gpui::ClickEvent, _w, cx| {
                                 if ev.modifiers().shift
                                     && let Some((anchor, _)) =
@@ -1131,6 +1570,7 @@ fn render_files_tab(
                                 div()
                                     .flex_none()
                                     .w(px(LINE_NUMBER_WIDTH))
+                                    .pr_2()
                                     .text_xs()
                                     .text_color(ThemeTokens::color(tokens_copy.text_muted))
                                     .child(if continued {
@@ -1156,197 +1596,57 @@ fn render_files_tab(
         )
         .flex_1()
         .min_h_0()
-        .w_full();
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .pt_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(ThemeTokens::color(tokens.text_primary))
-                            .truncate()
-                            .child(sanitize_single_line(&path)),
-                    )
-                    .when_some(mention_preview, |row, mention| {
-                        let m_main = mention.clone();
-                        let m_side = mention;
-                        row.child(
-                            div()
-                                .id("attach-mention-main")
-                                .cursor_pointer()
-                                .tooltip(text_tooltip("Attach selected lines to main chat", tokens))
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(ThemeTokens::color(tokens.accent))
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.bg_canvas))
-                                .child("@Main")
-                                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                    if !app.state.composer_text.is_empty()
-                                        && !app.state.composer_text.ends_with(' ')
-                                    {
-                                        app.state.composer_text.push(' ');
-                                    }
-                                    app.state.composer_text.push_str(&m_main);
-                                    app.state.composer_text.push(' ');
-                                    app.state.focus_composer();
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("attach-mention-side")
-                                .cursor_pointer()
-                                .tooltip(text_tooltip("Attach selected lines to side chat", tokens))
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(ThemeTokens::color(tokens.bg_pill))
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.accent))
-                                .child("@Side")
-                                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                    if !app.state.side_chat_input.is_empty()
-                                        && !app.state.side_chat_input.ends_with(' ')
-                                    {
-                                        app.state.side_chat_input.push(' ');
-                                    }
-                                    app.state.side_chat_input.push_str(&m_side);
-                                    app.state.side_chat_input.push(' ');
-                                    app.state.right_pane.open_tab(RightPaneTab::SideChat);
-                                    app.state.input_focus = InputFocus::SideChatInput;
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child(div().flex_1().min_w_0().truncate().child(lines_label))
-                    .when(previous_page.is_some() || next_page.is_some(), |row| {
-                        row.child(page_pill("file-prev", "Prev", previous_page, tokens, cx))
-                            .child(page_pill("file-next", "Next", next_page, tokens, cx))
-                    }),
-            )
-            .child(content_list)
-            .into_any_element()
+        .w_full()
+        .py_1()
+        .into_any_element()
     } else {
         div()
             .flex_1()
-            .p_3()
-            .text_xs()
-            .text_color(ThemeTokens::color(tokens.text_muted))
-            .child("Select a file to view (click lines, Shift+click for range).")
+            .min_h_0()
+            .px_6()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(lucide_icon(Icon::FileText, 22.0, tokens.text_muted))
+            .child(
+                div()
+                    .text_size(px(font_size::BASE))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child("No file selected"),
+            )
+            .child(
+                div()
+                    .max_w(px(240.0))
+                    .text_size(px(font_size::TRIGGER))
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .text_center()
+                    .child("Pick a file from the explorer on the left. Click or Shift+click lines to @mention."),
+            )
             .into_any_element()
     };
 
     div()
+        .id("files-split-view")
         .flex_1()
         .min_h_0()
+        .w_full()
         .flex()
-        .flex_col()
+        .flex_row()
+        .when_some(explorer_panel, |row, panel| row.child(panel))
         .child(
             div()
+                .id("files-code-viewer-pane")
+                .flex_1()
+                .min_w_0()
+                .h_full()
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap_1()
-                .px_2()
-                .py_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .min_w_0()
-                        .when(has_parent, |row| {
-                            row.child(
-                                action_pill("files-up", "..", true, tokens.text_secondary, tokens)
-                                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                                        if let Some(sid) = app.state.active_session_id.clone() {
-                                            let parent = app
-                                                .state
-                                                .right_pane
-                                                .files
-                                                .current_dir
-                                                .as_deref()
-                                                .and_then(|p| p.rsplit_once('/'))
-                                                .map(|(dir, _)| dir.to_string())
-                                                .filter(|s| !s.is_empty());
-                                            app.state.right_pane.files.expect_dir(parent.clone());
-                                            app.send(ClientCommand::ListWorkspaceFiles {
-                                                session_id: sid,
-                                                path: parent,
-                                            });
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                        })
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .truncate()
-                                .child(current_dir_label),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("files-refresh")
-                        .cursor_pointer()
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .rounded(px(radius::TRIGGER))
-                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .tooltip(text_tooltip("Refresh files", tokens))
-                        .child(lucide_icon(Icon::RotateCcw, 14.0, tokens.text_secondary))
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            app.select_right_tab(RightPaneTab::Files, cx);
-                        })),
-                ),
+                .flex_col()
+                .child(viewer_header)
+                .child(viewer_body),
         )
-        .child(tree_el)
-        .when(more_entries, |el| {
-            el.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(ThemeTokens::color(tokens.warning))
-                    .child(format!(
-                        "Only the first {MAX_LISTED_ENTRIES} entries. Ctrl+K finds the others."
-                    )),
-            )
-        })
-        .child(viewer_el)
 }
 
 /// Button that shows another page of the open file.
