@@ -1857,7 +1857,13 @@ impl GuiState {
             ServerEvent::CheckpointFailed { .. }
             | ServerEvent::ContextTainted { .. }
             | ServerEvent::PinnedContext { .. }
-            | ServerEvent::ContextAttached { .. } => {}
+            | ServerEvent::ContextAttached { .. }
+            | ServerEvent::BrowserStatus { .. }
+            | ServerEvent::BrowserFrame { .. }
+            | ServerEvent::BrowserConsoleEvent { .. }
+            | ServerEvent::BrowserInfo { .. }
+            | ServerEvent::UpdateStatus { .. }
+            | ServerEvent::DaemonStopping { .. } => {}
         }
     }
 

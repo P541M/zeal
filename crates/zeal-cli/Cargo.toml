@@ -12,11 +12,13 @@ path = "src/main.rs"
 
 [dependencies]
 zeal-agents.workspace = true
+zeal-browser.workspace = true
 zeal-core.workspace = true
 zeal-daemon.workspace = true
 zeal-llm.workspace = true
 zeal-protocol.workspace = true
 zeal-sandbox.workspace = true
+zeal-update.workspace = true
 zeal-gui.workspace = true
 zeal-tui.workspace = true
 anyhow.workspace = true
@@ -29,6 +31,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+ratatui.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 uuid.workspace = true

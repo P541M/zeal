@@ -8077,12 +8077,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeal-browser"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "windows-sys 0.59.0",
+ "zeal-process",
+ "zeal-protocol",
+ "zeal-sandbox",
+]
+
+[[package]]
 name = "zeal-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
  "crossterm 0.28.1",
+ "ratatui",
  "serde_json",
  "tempfile",
  "tokio",
@@ -8091,6 +8112,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "zeal-agents",
+ "zeal-browser",
  "zeal-core",
  "zeal-daemon",
  "zeal-gui",
@@ -8098,12 +8120,14 @@ dependencies = [
  "zeal-protocol",
  "zeal-sandbox",
  "zeal-tui",
+ "zeal-update",
 ]
 
 [[package]]
 name = "zeal-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "dirs 6.0.0",
  "futures-util",
  "ignore",
@@ -8125,12 +8149,14 @@ dependencies = [
  "uuid",
  "windows-sys 0.59.0",
  "zeal-agents",
+ "zeal-browser",
  "zeal-llm",
  "zeal-mcp",
  "zeal-plugins",
  "zeal-protocol",
  "zeal-sandbox",
  "zeal-tools",
+ "zeal-update",
  "zeal-workspace",
 ]
 
@@ -8158,6 +8184,7 @@ dependencies = [
 name = "zeal-gui"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "gpui",
  "lucide-static-svg",
  "serde",
@@ -8253,9 +8280,12 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
+ "uuid",
  "windows-sys 0.59.0",
  "zeal-protocol",
 ]
@@ -8301,6 +8331,23 @@ dependencies = [
  "zeal-core",
  "zeal-daemon",
  "zeal-protocol",
+]
+
+[[package]]
+name = "zeal-update"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "reqwest",
+ "ring",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

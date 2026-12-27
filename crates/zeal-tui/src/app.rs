@@ -1203,7 +1203,13 @@ impl TuiApp {
             | ServerEvent::TerminalExited { .. }
             | ServerEvent::SkillSaved { .. }
             | ServerEvent::SkillContent { .. }
-            | ServerEvent::AuditLogReport { .. } => {}
+            | ServerEvent::AuditLogReport { .. }
+            | ServerEvent::BrowserStatus { .. }
+            | ServerEvent::BrowserFrame { .. }
+            | ServerEvent::BrowserConsoleEvent { .. }
+            | ServerEvent::BrowserInfo { .. }
+            | ServerEvent::UpdateStatus { .. }
+            | ServerEvent::DaemonStopping { .. } => {}
         }
     }
 

@@ -3033,6 +3033,18 @@ impl CoreEngine {
                     stats,
                 }))
             }
+
+            ClientCommand::BrowserNavigate { .. }
+            | ClientCommand::BrowserUserInput { .. }
+            | ClientCommand::BrowserTakeover { .. }
+            | ClientCommand::WatchBrowser { .. }
+            | ClientCommand::CloseBrowser { .. }
+            | ClientCommand::ClearBrowserProfile { .. }
+            | ClientCommand::GetBrowserInfo { .. }
+            | ClientCommand::CheckForUpdate
+            | ClientCommand::ShutdownDaemon { .. } => Ok(CommandOutcome::Rejected {
+                reason: "not available yet".to_string(),
+            }),
         }
     }
 
