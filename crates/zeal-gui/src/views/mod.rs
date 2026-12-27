@@ -30,7 +30,7 @@ use crate::models::{ModelSpec, ProviderBrand, ReasoningLevel, clamp_reasoning_fo
 use crate::palette::{PaletteAction, build_palette_items};
 use crate::right_pane::RightPaneTab;
 use crate::settings_model::{SettingsFocus, SettingsSection};
-use crate::shortcuts::ShortcutAction;
+use crate::shortcuts::{Movement, ShortcutAction, scrolled};
 use crate::state::{GuiState, NewProjectField, NewProjectMode, format_prompt_with_attachments};
 use crate::terminal_model::TerminalModifiers;
 use crate::text_cursor::{CursorStep, TextCursor};
@@ -170,6 +170,8 @@ pub struct ZealGuiApp {
     pub(crate) code_cell_width: f32,
     /// Scroll position of the text editor in Settings.
     pub(crate) editor_scroll: ScrollHandle,
+    pub(crate) chat_scroll: ScrollHandle,
+    pub(crate) settings_scroll: ScrollHandle,
     last_applied_surface: SurfaceStyle,
     last_applied_rem_size: f32,
     left_pane_anim: SmoothValue,
@@ -284,6 +286,8 @@ impl ZealGuiApp {
             terminal_area: None,
             code_cell_width: 7.0,
             editor_scroll: ScrollHandle::new(),
+            chat_scroll: ScrollHandle::new(),
+            settings_scroll: ScrollHandle::new(),
             last_applied_surface,
             last_applied_rem_size,
             left_pane_anim: SmoothValue::new(left_init, PANE_SLIDE_DURATION),
@@ -1610,7 +1614,8 @@ impl ZealGuiApp {
             | KeyTarget::NewProjectModal
             | KeyTarget::Terminal
             | KeyTarget::BrowserAddress
-            | KeyTarget::BrowserPage => return,
+            | KeyTarget::BrowserPage
+            | KeyTarget::Conversation => return,
         }
         cx.notify();
     }
@@ -1660,6 +1665,15 @@ impl ZealGuiApp {
                 self.request_close_settings(cx);
                 return;
             }
+            // Ctrl+D and the like, which scroll where no text is typed.
+            if let Some(movement) =
+                self.state
+                    .movement(key, ks.modifiers.control, false, ks.modifiers.shift)
+            {
+                scroll_by(&self.settings_scroll, movement);
+                cx.notify();
+                return;
+            }
             if key.eq_ignore_ascii_case("s") {
                 if self.state.settings.raw_editor_open {
                     self.save_raw_settings_editor(cx);
@@ -1684,6 +1698,18 @@ impl ZealGuiApp {
                 return;
             }
             return;
+        }
+
+        let modifiers = ks.modifiers;
+        if !modifiers.platform {
+            let movement =
+                self.state
+                    .movement(key, modifiers.control, modifiers.alt, modifiers.shift);
+            if let Some(movement) = movement {
+                scroll_by(&self.settings_scroll, movement);
+                cx.notify();
+                return;
+            }
         }
 
         let step = match key {
@@ -1768,7 +1794,8 @@ impl ZealGuiApp {
         let key = ks.key.as_str();
         let shift = ks.modifiers.shift;
         let primary_mod = ks.modifiers.control || ks.modifiers.platform;
-        let target = self.state.key_target();
+        let mut target = self.state.key_target();
+        let menu_was_open = self.state.autonomy_menu_open || self.state.model_menu_open;
         self.last_caret_activity = Instant::now();
         self.caret_visible = true;
         if self.state.autonomy_menu_open {
@@ -1864,6 +1891,16 @@ impl ZealGuiApp {
             return;
         }
 
+        if target == KeyTarget::Conversation {
+            if self.handle_conversation_key(event, cx) {
+                return;
+            }
+            // Any other key is for the composer again.
+            self.state.focus_composer();
+            target = KeyTarget::Composer;
+            cx.notify();
+        }
+
         if target == KeyTarget::Composer && primary_mod {
             if key.eq_ignore_ascii_case("a") {
                 let len = self.state.composer_text.len();
@@ -1910,10 +1947,19 @@ impl ZealGuiApp {
         }
         match key {
             "escape" => {
+                // With nothing to close, Escape leaves the composer for the conversation.
+                let nothing_open = target == KeyTarget::Composer
+                    && !menu_was_open
+                    && self.composer_selection.is_none()
+                    && self.state.mention_suggestions.is_empty()
+                    && !self.state.slash_open;
                 self.composer_selection = None;
                 self.state.focus_composer();
                 self.state.mention_suggestions.clear();
                 self.state.slash_open = false;
+                if nothing_open {
+                    self.state.focus_conversation();
+                }
                 cx.notify();
             }
             "backspace" => {
@@ -1945,6 +1991,40 @@ impl ZealGuiApp {
                 }
             }
         }
+    }
+
+    /// Keys while the conversation has them. Returns `false` for keys that are for the
+    /// composer.
+    fn handle_conversation_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+        let modifiers = ks.modifiers;
+        let plain = !modifiers.control && !modifiers.alt && !modifiers.platform;
+        let movement = if modifiers.platform {
+            None
+        } else {
+            self.state
+                .movement(key, modifiers.control, modifiers.alt, modifiers.shift)
+        };
+        let movement = movement.or(match key {
+            "down" if plain => Some(Movement::Down),
+            "up" if plain => Some(Movement::Up),
+            "pagedown" if plain => Some(Movement::PageDown),
+            "pageup" if plain => Some(Movement::PageUp),
+            "home" if plain => Some(Movement::First),
+            "end" if plain => Some(Movement::Last),
+            _ => None,
+        });
+        if let Some(movement) = movement {
+            scroll_by(&self.chat_scroll, movement);
+        } else if matches!(key, "escape" | "enter" | "tab") {
+            // Only back to the composer: Enter must not send what waits there.
+            self.state.focus_composer();
+        } else {
+            return false;
+        }
+        cx.notify();
+        true
     }
 
     /// Returns `false` for keys that are not for the shell.
@@ -2079,6 +2159,17 @@ impl ZealGuiApp {
         cx.notify();
         true
     }
+}
+
+fn scroll_by(handle: &ScrollHandle, movement: Movement) {
+    let offset = handle.offset();
+    let y = scrolled(
+        f32::from(offset.y),
+        f32::from(handle.max_offset().height),
+        f32::from(handle.bounds().size.height),
+        movement,
+    );
+    handle.set_offset(gpui::point(offset.x, px(y)));
 }
 
 impl Render for ZealGuiApp {

@@ -363,9 +363,20 @@ impl SettingsModalState {
     }
 
     /// `true` while the modal is reading typed text (an API key or an open editor).
-    #[allow(dead_code)] // Used by keybinding presets in Phase 5C.
     pub(crate) fn takes_text(&self) -> bool {
         self.key_entry.is_some() || self.editor.is_some()
+    }
+
+    /// Whether the open tab uses the letter of `key` itself.
+    pub(crate) fn uses_key(&self, key: KeyEvent) -> bool {
+        self.tab == SettingsTab::Config
+            && is_text(key.modifiers)
+            && matches!(key.code, KeyCode::Char('g' | 'G'))
+    }
+
+    /// Goes to the first or the last row of the open tab.
+    pub(crate) fn move_to_end(&mut self, last: bool) {
+        self.move_rows(if last { isize::MAX } else { isize::MIN });
     }
 
     /// Drops what belongs to the workspace of the previous session.

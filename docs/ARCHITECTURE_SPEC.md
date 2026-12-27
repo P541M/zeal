@@ -480,7 +480,7 @@ When starting a fresh session (before the first message is sent), the center can
 
 Settings are accessible via `Ctrl/Cmd+,` (GPUI full settings view or TUI settings modal), persisted cleanly to `~/.config/zeal/config.toml` (global) and `<repo>/.zeal/config.toml` (project overrides), with **instant hot-reload** broadcast from `zeal-daemon` to all attached clients.
 
-> **Status (Phase 4C):** Only the global `config.toml` is edited here. Settings that are read at start (such as `logging.level` and `daemon.*`) are named as needing a restart. Hooks are shown but edited in `hooks.toml`. The keybinding presets have the same shortcuts so far; single shortcuts of the desktop app can be changed. Usage is copied to the clipboard as CSV or JSON. Session export, retention limits, a visual hook editor, and the browser section come later.
+> **Status (Phase 4C):** Only the global `config.toml` is edited here. Settings that are read at start (such as `logging.level` and `daemon.*`) are named as needing a restart. Hooks are shown but edited in `hooks.toml`. Each keybinding preset has its own shortcuts in the desktop app and movement keys in both clients; single shortcuts of the desktop app can be changed. Usage is copied to the clipboard as CSV or JSON. Session export, retention limits, a visual hook editor, and the browser section come later.
 
 ### 10.1 Settings Sections
 
@@ -500,7 +500,7 @@ Settings are accessible via `Ctrl/Cmd+,` (GPUI full settings view or TUI setting
 | **12. Context, Memory & LSP** | Auto-compaction trigger threshold (e.g., 80% context window), default auto-pinned files/rules, `AGENTS.md`/`CLAUDE.md` discovery toggle, **Memory Browser** (search, edit, delete persistent global & workspace facts), LSP language server paths & diagnostic wait timeout. |
 | **13. Browser & Preview** *(Phase 5)* | Detected Chromium/Chrome/Edge/Brave binary selector, default viewport preset (Desktop/Mobile), headless vs. interactive mode, allowed/blocked origin rules, auto-attach console errors toggle, clear ephemeral browser profile cache. |
 | **14. Usage, Quotas & Billing** | Cost & budget controls: soft spend alerts & daily/monthly caps, prompt-cache hit rate & dollars saved, per-workspace cost export (CSV/JSON), and external ACP CLI rate-limit activity log. |
-| **15. Keybindings & Shortcuts** | Preset selector (Standard, Vim-first, Emacs-friendly), searchable shortcut table covering both GPUI and TUI (pane toggles, Side Chat, Command Palette, approvals, checkpoint rewind), custom binding overrides with conflict detection. |
+| **15. Keybindings & Shortcuts** | Preset selector (Standard, Vim-first, Emacs-friendly), searchable shortcut table covering both GPUI and TUI (pane toggles, Side Chat, Command Palette, approvals, checkpoint rewind), custom binding overrides with conflict detection. *(Phase 5C: preset from `config.toml`, the shortcuts and movement keys of the active preset, and conflicts are shown; search and TUI bindings are not.)* |
 | **16. Data, Storage & Backup** | Disk usage breakdown (SQLite DB, shadow Git repos, active worktrees, browser cache), shadow checkpoint retention policy (max days / max GB), one-click orphan worktree cleanup, export/import settings & session transcripts (JSON/Markdown). |
 
 ### 10.2 Skills Hub (Built into Settings & Command Palette)

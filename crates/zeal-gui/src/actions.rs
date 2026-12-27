@@ -29,6 +29,8 @@ const MAX_RIGHT_WIDTH: f32 = 640.0;
 pub enum InputFocus {
     #[default]
     Composer,
+    /// No input, so that the movement keys of a preset scroll the conversation.
+    Conversation,
     SideChatInput,
     Terminal,
     Search,
@@ -65,6 +67,7 @@ pub enum KeyTarget {
     BrowserAddress,
     /// The user has control of the page, and the page gets the keys.
     BrowserPage,
+    Conversation,
     Composer,
 }
 

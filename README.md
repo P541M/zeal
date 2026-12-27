@@ -168,9 +168,31 @@ Known limits:
 
 **Settings.** Press `Ctrl+,` in the TUI or the desktop app, or type `/settings` or `/profile` in the TUI. The page shows your activity of the last 90 days, turns skills on and off, stores API keys in the keychain of your system, edits `config.toml`, and removes worktrees that hold no work of their own. The desktop app also has controls for the common settings, an editor for your own skills, the audit log, and your memories. The daemon refuses a file that is invalid, contains a secret, or was changed elsewhere since you opened it. An accepted change reaches every attached client at once and applies to the next turn; the few settings that need a restart are named. If you edit `config.toml` with another program, the change takes effect the next time a settings page is opened; until an invalid file is corrected, the last valid settings stay in effect.
 
-The shortcuts of the desktop app can be changed in `config.toml`. The names are `settings`, `palette`, `new_session`, `left_pane`, `right_pane`, and `focus_mode`:
+**Keybindings.** `preset` under `[keybindings]` in `config.toml` is `standard`, `vim`, or `emacs`. It applies at once, in the desktop app and in the TUI.
+
+| Action of the desktop app | Name | Standard | Vim | Emacs |
+| :--- | :--- | :--- | :--- | :--- |
+| Settings | `settings` | `Ctrl+,` | `Ctrl+,` | `Ctrl+,` |
+| Command palette | `palette` | `Ctrl+K` | `Ctrl+P` | `Ctrl+Shift+X` |
+| New session | `new_session` | `Ctrl+N` | `Ctrl+T` | `Ctrl+Shift+N` |
+| Left pane | `left_pane` | `Ctrl+B` | `Ctrl+H` | `Ctrl+Shift+B` |
+| Right pane | `right_pane` | `Ctrl+J` | `Ctrl+L` | `Ctrl+Shift+J` |
+| Focus mode | `focus_mode` | `Ctrl+Shift+F` | `Ctrl+Shift+F` | `Ctrl+Shift+F` |
+
+| Movement, never while typing text | Vim | Emacs |
+| :--- | :--- | :--- |
+| Down / up | `j` / `k` | `Ctrl+N` / `Ctrl+P` |
+| Page down / up | `Ctrl+D` / `Ctrl+U` | `Ctrl+V` / `Alt+V` |
+| First / last | `g` / `G` | `Alt+<` / `Alt+>` |
+
+In the TUI the movement keys work in lists and drawers, which get them before the global `Ctrl` keys; the global keys themselves are the same in every preset, and arrow and page keys always work. A letter that a list already uses keeps its meaning (`g` and `G` on the Config tab of the settings store and delete the Gemini key), and no movement key works while a permission question is shown. In the desktop app they scroll the settings page and the conversation: click the conversation, or press `Escape` in the composer, and type anything else (or press `Escape`) to go back.
+
+Single shortcuts of the desktop app can be changed. A shortcut that is taken falls back to the one of the preset, and Settings → Keybindings says so:
 
 ```toml
+[keybindings]
+preset = "vim"
+
 [keybindings.bindings]
 palette = "ctrl+shift+p"
 ```

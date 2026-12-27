@@ -65,6 +65,26 @@ pub(super) fn render_keybindings_section(
                 ),
         );
     }
+    for (label, keys) in shortcuts.preset().movement_keys() {
+        table = table.child(row_divider(tokens)).child(
+            div()
+                .px_4()
+                .py_2p5()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .text_size(px(13.0))
+                .text_color(ThemeTokens::color(tokens.text_primary))
+                .child(format!("{label} (not while typing)"))
+                .child(
+                    div()
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.0))
+                        .child(*keys),
+                ),
+        );
+    }
     for problem in shortcuts.problems() {
         table = table.child(row_divider(tokens)).child(
             div()
@@ -82,7 +102,7 @@ pub(super) fn render_keybindings_section(
         .gap_3()
         .child(section_heading(
             "Keybindings",
-            "Override any shortcut under [keybindings.bindings] in Raw config.toml (e.g. palette = \"ctrl+shift+p\").",
+            "[keybindings] preset in Raw config.toml is standard, vim or emacs. Override any shortcut under [keybindings.bindings] (e.g. palette = \"ctrl+shift+p\").",
             tokens,
         ))
         .child(group_label("Keyboard shortcuts", tokens))
