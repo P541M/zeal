@@ -209,23 +209,25 @@ fn blend_rgb(base: u32, target: u32, weight: f32, alpha: u8) -> u32 {
     pack_rgba(mix(br, tr), mix(bg, tg), mix(bb, tb), alpha)
 }
 
-/// Radii tokens (px) on a strict hierarchy:
-/// - `0px` for flush top-level panes
-/// - `6-8px` for controls, buttons, inputs, active nav pills
-/// - `12px` for settings grouped cards & popovers
-/// - `14px` for modal outer frames
-/// - `18-20px` for the main composer
+/// Radii tokens (px) on a smooth, rounded hierarchy:
+/// - `13px` for softly rounded inset workspace panes
+/// - `8px` for controls, buttons, inputs, active nav pills
+/// - `9px` for provider icon tiles
+/// - `14px` for settings grouped cards & popovers
+/// - `16px` for modal outer frames & mini-composer
+/// - `20px` for the main composer
 pub mod radius {
-    pub const PANE: f32 = 0.0;
-    pub const KEYCAP: f32 = 5.0;
-    pub const TRIGGER: f32 = 6.0;
-    pub const CONTROL: f32 = 7.0;
-    pub const ROW: f32 = 7.0;
-    pub const CARD: f32 = 12.0;
-    pub const POPOVER: f32 = 12.0;
-    pub const MODAL: f32 = 14.0;
-    pub const MINI_COMPOSER: f32 = 14.0;
-    pub const COMPOSER: f32 = 18.0;
+    pub const PANE: f32 = 13.0;
+    pub const KEYCAP: f32 = 6.0;
+    pub const TRIGGER: f32 = 7.0;
+    pub const CONTROL: f32 = 8.0;
+    pub const ROW: f32 = 8.0;
+    pub const TILE: f32 = 9.0;
+    pub const CARD: f32 = 14.0;
+    pub const POPOVER: f32 = 14.0;
+    pub const MODAL: f32 = 16.0;
+    pub const MINI_COMPOSER: f32 = 16.0;
+    pub const COMPOSER: f32 = 20.0;
 }
 
 /// Spacing tokens (px) on a 4px base grid.
@@ -253,25 +255,31 @@ pub mod font_size {
 /// Semantic RGBA palette for the Zeal GPUI frontend.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThemeTokens {
-    // --- Core Surface Hierarchy (Zeron elevated charcoal scale) ---
-    /// Titlebar, main left sidebar, Settings left rail (`#111112` dark).
+    // --- Core Surface Hierarchy (soft tonal charcoal scale) ---
+    /// Outer window frame, titlebar, left sidebar, Settings left rail (`#101012` dark).
     pub surface_chrome: u32,
-    /// Center chat, right utility pane, terminal, Settings content area (`#141416` dark).
+    /// Softly rounded inset center chat, right utility pane, terminal, Settings content (`#151518` dark).
     pub surface_canvas: u32,
-    /// Composer, settings grouped cards, popovers/menus, KPI cards (`#1A1A1D` dark).
+    /// Settings grouped cards, popovers/menus, KPI cards (`#1B1B1F` dark).
     pub surface_raised: u32,
-    /// Hover backgrounds, active tab fill, keycap badges, segmented track (`#222226` dark).
+    /// Main composer surface (`#1C1C20` dark).
+    pub surface_composer: u32,
+    /// Hover backgrounds, active tab fill, keycap badges, provider tiles, segmented track (`#232328` dark).
     pub surface_subtle: u32,
-    /// Active sidebar/settings nav pill, active segmented control segment (`#2A2A2F` dark).
+    /// Active sidebar/settings nav pill, active segmented control segment (`#2A2A30` dark).
     pub surface_active_item: u32,
-    /// Secondary action buttons at rest (`#242428` dark).
+    /// Secondary action buttons at rest (`#26262C` dark).
     pub surface_button_secondary: u32,
-    /// Secondary action buttons on hover (`#2E2E34` dark).
+    /// Secondary action buttons on hover (`#303038` dark).
     pub surface_button_secondary_hover: u32,
-    /// Soft recessed search input fill (`rgba(255,255,255,0.03)` dark).
+    /// Soft recessed search/input fill (`#1A1A1E` dark solid, translucent in frosted).
     pub surface_input_subtle: u32,
+    /// Subtle row hover tint inside borderless settings cards (`rgba(255,255,255,0.03)` dark).
+    pub surface_row_hover: u32,
+    /// Dimmed modal backdrop behind overlays.
+    pub modal_backdrop: u32,
 
-    // --- Legacy surface aliases kept synchronized with the Zeron scale ---
+    // --- Legacy surface aliases kept synchronized with the tonal scale ---
     pub bg_canvas: u32,
     pub bg_surface: u32,
     pub bg_surface_elevated: u32,
@@ -280,9 +288,9 @@ pub struct ThemeTokens {
     pub bg_code: u32,
 
     // --- Border Hierarchy ---
-    /// Pane dividers and internal card row dividers (`rgba(255,255,255,0.06)` dark).
+    /// Ultra-subtle whisper edge (`rgba(255,255,255,0.04)` dark).
     pub border_hairline: u32,
-    /// Composer outline, settings card outline, popover border, modal outer frame (`rgba(255,255,255,0.09)` dark).
+    /// Delicate card/composer/popover/modal outline (`rgba(255,255,255,0.065)` dark).
     pub border_subtle: u32,
     /// Focused input outline (`rgba(255,255,255,0.16)` dark).
     pub border_focus: u32,
@@ -319,7 +327,7 @@ pub struct ThemeTokens {
     pub terminal_fg: u32,
     /// Muted neutral send button background when composer is empty (`#4A4A50` dark).
     pub send_disabled_bg: u32,
-    /// Muted neutral send button arrow foreground when composer is empty (`#141416` dark).
+    /// Muted neutral send button arrow foreground when composer is empty (`#151518` dark).
     pub send_disabled_fg: u32,
 }
 
@@ -330,22 +338,25 @@ impl ThemeTokens {
     pub const fn for_mode(mode: ThemeMode, surface: SurfaceStyle) -> Self {
         match (mode, surface) {
             (ThemeMode::Light, SurfaceStyle::Solid) => Self {
-                surface_chrome: 0xF3F3F1FF,
+                surface_chrome: 0xF2F2F0FF,
                 surface_canvas: 0xFAFAFAFF,
                 surface_raised: 0xFFFFFFFF,
+                surface_composer: 0xFFFFFFFF,
                 surface_subtle: 0xECECEEFF,
                 surface_active_item: 0xE3E3E7FF,
                 surface_button_secondary: 0xEBEBEEFF,
                 surface_button_secondary_hover: 0xE0E0E5FF,
-                surface_input_subtle: 0x00000008,
+                surface_input_subtle: 0xEAEAEFFF,
+                surface_row_hover: 0x00000008,
+                modal_backdrop: 0x00000040,
                 bg_canvas: 0xFAFAFAFF,
-                bg_surface: 0xF3F3F1FF,
+                bg_surface: 0xF2F2F0FF,
                 bg_surface_elevated: 0xFFFFFFFF,
                 bg_user_bubble: 0xEFEFF2FF,
                 bg_pill: 0xECECEEFF,
                 bg_code: 0xF5F5F7FF,
-                border_hairline: 0x00000012,
-                border_subtle: 0x0000001A,
+                border_hairline: 0x0000000D,
+                border_subtle: 0x00000014,
                 border_focus: 0x00000033,
                 text_primary: 0x18181BFF,
                 text_secondary: 0x52525BFF,
@@ -365,22 +376,25 @@ impl ThemeTokens {
                 send_disabled_fg: 0xFAFAFAFF,
             },
             (ThemeMode::Light, SurfaceStyle::Frosted) => Self {
-                surface_chrome: 0xF3F3F1CC,
-                surface_canvas: 0xFAFAFACC,
-                surface_raised: 0xFFFFFFE6,
-                surface_subtle: 0xECECEECC,
-                surface_active_item: 0xE3E3E7D9,
-                surface_button_secondary: 0xEBEBEED9,
-                surface_button_secondary_hover: 0xE0E0E5E6,
-                surface_input_subtle: 0x0000000A,
-                bg_canvas: 0xFAFAFACC,
-                bg_surface: 0xF3F3F1CC,
-                bg_surface_elevated: 0xFFFFFFE6,
-                bg_user_bubble: 0xEFEFF2DC,
-                bg_pill: 0xECECEECC,
-                bg_code: 0xF5F5F7DC,
-                border_hairline: 0x00000014,
-                border_subtle: 0x0000001F,
+                surface_chrome: 0xF2F2F599,
+                surface_canvas: 0xFAFAFCC2,
+                surface_raised: 0xFFFFFFD6,
+                surface_composer: 0xFFFFFFDB,
+                surface_subtle: 0xE8E8EEB3,
+                surface_active_item: 0xDFDFE7CC,
+                surface_button_secondary: 0xE8E8EEC2,
+                surface_button_secondary_hover: 0xDDDDE6D6,
+                surface_input_subtle: 0x0000000D,
+                surface_row_hover: 0x0000000A,
+                modal_backdrop: 0x00000038,
+                bg_canvas: 0xFAFAFCC2,
+                bg_surface: 0xF2F2F599,
+                bg_surface_elevated: 0xFFFFFFD6,
+                bg_user_bubble: 0xEFEFF4CC,
+                bg_pill: 0xE8E8EEB3,
+                bg_code: 0xF5F5F8CC,
+                border_hairline: 0x00000012,
+                border_subtle: 0x0000001A,
                 border_focus: 0x00000038,
                 text_primary: 0x18181BFF,
                 text_secondary: 0x4A4A52FF,
@@ -400,22 +414,25 @@ impl ThemeTokens {
                 send_disabled_fg: 0xFAFAFAFF,
             },
             (ThemeMode::Dark, SurfaceStyle::Solid) => Self {
-                surface_chrome: 0x111112FF,
-                surface_canvas: 0x141416FF,
-                surface_raised: 0x1A1A1DFF,
-                surface_subtle: 0x222226FF,
-                surface_active_item: 0x2A2A2FFF,
-                surface_button_secondary: 0x242428FF,
-                surface_button_secondary_hover: 0x2E2E34FF,
-                surface_input_subtle: 0xFFFFFF08,
-                bg_canvas: 0x141416FF,
-                bg_surface: 0x111112FF,
-                bg_surface_elevated: 0x1A1A1DFF,
-                bg_user_bubble: 0x1E1E22FF,
-                bg_pill: 0x222226FF,
-                bg_code: 0x141416FF,
-                border_hairline: 0xFFFFFF0F,
-                border_subtle: 0xFFFFFF17,
+                surface_chrome: 0x101012FF,
+                surface_canvas: 0x151518FF,
+                surface_raised: 0x1B1B1FFF,
+                surface_composer: 0x1C1C20FF,
+                surface_subtle: 0x232328FF,
+                surface_active_item: 0x2A2A30FF,
+                surface_button_secondary: 0x26262CFF,
+                surface_button_secondary_hover: 0x303038FF,
+                surface_input_subtle: 0x1A1A1EFF,
+                surface_row_hover: 0xFFFFFF08,
+                modal_backdrop: 0x0000007A,
+                bg_canvas: 0x151518FF,
+                bg_surface: 0x101012FF,
+                bg_surface_elevated: 0x1B1B1FFF,
+                bg_user_bubble: 0x1F1F24FF,
+                bg_pill: 0x232328FF,
+                bg_code: 0x151518FF,
+                border_hairline: 0xFFFFFF0A,
+                border_subtle: 0xFFFFFF12,
                 border_focus: 0xFFFFFF29,
                 text_primary: 0xECECEFFF,
                 text_secondary: 0x8E8E95FF,
@@ -432,29 +449,33 @@ impl ThemeTokens {
                 danger: 0xE86A60FF,
                 terminal_fg: 0xDCDCE0FF,
                 send_disabled_bg: 0x4A4A50FF,
-                send_disabled_fg: 0x141416FF,
+                send_disabled_fg: 0x151518FF,
             },
             (ThemeMode::Dark, SurfaceStyle::Frosted) => Self {
-                surface_chrome: 0x111112D4,
-                surface_canvas: 0x141416D9,
-                surface_raised: 0x1A1A1DE6,
-                surface_subtle: 0x222226D9,
-                surface_active_item: 0x2A2A2FE6,
-                surface_button_secondary: 0x242428E0,
-                surface_button_secondary_hover: 0x2E2E34EB,
-                surface_input_subtle: 0xFFFFFF0A,
-                bg_canvas: 0x141416D9,
-                bg_surface: 0x111112D4,
-                bg_surface_elevated: 0x1A1A1DE6,
-                bg_user_bubble: 0x1E1E22E6,
-                bg_pill: 0x222226D9,
-                bg_code: 0x141416E0,
-                border_hairline: 0xFFFFFF12,
-                border_subtle: 0xFFFFFF1A,
+                // Calibrated semi-transparent dark-glass fills so native DWM Acrylic/Mica blur shines through.
+                surface_chrome: 0x0E0E1294,      // rgba(14, 14, 18, 0.58)
+                surface_canvas: 0x141418B8,      // rgba(20, 20, 24, 0.72)
+                surface_raised: 0x1C1C22C7,      // rgba(28, 28, 34, 0.78)
+                surface_composer: 0x1C1C22CC,    // rgba(28, 28, 34, 0.80)
+                surface_subtle: 0x2A2A32A6,      // rgba(42, 42, 50, 0.65)
+                surface_active_item: 0x363640C2, // rgba(54, 54, 64, 0.76)
+                surface_button_secondary: 0x2C2C34B8,
+                surface_button_secondary_hover: 0x383842D1,
+                surface_input_subtle: 0xFFFFFF0F, // rgba(255, 255, 255, 0.06)
+                surface_row_hover: 0xFFFFFF0A,    // rgba(255, 255, 255, 0.04)
+                modal_backdrop: 0x00000059,       // rgba(0, 0, 0, 0.35)
+                bg_canvas: 0x141418B8,
+                bg_surface: 0x0E0E1294,
+                bg_surface_elevated: 0x1C1C22C7,
+                bg_user_bubble: 0x222228C7,
+                bg_pill: 0x2A2A32A6,
+                bg_code: 0x141418CC,
+                border_hairline: 0xFFFFFF0F, // rgba(255, 255, 255, 0.06)
+                border_subtle: 0xFFFFFF17,   // rgba(255, 255, 255, 0.09)
                 border_focus: 0xFFFFFF2E,
                 text_primary: 0xECECEFFF,
-                text_secondary: 0x94949CFF,
-                text_muted: 0x65656EFF,
+                text_secondary: 0x9898A0FF,
+                text_muted: 0x6A6A74FF,
                 accent: 0x9482F0FF,
                 accent_soft: 0x9482F02E,
                 accent_text: 0xB4A7F7FF,
@@ -467,7 +488,7 @@ impl ThemeTokens {
                 danger: 0xF0776EFF,
                 terminal_fg: 0xDCDCE0FF,
                 send_disabled_bg: 0x4A4A50FF,
-                send_disabled_fg: 0x141416FF,
+                send_disabled_fg: 0x141418FF,
             },
         }
     }
@@ -542,15 +563,16 @@ mod tests {
     #[test]
     fn dark_tokens_use_elevated_charcoal_without_pure_black_voids() {
         let t = ThemeTokens::for_mode(ThemeMode::Dark, SurfaceStyle::Solid);
-        assert_eq!(t.surface_chrome, 0x111112FF);
-        assert_eq!(t.surface_canvas, 0x141416FF);
-        assert_eq!(t.surface_raised, 0x1A1A1DFF);
-        assert_eq!(t.surface_subtle, 0x222226FF);
-        assert_eq!(t.surface_active_item, 0x2A2A2FFF);
-        assert_eq!(t.surface_button_secondary, 0x242428FF);
-        assert_eq!(t.surface_button_secondary_hover, 0x2E2E34FF);
-        assert_eq!(t.border_hairline, 0xFFFFFF0F);
-        assert_eq!(t.border_subtle, 0xFFFFFF17);
+        assert_eq!(t.surface_chrome, 0x101012FF);
+        assert_eq!(t.surface_canvas, 0x151518FF);
+        assert_eq!(t.surface_raised, 0x1B1B1FFF);
+        assert_eq!(t.surface_composer, 0x1C1C20FF);
+        assert_eq!(t.surface_subtle, 0x232328FF);
+        assert_eq!(t.surface_active_item, 0x2A2A30FF);
+        assert_eq!(t.surface_button_secondary, 0x26262CFF);
+        assert_eq!(t.surface_button_secondary_hover, 0x303038FF);
+        assert_eq!(t.border_hairline, 0xFFFFFF0A);
+        assert_eq!(t.border_subtle, 0xFFFFFF12);
         assert_eq!(t.border_focus, 0xFFFFFF29);
         assert_eq!(t.text_primary, 0xECECEFFF);
         assert_eq!(t.text_secondary, 0x8E8E95FF);
@@ -560,6 +582,15 @@ mod tests {
         assert_eq!(t.accent_text, 0xB4A7F7FF);
         assert_eq!(t.status_ready_bg, 0x34D3991F);
         assert_eq!(t.status_ready_text, 0x5ED0A5FF);
-        assert_eq!(t.popover_bg(), 0x1A1A1DFF);
+        assert_eq!(t.popover_bg(), 0x1B1B1FFF);
+    }
+
+    #[test]
+    fn frosted_dark_tokens_use_translucent_alpha_surfaces() {
+        let f = ThemeTokens::for_mode(ThemeMode::Dark, SurfaceStyle::Frosted);
+        assert_eq!(f.surface_chrome & 0xFF, 0x94);
+        assert_eq!(f.surface_canvas & 0xFF, 0xB8);
+        assert_eq!(f.surface_raised & 0xFF, 0xC7);
+        assert_eq!(f.modal_backdrop & 0xFF, 0x59);
     }
 }
