@@ -1249,6 +1249,43 @@ async fn the_browser_ends_with_its_last_page_however_that_ends() {
         assert_eq!(f.launcher.launches(), 2, "{event}");
     }
 }
+
+#[tokio::test]
+async fn closing_a_page_that_crashed_meanwhile_leaves_the_other_sessions_browser() {
+    let mut f = Fixture::new();
+    for session in ["s1", "s2", "s3"] {
+        f.open(session, LOCAL).await;
+    }
+    let browser = f.browser();
+    browser.slow_close();
+    // The close of the third page holds the turn that the close of the first one waits for.
+    let manager = f.manager.clone();
+    let third = tokio::spawn(async move { manager.close("s3").await });
+    browser.wait_count("Target.closeTarget", 1).await;
+    f.manager.set_takeover("s1", true).await.expect("take");
+    let manager = f.manager.clone();
+    let first = tokio::spawn(async move { manager.close("s1").await });
+    while f.manager.has_user_control("s1") {
+        tokio::task::yield_now().await;
+    }
+    end_page(&browser, &browser.page_session(0), ENDS[1]);
+    f.event(|event| {
+        matches!(event, PageEvent::Status { session_id, phase: BrowserPhase::Closed, .. }
+            if session_id == "s1")
+    })
+    .await;
+
+    end_page(&browser, &browser.page_session(2), ENDS[0]);
+    for closing in [third, first] {
+        timeout(WAIT, closing)
+            .await
+            .expect("close timeout")
+            .expect("close");
+    }
+    assert_eq!(browser.count("Browser.close"), 0);
+    assert!(f.manager.origin("s2").is_some());
+}
+
 #[test]
 fn urls_inside_a_log_message_lose_their_query() {
     let mut log = zeal_browser::logs::PageLog::new();

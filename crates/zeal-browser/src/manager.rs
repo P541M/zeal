@@ -1098,6 +1098,13 @@ impl BrowserManager {
         let Some(browser) = lock(&workspace.running).clone() else {
             return;
         };
+        // It may have ended while this waited, and the other pages are not ours.
+        if !lock(&browser.pages)
+            .get(&page.cdp_session)
+            .is_some_and(|own| Arc::ptr_eq(own, &page))
+        {
+            return;
+        }
         self.forget_page(&page, "the browser was closed");
         let last = lock(&browser.pages).len() <= 1;
         if last {
