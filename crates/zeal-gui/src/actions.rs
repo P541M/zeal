@@ -34,6 +34,7 @@ pub enum InputFocus {
     Search,
     ThreadFilter,
     ThreadRename,
+    ProjectRename,
 }
 
 /// Where the next key goes. An open modal takes keys from every other target.
@@ -49,6 +50,7 @@ pub enum KeyTarget {
     SideChat,
     ThreadFilter,
     ThreadRename,
+    ProjectRename,
     Composer,
 }
 
@@ -92,6 +94,11 @@ pub enum PendingConfirmation {
     EnableAutoMode {
         session_id: Option<String>,
     },
+    DeleteProject {
+        workspace_root: String,
+        display_name: String,
+        session_ids: Vec<String>,
+    },
     DiscardSettingsChanges,
 }
 
@@ -110,6 +117,7 @@ impl PendingConfirmation {
             Self::CleanupOrphanWorktrees { .. } => "Clean Up Orphan Worktrees",
             Self::DeleteMemory { .. } => "Delete Memory",
             Self::EnableAutoMode { .. } => "Enable Auto Workspace Mode?",
+            Self::DeleteProject { .. } => "Delete Project",
             Self::DiscardSettingsChanges => "Discard Unsaved Changes",
         }
     }
@@ -119,6 +127,7 @@ impl PendingConfirmation {
     pub const fn confirm_label(&self) -> &'static str {
         match self {
             Self::EnableAutoMode { .. } => "I Understand, Enable Auto",
+            Self::DeleteProject { .. } => "Delete Project",
             _ => "Confirm",
         }
     }
@@ -169,6 +178,15 @@ impl PendingConfirmation {
                 "Permanently delete this persisted memory entry.".to_string()
             }
             Self::EnableAutoMode { .. } => "In Auto mode, Zeal can edit workspace files and run allowlisted commands automatically without asking for approval each time. Only enable this in trusted repositories where you can review or revert changes with Git.\n\nYou only need to confirm this once for all current and future chats.".to_string(),
+            Self::DeleteProject {
+                display_name,
+                session_ids,
+                ..
+            } => format!(
+                "Remove project \"{}\" and permanently delete its {} chat session(s) from Zeal. Files on disk will not be modified.",
+                sanitize_single_line(display_name),
+                session_ids.len()
+            ),
             Self::DiscardSettingsChanges => {
                 "You have unsaved edits in Settings. Close and discard them?".to_string()
             }
@@ -254,6 +272,12 @@ impl PendingConfirmation {
                         mode: zeal_protocol::AutonomyMode::AutoWorkspace,
                     })
                     .into_iter()
+                    .collect();
+            }
+            Self::DeleteProject { session_ids, .. } => {
+                return session_ids
+                    .into_iter()
+                    .map(|session_id| ClientCommand::DeleteSession { session_id })
                     .collect();
             }
             Self::DiscardSettingsChanges => return Vec::new(),

@@ -609,6 +609,15 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn create_new_session(&mut self, cx: &mut Context<Self>) {
+        let ws = self.state.workspace_root.clone();
+        self.create_new_session_in_workspace(ws, cx);
+    }
+
+    pub(crate) fn create_new_session_in_workspace(
+        &mut self,
+        workspace_root: String,
+        cx: &mut Context<Self>,
+    ) {
         // Prefer the user's current active session settings, falling back to CLI launch flags.
         let backend = Some(self.state.active_backend).or(self.launch_backend);
         let model = self
@@ -623,10 +632,14 @@ impl ZealGuiApp {
             .clone()
             .or_else(|| self.launch_acp_agent.clone());
 
+        self.state.workspace_root = workspace_root.clone();
         self.state.begin_new_session();
         self.initial_list_requested = false;
+        self.send(ClientCommand::GetWorkspaceInfo {
+            workspace_root: workspace_root.clone(),
+        });
         self.send(ClientCommand::CreateSession {
-            workspace_root: self.state.workspace_root.clone(),
+            workspace_root,
             title: None,
             backend,
             model,
@@ -634,6 +647,64 @@ impl ZealGuiApp {
             acp_agent,
             reasoning_effort: None,
         });
+        cx.notify();
+    }
+
+    pub(crate) fn copy_project_name(&mut self, display_name: String, cx: &mut Context<Self>) {
+        self.state.left_pane.close_project_menu();
+        cx.write_to_clipboard(ClipboardItem::new_string(display_name.clone()));
+        self.state.status_message = Some(format!(
+            "Copied \"{}\"",
+            sanitize_single_line(&display_name)
+        ));
+        cx.notify();
+    }
+
+    pub(crate) fn open_project_in_explorer(
+        &mut self,
+        workspace_root: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.left_pane.close_project_menu();
+        #[cfg(target_os = "windows")]
+        let res = std::process::Command::new("explorer")
+            .arg(workspace_root)
+            .spawn();
+        #[cfg(target_os = "macos")]
+        let res = std::process::Command::new("open")
+            .arg(workspace_root)
+            .spawn();
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let res = std::process::Command::new("xdg-open")
+            .arg(workspace_root)
+            .spawn();
+        if let Err(err) = res {
+            self.state.status_message = Some(format!("Could not open folder: {err}"));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn request_delete_project(
+        &mut self,
+        workspace_root: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.left_pane.close_project_menu();
+        let display_name = self.state.left_pane.project_display_name(&workspace_root);
+        let target_norm = workspace_root.replace('\\', "/").to_lowercase();
+        let session_ids: Vec<String> = self
+            .state
+            .sessions
+            .iter()
+            .filter(|s| s.workspace_root.replace('\\', "/").to_lowercase() == target_norm)
+            .map(|s| s.session_id.clone())
+            .collect();
+        self.state
+            .request_confirmation(PendingConfirmation::DeleteProject {
+                workspace_root,
+                display_name,
+                session_ids,
+            });
         cx.notify();
     }
 
@@ -1629,6 +1700,7 @@ impl ZealGuiApp {
             KeyTarget::SideChat => edit(&mut self.state.side_chat_input),
             KeyTarget::ThreadFilter => edit(&mut self.state.left_pane.thread_filter),
             KeyTarget::ThreadRename => edit(&mut self.state.left_pane.rename_draft),
+            KeyTarget::ProjectRename => edit(&mut self.state.left_pane.project_rename_draft),
             KeyTarget::ModelSearch => edit(&mut self.state.model_search_query),
             KeyTarget::Composer => {
                 edit(&mut self.state.composer_text);
@@ -2064,6 +2136,14 @@ impl ZealGuiApp {
             (KeyTarget::ThreadRename, "enter") => {
                 self.commit_thread_rename(cx);
                 return true;
+            }
+            (KeyTarget::ProjectRename, "escape") => {
+                self.state.left_pane.cancel_project_rename();
+                self.state.focus_composer();
+            }
+            (KeyTarget::ProjectRename, "enter") => {
+                self.state.left_pane.commit_project_rename();
+                self.state.focus_composer();
             }
             (KeyTarget::SideChat, "enter") if !shift => self.submit_side_chat(cx),
             (KeyTarget::SideChat | KeyTarget::Composer, "enter") if shift => {
@@ -2647,6 +2727,16 @@ impl Render for ZealGuiApp {
             )
             .when_some(
                 left_pane::render_thread_menu_overlay(
+                    self,
+                    f32::from(vp.width),
+                    f32::from(vp.height),
+                    &tokens,
+                    cx,
+                ),
+                |el, menu| el.child(menu),
+            )
+            .when_some(
+                left_pane::render_project_menu_overlay(
                     self,
                     f32::from(vp.width),
                     f32::from(vp.height),

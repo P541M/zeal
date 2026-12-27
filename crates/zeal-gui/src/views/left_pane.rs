@@ -21,7 +21,11 @@ const MAX_ROWS: usize = 50;
 #[derive(Clone)]
 enum ThreadListRow {
     PinnedHeader,
-    WorkspaceHeader(String),
+    WorkspaceHeader {
+        workspace_root: String,
+        display_name: String,
+        pinned: bool,
+    },
     ArchivedHeader {
         count: usize,
         expanded: bool,
@@ -64,14 +68,13 @@ pub(crate) fn render_left_pane(
         }
     }
     for (ws_root, sessions) in grouped {
-        let ws_name = std::path::Path::new(&ws_root)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(ws_root);
-        rows.push(ThreadListRow::WorkspaceHeader(sanitize_single_line(
-            &ws_name,
-        )));
+        let display_name = state.left_pane.project_display_name(&ws_root);
+        let pinned = state.left_pane.is_project_pinned(&ws_root);
+        rows.push(ThreadListRow::WorkspaceHeader {
+            workspace_root: ws_root,
+            display_name,
+            pinned,
+        });
         for s in sessions {
             rows.push(ThreadListRow::Session {
                 session_id: s.session_id.clone(),
@@ -102,8 +105,11 @@ pub(crate) fn render_left_pane(
     let row_count = rows.len();
     let tokens_copy = *tokens;
     let open_menu_sid = state.left_pane.thread_menu_session_id.clone();
+    let open_proj_ws = state.left_pane.project_menu_workspace.clone();
     let renaming_sid = state.left_pane.renaming_session_id.clone();
     let rename_draft = state.left_pane.rename_draft.clone();
+    let renaming_proj_ws = state.left_pane.renaming_project_workspace.clone();
+    let proj_rename_draft = state.left_pane.project_rename_draft.clone();
     let caret_visible = app.caret_visible;
     let row_h = if state.appearance.density.is_compact() {
         24.0
@@ -146,19 +152,207 @@ pub(crate) fn render_left_pane(
                             .child(lucide_icon(Icon::Pin, 11.0, tokens_copy.text_muted))
                             .child("Pinned")
                             .into_any_element(),
-                        ThreadListRow::WorkspaceHeader(name) => div()
-                            .id(("ws-hdr", idx))
-                            .w_full()
-                            .h(px(row_h))
-                            .px_2p5()
-                            .flex()
-                            .items_center()
-                            .text_size(px(font_size::SECTION_HEADER))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ThemeTokens::color(tokens_copy.text_muted))
-                            .truncate()
-                            .child(name.clone())
-                            .into_any_element(),
+                        ThreadListRow::WorkspaceHeader {
+                            workspace_root,
+                            display_name,
+                            pinned,
+                        } => {
+                            let is_renaming =
+                                renaming_proj_ws.as_deref() == Some(workspace_root.as_str());
+                            if is_renaming {
+                                let draft_display = if proj_rename_draft.is_empty() {
+                                    "Project name…".to_string()
+                                } else {
+                                    sanitize_single_line(&proj_rename_draft)
+                                };
+                                return div()
+                                    .id(("ws-rename-row", idx))
+                                    .w_full()
+                                    .h(px(row_h))
+                                    .px_1()
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(radius::CONTROL))
+                                            .border_1()
+                                            .border_color(ThemeTokens::color(
+                                                tokens_copy.border_focus,
+                                            ))
+                                            .bg(ThemeTokens::color(tokens_copy.surface_canvas))
+                                            .flex()
+                                            .items_center()
+                                            .text_xs()
+                                            .text_color(ThemeTokens::color(
+                                                if proj_rename_draft.is_empty() {
+                                                    tokens_copy.text_muted
+                                                } else {
+                                                    tokens_copy.text_primary
+                                                },
+                                            ))
+                                            .when(proj_rename_draft.is_empty(), |row| {
+                                                row.child(caret_bar(
+                                                    caret_visible,
+                                                    13.0,
+                                                    &tokens_copy,
+                                                ))
+                                                .child(draft_display.clone())
+                                            })
+                                            .when(!proj_rename_draft.is_empty(), |row| {
+                                                row.child(
+                                                    div().min_w_0().truncate().child(draft_display),
+                                                )
+                                                .child(caret_bar(caret_visible, 13.0, &tokens_copy))
+                                            }),
+                                    )
+                                    .into_any_element();
+                            }
+
+                            let grp = format!("ws-hdr-grp-{idx}");
+                            let ws_for_plus = workspace_root.clone();
+                            let ws_for_menu = workspace_root.clone();
+                            let menu_open =
+                                open_proj_ws.as_deref() == Some(workspace_root.as_str());
+                            div()
+                                .id(("ws-hdr", idx))
+                                .group(grp.clone())
+                                .w_full()
+                                .h(px(row_h))
+                                .px_2p5()
+                                .rounded(px(radius::ROW))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens_copy.surface_row_hover)))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .when(*pinned, |row| {
+                                            row.child(lucide_icon(
+                                                Icon::Pin,
+                                                11.0,
+                                                tokens_copy.accent_text,
+                                            ))
+                                        })
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_size(px(font_size::SECTION_HEADER))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(ThemeTokens::color(
+                                                    tokens_copy.text_muted,
+                                                ))
+                                                .truncate()
+                                                .child(display_name.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_0p5()
+                                        .opacity(if menu_open { 1.0 } else { 0.0 })
+                                        .group_hover(grp, |s| s.opacity(1.0))
+                                        .child(
+                                            div()
+                                                .id(("ws-new-chat-btn", idx))
+                                                .cursor_pointer()
+                                                .w(px(20.0))
+                                                .h(px(20.0))
+                                                .rounded(px(radius::KEYCAP))
+                                                .hover(|s| {
+                                                    s.bg(ThemeTokens::color(
+                                                        tokens_copy.surface_subtle,
+                                                    ))
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .tooltip(text_tooltip(
+                                                    "New chat in project",
+                                                    &tokens_copy,
+                                                ))
+                                                .child(lucide_icon(
+                                                    Icon::Plus,
+                                                    12.5,
+                                                    tokens_copy.text_secondary,
+                                                ))
+                                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                                    cx.stop_propagation();
+                                                    app.create_new_session_in_workspace(
+                                                        ws_for_plus.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("ws-menu-btn", idx))
+                                                .cursor_pointer()
+                                                .w(px(20.0))
+                                                .h(px(20.0))
+                                                .rounded(px(radius::KEYCAP))
+                                                .hover(|s| {
+                                                    s.bg(ThemeTokens::color(
+                                                        tokens_copy.surface_subtle,
+                                                    ))
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .tooltip(text_tooltip(
+                                                    "Project options",
+                                                    &tokens_copy,
+                                                ))
+                                                .child(lucide_icon(
+                                                    Icon::Ellipsis,
+                                                    12.5,
+                                                    tokens_copy.text_secondary,
+                                                ))
+                                                .on_click(cx.listener(
+                                                    move |app, ev: &ClickEvent, _w, cx| {
+                                                        cx.stop_propagation();
+                                                        app.state.left_pane.close_thread_menu();
+                                                        if app
+                                                            .state
+                                                            .left_pane
+                                                            .project_menu_workspace
+                                                            .as_deref()
+                                                            == Some(ws_for_menu.as_str())
+                                                        {
+                                                            app.state
+                                                                .left_pane
+                                                                .close_project_menu();
+                                                        } else {
+                                                            let pos = ev.position();
+                                                            app.state
+                                                                .left_pane
+                                                                .project_menu_workspace =
+                                                                Some(ws_for_menu.clone());
+                                                            app.state
+                                                                .left_pane
+                                                                .project_menu_anchor = Some((
+                                                                f32::from(pos.x).round() as i32,
+                                                                f32::from(pos.y).round() as i32,
+                                                            ));
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                .into_any_element()
+                        }
                         ThreadListRow::ArchivedHeader { count, expanded } => div()
                             .id(("archived-hdr", idx))
                             .cursor_pointer()
@@ -936,6 +1130,192 @@ pub(crate) fn render_thread_menu_overlay(
                     )
                     .with_animation(
                         "thread-menu-enter",
+                        Animation::new(dur).with_easing(ease_out_cubic),
+                        move |el, delta| el.opacity(delta).left(px(left_px - (1.0 - delta) * 6.0)),
+                    ),
+            ),
+    )
+}
+
+/// Floating, smoothly animated 3-dots action menu for a project header in the left pane.
+pub(crate) fn render_project_menu_overlay(
+    app: &ZealGuiApp,
+    window_width: f32,
+    window_height: f32,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> Option<impl IntoElement> {
+    let ws_root = app.state.left_pane.project_menu_workspace.clone()?;
+    let display_name = app.state.left_pane.project_display_name(&ws_root);
+    let is_pinned = app.state.left_pane.is_project_pinned(&ws_root);
+    let (anchor_x, anchor_y) = app
+        .state
+        .left_pane
+        .project_menu_anchor
+        .map(|(x, y)| (x as f32, y as f32))
+        .unwrap_or((180.0, 120.0));
+
+    let menu_w = 186.0_f32;
+    let menu_h = 166.0_f32;
+    let left_px = (anchor_x + 8.0)
+        .min((window_width - menu_w - 12.0).max(8.0))
+        .max(8.0);
+    let top_px = (anchor_y - 8.0)
+        .min((window_height - menu_h - 12.0).max(48.0))
+        .max(48.0);
+
+    let pin_ws = ws_root.clone();
+    let rename_ws = ws_root.clone();
+    let rename_current = display_name.clone();
+    let copy_name = display_name;
+    let explorer_ws = ws_root.clone();
+    let delete_ws = ws_root;
+    let dur = popup_duration(app.state.appearance.reduced_motion);
+
+    Some(
+        div()
+            .id("project-menu-backdrop")
+            .occlude()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .on_click(cx.listener(|app, _ev, _w, cx| {
+                app.state.left_pane.close_project_menu();
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("project-menu-popover")
+                    .occlude()
+                    .absolute()
+                    .left(px(left_px))
+                    .top(px(top_px))
+                    .w(px(menu_w))
+                    .p_1p5()
+                    .rounded(px(radius::POPOVER))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .bg(ThemeTokens::color(tokens.popover_bg()))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .on_click(cx.listener(|_app, _ev, _w, cx| {
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div()
+                            .id("project-menu-pin")
+                            .cursor_pointer()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(radius::ROW))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_primary))
+                            .child(lucide_icon(
+                                if is_pinned { Icon::PinOff } else { Icon::Pin },
+                                13.0,
+                                tokens.text_secondary,
+                            ))
+                            .child(if is_pinned {
+                                "Unpin project"
+                            } else {
+                                "Pin project"
+                            })
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                app.state.left_pane.toggle_pin_project(&pin_ws);
+                                app.state.left_pane.close_project_menu();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("project-menu-rename")
+                            .cursor_pointer()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(radius::ROW))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_primary))
+                            .child(lucide_icon(Icon::Pencil, 13.0, tokens.text_secondary))
+                            .child("Rename project")
+                            .on_click(cx.listener(move |app, _ev, window, cx| {
+                                app.focus_handle.focus(window);
+                                app.state
+                                    .left_pane
+                                    .start_project_rename(rename_ws.clone(), &rename_current);
+                                app.state.input_focus = InputFocus::ProjectRename;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("project-menu-copy-name")
+                            .cursor_pointer()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(radius::ROW))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_primary))
+                            .child(lucide_icon(Icon::Copy, 13.0, tokens.text_secondary))
+                            .child("Copy project name")
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                app.copy_project_name(copy_name.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("project-menu-explorer")
+                            .cursor_pointer()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(radius::ROW))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_primary))
+                            .child(lucide_icon(Icon::FolderOpen, 13.0, tokens.text_secondary))
+                            .child("Show in File Explorer")
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                app.open_project_in_explorer(&explorer_ws, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("project-menu-delete")
+                            .cursor_pointer()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(radius::ROW))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.danger))
+                            .child(lucide_icon(Icon::Trash, 13.0, tokens.danger))
+                            .child("Delete project")
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                app.request_delete_project(delete_ws.clone(), cx);
+                            })),
+                    )
+                    .with_animation(
+                        "project-menu-enter",
                         Animation::new(dur).with_easing(ease_out_cubic),
                         move |el, delta| el.opacity(delta).left(px(left_px - (1.0 - delta) * 6.0)),
                     ),

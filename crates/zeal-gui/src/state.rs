@@ -798,6 +798,11 @@ impl GuiState {
             {
                 KeyTarget::ThreadRename
             }
+            InputFocus::ProjectRename
+                if self.left_pane_open && self.left_pane.renaming_project_workspace.is_some() =>
+            {
+                KeyTarget::ProjectRename
+            }
             _ => KeyTarget::Composer,
         }
     }
@@ -969,6 +974,18 @@ impl GuiState {
                     cmds.push(save_cmd);
                 }
                 return cmds;
+            }
+            PendingConfirmation::DeleteProject {
+                workspace_root,
+                session_ids,
+                ..
+            } => {
+                self.left_pane.forget_project(workspace_root);
+                if let Some(active_id) = self.active_session_id.as_deref()
+                    && session_ids.iter().any(|id| id == active_id)
+                {
+                    self.active_session_id = None;
+                }
             }
             _ => {}
         }

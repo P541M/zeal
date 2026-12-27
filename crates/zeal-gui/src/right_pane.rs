@@ -827,6 +827,22 @@ pub struct LeftPaneState {
     pub rename_draft: String,
     /// Whether the collapsible `Archived` section in the left pane is expanded.
     pub show_archived: bool,
+    /// Project (`workspace_root`) whose 3-dots overflow menu is currently open.
+    pub project_menu_workspace: Option<String>,
+    /// Window-space `(x, y)` position where the project 3-dots trigger was clicked.
+    pub project_menu_anchor: Option<(i32, i32)>,
+    /// Normalized workspace keys pinned to the top of the project list.
+    pub pinned_projects: HashSet<String>,
+    /// Custom user-renamed display names keyed by normalized workspace key.
+    pub project_display_names: HashMap<String, String>,
+    /// Project (`workspace_root`) currently being renamed inline in the left pane.
+    pub renaming_project_workspace: Option<String>,
+    /// Editable draft display name while `renaming_project_workspace` is active.
+    pub project_rename_draft: String,
+    /// Normalized workspace keys whose chat lists are currently collapsed.
+    pub collapsed_projects: HashSet<String>,
+    /// Custom user-defined order of normalized workspace keys.
+    pub project_order: Vec<String>,
 }
 
 impl LeftPaneState {
@@ -967,7 +983,150 @@ impl LeftPaneState {
         for (_, items) in &mut groups {
             items.sort_by_key(|s| std::cmp::Reverse(session_activity_ts(s)));
         }
+        let order_rank = |ws_root: &str| -> (bool, usize) {
+            let key = normalize_workspace_key(ws_root);
+            let pinned = self.pinned_projects.contains(&key);
+            let pos = self
+                .project_order
+                .iter()
+                .position(|k| k == &key)
+                .unwrap_or(usize::MAX);
+            (!pinned, pos)
+        };
+        groups.sort_by_key(|(ws_root, _)| order_rank(ws_root));
         groups
+    }
+
+    /// Closes any open project 3-dots overflow menu.
+    pub fn close_project_menu(&mut self) {
+        self.project_menu_workspace = None;
+        self.project_menu_anchor = None;
+    }
+
+    /// Returns `true` if the project is pinned to the top of the sidebar.
+    #[must_use]
+    pub fn is_project_pinned(&self, workspace_root: &str) -> bool {
+        self.pinned_projects
+            .contains(&normalize_workspace_key(workspace_root))
+    }
+
+    /// Toggles pin state for a project workspace.
+    pub fn toggle_pin_project(&mut self, workspace_root: &str) -> bool {
+        let key = normalize_workspace_key(workspace_root);
+        if self.pinned_projects.remove(&key) {
+            false
+        } else {
+            self.pinned_projects.insert(key);
+            true
+        }
+    }
+
+    /// Returns the display name for a project (custom renamed label or folder basename).
+    #[must_use]
+    pub fn project_display_name(&self, workspace_root: &str) -> String {
+        let key = normalize_workspace_key(workspace_root);
+        if let Some(custom) = self.project_display_names.get(&key)
+            && !custom.trim().is_empty()
+        {
+            return sanitize_single_line(custom);
+        }
+        let base = std::path::Path::new(workspace_root)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| workspace_root.to_string());
+        sanitize_single_line(&base)
+    }
+
+    /// Begins inline renaming for `workspace_root`.
+    pub fn start_project_rename(&mut self, workspace_root: String, current_name: &str) {
+        self.close_project_menu();
+        self.close_thread_menu();
+        self.renaming_session_id = None;
+        self.renaming_project_workspace = Some(workspace_root);
+        self.project_rename_draft = current_name.to_string();
+    }
+
+    /// Cancels any active inline project rename.
+    pub fn cancel_project_rename(&mut self) {
+        self.renaming_project_workspace = None;
+        self.project_rename_draft.clear();
+    }
+
+    /// Commits the active inline project rename, resetting to folder basename if blank.
+    pub fn commit_project_rename(&mut self) {
+        if let Some(ws_root) = self.renaming_project_workspace.take() {
+            let key = normalize_workspace_key(&ws_root);
+            let trimmed = self.project_rename_draft.trim().to_string();
+            if trimmed.is_empty() {
+                self.project_display_names.remove(&key);
+            } else {
+                self.project_display_names.insert(key, trimmed);
+            }
+        }
+        self.project_rename_draft.clear();
+    }
+
+    /// Returns `true` if the project's chat list is collapsed.
+    #[must_use]
+    pub fn is_project_collapsed(&self, workspace_root: &str) -> bool {
+        self.collapsed_projects
+            .contains(&normalize_workspace_key(workspace_root))
+    }
+
+    /// Toggles collapsed state for a project.
+    pub fn toggle_project_collapsed(&mut self, workspace_root: &str) -> bool {
+        let key = normalize_workspace_key(workspace_root);
+        if self.collapsed_projects.remove(&key) {
+            false
+        } else {
+            self.collapsed_projects.insert(key);
+            true
+        }
+    }
+
+    /// Moves `from_ws` to the position of `target_index` in the visible project list.
+    pub fn reorder_project(
+        &mut self,
+        current_order: &[String],
+        from_ws: &str,
+        target_index: usize,
+    ) {
+        let mut keys: Vec<String> = current_order
+            .iter()
+            .map(|w| normalize_workspace_key(w))
+            .collect();
+        let from_key = normalize_workspace_key(from_ws);
+        let Some(old_idx) = keys.iter().position(|k| k == &from_key) else {
+            return;
+        };
+        let item = keys.remove(old_idx);
+        let insert_idx = target_index.min(keys.len());
+        keys.insert(insert_idx, item);
+        self.project_order = keys;
+    }
+
+    /// Removes local UI metadata for a deleted project.
+    pub fn forget_project(&mut self, workspace_root: &str) {
+        let key = normalize_workspace_key(workspace_root);
+        self.pinned_projects.remove(&key);
+        self.project_display_names.remove(&key);
+        self.collapsed_projects.remove(&key);
+        self.project_order.retain(|k| k != &key);
+        if self
+            .project_menu_workspace
+            .as_deref()
+            .is_some_and(|w| normalize_workspace_key(w) == key)
+        {
+            self.close_project_menu();
+        }
+        if self
+            .renaming_project_workspace
+            .as_deref()
+            .is_some_and(|w| normalize_workspace_key(w) == key)
+        {
+            self.cancel_project_rename();
+        }
     }
 
     /// Returns archived sessions matching `thread_filter`, ordered most-recent first.
