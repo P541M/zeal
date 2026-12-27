@@ -212,13 +212,22 @@ fn blend_rgb(base: u32, target: u32, weight: f32, alpha: u8) -> u32 {
 /// Semantic RGBA palette for the Zeal GPUI frontend.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThemeTokens {
+    /// Outer window frame, titlebar, and left sidebar chrome tone.
+    pub bg_chrome: u32,
     pub bg_canvas: u32,
     pub bg_surface: u32,
     pub bg_surface_elevated: u32,
     pub bg_user_bubble: u32,
     pub bg_pill: u32,
     pub bg_code: u32,
+    /// Ultra-subtle whisper edge for cards and inset panes.
     pub border_hairline: u32,
+    /// Slightly crisper edge for floating popovers, inputs, and composer.
+    pub border_subtle: u32,
+    /// Gentle hover tint for borderless rows.
+    pub row_hover: u32,
+    /// Dimmed backdrop behind modal overlays.
+    pub modal_backdrop: u32,
     pub text_primary: u32,
     pub text_secondary: u32,
     pub text_muted: u32,
@@ -236,13 +245,17 @@ impl ThemeTokens {
     pub const fn for_mode(mode: ThemeMode, surface: SurfaceStyle) -> Self {
         match (mode, surface) {
             (ThemeMode::Light, SurfaceStyle::Solid) => Self {
-                bg_canvas: 0xF7F7F5FF,
+                bg_chrome: 0xEFEFEDFF,
+                bg_canvas: 0xF9F9F7FF,
                 bg_surface: 0xFFFFFFFF,
-                bg_surface_elevated: 0xF0F0ECFF,
+                bg_surface_elevated: 0xF2F2EEFF,
                 bg_user_bubble: 0xFAF0E8FF,
-                bg_pill: 0xECECE8FF,
+                bg_pill: 0xEAEAE5FF,
                 bg_code: 0xF1F3F5FF,
-                border_hairline: 0xDCDDDAFF,
+                border_hairline: 0x00000010,
+                border_subtle: 0x0000001A,
+                row_hover: 0x00000008,
+                modal_backdrop: 0x00000055,
                 text_primary: 0x1A1B1EFF,
                 text_secondary: 0x4A4E57FF,
                 text_muted: 0x7A808AFF,
@@ -253,13 +266,17 @@ impl ThemeTokens {
                 danger: 0xC0392BFF,
             },
             (ThemeMode::Light, SurfaceStyle::Frosted) => Self {
-                bg_canvas: 0xF4F5F3C8,
-                bg_surface: 0xFFFFFFCC,
+                bg_chrome: 0xF0F1EE9E,
+                bg_canvas: 0xFAFAFCC0,
+                bg_surface: 0xFFFFFFCE,
                 bg_surface_elevated: 0xF2F3F0D6,
                 bg_user_bubble: 0xF7EBDFDC,
-                bg_pill: 0xE9EAE6CC,
+                bg_pill: 0xE8E9E4CC,
                 bg_code: 0xEFF2F5D9,
-                border_hairline: 0xC8CCC699,
+                border_hairline: 0x00000014,
+                border_subtle: 0x0000001F,
+                row_hover: 0x0000000A,
+                modal_backdrop: 0x00000040,
                 text_primary: 0x18191CFF,
                 text_secondary: 0x444852FF,
                 text_muted: 0x6F7580FF,
@@ -270,16 +287,20 @@ impl ThemeTokens {
                 danger: 0xB93426FF,
             },
             (ThemeMode::Dark, SurfaceStyle::Solid) => Self {
-                bg_canvas: 0x0A0A0BFF,
-                bg_surface: 0x111113FF,
-                bg_surface_elevated: 0x19191CFF,
+                bg_chrome: 0x101012FF,
+                bg_canvas: 0x151518FF,
+                bg_surface: 0x1B1B1FFF,
+                bg_surface_elevated: 0x232328FF,
                 bg_user_bubble: 0x241B16FF,
-                bg_pill: 0x1D1D21FF,
-                bg_code: 0x070708FF,
-                border_hairline: 0x232327FF,
-                text_primary: 0xEDEDEEFF,
+                bg_pill: 0x26262CFF,
+                bg_code: 0x111114FF,
+                border_hairline: 0xFFFFFF0D,
+                border_subtle: 0xFFFFFF14,
+                row_hover: 0xFFFFFF08,
+                modal_backdrop: 0x0000006E,
+                text_primary: 0xECECEFFF,
                 text_secondary: 0xA1A1AAFF,
-                text_muted: 0x6B6B73FF,
+                text_muted: 0x6E6E77FF,
                 accent: 0xFFB380FF,
                 accent_soft: 0x2E2018FF,
                 success: 0x52C480FF,
@@ -287,16 +308,20 @@ impl ThemeTokens {
                 danger: 0xE86A60FF,
             },
             (ThemeMode::Dark, SurfaceStyle::Frosted) => Self {
-                bg_canvas: 0x0A0A0BC8,
-                bg_surface: 0x111113D0,
-                bg_surface_elevated: 0x1A1A1DDA,
+                bg_chrome: 0x0E0E1294,
+                bg_canvas: 0x141418B8,
+                bg_surface: 0x1C1C22C7,
+                bg_surface_elevated: 0x24242BD4,
                 bg_user_bubble: 0x281E18DC,
-                bg_pill: 0x1F1F23CC,
-                bg_code: 0x070708DC,
-                border_hairline: 0xFFFFFF1C,
+                bg_pill: 0x282830CC,
+                bg_code: 0x101014CC,
+                border_hairline: 0xFFFFFF14,
+                border_subtle: 0xFFFFFF1F,
+                row_hover: 0xFFFFFF0A,
+                modal_backdrop: 0x00000059,
                 text_primary: 0xF0F0F2FF,
                 text_secondary: 0xACABB5FF,
-                text_muted: 0x767680FF,
+                text_muted: 0x7A7A85FF,
                 accent: 0xFFBE92FF,
                 accent_soft: 0x35251CCC,
                 success: 0x5CD08AFF,
@@ -353,13 +378,7 @@ impl ThemeTokens {
         let (r, g, b) = unpack_rgb(self.bg_surface);
         let is_dark = (r as u16 + g as u16 + b as u16) < 384;
         if is_dark {
-            // Solid slightly lifted dark card for crisp contrast over the deep canvas.
-            pack_rgba(
-                r.saturating_add(4),
-                g.saturating_add(4),
-                b.saturating_add(4),
-                0xFF,
-            )
+            0x1B1B1FFF
         } else {
             pack_rgba(r, g, b, 0xFF)
         }
