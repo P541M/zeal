@@ -447,10 +447,19 @@ pub struct ReviewConfig {
 pub struct AppearanceConfig {
     /// `dark`, `light`, or `system`.
     pub theme_mode: String,
+    /// `default`, `catppuccin`, `everforest`, `gruvbox_material`, `one_pro`,
+    /// `tokyo_night`, `nord`, `rose_pine`, or `solarized`.
+    pub theme_preset: String,
     /// `solid` or `frosted`.
     pub surface_style: String,
+    /// Window background opacity percentage (`35..=100`).
+    pub window_opacity: u8,
     /// `#rrggbb`, or empty for the accent color of the theme.
     pub accent_color: String,
+    /// `geist`, `inter`, `ibm_plex_sans`, or `system`.
+    pub ui_font: String,
+    /// `geist_mono`, `jetbrains_mono`, `commit_mono`, `ibm_plex_mono`, or `system`.
+    pub mono_font: String,
     pub ui_font_size: u16,
     pub mono_font_size: u16,
     /// `comfortable` or `compact`.
@@ -462,8 +471,12 @@ impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
             theme_mode: "dark".to_string(),
+            theme_preset: "default".to_string(),
             surface_style: "solid".to_string(),
+            window_opacity: 100,
             accent_color: String::new(),
+            ui_font: "geist".to_string(),
+            mono_font: "geist_mono".to_string(),
             ui_font_size: 14,
             mono_font_size: 13,
             density: "comfortable".to_string(),
@@ -481,7 +494,41 @@ impl AppearanceConfig {
             Err(format!("{key} must be one of: {}", allowed.join(", ")))
         };
         one_of("theme_mode", &self.theme_mode, &["dark", "light", "system"])?;
+        one_of(
+            "theme_preset",
+            &self.theme_preset,
+            &[
+                "default",
+                "catppuccin",
+                "everforest",
+                "gruvbox_material",
+                "one_pro",
+                "tokyo_night",
+                "nord",
+                "rose_pine",
+                "solarized",
+            ],
+        )?;
         one_of("surface_style", &self.surface_style, &["solid", "frosted"])?;
+        if !(35..=100).contains(&self.window_opacity) {
+            return Err("window_opacity must be between 35 and 100".to_string());
+        }
+        one_of(
+            "ui_font",
+            &self.ui_font,
+            &["geist", "inter", "ibm_plex_sans", "system"],
+        )?;
+        one_of(
+            "mono_font",
+            &self.mono_font,
+            &[
+                "geist_mono",
+                "jetbrains_mono",
+                "commit_mono",
+                "ibm_plex_mono",
+                "system",
+            ],
+        )?;
         one_of("density", &self.density, &["comfortable", "compact"])?;
         let is_color = self
             .accent_color

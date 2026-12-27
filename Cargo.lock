@@ -8160,6 +8160,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "lucide-static-svg",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "tempfile",
@@ -8170,6 +8171,7 @@ dependencies = [
  "tracing",
  "uuid",
  "vt100",
+ "windows-sys 0.61.2",
  "zeal-core",
  "zeal-daemon",
  "zeal-llm",

@@ -826,6 +826,30 @@ impl EventStore {
         self.get_session(session_id)
     }
 
+    /// Reassigns a session to a different project workspace root.
+    pub fn move_session_workspace(
+        &self,
+        session_id: &str,
+        workspace_root: &str,
+    ) -> Result<SessionRecord, CoreError> {
+        let trimmed = workspace_root.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidData(
+                "workspace root cannot be empty".to_string(),
+            ));
+        }
+        let conn = self.lock_conn()?;
+        let updated = conn.execute(
+            "UPDATE sessions SET workspace_root = ?1 WHERE id = ?2",
+            params![trimmed, session_id],
+        )?;
+        if updated == 0 {
+            return Err(CoreError::SessionNotFound(session_id.to_string()));
+        }
+        drop(conn);
+        self.get_session(session_id)
+    }
+
     /// Updates whether a session is archived (archiving also unpins it).
     pub fn archive_session(
         &self,

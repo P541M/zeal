@@ -6,14 +6,21 @@ use crate::actions::{
     term_color_packed,
 };
 use crate::anim::{ease_out_cubic, popup_duration};
-use crate::icons::{Icon, lucide_icon};
-use crate::right_pane::{DiffRow, FileRow, MAX_LISTED_ENTRIES, RightPaneTab};
+use crate::icons::{Icon, lucide_icon, provider_logo};
+use crate::models::ReasoningLevel;
+use crate::right_pane::{
+    DiffRow, FileRow, FileTreeRow, MAX_LISTED_ENTRIES, RightPaneTab, RightPaneTabEntry,
+};
+use crate::syntax::{SyntaxLang, highlight_code_line};
 use crate::terminal_model::TerminalCell;
-use crate::theme::ThemeTokens;
-use crate::views::{MONO_FONT, TERM_PADDING_PX, ZealGuiApp, caret_bar, text_tooltip};
+use crate::theme::{ThemeTokens, font_size, radius};
+use crate::views::{
+    PaneResizeSide, TERM_PADDING_PX, ZealGuiApp, caret_bar, composer, text_tooltip,
+};
 use gpui::{
-    Animation, AnimationExt, Context, FontWeight, IntoElement, ParentElement, ScrollDelta, Styled,
-    canvas, div, prelude::*, px, uniform_list,
+    Animation, AnimationExt, BoxShadow, Context, CursorStyle, FontWeight, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, ScrollDelta, Styled, StyledText, canvas, div, point, prelude::*,
+    px, rgba, uniform_list,
 };
 use zeal_protocol::{CheckpointKind, ClientCommand, DiffLineKind, ReviewSeverity};
 
@@ -26,6 +33,7 @@ struct RightPaneOptionMeta {
     icon: Icon,
     launcher_label: &'static str,
     tab_label: &'static str,
+    keycap: &'static str,
 }
 
 const RIGHT_PANE_OPTIONS: &[RightPaneOptionMeta] = &[
@@ -34,30 +42,35 @@ const RIGHT_PANE_OPTIONS: &[RightPaneOptionMeta] = &[
         icon: Icon::FileDiff,
         launcher_label: "Review",
         tab_label: "Review",
+        keycap: "1",
     },
     RightPaneOptionMeta {
         tab: RightPaneTab::Files,
         icon: Icon::File,
         launcher_label: "Files",
         tab_label: "Files",
+        keycap: "2",
     },
     RightPaneOptionMeta {
         tab: RightPaneTab::Terminal,
         icon: Icon::SquareTerminal,
         launcher_label: "Terminal",
         tab_label: "Terminal",
+        keycap: "3",
     },
     RightPaneOptionMeta {
         tab: RightPaneTab::SideChat,
         icon: Icon::MessageSquarePlus,
         launcher_label: "Side Question",
         tab_label: "Side Chat",
+        keycap: "4",
     },
     RightPaneOptionMeta {
         tab: RightPaneTab::Checkpoints,
         icon: Icon::Clock,
         launcher_label: "History",
         tab_label: "History",
+        keycap: "5",
     },
 ];
 
@@ -68,9 +81,9 @@ fn tab_meta(tab: RightPaneTab) -> &'static RightPaneOptionMeta {
         .unwrap_or(&RIGHT_PANE_OPTIONS[0])
 }
 
-fn dynamic_tab_title(app: &ZealGuiApp, tab: RightPaneTab) -> String {
-    if tab == RightPaneTab::Files
-        && let Some(path) = app.state.right_pane.files.open_path.as_deref()
+fn dynamic_tab_title(app: &ZealGuiApp, entry: RightPaneTabEntry) -> String {
+    if entry.kind == RightPaneTab::Files
+        && let Some(path) = app.state.right_pane.open_file_path_for_tab(entry)
     {
         let name = std::path::Path::new(path)
             .file_name()
@@ -80,7 +93,12 @@ fn dynamic_tab_title(app: &ZealGuiApp, tab: RightPaneTab) -> String {
             return sanitize_single_line(&name);
         }
     }
-    tab_meta(tab).tab_label.to_string()
+    let base = tab_meta(entry.kind).tab_label;
+    if entry.instance > 1 {
+        format!("{base} {}", entry.instance)
+    } else {
+        base.to_string()
+    }
 }
 
 pub(crate) fn render_right_pane(
@@ -89,119 +107,221 @@ pub(crate) fn render_right_pane(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let open_tabs = app.state.right_pane.open_tabs.clone();
+    let tab_entries = app.state.right_pane.tab_entries.clone();
+    let active_tab_id = app.state.right_pane.active_tab_id;
     let visible_tab = app.state.right_pane.visible_tab();
     let launcher_open = visible_tab.is_none();
-    let has_tabs = !open_tabs.is_empty();
+    let has_tabs = !tab_entries.is_empty();
     let code_cols = |other: f32| ((width - other).max(0.0) / app.code_cell_width) as usize;
     let diff_cols = code_cols(CODE_ROW_PADDING);
-    let file_cols = code_cols(CODE_ROW_PADDING + LINE_NUMBER_WIDTH);
 
     let tab_bar = if has_tabs {
-        let mut bar = div()
+        let terminal_active = visible_tab == Some(RightPaneTab::Terminal);
+        let term_scroll_offset = if terminal_active {
+            app.state.active_terminal().map_or(0, |s| s.scroll_offset())
+        } else {
+            0
+        };
+        let term_running = terminal_active && app.is_shell_running();
+
+        let mut tabs_row = div()
+            .id("right-tab-strip")
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll()
             .flex()
             .items_center()
-            .gap_1()
-            .px_2()
-            .py_1p5()
-            .overflow_hidden()
-            .bg(ThemeTokens::color(tokens.bg_surface));
+            .gap_1();
 
-        for (idx, tab) in open_tabs.iter().copied().enumerate() {
-            let meta = tab_meta(tab);
-            let title = dynamic_tab_title(app, tab);
-            let is_active = visible_tab == Some(tab);
+        for (idx, entry) in tab_entries.iter().copied().enumerate() {
+            let meta = tab_meta(entry.kind);
+            let title = dynamic_tab_title(app, entry);
+            let is_active = !launcher_open && active_tab_id == Some(entry.id);
             let icon_color = if is_active {
                 tokens.text_primary
             } else {
-                tokens.text_secondary
+                tokens.text_muted
             };
+            let tab_grp = format!("right-tab-grp-{idx}");
+            let tab_id = entry.id;
 
-            bar = bar.child(
+            tabs_row = tabs_row.child(
                 div()
                     .id(("right-tab", idx))
+                    .group(tab_grp.clone())
                     .cursor_pointer()
-                    .min_w_0()
-                    .px_2()
-                    .py_1()
-                    .rounded_xl()
+                    .flex_shrink_0()
+                    .min_w(px(100.0))
+                    .max_w(px(152.0))
+                    .h(px(28.0))
+                    .px_2p5()
+                    .rounded(px(radius::ROW))
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap_1p5()
-                    .bg(ThemeTokens::color(if is_active {
-                        tokens.bg_surface_elevated
-                    } else {
-                        tokens.bg_surface
-                    }))
+                    .when(is_active, |el| {
+                        el.bg(ThemeTokens::color(tokens.surface_subtle))
+                    })
+                    .when(!is_active, |el| {
+                        el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
+                    })
                     .text_color(ThemeTokens::color(if is_active {
                         tokens.text_primary
                     } else {
                         tokens.text_secondary
                     }))
-                    .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
-                    .child(lucide_icon(meta.icon, 13.0, icon_color))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
-                            .max_w(px(136.0))
-                            .truncate()
-                            .text_xs()
-                            .child(title),
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(lucide_icon(meta.icon, 13.0, icon_color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(font_size::TRIGGER))
+                                    .font_weight(if is_active {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .child(title),
+                            ),
                     )
                     .child(
                         div()
                             .id(("right-tab-close", idx))
                             .cursor_pointer()
+                            .flex_shrink_0()
                             .p_0p5()
                             .rounded_full()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                            .opacity(if is_active { 1.0 } else { 0.0 })
+                            .group_hover(tab_grp, |s| s.opacity(1.0))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
                             .tooltip(text_tooltip("Close tab", tokens))
                             .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
                                 cx.stop_propagation();
-                                app.close_right_tab(tab, cx);
+                                app.close_right_tab_id(tab_id, cx);
                             })),
                     )
                     .on_click(cx.listener(move |app, _ev, _w, cx| {
-                        app.select_right_tab(tab, cx);
+                        app.activate_right_tab_id(tab_id, cx);
                     })),
             );
         }
 
-        bar = bar.child(
-            div()
-                .id("right-pane-new-tab-btn")
-                .cursor_pointer()
-                .w(px(24.0))
-                .h(px(24.0))
-                .flex_shrink_0()
-                .rounded_full()
-                .bg(ThemeTokens::color(if launcher_open {
-                    tokens.accent_soft
+        let new_tab_btn = div()
+            .id("right-pane-new-tab-btn")
+            .cursor_pointer()
+            .w(px(26.0))
+            .h(px(26.0))
+            .flex_shrink_0()
+            .rounded(px(radius::ROW))
+            .when(launcher_open, |el| {
+                el.bg(ThemeTokens::color(tokens.surface_active_item))
+            })
+            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(lucide_icon(
+                Icon::Plus,
+                13.5,
+                if launcher_open {
+                    tokens.text_primary
                 } else {
-                    tokens.bg_pill
-                }))
-                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(lucide_icon(
-                    Icon::Plus,
-                    13.0,
-                    if launcher_open {
-                        tokens.accent
-                    } else {
-                        tokens.text_secondary
-                    },
-                ))
-                .tooltip(text_tooltip("Open tool tab", tokens))
-                .on_click(cx.listener(|app, _ev, _w, cx| {
-                    app.toggle_right_launcher(cx);
-                })),
-        );
+                    tokens.text_secondary
+                },
+            ))
+            .tooltip(text_tooltip("Open tool tab", tokens))
+            .on_click(cx.listener(|app, _ev, _w, cx| {
+                app.toggle_right_launcher(cx);
+            }));
+
+        let bar = div()
+            .h(px(40.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_1p5()
+            .px_2p5()
+            .child(tabs_row)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .child(new_tab_btn)
+                    .when(terminal_active, |row| {
+                        row.when(term_scroll_offset > 0, |actions| {
+                            actions.child(
+                                div()
+                                    .id("term-bottom")
+                                    .cursor_pointer()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(radius::TRIGGER))
+                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.accent_text))
+                                    .child("Bottom")
+                                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                                        if let Some(screen) = app.state.active_terminal_mut() {
+                                            screen.scroll_to_bottom();
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("term-restart")
+                                .cursor_pointer()
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .rounded(px(radius::TRIGGER))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .tooltip(text_tooltip("Restart terminal", tokens))
+                                .child(lucide_icon(Icon::RotateCcw, 13.0, tokens.text_secondary))
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                    app.restart_terminal(cx);
+                                })),
+                        )
+                        .when(term_running, |actions| {
+                            actions.child(
+                                div()
+                                    .id("term-close")
+                                    .cursor_pointer()
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(px(radius::TRIGGER))
+                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(text_tooltip("Stop shell", tokens))
+                                    .child(lucide_icon(Icon::Square, 12.0, tokens.text_secondary))
+                                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                                        app.close_terminal(cx);
+                                    })),
+                            )
+                        })
+                    }),
+            );
         Some(bar)
     } else {
         None
@@ -213,9 +333,7 @@ pub(crate) fn render_right_pane(
         Some(RightPaneTab::Diffs) => {
             render_diffs_tab(app, diff_cols, tokens, cx).into_any_element()
         }
-        Some(RightPaneTab::Files) => {
-            render_files_tab(app, file_cols, tokens, cx).into_any_element()
-        }
+        Some(RightPaneTab::Files) => render_files_tab(app, width, tokens, cx).into_any_element(),
         Some(RightPaneTab::Checkpoints) => {
             render_checkpoints_tab(app, tokens, cx).into_any_element()
         }
@@ -228,17 +346,12 @@ pub(crate) fn render_right_pane(
         .h_full()
         .flex()
         .flex_col()
-        .bg(ThemeTokens::color(tokens.bg_surface))
         .when_some(tab_bar, |pane, bar| pane.child(bar))
         .child(
             div()
                 .flex_1()
                 .min_h_0()
-                .mr_1p5()
-                .mb_1p5()
-                .rounded_xl()
                 .overflow_hidden()
-                .bg(ThemeTokens::color(tokens.bg_canvas))
                 .flex()
                 .flex_col()
                 .child(body),
@@ -250,23 +363,36 @@ fn render_right_pane_launcher(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let open_tabs = &app.state.right_pane.open_tabs;
     let dur = popup_duration(app.state.appearance.reduced_motion);
 
-    let mut list = div().w_full().max_w(px(260.0)).flex().flex_col().gap_1();
+    let mut list = div()
+        .w_full()
+        .max_w(px(260.0))
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(
+            div()
+                .px_2p5()
+                .pb_1p5()
+                .text_size(px(font_size::SECTION_HEADER))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child("Open"),
+        );
 
     for (idx, opt) in RIGHT_PANE_OPTIONS.iter().enumerate() {
         let tab = opt.tab;
-        let already_open = open_tabs.contains(&tab);
+        let open_count = app.state.right_pane.count_tabs_of_kind(tab);
         list = list.child(
             div()
                 .id(("right-launcher-item", idx))
                 .cursor_pointer()
                 .w_full()
-                .px_3()
-                .py_2()
-                .rounded_xl()
-                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                .h(px(32.0))
+                .px_2p5()
+                .rounded(px(radius::ROW))
+                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -277,30 +403,58 @@ fn render_right_pane_launcher(
                         .items_center()
                         .gap_2p5()
                         .min_w_0()
-                        .child(lucide_icon(opt.icon, 16.0, tokens.text_secondary))
+                        .child(lucide_icon(opt.icon, 15.0, tokens.text_secondary))
                         .child(
                             div()
-                                .text_sm()
+                                .text_size(px(font_size::BASE))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(ThemeTokens::color(tokens.text_primary))
                                 .truncate()
                                 .child(opt.launcher_label),
                         ),
                 )
-                .when(already_open, |row| {
-                    row.child(
-                        div()
-                            .flex_shrink_0()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_md()
-                            .bg(ThemeTokens::color(tokens.bg_pill))
-                            .text_xs()
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child("Open"),
-                    )
-                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when(open_count == 1, |row| {
+                            row.child(
+                                div()
+                                    .size(px(5.0))
+                                    .rounded_full()
+                                    .bg(ThemeTokens::color(tokens.accent)),
+                            )
+                        })
+                        .when(open_count > 1, |row| {
+                            row.child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .bg(ThemeTokens::color(tokens.accent_soft))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ThemeTokens::color(tokens.accent_text))
+                                    .child(format!("{open_count}")),
+                            )
+                        })
+                        .child(
+                            div()
+                                .size(px(20.0))
+                                .rounded(px(radius::KEYCAP))
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(font_size::CAPTION))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(opt.keycap),
+                        ),
+                )
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
-                    app.select_right_tab(tab, cx);
+                    app.open_new_right_tab(tab, cx);
                 })),
         );
     }
@@ -310,10 +464,11 @@ fn render_right_pane_launcher(
         .flex_1()
         .min_h_0()
         .w_full()
-        .p_6()
+        .px(px(24.0))
+        .py_6()
         .flex()
         .flex_col()
-        .items_center()
+        .items_start()
         .justify_center()
         .child(list)
         .with_animation(
@@ -328,209 +483,435 @@ fn render_side_chat_tab(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let side = &app.state.right_pane.side_chat;
+    let state = &app.state;
+    let side = &state.right_pane.side_chat;
     let streaming = side.is_streaming();
-    let focused = app.state.key_target() == KeyTarget::SideChat;
-
-    let mut entries_el = div()
-        .id("side-chat-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .p_2()
-        .flex()
-        .flex_col()
-        .gap_2();
-
-    if side.entries.is_empty() {
-        entries_el = entries_el.child(
-            div()
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .p_2()
-                .child("Quick side questions without polluting the main chat context."),
-        );
+    let focused = state.key_target() == KeyTarget::SideChat;
+    let is_empty_chat = side.entries.is_empty();
+    let has_side_input =
+        !state.side_chat_input.trim().is_empty() || !state.side_attached_files.is_empty();
+    let input_display = if state.side_chat_input.is_empty() {
+        "Ask a side question…".to_string()
     } else {
-        for (idx, entry) in side.entries.iter().enumerate() {
-            let q_seq = entry.question_seq;
-            let mut card = div()
-                .id(("side-entry", idx))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_2()
-                .rounded_lg()
-                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child(format!("Q: {}", sanitize_untrusted_text(&entry.question))),
-                );
-
-            match &entry.answer {
-                None => {
-                    card = card.child(
-                        div()
-                            .text_xs()
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child("Thinking…"),
-                    );
-                }
-                Some(Ok(ans)) => {
-                    card = card
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(sanitize_untrusted_text(ans)),
-                        )
-                        .child(div().flex().items_center().justify_end().pt_1().child(
-                            if entry.promoted {
-                                div()
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(tokens.success))
-                                    .child("Promoted to main")
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .id(("promote-side", idx))
-                                    .cursor_pointer()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .bg(ThemeTokens::color(tokens.bg_pill))
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(tokens.accent))
-                                    .child("Promote to Main")
-                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                        if let Some(sid) = app.state.active_session_id.as_deref() {
-                                            let cmd = app
-                                                .state
-                                                .right_pane
-                                                .side_chat
-                                                .build_promote_command(sid, Some(q_seq));
-                                            app.send(cmd);
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .into_any_element()
-                            },
-                        ));
-                }
-                Some(Err(err)) => {
-                    card = card.child(
-                        div()
-                            .text_xs()
-                            .text_color(ThemeTokens::color(tokens.danger))
-                            .child(format!("Error: {}", sanitize_untrusted_text(err))),
-                    );
-                }
-            }
-            entries_el = entries_el.child(card);
-        }
-    }
-
-    let input_display = if app.state.side_chat_input.is_empty() {
-        "Ask a side question… (Enter to send)".to_string()
-    } else {
-        app.state.side_chat_input.clone()
+        state.side_chat_input.clone()
     };
 
-    div()
-        .flex_1()
-        .min_h_0()
+    let active_spec = state.active_model_spec();
+    let active_reasoning = state.active_reasoning_level();
+    let inline_reasoning = active_reasoning.filter(|&lvl| lvl != ReasoningLevel::Off);
+
+    let side_composer = div()
+        .relative()
+        .w_full()
+        .max_w(px(520.0))
         .flex()
         .flex_col()
-        .child(entries_el)
+        .gap_2()
         .child(
             div()
-                .p_2()
-                .pt_3()
+                .id("side-chat-input")
+                .cursor_text()
+                .w_full()
+                .px_3p5()
+                .py_3()
+                .rounded(px(radius::COMPOSER))
+                .border_1()
+                .border_color(ThemeTokens::color(if focused {
+                    tokens.border_focus
+                } else {
+                    tokens.border_subtle
+                }))
+                .bg(ThemeTokens::color(tokens.surface_composer))
+                .shadow(vec![BoxShadow {
+                    color: rgba(0x0000_0029).into(),
+                    offset: point(px(0.0), px(6.0)),
+                    blur_radius: px(20.0),
+                    spread_radius: px(0.0),
+                }])
                 .flex()
                 .flex_col()
-                .gap_1p5()
+                .gap_2p5()
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    app.state.input_focus = InputFocus::SideChatInput;
+                    cx.notify();
+                }))
+                .when(!state.side_attached_files.is_empty(), |box_el| {
+                    let mut chips = div().flex().flex_wrap().items_center().gap_1p5();
+                    for (idx, file) in state.side_attached_files.iter().enumerate() {
+                        let icon = if file.is_image {
+                            Icon::Image
+                        } else {
+                            Icon::FileText
+                        };
+                        chips = chips.child(
+                            div()
+                                .id(("side-attached-file-chip", idx))
+                                .px_2()
+                                .py_0p5()
+                                .rounded_xl()
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.border_hairline))
+                                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(lucide_icon(icon, 12.0, tokens.text_secondary))
+                                .child(
+                                    div()
+                                        .max_w(px(140.0))
+                                        .text_xs()
+                                        .text_color(ThemeTokens::color(tokens.text_primary))
+                                        .truncate()
+                                        .child(sanitize_single_line(&file.name)),
+                                )
+                                .child(
+                                    div()
+                                        .id(("remove-side-attached-file", idx))
+                                        .cursor_pointer()
+                                        .p_0p5()
+                                        .rounded_full()
+                                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(lucide_icon(Icon::X, 10.5, tokens.text_muted))
+                                        .tooltip(text_tooltip("Remove attachment", tokens))
+                                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                            cx.stop_propagation();
+                                            app.state.remove_side_attached_file(idx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        );
+                    }
+                    box_el.child(chips)
+                })
                 .child(
                     div()
-                        .id("side-chat-input")
-                        .cursor_text()
-                        .min_h(px(34.0))
-                        .p_2()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(ThemeTokens::color(tokens.border_hairline))
-                        .bg(ThemeTokens::color(tokens.bg_canvas))
+                        .min_h(px(32.0))
+                        .pl(px(2.0))
                         .flex()
                         .items_center()
                         .flex_wrap()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(
-                            if app.state.side_chat_input.is_empty() {
-                                tokens.text_muted
-                            } else {
-                                tokens.text_primary
-                            },
-                        ))
-                        .when(focused && app.state.side_chat_input.is_empty(), |row| {
-                            row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                        .text_size(px(font_size::COMPOSER))
+                        .text_color(ThemeTokens::color(if state.side_chat_input.is_empty() {
+                            tokens.text_secondary
+                        } else {
+                            tokens.text_primary
+                        }))
+                        .when(focused && state.side_chat_input.is_empty(), |row| {
+                            row.child(caret_bar(app.caret_visible, 15.0, tokens))
                         })
                         .child(input_display)
-                        .when(focused && !app.state.side_chat_input.is_empty(), |row| {
-                            row.child(caret_bar(app.caret_visible, 13.0, tokens))
-                        })
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            app.state.input_focus = InputFocus::SideChatInput;
-                            cx.notify();
-                        })),
+                        .when(focused && !state.side_chat_input.is_empty(), |row| {
+                            row.child(caret_bar(app.caret_visible, 15.0, tokens))
+                        }),
                 )
                 .child(
                     div()
+                        .w_full()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap_1()
-                        .when(streaming, |row| {
-                            row.child(
-                                div()
-                                    .id("side-cancel-btn")
-                                    .cursor_pointer()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .bg(ThemeTokens::color(tokens.bg_pill))
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(tokens.danger))
-                                    .child("Cancel")
-                                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                                        if let Some(sid) = app.state.active_session_id.as_deref() {
-                                            let cmd = app
-                                                .state
-                                                .right_pane
-                                                .side_chat
-                                                .build_cancel_command(sid);
-                                            app.send(cmd);
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .id("side-attach-files-btn")
+                                        .cursor_pointer()
+                                        .flex_shrink_0()
+                                        .size(px(26.0))
+                                        .rounded_full()
+                                        .bg(ThemeTokens::color(tokens.surface_subtle))
+                                        .hover(|s| {
+                                            s.bg(ThemeTokens::color(tokens.surface_active_item))
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(lucide_icon(Icon::Plus, 13.5, tokens.text_secondary))
+                                        .tooltip(text_tooltip("Attach files or images", tokens))
+                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            cx.stop_propagation();
+                                            app.open_side_attach_file_picker(cx);
+                                        })),
+                                )
+                                .when(streaming, |slot| {
+                                    slot.child(
+                                        div()
+                                            .id("side-cancel-btn")
+                                            .cursor_pointer()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(radius::TRIGGER))
+                                            .bg(ThemeTokens::color(tokens.surface_button_secondary))
+                                            .hover(|s| {
+                                                s.bg(ThemeTokens::color(
+                                                    tokens.surface_button_secondary_hover,
+                                                ))
+                                            })
+                                            .text_xs()
+                                            .text_color(ThemeTokens::color(tokens.danger))
+                                            .child("Cancel")
+                                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(sid) =
+                                                    app.state.active_session_id.as_deref()
+                                                {
+                                                    let cmd = app
+                                                        .state
+                                                        .right_pane
+                                                        .side_chat
+                                                        .build_cancel_command(sid);
+                                                    app.send(cmd);
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                }),
+                        )
                         .child(
                             div()
                                 .id("side-send-btn")
-                                .cursor_pointer()
-                                .px_2p5()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(ThemeTokens::color(tokens.accent))
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.bg_canvas))
-                                .child("Ask")
+                                .when(has_side_input, |el| el.cursor_pointer())
+                                .flex_shrink_0()
+                                .size(px(26.0))
+                                .rounded_full()
+                                .bg(ThemeTokens::color(if has_side_input {
+                                    tokens.accent
+                                } else {
+                                    tokens.send_disabled_bg
+                                }))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .tooltip(text_tooltip("Send side question (Enter)", tokens))
+                                .child(lucide_icon(
+                                    Icon::ArrowUp,
+                                    13.0,
+                                    if has_side_input {
+                                        tokens.surface_canvas
+                                    } else {
+                                        tokens.send_disabled_fg
+                                    },
+                                ))
                                 .on_click(cx.listener(|app, _ev, _w, cx| {
+                                    cx.stop_propagation();
                                     app.submit_side_chat(cx);
                                 })),
                         ),
                 ),
         )
+        // Borderless Model Selector footer directly below side chat composer
+        .child(
+            div().flex().items_center().justify_between().px_1().child(
+                div()
+                    .id("side-model-selector-btn")
+                    .cursor_pointer()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(radius::TRIGGER))
+                    .when(app.side_model_menu_open, |el| {
+                        el.bg(ThemeTokens::color(tokens.surface_subtle))
+                    })
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(px(font_size::TRIGGER))
+                    .text_color(ThemeTokens::color(if app.side_model_menu_open {
+                        tokens.text_primary
+                    } else {
+                        tokens.text_secondary
+                    }))
+                    .child(provider_logo(
+                        active_spec.provider,
+                        13.0,
+                        tokens.text_secondary,
+                    ))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(sanitize_single_line(&active_spec.display_name)),
+                    )
+                    .when_some(inline_reasoning, |btn, lvl| {
+                        btn.child(
+                            div()
+                                .pl_0p5()
+                                .text_size(px(font_size::TRIGGER))
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child(lvl.tick_label()),
+                        )
+                    })
+                    .tooltip(text_tooltip("Select model & reasoning mode", tokens))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        cx.stop_propagation();
+                        app.state.model_menu_open = false;
+                        app.state.autonomy_menu_open = false;
+                        app.side_model_menu_open = !app.side_model_menu_open;
+                        cx.notify();
+                    })),
+            ),
+        )
+        // Reuse the main central composer's compact Model Selector popover
+        .when(app.side_model_menu_open, |el| {
+            el.child(composer::render_model_popover_anchored(
+                app,
+                is_empty_chat,
+                tokens,
+                cx,
+            ))
+        });
+
+    if is_empty_chat {
+        return div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .px_4()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(font_size::TRIGGER))
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child("Quick side questions without polluting the main chat context."),
+            )
+            .child(side_composer)
+            .into_any_element();
+    }
+
+    let mut entries_col = div()
+        .w_full()
+        .max_w(px(520.0))
+        .py_3()
+        .flex()
+        .flex_col()
+        .gap_2p5();
+
+    for (idx, entry) in side.entries.iter().enumerate() {
+        let q_seq = entry.question_seq;
+        let mut card = div()
+            .id(("side-entry", idx))
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .p_3()
+            .rounded(px(radius::CARD))
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .bg(ThemeTokens::color(tokens.surface_raised))
+            .child(
+                div()
+                    .text_size(px(font_size::BASE))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(sanitize_untrusted_text(&entry.question)),
+            );
+
+        match &entry.answer {
+            None => {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child("Thinking…"),
+                );
+            }
+            Some(Ok(ans)) => {
+                card = card
+                    .child(
+                        div()
+                            .text_size(px(font_size::BASE))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(sanitize_untrusted_text(ans)),
+                    )
+                    .child(div().flex().items_center().justify_end().pt_1().child(
+                        if entry.promoted {
+                            div()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.success))
+                                .child("Promoted to main")
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id(("promote-side", idx))
+                                .cursor_pointer()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(radius::TRIGGER))
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.accent_text))
+                                .child("Promote to Main")
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    if let Some(sid) = app.state.active_session_id.as_deref() {
+                                        let cmd = app
+                                            .state
+                                            .right_pane
+                                            .side_chat
+                                            .build_promote_command(sid, Some(q_seq));
+                                        app.send(cmd);
+                                        cx.notify();
+                                    }
+                                }))
+                                .into_any_element()
+                        },
+                    ));
+            }
+            Some(Err(err)) => {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.danger))
+                        .child(format!("Error: {}", sanitize_untrusted_text(err))),
+                );
+            }
+        }
+        entries_col = entries_col.child(card);
+    }
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id("side-chat-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px_4()
+                .flex()
+                .justify_center()
+                .child(entries_col),
+        )
+        .child(
+            div()
+                .w_full()
+                .px_4()
+                .pb_3()
+                .pt_2()
+                .flex()
+                .justify_center()
+                .child(side_composer),
+        )
+        .into_any_element()
 }
 
 fn render_diffs_tab(
@@ -580,6 +961,7 @@ fn render_diffs_tab(
                     let diffs = &app.state.right_pane.diffs;
                     let code_row_height = app.state.appearance.mono_row_height_px();
                     let mono_px = app.state.appearance.mono_px();
+                    let mono_family = app.state.appearance.mono_font_family();
                     let code_row = |bg: u32, color: u32, text: String| {
                         div()
                             .w_full()
@@ -587,7 +969,7 @@ fn render_diffs_tab(
                             .px_2()
                             .flex()
                             .items_center()
-                            .font_family(MONO_FONT)
+                            .font_family(mono_family)
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_size(px(mono_px))
@@ -656,30 +1038,36 @@ fn render_diffs_tab(
         .min_h_0()
         .flex()
         .flex_col()
-        // Toolbar
+        // Quiet borderless Review toolbar
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .gap_1()
-                .p_2()
-                .pb_2p5()
+                .px_2p5()
+                .py_1p5()
                 .child(
-                    action_pill(
-                        "diff-refresh",
-                        "Refresh",
-                        true,
-                        tokens.text_secondary,
-                        tokens,
-                    )
-                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                        app.select_right_tab(RightPaneTab::Diffs, cx);
-                    })),
+                    div()
+                        .id("diff-refresh")
+                        .cursor_pointer()
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(px(radius::TRIGGER))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(text_tooltip("Refresh diffs", tokens))
+                        .child(lucide_icon(Icon::RotateCcw, 13.5, tokens.text_secondary))
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.select_right_tab(RightPaneTab::Diffs, cx);
+                        })),
                 )
                 .child(
-                    action_pill(
+                    quiet_toolbar_btn(
                         "diff-review",
+                        Icon::Sparkles,
                         "Review",
                         has_wt,
                         tokens.text_secondary,
@@ -697,24 +1085,32 @@ fn render_diffs_tab(
                 )
                 .when(has_review, |bar| {
                     bar.child(
-                        action_pill("diff-fix", "Fix Findings", true, tokens.accent, tokens)
-                            .on_click(cx.listener(|app, _ev, _w, cx| {
-                                if let Some(sid) = app.state.active_session_id.as_deref()
-                                    && let Some(cmd) = app
-                                        .state
-                                        .right_pane
-                                        .diffs
-                                        .build_address_findings_command(sid)
-                                {
-                                    app.send(cmd);
-                                    cx.notify();
-                                }
-                            })),
+                        quiet_toolbar_btn(
+                            "diff-fix",
+                            Icon::Sparkles,
+                            "Fix Findings",
+                            true,
+                            tokens.accent_text,
+                            tokens,
+                        )
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            if let Some(sid) = app.state.active_session_id.as_deref()
+                                && let Some(cmd) = app
+                                    .state
+                                    .right_pane
+                                    .diffs
+                                    .build_address_findings_command(sid)
+                            {
+                                app.send(cmd);
+                                cx.notify();
+                            }
+                        })),
                     )
                 })
                 .child(
-                    action_pill(
+                    quiet_toolbar_btn(
                         "diff-merge",
+                        Icon::Check,
                         if accepted_count > 0 {
                             "Merge Selected"
                         } else {
@@ -748,8 +1144,9 @@ fn render_diffs_tab(
                     })),
                 )
                 .child(
-                    action_pill(
+                    quiet_toolbar_btn(
                         "diff-discard",
+                        Icon::Trash,
                         "Discard",
                         has_wt && !busy,
                         tokens.danger,
@@ -782,94 +1179,362 @@ fn render_diffs_tab(
 
 fn render_files_tab(
     app: &mut ZealGuiApp,
-    cols: usize,
+    pane_width: f32,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let rows = app.state.right_pane.files.rows(cols);
+    let explorer_open = app.state.right_pane.files.explorer_open;
+    let max_explorer_w = (pane_width - 160.0).clamp(136.0, 360.0);
+    let default_explorer_w = (pane_width * 0.36).clamp(156.0, 236.0);
+    let explorer_w = if explorer_open {
+        app.file_explorer_width_override
+            .unwrap_or(default_explorer_w)
+            .clamp(136.0, max_explorer_w)
+    } else {
+        0.0
+    };
+    let resizing_explorer = app.resizing_pane == Some(PaneResizeSide::FileExplorer);
+    let viewer_w = (pane_width - explorer_w - if explorer_open { 5.0 } else { 0.0 }).max(120.0);
+    let code_cols =
+        ((viewer_w - CODE_ROW_PADDING - LINE_NUMBER_WIDTH).max(0.0) / app.code_cell_width) as usize;
+
+    let rows = app.state.right_pane.files.rows(code_cols.max(20));
     let app = &*app;
     let files = &app.state.right_pane.files;
     let tokens_copy = *tokens;
 
-    let current_dir_label = files
+    let root_label = files
         .current_dir
         .as_deref()
         .map(sanitize_single_line)
-        .unwrap_or_else(|| "/".to_string());
+        .unwrap_or_else(|| {
+            app.state
+                .left_pane
+                .project_display_name(&app.state.workspace_root)
+        });
     let has_parent = files.current_dir.is_some();
+    let has_expanded = !files.expanded_dirs.is_empty();
+    let tree_rows = files.flattened_tree();
+    let tree_count = tree_rows.len();
+    let active_open_path = files.open_path.clone();
+    let more_entries = files.may_miss_entries();
 
-    let entries = files.entries.clone();
-    let entry_count = entries.len();
-
-    let tree_el = if entry_count == 0 {
-        div()
-            .p_2()
-            .text_xs()
-            .text_color(ThemeTokens::color(tokens.text_muted))
-            .child("No files listed")
-            .into_any_element()
-    } else {
-        uniform_list(
-            "files-tree-list",
-            entry_count,
-            cx.processor(move |_app, range: std::ops::Range<usize>, _window, cx| {
-                range
-                    .map(|idx| {
-                        let entry = &entries[idx];
-                        let path = entry.path.clone();
-                        let is_dir = entry.is_dir;
-                        let icon = if is_dir { Icon::Folder } else { Icon::File };
-                        let icon_color = if is_dir {
-                            tokens_copy.accent
-                        } else {
-                            tokens_copy.text_muted
-                        };
-                        let display = sanitize_single_line(&entry.path);
-                        div()
-                            .id(("file-entry", idx))
-                            .cursor_pointer()
-                            .w_full()
-                            .h(px(22.0))
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .hover(|s| s.bg(ThemeTokens::color(tokens_copy.bg_surface_elevated)))
-                            .text_xs()
-                            .text_color(ThemeTokens::color(if is_dir {
-                                tokens_copy.accent
-                            } else {
-                                tokens_copy.text_primary
-                            }))
-                            .child(lucide_icon(icon, 13.0, icon_color))
-                            .child(div().min_w_0().truncate().child(display))
-                            .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                if let Some(sid) = app.state.active_session_id.clone() {
-                                    if is_dir {
-                                        app.state.right_pane.files.expect_dir(Some(path.clone()));
-                                        app.send(ClientCommand::ListWorkspaceFiles {
-                                            session_id: sid,
-                                            path: Some(path.clone()),
-                                        });
-                                    } else {
-                                        let command = app.state.right_pane.files.read_page(
-                                            &sid,
-                                            path.clone(),
-                                            1,
-                                        );
-                                        app.send(command);
-                                    }
-                                    cx.notify();
+    let explorer_panel = if explorer_open {
+        let tree_body = if tree_count == 0 {
+            div()
+                .flex_1()
+                .min_h_0()
+                .px_3()
+                .py_4()
+                .text_xs()
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child(if files.pending_dirs.is_empty() {
+                    "No files in folder"
+                } else {
+                    "Loading files…"
+                })
+                .into_any_element()
+        } else {
+            let active_path_for_list = active_open_path.clone();
+            uniform_list(
+                "files-tree-list",
+                tree_count,
+                cx.processor(move |_app, range: std::ops::Range<usize>, _window, cx| {
+                    range
+                        .map(|idx| {
+                            let FileTreeRow {
+                                path,
+                                name,
+                                is_dir,
+                                depth,
+                                expanded,
+                                loading,
+                            } = tree_rows[idx].clone();
+                            let is_active =
+                                !is_dir && active_path_for_list.as_deref() == Some(path.as_str());
+                            let indent_px = 8.0 + (depth as f32) * 14.0;
+                            let icon = if is_dir {
+                                if expanded {
+                                    Icon::FolderOpen
+                                } else {
+                                    Icon::Folder
                                 }
-                            }))
-                            .into_any_element()
-                    })
-                    .collect()
-            }),
+                            } else {
+                                Icon::File
+                            };
+                            let icon_color = if is_active {
+                                tokens_copy.text_primary
+                            } else if is_dir {
+                                tokens_copy.text_secondary
+                            } else {
+                                tokens_copy.text_muted
+                            };
+                            let display = sanitize_single_line(&name);
+                            div()
+                                .id(("file-entry", idx))
+                                .cursor_pointer()
+                                .w_full()
+                                .h(px(26.0))
+                                .pl(px(indent_px))
+                                .pr_2()
+                                .rounded(px(radius::ROW))
+                                .when(is_active, |row| {
+                                    row.bg(ThemeTokens::color(tokens_copy.surface_active_item))
+                                })
+                                .when(!is_active, |row| {
+                                    row.hover(|s| {
+                                        s.bg(ThemeTokens::color(tokens_copy.surface_subtle))
+                                    })
+                                })
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(if is_dir {
+                                    lucide_icon(
+                                        if expanded {
+                                            Icon::ChevronDown
+                                        } else {
+                                            Icon::ChevronRight
+                                        },
+                                        11.0,
+                                        tokens_copy.text_muted,
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    div().w(px(11.0)).flex_shrink_0().into_any_element()
+                                })
+                                .child(lucide_icon(icon, 13.0, icon_color))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(font_size::TRIGGER))
+                                        .font_weight(if is_active {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(ThemeTokens::color(if is_active || is_dir {
+                                            tokens_copy.text_primary
+                                        } else {
+                                            tokens_copy.text_secondary
+                                        }))
+                                        .truncate()
+                                        .child(display),
+                                )
+                                .when(loading, |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(ThemeTokens::color(tokens_copy.text_muted))
+                                            .child("…"),
+                                    )
+                                })
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    if let Some(sid) = app.state.active_session_id.clone() {
+                                        if is_dir {
+                                            let needs_fetch =
+                                                app.state.right_pane.files.toggle_dir(&path);
+                                            if needs_fetch {
+                                                app.send(ClientCommand::ListWorkspaceFiles {
+                                                    session_id: sid,
+                                                    path: Some(path.clone()),
+                                                });
+                                            }
+                                        } else {
+                                            let command = app.state.right_pane.files.read_page(
+                                                &sid,
+                                                path.clone(),
+                                                1,
+                                            );
+                                            app.send(command);
+                                        }
+                                        cx.notify();
+                                    }
+                                }))
+                                .into_any_element()
+                        })
+                        .collect()
+                }),
+            )
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .into_any_element()
+        };
+
+        Some(
+            div()
+                .id("files-explorer-pane")
+                .w(px(explorer_w))
+                .flex_shrink_0()
+                .h_full()
+                .bg(ThemeTokens::color(tokens.surface_chrome))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(34.0))
+                        .flex_shrink_0()
+                        .px_2p5()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .when(has_parent, |row| {
+                                    row.child(
+                                        div()
+                                            .id("files-up")
+                                            .cursor_pointer()
+                                            .w(px(20.0))
+                                            .h(px(20.0))
+                                            .rounded(px(radius::TRIGGER))
+                                            .hover(|s| {
+                                                s.bg(ThemeTokens::color(tokens.surface_subtle))
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .tooltip(text_tooltip("Parent folder", tokens))
+                                            .child(lucide_icon(
+                                                Icon::ArrowLeft,
+                                                12.0,
+                                                tokens.text_secondary,
+                                            ))
+                                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                                if let Some(sid) =
+                                                    app.state.active_session_id.clone()
+                                                {
+                                                    let parent = app
+                                                        .state
+                                                        .right_pane
+                                                        .files
+                                                        .current_dir
+                                                        .as_deref()
+                                                        .and_then(|p| p.rsplit_once('/'))
+                                                        .map(|(dir, _)| dir.to_string())
+                                                        .filter(|s| !s.is_empty());
+                                                    app.state
+                                                        .right_pane
+                                                        .files
+                                                        .expect_dir(parent.clone());
+                                                    app.send(ClientCommand::ListWorkspaceFiles {
+                                                        session_id: sid,
+                                                        path: parent,
+                                                    });
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(font_size::SECTION_HEADER))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ThemeTokens::color(tokens.text_muted))
+                                        .truncate()
+                                        .child(root_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_0p5()
+                                .when(has_expanded, |row| {
+                                    row.child(
+                                        div()
+                                            .id("files-collapse-all")
+                                            .cursor_pointer()
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .rounded(px(radius::TRIGGER))
+                                            .hover(|s| {
+                                                s.bg(ThemeTokens::color(tokens.surface_subtle))
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .tooltip(text_tooltip("Collapse all folders", tokens))
+                                            .child(lucide_icon(
+                                                Icon::ChevronsUpDown,
+                                                12.5,
+                                                tokens.text_muted,
+                                            ))
+                                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                                app.state.right_pane.files.collapse_all_dirs();
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("files-refresh")
+                                        .cursor_pointer()
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(radius::TRIGGER))
+                                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .tooltip(text_tooltip("Refresh files", tokens))
+                                        .child(lucide_icon(
+                                            Icon::RotateCcw,
+                                            12.5,
+                                            tokens.text_muted,
+                                        ))
+                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            if let Some(sid) = app.state.active_session_id.clone() {
+                                                let dirs =
+                                                    app.state.right_pane.files.prepare_refresh();
+                                                for dir in dirs {
+                                                    app.send(ClientCommand::ListWorkspaceFiles {
+                                                        session_id: sid.clone(),
+                                                        path: dir,
+                                                    });
+                                                }
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .px_1p5()
+                        .pb_2()
+                        .flex()
+                        .flex_col()
+                        .child(tree_body),
+                )
+                .when(more_entries, |el| {
+                    el.child(
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .text_size(px(10.5))
+                            .text_color(ThemeTokens::color(tokens.warning))
+                            .child(format!(
+                                "First {MAX_LISTED_ENTRIES} entries · Ctrl+K for more"
+                            )),
+                    )
+                }),
         )
-        .h(px(160.0))
-        .w_full()
-        .into_any_element()
+    } else {
+        None
     };
 
     let mention_preview = files.format_line_range_mention();
@@ -878,27 +1543,203 @@ fn render_files_tab(
     let line_count = rows.len();
     let lines_label = match files.shown_lines() {
         Some((first, last)) => format!(
-            "Lines {first}–{last} of {}{}",
+            "{first}–{last} / {}{}",
             files.total_lines,
-            if files.truncated {
-                " · incomplete, file is too large"
-            } else {
-                ""
-            }
+            if files.truncated { " · truncated" } else { "" }
         ),
-        None => "Empty file".to_string(),
+        None => "Empty".to_string(),
     };
     let previous_page = files.previous_page();
     let next_page = files.next_page();
-    let more_entries = files.may_miss_entries();
 
-    let viewer_el = if let Some(path) = open_path {
-        let content_list = uniform_list(
+    let (crumb_dir, crumb_file) = match open_path.as_deref() {
+        Some(path) => {
+            let norm = path.replace('\\', "/");
+            match norm.rsplit_once('/') {
+                Some((dir, file)) => (Some(sanitize_single_line(dir)), sanitize_single_line(file)),
+                None => (None, sanitize_single_line(&norm)),
+            }
+        }
+        None => (None, String::new()),
+    };
+
+    let viewer_header = div()
+        .h(px(34.0))
+        .flex_shrink_0()
+        .px_2p5()
+        .border_b_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .id("files-toggle-explorer")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded(px(radius::TRIGGER))
+                        .when(explorer_open, |el| {
+                            el.bg(ThemeTokens::color(tokens.surface_subtle))
+                        })
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(text_tooltip(
+                            if explorer_open {
+                                "Hide file explorer"
+                            } else {
+                                "Show file explorer"
+                            },
+                            tokens,
+                        ))
+                        .child(lucide_icon(
+                            Icon::PanelLeft,
+                            13.0,
+                            if explorer_open {
+                                tokens.text_primary
+                            } else {
+                                tokens.text_muted
+                            },
+                        ))
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.state.right_pane.files.explorer_open =
+                                !app.state.right_pane.files.explorer_open;
+                            cx.notify();
+                        })),
+                )
+                .when(open_path.is_some(), |row| {
+                    row.when_some(crumb_dir, |r, dir| {
+                        r.child(
+                            div()
+                                .min_w_0()
+                                .max_w(px(140.0))
+                                .truncate()
+                                .text_size(px(font_size::TRIGGER))
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child(format!("{dir}/")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(font_size::TRIGGER))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.text_primary))
+                            .child(crumb_file),
+                    )
+                })
+                .when(open_path.is_none(), |row| {
+                    row.child(
+                        div()
+                            .text_size(px(font_size::TRIGGER))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child("Code viewer"),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .when_some(mention_preview, |row, mention| {
+                    let m_main = mention.clone();
+                    let m_side = mention;
+                    row.child(
+                        div()
+                            .id("attach-mention-main")
+                            .cursor_pointer()
+                            .tooltip(text_tooltip("Attach selected lines to main chat", tokens))
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(radius::TRIGGER))
+                            .bg(ThemeTokens::color(tokens.accent))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.bg_canvas))
+                            .child("@Main")
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                if !app.state.composer_text.is_empty()
+                                    && !app.state.composer_text.ends_with(' ')
+                                {
+                                    app.state.composer_text.push(' ');
+                                }
+                                app.state.composer_text.push_str(&m_main);
+                                app.state.composer_text.push(' ');
+                                app.state.focus_composer();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("attach-mention-side")
+                            .cursor_pointer()
+                            .tooltip(text_tooltip("Attach selected lines to side chat", tokens))
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(radius::TRIGGER))
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.accent_text))
+                            .child("@Side")
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                if !app.state.side_chat_input.is_empty()
+                                    && !app.state.side_chat_input.ends_with(' ')
+                                {
+                                    app.state.side_chat_input.push(' ');
+                                }
+                                app.state.side_chat_input.push_str(&m_side);
+                                app.state.side_chat_input.push(' ');
+                                app.state.right_pane.open_tab(RightPaneTab::SideChat);
+                                app.state.input_focus = InputFocus::SideChatInput;
+                                cx.notify();
+                            })),
+                    )
+                })
+                .when(open_path.is_some(), |row| {
+                    row.child(
+                        div()
+                            .pl_1()
+                            .text_size(px(font_size::CAPTION))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child(lines_label),
+                    )
+                    .when(
+                        previous_page.is_some() || next_page.is_some(),
+                        |r| {
+                            r.child(page_pill("file-prev", "Prev", previous_page, tokens, cx))
+                                .child(page_pill("file-next", "Next", next_page, tokens, cx))
+                        },
+                    )
+                }),
+        );
+
+    let syntax_lang = SyntaxLang::from_path(open_path.as_deref());
+    let theme_mode = app.state.theme_mode;
+
+    let viewer_body = if open_path.is_some() {
+        uniform_list(
             "file-content-list",
             line_count,
             cx.processor(move |app, range: std::ops::Range<usize>, _window, cx| {
                 let code_row_height = app.state.appearance.mono_row_height_px();
                 let mono_px = app.state.appearance.mono_px();
+                let mono_family = app.state.appearance.mono_font_family();
                 range
                     .filter_map(|idx| rows.get(idx).cloned().map(|row| (idx, row)))
                     .map(|(idx, row)| {
@@ -908,21 +1749,41 @@ fn render_files_tab(
                             text,
                         } = row;
                         let is_sel = selected.is_some_and(|(s, e)| line_no >= s && line_no <= e);
+                        let highlights = highlight_code_line(&text, syntax_lang, theme_mode);
+                        let code_el = if highlights.is_empty() {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens_copy.text_primary))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(text)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens_copy.text_primary))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(StyledText::new(text).with_highlights(highlights))
+                                .into_any_element()
+                        };
                         div()
                             .id(("file-line", idx))
                             .cursor_pointer()
                             .w_full()
                             .h(px(code_row_height))
-                            .px_2()
+                            .px_2p5()
                             .flex()
                             .items_center()
-                            .font_family(MONO_FONT)
+                            .font_family(mono_family)
                             .text_size(px(mono_px))
-                            .bg(ThemeTokens::color(if is_sel {
-                                tokens_copy.accent_soft
-                            } else {
-                                tokens_copy.bg_code
-                            }))
+                            .when(is_sel, |el| {
+                                el.bg(ThemeTokens::color(tokens_copy.accent_soft))
+                            })
                             .on_click(cx.listener(move |app, ev: &gpui::ClickEvent, _w, cx| {
                                 if ev.modifiers().shift
                                     && let Some((anchor, _)) =
@@ -938,6 +1799,7 @@ fn render_files_tab(
                                 div()
                                     .flex_none()
                                     .w(px(LINE_NUMBER_WIDTH))
+                                    .pr_2()
                                     .text_xs()
                                     .text_color(ThemeTokens::color(tokens_copy.text_muted))
                                     .child(if continued {
@@ -946,16 +1808,7 @@ fn render_files_tab(
                                         format!("{line_no:>5}")
                                     }),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(tokens_copy.text_primary))
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .child(text),
-                            )
+                            .child(code_el)
                             .into_any_element()
                     })
                     .collect()
@@ -963,192 +1816,103 @@ fn render_files_tab(
         )
         .flex_1()
         .min_h_0()
-        .w_full();
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .pt_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(ThemeTokens::color(tokens.text_primary))
-                            .truncate()
-                            .child(sanitize_single_line(&path)),
-                    )
-                    .when_some(mention_preview, |row, mention| {
-                        let m_main = mention.clone();
-                        let m_side = mention;
-                        row.child(
-                            div()
-                                .id("attach-mention-main")
-                                .cursor_pointer()
-                                .tooltip(text_tooltip("Attach selected lines to main chat", tokens))
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(ThemeTokens::color(tokens.accent))
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.bg_canvas))
-                                .child("@Main")
-                                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                    if !app.state.composer_text.is_empty()
-                                        && !app.state.composer_text.ends_with(' ')
-                                    {
-                                        app.state.composer_text.push(' ');
-                                    }
-                                    app.state.composer_text.push_str(&m_main);
-                                    app.state.composer_text.push(' ');
-                                    app.state.focus_composer();
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("attach-mention-side")
-                                .cursor_pointer()
-                                .tooltip(text_tooltip("Attach selected lines to side chat", tokens))
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(ThemeTokens::color(tokens.bg_pill))
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.accent))
-                                .child("@Side")
-                                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                    if !app.state.side_chat_input.is_empty()
-                                        && !app.state.side_chat_input.ends_with(' ')
-                                    {
-                                        app.state.side_chat_input.push(' ');
-                                    }
-                                    app.state.side_chat_input.push_str(&m_side);
-                                    app.state.side_chat_input.push(' ');
-                                    app.state.right_pane.open_tab(RightPaneTab::SideChat);
-                                    app.state.input_focus = InputFocus::SideChatInput;
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child(div().flex_1().min_w_0().truncate().child(lines_label))
-                    .when(previous_page.is_some() || next_page.is_some(), |row| {
-                        row.child(page_pill("file-prev", "Prev", previous_page, tokens, cx))
-                            .child(page_pill("file-next", "Next", next_page, tokens, cx))
-                    }),
-            )
-            .child(content_list)
-            .into_any_element()
+        .w_full()
+        .py_1()
+        .into_any_element()
     } else {
         div()
             .flex_1()
-            .p_3()
-            .text_xs()
-            .text_color(ThemeTokens::color(tokens.text_muted))
-            .child("Select a file to view (click lines, Shift+click for range).")
+            .min_h_0()
+            .px_6()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(lucide_icon(Icon::FileText, 22.0, tokens.text_muted))
+            .child(
+                div()
+                    .text_size(px(font_size::BASE))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child("No file selected"),
+            )
+            .child(
+                div()
+                    .max_w(px(240.0))
+                    .text_size(px(font_size::TRIGGER))
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .text_center()
+                    .child("Pick a file from the explorer on the left. Click or Shift+click lines to @mention."),
+            )
             .into_any_element()
     };
 
+    let explorer_splitter = explorer_open.then(|| {
+        let accent = tokens.accent;
+        let hairline = tokens.border_hairline;
+        div()
+            .id("files-explorer-splitter")
+            .group("files-splitter-grp")
+            .w(px(5.0))
+            .flex_shrink_0()
+            .h_full()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .flex()
+            .items_center()
+            .justify_center()
+            .tooltip(text_tooltip(
+                "Drag to resize · Double-click to reset",
+                tokens,
+            ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
+                    cx.stop_propagation();
+                    if ev.click_count >= 2 {
+                        app.file_explorer_width_override = None;
+                        app.resizing_pane = None;
+                    } else {
+                        app.resizing_pane = Some(PaneResizeSide::FileExplorer);
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(if resizing_explorer { 2.0 } else { 1.0 }))
+                    .h_full()
+                    .bg(ThemeTokens::color(if resizing_explorer {
+                        accent
+                    } else {
+                        hairline
+                    }))
+                    .group_hover("files-splitter-grp", move |s| {
+                        s.w(px(2.0)).bg(ThemeTokens::color(accent))
+                    }),
+            )
+    });
+
     div()
+        .id("files-split-view")
         .flex_1()
         .min_h_0()
+        .w_full()
         .flex()
-        .flex_col()
+        .flex_row()
+        .when_some(explorer_panel, |row, panel| row.child(panel))
+        .when_some(explorer_splitter, |row, splitter| row.child(splitter))
         .child(
             div()
+                .id("files-code-viewer-pane")
+                .flex_1()
+                .min_w_0()
+                .h_full()
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap_1()
-                .px_2()
-                .py_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .min_w_0()
-                        .when(has_parent, |row| {
-                            row.child(
-                                action_pill("files-up", "..", true, tokens.text_secondary, tokens)
-                                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                                        if let Some(sid) = app.state.active_session_id.clone() {
-                                            let parent = app
-                                                .state
-                                                .right_pane
-                                                .files
-                                                .current_dir
-                                                .as_deref()
-                                                .and_then(|p| p.rsplit_once('/'))
-                                                .map(|(dir, _)| dir.to_string())
-                                                .filter(|s| !s.is_empty());
-                                            app.state.right_pane.files.expect_dir(parent.clone());
-                                            app.send(ClientCommand::ListWorkspaceFiles {
-                                                session_id: sid,
-                                                path: parent,
-                                            });
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                        })
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .truncate()
-                                .child(current_dir_label),
-                        ),
-                )
-                .child(
-                    action_pill(
-                        "files-refresh",
-                        "Refresh",
-                        true,
-                        tokens.text_secondary,
-                        tokens,
-                    )
-                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                        app.select_right_tab(RightPaneTab::Files, cx);
-                    })),
-                ),
+                .flex_col()
+                .child(viewer_header)
+                .child(viewer_body),
         )
-        .child(tree_el)
-        .when(more_entries, |el| {
-            el.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(ThemeTokens::color(tokens.warning))
-                    .child(format!(
-                        "Only the first {MAX_LISTED_ENTRIES} entries. Ctrl+K finds the others."
-                    )),
-            )
-        })
-        .child(viewer_el)
 }
 
 /// Button that shows another page of the open file.
@@ -1295,7 +2059,18 @@ fn render_checkpoints_tab(
                         .child("Checkpoints"),
                 )
                 .child(
-                    action_pill("cp-refresh", "Refresh", true, tokens.text_secondary, tokens)
+                    div()
+                        .id("cp-refresh")
+                        .cursor_pointer()
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .rounded(px(radius::TRIGGER))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(text_tooltip("Refresh checkpoints", tokens))
+                        .child(lucide_icon(Icon::RotateCcw, 14.0, tokens.text_secondary))
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.select_right_tab(RightPaneTab::Checkpoints, cx);
                         })),
@@ -1320,13 +2095,12 @@ fn render_terminal_tab(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let focused = app.state.key_target() == KeyTarget::Terminal;
     let screen_opt = app.state.active_terminal();
     let scroll_offset = screen_opt.map_or(0, |s| s.scroll_offset());
     let is_exited = screen_opt.is_some_and(|s| s.is_exited());
     let exit_code = screen_opt.and_then(|s| s.exited());
-    let (rows, cols) = screen_opt.map_or((24, 80), |s| s.size());
 
+    let mono_family = app.state.appearance.mono_font_family();
     let mut grid_el = div()
         .id("terminal-viewport")
         .relative()
@@ -1335,8 +2109,7 @@ fn render_terminal_tab(
         .min_h_0()
         .w_full()
         .p(px(TERM_PADDING_PX))
-        .bg(ThemeTokens::color(tokens.bg_code))
-        .font_family(MONO_FONT)
+        .font_family(mono_family)
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -1411,70 +2184,6 @@ fn render_terminal_tab(
         .min_h_0()
         .flex()
         .flex_col()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_1()
-                .px_2()
-                .py_1p5()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(if focused {
-                            tokens.accent
-                        } else {
-                            tokens.text_muted
-                        }))
-                        .child(if focused {
-                            format!("Focused ({cols}x{rows}) · F6 to leave")
-                        } else {
-                            format!("Terminal ({cols}x{rows}) · click to focus")
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .when(scroll_offset > 0, |row| {
-                            row.child(
-                                action_pill("term-bottom", "Bottom", true, tokens.accent, tokens)
-                                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                                        if let Some(screen) = app.state.active_terminal_mut() {
-                                            screen.scroll_to_bottom();
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                        })
-                        .child(
-                            action_pill(
-                                "term-close",
-                                "Close",
-                                app.is_shell_running(),
-                                tokens.text_secondary,
-                                tokens,
-                            )
-                            .on_click(cx.listener(|app, _ev, _w, cx| app.close_terminal(cx))),
-                        )
-                        .child(
-                            action_pill(
-                                "term-restart",
-                                "Restart",
-                                true,
-                                tokens.text_secondary,
-                                tokens,
-                            )
-                            .on_click(cx.listener(
-                                |app, _ev, _w, cx| {
-                                    app.restart_terminal(cx);
-                                },
-                            )),
-                        ),
-                ),
-        )
         .when(is_exited, |el| {
             let msg = match exit_code {
                 Some(code) => format!("Shell exited with code {code}"),
@@ -1485,10 +2194,11 @@ fn render_terminal_tab(
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_2()
+                    .px_3()
                     .py_1p5()
-                    .mb_1()
-                    .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                    .border_b_1()
+                    .border_color(ThemeTokens::color(tokens.border_hairline))
+                    .bg(ThemeTokens::color(tokens.surface_raised))
                     .child(
                         div()
                             .text_xs()
@@ -1500,7 +2210,7 @@ fn render_terminal_tab(
                             "term-restart-banner",
                             "Restart",
                             true,
-                            tokens.accent,
+                            tokens.text_primary,
                             tokens,
                         )
                         .on_click(cx.listener(|app, _ev, _w, cx| {
@@ -1558,7 +2268,10 @@ fn render_terminal_row(
         let mut fg = term_color_packed(cell.fg, true, tokens);
         let mut bg = term_color_packed(cell.bg, false, tokens);
         let is_cursor = cursor_col == Some(col_idx);
-        if cell.inverse ^ is_cursor {
+        if is_cursor {
+            fg = tokens.surface_canvas;
+            bg = tokens.accent;
+        } else if cell.inverse {
             std::mem::swap(&mut fg, &mut bg);
         }
         let style = RunStyle {
@@ -1596,6 +2309,34 @@ fn render_terminal_row(
     row
 }
 
+fn quiet_toolbar_btn(
+    id: &'static str,
+    icon: Icon,
+    label: &'static str,
+    enabled: bool,
+    color: u32,
+    tokens: &ThemeTokens,
+) -> gpui::Stateful<gpui::Div> {
+    let fg = if enabled { color } else { tokens.text_muted };
+    div()
+        .id(id)
+        .when(enabled, |el| el.cursor_pointer())
+        .h(px(26.0))
+        .px_2()
+        .rounded(px(radius::TRIGGER))
+        .when(enabled, |el| {
+            el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+        })
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .text_size(px(font_size::TRIGGER))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(ThemeTokens::color(fg))
+        .child(lucide_icon(icon, 13.0, fg))
+        .child(label)
+}
+
 fn action_pill(
     id: &'static str,
     label: &'static str,
@@ -1606,11 +2347,15 @@ fn action_pill(
     div()
         .id(id)
         .when(enabled, |el| el.cursor_pointer())
-        .px_2()
-        .py_0p5()
-        .rounded_md()
-        .bg(ThemeTokens::color(tokens.bg_pill))
-        .text_xs()
+        .px_2p5()
+        .py_1()
+        .rounded(px(radius::CONTROL))
+        .bg(ThemeTokens::color(tokens.surface_button_secondary))
+        .when(enabled, |el| {
+            el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_button_secondary_hover)))
+        })
+        .text_size(px(font_size::TRIGGER))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(ThemeTokens::color(if enabled {
             color
         } else {

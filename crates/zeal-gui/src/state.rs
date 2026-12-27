@@ -11,7 +11,7 @@ use crate::settings_model::{SettingsSection, SettingsViewState};
 use crate::shortcuts::Shortcuts;
 use crate::terminal_model::TerminalScreen;
 use crate::theme::{
-    GuiAppearance, SurfaceStyle, ThemeMode, ThemePreference, ThemeTokens, UiDensity,
+    GuiAppearance, SurfaceStyle, ThemeMode, ThemePreference, ThemePreset, ThemeTokens, UiDensity,
 };
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -514,6 +514,7 @@ pub struct GuiState {
     pub context_gauge: ContextGauge,
     pub composer_text: String,
     pub attached_files: Vec<AttachedFile>,
+    pub side_attached_files: Vec<AttachedFile>,
     pub mention_suggestions: Vec<MentionSuggestion>,
     pub mention_selected: usize,
     pub mention_query_in_flight: Option<String>,
@@ -584,6 +585,7 @@ impl GuiState {
             context_gauge: ContextGauge::default(),
             composer_text: String::new(),
             attached_files: Vec::new(),
+            side_attached_files: Vec::new(),
             mention_suggestions: Vec::new(),
             mention_selected: 0,
             mention_query_in_flight: None,
@@ -648,6 +650,7 @@ impl GuiState {
         self.sync_context_window_for_active_model();
         self.composer_text.clear();
         self.attached_files.clear();
+        self.side_attached_files.clear();
         self.mention_suggestions.clear();
         self.mention_selected = 0;
         self.mention_query_in_flight = None;
@@ -797,6 +800,11 @@ impl GuiState {
                     && self.left_pane.renaming_session_id.is_some() =>
             {
                 KeyTarget::ThreadRename
+            }
+            InputFocus::ProjectRename
+                if self.left_pane_open && self.left_pane.renaming_project_workspace.is_some() =>
+            {
+                KeyTarget::ProjectRename
             }
             _ => KeyTarget::Composer,
         }
@@ -970,23 +978,42 @@ impl GuiState {
                 }
                 return cmds;
             }
+            PendingConfirmation::DeleteProject {
+                workspace_root,
+                session_ids,
+                ..
+            } => {
+                self.left_pane.forget_project(workspace_root);
+                if let Some(active_id) = self.active_session_id.as_deref()
+                    && session_ids.iter().any(|id| id == active_id)
+                {
+                    self.active_session_id = None;
+                }
+            }
             _ => {}
         }
         confirmed.into_commands()
     }
 
-    /// Returns the embedded terminal screen for the active session, if any.
+    /// Returns the terminal key for the active session and active Terminal tab.
     #[must_use]
-    pub fn active_terminal(&self) -> Option<&TerminalScreen> {
+    pub fn active_terminal_session_key(&self) -> Option<String> {
         let id = self.active_session_id.as_deref()?;
-        self.right_pane.terminal_for_session(id)
+        Some(self.right_pane.active_terminal_key(id))
     }
 
-    /// Returns a mutable reference to the active session's terminal screen, if any.
+    /// Returns the embedded terminal screen for the active session/tab, if any.
+    #[must_use]
+    pub fn active_terminal(&self) -> Option<&TerminalScreen> {
+        let key = self.active_terminal_session_key()?;
+        self.right_pane.terminal_for_session(&key)
+    }
+
+    /// Returns a mutable reference to the active session/tab's terminal screen, if any.
     #[must_use]
     pub fn active_terminal_mut(&mut self) -> Option<&mut TerminalScreen> {
-        let id = self.active_session_id.as_deref()?;
-        self.right_pane.terminal_for_session_mut(id)
+        let key = self.active_terminal_session_key()?;
+        self.right_pane.terminal_for_session_mut(&key)
     }
 
     /// Appends local file paths to the composer attachment list, deduplicating by path.
@@ -1002,6 +1029,22 @@ impl GuiState {
     pub fn remove_attached_file(&mut self, index: usize) {
         if index < self.attached_files.len() {
             self.attached_files.remove(index);
+        }
+    }
+
+    /// Appends local file paths to the side chat attachment list, deduplicating by path.
+    pub fn attach_side_files(&mut self, paths: Vec<std::path::PathBuf>) {
+        for path in paths {
+            if !self.side_attached_files.iter().any(|f| f.path == path) {
+                self.side_attached_files.push(AttachedFile::from_path(path));
+            }
+        }
+    }
+
+    /// Removes the side chat attached file at `index` if present.
+    pub fn remove_side_attached_file(&mut self, index: usize) {
+        if index < self.side_attached_files.len() {
+            self.side_attached_files.remove(index);
         }
     }
 
@@ -1029,7 +1072,11 @@ impl GuiState {
         self.theme_mode = self.theme_preference.resolve(self.system_dark);
         self.surface_style = SurfaceStyle::from_config_str(&cfg.surface_style);
         self.appearance = GuiAppearance {
+            theme_preset: ThemePreset::from_config_str(&cfg.theme_preset),
+            window_opacity: cfg.window_opacity.clamp(35, 100),
             accent_color: cfg.accent_color.clone(),
+            ui_font: crate::fonts::UiFontPreset::from_config_str(&cfg.ui_font),
+            mono_font: crate::fonts::MonoFontPreset::from_config_str(&cfg.mono_font),
             ui_font_size: cfg.ui_font_size.clamp(8, 32),
             mono_font_size: cfg.mono_font_size.clamp(8, 32),
             density: UiDensity::from_config_str(&cfg.density),
@@ -1037,10 +1084,16 @@ impl GuiState {
         };
     }
 
-    /// Returns the resolved [`ThemeTokens`] including any configured accent override.
+    /// Returns the resolved [`ThemeTokens`] including preset, opacity, and custom accent.
     #[must_use]
     pub fn resolved_theme_tokens(&self) -> ThemeTokens {
-        ThemeTokens::for_mode(self.theme_mode, self.surface_style).with_accent(
+        ThemeTokens::for_preset(
+            self.appearance.theme_preset,
+            self.theme_mode,
+            self.surface_style,
+            self.appearance.window_opacity,
+        )
+        .with_accent(
             &self.appearance.accent_color,
             self.theme_mode,
             self.surface_style,

@@ -8,7 +8,7 @@ use crate::icons::{Icon, lucide_icon};
 use crate::settings_model::{
     PROFILE_RANGES, WEEKDAY_LABELS, format_compact_number, format_cost_micros, tooltip_for_bucket,
 };
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::ZealGuiApp;
 use gpui::{
     Context, FontWeight, IntoElement, ParentElement, Render, Styled, Window, div, prelude::*, px,
@@ -50,12 +50,12 @@ pub(crate) fn render_profile_section(
     let active_days = settings.profile_days;
 
     let mut range_bar = div()
-        .p_0p5()
-        .rounded_xl()
-        .bg(ThemeTokens::color(tokens.bg_surface))
+        .p(px(2.0))
+        .rounded(px(radius::CONTROL))
+        .bg(ThemeTokens::color(tokens.surface_subtle))
         .flex()
         .items_center()
-        .gap_0p5();
+        .gap(px(2.0));
     for (idx, &(days, label)) in PROFILE_RANGES.iter().enumerate() {
         let selected = active_days == days;
         range_bar = range_bar.child(
@@ -64,14 +64,21 @@ pub(crate) fn render_profile_section(
                 .cursor_pointer()
                 .px_2p5()
                 .py_1()
-                .rounded_lg()
-                .text_xs()
-                .when(selected, |el| el.bg(ThemeTokens::color(tokens.accent)))
+                .rounded(px(radius::TRIGGER))
+                .text_size(px(font_size::TRIGGER))
+                .font_weight(if selected {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .when(selected, |el| {
+                    el.bg(ThemeTokens::color(tokens.surface_active_item))
+                })
                 .when(!selected, |el| {
-                    el.hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                    el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_raised)))
                 })
                 .text_color(ThemeTokens::color(if selected {
-                    tokens.bg_canvas
+                    tokens.text_primary
                 } else {
                     tokens.text_secondary
                 }))
@@ -91,23 +98,23 @@ pub(crate) fn render_profile_section(
         .items_center()
         .justify_between()
         .gap_3()
-        .pb_1()
+        .pb_2()
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap_0p5()
+                .gap_1()
                 .child(
                     div()
-                        .text_lg()
+                        .text_size(px(font_size::PAGE_TITLE))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ThemeTokens::color(tokens.text_primary))
                         .child("Profile & Activity"),
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .text_size(px(font_size::BASE))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child("Local usage metrics computed from your SQLite ledger."),
                 ),
         )
@@ -116,15 +123,14 @@ pub(crate) fn render_profile_section(
                 div()
                     .id("profile-refresh")
                     .cursor_pointer()
-                    .w(px(30.0))
-                    .h(px(30.0))
-                    .rounded_xl()
-                    .bg(ThemeTokens::color(tokens.bg_surface))
-                    .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(px(radius::CONTROL))
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(lucide_icon(Icon::RotateCcw, 13.5, tokens.text_secondary))
+                    .child(lucide_icon(Icon::RotateCcw, 14.0, tokens.text_secondary))
                     .on_click(cx.listener(|app, _ev, _w, cx| {
                         let days = app.state.settings.profile_days;
                         app.send(ClientCommand::GetProfileStats { days });
@@ -144,8 +150,10 @@ pub(crate) fn render_profile_section(
                 div()
                     .w_full()
                     .p_6()
-                    .rounded_2xl()
-                    .bg(ThemeTokens::color(tokens.bg_surface))
+                    .rounded(px(radius::CARD))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border_hairline))
+                    .bg(ThemeTokens::color(tokens.surface_raised))
                     .text_xs()
                     .text_color(ThemeTokens::color(tokens.text_muted))
                     .child("Loading profile statistics…"),
@@ -304,8 +312,10 @@ pub(crate) fn render_profile_section(
     let heatmap_card = div()
         .w_full()
         .p_4()
-        .rounded_2xl()
-        .bg(ThemeTokens::color(tokens.bg_surface))
+        .rounded(px(radius::CARD))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .bg(ThemeTokens::color(tokens.surface_raised))
         .flex()
         .flex_col()
         .gap_3()
@@ -451,8 +461,10 @@ pub(crate) fn render_profile_section(
     let breakdown_card = div()
         .w_full()
         .p_4()
-        .rounded_2xl()
-        .bg(ThemeTokens::color(tokens.bg_surface))
+        .rounded(px(radius::CARD))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .bg(ThemeTokens::color(tokens.surface_raised))
         .flex()
         .flex_col()
         .gap_3()
@@ -464,37 +476,40 @@ pub(crate) fn render_profile_section(
                 .justify_between()
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(font_size::BASE))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.text_primary))
                         .child("Token Breakdown"),
                 )
                 .child(
                     div()
-                        .p_0p5()
-                        .rounded_xl()
-                        .bg(ThemeTokens::color(tokens.bg_canvas))
+                        .p(px(2.0))
+                        .rounded(px(radius::CONTROL))
+                        .bg(ThemeTokens::color(tokens.surface_subtle))
                         .flex()
                         .items_center()
-                        .gap_0p5()
+                        .gap(px(2.0))
                         .child(
                             div()
                                 .id("profile-by-backend")
                                 .cursor_pointer()
                                 .px_2p5()
                                 .py_1()
-                                .rounded_lg()
-                                .text_xs()
+                                .rounded(px(radius::TRIGGER))
+                                .text_size(px(font_size::TRIGGER))
+                                .font_weight(if !show_by_model {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
                                 .when(!show_by_model, |el| {
-                                    el.bg(ThemeTokens::color(tokens.accent))
+                                    el.bg(ThemeTokens::color(tokens.surface_active_item))
                                 })
                                 .when(show_by_model, |el| {
-                                    el.hover(|s| {
-                                        s.bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                                    })
+                                    el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_raised)))
                                 })
                                 .text_color(ThemeTokens::color(if !show_by_model {
-                                    tokens.bg_canvas
+                                    tokens.text_primary
                                 } else {
                                     tokens.text_secondary
                                 }))
@@ -510,16 +525,21 @@ pub(crate) fn render_profile_section(
                                 .cursor_pointer()
                                 .px_2p5()
                                 .py_1()
-                                .rounded_lg()
-                                .text_xs()
-                                .when(show_by_model, |el| el.bg(ThemeTokens::color(tokens.accent)))
+                                .rounded(px(radius::TRIGGER))
+                                .text_size(px(font_size::TRIGGER))
+                                .font_weight(if show_by_model {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .when(show_by_model, |el| {
+                                    el.bg(ThemeTokens::color(tokens.surface_active_item))
+                                })
                                 .when(!show_by_model, |el| {
-                                    el.hover(|s| {
-                                        s.bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                                    })
+                                    el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_raised)))
                                 })
                                 .text_color(ThemeTokens::color(if show_by_model {
-                                    tokens.bg_canvas
+                                    tokens.text_primary
                                 } else {
                                     tokens.text_secondary
                                 }))
@@ -551,8 +571,10 @@ fn kpi_card(label: &str, value: String, tokens: &ThemeTokens, compact: bool) -> 
         .flex_1()
         .min_w(px(120.0))
         .p(px(if compact { 12.0 } else { 14.0 }))
-        .rounded_2xl()
-        .bg(ThemeTokens::color(tokens.bg_surface))
+        .rounded(px(radius::CARD))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .bg(ThemeTokens::color(tokens.surface_raised))
         .flex()
         .flex_col()
         .gap_1()
@@ -581,8 +603,10 @@ fn invocation_card(
         .flex_1()
         .min_w(px(160.0))
         .p_4()
-        .rounded_2xl()
-        .bg(ThemeTokens::color(tokens.bg_surface))
+        .rounded(px(radius::CARD))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .bg(ThemeTokens::color(tokens.surface_raised))
         .flex()
         .flex_col()
         .gap_1()
