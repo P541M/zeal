@@ -14,25 +14,27 @@ use crate::settings_model::{
     validate_skill_markdown,
 };
 use crate::shortcuts::ShortcutAction;
-use crate::theme::{SurfaceStyle, ThemePreference, ThemeTokens, UiDensity, parse_hex_rgb};
+use crate::theme::{
+    SurfaceStyle, ThemePreference, ThemeTokens, UiDensity, font_size, parse_hex_rgb, radius,
+};
 use crate::views::{MONO_FONT, ZealGuiApp, caret_bar, profile};
 use gpui::{
     Animation, AnimationExt, ClipboardItem, Context, FontWeight, IntoElement, ParentElement,
     Styled, div, prelude::*, px,
 };
 use zeal_protocol::{
-    ApiKeySource, AutonomyMode, ClientCommand, ExtensionScope, LlmProviderKind, McpServerState,
-    MemoryProvenance, MemoryScope, PermissionDecision, ProviderHealthStatus, SandboxMode,
-    SkillState,
+    ApiKeySource, AutonomyMode, BackendKind, ClientCommand, ExtensionScope, LlmProviderKind,
+    McpServerState, MemoryProvenance, MemoryScope, PermissionDecision, ProviderHealthStatus,
+    SandboxMode, SkillState,
 };
 
 const ACCENT_PRESETS: [(&str, &str, u32); 6] = [
-    ("Default", "", 0xFFB380FF),
+    ("Lavender", "", 0x9482F0FF),
     ("Teal", "#4cc09d", 0x4CC09DFF),
     ("Blue", "#4c8bf5", 0x4C8BF5FF),
     ("Amber", "#e0a243", 0xE0A243FF),
     ("Coral", "#e86a60", 0xE86A60FF),
-    ("Violet", "#9b72f2", 0x9B72F2FF),
+    ("Peach", "#e8894f", 0xE8894FFF),
 ];
 
 fn section_icon(section: SettingsSection) -> Icon {
@@ -84,10 +86,14 @@ pub(crate) fn render_settings_overlay(
         .mb_1p5()
         .px_2p5()
         .py_1p5()
-        .rounded_xl()
+        .rounded(px(radius::CONTROL))
         .border_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
-        .bg(ThemeTokens::color(tokens.bg_canvas))
+        .border_color(ThemeTokens::color(if search_focused {
+            tokens.border_focus
+        } else {
+            tokens.border_hairline
+        }))
+        .bg(ThemeTokens::color(tokens.surface_input_subtle))
         .flex()
         .items_center()
         .gap_1p5()
@@ -174,30 +180,28 @@ pub(crate) fn render_settings_overlay(
                     .cursor_pointer()
                     .px_2p5()
                     .py(px(if compact { 5.0 } else { 6.5 }))
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(ThemeTokens::color(if selected {
-                        tokens.border_hairline
-                    } else {
-                        0x0000_0000
-                    }))
+                    .rounded(px(radius::ROW))
                     .flex()
                     .items_center()
                     .gap_2()
-                    .text_xs()
+                    .text_size(px(font_size::BASE))
                     .font_weight(if selected {
                         FontWeight::MEDIUM
                     } else {
                         FontWeight::NORMAL
                     })
-                    .when(selected, |el| el.bg(ThemeTokens::color(tokens.bg_pill)))
+                    .when(selected, |el| {
+                        el.bg(ThemeTokens::color(tokens.surface_active_item))
+                    })
+                    .when(!selected, |el| {
+                        el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                    })
                     .text_color(ThemeTokens::color(if selected {
                         tokens.text_primary
                     } else {
                         tokens.text_secondary
                     }))
-                    .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
-                    .child(lucide_icon(section_icon(section), 13.5, icon_color))
+                    .child(lucide_icon(section_icon(section), 14.0, icon_color))
                     .child(div().min_w_0().truncate().child(section.label()))
                     .on_click(cx.listener(move |app, _ev, _w, cx| {
                         app.select_settings_section(section, cx);
@@ -219,7 +223,7 @@ pub(crate) fn render_settings_overlay(
                     .px_2p5()
                     .pt(px(if g_idx == 0 { 4.0 } else { 12.0 }))
                     .pb_1()
-                    .text_size(px(10.5))
+                    .text_size(px(font_size::SECTION_HEADER))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ThemeTokens::color(tokens.text_muted))
                     .child(group.label()),
@@ -239,30 +243,28 @@ pub(crate) fn render_settings_overlay(
                         .cursor_pointer()
                         .px_2p5()
                         .py(px(if compact { 5.0 } else { 6.5 }))
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(ThemeTokens::color(if selected {
-                            tokens.border_hairline
-                        } else {
-                            0x0000_0000
-                        }))
+                        .rounded(px(radius::ROW))
                         .flex()
                         .items_center()
                         .gap_2()
-                        .text_xs()
+                        .text_size(px(font_size::BASE))
                         .font_weight(if selected {
                             FontWeight::MEDIUM
                         } else {
                             FontWeight::NORMAL
                         })
-                        .when(selected, |el| el.bg(ThemeTokens::color(tokens.bg_pill)))
+                        .when(selected, |el| {
+                            el.bg(ThemeTokens::color(tokens.surface_active_item))
+                        })
+                        .when(!selected, |el| {
+                            el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        })
                         .text_color(ThemeTokens::color(if selected {
                             tokens.text_primary
                         } else {
                             tokens.text_secondary
                         }))
-                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
-                        .child(lucide_icon(section_icon(section), 13.5, icon_color))
+                        .child(lucide_icon(section_icon(section), 14.0, icon_color))
                         .child(div().min_w_0().truncate().child(section.label()))
                         .on_click(cx.listener(move |app, _ev, _w, cx| {
                             app.select_settings_section(section, cx);
@@ -280,21 +282,25 @@ pub(crate) fn render_settings_overlay(
                 .cursor_pointer()
                 .px_2p5()
                 .py(px(if compact { 5.0 } else { 6.5 }))
-                .rounded_lg()
+                .rounded(px(radius::ROW))
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_xs()
-                .when(selected, |el| el.bg(ThemeTokens::color(tokens.bg_pill)))
+                .text_size(px(font_size::BASE))
+                .when(selected, |el| {
+                    el.bg(ThemeTokens::color(tokens.surface_active_item))
+                })
+                .when(!selected, |el| {
+                    el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                })
                 .text_color(ThemeTokens::color(if selected {
                     tokens.text_primary
                 } else {
                     tokens.text_secondary
                 }))
-                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
                 .child(lucide_icon(
                     Icon::FileText,
-                    13.5,
+                    14.0,
                     if selected {
                         tokens.text_primary
                     } else {
@@ -321,11 +327,14 @@ pub(crate) fn render_settings_overlay(
     }
 
     let rail = div()
-        .w(px(214.0))
+        .w(px(220.0))
         .flex_shrink_0()
         .min_h_0()
-        .pt_1()
+        .pt_2p5()
         .pb_2p5()
+        .bg(ThemeTokens::color(tokens.surface_chrome))
+        .border_r_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
         .flex()
         .flex_col()
         .child(search_box)
@@ -342,23 +351,17 @@ pub(crate) fn render_settings_overlay(
                         .cursor_pointer()
                         .px_2p5()
                         .py_1p5()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(ThemeTokens::color(if settings.raw_editor_open {
-                            tokens.border_hairline
-                        } else {
-                            0x0000_0000
-                        }))
-                        .bg(ThemeTokens::color(if settings.raw_editor_open {
-                            tokens.bg_pill
-                        } else {
-                            0x0000_0000
-                        }))
-                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                        .rounded(px(radius::ROW))
+                        .when(settings.raw_editor_open, |el| {
+                            el.bg(ThemeTokens::color(tokens.surface_active_item))
+                        })
+                        .when(!settings.raw_editor_open, |el| {
+                            el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        })
                         .flex()
                         .items_center()
                         .gap_2()
-                        .text_xs()
+                        .text_size(px(font_size::BASE))
                         .font_weight(if settings.raw_editor_open {
                             FontWeight::MEDIUM
                         } else {
@@ -371,7 +374,7 @@ pub(crate) fn render_settings_overlay(
                         }))
                         .child(lucide_icon(
                             Icon::FileText,
-                            13.5,
+                            14.0,
                             if settings.raw_editor_open {
                                 tokens.text_primary
                             } else {
@@ -465,10 +468,10 @@ pub(crate) fn render_settings_overlay(
                 .max_w(px(1060.0))
                 .h_full()
                 .max_h(px(720.0))
-                .rounded_2xl()
+                .rounded(px(radius::MODAL))
                 .border_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
-                .bg(ThemeTokens::color(tokens.bg_surface))
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .bg(ThemeTokens::color(tokens.surface_chrome))
                 .shadow_lg()
                 .overflow_hidden()
                 .flex()
@@ -476,15 +479,16 @@ pub(crate) fn render_settings_overlay(
                 .on_click(cx.listener(|_app, _ev, _w, cx| {
                     cx.stop_propagation();
                 }))
-                // Top modal header (minimal seamless chrome, no top divider)
+                // Clean flush top modal header separated by a single 1px hairline
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
                         .px_4()
-                        .pt_3()
-                        .pb_1p5()
+                        .py_2p5()
+                        .border_b_1()
+                        .border_color(ThemeTokens::color(tokens.border_hairline))
                         .child(
                             div()
                                 .flex()
@@ -492,8 +496,8 @@ pub(crate) fn render_settings_overlay(
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(font_size::BASE))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(ThemeTokens::color(tokens.text_primary))
                                         .child("Settings"),
                                 )
@@ -503,11 +507,7 @@ pub(crate) fn render_settings_overlay(
                                             .px_2()
                                             .py(px(1.0))
                                             .rounded_full()
-                                            .border_1()
-                                            .border_color(ThemeTokens::color(
-                                                tokens.border_hairline,
-                                            ))
-                                            .bg(ThemeTokens::color(tokens.bg_pill))
+                                            .bg(ThemeTokens::color(tokens.surface_subtle))
                                             .text_size(px(10.5))
                                             .text_color(ThemeTokens::color(tokens.text_secondary))
                                             .child("Saving…"),
@@ -520,8 +520,8 @@ pub(crate) fn render_settings_overlay(
                                 .cursor_pointer()
                                 .w(px(26.0))
                                 .h(px(26.0))
-                                .rounded_lg()
-                                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                .rounded(px(radius::CONTROL))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -603,7 +603,7 @@ pub(crate) fn render_settings_overlay(
                             ),
                     )
                 })
-                // Split body: nav rail + active content
+                // Flush two-pane body: nav rail | scrollable content canvas (zero inner wrapper card)
                 .child(
                     div()
                         .flex_1()
@@ -618,19 +618,14 @@ pub(crate) fn render_settings_overlay(
                                 .flex_1()
                                 .min_w_0()
                                 .min_h_0()
-                                .mr_2p5()
-                                .mb_2p5()
-                                .rounded_xl()
-                                .border_1()
-                                .border_color(ThemeTokens::color(tokens.border_hairline))
-                                .bg(ThemeTokens::color(tokens.bg_canvas))
+                                .bg(ThemeTokens::color(tokens.surface_canvas))
                                 .overflow_y_scroll()
-                                .px_8()
-                                .py_6()
+                                .px(px(32.0))
+                                .py(px(28.0))
                                 .child(
                                     div()
                                         .w_full()
-                                        .max_w(px(680.0))
+                                        .max_w(px(660.0))
                                         .mx_auto()
                                         .child(body_content),
                                 ),
@@ -657,15 +652,15 @@ fn section_heading(title: &str, subtitle: &str, tokens: &ThemeTokens) -> impl In
         .pb_3()
         .child(
             div()
-                .text_lg()
+                .text_size(px(font_size::PAGE_TITLE))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(ThemeTokens::color(tokens.text_primary))
                 .child(title.to_string()),
         )
         .child(
             div()
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.text_muted))
+                .text_size(px(font_size::BASE))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
                 .child(subtitle.to_string()),
         )
 }
@@ -675,7 +670,7 @@ fn group_label(title: &str, tokens: &ThemeTokens) -> impl IntoElement {
     div()
         .px_1()
         .pt_2()
-        .text_xs()
+        .text_size(px(font_size::SECTION_HEADER))
         .font_weight(FontWeight::MEDIUM)
         .text_color(ThemeTokens::color(tokens.text_muted))
         .child(title.to_string())
@@ -685,10 +680,10 @@ fn group_label(title: &str, tokens: &ThemeTokens) -> impl IntoElement {
 fn grouped_card(tokens: &ThemeTokens) -> gpui::Div {
     div()
         .w_full()
-        .rounded_xl()
+        .rounded(px(radius::CARD))
         .border_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
-        .bg(ThemeTokens::color(tokens.bg_surface))
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .bg(ThemeTokens::color(tokens.surface_raised))
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -718,7 +713,7 @@ fn setting_row(
         .gap(px(2.0))
         .child(
             div()
-                .text_size(px(13.0))
+                .text_size(px(font_size::BASE))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(ThemeTokens::color(tokens.text_primary))
                 .child(title.into()),
@@ -726,8 +721,8 @@ fn setting_row(
     if let Some(desc) = description {
         left = left.child(
             div()
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.text_muted))
+                .text_size(px(font_size::TRIGGER))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
                 .child(desc.to_string()),
         );
     }
@@ -748,10 +743,10 @@ fn setting_card(tokens: &ThemeTokens) -> gpui::Div {
     div()
         .w_full()
         .p_4()
-        .rounded_xl()
+        .rounded(px(radius::CARD))
         .border_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
-        .bg(ThemeTokens::color(tokens.bg_surface))
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .bg(ThemeTokens::color(tokens.surface_raised))
         .flex()
         .flex_col()
         .gap_3()
@@ -761,10 +756,8 @@ fn segmented_group(tokens: &ThemeTokens) -> gpui::Div {
     div()
         .flex_shrink_0()
         .p(px(2.0))
-        .rounded_lg()
-        .border_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
-        .bg(ThemeTokens::color(tokens.bg_canvas))
+        .rounded(px(radius::CONTROL))
+        .bg(ThemeTokens::color(tokens.surface_subtle))
         .flex()
         .flex_row()
         .items_center()
@@ -784,29 +777,64 @@ fn segment_pill(
         .whitespace_nowrap()
         .px_2p5()
         .py_1()
-        .rounded_md()
-        .border_1()
-        .border_color(ThemeTokens::color(if active {
-            tokens.border_hairline
-        } else {
-            0x0000_0000
-        }))
-        .text_xs()
+        .rounded(px(radius::TRIGGER))
+        .text_size(px(font_size::TRIGGER))
         .font_weight(if active {
             FontWeight::MEDIUM
         } else {
             FontWeight::NORMAL
         })
-        .when(active, |el| el.bg(ThemeTokens::color(tokens.bg_pill)))
+        .when(active, |el| {
+            el.bg(ThemeTokens::color(tokens.surface_active_item))
+        })
         .when(!active, |el| {
-            el.hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+            el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_raised)))
         })
         .text_color(ThemeTokens::color(if active {
             tokens.text_primary
         } else {
-            tokens.text_muted
+            tokens.text_secondary
         }))
         .child(label.to_string())
+}
+
+/// Unified compact `- | value | +` stepper pill with internal 1px hairline dividers.
+fn stepper_pill(
+    value: impl Into<String>,
+    minus: impl IntoElement,
+    plus: impl IntoElement,
+    tokens: &ThemeTokens,
+) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .h(px(28.0))
+        .rounded(px(radius::CONTROL))
+        .bg(ThemeTokens::color(tokens.surface_subtle))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .child(minus)
+        .child(
+            div()
+                .w(px(1.0))
+                .h_full()
+                .bg(ThemeTokens::color(tokens.border_hairline)),
+        )
+        .child(
+            div()
+                .px_2p5()
+                .text_size(px(font_size::TRIGGER))
+                .font_family(MONO_FONT)
+                .text_color(ThemeTokens::color(tokens.text_primary))
+                .child(value.into()),
+        )
+        .child(
+            div()
+                .w(px(1.0))
+                .h_full()
+                .bg(ThemeTokens::color(tokens.border_hairline)),
+        )
+        .child(plus)
 }
 
 fn icon_pill(
@@ -819,15 +847,11 @@ fn icon_pill(
         .cursor_pointer()
         .flex_shrink_0()
         .w(px(26.0))
-        .h(px(26.0))
-        .rounded_md()
-        .border_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .h_full()
         .flex()
         .items_center()
         .justify_center()
-        .bg(ThemeTokens::color(tokens.bg_canvas))
-        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
         .child(lucide_icon(icon, 12.5, tokens.text_secondary))
 }
 
@@ -844,28 +868,16 @@ fn option_pill(
         .whitespace_nowrap()
         .px_2p5()
         .py_1()
-        .rounded_lg()
-        .border_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
-        .text_xs()
-        .font_weight(if active {
-            FontWeight::MEDIUM
-        } else {
-            FontWeight::NORMAL
-        })
+        .rounded(px(radius::CONTROL))
+        .text_size(px(font_size::BUTTON))
+        .font_weight(FontWeight::MEDIUM)
         .bg(ThemeTokens::color(if active {
-            tokens.bg_pill
+            tokens.surface_active_item
         } else {
-            tokens.bg_canvas
+            tokens.surface_button_secondary
         }))
-        .when(!active, |el| {
-            el.hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
-        })
-        .text_color(ThemeTokens::color(if active {
-            tokens.text_primary
-        } else {
-            tokens.text_secondary
-        }))
+        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_button_secondary_hover)))
+        .text_color(ThemeTokens::color(tokens.text_primary))
         .child(label.to_string())
 }
 
@@ -883,19 +895,13 @@ fn toggle_switch(
         .h(px(20.0))
         .p(px(2.0))
         .rounded_full()
-        .border_1()
-        .border_color(ThemeTokens::color(if checked {
-            tokens.accent
-        } else {
-            tokens.border_hairline
-        }))
         .bg(ThemeTokens::color(if checked {
             tokens.accent
         } else {
-            tokens.bg_canvas
+            tokens.surface_subtle
         }))
         .when(!checked, |el| {
-            el.hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+            el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
         })
         .flex()
         .items_center()
@@ -903,7 +909,7 @@ fn toggle_switch(
         .when(!checked, |el| el.justify_start())
         .child(
             div()
-                .size(px(14.0))
+                .size(px(16.0))
                 .rounded_full()
                 .bg(ThemeTokens::color(if checked {
                     0xF6F7F9FF
@@ -1001,51 +1007,36 @@ fn render_general_section(
                 .child(setting_row(
                     "Max checkpointed file size",
                     Some("Larger files are skipped when creating shadow snapshots."),
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(ThemeTokens::color(tokens.bg_canvas))
-                                .text_xs()
-                                .font_family(MONO_FONT)
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(format!("{cp_mb} MiB")),
-                        )
-                        .child(
-                            icon_pill(("cp-mb", 0), Icon::Minus, tokens).on_click(cx.listener(
-                                move |app, _ev, _w, cx| {
-                                    let Some(next) = step_value(cp_mb, -1, 1..=u64::MAX) else {
-                                        return;
-                                    };
-                                    app.set_config_value(
-                                        "checkpoints",
-                                        "max_file_mb",
-                                        &next.to_string(),
-                                        cx,
-                                    );
-                                },
-                            )),
-                        )
-                        .child(
-                            icon_pill(("cp-mb", 1), Icon::Plus, tokens).on_click(cx.listener(
-                                move |app, _ev, _w, cx| {
-                                    let Some(next) = step_value(cp_mb, 1, 0..=100) else {
-                                        return;
-                                    };
-                                    app.set_config_value(
-                                        "checkpoints",
-                                        "max_file_mb",
-                                        &next.to_string(),
-                                        cx,
-                                    );
-                                },
-                            )),
-                        ),
+                    stepper_pill(
+                        format!("{cp_mb} MiB"),
+                        icon_pill(("cp-mb", 0), Icon::Minus, tokens).on_click(cx.listener(
+                            move |app, _ev, _w, cx| {
+                                let Some(next) = step_value(cp_mb, -1, 1..=u64::MAX) else {
+                                    return;
+                                };
+                                app.set_config_value(
+                                    "checkpoints",
+                                    "max_file_mb",
+                                    &next.to_string(),
+                                    cx,
+                                );
+                            },
+                        )),
+                        icon_pill(("cp-mb", 1), Icon::Plus, tokens).on_click(cx.listener(
+                            move |app, _ev, _w, cx| {
+                                let Some(next) = step_value(cp_mb, 1, 0..=100) else {
+                                    return;
+                                };
+                                app.set_config_value(
+                                    "checkpoints",
+                                    "max_file_mb",
+                                    &next.to_string(),
+                                    cx,
+                                );
+                            },
+                        )),
+                        tokens,
+                    ),
                     tokens,
                 )),
         )
@@ -1100,53 +1091,29 @@ fn render_appearance_section(
         );
     }
 
-    let mut accent_row = div().flex().flex_wrap().items_center().gap_2();
-    for (idx, (label, hex, swatch)) in ACCENT_PRESETS.iter().enumerate() {
+    let mut accent_row = div().flex().items_center().gap_2();
+    for (idx, (_label, hex, swatch)) in ACCENT_PRESETS.iter().enumerate() {
         let active = appearance.accent_color.eq_ignore_ascii_case(hex);
         let lit = format!("\"{hex}\"");
         accent_row = accent_row.child(
             div()
                 .id(("app-accent", idx))
                 .cursor_pointer()
-                .px_2p5()
-                .py_1()
-                .rounded_lg()
-                .border_1()
-                .border_color(ThemeTokens::color(if active {
-                    tokens.border_hairline
-                } else {
-                    0x0000_0000
-                }))
+                .size(px(24.0))
+                .rounded_full()
+                .when(active, |el| {
+                    el.border_2()
+                        .border_color(ThemeTokens::color(tokens.text_primary))
+                })
                 .flex()
                 .items_center()
-                .gap_1p5()
-                .text_xs()
-                .font_weight(if active {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .bg(ThemeTokens::color(if active {
-                    tokens.bg_pill
-                } else {
-                    tokens.bg_canvas
-                }))
-                .when(!active, |el| {
-                    el.hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
-                })
-                .text_color(ThemeTokens::color(if active {
-                    tokens.text_primary
-                } else {
-                    tokens.text_secondary
-                }))
+                .justify_center()
                 .child(
                     div()
-                        .w(px(10.0))
-                        .h(px(10.0))
+                        .size(px(if active { 16.0 } else { 20.0 }))
                         .rounded_full()
                         .bg(ThemeTokens::color(*swatch)),
                 )
-                .child(*label)
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                     app.state.settings.accent_input = (*hex).to_string();
                     app.set_config_value("appearance", "accent_color", &lit, cx);
@@ -1185,88 +1152,65 @@ fn render_appearance_section(
                     tokens,
                 ))
                 .child(row_divider(tokens))
-                .child(
+                .child(setting_row(
+                    "Accent color",
+                    Some("Used for active switches, cursors, and semantic badges."),
                     div()
-                        .px_4()
-                        .py_3()
                         .flex()
-                        .flex_col()
+                        .items_center()
                         .gap_2p5()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(ThemeTokens::color(tokens.text_primary))
-                                        .child("Accent color"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(ThemeTokens::color(tokens.text_muted))
-                                        .child("Pick a preset or enter a custom #rrggbb hex."),
-                                ),
-                        )
                         .child(accent_row)
                         .child(
                             div()
+                                .id("accent-hex-input")
+                                .cursor_text()
+                                .w(px(88.0))
+                                .px_2()
+                                .py_1()
+                                .rounded(px(radius::CONTROL))
+                                .border_1()
+                                .border_color(ThemeTokens::color(if !accent_valid {
+                                    tokens.danger
+                                } else if accent_focused {
+                                    tokens.border_focus
+                                } else {
+                                    tokens.border_hairline
+                                }))
+                                .bg(ThemeTokens::color(tokens.surface_input_subtle))
                                 .flex()
                                 .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .id("accent-hex-input")
-                                        .cursor_text()
-                                        .w(px(200.0))
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded_lg()
-                                        .border_1()
-                                        .border_color(ThemeTokens::color(if !accent_valid {
-                                            tokens.danger
-                                        } else {
-                                            tokens.border_hairline
-                                        }))
-                                        .bg(ThemeTokens::color(tokens.bg_canvas))
-                                        .flex()
-                                        .items_center()
-                                        .text_xs()
-                                        .font_family(MONO_FONT)
-                                        .text_color(ThemeTokens::color(
-                                            if accent_input.is_empty() {
-                                                tokens.text_muted
-                                            } else {
-                                                tokens.text_primary
-                                            },
-                                        ))
-                                        .when(accent_focused && accent_input.is_empty(), |row| {
-                                            row.child(caret_bar(app.caret_visible, 13.0, tokens))
-                                        })
-                                        .child(if accent_input.is_empty() {
-                                            "#rrggbb (empty = default)".to_string()
-                                        } else {
-                                            sanitize_single_line(accent_input)
-                                        })
-                                        .when(accent_focused && !accent_input.is_empty(), |row| {
-                                            row.child(caret_bar(app.caret_visible, 13.0, tokens))
-                                        })
-                                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                                            app.state.settings.focus = SettingsFocus::AccentHex;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    option_pill(("accent-apply", 0), "Apply", false, tokens)
-                                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                                            app.apply_accent_input(cx);
-                                        })),
-                                ),
+                                .text_xs()
+                                .font_family(MONO_FONT)
+                                .text_color(ThemeTokens::color(if accent_input.is_empty() {
+                                    tokens.text_muted
+                                } else {
+                                    tokens.text_primary
+                                }))
+                                .when(accent_focused && accent_input.is_empty(), |row| {
+                                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                                })
+                                .child(if accent_input.is_empty() {
+                                    "#rrggbb".to_string()
+                                } else {
+                                    sanitize_single_line(accent_input)
+                                })
+                                .when(accent_focused && !accent_input.is_empty(), |row| {
+                                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                                })
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                    app.state.settings.focus = SettingsFocus::AccentHex;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            option_pill(("accent-apply", 0), "Apply", false, tokens).on_click(
+                                cx.listener(|app, _ev, _w, cx| {
+                                    app.apply_accent_input(cx);
+                                }),
+                            ),
                         ),
-                ),
+                    tokens,
+                )),
         )
         .child(group_label("Typography & layout", tokens))
         .child(
@@ -1274,74 +1218,46 @@ fn render_appearance_section(
                 .child(setting_row(
                     "Interface font size",
                     Some("Menus, controls, and conversations."),
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(ThemeTokens::color(tokens.bg_canvas))
-                                .text_xs()
-                                .font_family(MONO_FONT)
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(format!("{ui_sz} px")),
-                        )
-                        .child(
-                            icon_pill(("ui-fs", 0), Icon::Minus, tokens).on_click(cx.listener(
-                                move |app, _ev, _w, cx| {
-                                    let Some(next) = step_value(ui_sz, -1, 8..=u64::MAX) else {
-                                        return;
-                                    };
-                                    app.set_config_value(
-                                        "appearance",
-                                        "ui_font_size",
-                                        &next.to_string(),
-                                        cx,
-                                    );
-                                },
-                            )),
-                        )
-                        .child(
-                            icon_pill(("ui-fs", 1), Icon::Plus, tokens).on_click(cx.listener(
-                                move |app, _ev, _w, cx| {
-                                    let Some(next) = step_value(ui_sz, 1, 0..=32) else {
-                                        return;
-                                    };
-                                    app.set_config_value(
-                                        "appearance",
-                                        "ui_font_size",
-                                        &next.to_string(),
-                                        cx,
-                                    );
-                                },
-                            )),
-                        ),
+                    stepper_pill(
+                        format!("{ui_sz} px"),
+                        icon_pill(("ui-fs", 0), Icon::Minus, tokens).on_click(cx.listener(
+                            move |app, _ev, _w, cx| {
+                                let Some(next) = step_value(ui_sz, -1, 8..=u64::MAX) else {
+                                    return;
+                                };
+                                app.set_config_value(
+                                    "appearance",
+                                    "ui_font_size",
+                                    &next.to_string(),
+                                    cx,
+                                );
+                            },
+                        )),
+                        icon_pill(("ui-fs", 1), Icon::Plus, tokens).on_click(cx.listener(
+                            move |app, _ev, _w, cx| {
+                                let Some(next) = step_value(ui_sz, 1, 0..=32) else {
+                                    return;
+                                };
+                                app.set_config_value(
+                                    "appearance",
+                                    "ui_font_size",
+                                    &next.to_string(),
+                                    cx,
+                                );
+                            },
+                        )),
+                        tokens,
+                    ),
                     tokens,
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
                     "Monospace font size",
                     Some("Code blocks, diffs, and integrated terminal."),
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(ThemeTokens::color(tokens.bg_canvas))
-                                .text_xs()
-                                .font_family(MONO_FONT)
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(format!("{mono_sz} px")),
-                        )
-                        .child(icon_pill(("mono-fs", 0), Icon::Minus, tokens).on_click(
-                            cx.listener(move |app, _ev, _w, cx| {
+                    stepper_pill(
+                        format!("{mono_sz} px"),
+                        icon_pill(("mono-fs", 0), Icon::Minus, tokens).on_click(cx.listener(
+                            move |app, _ev, _w, cx| {
                                 let Some(next) = step_value(mono_sz, -1, 8..=u64::MAX) else {
                                     return;
                                 };
@@ -1351,10 +1267,10 @@ fn render_appearance_section(
                                     &next.to_string(),
                                     cx,
                                 );
-                            }),
-                        ))
-                        .child(icon_pill(("mono-fs", 1), Icon::Plus, tokens).on_click(
-                            cx.listener(move |app, _ev, _w, cx| {
+                            },
+                        )),
+                        icon_pill(("mono-fs", 1), Icon::Plus, tokens).on_click(cx.listener(
+                            move |app, _ev, _w, cx| {
                                 let Some(next) = step_value(mono_sz, 1, 0..=32) else {
                                     return;
                                 };
@@ -1364,8 +1280,10 @@ fn render_appearance_section(
                                     &next.to_string(),
                                     cx,
                                 );
-                            }),
+                            },
                         )),
+                        tokens,
+                    ),
                     tokens,
                 ))
                 .child(row_divider(tokens))
@@ -1821,37 +1739,26 @@ fn render_models_section(
                 .child(setting_row(
                     "Max tool loop steps",
                     Some("Maximum sequential tool calls per turn."),
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(ThemeTokens::color(tokens.bg_canvas))
-                                .text_xs()
-                                .font_family(MONO_FONT)
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(max_steps.to_string()),
-                        )
-                        .child(icon_pill(("llm-steps", 0), Icon::Minus, tokens).on_click(
-                            cx.listener(move |app, _ev, _w, cx| {
+                    stepper_pill(
+                        max_steps.to_string(),
+                        icon_pill(("llm-steps", 0), Icon::Minus, tokens).on_click(cx.listener(
+                            move |app, _ev, _w, cx| {
                                 let Some(next) = step_value(max_steps, -5, 5..=u64::MAX) else {
                                     return;
                                 };
                                 app.set_config_value("llm", "max_steps", &next.to_string(), cx);
-                            }),
-                        ))
-                        .child(icon_pill(("llm-steps", 1), Icon::Plus, tokens).on_click(
-                            cx.listener(move |app, _ev, _w, cx| {
+                            },
+                        )),
+                        icon_pill(("llm-steps", 1), Icon::Plus, tokens).on_click(cx.listener(
+                            move |app, _ev, _w, cx| {
                                 let Some(next) = step_value(max_steps, 5, 0..=100) else {
                                     return;
                                 };
                                 app.set_config_value("llm", "max_steps", &next.to_string(), cx);
-                            }),
+                            },
                         )),
+                        tokens,
+                    ),
                     tokens,
                 )),
         )
@@ -1880,44 +1787,87 @@ fn render_agents_section(
             if idx > 0 {
                 health_card = health_card.child(row_divider(tokens));
             }
-            let name = match entry.acp_agent.as_deref() {
-                Some(acp) => format!("{}:{}", entry.backend.as_str(), sanitize_single_line(acp)),
-                None => entry.backend.as_str().to_string(),
+            let display_name = match (entry.backend, entry.acp_agent.as_deref()) {
+                (BackendKind::Claude, _) => "Claude Code".to_string(),
+                (BackendKind::Codex, _) => "Codex".to_string(),
+                (BackendKind::Native, _) => "Native".to_string(),
+                (BackendKind::Acp, Some(acp)) => format!("ACP · {}", sanitize_single_line(acp)),
+                (BackendKind::Acp, None) => "ACP".to_string(),
+                (BackendKind::Echo, _) => "Echo".to_string(),
             };
-            let (status_text, color) = match &entry.status {
-                ProviderHealthStatus::Ready => ("Ready".to_string(), tokens.success),
-                ProviderHealthStatus::RateLimited { .. } => {
-                    ("Rate Limited".to_string(), tokens.warning)
-                }
+            let provider_tile = div()
+                .w(px(28.0))
+                .h(px(28.0))
+                .rounded(px(radius::CONTROL))
+                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(match entry.backend {
+                    BackendKind::Claude => {
+                        provider_logo(ProviderBrand::ClaudeCode, 14.0, tokens.text_secondary)
+                            .into_any_element()
+                    }
+                    BackendKind::Codex => {
+                        provider_logo(ProviderBrand::Codex, 14.0, tokens.text_secondary)
+                            .into_any_element()
+                    }
+                    BackendKind::Acp => {
+                        provider_logo(ProviderBrand::Acp, 14.0, tokens.text_secondary)
+                            .into_any_element()
+                    }
+                    BackendKind::Native | BackendKind::Echo => {
+                        lucide_icon(Icon::Bot, 14.0, tokens.text_secondary).into_any_element()
+                    }
+                });
+            let (status_text, status_bg, status_fg) = match &entry.status {
+                ProviderHealthStatus::Ready => (
+                    "Ready".to_string(),
+                    tokens.status_ready_bg,
+                    tokens.status_ready_text,
+                ),
+                ProviderHealthStatus::RateLimited { .. } => (
+                    "Rate Limited".to_string(),
+                    tokens.status_warning_bg,
+                    tokens.warning,
+                ),
                 ProviderHealthStatus::Unavailable { reason } => (
                     format!("Unavailable: {}", sanitize_single_line(reason)),
+                    tokens.status_danger_bg,
                     tokens.danger,
                 ),
             };
             health_card = health_card.child(
                 div()
                     .px_4()
-                    .py_2p5()
+                    .py_3()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .text_xs()
+                    .gap_3()
                     .child(
                         div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ThemeTokens::color(tokens.text_primary))
-                            .child(name),
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(provider_tile)
+                            .child(
+                                div()
+                                    .text_size(px(font_size::BASE))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ThemeTokens::color(tokens.text_primary))
+                                    .child(display_name),
+                            ),
                     )
                     .child(
                         div()
-                            .px_2()
+                            .px_2p5()
                             .py_0p5()
                             .rounded_full()
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_hairline))
-                            .bg(ThemeTokens::color(tokens.bg_canvas))
-                            .text_color(ThemeTokens::color(color))
+                            .bg(ThemeTokens::color(status_bg))
+                            .text_size(px(font_size::TRIGGER))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(status_fg))
                             .truncate()
                             .child(status_text),
                     ),
@@ -1973,23 +1923,10 @@ fn render_agents_section(
                 .child(setting_row(
                     "Max concurrent tasks",
                     Some("Total parallel agent tasks running across all backends."),
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(ThemeTokens::color(tokens.bg_canvas))
-                                .text_xs()
-                                .font_family(MONO_FONT)
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(max_conc.to_string()),
-                        )
-                        .child(icon_pill(("q-conc", 0), Icon::Minus, tokens).on_click(
-                            cx.listener(move |app, _ev, _w, cx| {
+                    stepper_pill(
+                        max_conc.to_string(),
+                        icon_pill(("q-conc", 0), Icon::Minus, tokens).on_click(cx.listener(
+                            move |app, _ev, _w, cx| {
                                 let Some(next) = step_value(max_conc, -1, 1..=u64::MAX) else {
                                     return;
                                 };
@@ -1999,10 +1936,10 @@ fn render_agents_section(
                                     &next.to_string(),
                                     cx,
                                 );
-                            }),
-                        ))
-                        .child(icon_pill(("q-conc", 1), Icon::Plus, tokens).on_click(
-                            cx.listener(move |app, _ev, _w, cx| {
+                            },
+                        )),
+                        icon_pill(("q-conc", 1), Icon::Plus, tokens).on_click(cx.listener(
+                            move |app, _ev, _w, cx| {
                                 let Some(next) = step_value(max_conc, 1, 0..=8) else {
                                     return;
                                 };
@@ -2012,31 +1949,20 @@ fn render_agents_section(
                                     &next.to_string(),
                                     cx,
                                 );
-                            }),
+                            },
                         )),
+                        tokens,
+                    ),
                     tokens,
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
                     "Max per backend",
                     Some("Concurrency cap for any single model provider or CLI."),
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(ThemeTokens::color(tokens.bg_canvas))
-                                .text_xs()
-                                .font_family(MONO_FONT)
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(max_per.to_string()),
-                        )
-                        .child(icon_pill(("q-per", 0), Icon::Minus, tokens).on_click(
-                            cx.listener(move |app, _ev, _w, cx| {
+                    stepper_pill(
+                        max_per.to_string(),
+                        icon_pill(("q-per", 0), Icon::Minus, tokens).on_click(cx.listener(
+                            move |app, _ev, _w, cx| {
                                 let Some(next) = step_value(max_per, -1, 1..=u64::MAX) else {
                                     return;
                                 };
@@ -2046,10 +1972,10 @@ fn render_agents_section(
                                     &next.to_string(),
                                     cx,
                                 );
-                            }),
-                        ))
-                        .child(icon_pill(("q-per", 1), Icon::Plus, tokens).on_click(
-                            cx.listener(move |app, _ev, _w, cx| {
+                            },
+                        )),
+                        icon_pill(("q-per", 1), Icon::Plus, tokens).on_click(cx.listener(
+                            move |app, _ev, _w, cx| {
                                 let Some(next) = step_value(max_per, 1, 0..=4) else {
                                     return;
                                 };
@@ -2059,8 +1985,10 @@ fn render_agents_section(
                                     &next.to_string(),
                                     cx,
                                 );
-                            }),
+                            },
                         )),
+                        tokens,
+                    ),
                     tokens,
                 ))
                 .child(row_divider(tokens))
@@ -2921,42 +2849,37 @@ fn render_permissions_section(
     let audit_focused = settings.focus == SettingsFocus::AuditFilter;
 
     let mut audit_card = grouped_card(tokens).child(
-        div().px_4().py_2p5().child(
-            div()
-                .id("audit-filter-input")
-                .cursor_text()
-                .px_2p5()
-                .py_1p5()
-                .rounded_lg()
-                .border_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
-                .bg(ThemeTokens::color(tokens.bg_canvas))
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .text_xs()
-                .text_color(ThemeTokens::color(if settings.audit_filter.is_empty() {
-                    tokens.text_muted
-                } else {
-                    tokens.text_primary
-                }))
-                .child(lucide_icon(Icon::Search, 12.0, tokens.text_muted))
-                .when(audit_focused && settings.audit_filter.is_empty(), |row| {
-                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
-                })
-                .child(if settings.audit_filter.is_empty() {
-                    "Filter audit log by tool, backend, or rule…".to_string()
-                } else {
-                    sanitize_single_line(&settings.audit_filter)
-                })
-                .when(audit_focused && !settings.audit_filter.is_empty(), |row| {
-                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
-                })
-                .on_click(cx.listener(|app, _ev, _w, cx| {
-                    app.state.settings.focus = SettingsFocus::AuditFilter;
-                    cx.notify();
-                })),
-        ),
+        div()
+            .id("audit-filter-input")
+            .cursor_text()
+            .w_full()
+            .px_4()
+            .py_2p5()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(px(font_size::BASE))
+            .text_color(ThemeTokens::color(if settings.audit_filter.is_empty() {
+                tokens.text_secondary
+            } else {
+                tokens.text_primary
+            }))
+            .child(lucide_icon(Icon::Search, 13.5, tokens.text_muted))
+            .when(audit_focused && settings.audit_filter.is_empty(), |row| {
+                row.child(caret_bar(app.caret_visible, 14.0, tokens))
+            })
+            .child(if settings.audit_filter.is_empty() {
+                "Filter audit log by tool, backend, or rule…".to_string()
+            } else {
+                sanitize_single_line(&settings.audit_filter)
+            })
+            .when(audit_focused && !settings.audit_filter.is_empty(), |row| {
+                row.child(caret_bar(app.caret_visible, 14.0, tokens))
+            })
+            .on_click(cx.listener(|app, _ev, _w, cx| {
+                app.state.settings.focus = SettingsFocus::AuditFilter;
+                cx.notify();
+            })),
     );
 
     let filtered_audit: Vec<_> = settings
@@ -3422,23 +3345,10 @@ fn render_context_memory_section(
                 .child(setting_row(
                     "Compaction threshold",
                     Some("Trigger auto-compaction when context utilization reaches this level."),
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(ThemeTokens::color(tokens.bg_canvas))
-                                .text_xs()
-                                .font_family(MONO_FONT)
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(format!("{compact_pct}%")),
-                        )
-                        .child(icon_pill(("ctx-pct", 0), Icon::Minus, tokens).on_click(
-                            cx.listener(move |app, _ev, _w, cx| {
+                    stepper_pill(
+                        format!("{compact_pct}%"),
+                        icon_pill(("ctx-pct", 0), Icon::Minus, tokens).on_click(cx.listener(
+                            move |app, _ev, _w, cx| {
                                 let Some(next) = step_value(compact_pct, -5, 20..=u64::MAX) else {
                                     return;
                                 };
@@ -3448,10 +3358,10 @@ fn render_context_memory_section(
                                     &next.to_string(),
                                     cx,
                                 );
-                            }),
-                        ))
-                        .child(icon_pill(("ctx-pct", 1), Icon::Plus, tokens).on_click(
-                            cx.listener(move |app, _ev, _w, cx| {
+                            },
+                        )),
+                        icon_pill(("ctx-pct", 1), Icon::Plus, tokens).on_click(cx.listener(
+                            move |app, _ev, _w, cx| {
                                 let Some(next) = step_value(compact_pct, 5, 0..=90) else {
                                     return;
                                 };
@@ -3461,8 +3371,10 @@ fn render_context_memory_section(
                                     &next.to_string(),
                                     cx,
                                 );
-                            }),
+                            },
                         )),
+                        tokens,
+                    ),
                     tokens,
                 ))
                 .child(row_divider(tokens))
