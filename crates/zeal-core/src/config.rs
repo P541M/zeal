@@ -447,7 +447,8 @@ pub struct ReviewConfig {
 pub struct AppearanceConfig {
     /// `dark`, `light`, or `system`.
     pub theme_mode: String,
-    /// `default`, `catppuccin`, `everforest`, `gruvbox_material`, or `one_pro`.
+    /// `default`, `catppuccin`, `everforest`, `gruvbox_material`, `one_pro`,
+    /// `tokyo_night`, `nord`, `rose_pine`, or `solarized`.
     pub theme_preset: String,
     /// `solid` or `frosted`.
     pub surface_style: String,
@@ -496,6 +497,10 @@ impl AppearanceConfig {
                 "everforest",
                 "gruvbox_material",
                 "one_pro",
+                "tokyo_night",
+                "nord",
+                "rose_pine",
+                "solarized",
             ],
         )?;
         one_of("surface_style", &self.surface_style, &["solid", "frosted"])?;

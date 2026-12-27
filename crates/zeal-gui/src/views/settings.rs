@@ -1151,41 +1151,22 @@ fn render_appearance_section(
 
     let active_swatches = active_preset.preview_swatches(theme_mode);
     let dur = popup_duration(app.state.appearance.reduced_motion);
+    let preset_w = 196.0_f32;
 
-    let mut preset_menu = div()
-        .id("theme-preset-popover")
-        .occlude()
-        .absolute()
-        .top_full()
-        .right_0()
-        .mt(px(4.0))
-        .w(px(208.0))
-        .p_1()
-        .rounded(px(radius::POPOVER))
-        .border_1()
-        .border_color(ThemeTokens::color(tokens.border_subtle))
-        .bg(ThemeTokens::color(tokens.popover_bg()))
-        .shadow(vec![BoxShadow {
-            color: rgba(0x0000_0052).into(),
-            offset: point(px(0.0), px(8.0)),
-            blur_radius: px(20.0),
-            spread_radius: px(0.0),
-        }])
+    let mut preset_list = div()
+        .id("theme-preset-list")
+        .w_full()
+        .max_h(px(268.0))
+        .overflow_y_scroll()
         .flex()
         .flex_col()
-        .gap(px(1.0))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
-                cx.stop_propagation();
-            }),
-        );
+        .gap(px(1.0));
 
     for (idx, preset) in ThemePreset::ALL.into_iter().enumerate() {
         let selected = preset == active_preset;
         let swatches = preset.preview_swatches(theme_mode);
         let lit = format!("\"{}\"", preset.as_config_str());
-        preset_menu = preset_menu.child(
+        preset_list = preset_list.child(
             div()
                 .id(("theme-preset-opt", idx))
                 .cursor_pointer()
@@ -1202,7 +1183,7 @@ fn render_appearance_section(
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap_1p5()
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                     cx.stop_propagation();
                     app.state.appearance.theme_preset = preset;
@@ -1211,21 +1192,30 @@ fn render_appearance_section(
                 }))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().flex().items_center().gap(px(3.0)).children(
-                            swatches.into_iter().map(|c| {
-                                div()
-                                    .size(px(8.0))
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                                    .bg(ThemeTokens::color(c))
-                            }),
-                        ))
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .children(swatches.into_iter().map(|c| {
+                                    div()
+                                        .size(px(8.0))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                                        .bg(ThemeTokens::color(c))
+                                })),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(font_size::TRIGGER))
                                 .font_weight(if selected {
                                     FontWeight::MEDIUM
@@ -1242,15 +1232,43 @@ fn render_appearance_section(
         );
     }
 
+    let preset_menu = div()
+        .id("theme-preset-popover")
+        .occlude()
+        .absolute()
+        .top_full()
+        .left_0()
+        .mt(px(4.0))
+        .w(px(preset_w))
+        .p_1()
+        .rounded(px(radius::POPOVER))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .bg(ThemeTokens::color(tokens.popover_bg()))
+        .shadow(vec![BoxShadow {
+            color: rgba(0x0000_0052).into(),
+            offset: point(px(0.0), px(8.0)),
+            blur_radius: px(20.0),
+            spread_radius: px(0.0),
+        }])
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                cx.stop_propagation();
+            }),
+        )
+        .child(preset_list);
+
     let preset_trigger = div()
         .relative()
+        .w(px(preset_w))
         .flex_shrink_0()
         .child(
             div()
                 .id("theme-preset-dropdown-btn")
                 .cursor_pointer()
+                .w_full()
                 .h(px(30.0))
-                .min_w(px(196.0))
                 .px_2p5()
                 .rounded(px(radius::CONTROL))
                 .bg(ThemeTokens::color(if preset_open {
@@ -1276,21 +1294,30 @@ fn render_appearance_section(
                 }))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().flex().items_center().gap(px(3.0)).children(
-                            active_swatches.into_iter().map(|c| {
-                                div()
-                                    .size(px(8.5))
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                                    .bg(ThemeTokens::color(c))
-                            }),
-                        ))
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .children(active_swatches.into_iter().map(|c| {
+                                    div()
+                                        .size(px(8.5))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                                        .bg(ThemeTokens::color(c))
+                                })),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(font_size::TRIGGER))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(ThemeTokens::color(tokens.text_primary))
