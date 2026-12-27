@@ -1,6 +1,6 @@
 //! Commands for the settings file, API keys, skills, and local storage.
 
-use super::{BackendRegistry, CommandOutcome, CoreEngine, blocking, lsp_idle_stop};
+use super::{BackendRegistry, BrowserService, CommandOutcome, CoreEngine, blocking, lsp_idle_stop};
 use crate::CoreError;
 use crate::config::{LiveConfig, ZealConfig};
 use crate::extensions::{Extensions, load_plugins, plugin_skill_dirs};
@@ -86,6 +86,7 @@ struct SettingsChange {
     backends: Arc<BackendRegistry>,
     lsp: Option<Arc<LspManager>>,
     extensions: Option<Arc<Extensions>>,
+    browser: Option<Arc<BrowserService>>,
 }
 
 struct SettingsState {
@@ -252,6 +253,9 @@ impl SettingsChange {
         let catalog = load_plugins(&config, &self.source.config_dir);
         self.backends.set_plugin_skills(plugin_skill_dirs(&catalog));
         self.live.replace(config.clone());
+        if let Some(browser) = &self.browser {
+            browser.refresh();
+        }
         if let Some(extensions) = &self.extensions {
             for server in extensions.reload(&config, catalog) {
                 // The user approved tools of a server that is now another one.
@@ -317,6 +321,7 @@ impl CoreEngine {
             backends: Arc::clone(&self.backends),
             lsp: self.lsp.clone(),
             extensions: self.extensions.clone(),
+            browser: self.browser.clone(),
         })
     }
 

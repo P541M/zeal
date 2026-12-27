@@ -228,6 +228,19 @@ pub trait BridgeDispatcher: Send + Sync {
         args: Value,
     ) -> Pin<Box<dyn Future<Output = Result<BridgeToolOutput, String>> + Send + 'a>>;
 
+    /// Like [`Self::call_tool`] for a call that can wait for the user. `client_gone` is
+    /// cancelled when the agent stops waiting for the reply; the call still runs to its end.
+    fn call_tool_cancellable<'a>(
+        &'a self,
+        cap: &'a AgentCapability,
+        tool_name: &'a str,
+        args: Value,
+        client_gone: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<BridgeToolOutput, String>> + Send + 'a>> {
+        drop(client_gone);
+        self.call_tool(cap, tool_name, args)
+    }
+
     /// Returns additional MCP tool definitions (e.g. from enabled plugins) visible to `cap`.
     fn extra_tools(&self, cap: &AgentCapability) -> Vec<Value>;
 }
@@ -631,7 +644,25 @@ async fn handle_http_connection(
             if let Some(err_msg) = enforce_bridge_guard(&cap, name, &args) {
                 tool_error_response(id, &err_msg)
             } else {
-                match dispatcher.call_tool(&cap, name, args).await {
+                let outcome = if name.starts_with("zeal_browser_") {
+                    let gone = CancellationToken::new();
+                    let call = dispatcher.call_tool_cancellable(&cap, name, args, gone.clone());
+                    tokio::pin!(call);
+                    let mut probe = [0u8; 64];
+                    loop {
+                        tokio::select! {
+                            outcome = &mut call => break outcome,
+                            read = stream.read(&mut probe), if !gone.is_cancelled() => {
+                                if matches!(read, Ok(0) | Err(_)) {
+                                    gone.cancel();
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    dispatcher.call_tool(&cap, name, args).await
+                };
+                match outcome {
                     Ok(BridgeToolOutput { value, image }) => {
                         let text = serde_json::to_string_pretty(&value)
                             .unwrap_or_else(|_| value.to_string());

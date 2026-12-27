@@ -1690,3 +1690,155 @@ async fn a_newer_daemon_gives_a_clear_message() {
     assert_eq!(error.to_string(), UPDATED);
     fake.await.expect("fake daemon");
 }
+
+/// An engine with a browser. Nothing here opens a page, so no program is started.
+fn browser_engine(paths: &ZealPaths) -> Arc<CoreEngine> {
+    paths.ensure_dirs().expect("ensure dirs");
+    let store = EventStore::open(&paths.db_file).expect("open event store");
+    Arc::new(
+        CoreEngine::new(store, ZealConfig::default()).with_browser(paths.state_dir.join("unused")),
+    )
+}
+
+#[tokio::test]
+async fn browser_events_need_the_control_token_and_a_subscription() {
+    let dir = TempDir::new().expect("tempdir");
+    let paths = test_paths(&dir);
+    let engine = browser_engine(&paths);
+    let server = DaemonServer::bind(paths.clone(), Arc::clone(&engine)).expect("bind server");
+    let registry = server.child_registry();
+    let shutdown = CancellationToken::new();
+    let server_task = tokio::spawn(server.serve(shutdown.clone()));
+
+    // Two privileged clients connect before this process counts as a descendant.
+    let mut subscribed = DaemonClient::connect(&paths, ClientKind::Gui)
+        .await
+        .expect("connect");
+    let mut other = DaemonClient::connect(&paths, ClientKind::Gui)
+        .await
+        .expect("connect");
+    registry.register_child(std::process::id());
+    let mut child = DaemonClient::connect(&paths, ClientKind::Test)
+        .await
+        .expect("connect");
+
+    subscribed
+        .send_command(ClientCommand::CreateSession {
+            workspace_root: dir.path().to_string_lossy().into_owned(),
+            title: None,
+            backend: None,
+            model: None,
+            autonomy_mode: None,
+            acp_agent: None,
+            reasoning_effort: None,
+        })
+        .await
+        .expect("create session");
+    let session_id = match recv_with_timeout(&mut subscribed).await.event {
+        ServerEvent::SessionCreated { session_id, .. } => session_id,
+        other => panic!("expected SessionCreated, got {other:?}"),
+    };
+    for client in [&mut subscribed, &mut child] {
+        client
+            .send_command(ClientCommand::SubscribeSession {
+                session_id: session_id.clone(),
+                last_seen_seq: 0,
+            })
+            .await
+            .expect("subscribe");
+        while !matches!(
+            recv_with_timeout(client).await.event,
+            ServerEvent::ReplayComplete { .. }
+        ) {}
+    }
+
+    for take in [true, false] {
+        subscribed
+            .send_command(ClientCommand::BrowserTakeover {
+                session_id: session_id.clone(),
+                take,
+            })
+            .await
+            .expect("take over");
+        let envelope = recv_with_timeout(&mut subscribed).await;
+        assert_eq!(envelope.seq, 0);
+        assert!(
+            matches!(
+                envelope.event,
+                ServerEvent::BrowserStatus { taken_over, .. } if taken_over == take
+            ),
+            "{envelope:?}"
+        );
+    }
+
+    for client in [&mut other, &mut child] {
+        client
+            .send_command(ClientCommand::ListSessions)
+            .await
+            .expect("list");
+        let next = recv_with_timeout(client).await.event;
+        assert!(matches!(next, ServerEvent::SessionList { .. }), "{next:?}");
+    }
+
+    shutdown.cancel();
+    server_task
+        .await
+        .expect("server join")
+        .expect("server exit");
+}
+
+#[tokio::test]
+async fn browser_commands_are_refused_for_child_processes() {
+    let dir = TempDir::new().expect("tempdir");
+    let paths = test_paths(&dir);
+    let engine = browser_engine(&paths);
+    let server = DaemonServer::bind(paths.clone(), Arc::clone(&engine)).expect("bind server");
+    server.child_registry().register_child(std::process::id());
+    let shutdown = CancellationToken::new();
+    let server_task = tokio::spawn(server.serve(shutdown.clone()));
+    let mut client = DaemonClient::connect(&paths, ClientKind::Test)
+        .await
+        .expect("connect");
+
+    let session_id = || "any".to_string();
+    for command in [
+        ClientCommand::BrowserNavigate {
+            session_id: session_id(),
+            url: SecretText::from("http://localhost/"),
+        },
+        ClientCommand::BrowserUserInput {
+            session_id: session_id(),
+            input: zeal_protocol::BrowserInput::Reload,
+        },
+        ClientCommand::BrowserTakeover {
+            session_id: session_id(),
+            take: true,
+        },
+        ClientCommand::WatchBrowser {
+            session_id: session_id(),
+            watch: true,
+        },
+        ClientCommand::CloseBrowser {
+            session_id: session_id(),
+        },
+        ClientCommand::ClearBrowserProfile {
+            workspace_root: dir.path().to_string_lossy().into_owned(),
+        },
+        ClientCommand::GetBrowserInfo {
+            workspace_root: None,
+        },
+    ] {
+        client.send_command(command.clone()).await.expect("send");
+        let reply = recv_with_timeout(&mut client).await.event;
+        assert!(
+            matches!(&reply, ServerEvent::CommandRejected { reason } if reason.contains("privileged")),
+            "{command:?}: {reply:?}"
+        );
+    }
+
+    shutdown.cancel();
+    server_task
+        .await
+        .expect("server join")
+        .expect("server exit");
+}

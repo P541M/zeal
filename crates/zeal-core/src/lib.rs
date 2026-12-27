@@ -50,7 +50,7 @@ pub use config::{
     ReviewConfig, RoutingConfig, SandboxSettings, SideChatConfig, UpdateChannel, UpdateSettings,
     ZealConfig,
 };
-pub use engine::{BackendRegistry, CommandOutcome, CoreEngine, EngineActivity};
+pub use engine::{BackendRegistry, BrowserWatcher, CommandOutcome, CoreEngine, EngineActivity};
 pub use handoff::{HandoffRecord, MAX_HANDOFF_BYTES, build_handoff_bundle};
 pub use hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
 pub use instructions::{DisabledSkills, InstructionFile, ProjectContext, SkillMeta};

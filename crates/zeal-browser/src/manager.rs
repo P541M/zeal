@@ -386,6 +386,17 @@ impl BrowserManager {
             .is_some_and(|session| session.watched)
     }
 
+    /// Refuses the addresses that nobody may open, before anyone is asked about one.
+    pub fn check_target(&self, target: &PageUrl) -> Result<(), BrowserError> {
+        self.options().check_target(target)
+    }
+
+    /// Whether the user has control of the page of `session`.
+    #[must_use]
+    pub fn has_user_control(&self, session: &str) -> bool {
+        self.taken_over(session)
+    }
+
     /// The address of the page of `session`.
     pub fn origin(&self, session: &str) -> Option<PageUrl> {
         let page = self.page(session)?;

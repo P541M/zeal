@@ -78,11 +78,12 @@ pub(crate) const BROWSER_TOOLS: [&str; 9] = [
 ];
 
 /// The browser tool that an agent of an external program names, if it is one of the bridge:
-/// `zeal_browser_…`, also as the MCP tool `mcp__<server>__zeal_browser_…`.
+/// `zeal_browser_…`, also as the MCP tool `mcp__zeal__zeal_browser_…`. Zeal registers its
+/// bridge as the server `zeal`; a tool of another server with such a name is not one.
 #[must_use]
 pub(crate) fn bridge_browser_tool(tool_name: &str) -> Option<&'static str> {
     let name = match tool_name.strip_prefix("mcp__") {
-        Some(rest) => rest.split_once("__")?.1,
+        Some(rest) => rest.strip_prefix("zeal__")?,
         None => tool_name,
     };
     let name = name.strip_prefix("zeal_")?;
@@ -98,16 +99,22 @@ fn looks_like_browser_args(args: &Map<String, Value>) -> bool {
         || (args.contains_key("url") && only(&["url"]))
 }
 
+/// Whether the call is known to be one of Zeal's own browser tools.
+#[must_use]
+pub(crate) fn is_browser_call(backend: &str, tool_name: &str) -> bool {
+    if backend == "native" {
+        BROWSER_TOOLS.contains(&tool_name)
+    } else {
+        bridge_browser_tool(tool_name).is_some()
+    }
+}
+
 /// The arguments of a tool call as they may be asked about, audited and stored. For browser
 /// tools, typed text and expressions become their length, and an address loses its query and
 /// fragment. Those of other tools stay as they are.
 #[must_use]
 pub(crate) fn storable_args<'a>(backend: &str, tool_name: &str, raw: &'a str) -> Cow<'a, str> {
-    let is_browser = if backend == "native" {
-        BROWSER_TOOLS.contains(&tool_name)
-    } else {
-        bridge_browser_tool(tool_name).is_some()
-    };
+    let is_browser = is_browser_call(backend, tool_name);
     let parsed = serde_json::from_str::<Value>(raw).ok();
     let args = parsed.as_ref().and_then(Value::as_object);
     if !is_browser && !(backend == "acp" && args.is_some_and(looks_like_browser_args)) {
@@ -123,7 +130,11 @@ pub(crate) fn storable_args<'a>(backend: &str, tool_name: &str, raw: &'a str) ->
             ("url", Value::String(url)) => (key.clone(), Value::from(display_url(url))),
             ("ref" | "dy" | "text_characters" | "expression_characters", Value::Number(_))
             | ("submit", Value::Bool(_)) => (key.clone(), value.clone()),
-            _ => continue,
+            // Named, so that nothing is hidden from whoever approves the call.
+            (_, other) => (
+                format!("{key}_characters"),
+                Value::from(other.to_string().chars().count()),
+            ),
         };
         kept.insert(key, value);
     }

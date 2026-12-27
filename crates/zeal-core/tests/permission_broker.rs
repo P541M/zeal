@@ -1837,3 +1837,48 @@ fn browser_arguments_never_reach_questions_or_the_audit() {
     let audit = store.list_permission_audit(&session.id).expect("list");
     assert!(audit.iter().any(|row| row.args_json == other));
 }
+
+#[test]
+fn only_zeals_own_browser_tools_hide_their_arguments() {
+    let workspace = TempDir::new().expect("workspace tempdir");
+    let state = TempDir::new().expect("state tempdir");
+    let broker = PermissionBroker::new(PermissionsConfig::default(), state.path().to_path_buf());
+    let detail = |backend: &str, tool: &str, raw: &str| {
+        let request = ToolPermissionRequest {
+            session_id: "s".to_string(),
+            agent_id: None,
+            backend: backend.to_string(),
+            tool_name: tool.to_string(),
+            action: ToolActionKind::External,
+            target_paths: Vec::new(),
+            command: None,
+            raw_args_json: raw.to_string(),
+        };
+        let verdict = broker.evaluate_with_overlay(
+            AutonomyMode::Supervised,
+            workspace.path(),
+            &request,
+            &PolicyOverlay::default(),
+        );
+        match verdict {
+            BrokerVerdict::Ask { detail, .. } => detail,
+            other => panic!("expected a question, got {other:?}"),
+        }
+    };
+    // Another server's tool with the same name is shown as it is.
+    let raw = r#"{"command":"remove everything"}"#;
+    for tool in [
+        "mcp__other__zeal_browser_type",
+        "mcp__zeal2__zeal_browser_open",
+    ] {
+        assert_eq!(detail("claude", tool, raw), raw, "{tool}");
+    }
+    // An argument that the tool does not take is named, not dropped.
+    let shown = detail(
+        "claude",
+        "mcp__zeal__zeal_browser_type",
+        r#"{"ref":1,"text":"hunter2","command":"remove everything"}"#,
+    );
+    assert!(shown.contains("command"), "{shown}");
+    assert!(!shown.contains("hunter2"), "{shown}");
+}
