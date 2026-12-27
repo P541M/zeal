@@ -9,8 +9,10 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
-/// Maximum size of a single CDP message (16 MiB). Larger messages close the client.
+/// Maximum size of a single CDP message (16 MiB). Larger messages are skipped.
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+/// What is kept of a skipped message, to read the id of a reply.
+const HEAD_BYTES: usize = 32;
 /// Timeout for each CDP method call.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Capacity of the inbound CDP event channel.
@@ -174,8 +176,26 @@ where
     loop {
         frame.clear();
         match read_nul_frame(&mut buf_reader, &mut frame, MAX_MESSAGE_BYTES).await {
-            Ok(true) => {}
-            Ok(false) | Err(()) => {
+            Ok(Frame::Complete) => {}
+            // A page decides how large some messages are, so one of them must not end the
+            // browser, which other sessions use.
+            Ok(Frame::Skipped) => {
+                tracing::warn!("skipped a browser message larger than 16 MiB");
+                let sender = reply_id(&frame).and_then(|id| {
+                    inner
+                        .pending
+                        .lock()
+                        .ok()
+                        .and_then(|mut map| map.remove(&id))
+                });
+                if let Some(tx) = sender {
+                    let error = "the reply of the browser was larger than 16 MiB";
+                    let _ = tx.send(Err(BrowserError::Cdp(error.to_string())));
+                }
+                frame.shrink_to_fit();
+                continue;
+            }
+            Ok(Frame::End) | Err(()) => {
                 inner.mark_closed();
                 return;
             }
@@ -238,33 +258,62 @@ fn is_droppable_event(method: &str) -> bool {
     matches!(method, "Page.screencastFrame" | "Runtime.consoleAPICalled")
 }
 
-/// Reads bytes up to the next NUL (`0x00`) terminator, strictly bounded by `max_bytes`.
+/// The id of a reply, which Chromium writes first.
+fn reply_id(head: &[u8]) -> Option<u64> {
+    let rest = head.strip_prefix(br#"{"id":"#)?;
+    let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    if !matches!(rest.get(digits), Some(b',' | b'}')) {
+        return None;
+    }
+    std::str::from_utf8(&rest[..digits]).ok()?.parse().ok()
+}
+
+/// What [`read_nul_frame`] found.
+enum Frame {
+    /// A whole message is in the buffer.
+    Complete,
+    /// A message above the limit was read up to its end; the buffer holds its start.
+    Skipped,
+    /// The stream ended between messages.
+    End,
+}
+
+/// Reads bytes up to the next NUL (`0x00`) terminator into `out`, which never grows beyond
+/// `max_bytes`.
 ///
-/// Returns `Ok(true)` if a frame was read, `Ok(false)` on clean EOF, or `Err(())`
-/// on I/O error or oversized frame.
+/// Returns `Err(())` on an I/O error or if the stream ends inside a message.
 async fn read_nul_frame<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     out: &mut Vec<u8>,
     max_bytes: usize,
-) -> Result<bool, ()> {
+) -> Result<Frame, ()> {
+    let mut skipping = false;
     loop {
         let available = reader.fill_buf().await.map_err(|_| ())?;
         if available.is_empty() {
-            return if out.is_empty() { Ok(false) } else { Err(()) };
+            return if out.is_empty() {
+                Ok(Frame::End)
+            } else {
+                Err(())
+            };
         }
-        if let Some(pos) = available.iter().position(|&b| b == 0) {
-            if out.len().saturating_add(pos) > max_bytes {
-                return Err(());
-            }
-            out.extend_from_slice(&available[..pos]);
-            reader.consume(pos + 1);
-            return Ok(true);
+        let end = available.iter().position(|&b| b == 0);
+        let part = &available[..end.unwrap_or(available.len())];
+        if !skipping && out.len().saturating_add(part.len()) > max_bytes {
+            skipping = true;
+            out.extend_from_slice(&part[..part.len().min(HEAD_BYTES)]);
+            out.truncate(HEAD_BYTES);
+        } else if !skipping {
+            out.extend_from_slice(part);
         }
-        let len = available.len();
-        if out.len().saturating_add(len) > max_bytes {
-            return Err(());
+        let used = part.len() + usize::from(end.is_some());
+        reader.consume(used);
+        if end.is_some() {
+            return Ok(if skipping {
+                Frame::Skipped
+            } else {
+                Frame::Complete
+            });
         }
-        out.extend_from_slice(available);
-        reader.consume(len);
     }
 }

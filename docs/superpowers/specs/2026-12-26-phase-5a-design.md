@@ -100,6 +100,7 @@ An **origin** is `scheme://host:port` in lower case with the default port left o
 - Values of password fields are never in a snapshot. The query and fragment of URLs in logs, events, audit and prompts are replaced by `?…`; request headers and bodies are never recorded.
 - Text the user types is `SecretText` and is never logged or stored. Frames are `SecretText` too, so `Debug` cannot print them.
 - Downloads are denied, file choosers intercepted and cancelled, dialogs dismissed, permission requests of pages denied.
+- A CDP message above 16 MiB, which a page can cause, is skipped without being kept. It fails only the call that it answers; the browser goes on.
 
 ### 3.5 `zeal-browser` crate
 Depends on `zeal-protocol`, `zeal-process`, `zeal-sandbox`. Modules: `detect`, `launch` (arguments, pure), `host` (helper), `cdp` (client), `url_policy` (pure), `snapshot` (tree rendering, pure), `logs`, `page`, `manager`.
