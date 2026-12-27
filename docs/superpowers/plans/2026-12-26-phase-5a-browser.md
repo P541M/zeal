@@ -443,9 +443,9 @@ pub fn complete_url(typed: &str) -> String;   // "localhost:3000" → "http://lo
 
 **Interfaces — Consumes:** `GetBrowserInfo`, `ClearBrowserProfile`, `BrowserInfo`, `set_config_value`. **Produces:** `SettingsSection::BrowserPreview` with label "Browser"; `SettingsViewState.browser_info: Option<(Vec<DetectedBrowser>, Option<u64>)>`; `pub fn check_origin_entry(text: &str) -> Result<(), String>` (quick client check: not empty, no scheme, no space; the daemon decides).
 
-- [ ] **Step 1: Write the failing tests:** `the_browser_section_asks_for_browser_info`; `browser_info_fills_the_selector_with_automatic_first`; `origin_entries_are_checked_before_saving`; `clearing_the_profile_needs_a_second_click`; TUI `the_config_tab_shows_the_browser_section`. Update the assertion for "Browser (Phase 5)" in `settings_and_profile.rs` to "Browser" (the placeholder is replaced, so this is a planned change).
-- [ ] **Step 2:** Run → fail. **Step 3:** Rows: enabled, browser, viewport, window or headless, ephemeral profile, allowed and blocked origins (add, remove), attach errors, clear profile with size; a note "Applies at the next browser start".
-- [ ] **Step 4:** Checks. **Step 5:** `git commit -m "feat(gui): add browser settings"`
+- [x] **Step 1: Write the failing tests:** `the_browser_section_asks_for_browser_info`; `browser_info_fills_the_selector_with_automatic_first`; `origin_entries_are_checked_before_saving`; `clearing_the_profile_needs_a_second_click`; TUI `the_config_tab_shows_the_browser_section`. Update the assertion for "Browser (Phase 5)" in `settings_and_profile.rs` to "Browser" (the placeholder is replaced, so this is a planned change).
+- [x] **Step 2:** Run → fail. **Step 3:** Rows: enabled, browser, viewport, window or headless, ephemeral profile, allowed and blocked origins (add, remove), attach errors, clear profile with size; a note "Applies at the next browser start".
+- [x] **Step 4:** Checks. **Step 5:** `git commit -m "feat(gui): add browser settings"`
 
 ---
 

@@ -248,7 +248,7 @@ Inspired by Antigravity's side-chat workflow, **Side Chat** lets you ask quick q
 - **Available Everywhere:** Dedicated **Side Chat** tab in the GPUI Right Pane (and a quick toggleable split/modal in the TUI).
 
 ### 5.6 Integrated Browser & Agent Web Automation (`zeal-browser`) — *Phase 5, built in Phase 5A*
-> **Status:** the CDP engine, the tools behind the permission broker and the Live View with Take Control are built ([Phase 5A design](superpowers/specs/2026-12-26-phase-5a-design.md)). Not built: the `wry` Interactive Preview Mode below (a stretch goal: native child-window overlays on GPUI are fragile, especially on Windows, and `wry` is not pure Rust), and the Settings section. Running JavaScript asks in Auto-Workspace mode, on local pages too, because a script can send data to any public host.
+> **Status:** the CDP engine, the tools behind the permission broker, the Live View with Take Control and Settings → Browser are built ([Phase 5A design](superpowers/specs/2026-12-26-phase-5a-design.md)). Not built: the `wry` Interactive Preview Mode below (a stretch goal: native child-window overlays on GPUI are fragile, especially on Windows, and `wry` is not pure Rust). Running JavaScript asks in Auto-Workspace mode, on local pages too, because a script can send data to any public host.
 >
 > **Known limits:** a frame or script of a public site inside a *local* page can reach local servers, because the gate looks at top-level pages; subresources of an approved page can go to any public host unless a network allowlist is set; an agent connected over ACP writes its own tool titles, which are stored as sent and may contain typed text; an external agent may show its own prompt for a browser tool, and then Zeal asks again; only the main frame and same-origin frames are in snapshots, and closed shadow roots are missing; a policy that forbids remote debugging, or Linux without user namespaces, stops the launch (never `--no-sandbox`, never a debugging port); a bridge call that an agent ends while Zeal asks does nothing.
 
@@ -480,7 +480,7 @@ When starting a fresh session (before the first message is sent), the center can
 
 Settings are accessible via `Ctrl/Cmd+,` (GPUI full settings view or TUI settings modal), persisted cleanly to `~/.config/zeal/config.toml` (global) and `<repo>/.zeal/config.toml` (project overrides), with **instant hot-reload** broadcast from `zeal-daemon` to all attached clients.
 
-> **Status (Phase 4C):** Only the global `config.toml` is edited here. Settings that are read at start (such as `logging.level` and `daemon.*`) are named as needing a restart. Hooks are shown but edited in `hooks.toml`. Each keybinding preset has its own shortcuts in the desktop app and movement keys in both clients; single shortcuts of the desktop app can be changed. Usage is copied to the clipboard as CSV or JSON. Session export, retention limits, a visual hook editor, and the browser section come later.
+> **Status (Phase 4C):** Only the global `config.toml` is edited here. Settings that are read at start (such as `logging.level` and `daemon.*`) are named as needing a restart. Hooks are shown but edited in `hooks.toml`. Each keybinding preset has its own shortcuts in the desktop app and movement keys in both clients; single shortcuts of the desktop app can be changed. Usage is copied to the clipboard as CSV or JSON. Session export, retention limits, and a visual hook editor come later.
 
 ### 10.1 Settings Sections
 

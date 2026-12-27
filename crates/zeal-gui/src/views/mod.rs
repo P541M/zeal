@@ -29,7 +29,7 @@ use crate::icons::{Icon, lucide_icon};
 use crate::models::{ModelSpec, ProviderBrand, ReasoningLevel, clamp_reasoning_for_switch};
 use crate::palette::{PaletteAction, build_palette_items};
 use crate::right_pane::RightPaneTab;
-use crate::settings_model::{SettingsFocus, SettingsSection};
+use crate::settings_model::{OriginList, SettingsFocus, SettingsSection};
 use crate::shortcuts::{Movement, ShortcutAction, scrolled};
 use crate::state::{GuiState, NewProjectField, NewProjectMode, format_prompt_with_attachments};
 use crate::terminal_model::TerminalModifiers;
@@ -1633,6 +1633,8 @@ impl ZealGuiApp {
             SettingsFocus::DefaultModel => edit(&mut self.state.settings.default_model_input),
             SettingsFocus::MemoryFilter => edit(&mut self.state.settings.memory_filter),
             SettingsFocus::AuditFilter => edit(&mut self.state.settings.audit_filter),
+            SettingsFocus::AllowedOrigin => edit(&mut self.state.settings.allowed_origin_input),
+            SettingsFocus::BlockedOrigin => edit(&mut self.state.settings.blocked_origin_input),
             SettingsFocus::SectionSearch => edit(&mut self.state.settings.section_search),
         }
     }
@@ -1766,6 +1768,8 @@ impl ZealGuiApp {
                 SettingsFocus::ApiKey(_) => self.submit_api_key(cx),
                 SettingsFocus::AccentHex => self.apply_accent_input(cx),
                 SettingsFocus::DefaultModel => self.apply_default_model_input(cx),
+                SettingsFocus::AllowedOrigin => self.add_origin(OriginList::Allowed, cx),
+                SettingsFocus::BlockedOrigin => self.add_origin(OriginList::Blocked, cx),
                 SettingsFocus::MemoryFilter => {
                     if let Some(sid) = self.state.active_session_id.clone() {
                         let cmd = self.state.settings.build_list_memories_command(&sid);
