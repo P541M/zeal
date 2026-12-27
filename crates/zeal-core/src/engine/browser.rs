@@ -18,7 +18,7 @@ use crate::questions;
 use crate::store::{PermissionAuditRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -80,9 +80,10 @@ pub(crate) struct BrowserService {
     incoming: Mutex<Option<mpsc::Receiver<PageEvent>>>,
     /// Latest status of each session, for a client that missed events.
     statuses: Arc<Mutex<HashMap<String, EventEnvelope>>>,
-    /// One queue per session, so that commands of the user keep their order.
-    queues: Mutex<HashMap<String, mpsc::Sender<UserCommand>>>,
-    stopped: AtomicBool,
+    /// The waiting commands of the user per session, so that they keep their order. A
+    /// session has an entry only while a task runs its commands.
+    queues: Arc<Mutex<HashMap<String, VecDeque<UserCommand>>>>,
+    stopped: Arc<AtomicBool>,
     /// How many clients watch each session.
     watchers: Mutex<HashMap<String, usize>>,
 }
@@ -104,8 +105,8 @@ impl BrowserService {
             events,
             incoming: Mutex::new(Some(incoming)),
             statuses: Arc::default(),
-            queues: Mutex::default(),
-            stopped: AtomicBool::new(false),
+            queues: Arc::default(),
+            stopped: Arc::default(),
             watchers: Mutex::default(),
         };
         service.refresh();
@@ -115,7 +116,12 @@ impl BrowserService {
     /// Passes the current settings to the browsers. The lists apply at once.
     pub(super) fn refresh(&self) {
         let config = self.config.current();
-        let (allowed, blocked, default) = network_lists(&config);
+        let NetworkLists {
+            allowed,
+            approved,
+            blocked,
+            default,
+        } = network_lists(&config);
         self.manager.set_options(BrowserOptions {
             executable: config.browser.executable.clone(),
             mobile: config.browser.viewport == BrowserViewport::Mobile,
@@ -123,6 +129,7 @@ impl BrowserService {
             ephemeral: config.browser.ephemeral_profile,
             attach_errors: config.browser.attach_errors,
             allowed,
+            approved,
             blocked,
             default,
             internal_deny: self.bridge_port.get().copied().into_iter().collect(),
@@ -184,21 +191,52 @@ impl BrowserService {
 
     /// Queues `command` behind the other commands of the user for this session. Returns
     /// `false` if too many are waiting.
+    ///
+    /// Closing does not wait for a page that is loading: the load is given up, and so are
+    /// the addresses and input that still wait for the page.
     pub(super) fn queue(&self, session: &str, command: UserCommand) -> bool {
         self.start();
         let mut queues = lock(&self.queues);
-        let queue = queues.entry(session.to_string()).or_insert_with(|| {
-            let (queue, mut commands) = mpsc::channel(COMMAND_CAPACITY);
-            let manager = Arc::clone(&self.manager);
-            let session = session.to_string();
-            tokio::spawn(async move {
-                while let Some(command) = commands.recv().await {
-                    run_user_command(&manager, &session, command).await;
-                }
-            });
-            queue
+        let close = matches!(command, UserCommand::Close);
+        if let Some(waiting) = queues.get_mut(session) {
+            if close {
+                waiting.retain(|command| matches!(command, UserCommand::Watch(_)));
+            }
+            if waiting.len() >= COMMAND_CAPACITY {
+                return false;
+            }
+        }
+        if close {
+            self.manager.request_close(session);
+        }
+        if let Some(waiting) = queues.get_mut(session) {
+            waiting.push_back(command);
+            return true;
+        }
+        queues.insert(session.to_string(), VecDeque::from([command]));
+        let manager = Arc::clone(&self.manager);
+        let waiting = Arc::clone(&self.queues);
+        let stopped = Arc::clone(&self.stopped);
+        let session = session.to_string();
+        tokio::spawn(async move {
+            loop {
+                // The ticket is taken under the lock, so a later close counts for it.
+                let (command, ticket) = {
+                    let mut waiting = lock(&waiting);
+                    if stopped.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let Some(command) = waiting.get_mut(&session).and_then(VecDeque::pop_front)
+                    else {
+                        waiting.remove(&session);
+                        return;
+                    };
+                    (command, manager.ticket(&session))
+                };
+                run_user_command(&manager, &session, command, ticket).await;
+            }
         });
-        queue.try_send(command).is_ok()
+        true
     }
 
     /// Like [`Self::queue`] for a caller that may run while the runtime ends.
@@ -251,35 +289,57 @@ impl BrowserService {
     }
 }
 
-/// What the proxy of the browsers allows and blocks, and what it does with other hosts.
-fn network_lists(config: &ZealConfig) -> (Vec<HostPattern>, Vec<HostPattern>, NetDefault) {
-    let closed = (Vec::new(), Vec::new(), NetDefault::Deny);
+/// What the network settings mean for the browsers.
+struct NetworkLists {
+    /// What the proxy lets through, besides what `default` does.
+    allowed: Vec<HostPattern>,
+    /// The addresses of `allowed_origins` that pages may reach: the agent needs no question
+    /// to open them. The network list of the sandbox only ever takes from them.
+    approved: Vec<HostPattern>,
+    blocked: Vec<HostPattern>,
+    default: NetDefault,
+}
+
+fn network_lists(config: &ZealConfig) -> NetworkLists {
+    let lists = |allowed, approved, blocked, default| NetworkLists {
+        allowed,
+        approved,
+        blocked,
+        default,
+    };
+    let closed = |blocked| lists(Vec::new(), Vec::new(), blocked, NetDefault::Deny);
     // A list that cannot be read must not open what it was meant to close.
-    let Ok((mut allowed, blocked)) = config.browser.patterns() else {
-        return closed;
+    let Ok((mut origins, blocked)) = config.browser.patterns() else {
+        return closed(Vec::new());
     };
     // Without network access, pages that are already open load nothing more.
     if !config.browser.enabled || !config.sandbox.allow_network {
-        return (Vec::new(), blocked, NetDefault::Deny);
+        return closed(blocked);
     }
     if config.sandbox.network_allowlist.is_empty() {
-        return (allowed, blocked, NetDefault::Public);
+        return lists(origins.clone(), origins, blocked, NetDefault::Public);
     }
     let Ok(listed) = config.sandbox.allowlist() else {
-        return (Vec::new(), blocked, NetDefault::Deny);
+        return closed(blocked);
     };
     // An origin of the browser adds nothing to the list; it only names a host in full, as
     // a private address needs.
-    allowed.retain(|origin| listed.iter().any(|entry| entry.covers(origin)));
+    origins.retain(|origin| listed.iter().any(|entry| entry.covers(origin)));
+    let mut allowed = origins.clone();
     allowed.extend(listed);
-    (allowed, blocked, NetDefault::Deny)
+    lists(allowed, origins, blocked, NetDefault::Deny)
 }
 
-async fn run_user_command(manager: &BrowserManager, session: &str, command: UserCommand) {
+async fn run_user_command(
+    manager: &BrowserManager,
+    session: &str,
+    command: UserCommand,
+    ticket: u64,
+) {
     let result = match command {
         // A failure reaches the client as a status of the page.
         UserCommand::Navigate(workspace, target) => manager
-            .open(session, &workspace, &target, true)
+            .open_unless_closed(session, &workspace, &target, true, ticket)
             .await
             .map(|_| ()),
         UserCommand::Input(input) => manager.user_input(session, input).await,
@@ -840,17 +900,22 @@ fn push_errors(text: &mut String, errors: &[zeal_protocol::BrowserLogEntry]) {
     }
 }
 
-/// Whether `target` is in `allowed_origins` and not blocked. A block without a port covers
-/// every port.
+/// Whether `target` is in `allowed_origins`, within the network list, and not blocked. A
+/// block without a port covers every port.
 fn listed(config: &ZealConfig, target: &PageUrl) -> bool {
     let (Some(host), Some(port)) = (target.url.host_str(), target.url.port_or_known_default())
     else {
         return false;
     };
-    config.browser.patterns().is_ok_and(|(allowed, blocked)| {
-        allowed.iter().any(|pattern| pattern.matches(host, port))
-            && !blocked.iter().any(|pattern| pattern.blocks(host, port))
-    })
+    let lists = network_lists(config);
+    lists
+        .approved
+        .iter()
+        .any(|pattern| pattern.matches(host, port))
+        && !lists
+            .blocked
+            .iter()
+            .any(|pattern| pattern.blocks(host, port))
 }
 
 /// Runs the `pre_tool` hooks. The first that does not exit with 0 denies the call.
@@ -1472,21 +1537,59 @@ mod tests {
         on_finish.await.expect("finished");
     }
 
+    struct NoBrowser;
+
+    impl Launcher for NoBrowser {
+        fn launch<'a>(
+            &'a self,
+            _spec: zeal_browser::launch::LaunchSpec,
+        ) -> zeal_browser::manager::BoxFuture<
+            'a,
+            Result<zeal_browser::manager::Launched, BrowserError>,
+        > {
+            Box::pin(async { Err(BrowserError::NotFound) })
+        }
+    }
+
+    #[tokio::test]
+    async fn no_queue_stays_behind_the_commands_of_a_session() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let service = BrowserService::new(
+            dir.path().to_path_buf(),
+            LiveConfig::new(ZealConfig::default()),
+            Arc::new(NoBrowser),
+            broadcast::channel(EVENT_CAPACITY).0,
+        );
+        for command in [UserCommand::Watch(true), UserCommand::Close] {
+            assert!(service.queue("s1", command));
+        }
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !lock(&service.queues).is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the queue is dropped");
+    }
+
     #[test]
     fn the_browser_follows_the_list() {
         let mut config = ZealConfig::default();
         config.browser.allowed_origins = vec!["a.test".into(), "10.0.0.1:8080".into()];
         config.browser.blocked_origins = vec!["b.test".into()];
-        let (allowed, _, default) = network_lists(&config);
-        assert_eq!(default, NetDefault::Public);
-        assert_eq!(texts(&allowed), ["a.test", "10.0.0.1:8080"]);
+        let lists = network_lists(&config);
+        assert_eq!(lists.default, NetDefault::Public);
+        assert_eq!(texts(&lists.allowed), ["a.test", "10.0.0.1:8080"]);
+        assert_eq!(texts(&lists.approved), ["a.test", "10.0.0.1:8080"]);
 
         config.sandbox.network_allowlist = vec!["*.c.test".into(), "a.test".into()];
-        let (allowed, blocked, default) = network_lists(&config);
-        assert_eq!(default, NetDefault::Deny);
+        let lists = network_lists(&config);
+        assert_eq!(lists.default, NetDefault::Deny);
         // The origin that the list does not have is left out.
-        assert_eq!(texts(&allowed), ["a.test", "*.c.test", "a.test"]);
-        assert_eq!(texts(&blocked), ["b.test"]);
+        assert_eq!(texts(&lists.allowed), ["a.test", "*.c.test", "a.test"]);
+        // The list itself approves nothing.
+        assert_eq!(texts(&lists.approved), ["a.test"]);
+        assert_eq!(texts(&lists.blocked), ["b.test"]);
     }
 
     #[test]
@@ -1494,14 +1597,14 @@ mod tests {
         let mut config = ZealConfig::default();
         config.browser.allowed_origins = vec!["a.test".into()];
         config.sandbox.network_allowlist = vec!["a.test".into(), "not a host".into()];
-        let (allowed, _, default) = network_lists(&config);
-        assert_eq!(default, NetDefault::Deny);
-        assert!(allowed.is_empty());
+        let lists = network_lists(&config);
+        assert_eq!(lists.default, NetDefault::Deny);
+        assert!(lists.allowed.is_empty() && lists.approved.is_empty());
 
         config.sandbox.network_allowlist = Vec::new();
         config.browser.blocked_origins = vec!["not a host".into()];
-        let (allowed, _, default) = network_lists(&config);
-        assert_eq!(default, NetDefault::Deny);
-        assert!(allowed.is_empty());
+        let lists = network_lists(&config);
+        assert_eq!(lists.default, NetDefault::Deny);
+        assert!(lists.allowed.is_empty() && lists.approved.is_empty());
     }
 }

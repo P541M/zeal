@@ -399,7 +399,7 @@ async fn a_request_that_never_becomes_a_page_does_not_stop_later_actions() {
     // A failed public request does not keep the gate closed either.
     f.manager.set_options(BrowserOptions {
         executable: Some(f.dir.path().join("fake-browser")),
-        allowed: vec!["a.test".parse().expect("pattern")],
+        approved: vec!["a.test".parse().expect("pattern")],
         ..BrowserOptions::default()
     });
     let probe = f.launcher.probe_port.lock().expect("probe").expect("port");
@@ -1153,6 +1153,14 @@ async fn real_browser_smoke() {
     .await
     .expect("timeout")
     .expect("snapshot after a download");
+    let script = PageAction::Eval {
+        expression: "document.title".into(),
+    };
+    let value = timeout(WAIT, manager.act("s1", &target.origin, script))
+        .await
+        .expect("timeout")
+        .expect("eval");
+    assert_eq!(value.text, "\"Smoke\"");
     manager.watch("s1", true).await;
     timeout(WAIT, async {
         loop {
@@ -1248,4 +1256,124 @@ async fn the_browser_ends_with_its_last_page_however_that_ends() {
         f.open("s1", LOCAL).await;
         assert_eq!(f.launcher.launches(), 2, "{event}");
     }
+}
+
+#[tokio::test]
+async fn closing_a_page_that_crashed_meanwhile_leaves_the_other_sessions_browser() {
+    let mut f = Fixture::new();
+    for session in ["s1", "s2", "s3"] {
+        f.open(session, LOCAL).await;
+    }
+    let browser = f.browser();
+    browser.slow_close();
+    // The close of the third page holds the turn that the close of the first one waits for.
+    let manager = f.manager.clone();
+    let third = tokio::spawn(async move { manager.close("s3").await });
+    browser.wait_count("Target.closeTarget", 1).await;
+    f.manager.set_takeover("s1", true).await.expect("take");
+    let manager = f.manager.clone();
+    let first = tokio::spawn(async move { manager.close("s1").await });
+    while f.manager.has_user_control("s1") {
+        tokio::task::yield_now().await;
+    }
+    end_page(&browser, &browser.page_session(0), ENDS[1]);
+    f.event(|event| {
+        matches!(event, PageEvent::Status { session_id, phase: BrowserPhase::Closed, .. }
+            if session_id == "s1")
+    })
+    .await;
+
+    end_page(&browser, &browser.page_session(2), ENDS[0]);
+    for closing in [third, first] {
+        timeout(WAIT, closing)
+            .await
+            .expect("close timeout")
+            .expect("close");
+    }
+    assert_eq!(browser.count("Browser.close"), 0);
+    assert!(f.manager.origin("s2").is_some());
+}
+
+#[tokio::test]
+async fn a_script_runs_only_in_the_document_that_was_checked() {
+    let f = Fixture::new();
+    f.open("s1", PUBLIC).await;
+    let browser = f.browser();
+    let eval = || PageAction::Eval {
+        expression: "1".into(),
+    };
+    assert_eq!(f.act(PUBLIC, eval()).await.expect("eval"), "42");
+
+    // The page moves between the check and the call.
+    browser.move_after(
+        "Page.getFrameTree",
+        &browser.page_session(0),
+        "http://b.test/",
+    );
+    f.act(PUBLIC, eval()).await.expect_err("moved");
+    assert_eq!(browser.evaluated(), [PUBLIC]);
+}
+
+fn says_how_to_open_local_pages(event: &PageEvent) -> bool {
+    matches!(event, PageEvent::Status { session_id, message: Some(message), .. }
+        if session_id == "s1" && message.contains("close the browser"))
+}
+
+async fn local_pages_are_explained(f: &mut Fixture) {
+    f.event(says_how_to_open_local_pages).await;
+    let ws = f.ws();
+    let err = f.open_in("s1", &ws, LOCAL).await.expect_err("closed");
+    assert!(err.to_string().contains("close the browser"), "{err}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_page_that_does_not_close_is_reported_with_what_helps() {
+    let mut f = Fixture::new();
+    f.open("s1", LOCAL).await;
+    f.open("s2", PUBLIC).await;
+    f.browser().slow_close();
+    timeout(WAIT, f.manager.close("s2")).await.expect("close");
+    local_pages_are_explained(&mut f).await;
+}
+
+#[tokio::test]
+async fn workers_that_cannot_be_stopped_are_reported_with_what_helps() {
+    let mut f = Fixture::new();
+    f.open("s1", LOCAL).await;
+    f.open("s2", PUBLIC).await;
+    f.browser().fail("ServiceWorker.stopAllWorkers");
+    timeout(WAIT, f.manager.close("s2")).await.expect("close");
+    local_pages_are_explained(&mut f).await;
+}
+
+#[test]
+fn urls_inside_a_log_message_lose_their_query() {
+    let mut log = zeal_browser::logs::PageLog::new();
+    let mut text = |message: &str| {
+        log.push(
+            zeal_protocol::BrowserLogKind::Console,
+            "error",
+            message,
+            "",
+            None,
+        )
+        .text
+    };
+    assert_eq!(
+        text("Access to fetch at 'http://a.test/x?token=hunter2' from origin 'http://b.test'"),
+        "Access to fetch at 'http://a.test/x?…' from origin 'http://b.test'"
+    );
+    for message in [
+        "failed: wss://a.test/live#hunter2",
+        "(at https://user:hunter2@a.test/app.js:3:1)",
+        "blob:http://a.test/?k=hunter2 and http://b.test/?k=hunter2\nnext",
+        "\"http://a.test/?q='hunter2\"",
+    ] {
+        let clean = text(message);
+        assert!(!clean.contains("hunter2"), "{clean}");
+        assert!(clean.contains(".test"), "{clean}");
+    }
+    // A very long query takes the place of its own only.
+    let long = format!("http://a.test/?q={} done", "x".repeat(3000));
+    assert_eq!(text(&long), "http://a.test/?… done");
 }

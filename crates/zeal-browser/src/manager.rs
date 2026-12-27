@@ -44,6 +44,10 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(80);
 const MAX_FRAME_BYTES: usize = 512 * 1024;
 const ATTACHED_ERRORS: usize = 20;
 const MAX_TRACKED_REQUESTS: usize = 500;
+/// Why the local gate stays closed for good, and what helps.
+const STUCK: &str = "local pages stay closed because a page or its service workers could not \
+                     be stopped; close the browser in every session of this workspace to open \
+                     them again";
 
 /// A boxed future, for [`Launcher`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -56,7 +60,10 @@ pub struct BrowserOptions {
     pub headless: bool,
     pub ephemeral: bool,
     pub attach_errors: bool,
+    /// What the proxy lets through, besides what `default` does. It approves nothing.
     pub allowed: Vec<HostPattern>,
+    /// Addresses that the agent may open without a question.
+    pub approved: Vec<HostPattern>,
     pub blocked: Vec<HostPattern>,
     pub default: NetDefault,
     /// Loopback ports that no page may reach.
@@ -72,6 +79,7 @@ impl Default for BrowserOptions {
             ephemeral: false,
             attach_errors: true,
             allowed: Vec::new(),
+            approved: Vec::new(),
             blocked: Vec::new(),
             default: NetDefault::Public,
             internal_deny: Vec::new(),
@@ -217,6 +225,8 @@ struct Session {
     taken_over: Arc<AtomicBool>,
     watched: bool,
     page: Option<Arc<Page>>,
+    /// How often the browser of this session was asked to close.
+    closes: u64,
 }
 
 #[derive(Default)]
@@ -252,6 +262,8 @@ struct Browser {
     attached_changed: watch::Sender<()>,
     last_used: Mutex<Instant>,
     seen_drops: AtomicU64,
+    /// Set when a page could not be cleaned up, so the gate stays closed.
+    stuck: Arc<AtomicBool>,
 }
 
 /// A profile that is deleted with its browser.
@@ -278,6 +290,11 @@ impl Browser {
 
     fn pages(&self) -> Vec<Arc<Page>> {
         lock(&self.pages).values().cloned().collect()
+    }
+
+    /// Whether something keeps the local gate closed that only a new browser ends.
+    fn is_stuck(&self) -> bool {
+        self.stuck.load(Ordering::SeqCst) || self.pages().iter().any(|page| page.state().unsealed)
     }
 
     /// Opens or closes the local gate, as the pages require.
@@ -320,6 +337,7 @@ impl Browser {
         .await
         .unwrap_or(false);
         if !gone {
+            self.stuck.store(true, Ordering::SeqCst);
             tracing::warn!("a browser page did not close; local pages stay closed");
         }
         gone
@@ -335,6 +353,7 @@ impl Browser {
                 return;
             }
         }
+        self.stuck.store(true, Ordering::SeqCst);
         tracing::warn!("could not stop service workers; local pages stay closed");
     }
 
@@ -453,7 +472,7 @@ impl BrowserManager {
             return false;
         };
         options
-            .allowed
+            .approved
             .iter()
             .any(|pattern| pattern.matches(host, port))
             && !options
@@ -475,7 +494,7 @@ impl BrowserManager {
     }
 
     fn status(&self, session: &str, phase: BrowserPhase, message: Option<String>) {
-        let (url, title, click) = self
+        let (url, title, click, stuck) = self
             .page(session)
             .map(|page| {
                 let mut state = page.state();
@@ -484,9 +503,11 @@ impl BrowserManager {
                     display_url(&state.url),
                     redact_secrets(&state.title),
                     state.click,
+                    state.unsealed || page.stuck.load(Ordering::SeqCst),
                 )
             })
             .unwrap_or_default();
+        let message = message.or_else(|| stuck.then(|| STUCK.to_string()));
         self.emit(PageEvent::Status {
             session_id: session.to_string(),
             phase,
@@ -496,6 +517,17 @@ impl BrowserManager {
             message,
             click,
         });
+    }
+
+    /// Tells every session of the browser why its local pages stay closed.
+    fn report_stuck(&self, browser: &Browser) {
+        if !browser.is_stuck() {
+            return;
+        }
+        for page in browser.pages() {
+            let phase = page.state().phase.unwrap_or(BrowserPhase::Ready);
+            self.status(&page.session, phase, Some(STUCK.to_string()));
+        }
     }
 
     fn profile_root(&self, key: &Path) -> PathBuf {
@@ -592,6 +624,7 @@ impl BrowserManager {
             attached_changed: watch::Sender::new(()),
             last_used: Mutex::new(Instant::now()),
             seen_drops: AtomicU64::new(0),
+            stuck: Arc::default(),
         });
         tokio::spawn(read_events(
             self.weak.clone(),
@@ -671,6 +704,7 @@ impl BrowserManager {
             main_frame: OnceLock::new(),
             acks,
             frames: AtomicU64::new(0),
+            stuck: Arc::clone(&browser.stuck),
         });
         // Registered first: events of the page may follow each command.
         lock(&browser.pages).insert(cdp_session.clone(), Arc::clone(&page));
@@ -754,9 +788,49 @@ impl BrowserManager {
         target: &PageUrl,
         by_user: bool,
     ) -> Result<OpenResult, BrowserError> {
-        let result = self.try_open(session, workspace, target, by_user).await;
+        let ticket = self.ticket(session);
+        self.open_unless_closed(session, workspace, target, by_user, ticket)
+            .await
+    }
+
+    /// The number to pass to [`Self::open_unless_closed`] for an address that is opened later.
+    #[must_use]
+    pub fn ticket(&self, session: &str) -> u64 {
+        lock(&self.sessions)
+            .get(session)
+            .map_or(0, |session| session.closes)
+    }
+
+    /// Gives up the loads of `session` that are running or waiting, because its browser is
+    /// about to be closed. [`Self::close`] must follow.
+    pub fn request_close(&self, session: &str) {
+        let page = {
+            let mut sessions = lock(&self.sessions);
+            let entry = sessions.entry(session.to_string()).or_default();
+            entry.closes += 1;
+            entry.page.clone()
+        };
+        if let Some(page) = page {
+            page.changed.send_replace(());
+        }
+    }
+
+    /// Like [`Self::open`], but given up if the browser of `session` was asked to close
+    /// after `ticket` was taken.
+    pub async fn open_unless_closed(
+        &self,
+        session: &str,
+        workspace: &Path,
+        target: &PageUrl,
+        by_user: bool,
+        ticket: u64,
+    ) -> Result<OpenResult, BrowserError> {
+        let result = self
+            .try_open(session, workspace, target, by_user, ticket)
+            .await;
         if let Err(err) = &result
             && !matches!(err, BrowserError::TakenOver)
+            && self.ticket(session) == ticket
         {
             self.status(session, BrowserPhase::Failed, Some(err.to_string()));
         }
@@ -769,13 +843,26 @@ impl BrowserManager {
         workspace: &Path,
         target: &PageUrl,
         by_user: bool,
+        ticket: u64,
     ) -> Result<OpenResult, BrowserError> {
+        let closed = || self.ticket(session) != ticket;
+        if closed() {
+            return Err(BrowserError::Closed);
+        }
         if !by_user && self.taken_over(session) {
             return Err(BrowserError::TakenOver);
         }
         self.options().check_target(target)?;
         let (browser, page) = self.open_page(session, workspace).await?;
+        if closed() {
+            // Closed while this started it.
+            self.close(session).await;
+            return Err(BrowserError::Closed);
+        }
         let _turn = page.turn.lock().await;
+        if closed() {
+            return Err(BrowserError::Closed);
+        }
         if !by_user {
             // The wait for the turn may have been long.
             if self.taken_over(session) {
@@ -792,6 +879,9 @@ impl BrowserManager {
         let url = target.url.as_str();
         if target.url.scheme() != "about" {
             if target.local {
+                if browser.is_stuck() {
+                    return Err(BrowserError::Refused(STUCK.to_string()));
+                }
                 if let Some(other) = browser.public_elsewhere(&page) {
                     return Err(BrowserError::Refused(format!(
                         "local pages stay closed while another session shows the public page \
@@ -799,7 +889,13 @@ impl BrowserManager {
                     )));
                 }
                 if page.state().public() {
-                    leave_public_page(&page).await?;
+                    tokio::select! {
+                        biased;
+                        () = self.closed_since(&page, session, ticket) => {
+                            return Err(BrowserError::Closed);
+                        }
+                        left = leave_public_page(&page) => left?,
+                    }
                 }
             } else {
                 page.update(|state| {
@@ -810,7 +906,11 @@ impl BrowserManager {
         }
         browser.update_gate();
         self.status(session, BrowserPhase::Loading, None);
-        let loading = self.navigate(&browser, &page, url, by_user).await?;
+        let loading = tokio::select! {
+            biased;
+            () = self.closed_since(&page, session, ticket) => return Err(BrowserError::Closed),
+            loading = self.navigate(&browser, &page, url, by_user) => loading?,
+        };
 
         let info = browser
             .client
@@ -851,6 +951,16 @@ impl BrowserManager {
             loading,
             errors,
         })
+    }
+
+    /// Ends when the browser of `session` is asked to close.
+    async fn closed_since(&self, page: &Page, session: &str, ticket: u64) {
+        let mut changed = page.changed.subscribe();
+        while self.ticket(session) == ticket {
+            if changed.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     /// Navigates and waits for the load. Returns whether the page is still loading.
@@ -1094,6 +1204,13 @@ impl BrowserManager {
         let Some(browser) = lock(&workspace.running).clone() else {
             return;
         };
+        // It may have ended while this waited, and the other pages are not ours.
+        if !lock(&browser.pages)
+            .get(&page.cdp_session)
+            .is_some_and(|own| Arc::ptr_eq(own, &page))
+        {
+            return;
+        }
         self.forget_page(&page, "the browser was closed");
         let last = lock(&browser.pages).len() <= 1;
         if last {
@@ -1109,6 +1226,7 @@ impl BrowserManager {
         if browser.close_page(&page).await {
             browser.page_left().await;
         }
+        self.report_stuck(&browser);
     }
 
     /// Removes a page that ended by itself. The gate stays closed until its service workers
@@ -1140,6 +1258,7 @@ impl BrowserManager {
                 if gone {
                     browser.page_left().await;
                 }
+                manager.report_stuck(&browser);
                 return;
             }
             let running = {
@@ -1275,6 +1394,16 @@ impl BrowserManager {
         };
         match event.method.as_str() {
             "Fetch.requestPaused" => self.paused(browser, &page, &params),
+            "Runtime.executionContextCreated" => {
+                let part = |pointer: &str| params.pointer(pointer).and_then(Value::as_str);
+                if params.pointer("/context/auxData/isDefault") == Some(&Value::Bool(true))
+                    && part("/context/auxData/frameId") == page.main_frame.get().map(String::as_str)
+                    && let Some(id) = part("/context/uniqueId")
+                {
+                    let origin = part("/context/origin").unwrap_or_default().to_string();
+                    page.update(|state| state.context = Some((id.to_string(), origin)));
+                }
+            }
             "Page.frameNavigated" => {
                 let Some(frame) = params.get("frame") else {
                     return;
@@ -1497,6 +1626,7 @@ impl BrowserManager {
         });
         browser.update_gate();
         if crossed {
+            let manager = self.weak.clone();
             let browser = Arc::downgrade(browser);
             let page = Arc::clone(page);
             tokio::spawn(async move {
@@ -1507,6 +1637,10 @@ impl BrowserManager {
                 // Otherwise the page keeps counting as public.
                 if local_now && let Err(err) = stop_workers(&page).await {
                     tracing::warn!(error = %err, "could not stop service workers");
+                    page.update(|state| state.unsealed = true);
+                    if let (Some(manager), Some(browser)) = (manager.upgrade(), browser.upgrade()) {
+                        manager.report_stuck(&browser);
+                    }
                     return;
                 }
                 page.update(|state| state.sealing -= 1);

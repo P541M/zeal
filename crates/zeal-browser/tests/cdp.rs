@@ -115,7 +115,7 @@ async fn a_silent_peer_times_out() {
 }
 
 #[tokio::test]
-async fn an_oversized_message_closes_the_client() {
+async fn an_oversized_message_without_an_end_closes_the_client() {
     let (client_io, server_io) = tokio::io::duplex(256 * 1024);
     let (client_r, client_w) = tokio::io::split(client_io);
     let (server_r, mut server_w) = tokio::io::split(server_io);
@@ -183,4 +183,57 @@ async fn a_console_flood_does_not_block_replies() {
     .expect("reply should arrive despite console flood");
     server.await.expect("server");
     assert_eq!(reply["ok"], true);
+}
+
+#[tokio::test]
+async fn an_oversized_message_is_skipped_and_fails_only_its_own_call() {
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let (client_r, client_w) = tokio::io::split(client_io);
+    let (server_r, mut server_w) = tokio::io::split(server_io);
+    let mut server_r = BufReader::new(server_r);
+
+    let (client, mut events) = CdpClient::start(client_r, client_w);
+
+    let server = tokio::spawn(async move {
+        let large = "x".repeat(17 * 1024 * 1024);
+        let id = read_cdp_message(&mut server_r).await.expect("req")["id"]
+            .as_u64()
+            .expect("id");
+        // As Chromium writes them: the id of a reply comes first.
+        for message in [
+            format!(r#"{{"method":"Runtime.consoleAPICalled","params":{{"a":"{large}"}}}}"#),
+            format!(r#"{{"id":{id},"result":{{"data":"{large}"}}}}"#),
+            r#"{"method":"Page.loadEventFired","params":{}}"#.to_string(),
+        ] {
+            server_w.write_all(message.as_bytes()).await.expect("write");
+            server_w.write_all(&[0]).await.expect("end");
+        }
+        let id = read_cdp_message(&mut server_r).await.expect("next")["id"]
+            .as_u64()
+            .expect("id");
+        write_cdp_message(
+            &mut server_w,
+            &json!({ "id": id, "result": { "ok": true } }),
+        )
+        .await
+        .expect("write");
+        // Keeps the pipes open until the client has read.
+        let _ = read_cdp_message(&mut server_r).await;
+    });
+
+    let wait = Duration::from_secs(30);
+    let err = timeout(wait, client.call(None, "Page.captureScreenshot", json!({})))
+        .await
+        .expect("timeout")
+        .expect_err("too large");
+    assert!(matches!(err, BrowserError::Cdp(_)), "{err}");
+    let event = timeout(wait, events.recv()).await.expect("timeout");
+    assert_eq!(event.expect("event").method, "Page.loadEventFired");
+    let reply = timeout(wait, client.call(None, "Browser.getVersion", json!({})))
+        .await
+        .expect("timeout")
+        .expect("the client goes on");
+    assert_eq!(reply["ok"], true);
+    assert!(!client.is_closed());
+    server.abort();
 }

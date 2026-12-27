@@ -47,6 +47,7 @@ A spot check with installed Chrome 159 and Edge 159 confirmed option 1 on Window
 
 ### 3.1 Process, lifetime and D18
 - One browser process per workspace, one page target per session. Started by the first `browser_open` or `BrowserNavigate`, closed with the last session page, on `CloseBrowser`, and after 10 minutes without a command or a watcher.
+- The commands of the user for a session run one after another. `CloseBrowser` does not wait for a loading page: the load is given up, and waiting addresses and input are dropped. `BrowserTakeover` is not queued.
 - `ManagedChild` puts the helper and all descendants in a kill-on-close Job Object (Windows) or a process group (Unix). Its PID goes through `CoreEngine::process_callbacks()` into the `ChildPidRegistry`, so nothing in the browser tree can use the control plane. A daemon crash closes the job handle on Windows; on every OS it also closes the pipe, on which Chromium exits.
 - The environment is scrubbed (`apply_scrubbed_env`). **`SandboxRunner` does not wrap the browser.** Chromium's own sandbox cannot start inside Seatbelt, `bwrap` or an AppContainer, and `--no-sandbox` would be weaker. Zeal never passes `--no-sandbox`; if Chromium cannot start its sandbox, the launch fails with that message.
 - The executable is `browser.executable`, or the first found of Chrome, Edge, Brave, Chromium in fixed install locations (Windows: `Program Files`, `Program Files (x86)`, `%LOCALAPPDATA%`; macOS: `/Applications`; Linux: `PATH`). A path inside the workspace is refused.
@@ -68,7 +69,7 @@ An **origin** is `scheme://host:port` in lower case with the default port left o
 | Local | Allowed only while the **local gate** is open |
 | Other public hosts | Allowed at the proxy; top-level navigation needs approval (§3.3) |
 
-**Local gate:** a public page must not reach development servers on this computer. The gate (`NetProxy::set_loopback`) is open only while every page of that browser shows `about:blank` or a local origin. Before a page leaves for a non-local origin, the gate closes. To go from a public page to a local one, `open` first navigates to `about:blank`, waits for the commit, opens the gate and then navigates. If another session's page keeps the gate closed, the tool says so. A link or redirect from a public page to a local address is refused.
+**Local gate:** a public page must not reach development servers on this computer. The gate (`NetProxy::set_loopback`) is open only while every page of that browser shows `about:blank` or a local origin. Before a page leaves for a non-local origin, the gate closes. To go from a public page to a local one, `open` first navigates to `about:blank`, waits for the commit, opens the gate and then navigates. If another session's page keeps the gate closed, the tool says so. A link or redirect from a public page to a local address is refused. If a page does not close, or service workers cannot be stopped, the gate stays closed until the browser is closed; the page status and the error of `open` say so.
 
 **Redirects:** `Fetch.enable` for `Document` requests pauses every top-level hop. Each hop is checked against the table and against the origins approved for the session. An unapproved hop ends with `Fetch.failRequest(BlockedByClient)`, and the tool result says which URL needs `browser_open`. Page events never create a permission prompt, so a page cannot flood the user with them.
 
@@ -92,7 +93,8 @@ An **origin** is `scheme://host:port` in lower case with the default port left o
 - The check runs in one place, the dispatcher in `engine/browser.rs`: current or target origin → `pre_tool` hooks → broker → ask → audit → execution with `expected_origin`. If the page moved meanwhile, the call fails with "the page changed; take a new snapshot".
 - Native calls skip the second question of the generic path; the dispatcher asks. Bridge calls may ask (limit 5 minutes) only for the root agent of an interactive turn. Sub-agents, queue tasks and reviewers get "this needs approval in an interactive session".
 - An external CLI may also show its own prompt for `mcp__zeal__zeal_browser_*`. It is not answered automatically, since the server name can be imitated.
-- `sandbox.allow_network = false` removes the browser tools from agents. With a network allowlist, the proxy of the browser uses the same list (plan 5B Task 5).
+- `sandbox.allow_network = false` removes the browser tools from agents. With a network allowlist, the proxy of the browser uses the same list (plan 5B Task 5). The list only narrows: it approves no origin, and an entry of `allowed_origins` that it does not cover approves nothing either.
+- `eval` runs in the script context of the checked document (`uniqueContextId`), and only if the origin of that context is the approved one. If the page moves in between, the call fails and nothing runs. Input events (click, type, scroll) cannot be bound to a document in CDP: the origin is checked again right before each of them, references of another document do not resolve, and only approved or local top-level requests are let through.
 
 ### 3.4 Page content is untrusted
 - Everything from a page (title, URL, tree, console, results of `eval`) goes through `redact_secrets`, is limited in size (tree 40 000 characters, eval 20 000, log text 500 per entry, 200 entries kept) and wrapped with `frame("browser", Trust::Data, …)`.
@@ -100,6 +102,8 @@ An **origin** is `scheme://host:port` in lower case with the default port left o
 - Values of password fields are never in a snapshot. The query and fragment of URLs in logs, events, audit and prompts are replaced by `?…`; request headers and bodies are never recorded.
 - Text the user types is `SecretText` and is never logged or stored. Frames are `SecretText` too, so `Debug` cannot print them.
 - Downloads are denied, file choosers intercepted and cancelled, dialogs dismissed, permission requests of pages denied.
+- Addresses inside log messages are cleaned like the `url` field, since Chromium's messages often hold full ones.
+- A CDP message above 16 MiB, which a page can cause, is skipped without being kept. It fails only the call that it answers; the browser goes on.
 
 ### 3.5 `zeal-browser` crate
 Depends on `zeal-protocol`, `zeal-process`, `zeal-sandbox`. Modules: `detect`, `launch` (arguments, pure), `host` (helper), `cdp` (client), `url_policy` (pure), `snapshot` (tree rendering, pure), `logs`, `page`, `manager`.
@@ -143,3 +147,4 @@ Browser events use their own bounded channel like the terminal (capacity 32). A 
 | Linux without user namespaces: Chromium's sandbox fails | Launch error; never `--no-sandbox` |
 | Codex and others may end a bridge call after 60 s while Zeal asks | The call fails and does nothing; "Allow for session" still counts when the agent repeats it |
 | Same-origin frames only; closed shadow roots missing | Stated in the tool description |
+- **Open, not verified:** a `fetch(…, { keepalive: true })` or `sendBeacon` of a public page outlives it. If the public server answers late with a redirect to `localhost`, after the gate has opened, the proxy cannot tell that the request came from a public page. Whether Chromium follows such a redirect can only be seen with a real browser and a public origin: serve a page from a host that is not loopback (a second machine, listed in `allowed_origins`) that sends the request and whose endpoint waits before it redirects to a logging server on this computer; then close that page, or open a local one, and see whether the log gets the request.

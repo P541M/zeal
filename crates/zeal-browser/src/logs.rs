@@ -7,6 +7,8 @@ use zeal_protocol::{BrowserLogEntry, BrowserLogKind, redact_secrets};
 
 const MAX_LOG_ENTRIES: usize = 200;
 const MAX_ENTRY_TEXT_CHARS: usize = 500;
+/// How much of a message is searched for addresses; far more than an entry keeps.
+const MAX_SCANNED_CHARS: usize = 16 * MAX_ENTRY_TEXT_CHARS;
 
 /// Bounded per-page log ring buffer (capacity 200).
 #[derive(Debug, Default)]
@@ -34,7 +36,7 @@ impl PageLog {
     ) -> BrowserLogEntry {
         self.next_seq = self.next_seq.saturating_add(1);
         let redacted = redact_secrets(text);
-        let bounded_text = truncate_chars(&redacted, MAX_ENTRY_TEXT_CHARS);
+        let bounded_text = truncate_chars(&clean_urls(&redacted), MAX_ENTRY_TEXT_CHARS);
         let clean_url = if url.trim().is_empty() {
             String::new()
         } else {
@@ -235,6 +237,54 @@ pub fn from_cdp(
         }
         _ => None,
     }
+}
+
+/// Cleans every address with a scheme in `text` as [`display_url`] does: its query,
+/// fragment, user name and password are left out. The rest of the text stays as it is.
+fn clean_urls(text: &str) -> String {
+    let mut cut = text
+        .char_indices()
+        .nth(MAX_SCANNED_CHARS)
+        .map_or(text.len(), |(at, _)| at);
+    if cut < text.len() {
+        // Half of an address may be only its user name and password.
+        let last = text[..cut].rfind(char::is_whitespace).unwrap_or(0);
+        if text[last..cut].contains("://") {
+            cut = last;
+        }
+    }
+    let mut rest = &text[..cut];
+    let mut clean = String::with_capacity(rest.len());
+    while let Some(colon) = rest.find("://") {
+        let start = rest[..colon]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.' | ':')))
+            .map_or(0, |at| {
+                at + rest[at..].chars().next().map_or(1, char::len_utf8)
+            });
+        // A single quote ends an address only if one started it.
+        let quoted = rest[..start].ends_with('\'');
+        let end = rest[colon..]
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '<' | '>' | '`') || (quoted && c == '\'')
+            })
+            .map_or(rest.len(), |at| colon + at);
+        let url = &rest[start..end];
+        clean.push_str(&rest[..start]);
+        if url.contains(['?', '#', '@']) {
+            // `blob:` and the like come before the address that is cleaned.
+            let inner = url[..colon - start].rfind(':').map_or(0, |at| at + 1);
+            clean.push_str(&url[..inner]);
+            clean.push_str(&display_url(&url[inner..]));
+        } else {
+            clean.push_str(url);
+        }
+        rest = &rest[end..];
+    }
+    clean.push_str(rest);
+    if cut < text.len() {
+        clean.push('…');
+    }
+    clean
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
