@@ -87,15 +87,15 @@ pub const TARGET: &str;                                              // only "x8
 
 `BoxFuture` and `ByteStream` are type aliases in the crate over `std::pin` types. `release_tool`: `keygen <private file>` (refuses an existing file, prints the public key), `manifest <version> <date> <file>…` (to stdout), `sign <manifest>` (key from the environment variable `ZEAL_UPDATE_SIGNING_KEY`, base64 PKCS#8; prints the signature), `verify <manifest> <signature> <public key>`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
   - `manifest`: `a_signed_manifest_is_accepted`; `one_changed_byte_is_refused`; `the_signature_is_checked_before_parsing` (invalid JSON with a bad signature → `BadSignature`); `an_unknown_schema_is_refused`; `equal_older_and_prerelease_versions_are_not_updates`; `file_names_must_match_exactly` (`../x`, `C:\x`, other version, upper case); `a_missing_target_is_no_package`; `keys_that_are_missing_or_malformed_give_no_key`.
   - `download`: `not_found_means_no_release`; `without_a_key_nothing_is_requested` (server counts 0 requests); `wrong_size_or_hash_leaves_no_file`; `more_bytes_than_announced_stops_early`; `a_silent_server_ends_with_an_error` (paused time); `a_redirect_to_http_is_refused`; `only_the_generic_user_agent_is_sent`: header list equals `host`, `accept`, `user-agent`, and `accept-encoding` if reqwest adds it.
   - `install`: `the_program_is_replaced_and_the_old_one_is_kept_aside`; `a_failed_second_rename_restores_the_old_program` (new file missing); Windows: `a_running_program_can_be_replaced` (copy of the test binary runs and waits on stdin); `old_programs_are_removed_by_exact_name_only` (`zeal.exe.old-12` yes; `zeal.exe.old-a`, `zeal.exe.older` no); `a_second_update_is_refused_and_an_old_lock_is_taken_over`; `a_program_with_another_version_is_refused`.
   - `release_tool_round_trip`: `keygen`, `manifest`, `sign`, `verify` in a `TempDir`; the private key is in no output.
-- [ ] **Step 2:** `cargo test -p zeal-update` → does not compile.
-- [ ] **Step 3: Implement** §3.1 and §3.2 steps 2, 3, 5, 6.
-- [ ] **Step 4:** Targeted tests, then the checks. Expected: pass.
-- [ ] **Step 5:** `git commit -m "feat(update): verify, download and install signed releases"`
+- [x] **Step 2:** `cargo test -p zeal-update` → does not compile.
+- [x] **Step 3: Implement** §3.1 and §3.2 steps 2, 3, 5, 6.
+- [x] **Step 4:** Targeted tests, then the checks. Expected: pass.
+- [x] **Step 5:** `git commit -m "feat(update): verify, download and install signed releases"`
 
 ### Task 2: Update command and stopping the daemon
 
