@@ -559,21 +559,20 @@ fn render_model_popover(
     let active_spec = state.active_model_spec();
     let active_reasoning = state.active_reasoning_level();
     let display_reasoning = app.reasoning_drag_preview_level.or(active_reasoning);
-    let opens_downward = state.is_launchpad();
     let any_connected =
         has_any_connected_provider(&state.settings.provider_keys, &state.available_backends);
     let streaming = state.streaming;
     let popover_bg = tokens.popover_bg();
     let search_focused = state.key_target() == KeyTarget::ModelSearch;
 
-    // Flush, borderless top search input separated by a single 1px hairline
-    let search_bar =
+    // Pinned top search input in a soft borderless pill (no harsh horizontal divider)
+    let search_bar = div().w_full().flex_shrink_0().px_2().pt_2().pb_1().child(
         div()
             .w_full()
-            .px_3()
-            .py_2p5()
-            .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border_hairline))
+            .px_2p5()
+            .py_1p5()
+            .rounded(px(radius::CONTROL))
+            .bg(ThemeTokens::color(tokens.surface_input_subtle))
             .flex()
             .items_center()
             .gap_2()
@@ -620,16 +619,17 @@ fn render_model_popover(
                             cx.notify();
                         })),
                 )
-            });
+            }),
+    );
 
-    // Sleek single-column grouped model list
+    // Sleek single-column grouped model list capped to 220px so header & reasoning footer never clip
     let mut model_list = div()
         .id("model-selector-list")
         .w_full()
-        .max_h(px(260.0))
+        .max_h(px(220.0))
         .overflow_y_scroll()
-        .px_1p5()
-        .py_1p5()
+        .px_2()
+        .py_1()
         .flex()
         .flex_col()
         .gap_0p5();
@@ -746,8 +746,7 @@ fn render_model_popover(
         .id("model-selector-popover")
         .occlude()
         .absolute()
-        .when(opens_downward, |el| el.top_full())
-        .when(!opens_downward, |el| el.bottom(px(36.0)))
+        .bottom(px(36.0))
         .left(px(0.0))
         .w(px(320.0))
         .rounded(px(radius::POPOVER))
@@ -755,9 +754,9 @@ fn render_model_popover(
         .border_color(ThemeTokens::color(tokens.border_subtle))
         .bg(ThemeTokens::color(popover_bg))
         .shadow(vec![BoxShadow {
-            color: rgba(0x0000_0066).into(),
-            offset: point(px(0.0), px(10.0)),
-            blur_radius: px(28.0),
+            color: rgba(0x0000_0052).into(),
+            offset: point(px(0.0), px(8.0)),
+            blur_radius: px(24.0),
             spread_radius: px(0.0),
         }])
         .overflow_hidden()
@@ -850,13 +849,7 @@ fn render_model_popover(
         .with_animation(
             "model-popover-enter",
             Animation::new(dur).with_easing(ease_out_cubic),
-            move |el, delta| {
-                if opens_downward {
-                    el.opacity(delta).mt(px(-6.0 + delta * 12.0))
-                } else {
-                    el.opacity(delta).bottom(px(24.0 + delta * 12.0))
-                }
-            },
+            |el, delta| el.opacity(delta).bottom(px(26.0 + delta * 10.0)),
         )
 }
 
@@ -879,10 +872,10 @@ fn render_thermal_matrix_slider(
     if stops.len() < 2 {
         return div()
             .w_full()
+            .flex_shrink_0()
             .px(px(14.0))
-            .py(px(12.0))
-            .border_t_1()
-            .border_color(ThemeTokens::color(tokens.border_hairline))
+            .pt(px(8.0))
+            .pb(px(12.0))
             .bg(ThemeTokens::color(tokens.popover_bg()))
             .flex()
             .items_center()
@@ -969,10 +962,10 @@ fn render_thermal_matrix_slider(
 
     div()
         .w_full()
+        .flex_shrink_0()
         .px(px(14.0))
-        .py(px(12.0))
-        .border_t_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .pt(px(10.0))
+        .pb(px(12.0))
         .bg(ThemeTokens::color(tokens.popover_bg()))
         .when(streaming, |el| el.opacity(0.55))
         .flex()
@@ -1341,7 +1334,12 @@ fn render_autonomy_popover(
         .border_1()
         .border_color(ThemeTokens::color(tokens.border_subtle))
         .bg(ThemeTokens::color(popover_bg))
-        .shadow_lg()
+        .shadow(vec![BoxShadow {
+            color: rgba(0x0000_0052).into(),
+            offset: point(px(0.0), px(8.0)),
+            blur_radius: px(24.0),
+            spread_radius: px(0.0),
+        }])
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
