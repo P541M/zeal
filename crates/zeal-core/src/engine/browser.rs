@@ -1331,16 +1331,13 @@ impl CoreEngine {
             }
             ClientCommand::ClearBrowserProfile { workspace_root } => {
                 let service = Arc::clone(&service);
-                let cleared = tokio::spawn(async move {
-                    service.clear_profile(PathBuf::from(workspace_root)).await
-                });
-                match tokio::time::timeout(CLOSE_WAIT, cleared).await {
-                    Ok(Ok(Err(err))) => Ok(rejected(&redact_secrets(&err.to_string()))),
-                    Ok(Err(err)) => {
-                        Err(CoreError::Internal(format!("blocking task failed: {err}")))
-                    }
-                    // Still deleting; it goes on.
-                    _ => accepted(None),
+                let cleared = async move {
+                    let cleared = service.clear_profile(PathBuf::from(workspace_root)).await;
+                    cleared.map_err(|err| redact_secrets(&err.to_string()))
+                };
+                match cleared_within(CLOSE_WAIT, cleared).await {
+                    Ok(()) => accepted(None),
+                    Err(reason) => Ok(rejected(&reason)),
                 }
             }
             ClientCommand::GetBrowserInfo { workspace_root } => Ok(CommandOutcome::Direct(
@@ -1348,6 +1345,29 @@ impl CoreEngine {
             )),
             _ => Ok(rejected("not a browser command")),
         }
+    }
+}
+
+/// The result of deleting a profile. After `limit` the deletion goes on, but it is not
+/// reported as done: the user may rely on the logins being gone.
+async fn cleared_within(
+    limit: Duration,
+    clearing: impl Future<Output = Result<(), String>> + Send + 'static,
+) -> Result<(), String> {
+    let clearing = tokio::spawn(async move {
+        let result = clearing.await;
+        if let Err(reason) = &result {
+            tracing::warn!(reason = %reason, "a browser profile was not deleted");
+        }
+        result
+    });
+    match tokio::time::timeout(limit, clearing).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(err)) => Err(format!("the deletion failed: {err}")),
+        Err(_) => Err(
+            "the profile is still being deleted; open this section again to see whether it is gone"
+                .to_string(),
+        ),
     }
 }
 
@@ -1431,6 +1451,25 @@ mod tests {
 
     fn texts(patterns: &[HostPattern]) -> Vec<String> {
         patterns.iter().map(ToString::to_string).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_profile_is_only_reported_as_deleted_when_it_is() {
+        let done = cleared_within(CLOSE_WAIT, async { Ok(()) }).await;
+        assert_eq!(done, Ok(()));
+        let failed = cleared_within(CLOSE_WAIT, async { Err("in use".to_string()) }).await;
+        assert_eq!(failed, Err("in use".to_string()));
+
+        let (finished, on_finish) = tokio::sync::oneshot::channel();
+        let slow = cleared_within(CLOSE_WAIT, async move {
+            tokio::time::sleep(CLOSE_WAIT * 2).await;
+            let _ = finished.send(());
+            Ok(())
+        });
+        let message = slow.await.expect_err("not done yet");
+        assert!(message.contains("still being deleted"), "{message}");
+        // The deletion was not given up.
+        on_finish.await.expect("finished");
     }
 
     #[test]
