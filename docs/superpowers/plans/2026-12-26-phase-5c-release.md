@@ -182,13 +182,13 @@ pub fn movement_for(preset: Preset, key: &str, ctrl: bool, alt: bool, shift: boo
 pub(crate) fn movement_for(preset: Preset, key: &KeyEvent) -> Option<Movement>;
 ```
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
   - GUI: `presets_have_the_documented_shortcuts` (every cell of §3.8); `presets_never_use_reserved_keys_or_the_same_keys_twice`; `a_conflict_falls_back_to_the_preset_and_is_named`; `movement_is_ignored_while_typing` (composer, search, URL bar, terminal, browser under control); `a_changed_preset_applies_at_once`; `standard_has_no_letters_for_movement`.
   - TUI: `movement_keys_move_in_every_list` (sessions, mode, handoff, rewind, trust, diff, queue, settings; both presets); `letters_of_a_list_keep_their_meaning` (each key of Review Focus 5); `movement_never_answers_an_approval`; `typing_j_in_the_input_types_j`; `ctrl_d_pages_in_a_list_and_opens_the_diff_elsewhere` (Vim); `ctrl_p_moves_in_a_list_and_opens_the_mode_picker_elsewhere` (Emacs); `ctrl_c_always_quits`; `the_editor_and_key_entry_get_all_letters`.
-- [ ] **Step 2:** `cargo test -p zeal-gui -p zeal-tui` → does not compile.
-- [ ] **Step 3: Implement** §3.8. Emacs palette `Ctrl+Shift+X` is new as a default, so check it in the views for other uses. TUI: the check for movement runs before the global `Ctrl` keys only while a list is open, and never while a permission question is shown. In settings they become arrow and page keys unless `takes_text()` (plan 5A Task 1) is true. Both clients read the preset from the settings snapshot and from `SettingsReloaded`. The settings page shows shortcuts, movement keys and problems of the active preset.
-- [ ] **Step 4:** Checks. Documents: table of §3.8 in the README.
-- [ ] **Step 5:** `git commit -m "feat(ui): give the vim and emacs presets their own keys"`
+- [x] **Step 2:** `cargo test -p zeal-gui -p zeal-tui` → does not compile.
+- [x] **Step 3: Implement** §3.8. Emacs palette `Ctrl+Shift+X` is new as a default, so check it in the views for other uses. TUI: the check for movement runs before the global `Ctrl` keys only while a list is open, and never while a permission question is shown. In settings they become arrow and page keys unless `takes_text()` (plan 5A Task 1) is true. Both clients read the preset from the settings snapshot and from `SettingsReloaded`. The settings page shows shortcuts, movement keys and problems of the active preset.
+- [x] **Step 4:** Checks. Documents: table of §3.8 in the README.
+- [x] **Step 5:** `git commit -m "feat(ui): give the vim and emacs presets their own keys"`
 
 ### Task 6: Themes and update notice
 

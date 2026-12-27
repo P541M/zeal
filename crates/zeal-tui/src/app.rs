@@ -1,24 +1,27 @@
 //! Pure state reducer and ratatui renderer for the Zeal TUI.
 
 use crate::diff_view::DiffReviewState;
+use crate::keys::{Movement, Preset, movement_for};
 use crate::markdown::render_markdown_lines;
 use crate::queue_view::QueueDrawerState;
 use crate::settings_view::{SettingsContext, SettingsModalState, SettingsTab};
 use crate::side_view::SideChatView;
 use crate::slash::ExtensionSection;
 use crate::trust_view::{TrustReview, escape_untrusted};
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use std::cell::Cell;
+use std::path::Path;
+use zeal_core::config::ZealConfig;
 use zeal_protocol::{
     AttachedItem, AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, ClientCommand,
     EventEnvelope, ExtensionScope, McpServerInfo, McpServerState, MemoryChange, MemoryEntry,
     MemoryProvenance, MemoryScope, PinSource, PinnedItem, PluginInfo, ProviderHealthEntry,
-    ProviderHealthStatus, ServerEvent, SessionSummary, SkillInfo, SkillState, UsageRow,
+    ProviderHealthStatus, SecretText, ServerEvent, SessionSummary, SkillInfo, SkillState, UsageRow,
     WorkspaceRef, WorkspaceTrustState,
 };
 
@@ -231,6 +234,7 @@ pub struct TuiApp {
     checkpoints: Option<Vec<CheckpointSummary>>,
     diff_review: DiffReviewState,
     queue_drawer: QueueDrawerState,
+    preset: Preset,
     settings: SettingsModalState,
     active_modal: ActiveModal,
     /// Commands that follow from received events, sent by the event loop.
@@ -281,6 +285,7 @@ impl TuiApp {
             checkpoints: None,
             diff_review: DiffReviewState::default(),
             queue_drawer: QueueDrawerState::default(),
+            preset: Preset::default(),
             settings: SettingsModalState::default(),
             active_modal: ActiveModal::None,
             outbox: Vec::new(),
@@ -582,6 +587,60 @@ impl TuiApp {
         self.active_modal = ActiveModal::Settings;
         let context = settings_context(&self.session_id, &self.trust);
         self.outbox.extend(self.settings.open(tab, context));
+    }
+
+    /// Takes the preset of settings that are in effect. Text with a problem changes nothing.
+    fn apply_preset(&mut self, raw_toml: &SecretText, problem: Option<&str>) {
+        if problem.is_none()
+            && let Ok(config) = ZealConfig::parse(Path::new("config.toml"), raw_toml.expose())
+        {
+            self.preset = Preset::from_name(&config.keybindings.preset);
+        }
+    }
+
+    /// Applies a movement key of the preset to the open list. `false` if it is not one, or
+    /// if the key has another meaning now: no list is open, a permission question is shown,
+    /// text is typed, or the list uses that letter itself.
+    pub(crate) fn move_in_list(&mut self, key: KeyEvent) -> bool {
+        /// As far as a page key goes in the lists and drawers.
+        const PAGE_ROWS: usize = 10;
+        /// More rows than any list has.
+        const ALL_ROWS: usize = 10_000;
+
+        if self.active_modal == ActiveModal::None || self.pending_approval.is_some() {
+            return false;
+        }
+        let Some(movement) = movement_for(self.preset, &key) else {
+            return false;
+        };
+        let (code, rows) = match movement {
+            Movement::Down => (KeyCode::Down, 1),
+            Movement::Up => (KeyCode::Up, 1),
+            Movement::PageDown => (KeyCode::PageDown, PAGE_ROWS),
+            Movement::PageUp => (KeyCode::PageUp, PAGE_ROWS),
+            Movement::First => (KeyCode::Up, ALL_ROWS),
+            Movement::Last => (KeyCode::Down, ALL_ROWS),
+        };
+        let down = matches!(code, KeyCode::Down | KeyCode::PageDown);
+        if self.active_modal == ActiveModal::Settings {
+            if self.settings.takes_text() || self.settings.uses_key(key) {
+                return false;
+            }
+            // Like the arrow and page keys, which also answer a question there with no.
+            self.settings_key(KeyEvent::new(code, KeyModifiers::NONE));
+            if rows == ALL_ROWS {
+                self.settings.move_to_end(down);
+            }
+            return true;
+        }
+        for _ in 0..rows {
+            if down {
+                self.modal_move_down();
+            } else {
+                self.modal_move_up();
+            }
+        }
+        true
     }
 
     /// Handles a key while the settings are open. They see every key first, so that no
@@ -1162,6 +1221,7 @@ impl TuiApp {
                 restart_required,
                 problem,
             } => {
+                self.apply_preset(&raw_toml, problem.as_deref());
                 self.settings.set_config(
                     raw_toml,
                     sha256,
@@ -1179,6 +1239,7 @@ impl TuiApp {
                 restart_required,
                 problem,
             } => {
+                self.apply_preset(&raw_toml, problem.as_deref());
                 self.settings.set_config(
                     raw_toml,
                     sha256,

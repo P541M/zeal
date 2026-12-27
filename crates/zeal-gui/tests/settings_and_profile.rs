@@ -2,13 +2,14 @@ use zeal_gui::actions::{
     InputFocus, KeyTarget, PendingConfirmation, apply_palette_action, commands_for_session,
 };
 use zeal_gui::palette::{PaletteAction, build_palette_items};
+use zeal_gui::right_pane::RightPaneTab;
 use zeal_gui::settings_model::{
     HeatmapGrid, NewSkillForm, SettingsFocus, SettingsSection, TomlEditError, can_edit_skill,
     editor_lines, export_usage_csv, export_usage_json, set_toml_value, step_value,
     validate_skill_markdown, weekday_from_iso,
 };
-use zeal_gui::shortcuts::ShortcutAction;
-use zeal_gui::state::GuiState;
+use zeal_gui::shortcuts::{Movement, ShortcutAction};
+use zeal_gui::state::{ChatBlock, GuiState};
 use zeal_gui::theme::{SurfaceStyle, ThemeMode, ThemePreference, ThemeTokens, UiDensity};
 use zeal_protocol::{
     ApiKeySource, AuditLogEntry, BackendKind, ClientCommand, DailyActivityBucket, DiskUsageReport,
@@ -1226,4 +1227,93 @@ fn shortcuts_of_the_config_apply_live() {
         Some(ShortcutAction::Palette)
     );
     assert_eq!(state.shortcuts.action_for("k", false), None);
+}
+
+#[test]
+fn movement_is_ignored_while_typing() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.apply_event(snapshot("[keybindings]\npreset = \"vim\"\n", "h1"));
+    let down = |state: &GuiState| state.movement("j", false, false, false);
+
+    state.right_pane_open = true;
+    state.left_pane_open = true;
+    assert_eq!(state.key_target(), KeyTarget::Composer);
+    assert_eq!(down(&state), None);
+    state.toggle_search();
+    assert_eq!(state.key_target(), KeyTarget::Search);
+    assert_eq!(down(&state), None);
+    state.focus_composer();
+    state.right_pane.open_tab(RightPaneTab::Browser);
+    state.input_focus = InputFocus::BrowserAddress;
+    assert_eq!(state.key_target(), KeyTarget::BrowserAddress);
+    assert_eq!(down(&state), None);
+    state.right_pane.browser.taken_over = true;
+    state.input_focus = InputFocus::BrowserPage;
+    assert_eq!(state.key_target(), KeyTarget::BrowserPage);
+    assert_eq!(down(&state), None);
+    state.right_pane.open_tab(RightPaneTab::Terminal);
+    state.input_focus = InputFocus::Terminal;
+    assert_eq!(state.key_target(), KeyTarget::Terminal);
+    assert_eq!(down(&state), None);
+    let _ = state.open_settings(SettingsSection::General);
+    assert_eq!(down(&state), Some(Movement::Down));
+    state.settings.focus = SettingsFocus::SectionSearch;
+    assert_eq!(down(&state), None);
+    state.settings.open_raw_editor();
+    state.settings.focus = SettingsFocus::None;
+    assert_eq!(down(&state), None, "the raw editor is open");
+}
+
+#[test]
+fn the_conversation_takes_movement_keys_and_no_permission_question_does() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.apply_event(snapshot("[keybindings]\npreset = \"vim\"\n", "h1"));
+    state.focus_conversation();
+    assert_eq!(
+        state.key_target(),
+        KeyTarget::Composer,
+        "nothing to scroll yet"
+    );
+    state
+        .blocks
+        .push(ChatBlock::SystemNotice("hello".to_string()));
+    state.focus_conversation();
+    assert_eq!(state.key_target(), KeyTarget::Conversation);
+    assert_eq!(
+        state.movement("j", false, false, false),
+        Some(Movement::Down)
+    );
+    state.pending_confirmation = Some(PendingConfirmation::DiscardWorktree {
+        worktree_id: "w".to_string(),
+    });
+    assert_eq!(state.key_target(), KeyTarget::Confirmation);
+    assert_eq!(state.movement("j", false, false, false), None);
+}
+
+#[test]
+fn a_changed_preset_applies_at_once() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state
+        .blocks
+        .push(ChatBlock::SystemNotice("hello".to_string()));
+    state.focus_conversation();
+    assert_eq!(
+        state.key_target(),
+        KeyTarget::Composer,
+        "standard has no such focus"
+    );
+    state.apply_event(snapshot("[keybindings]\npreset = \"vim\"\n", "h1"));
+    assert_eq!(state.shortcuts.label(ShortcutAction::Palette), "Ctrl+P");
+    state.focus_conversation();
+    assert_eq!(state.key_target(), KeyTarget::Conversation);
+    state.apply_event(global_env(ServerEvent::SettingsReloaded {
+        raw_toml: SecretText::new("[keybindings]\npreset = \"standard\"\n".to_string()),
+        sha256: "h2".to_string(),
+        provider_keys: Vec::new(),
+        available_backends: Vec::new(),
+        restart_required: Vec::new(),
+        problem: None,
+    }));
+    assert_eq!(state.shortcuts.label(ShortcutAction::Palette), "Ctrl+K");
+    assert_eq!(state.key_target(), KeyTarget::Composer);
 }

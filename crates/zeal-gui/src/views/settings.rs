@@ -620,6 +620,7 @@ pub(crate) fn render_settings_overlay(
                         .child(
                             div()
                                 .id("settings-content-scroll")
+                                .track_scroll(&app.settings_scroll)
                                 .flex_1()
                                 .min_w_0()
                                 .min_h_0()

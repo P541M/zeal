@@ -8,8 +8,8 @@ use crate::models::{
 };
 use crate::palette::CommandPaletteState;
 use crate::right_pane::{LeftPaneState, RightPaneState, RightPaneTab};
-use crate::settings_model::{SettingsSection, SettingsViewState};
-use crate::shortcuts::Shortcuts;
+use crate::settings_model::{SettingsFocus, SettingsSection, SettingsViewState};
+use crate::shortcuts::{Movement, Preset, Shortcuts, movement_for};
 use crate::terminal_model::TerminalScreen;
 use crate::theme::{
     GuiAppearance, SurfaceStyle, ThemeMode, ThemePreference, ThemeTokens, UiDensity,
@@ -800,6 +800,7 @@ impl GuiState {
                 KeyTarget::BrowserPage
             }
             InputFocus::SideChatInput if shows(RightPaneTab::SideChat) => KeyTarget::SideChat,
+            InputFocus::Conversation if self.can_focus_conversation() => KeyTarget::Conversation,
             InputFocus::Search if self.search_open => KeyTarget::Search,
             InputFocus::ThreadFilter if self.left_pane_open => KeyTarget::ThreadFilter,
             InputFocus::ThreadRename
@@ -810,6 +811,36 @@ impl GuiState {
             }
             _ => KeyTarget::Composer,
         }
+    }
+
+    /// Standard has no movement keys, so there the composer keeps the keys.
+    fn can_focus_conversation(&self) -> bool {
+        self.shortcuts.preset() != Preset::Standard && !self.is_launchpad()
+    }
+
+    /// Takes the keys away from the composer, so that the movement keys scroll the
+    /// conversation. A rename that is open stays.
+    pub fn focus_conversation(&mut self) {
+        if self.can_focus_conversation() && self.left_pane.renaming_session_id.is_none() {
+            self.focus_composer();
+            self.input_focus = InputFocus::Conversation;
+        }
+    }
+
+    /// What a key moves. `None` wherever text can be typed or a question is open.
+    #[must_use]
+    pub fn movement(&self, key: &str, ctrl: bool, alt: bool, shift: bool) -> Option<Movement> {
+        let can_move = match self.key_target() {
+            KeyTarget::Conversation => true,
+            KeyTarget::Settings => {
+                self.settings.focus == SettingsFocus::None && !self.settings.raw_editor_open
+            }
+            _ => false,
+        };
+        if !can_move {
+            return None;
+        }
+        movement_for(self.shortcuts.preset(), key, ctrl, alt, shift)
     }
 
     /// Records the end of the connection. No result arrives for anything that was sent.
@@ -1898,7 +1929,10 @@ impl GuiState {
                     false,
                 ) {
                     self.auto_mode_acknowledged |= cfg.permissions.auto_mode_acknowledged;
-                    self.shortcuts = Shortcuts::from_bindings(&cfg.keybindings.bindings);
+                    self.shortcuts = Shortcuts::from_config(
+                        Preset::from_name(&cfg.keybindings.preset),
+                        &cfg.keybindings.bindings,
+                    );
                     if has_appearance_section {
                         self.apply_appearance_config(&cfg.appearance);
                     }
@@ -1923,7 +1957,10 @@ impl GuiState {
                     true,
                 ) {
                     self.auto_mode_acknowledged |= cfg.permissions.auto_mode_acknowledged;
-                    self.shortcuts = Shortcuts::from_bindings(&cfg.keybindings.bindings);
+                    self.shortcuts = Shortcuts::from_config(
+                        Preset::from_name(&cfg.keybindings.preset),
+                        &cfg.keybindings.bindings,
+                    );
                     self.apply_appearance_config(&cfg.appearance);
                 }
                 self.sync_context_window_for_active_model();

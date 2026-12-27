@@ -7,8 +7,8 @@ use crate::state::{ChatBlock, ToolActivityGroup, WorkspaceTrustBanner};
 use crate::theme::ThemeTokens;
 use crate::views::{ZealGuiApp, composer};
 use gpui::{
-    Context, FontStyle, FontWeight, HighlightStyle, IntoElement, ParentElement, Styled, StyledText,
-    div, prelude::*, px,
+    Context, FontStyle, FontWeight, HighlightStyle, IntoElement, MouseButton, ParentElement,
+    Styled, StyledText, div, prelude::*, px,
 };
 use std::ops::Range;
 use std::time::Instant;
@@ -114,6 +114,14 @@ pub(crate) fn render_chat_canvas(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .track_scroll(&app.chat_scroll)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|app, _ev, _w, cx| {
+                        app.state.focus_conversation();
+                        cx.notify();
+                    }),
+                )
                 .flex()
                 .justify_center()
                 .px_6()
