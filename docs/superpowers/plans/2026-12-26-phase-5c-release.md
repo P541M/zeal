@@ -196,16 +196,16 @@ pub(crate) fn movement_for(preset: Preset, key: &KeyEvent) -> Option<Movement>;
 
 **Interfaces — Produces:** `ThemeTokens.accent_text: u32`; `pub fn contrast_ratio(fg: u32, bg: u32, backdrop: u32) -> f32` (WCAG 2, alpha blended over `backdrop`); `GuiState.update: Option<UpdateNotice>` with `pub struct UpdateNotice { pub latest: Option<String>, pub message: String }`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
   - `contrast_ratio_matches_known_values`: black on white 21.0; `#777777` on white 4.48 ± 0.01.
   - `text_is_readable_in_every_theme`: `text_primary`, `text_secondary`, `text_muted`, `success`, `warning`, `danger`, `accent_text` ≥ 4.5 on `bg_canvas`, `bg_surface`, `bg_surface_elevated`, four themes, backdrop `#808080`.
   - `accent_text_works_for_user_accents`: `#FFFF00`, `#000000`, `#FFFFFF`, `#0000FF` in all four.
   - `the_other_colours_are_unchanged`: the tokens marked "–" in §3.9.
   - `an_update_is_shown_once_and_never_installed`: `UpdateStatus` with a version gives the notice with `zeal update`; no command is sent; the same version again gives no second notice (GUI and TUI).
   - `check_now_sends_check_for_update`; `the_channel_is_saved_as_off_or_stable`.
-- [ ] **Step 2:** Run → fail (`text_is_readable…` reports 3.48 to 3.98 for `text_muted` in the light solid theme).
-- [ ] **Step 3: Implement** §3.4 (client part) and §3.9 with the exact values of the table. General settings: channel, version, "Check now", result text. TUI: one line in the Config tab.
-- [ ] **Step 4:** Checks. **Step 5:** `git commit -m "feat(ui): raise text contrast and tell about new versions"`
+- [x] **Step 2:** Run → fail (`text_is_readable…` reports 3.48 to 3.98 for `text_muted` in the light solid theme).
+- [x] **Step 3: Implement** §3.4 (client part) and §3.9 with the exact values of the table. General settings: channel, version, "Check now", result text. TUI: one line in the Config tab.
+- [x] **Step 4:** Checks. **Step 5:** `git commit -m "feat(ui): raise text contrast and tell about new versions"`
 
 ---
 

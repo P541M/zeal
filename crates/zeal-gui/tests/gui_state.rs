@@ -1,6 +1,9 @@
+use zeal_gui::settings_model::SettingsSection;
 use zeal_gui::state::{ChatBlock, GuiState, ToolRowKind};
-use zeal_gui::theme::{SurfaceStyle, ThemeMode, ThemeTokens};
-use zeal_protocol::{EventEnvelope, PermissionDecision, ServerEvent, WorkspaceTrustState};
+use zeal_gui::theme::{SurfaceStyle, ThemeMode, ThemeTokens, contrast_ratio};
+use zeal_protocol::{
+    ClientCommand, EventEnvelope, PermissionDecision, ServerEvent, WorkspaceTrustState,
+};
 
 fn env(session_id: &str, seq: u64, event: ServerEvent) -> EventEnvelope {
     EventEnvelope {
@@ -485,4 +488,224 @@ fn review_fixes_autofold_once_concurrent_approvals_stale_search_and_tool_kinds()
         },
     ));
     assert_eq!(state.active_worktree_id.as_deref(), Some("wt-1"));
+}
+
+const THEMES: [(ThemeMode, SurfaceStyle); 4] = [
+    (ThemeMode::Light, SurfaceStyle::Solid),
+    (ThemeMode::Light, SurfaceStyle::Frosted),
+    (ThemeMode::Dark, SurfaceStyle::Solid),
+    (ThemeMode::Dark, SurfaceStyle::Frosted),
+];
+
+/// Stands for what is behind a frosted window.
+const BACKDROP: u32 = 0x808080FF;
+
+fn backgrounds(tokens: &ThemeTokens) -> [u32; 3] {
+    [
+        tokens.bg_canvas,
+        tokens.bg_surface,
+        tokens.bg_surface_elevated,
+    ]
+}
+
+fn assert_readable(name: &str, color: u32, tokens: &ThemeTokens, theme: (ThemeMode, SurfaceStyle)) {
+    for background in backgrounds(tokens) {
+        let ratio = contrast_ratio(color, background, BACKDROP);
+        assert!(
+            ratio >= 4.5,
+            "{name} {color:08X} on {background:08X} in {theme:?}: {ratio:.2}"
+        );
+    }
+}
+
+#[test]
+fn contrast_ratio_matches_known_values() {
+    let black_on_white = contrast_ratio(0x000000FF, 0xFFFFFFFF, BACKDROP);
+    assert!((black_on_white - 21.0).abs() < 0.001, "{black_on_white}");
+    let grey_on_white = contrast_ratio(0x777777FF, 0xFFFFFFFF, BACKDROP);
+    assert!((grey_on_white - 4.48).abs() <= 0.01, "{grey_on_white}");
+    // A colour that lets all through is the backdrop.
+    let through = contrast_ratio(0x00000000, 0x00000000, 0xFFFFFFFF);
+    assert!((through - 1.0).abs() < 0.001, "{through}");
+}
+
+#[test]
+fn text_is_readable_in_every_theme() {
+    for theme in THEMES {
+        let t = ThemeTokens::for_mode(theme.0, theme.1);
+        for (name, color) in [
+            ("text_primary", t.text_primary),
+            ("text_secondary", t.text_secondary),
+            ("text_muted", t.text_muted),
+            ("success", t.success),
+            ("warning", t.warning),
+            ("danger", t.danger),
+            ("accent_text", t.accent_text),
+        ] {
+            assert_readable(name, color, &t, theme);
+        }
+    }
+}
+
+#[test]
+fn accent_text_works_for_user_accents() {
+    for theme in THEMES {
+        for accent in ["#FFFF00", "#000000", "#FFFFFF", "#0000FF", "#808080"] {
+            let t = ThemeTokens::for_mode(theme.0, theme.1).with_accent(accent, theme.0, theme.1);
+            assert_readable("accent_text", t.accent_text, &t, theme);
+        }
+        // An accent that is readable already is used as it is.
+        let readable = match theme.0 {
+            ThemeMode::Light => "#000080",
+            ThemeMode::Dark => "#FFFF80",
+        };
+        let t = ThemeTokens::for_mode(theme.0, theme.1).with_accent(readable, theme.0, theme.1);
+        assert_eq!(t.accent_text, t.accent);
+    }
+}
+
+#[test]
+fn the_other_colours_are_unchanged() {
+    let [light, frosted, dark, dark_frosted] =
+        THEMES.map(|(mode, surface)| ThemeTokens::for_mode(mode, surface));
+    assert_eq!(
+        [light.danger, light.accent, frosted.accent],
+        [0xC0392BFF, 0xE8894FFF, 0xE28247FF]
+    );
+    assert_eq!(
+        [light.text_muted, light.success, light.warning],
+        [0x666C74FF, 0x1D7B4CFF, 0x9E5C0CFF]
+    );
+    assert_eq!(
+        [
+            frosted.text_muted,
+            frosted.success,
+            frosted.warning,
+            frosted.danger
+        ],
+        [0x5A5F68FF, 0x196D42FF, 0x8B500AFF, 0xB03124FF]
+    );
+    assert_eq!(
+        [dark.text_muted, dark.success, dark.warning, dark.danger],
+        [0x838389FF, 0x52C480FF, 0xE0A243FF, 0xE86A60FF]
+    );
+    assert_eq!(
+        [
+            dark_frosted.text_muted,
+            dark_frosted.success,
+            dark_frosted.warning,
+            dark_frosted.danger
+        ],
+        [0x919199FF, 0x5CD08AFF, 0xEBB053FF, 0xF0776EFF]
+    );
+}
+
+fn update_status(latest: Option<&str>, message: &str) -> EventEnvelope {
+    env(
+        "",
+        0,
+        ServerEvent::UpdateStatus {
+            current_version: "0.1.0".to_string(),
+            latest_version: latest.map(str::to_string),
+            message: message.to_string(),
+        },
+    )
+}
+
+const AVAILABLE: &str = "Zeal 9.9.9 is available. Run `zeal update`.";
+
+#[test]
+fn an_update_is_shown_once_and_never_installed() {
+    let mut state = GuiState::new("ws".to_string());
+    state.apply_event(update_status(None, "Zeal 0.1.0 is up to date."));
+    assert_eq!(state.update, None, "nobody asked");
+
+    state.apply_event(update_status(Some("9.9.9"), AVAILABLE));
+    let notice = state.update.clone().expect("notice");
+    assert_eq!(notice.latest.as_deref(), Some("9.9.9"));
+    assert_eq!(notice.message, AVAILABLE);
+
+    state.dismiss_update();
+    state.apply_event(update_status(Some("9.9.9"), AVAILABLE));
+    let _ = state.open_settings(SettingsSection::General);
+    state.disconnect("gone".to_string());
+    state.disconnected = None;
+    state.apply_event(update_status(Some("9.9.9"), AVAILABLE));
+    assert_eq!(state.update, None, "the same version only once");
+    assert_eq!(state.update_result.as_deref(), Some(AVAILABLE));
+
+    state.apply_event(update_status(Some("10.0.0"), "newer"));
+    assert_eq!(
+        state.update.and_then(|notice| notice.latest).as_deref(),
+        Some("10.0.0")
+    );
+}
+
+#[test]
+fn check_now_sends_check_for_update() {
+    let mut state = GuiState::new("ws".to_string());
+    assert_eq!(
+        state.check_for_update(),
+        Some(ClientCommand::CheckForUpdate)
+    );
+    assert!(state.update_check_pending);
+    assert_eq!(state.check_for_update(), None, "one at a time");
+
+    state.apply_event(update_status(None, "Zeal 0.1.0 is up to date."));
+    assert!(!state.update_check_pending);
+    assert_eq!(
+        state.update_result.as_deref(),
+        Some("Zeal 0.1.0 is up to date.")
+    );
+
+    assert!(state.check_for_update().is_some());
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::CommandRejected {
+            reason: "this program cannot check for updates".to_string(),
+        },
+    ));
+    assert!(!state.update_check_pending);
+    assert_eq!(
+        state.update_result.as_deref(),
+        Some("Rejected: this program cannot check for updates")
+    );
+
+    assert!(state.check_for_update().is_some());
+    state.disconnect("gone".to_string());
+    assert!(!state.update_check_pending, "no answer comes any more");
+    assert_eq!(state.check_for_update(), None, "not connected");
+}
+
+#[test]
+fn the_channel_is_saved_as_off_or_stable() {
+    for channel in ["off", "stable"] {
+        let mut state = GuiState::new("ws".to_string());
+        state.apply_event(env(
+            "",
+            0,
+            ServerEvent::SettingsSnapshot {
+                raw_toml: "# mine\n[updates]\nchannel = \"off\"\n".into(),
+                sha256: "abc".to_string(),
+                provider_keys: Vec::new(),
+                available_backends: Vec::new(),
+                restart_required: Vec::new(),
+                problem: None,
+                sandbox_support: None,
+            },
+        ));
+        let command = state.settings.build_set_config_value_command(
+            "updates",
+            "channel",
+            &format!("\"{channel}\""),
+        );
+        let Some(ClientCommand::UpdateSettings { raw_toml, .. }) = command else {
+            panic!("expected UpdateSettings, got {command:?}");
+        };
+        assert_eq!(
+            raw_toml.expose(),
+            format!("# mine\n[updates]\nchannel = \"{channel}\"\n")
+        );
+    }
 }

@@ -667,7 +667,7 @@ Lives as the top **Profile** section inside Settings (100% locally computed from
 - `zeal-browser` CDP automation (isolated per-workspace `--user-data-dir` over `--remote-debugging-pipe`) + screencast into the GPUI Right Pane (+ "Take Control"); `zeal_browser_*` on the Internal MCP Bridge. `wry` preview only if overlay issues are solved. *Status (5A): built, except the `wry` preview.*
 - Advanced `SandboxRunner` hardening (fine-grained network allowlists/proxy gating on Windows/macOS/Linux, `seccomp`/AppContainer tightening). *Status (5B): built, see §8.3.*
 - Packaging: `zeal.exe` as one file and a per-user Windows installer, built by a release workflow that stops at a signed draft. `zeal update` installs only a newer version whose Ed25519-signed manifest and SHA-256 hash are right; the daemon only checks, and only with `[updates] channel = "stable"`. Linux and macOS are built from source. See [RELEASING.md](RELEASING.md). *Status (5C): built; no release is published by the workflow on its own.*
-- Performance profiling, keybinding & theme polish. *Status (5C): the performance budgets and the keybinding presets are built.*
+- Performance profiling, keybinding & theme polish. *Status (5C): performance budgets, keybinding presets and the text contrast of all themes are built.*
 - *(Backburner)* Native Rust connectors for services where MCP proves inadequate; remote/SSH daemon attach; revisit swarms.
 
 ---

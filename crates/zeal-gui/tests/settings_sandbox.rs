@@ -86,6 +86,10 @@ fn host_entries_are_checked_before_saving() {
     assert!(state.settings.build_add_host_command().is_some());
     state.apply_event(snapshot(&toml, None));
     assert_eq!(state.settings.host_input, "");
+
+    state.settings.host_input = "half-typed".to_string();
+    state.settings.close_and_discard();
+    assert_eq!(state.settings.host_input, "");
 }
 
 #[test]

@@ -229,6 +229,13 @@ pub struct PendingApproval {
     pub detail: String,
 }
 
+/// A newer release that the daemon found. `zeal update` installs it, never the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateNotice {
+    pub latest: Option<String>,
+    pub message: String,
+}
+
 /// Repo-local workspace trust banner state (D19).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceTrustBanner {
@@ -555,6 +562,13 @@ pub struct GuiState {
     pub replaying: bool,
     pub disconnected: Option<String>,
     pub status_message: Option<String>,
+    /// The notice about a newer version, until it is dismissed.
+    pub update: Option<UpdateNotice>,
+    /// The last thing the daemon said about new versions.
+    pub update_result: Option<String>,
+    pub update_check_pending: bool,
+    /// The version of the last notice, which is not shown a second time.
+    announced_update: Option<String>,
 }
 
 impl GuiState {
@@ -623,6 +637,10 @@ impl GuiState {
             replaying: false,
             disconnected: None,
             status_message: None,
+            update: None,
+            update_result: None,
+            update_check_pending: false,
+            announced_update: None,
         }
     }
 
@@ -843,6 +861,29 @@ impl GuiState {
         movement_for(self.shortcuts.preset(), key, ctrl, alt, shift)
     }
 
+    /// The command of "Check now". `None` while a check runs or without a connection.
+    #[must_use]
+    pub fn check_for_update(&mut self) -> Option<ClientCommand> {
+        if self.update_check_pending || self.disconnected.is_some() {
+            return None;
+        }
+        self.update_check_pending = true;
+        Some(ClientCommand::CheckForUpdate)
+    }
+
+    pub fn dismiss_update(&mut self) {
+        self.update = None;
+    }
+
+    fn apply_update_status(&mut self, latest: Option<String>, message: String) {
+        self.update_check_pending = false;
+        self.update_result = Some(message.clone());
+        if latest.is_some() && self.announced_update != latest {
+            self.announced_update.clone_from(&latest);
+            self.update = Some(UpdateNotice { latest, message });
+        }
+    }
+
     /// Records the end of the connection. No result arrives for anything that was sent.
     pub fn disconnect(&mut self, reason: String) {
         self.disconnected = Some(reason);
@@ -852,6 +893,7 @@ impl GuiState {
         self.in_flight = None;
         self.worktree_pending = false;
         self.mention_query_in_flight = None;
+        self.update_check_pending = false;
         self.settings.apply_disconnect();
     }
 
@@ -1602,6 +1644,9 @@ impl GuiState {
                 self.in_flight = None;
                 self.worktree_pending = false;
                 self.settings.apply_rejection(&reason);
+                if std::mem::take(&mut self.update_check_pending) {
+                    self.update_result = Some(format!("Rejected: {reason}"));
+                }
                 self.status_message = Some(format!("Rejected: {reason}"));
             }
             ServerEvent::WorkspaceTrustStatus {
@@ -2049,6 +2094,11 @@ impl GuiState {
                 }
                 self.settings.apply_orphan_cleanup(removed, kept);
             }
+            ServerEvent::UpdateStatus {
+                latest_version,
+                message,
+                ..
+            } => self.apply_update_status(latest_version, message),
             ServerEvent::CheckpointFailed { .. }
             | ServerEvent::ContextTainted { .. }
             | ServerEvent::PinnedContext { .. }
@@ -2057,7 +2107,6 @@ impl GuiState {
             | ServerEvent::BrowserFrame { .. }
             | ServerEvent::BrowserConsoleEvent { .. }
             | ServerEvent::BrowserInfo { .. }
-            | ServerEvent::UpdateStatus { .. }
             | ServerEvent::DaemonStopping { .. } => {}
         }
     }

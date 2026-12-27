@@ -784,7 +784,7 @@ pub(crate) fn render_new_project_modal(
                                         }))
                                         .text_xs()
                                         .text_color(ThemeTokens::color(if init_git {
-                                            tokens.accent
+                                            tokens.accent_text
                                         } else {
                                             tokens.text_muted
                                         }))

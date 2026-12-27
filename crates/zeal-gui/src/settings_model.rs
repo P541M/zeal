@@ -161,7 +161,7 @@ impl SettingsSection {
         match self {
             Self::Profile => "profile activity heatmap tokens sessions chats streak stats",
             Self::General => {
-                "general default backend autonomy workspace checkout worktree logging daemon"
+                "general default backend autonomy workspace checkout worktree logging daemon update version"
             }
             Self::Appearance => {
                 "appearance theme mode dark light system window surface solid frosted glass accent color font size monospace density compact comfortable reduced motion"

@@ -1842,3 +1842,70 @@ async fn browser_commands_are_refused_for_child_processes() {
         .expect("server join")
         .expect("server exit");
 }
+
+#[tokio::test]
+async fn a_client_that_asks_for_the_settings_learns_of_a_stored_update() {
+    let dir = TempDir::new().expect("tempdir");
+    let paths = test_paths(&dir);
+    paths.ensure_dirs().expect("ensure dirs");
+    let checked_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_secs();
+    // The daemon and the engine share the version of the workspace.
+    std::fs::write(
+        paths.state_dir.join("update.json"),
+        format!(
+            r#"{{"checked_at":{checked_at},"current_version":"{}","latest_version":"9.9.9","message":"newer"}}"#,
+            env!("CARGO_PKG_VERSION")
+        ),
+    )
+    .expect("write");
+    let store = EventStore::open(&paths.db_file).expect("open event store");
+    let engine = CoreEngine::with_backends(
+        store,
+        ZealConfig::default(),
+        paths.state_dir.clone(),
+        zeal_core::BackendRegistry::echo_only(),
+        BackendKind::Echo,
+    )
+    .with_extensions(
+        paths.config_dir.clone(),
+        Arc::new(zeal_llm::InMemorySecretStore::new()),
+    )
+    .with_updates(Arc::new(NoCheck));
+    let server = DaemonServer::bind(paths.clone(), Arc::new(engine)).expect("bind server");
+    let shutdown = CancellationToken::new();
+    let server = tokio::spawn(server.serve(shutdown.clone()));
+
+    let mut client = connect(&paths).await;
+    client
+        .send_command(ClientCommand::GetSettings)
+        .await
+        .expect("get settings");
+    assert!(matches!(
+        recv_with_timeout(&mut client).await.event,
+        ServerEvent::SettingsSnapshot { .. }
+    ));
+    match recv_with_timeout(&mut client).await.event {
+        ServerEvent::UpdateStatus { latest_version, .. } => {
+            assert_eq!(latest_version.as_deref(), Some("9.9.9"));
+        }
+        other => panic!("expected UpdateStatus, got {other:?}"),
+    }
+
+    shutdown.cancel();
+    ended(server).await;
+}
+
+/// Fails the test if a request is made.
+struct NoCheck;
+
+impl zeal_core::UpdateCheck for NoCheck {
+    fn check<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = zeal_core::UpdateOutcome> + Send + 'a>>
+    {
+        panic!("no check may follow from the settings");
+    }
+}

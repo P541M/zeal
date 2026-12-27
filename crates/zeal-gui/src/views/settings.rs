@@ -588,7 +588,7 @@ pub(crate) fn render_settings_overlay(
                                     .text_color(ThemeTokens::color(if is_err {
                                         tokens.danger
                                     } else {
-                                        tokens.accent
+                                        tokens.accent_text
                                     }))
                                     .child(sanitize_single_line(&msg)),
                             )
@@ -2607,6 +2607,10 @@ fn render_mcp_section(
                 McpServerState::Untrusted => ("Untrusted", tokens.warning),
                 McpServerState::Failed => ("Failed", tokens.danger),
             };
+            let st_text_color = match srv.state {
+                McpServerState::Starting => tokens.accent_text,
+                _ => st_color,
+            };
             let scope_label = match srv.scope {
                 ExtensionScope::Global => "Global",
                 ExtensionScope::Plugin => "Plugin",
@@ -2663,7 +2667,7 @@ fn render_mcp_section(
                                     .child(
                                         div()
                                             .text_size(px(11.0))
-                                            .text_color(ThemeTokens::color(st_color))
+                                            .text_color(ThemeTokens::color(st_text_color))
                                             .child(st_label),
                                     ),
                             )

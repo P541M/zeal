@@ -383,7 +383,7 @@ pub(crate) fn render_left_pane(
             .enumerate()
         {
             let status_color = match task.status {
-                TaskStatus::Running => tokens.accent,
+                TaskStatus::Running => tokens.accent_text,
                 TaskStatus::Parked => tokens.warning,
                 TaskStatus::Done => tokens.success,
                 TaskStatus::Failed => tokens.danger,

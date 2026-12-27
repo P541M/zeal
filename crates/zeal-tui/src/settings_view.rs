@@ -332,6 +332,8 @@ pub struct SettingsModalState {
     /// Extension lists of an earlier session that are still on their way.
     stale_lists: usize,
     config: Option<Config>,
+    /// The last thing the daemon said about new versions.
+    update_result: Option<String>,
     editor: Option<Editor>,
     key_entry: Option<KeyEntry>,
     confirm: Option<Confirm>,
@@ -657,6 +659,10 @@ impl SettingsModalState {
         });
     }
 
+    pub(crate) fn set_update_result(&mut self, message: String) {
+        self.update_result = Some(message);
+    }
+
     pub(crate) fn set_storage(&mut self, report: DiskUsageReport) {
         self.storage = Some(report);
     }
@@ -926,6 +932,10 @@ impl SettingsModalState {
                 Style::default().fg(Color::Yellow),
             ));
         }
+        lines.push(match &self.update_result {
+            Some(result) => Line::from(format!("Updates: {}", escape_untrusted(result))),
+            None => Line::from("Updates: no result yet (see [updates] channel in config.toml)"),
+        });
         if config.problem.is_none() {
             lines.extend(browser_lines(config.text.expose()));
         }

@@ -171,6 +171,19 @@ pub const fn thermal_reasoning_color(
     }
 }
 
+/// [`thermal_reasoning_color`] for text, which needs more contrast than a fill.
+#[must_use]
+pub const fn thermal_text_color(
+    level: ReasoningLevel,
+    mode: ThemeMode,
+    tokens: &ThemeTokens,
+) -> u32 {
+    match level {
+        ReasoningLevel::Medium => tokens.accent_text,
+        _ => thermal_reasoning_color(level, mode, tokens),
+    }
+}
+
 /// Smoothly interpolates the thermal color along `stops` at normalized `fraction ∈ 0.0..=1.0`.
 #[must_use]
 pub fn thermal_color_at_fraction(

@@ -459,6 +459,7 @@ async fn handle_connection(
                         }
                         let is_create_session =
                             matches!(other_cmd, ClientCommand::CreateSession { .. });
+                        let is_get_settings = matches!(other_cmd, ClientCommand::GetSettings);
 
                         let outcome = {
                             let _running = stopping.commands.read().await;
@@ -542,6 +543,13 @@ async fn handle_connection(
                                     event,
                                 };
                                 if write_frame(&mut writer, &env).await.is_err() {
+                                    return;
+                                }
+                                // After the settings, which the client may wait for.
+                                if is_get_settings
+                                    && let Some(env) = engine.stored_update()
+                                    && write_frame(&mut writer, &env).await.is_err()
+                                {
                                     return;
                                 }
                             }

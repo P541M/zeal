@@ -1,12 +1,14 @@
 use super::{
-    group_label, grouped_card, icon_pill, row_divider, section_heading, segment_pill,
+    group_label, grouped_card, icon_pill, option_pill, row_divider, section_heading, segment_pill,
     segmented_group, setting_row, toggle_switch,
 };
+use crate::actions::sanitize_single_line;
 use crate::icons::Icon;
 use crate::settings_model::step_value;
 use crate::theme::ThemeTokens;
 use crate::views::{MONO_FONT, ZealGuiApp};
 use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*};
+use zeal_core::config::UpdateChannel;
 
 pub(super) fn render_general_section(
     app: &ZealGuiApp,
@@ -49,6 +51,40 @@ pub(super) fn render_general_section(
         );
     }
 
+    let channel = cfg.updates.channel;
+    let mut channel_row = segmented_group(tokens);
+    for (idx, (label, value, wanted)) in [
+        ("Off", "\"off\"", UpdateChannel::Off),
+        ("Stable", "\"stable\"", UpdateChannel::Stable),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        channel_row = channel_row.child(
+            segment_pill(("update-channel", idx), label, channel == wanted, tokens).on_click(
+                cx.listener(move |app, _ev, _w, cx| {
+                    app.set_config_value("updates", "channel", value, cx);
+                }),
+            ),
+        );
+    }
+    let checking = app.state.update_check_pending;
+    let can_check = !checking && app.state.disconnected.is_none();
+    let check_label = if checking { "Checking…" } else { "Check now" };
+    let check_now = option_pill(("update-check", 0), check_label, false, tokens)
+        .when(!can_check, |el| el.opacity(0.5).cursor_default())
+        .when(can_check, |el| {
+            el.on_click(cx.listener(|app, _ev, _w, cx| {
+                if let Some(command) = app.state.check_for_update()
+                    && !app.send(command)
+                {
+                    app.state.update_check_pending = false;
+                }
+                cx.notify();
+            }))
+        });
+    let update_result = app.state.update_result.as_deref().map(sanitize_single_line);
+
     let cp_enabled = cfg.checkpoints.enabled;
     let cp_mb = cfg.checkpoints.max_file_mb;
 
@@ -75,6 +111,23 @@ pub(super) fn render_general_section(
                     "Daemon idle shutdown",
                     Some("Automatically stop the background daemon when idle."),
                     idle_row,
+                    tokens,
+                )),
+        )
+        .child(group_label("Updates", tokens))
+        .child(
+            grouped_card(tokens)
+                .child(setting_row(
+                    "Check for new versions",
+                    Some("Once a day with Stable. Zeal never installs by itself."),
+                    channel_row,
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    concat!("Version ", env!("CARGO_PKG_VERSION")),
+                    update_result.as_deref(),
+                    check_now,
                     tokens,
                 )),
         )
