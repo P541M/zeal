@@ -8160,6 +8160,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "lucide-static-svg",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "tempfile",

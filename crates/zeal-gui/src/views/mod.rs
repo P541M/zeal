@@ -33,7 +33,7 @@ use crate::shortcuts::ShortcutAction;
 use crate::state::{GuiState, NewProjectField, NewProjectMode, format_prompt_with_attachments};
 use crate::terminal_model::TerminalModifiers;
 use crate::text_cursor::{CursorStep, TextCursor};
-use crate::theme::{SurfaceStyle, ThemeTokens, parse_hex_rgb};
+use crate::theme::{SurfaceStyle, ThemeMode, ThemeTokens, parse_hex_rgb};
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, FocusHandle, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, PathPromptOptions, Pixels, Point,
@@ -170,6 +170,7 @@ pub struct ZealGuiApp {
     /// Scroll position of the text editor in Settings.
     pub(crate) editor_scroll: ScrollHandle,
     last_applied_surface: SurfaceStyle,
+    last_applied_theme: ThemeMode,
     last_applied_rem_size: f32,
     left_pane_anim: SmoothValue,
     right_pane_anim: SmoothValue,
@@ -252,6 +253,8 @@ impl ZealGuiApp {
         };
 
         let last_applied_surface = state.surface_style;
+        let last_applied_theme = state.theme_mode;
+        crate::backdrop::apply_window_backdrop(window, last_applied_surface, last_applied_theme);
         let last_applied_rem_size = state.appearance.rem_size_px();
         let left_init = if state.left_pane_open { 1.0 } else { 0.0 };
         let right_init = if state.right_pane_open { 1.0 } else { 0.0 };
@@ -277,6 +280,7 @@ impl ZealGuiApp {
             code_cell_width: 7.0,
             editor_scroll: ScrollHandle::new(),
             last_applied_surface,
+            last_applied_theme,
             last_applied_rem_size,
             left_pane_anim: SmoothValue::new(left_init, PANE_SLIDE_DURATION),
             right_pane_anim: SmoothValue::new(right_init, PANE_SLIDE_DURATION),
@@ -2055,11 +2059,16 @@ impl Render for ZealGuiApp {
         );
         self.state.set_system_dark(is_system_dark);
 
-        if self.state.surface_style != self.last_applied_surface {
+        if self.state.surface_style != self.last_applied_surface
+            || self.state.theme_mode != self.last_applied_theme
+        {
             self.last_applied_surface = self.state.surface_style;
-            window.set_background_appearance(ThemeTokens::window_background(
+            self.last_applied_theme = self.state.theme_mode;
+            crate::backdrop::apply_window_backdrop(
+                window,
                 self.state.surface_style,
-            ));
+                self.state.theme_mode,
+            );
         }
 
         let target_rem = self.state.appearance.rem_size_px();

@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod anim;
+pub mod backdrop;
 pub mod bridge;
 pub mod icons;
 pub mod markdown;
@@ -98,7 +99,7 @@ pub fn run_gui(opts: GuiLaunchOptions) -> Result<(), GuiError> {
             let result = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_background: ThemeTokens::window_background(opts_cb.surface_style),
+                    window_background: backdrop::initial_window_background(opts_cb.surface_style),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Zeal".into()),
                         appears_transparent: true,
