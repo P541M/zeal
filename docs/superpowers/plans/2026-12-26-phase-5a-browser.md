@@ -271,7 +271,7 @@ pub fn from_cdp(event: &str, params: &Value) -> Option<(BrowserLogKind, String, 
 
 Tree line: two spaces per level, `role "name" [ref=ID] value="…" (checked|disabled|focused)`. Ignored nodes are skipped and their children lifted. Refs only for focusable or clickable roles. Text of `protected` fields and `autocomplete` password fields → `value=[hidden]`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
   - `page_urls_that_are_refused`: `file:///C:/x`, `chrome://version`, `edge://settings`, `devtools://x`, `view-source:http://a`, `data:text/html,x`, `javascript:1`, `blob:http://a/1`, `ftp://a`, `http://user:pw@a/`, ` JaVaScRiPt:1`, empty. `about:blank` passes.
   - `origins_are_normalised`: `HTTP://Example.COM:80/x` → `http://example.com`; `http://0x7f.1/` and `http://2130706433/` are local; `http://localhost.evil.com` is not local.
   - `hops`: a table with all rows of the paragraph above.
@@ -279,10 +279,10 @@ Tree line: two spaces per level, `role "name" [ref=ID] value="…" (checked|disa
   - `snapshot_lists_roles_names_and_refs`: exact text for `ax_form.json`. `snapshot_hides_password_values`: `hunter2` absent. `snapshot_is_cut_with_a_notice`: at most 40 000 characters, ends with `[cut: N more nodes]`.
   - `log_keeps_200_entries_and_redacts`: after 10 000 pushes 200 remain, `seq` continues; an API key pattern becomes the marker of `redact_secrets`.
   - `new_errors_are_attached_once`: second call empty.
-- [ ] **Step 2:** `cargo test -p zeal-browser --test url_policy --test snapshot` → does not compile.
-- [ ] **Step 3: Implement.** Use `url::Url` for all parsing, no own string rules for hosts.
-- [ ] **Step 4:** Checks. Expected: pass.
-- [ ] **Step 5:** `git commit -m "feat(browser): add address rules, page snapshots and page logs"`
+- [x] **Step 2:** `cargo test -p zeal-browser --test url_policy --test snapshot` → does not compile.
+- [x] **Step 3: Implement.** Use `url::Url` for all parsing, no own string rules for hosts.
+- [x] **Step 4:** Checks. Expected: pass.
+- [x] **Step 5:** `git commit -m "feat(browser): add address rules, page snapshots and page logs"`
 
 ### Task 5: Pages, manager and screencast
 

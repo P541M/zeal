@@ -1,0 +1,41 @@
+{
+  "nodes": [
+    {
+      "nodeId": "1",
+      "ignored": false,
+      "role": { "type": "role", "value": "RootWebArea" },
+      "name": { "type": "computedString", "value": "Large Page" },
+      "childIds": ["2", "3", "4", "5", "6"]
+    },
+    {
+      "nodeId": "2",
+      "ignored": false,
+      "role": { "type": "role", "value": "StaticText" },
+      "name": { "type": "computedString", "value": "Item alpha with some text" }
+    },
+    {
+      "nodeId": "3",
+      "ignored": false,
+      "role": { "type": "role", "value": "StaticText" },
+      "name": { "type": "computedString", "value": "Item beta with some text" }
+    },
+    {
+      "nodeId": "4",
+      "ignored": false,
+      "role": { "type": "role", "value": "StaticText" },
+      "name": { "type": "computedString", "value": "Item gamma with some text" }
+    },
+    {
+      "nodeId": "5",
+      "ignored": false,
+      "role": { "type": "role", "value": "StaticText" },
+      "name": { "type": "computedString", "value": "Item delta with some text" }
+    },
+    {
+      "nodeId": "6",
+      "ignored": false,
+      "role": { "type": "role", "value": "StaticText" },
+      "name": { "type": "computedString", "value": "Item epsilon with some text" }
+    }
+  ]
+}
