@@ -114,6 +114,7 @@ mod tests {
             Icon::PanelRight,
             Icon::ArrowLeft,
             Icon::ArrowRight,
+            Icon::ArrowUp,
             Icon::Plus,
             Icon::Minus,
             Icon::Search,
