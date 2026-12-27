@@ -98,14 +98,15 @@ pub(crate) fn render_right_pane(
     let file_cols = code_cols(CODE_ROW_PADDING + LINE_NUMBER_WIDTH);
 
     let tab_bar = if has_tabs {
-        let mut bar = div()
+        let mut strip = div()
+            .id("right-tab-strip")
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll()
             .flex()
+            .flex_row()
             .items_center()
-            .gap_1()
-            .px_2()
-            .py_1p5()
-            .overflow_hidden()
-            .bg(ThemeTokens::color(tokens.bg_surface));
+            .gap_1();
 
         for (idx, tab) in open_tabs.iter().copied().enumerate() {
             let meta = tab_meta(tab);
@@ -114,46 +115,68 @@ pub(crate) fn render_right_pane(
             let icon_color = if is_active {
                 tokens.text_primary
             } else {
-                tokens.text_secondary
+                tokens.text_muted
             };
+            let grp: gpui::SharedString = format!("right-tab-grp-{idx}").into();
 
-            bar = bar.child(
+            strip = strip.child(
                 div()
                     .id(("right-tab", idx))
+                    .group(grp.clone())
                     .cursor_pointer()
-                    .min_w_0()
-                    .px_2()
+                    .flex_shrink_0()
+                    .min_w(px(96.0))
+                    .max_w(px(164.0))
+                    .px_2p5()
                     .py_1()
-                    .rounded_xl()
+                    .rounded_lg()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap_1p5()
                     .bg(ThemeTokens::color(if is_active {
                         tokens.bg_surface_elevated
                     } else {
-                        tokens.bg_surface
+                        0x0000_0000
                     }))
                     .text_color(ThemeTokens::color(if is_active {
                         tokens.text_primary
                     } else {
                         tokens.text_secondary
                     }))
-                    .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
-                    .child(lucide_icon(meta.icon, 13.0, icon_color))
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.row_hover)))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
-                            .max_w(px(136.0))
-                            .truncate()
-                            .text_xs()
-                            .child(title),
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(lucide_icon(meta.icon, 13.0, icon_color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .font_weight(if is_active {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .child(title),
+                            ),
                     )
                     .child(
                         div()
                             .id(("right-tab-close", idx))
                             .cursor_pointer()
+                            .flex_shrink_0()
                             .p_0p5()
                             .rounded_full()
+                            .opacity(if is_active { 1.0 } else { 0.0 })
+                            .group_hover(grp, |s| s.opacity(1.0))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -171,37 +194,48 @@ pub(crate) fn render_right_pane(
             );
         }
 
-        bar = bar.child(
-            div()
-                .id("right-pane-new-tab-btn")
-                .cursor_pointer()
-                .w(px(24.0))
-                .h(px(24.0))
-                .flex_shrink_0()
-                .rounded_full()
-                .bg(ThemeTokens::color(if launcher_open {
-                    tokens.accent_soft
-                } else {
-                    tokens.bg_pill
-                }))
-                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(lucide_icon(
-                    Icon::Plus,
-                    13.0,
-                    if launcher_open {
-                        tokens.accent
+        let bar = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .px_2p5()
+            .py_2()
+            .border_b_1()
+            .border_color(ThemeTokens::color(tokens.border_hairline))
+            .child(strip)
+            .child(
+                div()
+                    .id("right-pane-new-tab-btn")
+                    .cursor_pointer()
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(ThemeTokens::color(if launcher_open {
+                        tokens.bg_pill
                     } else {
-                        tokens.text_secondary
-                    },
-                ))
-                .tooltip(text_tooltip("Open tool tab", tokens))
-                .on_click(cx.listener(|app, _ev, _w, cx| {
-                    app.toggle_right_launcher(cx);
-                })),
-        );
+                        0x0000_0000
+                    }))
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(lucide_icon(
+                        Icon::Plus,
+                        13.0,
+                        if launcher_open {
+                            tokens.text_primary
+                        } else {
+                            tokens.text_muted
+                        },
+                    ))
+                    .tooltip(text_tooltip("Open tool tab", tokens))
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        app.toggle_right_launcher(cx);
+                    })),
+            );
         Some(bar)
     } else {
         None
@@ -224,21 +258,16 @@ pub(crate) fn render_right_pane(
 
     div()
         .id("right-pane")
-        .w(px(width))
+        .w_full()
         .h_full()
         .flex()
         .flex_col()
-        .bg(ThemeTokens::color(tokens.bg_surface))
         .when_some(tab_bar, |pane, bar| pane.child(bar))
         .child(
             div()
                 .flex_1()
                 .min_h_0()
-                .mr_1p5()
-                .mb_1p5()
-                .rounded_xl()
                 .overflow_hidden()
-                .bg(ThemeTokens::color(tokens.bg_canvas))
                 .flex()
                 .flex_col()
                 .child(body),
@@ -1605,12 +1634,21 @@ fn action_pill(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .when(enabled, |el| el.cursor_pointer())
-        .px_2()
-        .py_0p5()
-        .rounded_md()
-        .bg(ThemeTokens::color(tokens.bg_pill))
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(|s| s.bg(ThemeTokens::color(tokens.row_hover)))
+        })
+        .px_2p5()
+        .py_1()
+        .rounded_full()
         .text_xs()
+        .font_weight(if enabled {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
         .text_color(ThemeTokens::color(if enabled {
             color
         } else {
