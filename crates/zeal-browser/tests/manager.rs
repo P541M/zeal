@@ -399,7 +399,7 @@ async fn a_request_that_never_becomes_a_page_does_not_stop_later_actions() {
     // A failed public request does not keep the gate closed either.
     f.manager.set_options(BrowserOptions {
         executable: Some(f.dir.path().join("fake-browser")),
-        allowed: vec!["a.test".parse().expect("pattern")],
+        approved: vec!["a.test".parse().expect("pattern")],
         ..BrowserOptions::default()
     });
     let probe = f.launcher.probe_port.lock().expect("probe").expect("port");

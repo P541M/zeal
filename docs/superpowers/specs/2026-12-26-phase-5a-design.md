@@ -92,7 +92,7 @@ An **origin** is `scheme://host:port` in lower case with the default port left o
 - The check runs in one place, the dispatcher in `engine/browser.rs`: current or target origin → `pre_tool` hooks → broker → ask → audit → execution with `expected_origin`. If the page moved meanwhile, the call fails with "the page changed; take a new snapshot".
 - Native calls skip the second question of the generic path; the dispatcher asks. Bridge calls may ask (limit 5 minutes) only for the root agent of an interactive turn. Sub-agents, queue tasks and reviewers get "this needs approval in an interactive session".
 - An external CLI may also show its own prompt for `mcp__zeal__zeal_browser_*`. It is not answered automatically, since the server name can be imitated.
-- `sandbox.allow_network = false` removes the browser tools from agents. With a network allowlist, the proxy of the browser uses the same list (plan 5B Task 5).
+- `sandbox.allow_network = false` removes the browser tools from agents. With a network allowlist, the proxy of the browser uses the same list (plan 5B Task 5). The list only narrows: it approves no origin, and an entry of `allowed_origins` that it does not cover approves nothing either.
 
 ### 3.4 Page content is untrusted
 - Everything from a page (title, URL, tree, console, results of `eval`) goes through `redact_secrets`, is limited in size (tree 40 000 characters, eval 20 000, log text 500 per entry, 200 entries kept) and wrapped with `frame("browser", Trust::Data, …)`.

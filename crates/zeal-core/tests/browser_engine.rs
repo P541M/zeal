@@ -27,8 +27,8 @@ use zeal_core::{
 };
 use zeal_llm::{ContentBlock, LlmError, LlmProvider, LlmRequest, LlmStreamEvent};
 use zeal_protocol::{
-    AutonomyMode, BackendKind, ClientCommand, EventEnvelope, LlmProviderKind, PermissionScope,
-    SecretText, ServerEvent, TaskIsolation,
+    AutonomyMode, BackendKind, BrowserPhase, ClientCommand, EventEnvelope, LlmProviderKind,
+    PermissionScope, SecretText, ServerEvent, TaskIsolation,
 };
 
 /// Only guards against hanging.
@@ -1060,3 +1060,103 @@ async fn live_frames_stop_with_the_last_watcher() {
     drop(second);
     browser.wait_count("Page.stopScreencast", 1).await;
 }
+
+/// Approves every question of the running turn and returns the tools that asked.
+async fn approve_all(harness: &mut Harness) -> Vec<String> {
+    let mut asked = Vec::new();
+    loop {
+        let event = harness
+            .wait_event(|event| {
+                matches!(
+                    event,
+                    ServerEvent::PermissionRequested { .. } | ServerEvent::TurnCompleted
+                )
+            })
+            .await;
+        let ServerEvent::PermissionRequested {
+            request_id,
+            tool_name,
+            ..
+        } = event
+        else {
+            return asked;
+        };
+        asked.push(tool_name);
+        harness.approve(request_id).await;
+    }
+}
+
+/// Waits until a status of the page satisfies `wanted`, and returns how many statuses of
+/// loading came before it.
+async fn wait_status(
+    pages: &mut broadcast::Receiver<EventEnvelope>,
+    wanted: impl Fn(BrowserPhase, &str) -> bool,
+) -> usize {
+    tokio::time::timeout(WAIT, async {
+        let mut loading = 0;
+        loop {
+            let envelope = pages.recv().await.expect("browser event");
+            if let ServerEvent::BrowserStatus { phase, url, .. } = envelope.event {
+                if wanted(phase, url.expose()) {
+                    return loading;
+                }
+                loading += usize::from(phase == BrowserPhase::Loading);
+            }
+        }
+    })
+    .await
+    .expect("status in time")
+}
+
+#[tokio::test]
+async fn a_network_list_approves_no_origin() {
+    for mode in [AutonomyMode::AutoWorkspace, AutonomyMode::Yolo] {
+        let setup = Setup {
+            sandbox_toml: "network_allowlist = ['a.test', 'b.test', 'c.test']".to_string(),
+            ..Setup::default()
+        };
+        let mut harness = Harness::with(BackendKind::Native, mode, setup).await;
+        harness.script(&[("browser_open", json!({ "url": "http://localhost:3000/" }))]);
+        harness.prompt().await;
+        assert!(approve_all(&mut harness).await.is_empty());
+        let browser = harness.launcher.browser(0);
+
+        // Opening asks, and a redirect to another listed origin is not followed.
+        browser.redirect("http://a.test/", &["http://b.test/"]);
+        harness.script(&[("browser_open", json!({ "url": "http://a.test/" }))]);
+        harness.prompt().await;
+        assert_eq!(
+            approve_all(&mut harness).await,
+            ["browser_open"],
+            "{mode:?}"
+        );
+        let results = harness.tool_results();
+        let last = results.last().expect("result");
+        assert!(last.contains("call browser_open"), "{mode:?}: {last}");
+
+        // What the user opened still needs the approval of the user.
+        let mut pages = harness.engine.subscribe_browser_events();
+        harness
+            .command(ClientCommand::BrowserNavigate {
+                session_id: harness.session_id.clone(),
+                url: SecretText::new("http://c.test/"),
+            })
+            .await;
+        wait_status(&mut pages, |phase, url| {
+            phase == BrowserPhase::Ready && url.contains("c.test")
+        })
+        .await;
+        harness.script(&[
+            ("browser_dom_snapshot", json!({})),
+            ("browser_click", json!({ "ref": 7 })),
+            ("browser_eval_js", json!({ "expression": "1" })),
+        ]);
+        harness.prompt().await;
+        assert_eq!(
+            approve_all(&mut harness).await,
+            ["browser_dom_snapshot", "browser_click", "browser_eval_js"],
+            "{mode:?}"
+        );
+    }
+}
+

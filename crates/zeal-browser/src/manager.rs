@@ -56,7 +56,10 @@ pub struct BrowserOptions {
     pub headless: bool,
     pub ephemeral: bool,
     pub attach_errors: bool,
+    /// What the proxy lets through, besides what `default` does. It approves nothing.
     pub allowed: Vec<HostPattern>,
+    /// Addresses that the agent may open without a question.
+    pub approved: Vec<HostPattern>,
     pub blocked: Vec<HostPattern>,
     pub default: NetDefault,
     /// Loopback ports that no page may reach.
@@ -72,6 +75,7 @@ impl Default for BrowserOptions {
             ephemeral: false,
             attach_errors: true,
             allowed: Vec::new(),
+            approved: Vec::new(),
             blocked: Vec::new(),
             default: NetDefault::Public,
             internal_deny: Vec::new(),
@@ -453,7 +457,7 @@ impl BrowserManager {
             return false;
         };
         options
-            .allowed
+            .approved
             .iter()
             .any(|pattern| pattern.matches(host, port))
             && !options

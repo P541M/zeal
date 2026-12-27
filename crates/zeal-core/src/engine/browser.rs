@@ -115,7 +115,12 @@ impl BrowserService {
     /// Passes the current settings to the browsers. The lists apply at once.
     pub(super) fn refresh(&self) {
         let config = self.config.current();
-        let (allowed, blocked, default) = network_lists(&config);
+        let NetworkLists {
+            allowed,
+            approved,
+            blocked,
+            default,
+        } = network_lists(&config);
         self.manager.set_options(BrowserOptions {
             executable: config.browser.executable.clone(),
             mobile: config.browser.viewport == BrowserViewport::Mobile,
@@ -123,6 +128,7 @@ impl BrowserService {
             ephemeral: config.browser.ephemeral_profile,
             attach_errors: config.browser.attach_errors,
             allowed,
+            approved,
             blocked,
             default,
             internal_deny: self.bridge_port.get().copied().into_iter().collect(),
@@ -251,28 +257,45 @@ impl BrowserService {
     }
 }
 
-/// What the proxy of the browsers allows and blocks, and what it does with other hosts.
-fn network_lists(config: &ZealConfig) -> (Vec<HostPattern>, Vec<HostPattern>, NetDefault) {
-    let closed = (Vec::new(), Vec::new(), NetDefault::Deny);
+/// What the network settings mean for the browsers.
+struct NetworkLists {
+    /// What the proxy lets through, besides what `default` does.
+    allowed: Vec<HostPattern>,
+    /// The addresses of `allowed_origins` that pages may reach: the agent needs no question
+    /// to open them. The network list of the sandbox only ever takes from them.
+    approved: Vec<HostPattern>,
+    blocked: Vec<HostPattern>,
+    default: NetDefault,
+}
+
+fn network_lists(config: &ZealConfig) -> NetworkLists {
+    let lists = |allowed, approved, blocked, default| NetworkLists {
+        allowed,
+        approved,
+        blocked,
+        default,
+    };
+    let closed = |blocked| lists(Vec::new(), Vec::new(), blocked, NetDefault::Deny);
     // A list that cannot be read must not open what it was meant to close.
-    let Ok((mut allowed, blocked)) = config.browser.patterns() else {
-        return closed;
+    let Ok((mut origins, blocked)) = config.browser.patterns() else {
+        return closed(Vec::new());
     };
     // Without network access, pages that are already open load nothing more.
     if !config.browser.enabled || !config.sandbox.allow_network {
-        return (Vec::new(), blocked, NetDefault::Deny);
+        return closed(blocked);
     }
     if config.sandbox.network_allowlist.is_empty() {
-        return (allowed, blocked, NetDefault::Public);
+        return lists(origins.clone(), origins, blocked, NetDefault::Public);
     }
     let Ok(listed) = config.sandbox.allowlist() else {
-        return (Vec::new(), blocked, NetDefault::Deny);
+        return closed(blocked);
     };
     // An origin of the browser adds nothing to the list; it only names a host in full, as
     // a private address needs.
-    allowed.retain(|origin| listed.iter().any(|entry| entry.covers(origin)));
+    origins.retain(|origin| listed.iter().any(|entry| entry.covers(origin)));
+    let mut allowed = origins.clone();
     allowed.extend(listed);
-    (allowed, blocked, NetDefault::Deny)
+    lists(allowed, origins, blocked, NetDefault::Deny)
 }
 
 async fn run_user_command(manager: &BrowserManager, session: &str, command: UserCommand) {
@@ -840,17 +863,22 @@ fn push_errors(text: &mut String, errors: &[zeal_protocol::BrowserLogEntry]) {
     }
 }
 
-/// Whether `target` is in `allowed_origins` and not blocked. A block without a port covers
-/// every port.
+/// Whether `target` is in `allowed_origins`, within the network list, and not blocked. A
+/// block without a port covers every port.
 fn listed(config: &ZealConfig, target: &PageUrl) -> bool {
     let (Some(host), Some(port)) = (target.url.host_str(), target.url.port_or_known_default())
     else {
         return false;
     };
-    config.browser.patterns().is_ok_and(|(allowed, blocked)| {
-        allowed.iter().any(|pattern| pattern.matches(host, port))
-            && !blocked.iter().any(|pattern| pattern.blocks(host, port))
-    })
+    let lists = network_lists(config);
+    lists
+        .approved
+        .iter()
+        .any(|pattern| pattern.matches(host, port))
+        && !lists
+            .blocked
+            .iter()
+            .any(|pattern| pattern.blocks(host, port))
 }
 
 /// Runs the `pre_tool` hooks. The first that does not exit with 0 denies the call.
@@ -1477,16 +1505,19 @@ mod tests {
         let mut config = ZealConfig::default();
         config.browser.allowed_origins = vec!["a.test".into(), "10.0.0.1:8080".into()];
         config.browser.blocked_origins = vec!["b.test".into()];
-        let (allowed, _, default) = network_lists(&config);
-        assert_eq!(default, NetDefault::Public);
-        assert_eq!(texts(&allowed), ["a.test", "10.0.0.1:8080"]);
+        let lists = network_lists(&config);
+        assert_eq!(lists.default, NetDefault::Public);
+        assert_eq!(texts(&lists.allowed), ["a.test", "10.0.0.1:8080"]);
+        assert_eq!(texts(&lists.approved), ["a.test", "10.0.0.1:8080"]);
 
         config.sandbox.network_allowlist = vec!["*.c.test".into(), "a.test".into()];
-        let (allowed, blocked, default) = network_lists(&config);
-        assert_eq!(default, NetDefault::Deny);
+        let lists = network_lists(&config);
+        assert_eq!(lists.default, NetDefault::Deny);
         // The origin that the list does not have is left out.
-        assert_eq!(texts(&allowed), ["a.test", "*.c.test", "a.test"]);
-        assert_eq!(texts(&blocked), ["b.test"]);
+        assert_eq!(texts(&lists.allowed), ["a.test", "*.c.test", "a.test"]);
+        // The list itself approves nothing.
+        assert_eq!(texts(&lists.approved), ["a.test"]);
+        assert_eq!(texts(&lists.blocked), ["b.test"]);
     }
 
     #[test]
@@ -1494,14 +1525,14 @@ mod tests {
         let mut config = ZealConfig::default();
         config.browser.allowed_origins = vec!["a.test".into()];
         config.sandbox.network_allowlist = vec!["a.test".into(), "not a host".into()];
-        let (allowed, _, default) = network_lists(&config);
-        assert_eq!(default, NetDefault::Deny);
-        assert!(allowed.is_empty());
+        let lists = network_lists(&config);
+        assert_eq!(lists.default, NetDefault::Deny);
+        assert!(lists.allowed.is_empty() && lists.approved.is_empty());
 
         config.sandbox.network_allowlist = Vec::new();
         config.browser.blocked_origins = vec!["not a host".into()];
-        let (allowed, _, default) = network_lists(&config);
-        assert_eq!(default, NetDefault::Deny);
-        assert!(allowed.is_empty());
+        let lists = network_lists(&config);
+        assert_eq!(lists.default, NetDefault::Deny);
+        assert!(lists.allowed.is_empty() && lists.approved.is_empty());
     }
 }
