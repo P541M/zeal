@@ -1694,9 +1694,8 @@ impl ZealGuiApp {
             && removed.instance > 1
             && let Some(base_sid) = self.state.active_session_id.as_deref()
         {
-            let term_key = crate::right_pane::RightPaneState::terminal_key_for_entry(
-                base_sid, removed,
-            );
+            let term_key =
+                crate::right_pane::RightPaneState::terminal_key_for_entry(base_sid, removed);
             self.state.right_pane.terminals.remove(&term_key);
             self.send(ClientCommand::CloseTerminal {
                 session_id: term_key,

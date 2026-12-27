@@ -566,61 +566,67 @@ fn render_model_popover(
     let search_focused = state.key_target() == KeyTarget::ModelSearch;
 
     // Pinned top search input in a soft borderless pill (compact ~80% sizing)
-    let search_bar = div().w_full().flex_shrink_0().px_1p5().pt_1p5().pb_0p5().child(
-        div()
-            .w_full()
-            .px_2()
-            .py_1()
-            .rounded(px(radius::CONTROL))
-            .bg(ThemeTokens::color(tokens.surface_input_subtle))
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .child(lucide_icon(Icon::Search, 12.0, tokens.text_muted))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .text_size(px(font_size::TRIGGER))
-                    .text_color(ThemeTokens::color(if state.model_search_query.is_empty() {
-                        tokens.text_secondary
-                    } else {
-                        tokens.text_primary
-                    }))
-                    .when(
-                        search_focused && state.model_search_query.is_empty(),
-                        |row| row.child(caret_bar(app.caret_visible, 12.5, tokens)),
-                    )
-                    .child(div().min_w_0().truncate().child(
-                        if state.model_search_query.is_empty() {
-                            "Search models…".to_string()
-                        } else {
-                            sanitize_single_line(&state.model_search_query)
-                        },
-                    ))
-                    .when(
-                        search_focused && !state.model_search_query.is_empty(),
-                        |row| row.child(caret_bar(app.caret_visible, 12.5, tokens)),
-                    ),
-            )
-            .when(!state.model_search_query.is_empty(), |bar| {
-                bar.child(
+    let search_bar = div()
+        .w_full()
+        .flex_shrink_0()
+        .px_1p5()
+        .pt_1p5()
+        .pb_0p5()
+        .child(
+            div()
+                .w_full()
+                .px_2()
+                .py_1()
+                .rounded(px(radius::CONTROL))
+                .bg(ThemeTokens::color(tokens.surface_input_subtle))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(lucide_icon(Icon::Search, 12.0, tokens.text_muted))
+                .child(
                     div()
-                        .id("model-search-clear")
-                        .cursor_pointer()
-                        .p_0p5()
-                        .rounded_full()
-                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                        .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            app.state.model_search_query.clear();
-                            cx.notify();
-                        })),
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .text_size(px(font_size::TRIGGER))
+                        .text_color(ThemeTokens::color(if state.model_search_query.is_empty() {
+                            tokens.text_secondary
+                        } else {
+                            tokens.text_primary
+                        }))
+                        .when(
+                            search_focused && state.model_search_query.is_empty(),
+                            |row| row.child(caret_bar(app.caret_visible, 12.5, tokens)),
+                        )
+                        .child(div().min_w_0().truncate().child(
+                            if state.model_search_query.is_empty() {
+                                "Search models…".to_string()
+                            } else {
+                                sanitize_single_line(&state.model_search_query)
+                            },
+                        ))
+                        .when(
+                            search_focused && !state.model_search_query.is_empty(),
+                            |row| row.child(caret_bar(app.caret_visible, 12.5, tokens)),
+                        ),
                 )
-            }),
-    );
+                .when(!state.model_search_query.is_empty(), |bar| {
+                    bar.child(
+                        div()
+                            .id("model-search-clear")
+                            .cursor_pointer()
+                            .p_0p5()
+                            .rounded_full()
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                            .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
+                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                app.state.model_search_query.clear();
+                                cx.notify();
+                            })),
+                    )
+                }),
+        );
 
     // Compact single-column grouped model list (~80% height) so header & reasoning footer never clip
     let mut model_list = div()
