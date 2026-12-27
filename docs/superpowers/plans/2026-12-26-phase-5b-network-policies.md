@@ -119,16 +119,16 @@ pub fn native_arch() -> Option<FilterArch>;                          // None out
 #[cfg(target_os = "linux")] pub fn apply_to_current_thread(program: &[BpfInstruction]) -> io::Result<()>; // async-signal-safe, for pre_exec
 ```
 
-- [ ] **Step 1: Write the failing tests** with an interpreter for the used opcodes (`LD|W|ABS`, `JEQ`, `JGE`, `JSET`, `RET`) over a `seccomp_data` value
+- [x] **Step 1: Write the failing tests** with an interpreter for the used opcodes (`LD|W|ABS`, `JEQ`, `JGE`, `JSET`, `RET`) over a `seccomp_data` value
   - `ordinary_calls_are_allowed`: read, write, openat, execve, socket, connect, mmap, futex, clone with thread flags, `ioctl(TCGETS)`, both architectures.
   - `listed_calls_return_eperm`: every name of §4.4 with its number per architecture. The table in the test is written out by hand, not taken from the code.
   - `clone3_returns_enosys`; `clone_with_a_namespace_flag_returns_eperm` (each `CLONE_NEW*`); `terminal_injection_returns_eperm` (`TIOCSTI`, `TIOCLINUX`, also with bits set above 32).
   - `another_architecture_and_x32_calls_are_killed`.
   - `the_program_is_valid`: at most 4 096 instructions, jumps inside the program, every path ends in `RET`.
   - Linux only: `a_filtered_child_cannot_unshare` (child process calls `unshare(CLONE_NEWUSER)` and gets `EPERM`).
-- [ ] **Step 2:** `cargo test -p zeal-sandbox --test seccomp` → does not compile.
-- [ ] **Step 3: Implement.** Numbers as constants per architecture, with the source (kernel table name) in a comment. `apply_to_current_thread` sets `PR_SET_NO_NEW_PRIVS`, then `PR_SET_SECCOMP`.
-- [ ] **Step 4:** Checks. **Step 5:** `git commit -m "feat(sandbox): add a system call filter for linux"`
+- [x] **Step 2:** `cargo test -p zeal-sandbox --test seccomp` → does not compile.
+- [x] **Step 3: Implement.** Numbers as constants per architecture, with the source (kernel table name) in a comment. `apply_to_current_thread` sets `PR_SET_NO_NEW_PRIVS`, then `PR_SET_SECCOMP`.
+- [x] **Step 4:** Checks. **Step 5:** `git commit -m "feat(sandbox): add a system call filter for linux"`
 
 ### Task 3: Launcher, Linux and macOS
 
@@ -160,7 +160,7 @@ pub async fn relay<A, B>(inside: A, upstream: B, connect_to: Option<u16>) -> io:
 
 `check_enforceable`, new rules in this order, for modes other than `Off`: `read_only` as today; `!allow_network` needs `network_block`, or on Windows `app_container` (policy) and the capability; `proxy.is_some()` needs `network_allowlist`, or on Windows the same pair; `syscall_filter == Some(true)` needs its capability; `app_container` needs its capability. Messages: `sandbox setting '<name>' cannot be enforced on this system`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
   - `default_policies_give_the_same_arguments_as_before`: `build_bwrap_args` and `build_seatbelt_profile` compared with text recorded from the present code before the change.
   - `bwrap_with_a_proxy_unshares_the_network_and_binds_only_the_socket`; the launcher follows `--`.
   - `seatbelt_with_a_proxy_opens_two_loopback_ports_only`: exact lines; `(deny network*)` stays; the order lets the allow rule win.
@@ -170,10 +170,10 @@ pub async fn relay<A, B>(inside: A, upstream: B, connect_to: Option<u16>) -> io:
   - `the_relay_connects_a_loopback_port_to_the_proxy` and `a_passthrough_port_sends_connect_first`: `duplex` streams.
   - `a_bad_spec_exits_2_and_starts_nothing`.
   - Linux only: `a_direct_connection_fails_and_the_proxy_works` with `bwrap`; skipped **with a printed reason** if `bwrap` is missing, and then `strict_settings…` covers the refusal.
-- [ ] **Step 2:** `cargo test -p zeal-sandbox --test launcher` → does not compile.
-- [ ] **Step 3: Implement** §4.3. `wrap_command_argv` puts the launcher inside the wrapper when a proxy or the filter is active. `hidden.rs` calls `register_launcher(current_exe)` first and handles `sandbox-exec`. On Linux the launcher is still visible when its folder is covered by a masked path: bind it read-only.
-- [ ] **Step 4:** Checks. Expected: pass.
-- [ ] **Step 5:** `git commit -m "feat(sandbox): enforce the network allowlist on linux and macos"`
+- [x] **Step 2:** `cargo test -p zeal-sandbox --test launcher` → does not compile.
+- [x] **Step 3: Implement** §4.3. `wrap_command_argv` puts the launcher inside the wrapper when a proxy or the filter is active. `hidden.rs` calls `register_launcher(current_exe)` first and handles `sandbox-exec`. On Linux the launcher is still visible when its folder is covered by a masked path: bind it read-only.
+- [x] **Step 4:** Checks. Expected: pass.
+- [x] **Step 5:** `git commit -m "feat(sandbox): enforce the network allowlist on linux and macos"`
 
 ### Task 4: AppContainer
 

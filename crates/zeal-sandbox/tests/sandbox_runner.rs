@@ -527,6 +527,10 @@ async fn spawn_enforces_job_object_quotas_and_kills_process_tree_on_drop() {
         assert!(caps.resource_quotas);
         assert!(!caps.restricted_token);
         assert!(!caps.fs_write_isolation);
+        assert!(!caps.network_block);
+        assert!(!caps.network_allowlist);
+        assert!(!caps.syscall_filter);
+        assert!(!caps.app_container);
     }
 }
 

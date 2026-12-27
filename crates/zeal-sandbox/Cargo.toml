@@ -30,5 +30,10 @@ libc = "0.2"
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "test-util", "time"] }
 
+# The test binary is also the launcher and the program that it starts.
+[[test]]
+name = "launcher"
+harness = false
+
 [lints]
 workspace = true
