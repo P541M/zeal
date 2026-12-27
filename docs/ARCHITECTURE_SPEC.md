@@ -132,6 +132,7 @@ zeal/
 │   ├── zeal-browser/        # (Phase 5) CDP browser automation, DOM/console/network capture, live screencast stream
 │   ├── zeal-workspace/      # Git worktree manager, shadow git checkpoints, unified/hunk diff engine
 │   ├── zeal-mcp/            # MCP client (stdio + HTTP); Internal MCP Bridge server (Phase 3C)
+│   ├── zeal-update/         # Signed release check, download and installation (no Zeal dependencies)
 │   ├── zeal-plugins/        # Plugin manifest loader (MCP server + @-mention provider + skills), keychain auth, @-mention resolver
 │   ├── zeal-agents/         # AgentBackend trait, Claude Code & Codex Rust adapters, generic ACP adapter, acp-serve, health/rate-limit monitor
 │   ├── zeal-core/           # Native agent loop, orchestrator (delegation, task queue, handoff, cross-review), permissions, hooks, memory, SQLite
@@ -663,7 +664,8 @@ Lives as the top **Profile** section inside Settings (100% locally computed from
 ### Phase 5 — Browser, Advanced Sandbox Network Policies & Release
 - `zeal-browser` CDP automation (isolated per-workspace `--user-data-dir` over `--remote-debugging-pipe`) + screencast into the GPUI Right Pane (+ "Take Control"); `zeal_browser_*` on the Internal MCP Bridge. `wry` preview only if overlay issues are solved.
 - Advanced `SandboxRunner` hardening (fine-grained network allowlists/proxy gating on Windows/macOS/Linux, `seccomp`/AppContainer tightening).
-- Packaging (single binary / installer, auto-update), performance profiling, keybinding & theme polish.
+- Packaging: `zeal.exe` as one file and a per-user Windows installer, built by a release workflow that stops at a signed draft. `zeal update` installs only a newer version whose Ed25519-signed manifest and SHA-256 hash are right; the daemon only checks, and only with `[updates] channel = "stable"`. Linux and macOS are built from source. See [RELEASING.md](RELEASING.md).
+- Performance profiling, keybinding & theme polish.
 - *(Backburner)* Native Rust connectors for services where MCP proves inadequate; remote/SSH daemon attach; revisit swarms.
 
 ---
