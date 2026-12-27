@@ -565,25 +565,25 @@ fn render_model_popover(
     let popover_bg = tokens.popover_bg();
     let search_focused = state.key_target() == KeyTarget::ModelSearch;
 
-    // Pinned top search input in a soft borderless pill (no harsh horizontal divider)
-    let search_bar = div().w_full().flex_shrink_0().px_2().pt_2().pb_1().child(
+    // Pinned top search input in a soft borderless pill (compact ~80% sizing)
+    let search_bar = div().w_full().flex_shrink_0().px_1p5().pt_1p5().pb_0p5().child(
         div()
             .w_full()
-            .px_2p5()
-            .py_1p5()
+            .px_2()
+            .py_1()
             .rounded(px(radius::CONTROL))
             .bg(ThemeTokens::color(tokens.surface_input_subtle))
             .flex()
             .items_center()
-            .gap_2()
-            .child(lucide_icon(Icon::Search, 13.5, tokens.text_muted))
+            .gap_1p5()
+            .child(lucide_icon(Icon::Search, 12.0, tokens.text_muted))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .text_size(px(font_size::BASE))
+                    .text_size(px(font_size::TRIGGER))
                     .text_color(ThemeTokens::color(if state.model_search_query.is_empty() {
                         tokens.text_secondary
                     } else {
@@ -591,7 +591,7 @@ fn render_model_popover(
                     }))
                     .when(
                         search_focused && state.model_search_query.is_empty(),
-                        |row| row.child(caret_bar(app.caret_visible, 14.0, tokens)),
+                        |row| row.child(caret_bar(app.caret_visible, 12.5, tokens)),
                     )
                     .child(div().min_w_0().truncate().child(
                         if state.model_search_query.is_empty() {
@@ -602,7 +602,7 @@ fn render_model_popover(
                     ))
                     .when(
                         search_focused && !state.model_search_query.is_empty(),
-                        |row| row.child(caret_bar(app.caret_visible, 14.0, tokens)),
+                        |row| row.child(caret_bar(app.caret_visible, 12.5, tokens)),
                     ),
             )
             .when(!state.model_search_query.is_empty(), |bar| {
@@ -613,7 +613,7 @@ fn render_model_popover(
                         .p_0p5()
                         .rounded_full()
                         .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                        .child(lucide_icon(Icon::X, 11.5, tokens.text_muted))
+                        .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.state.model_search_query.clear();
                             cx.notify();
@@ -622,37 +622,37 @@ fn render_model_popover(
             }),
     );
 
-    // Sleek single-column grouped model list capped to 220px so header & reasoning footer never clip
+    // Compact single-column grouped model list (~80% height) so header & reasoning footer never clip
     let mut model_list = div()
         .id("model-selector-list")
         .w_full()
-        .max_h(px(220.0))
+        .max_h(px(176.0))
         .overflow_y_scroll()
-        .px_2()
-        .py_1()
+        .px_1p5()
+        .py_0p5()
         .flex()
         .flex_col()
-        .gap_0p5();
+        .gap(px(1.0));
 
     if visible_groups.is_empty() {
         model_list = model_list.child(
             div()
-                .py_6()
-                .px_3()
+                .py_4()
+                .px_2p5()
                 .flex()
                 .flex_col()
                 .items_center()
                 .gap_1()
                 .child(
                     div()
-                        .text_size(px(font_size::BASE))
+                        .text_size(px(font_size::TRIGGER))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child("No models found"),
                 )
                 .child(
                     div()
-                        .text_size(px(font_size::TRIGGER))
+                        .text_size(px(font_size::CAPTION))
                         .text_color(ThemeTokens::color(tokens.text_muted))
                         .child("Try another model or provider."),
                 ),
@@ -662,16 +662,16 @@ fn render_model_popover(
         for (g_idx, group) in visible_groups.iter().enumerate() {
             model_list = model_list.child(
                 div()
-                    .px_2p5()
-                    .pt(px(if g_idx == 0 { 4.0 } else { 10.0 }))
-                    .pb_1()
+                    .px_2()
+                    .pt(px(if g_idx == 0 { 2.0 } else { 7.0 }))
+                    .pb_0p5()
                     .flex()
                     .items_center()
-                    .gap_1p5()
-                    .child(provider_logo(group.brand, 11.5, tokens.text_muted))
+                    .gap_1()
+                    .child(provider_logo(group.brand, 10.5, tokens.text_muted))
                     .child(
                         div()
-                            .text_size(px(font_size::CAPTION))
+                            .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ThemeTokens::color(tokens.text_muted))
                             .child(group.brand.label()),
@@ -692,8 +692,8 @@ fn render_model_popover(
                         .id(("model-opt", id_idx))
                         .when(!streaming, |el| el.cursor_pointer())
                         .when(streaming, |el| el.opacity(0.55))
-                        .h(px(34.0))
-                        .px_2p5()
+                        .h(px(28.0))
+                        .px_2()
                         .rounded(px(radius::ROW))
                         .when(selected, |el| {
                             el.bg(ThemeTokens::color(tokens.surface_active_item))
@@ -704,7 +704,7 @@ fn render_model_popover(
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_1p5()
                         .on_click(cx.listener(move |app, _ev, _w, cx| {
                             app.select_model_spec(&spec_for_click, cx);
                         }))
@@ -712,7 +712,7 @@ fn render_model_popover(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(font_size::BASE))
+                                .text_size(px(font_size::TRIGGER))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(ThemeTokens::color(tokens.text_primary))
                                 .truncate()
@@ -723,15 +723,15 @@ fn render_model_popover(
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap_2()
+                                .gap_1p5()
                                 .child(
                                     div()
-                                        .text_size(px(font_size::CAPTION))
+                                        .text_size(px(10.5))
                                         .text_color(ThemeTokens::color(tokens.text_muted))
                                         .child(ctx_label),
                                 )
                                 .when(selected, |right| {
-                                    right.child(lucide_icon(Icon::Check, 13.0, tokens.text_primary))
+                                    right.child(lucide_icon(Icon::Check, 12.0, tokens.text_primary))
                                 }),
                         ),
                 );
@@ -741,14 +741,16 @@ fn render_model_popover(
 
     let effort_footer =
         render_thermal_matrix_slider(app, &active_spec, display_reasoning, tokens, cx);
+    let open_downward = state.blocks.is_empty();
 
     div()
         .id("model-selector-popover")
         .occlude()
         .absolute()
-        .bottom(px(36.0))
         .left(px(0.0))
-        .w(px(320.0))
+        .when(open_downward, |el| el.top_full())
+        .when(!open_downward, |el| el.bottom(px(36.0)))
+        .w(px(256.0))
         .rounded(px(radius::POPOVER))
         .border_1()
         .border_color(ThemeTokens::color(tokens.border_subtle))
@@ -792,19 +794,19 @@ fn render_model_popover(
         .when(!any_connected, |card| {
             card.child(
                 div()
-                    .mx_2p5()
-                    .my_1p5()
-                    .px_2p5()
-                    .py_1p5()
+                    .mx_2()
+                    .my_1()
+                    .px_2()
+                    .py_1()
                     .rounded(px(radius::CONTROL))
                     .bg(ThemeTokens::color(tokens.surface_subtle))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(10.5))
                             .text_color(ThemeTokens::color(tokens.text_muted))
                             .child("No providers connected"),
                     )
@@ -812,14 +814,14 @@ fn render_model_popover(
                         div()
                             .id("open-models-settings-btn")
                             .cursor_pointer()
-                            .px_2()
+                            .px_1p5()
                             .py_0p5()
                             .rounded(px(radius::TRIGGER))
                             .bg(ThemeTokens::color(tokens.surface_button_secondary))
                             .hover(|s| {
                                 s.bg(ThemeTokens::color(tokens.surface_button_secondary_hover))
                             })
-                            .text_xs()
+                            .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ThemeTokens::color(tokens.text_primary))
                             .child("Models & Keys")
@@ -834,13 +836,13 @@ fn render_model_popover(
         .when(streaming, |card| {
             card.child(
                 div()
-                    .mx_2p5()
-                    .mb_1p5()
-                    .px_2p5()
+                    .mx_2()
+                    .mb_1()
+                    .px_2()
                     .py_1()
                     .rounded(px(radius::CONTROL))
                     .bg(ThemeTokens::color(tokens.surface_subtle))
-                    .text_xs()
+                    .text_size(px(10.5))
                     .text_color(ThemeTokens::color(tokens.text_muted))
                     .child("Wait for current turn to finish"),
             )
@@ -849,7 +851,13 @@ fn render_model_popover(
         .with_animation(
             "model-popover-enter",
             Animation::new(dur).with_easing(ease_out_cubic),
-            |el, delta| el.opacity(delta).bottom(px(26.0 + delta * 10.0)),
+            move |el, delta| {
+                if open_downward {
+                    el.opacity(delta).mt(px(delta * 6.0))
+                } else {
+                    el.opacity(delta).bottom(px(28.0 + delta * 8.0))
+                }
+            },
         )
 }
 
