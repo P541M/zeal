@@ -2,14 +2,15 @@
 //! taking control of the page.
 
 use crate::actions::{InputFocus, KeyTarget};
-use crate::browser_model::{BrowserSubTab, MAX_PASTE_CHARS, to_page_point};
+use crate::browser_model::{BrowserSubTab, MAX_PASTE_CHARS, from_page_point, to_page_point};
 use crate::icons::{Icon, lucide_icon};
 use crate::theme::ThemeTokens;
 use crate::views::{MONO_FONT, ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
-    Bounds, Context, Image, ImageFormat, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, RenderImage,
-    ScrollWheelEvent, Styled, Window, canvas, div, img, prelude::*, px,
+    Bounds, Context, Corners, Edges, Image, ImageFormat, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point,
+    RenderImage, ScrollWheelEvent, Styled, Window, canvas, div, img, point, prelude::*, px, quad,
+    size,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -21,6 +22,8 @@ use zeal_protocol::{BrowserInput, BrowserLogEntry, BrowserMouseKind, BrowserPhas
 const POINTER_INTERVAL: Duration = Duration::from_millis(40);
 /// Pixels of a page that one line of a mouse wheel scrolls.
 const WHEEL_LINE_PX: f32 = 40.0;
+/// Size of the ring around the point that the agent clicked last.
+const CLICK_MARK_PX: f32 = 18.0;
 
 /// What the view keeps about the picture on screen and the pointer over it.
 #[derive(Default)]
@@ -549,6 +552,13 @@ fn render_page(
     };
 
     let bounds = Rc::clone(&app.browser_surface.bounds);
+    let click = view
+        .frame
+        .as_ref()
+        .map(|frame| (frame.width, frame.height))
+        .zip(view.click)
+        .filter(|_| !view.taken_over);
+    let accent = ThemeTokens::color(tokens.accent);
     div()
         .id("browser-page")
         .relative()
@@ -560,7 +570,30 @@ fn render_page(
         .child(
             canvas(
                 move |area, _window, _cx| *bounds.borrow_mut() = Some(area),
-                |_, (), _, _| {},
+                move |area, (), window, _cx| {
+                    let pane = (
+                        f32::from(area.origin.x),
+                        f32::from(area.origin.y),
+                        f32::from(area.size.width),
+                        f32::from(area.size.height),
+                    );
+                    if let Some((x, y)) =
+                        click.and_then(|(page, click)| from_page_point(pane, page, click))
+                    {
+                        let half = px(CLICK_MARK_PX / 2.0);
+                        window.paint_quad(quad(
+                            Bounds::new(
+                                point(px(x) - half, px(y) - half),
+                                size(px(CLICK_MARK_PX), px(CLICK_MARK_PX)),
+                            ),
+                            Corners::all(half),
+                            gpui::transparent_black(),
+                            Edges::all(px(2.0)),
+                            accent,
+                            gpui::BorderStyle::Solid,
+                        ));
+                    }
+                },
             )
             .absolute()
             .top_0()

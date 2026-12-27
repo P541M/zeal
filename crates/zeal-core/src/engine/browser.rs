@@ -293,6 +293,7 @@ fn envelope(event: PageEvent) -> EventEnvelope {
             title,
             taken_over,
             message,
+            click,
         } => (
             session_id.clone(),
             ServerEvent::BrowserStatus {
@@ -302,6 +303,7 @@ fn envelope(event: PageEvent) -> EventEnvelope {
                 title: title.into(),
                 taken_over,
                 message: message.map(|message| redact_secrets(&message)),
+                click,
             },
         ),
         PageEvent::Frame {

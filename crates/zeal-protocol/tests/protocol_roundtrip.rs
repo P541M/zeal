@@ -2160,6 +2160,7 @@ async fn phase_5_commands_and_events_round_trip() {
             title: SecretText::from("Example Domain"),
             taken_over: false,
             message: Some("loaded".to_string()),
+            click: Some((640, 12)),
         },
         ServerEvent::BrowserFrame {
             session_id: "sess-5".to_string(),
@@ -2256,6 +2257,7 @@ fn every_phase_5_command_and_event_is_privileged() {
                 title: SecretText::from("Example"),
                 taken_over: false,
                 message: None,
+                click: None,
             },
             true,
         ),
@@ -2339,6 +2341,7 @@ fn browser_text_and_frames_are_not_in_debug_output() {
         title: SecretText::from(format!("Title {secret}")),
         taken_over: false,
         message: None,
+        click: None,
     };
     let nav = ClientCommand::BrowserNavigate {
         session_id: "s1".to_string(),

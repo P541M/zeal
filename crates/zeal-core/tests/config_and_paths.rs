@@ -675,6 +675,7 @@ fn event_store_refuses_phase_5_events() {
             title: SecretText::from("Example"),
             taken_over: false,
             message: None,
+            click: None,
         },
         ServerEvent::BrowserFrame {
             session_id: session.id.clone(),

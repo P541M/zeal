@@ -458,6 +458,52 @@ async fn an_action_that_waited_checks_again_before_it_sends_input() {
 }
 
 #[tokio::test]
+async fn the_last_click_of_the_agent_is_reported_until_the_page_changes() {
+    let mut f = Fixture::new();
+    f.open("s1", PUBLIC).await;
+    let clicked = |event: &PageEvent| matches!(event, PageEvent::Status { click: Some(_), .. });
+    let cleared = |event: &PageEvent| matches!(event, PageEvent::Status { click: None, .. });
+    for change in ["scroll", "takeover", "navigation"] {
+        while f.events.try_recv().is_ok() {}
+        f.act(PUBLIC, PageAction::Snapshot).await.expect("snapshot");
+        f.act(PUBLIC, PageAction::Click { r#ref: 7 })
+            .await
+            .expect("click");
+        let PageEvent::Status { click, phase, .. } = f.event(clicked).await else {
+            unreachable!("filtered above");
+        };
+        let press = f
+            .browser()
+            .calls()
+            .into_iter()
+            .rfind(|call| call.params["type"] == "mousePressed")
+            .expect("press");
+        let (x, y) = click.expect("click");
+        assert_eq!(press.params["x"], x);
+        assert_eq!(press.params["y"], y);
+        assert_eq!(phase, BrowserPhase::Ready);
+        match change {
+            "scroll" => {
+                let scroll = PageAction::Scroll {
+                    dy: 100,
+                    r#ref: None,
+                };
+                f.act(PUBLIC, scroll).await.expect("scroll");
+            }
+            "takeover" => {
+                f.manager.set_takeover("s1", true).await.expect("take");
+                f.event(cleared).await;
+                f.manager.set_takeover("s1", false).await.expect("give");
+            }
+            _ => f
+                .browser()
+                .commit(&f.browser().page_session(0), "http://b.test/"),
+        }
+        f.event(cleared).await;
+    }
+}
+
+#[tokio::test]
 async fn takeover_stops_agent_actions_and_old_refs() {
     let f = Fixture::new();
     f.open("s1", PUBLIC).await;

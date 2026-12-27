@@ -69,6 +69,8 @@ pub struct BrowserView {
     /// Whether the daemon says that the user has control.
     pub taken_over: bool,
     pub message: Option<String>,
+    /// Page point of the agent's last click.
+    pub click: Option<(i32, i32)>,
     pub frame: Option<FrameImage>,
     pub console: VecDeque<BrowserLogEntry>,
     pub requests: VecDeque<BrowserLogEntry>,
@@ -90,6 +92,7 @@ impl Default for BrowserView {
             title: String::new(),
             taken_over: false,
             message: None,
+            click: None,
             frame: None,
             console: VecDeque::new(),
             requests: VecDeque::new(),
@@ -131,6 +134,7 @@ impl BrowserView {
                 title,
                 taken_over,
                 message,
+                click,
                 ..
             } => {
                 if *phase == BrowserPhase::Starting {
@@ -146,6 +150,7 @@ impl BrowserView {
                 self.url = shown_text(url.expose(), MAX_URL_CHARS);
                 self.title = shown_text(title.expose(), MAX_TITLE_CHARS);
                 self.taken_over = *taken_over;
+                self.click = *click;
                 if !taken_over {
                     self.last_escape = None;
                 }
@@ -330,6 +335,28 @@ pub fn to_page_point(
     let y = (at.1 - top - (height - page_height * scale) / 2.0) / scale;
     let inside = (0.0..page_width).contains(&x) && (0.0..page_height).contains(&y);
     inside.then_some((x as i32, y as i32))
+}
+
+/// The place of the page pixel `point` on the screen: the reverse of [`to_page_point`].
+/// `None` if the page does not show it.
+#[must_use]
+pub fn from_page_point(
+    pane: (f32, f32, f32, f32),
+    frame: (u32, u32),
+    point: (i32, i32),
+) -> Option<(f32, f32)> {
+    let (page_width, page_height) = (frame.0 as f32, frame.1 as f32);
+    // The middle of the pixel.
+    let (x, y) = (point.0 as f32 + 0.5, point.1 as f32 + 0.5);
+    if !(0.0..page_width).contains(&x) || !(0.0..page_height).contains(&y) {
+        return None;
+    }
+    let (left, top, width, height) = pane;
+    let scale = (width / page_width).min(height / page_height);
+    (scale.is_finite() && scale > 0.0).then_some((
+        left + (width - page_width * scale) / 2.0 + x * scale,
+        top + (height - page_height * scale) / 2.0 + y * scale,
+    ))
 }
 
 /// The input for a pressed key, with the names of `gpui`. `None` for keys that do not reach

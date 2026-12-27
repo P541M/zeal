@@ -5,7 +5,7 @@ use base64::Engine as _;
 use std::time::{Duration, Instant};
 use zeal_gui::actions::{InputFocus, KeyTarget};
 use zeal_gui::browser_model::{
-    BrowserView, MAX_FRAME_BYTES, complete_url, key_to_input, to_page_point,
+    BrowserView, MAX_FRAME_BYTES, complete_url, from_page_point, key_to_input, to_page_point,
 };
 use zeal_gui::right_pane::RightPaneTab;
 use zeal_gui::state::GuiState;
@@ -36,6 +36,7 @@ fn status_event(session: &str, phase: BrowserPhase, url: &str, taken_over: bool)
         title: "A page".into(),
         taken_over,
         message: None,
+        click: None,
     }
 }
 
@@ -182,6 +183,7 @@ fn texts_of_pages_are_bounded_and_not_printed() {
         title: SecretText::new("secret-title\n".repeat(100)),
         taken_over: false,
         message: Some("secret-message".repeat(100)),
+        click: None,
     });
     view.apply(&log(BrowserLogKind::Console, "secret-log"));
     view.address_type("secret-typed");
@@ -223,6 +225,42 @@ fn points_are_mapped_inside_the_letterbox() {
     assert_eq!(to_page_point(pane, (390, 844), (700.0, 211.0)), None);
     assert_eq!(to_page_point((0.0, 0.0, 0.0, 0.0), page, (0.0, 0.0)), None);
     assert_eq!(to_page_point(pane, (0, 0), (500.0, 211.0)), None);
+}
+
+#[test]
+fn a_click_of_the_agent_is_marked_where_the_page_shows_it() {
+    for (pane, page) in [
+        ((100.0, 50.0, 640.0, 640.0), (1280, 800)),
+        ((0.0, 0.0, 1000.0, 422.0), (390, 844)),
+    ] {
+        for point in [(0, 0), (195, 422), (389, 799)] {
+            let at = from_page_point(pane, page, point).expect("on the page");
+            assert_eq!(to_page_point(pane, page, at), Some(point));
+        }
+        for outside in [(-1, 0), (0, -1), (1280, 0), (0, 844)] {
+            assert_eq!(from_page_point(pane, page, outside), None, "{outside:?}");
+        }
+    }
+    assert_eq!(
+        from_page_point((0.0, 0.0, 0.0, 0.0), (10, 10), (1, 1)),
+        None
+    );
+    assert_eq!(from_page_point((0.0, 0.0, 9.0, 9.0), (0, 0), (0, 0)), None);
+
+    let mut view = BrowserView::default();
+    let mut event = status_event("s1", BrowserPhase::Ready, "http://localhost/", false);
+    if let ServerEvent::BrowserStatus { click, .. } = &mut event {
+        *click = Some((3, 4));
+    }
+    view.apply(&event);
+    assert_eq!(view.click, Some((3, 4)));
+    view.apply(&status_event(
+        "s1",
+        BrowserPhase::Loading,
+        "http://localhost/",
+        false,
+    ));
+    assert_eq!(view.click, None);
 }
 
 #[test]

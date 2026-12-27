@@ -120,6 +120,7 @@ Browser events use their own bounded channel like the terminal (capacity 32). A 
 ### 3.8 Live View and Take Control
 - `Page.startScreencast` (JPEG, quality 60, at most viewport size) runs only while a client watches. The acknowledgement of a frame waits until 80 ms after the previous one (about 12 per second). Frames above 512 KiB are dropped.
 - **Take Control:** `BrowserTakeover { take: true }` gives input to the user. Agent tools then fail with "the user has control of the browser", including calls that waited for approval. The user may open any public or local address without a prompt; the refusals of §3.2 still apply. Giving back starts with a new snapshot: references from before are invalid.
+- `BrowserStatus.click` is the page point of the agent's last click, until the page scrolls, changes or is taken over. The GUI marks it.
 - The GUI maps pointer positions to page pixels, sends typed text, and keeps one frame. The previous frame is removed from the image cache, or memory would grow with every frame.
 
 ### 3.9 Settings

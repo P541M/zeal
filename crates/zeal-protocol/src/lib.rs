@@ -1675,6 +1675,9 @@ pub enum ServerEvent {
         taken_over: bool,
         #[serde(default)]
         message: Option<String>,
+        /// Page point of the agent's last click, while the page still shows what it clicked.
+        #[serde(default)]
+        click: Option<(i32, i32)>,
     },
     /// One base64-encoded JPEG live-view frame from a watched browser page.
     BrowserFrame {

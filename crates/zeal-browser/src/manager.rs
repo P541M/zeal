@@ -159,6 +159,8 @@ pub enum PageEvent {
         title: String,
         taken_over: bool,
         message: Option<String>,
+        /// Page point of the agent's last click.
+        click: Option<(i32, i32)>,
     },
     Frame {
         session_id: String,
@@ -473,11 +475,16 @@ impl BrowserManager {
     }
 
     fn status(&self, session: &str, phase: BrowserPhase, message: Option<String>) {
-        let (url, title) = self
+        let (url, title, click) = self
             .page(session)
             .map(|page| {
-                let state = page.state();
-                (display_url(&state.url), redact_secrets(&state.title))
+                let mut state = page.state();
+                state.phase = Some(phase);
+                (
+                    display_url(&state.url),
+                    redact_secrets(&state.title),
+                    state.click,
+                )
             })
             .unwrap_or_default();
         self.emit(PageEvent::Status {
@@ -487,6 +494,7 @@ impl BrowserManager {
             title,
             taken_over: self.taken_over(session),
             message,
+            click,
         });
     }
 
@@ -531,6 +539,7 @@ impl BrowserManager {
             title: String::new(),
             taken_over: self.taken_over(session),
             message: None,
+            click: None,
         });
 
         let root = self.profile_root(key);
@@ -922,7 +931,13 @@ impl BrowserManager {
         browser.touch();
         page.update(|state| state.navigation_by_user = false);
         let reports = matches!(action, PageAction::Click { .. } | PageAction::Type { .. });
+        // A click is shown to whoever watches, until the page is another one or moves.
+        let marks = matches!(action, PageAction::Click { .. } | PageAction::Scroll { .. });
         let mut result = page.act(expected, action, browser.mobile).await?;
+        if marks {
+            let phase = page.state().phase.unwrap_or(BrowserPhase::Ready);
+            self.status(session, phase, None);
+        }
         browser.touch();
         if reports {
             page.update(|state| {
@@ -1025,7 +1040,10 @@ impl BrowserManager {
         };
         if let Some(page) = &page {
             // References from before are not valid any more.
-            page.update(|state| state.refs.clear());
+            page.update(|state| {
+                state.refs.clear();
+                state.click = None;
+            });
             if let Some(browser) = self.browser_of(page) {
                 browser.touch();
             }
@@ -1173,6 +1191,7 @@ impl BrowserManager {
             title: String::new(),
             taken_over: self.taken_over(&page.session),
             message: Some(message.to_string()),
+            click: None,
         });
     }
 
@@ -1472,6 +1491,7 @@ impl BrowserManager {
             state.pending_request = None;
             state.title.clear();
             state.refs.clear();
+            state.click = None;
             state.sealing += u32::from(crossed);
             crossed
         });

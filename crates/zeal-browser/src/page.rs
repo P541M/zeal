@@ -11,7 +11,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use tokio::sync::{mpsc, watch};
-use zeal_protocol::{BrowserInput, BrowserKey, BrowserLogEntry, BrowserMouseKind, redact_secrets};
+use zeal_protocol::{
+    BrowserInput, BrowserKey, BrowserLogEntry, BrowserMouseKind, BrowserPhase, redact_secrets,
+};
 
 const SNAPSHOT_CHARS: usize = 40_000;
 const EVAL_CHARS: usize = 20_000;
@@ -142,6 +144,10 @@ pub(crate) struct PageState {
     /// Why the last top-level request was refused.
     pub blocked: Option<String>,
     pub navigation_by_user: bool,
+    /// Where the agent clicked last on the page as it is now.
+    pub click: Option<(i32, i32)>,
+    /// The phase that was reported last.
+    pub phase: Option<BrowserPhase>,
     /// Addresses of running requests, for failures, which name none.
     pub requests: HashMap<String, String>,
 }
@@ -361,6 +367,9 @@ impl Page {
                 self.check_ref(r#ref)?;
                 self.mouse("mouseMoved", x, y, "none", 0).await?;
                 self.guard(expected).await?;
+                // Before the click, which may lead to another page.
+                let side = |at| i32::try_from(at).unwrap_or_default();
+                self.update(|state| state.click = Some((side(x), side(y))));
                 self.mouse("mousePressed", x, y, "left", 1).await?;
                 // No check: a button that was pressed is released.
                 self.mouse("mouseReleased", x, y, "left", 1).await?;
@@ -396,6 +405,7 @@ impl Page {
                     }
                 };
                 self.guard(expected).await?;
+                self.update(|state| state.click = None);
                 self.call(
                     "Input.dispatchMouseEvent",
                     json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": dy }),
