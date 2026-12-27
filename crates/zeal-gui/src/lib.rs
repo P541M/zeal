@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod anim;
+mod backdrop;
 pub mod bridge;
 pub mod icons;
 pub mod markdown;

@@ -1,0 +1,101 @@
+//! Native OS window backdrop integration for Frosted Glass vs. Solid surfaces.
+//!
+//! On Windows 11, applies official DWM system backdrop materials (`DWMSBT_TRANSIENTWINDOW`
+//! Acrylic for rich frosted glass, `DWMSBT_NONE` for solid) together with
+//! `DWMWA_USE_IMMERSIVE_DARK_MODE` and `DwmExtendFrameIntoClientArea` so translucent
+//! GPUI surfaces reveal real compositor blur behind the window.
+
+use crate::theme::{SurfaceStyle, ThemeMode, ThemeTokens};
+use gpui::Window;
+
+/// Applies the requested surface style and theme polarity to the native window.
+pub(crate) fn apply_window_backdrop(window: &mut Window, surface: SurfaceStyle, mode: ThemeMode) {
+    window.set_background_appearance(ThemeTokens::window_background(surface));
+
+    #[cfg(target_os = "windows")]
+    apply_windows_dwm_backdrop(window, surface, mode);
+
+    #[cfg(not(target_os = "windows"))]
+    let _ = mode;
+}
+
+#[cfg(target_os = "windows")]
+fn apply_windows_dwm_backdrop(window: &Window, surface: SurfaceStyle, mode: ThemeMode) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    };
+    use windows_sys::Win32::UI::Controls::MARGINS;
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = win32.hwnd.get() as HWND;
+
+    let dark_mode: u32 = match mode {
+        ThemeMode::Dark => 1,
+        ThemeMode::Light => 0,
+    };
+    // SAFETY: `hwnd` is a live native Win32 window handle obtained from GPUI,
+    // and `dark_mode` is a stack-allocated `u32` matching `DWMWA_USE_IMMERSIVE_DARK_MODE`.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&raw const dark_mode).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+
+    match surface {
+        SurfaceStyle::Frosted => {
+            // Extend DWM sheet of glass across the entire client area so Acrylic blur
+            // composites seamlessly behind translucent GPUI surfaces.
+            let margins = MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            };
+            let acrylic = DWMSBT_TRANSIENTWINDOW as u32;
+            let mica = DWMSBT_MAINWINDOW as u32;
+            // SAFETY: `hwnd` is a live native Win32 handle; `margins`, `acrylic`, and `mica`
+            // are valid stack values with exact byte sizes passed to DWM.
+            unsafe {
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &raw const margins);
+                let hr = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                    (&raw const acrylic).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                if hr != 0 {
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                        (&raw const mica).cast::<c_void>(),
+                        std::mem::size_of::<u32>() as u32,
+                    );
+                }
+            }
+        }
+        SurfaceStyle::Solid => {
+            let none = DWMSBT_NONE as u32;
+            // SAFETY: `hwnd` is a live native Win32 handle; `none` is a valid `u32`.
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                    (&raw const none).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+    }
+}

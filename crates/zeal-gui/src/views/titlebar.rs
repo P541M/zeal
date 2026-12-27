@@ -108,7 +108,6 @@ pub(crate) fn render_titlebar(
         .pt(px(chrome.top_resize_inset_px))
         .pl(px(chrome.left_padding_px))
         .pr(px(chrome.right_padding_px))
-        .bg(ThemeTokens::color(tokens.surface_chrome))
         // Left cluster aligned over the left sidebar so the breadcrumb starts
         // right at the beginning of the chat pane.
         .child(

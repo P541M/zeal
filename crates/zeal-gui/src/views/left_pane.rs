@@ -583,7 +583,6 @@ pub(crate) fn render_left_pane(
         .flex()
         .flex_col()
         .gap_2()
-        .bg(ThemeTokens::color(tokens.surface_chrome))
         // Top action list: New chat, Search, New project (borderless 30px rows)
         .child(
             div()
