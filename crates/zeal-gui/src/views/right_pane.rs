@@ -15,7 +15,7 @@ use crate::syntax::{SyntaxLang, highlight_code_line};
 use crate::terminal_model::TerminalCell;
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{
-    MONO_FONT, PaneResizeSide, TERM_PADDING_PX, ZealGuiApp, caret_bar, composer, text_tooltip,
+    PaneResizeSide, TERM_PADDING_PX, ZealGuiApp, caret_bar, composer, text_tooltip,
 };
 use gpui::{
     Animation, AnimationExt, BoxShadow, Context, CursorStyle, FontWeight, IntoElement, MouseButton,
@@ -961,6 +961,7 @@ fn render_diffs_tab(
                     let diffs = &app.state.right_pane.diffs;
                     let code_row_height = app.state.appearance.mono_row_height_px();
                     let mono_px = app.state.appearance.mono_px();
+                    let mono_family = app.state.appearance.mono_font_family();
                     let code_row = |bg: u32, color: u32, text: String| {
                         div()
                             .w_full()
@@ -968,7 +969,7 @@ fn render_diffs_tab(
                             .px_2()
                             .flex()
                             .items_center()
-                            .font_family(MONO_FONT)
+                            .font_family(mono_family)
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_size(px(mono_px))
@@ -1738,6 +1739,7 @@ fn render_files_tab(
             cx.processor(move |app, range: std::ops::Range<usize>, _window, cx| {
                 let code_row_height = app.state.appearance.mono_row_height_px();
                 let mono_px = app.state.appearance.mono_px();
+                let mono_family = app.state.appearance.mono_font_family();
                 range
                     .filter_map(|idx| rows.get(idx).cloned().map(|row| (idx, row)))
                     .map(|(idx, row)| {
@@ -1777,7 +1779,7 @@ fn render_files_tab(
                             .px_2p5()
                             .flex()
                             .items_center()
-                            .font_family(MONO_FONT)
+                            .font_family(mono_family)
                             .text_size(px(mono_px))
                             .when(is_sel, |el| {
                                 el.bg(ThemeTokens::color(tokens_copy.accent_soft))
@@ -2098,6 +2100,7 @@ fn render_terminal_tab(
     let is_exited = screen_opt.is_some_and(|s| s.is_exited());
     let exit_code = screen_opt.and_then(|s| s.exited());
 
+    let mono_family = app.state.appearance.mono_font_family();
     let mut grid_el = div()
         .id("terminal-viewport")
         .relative()
@@ -2106,7 +2109,7 @@ fn render_terminal_tab(
         .min_h_0()
         .w_full()
         .p(px(TERM_PADDING_PX))
-        .font_family(MONO_FONT)
+        .font_family(mono_family)
         .flex()
         .flex_col()
         .overflow_hidden()

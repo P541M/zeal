@@ -188,6 +188,8 @@ pub struct ZealGuiApp {
     last_applied_window_opacity: u8,
     last_applied_rem_size: f32,
     pub(crate) theme_preset_menu_open: bool,
+    pub(crate) ui_font_menu_open: bool,
+    pub(crate) mono_font_menu_open: bool,
     pub(crate) side_model_menu_open: bool,
     pub(crate) opacity_dragging: bool,
     pub(crate) opacity_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
@@ -314,6 +316,8 @@ impl ZealGuiApp {
             last_applied_window_opacity,
             last_applied_rem_size,
             theme_preset_menu_open: false,
+            ui_font_menu_open: false,
+            mono_font_menu_open: false,
             side_model_menu_open: false,
             opacity_dragging: false,
             opacity_slider_bounds: Rc::new(RefCell::new(None)),
@@ -2569,12 +2573,14 @@ impl Render for ZealGuiApp {
         let resizing_right = self.resizing_pane == Some(PaneResizeSide::Right);
 
         let text_system = window.text_system();
-        let mono = text_system.resolve_font(&font(MONO_FONT));
+        let mono_family = self.state.appearance.mono_font_family();
+        let mono = text_system.resolve_font(&font(mono_family));
         let mono_size = px(self.state.appearance.mono_px());
         if let Ok(width) = text_system.ch_advance(mono, mono_size) {
             self.code_cell_width = f32::from(width).max(1.0);
         }
 
+        let ui_font_family = self.state.appearance.ui_font_family();
         let body = if self.state.is_launchpad() {
             launchpad::render_launchpad(self, &tokens, cx).into_any_element()
         } else {
@@ -2583,6 +2589,7 @@ impl Render for ZealGuiApp {
 
         div()
             .id("zeal-root")
+            .when_some(ui_font_family, |el, family| el.font_family(family))
             .relative()
             .when(is_resizing, |el| el.cursor(CursorStyle::ResizeColumn))
             .on_key_down(cx.listener(Self::handle_key_down))

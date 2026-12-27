@@ -1,5 +1,6 @@
 //! Zeal Light/Dark and Solid/Frosted surface color tokens plus live appearance settings.
 
+use crate::fonts::{MonoFontPreset, UiFontPreset};
 use gpui::{Rgba, WindowBackgroundAppearance, rgba};
 
 /// Color polarity selected by the user (resolved).
@@ -221,6 +222,8 @@ pub struct GuiAppearance {
     pub theme_preset: ThemePreset,
     pub window_opacity: u8,
     pub accent_color: String,
+    pub ui_font: UiFontPreset,
+    pub mono_font: MonoFontPreset,
     pub ui_font_size: u16,
     pub mono_font_size: u16,
     pub density: UiDensity,
@@ -233,6 +236,8 @@ impl Default for GuiAppearance {
             theme_preset: ThemePreset::Default,
             window_opacity: 100,
             accent_color: String::new(),
+            ui_font: UiFontPreset::default(),
+            mono_font: MonoFontPreset::default(),
             ui_font_size: 14,
             mono_font_size: 13,
             density: UiDensity::Comfortable,
@@ -242,6 +247,17 @@ impl Default for GuiAppearance {
 }
 
 impl GuiAppearance {
+    /// Active GPUI UI font family, or `None` when using the OS default.
+    #[must_use]
+    pub const fn ui_font_family(&self) -> Option<&'static str> {
+        self.ui_font.font_family()
+    }
+
+    /// Active GPUI monospace font family for code, diffs, and terminals.
+    #[must_use]
+    pub const fn mono_font_family(&self) -> &'static str {
+        self.mono_font.font_family()
+    }
     /// Returns the GPUI root `rem` size in pixels corresponding to `ui_font_size`.
     /// GPUI's `text_sm` is `0.875rem`, so `16.0 * (ui_font_size / 14.0)` makes
     /// `text_sm` match `ui_font_size` exactly and scales all text proportionally.

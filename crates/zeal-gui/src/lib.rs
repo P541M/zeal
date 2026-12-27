@@ -4,6 +4,7 @@ pub mod actions;
 pub mod anim;
 mod backdrop;
 pub mod bridge;
+pub mod fonts;
 pub mod icons;
 pub mod markdown;
 pub mod models;
@@ -19,6 +20,7 @@ pub mod theme;
 pub mod views;
 
 pub use bridge::GuiBridge;
+pub use fonts::{MonoFontPreset, UiFontPreset};
 pub use theme::{
     GuiAppearance, SurfaceStyle, ThemeMode, ThemePreference, ThemePreset, ThemeTokens, UiDensity,
 };
@@ -95,6 +97,7 @@ pub fn run_gui(opts: GuiLaunchOptions) -> Result<(), GuiError> {
     Application::new()
         .with_assets(icons::LucideAssets)
         .run(move |cx: &mut App| {
+            fonts::register_bundled_fonts(cx);
             let Some(bridge) = bridge_slot.take() else {
                 return;
             };

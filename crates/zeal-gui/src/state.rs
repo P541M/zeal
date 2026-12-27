@@ -1075,6 +1075,8 @@ impl GuiState {
             theme_preset: ThemePreset::from_config_str(&cfg.theme_preset),
             window_opacity: cfg.window_opacity.clamp(35, 100),
             accent_color: cfg.accent_color.clone(),
+            ui_font: crate::fonts::UiFontPreset::from_config_str(&cfg.ui_font),
+            mono_font: crate::fonts::MonoFontPreset::from_config_str(&cfg.mono_font),
             ui_font_size: cfg.ui_font_size.clamp(8, 32),
             mono_font_size: cfg.mono_font_size.clamp(8, 32),
             density: UiDensity::from_config_str(&cfg.density),

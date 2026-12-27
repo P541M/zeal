@@ -5,6 +5,7 @@
 
 use crate::actions::{PendingConfirmation, sanitize_single_line, sanitize_untrusted_text};
 use crate::anim::{ease_out_cubic, popup_duration};
+use crate::fonts::{MonoFontPreset, UiFontPreset};
 use crate::icons::{Icon, lucide_icon, provider_brand_color, provider_logo};
 use crate::models::ProviderBrand;
 use crate::settings_model::{
@@ -501,8 +502,13 @@ pub(crate) fn render_settings_overlay(
                 .flex_row()
                 .on_click(cx.listener(|app, _ev, _w, cx| {
                     cx.stop_propagation();
-                    if app.theme_preset_menu_open {
+                    if app.theme_preset_menu_open
+                        || app.ui_font_menu_open
+                        || app.mono_font_menu_open
+                    {
                         app.theme_preset_menu_open = false;
+                        app.ui_font_menu_open = false;
+                        app.mono_font_menu_open = false;
                         cx.notify();
                     }
                 }))
@@ -1289,6 +1295,8 @@ fn render_appearance_section(
                 )
                 .on_click(cx.listener(|app, _ev, _w, cx| {
                     cx.stop_propagation();
+                    app.ui_font_menu_open = false;
+                    app.mono_font_menu_open = false;
                     app.theme_preset_menu_open = !app.theme_preset_menu_open;
                     cx.notify();
                 }))
@@ -1557,8 +1565,321 @@ fn render_appearance_section(
                 ),
         )
         .child(group_label("Typography & layout", tokens))
-        .child(
+        .child({
+            let active_ui_font = appearance.ui_font;
+            let active_mono_font = appearance.mono_font;
+            let ui_font_open = app.ui_font_menu_open;
+            let mono_font_open = app.mono_font_menu_open;
+
+            let mut ui_font_list = div()
+                .id("ui-font-list")
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(1.0));
+            for (idx, preset) in UiFontPreset::ALL.into_iter().enumerate() {
+                let selected = preset == active_ui_font;
+                let lit = format!("\"{}\"", preset.as_config_str());
+                ui_font_list = ui_font_list.child(
+                    div()
+                        .id(("ui-font-opt", idx))
+                        .cursor_pointer()
+                        .w_full()
+                        .h(px(28.0))
+                        .px_2()
+                        .rounded(px(radius::ROW))
+                        .when(selected, |el| {
+                            el.bg(ThemeTokens::color(tokens.surface_active_item))
+                        })
+                        .when(!selected, |el| {
+                            el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            cx.stop_propagation();
+                            app.state.appearance.ui_font = preset;
+                            app.ui_font_menu_open = false;
+                            app.set_config_value("appearance", "ui_font", &lit, cx);
+                        }))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .when_some(preset.font_family(), |el, fam| el.font_family(fam))
+                                .text_size(px(font_size::TRIGGER))
+                                .font_weight(if selected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(preset.display_name()),
+                        )
+                        .when(selected, |row| {
+                            row.child(lucide_icon(Icon::Check, 12.0, tokens.text_primary))
+                        }),
+                );
+            }
+
+            let ui_font_menu = div()
+                .id("ui-font-popover")
+                .occlude()
+                .absolute()
+                .top_full()
+                .left_0()
+                .mt(px(4.0))
+                .w(px(preset_w))
+                .p_1()
+                .rounded(px(radius::POPOVER))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .bg(ThemeTokens::color(tokens.popover_bg()))
+                .shadow(vec![BoxShadow {
+                    color: rgba(0x0000_0052).into(),
+                    offset: point(px(0.0), px(8.0)),
+                    blur_radius: px(20.0),
+                    spread_radius: px(0.0),
+                }])
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(ui_font_list);
+
+            let ui_font_trigger = div()
+                .relative()
+                .w(px(preset_w))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .id("ui-font-dropdown-btn")
+                        .cursor_pointer()
+                        .w_full()
+                        .h(px(30.0))
+                        .px_2p5()
+                        .rounded(px(radius::CONTROL))
+                        .bg(ThemeTokens::color(if ui_font_open {
+                            tokens.surface_active_item
+                        } else {
+                            tokens.surface_subtle
+                        }))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            cx.stop_propagation();
+                            app.theme_preset_menu_open = false;
+                            app.mono_font_menu_open = false;
+                            app.ui_font_menu_open = !app.ui_font_menu_open;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .when_some(active_ui_font.font_family(), |el, fam| {
+                                    el.font_family(fam)
+                                })
+                                .text_size(px(font_size::TRIGGER))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(active_ui_font.display_name()),
+                        )
+                        .child(lucide_icon(
+                            if ui_font_open {
+                                Icon::ChevronUp
+                            } else {
+                                Icon::ChevronDown
+                            },
+                            12.5,
+                            tokens.text_muted,
+                        )),
+                )
+                .when(ui_font_open, |wrap| {
+                    wrap.child(
+                        deferred(ui_font_menu.with_animation(
+                            "ui-font-enter",
+                            Animation::new(dur).with_easing(ease_out_cubic),
+                            |el, delta| el.opacity(delta).mt(px(delta * 4.0)),
+                        ))
+                        .with_priority(2),
+                    )
+                });
+
+            let mut mono_font_list = div()
+                .id("mono-font-list")
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(1.0));
+            for (idx, preset) in MonoFontPreset::ALL.into_iter().enumerate() {
+                let selected = preset == active_mono_font;
+                let lit = format!("\"{}\"", preset.as_config_str());
+                mono_font_list = mono_font_list.child(
+                    div()
+                        .id(("mono-font-opt", idx))
+                        .cursor_pointer()
+                        .w_full()
+                        .h(px(28.0))
+                        .px_2()
+                        .rounded(px(radius::ROW))
+                        .when(selected, |el| {
+                            el.bg(ThemeTokens::color(tokens.surface_active_item))
+                        })
+                        .when(!selected, |el| {
+                            el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            cx.stop_propagation();
+                            app.state.appearance.mono_font = preset;
+                            app.mono_font_menu_open = false;
+                            app.set_config_value("appearance", "mono_font", &lit, cx);
+                        }))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(preset.font_family())
+                                .text_size(px(font_size::TRIGGER))
+                                .font_weight(if selected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(preset.display_name()),
+                        )
+                        .when(selected, |row| {
+                            row.child(lucide_icon(Icon::Check, 12.0, tokens.text_primary))
+                        }),
+                );
+            }
+
+            let mono_font_menu = div()
+                .id("mono-font-popover")
+                .occlude()
+                .absolute()
+                .top_full()
+                .left_0()
+                .mt(px(4.0))
+                .w(px(preset_w))
+                .p_1()
+                .rounded(px(radius::POPOVER))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .bg(ThemeTokens::color(tokens.popover_bg()))
+                .shadow(vec![BoxShadow {
+                    color: rgba(0x0000_0052).into(),
+                    offset: point(px(0.0), px(8.0)),
+                    blur_radius: px(20.0),
+                    spread_radius: px(0.0),
+                }])
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(mono_font_list);
+
+            let mono_font_trigger = div()
+                .relative()
+                .w(px(preset_w))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .id("mono-font-dropdown-btn")
+                        .cursor_pointer()
+                        .w_full()
+                        .h(px(30.0))
+                        .px_2p5()
+                        .rounded(px(radius::CONTROL))
+                        .bg(ThemeTokens::color(if mono_font_open {
+                            tokens.surface_active_item
+                        } else {
+                            tokens.surface_subtle
+                        }))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            cx.stop_propagation();
+                            app.theme_preset_menu_open = false;
+                            app.ui_font_menu_open = false;
+                            app.mono_font_menu_open = !app.mono_font_menu_open;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(active_mono_font.font_family())
+                                .text_size(px(font_size::TRIGGER))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(active_mono_font.display_name()),
+                        )
+                        .child(lucide_icon(
+                            if mono_font_open {
+                                Icon::ChevronUp
+                            } else {
+                                Icon::ChevronDown
+                            },
+                            12.5,
+                            tokens.text_muted,
+                        )),
+                )
+                .when(mono_font_open, |wrap| {
+                    wrap.child(
+                        deferred(mono_font_menu.with_animation(
+                            "mono-font-enter",
+                            Animation::new(dur).with_easing(ease_out_cubic),
+                            |el, delta| el.opacity(delta).mt(px(delta * 4.0)),
+                        ))
+                        .with_priority(2),
+                    )
+                });
+
             grouped_card(tokens)
+                .child(setting_row(
+                    "Interface font",
+                    Some("Bundled sans-serif typeface for the UI."),
+                    ui_font_trigger,
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    "Code & terminal font",
+                    Some("Monospace typeface for code, diffs, and terminal."),
+                    mono_font_trigger,
+                    tokens,
+                ))
+                .child(row_divider(tokens))
                 .child(setting_row(
                     "Interface font size",
                     Some("Menus, controls, and conversations."),
@@ -1672,8 +1993,8 @@ fn render_appearance_section(
                             )),
                         ),
                     tokens,
-                )),
-        )
+                ))
+        })
         .child(group_label("Motion", tokens))
         .child(grouped_card(tokens).child(setting_row(
             "Reduced motion",
