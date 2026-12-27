@@ -28,7 +28,7 @@ fn zeal_starts_the_program_of_a_spec_and_returns_its_exit_code() {
     } else {
         &["sh", "-c", "exit 7"]
     };
-    let spec = r#"{"proxy":null,"syscall_filter":false,"container":null}"#;
+    let spec = r#"{"proxy":null,"syscall_filter":false,"no_unix_sockets":false,"container":null}"#;
     let mut args = vec!["--spec", spec, "--"];
     args.extend(program);
     assert_eq!(exit_code_of(&args), Some(7));

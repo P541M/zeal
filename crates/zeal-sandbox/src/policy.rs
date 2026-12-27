@@ -130,6 +130,11 @@ impl SandboxPolicy {
         }
     }
 
+    /// Whether the process may reach less than the whole network.
+    pub(crate) fn limits_network(&self) -> bool {
+        !self.allow_network || self.proxy.is_some()
+    }
+
     /// The proxy through which the process gets out, if it may get out at all.
     pub(crate) fn active_proxy(&self) -> Option<&ProxyEndpoint> {
         self.proxy.as_ref().filter(|_| self.allow_network)
@@ -442,6 +447,17 @@ fn path_rules(policy: &SandboxPolicy) -> Vec<PathRule<'_>> {
     rules
 }
 
+/// Ways to have another program do what the sandbox may not, such as `open https://…` and
+/// `launchctl submit`. The profile allows all other services of the system, so this list
+/// is not complete.
+const MACOS_HELPERS: [&str; 4] = [
+    "(deny lsopen)",
+    "(deny appleevent-send)",
+    "(deny job-creation)",
+    "(deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\") \
+     (global-name \"com.apple.lsd.open\"))",
+];
+
 /// Generates a macOS Seatbelt (`sandbox-exec -p`) profile scoping writes to the
 /// workspace (in `WorkspaceWrite` mode) plus temp/extra roots, denying configured
 /// secret read paths, and optionally denying network access.
@@ -531,8 +547,9 @@ pub fn build_seatbelt_profile(policy: &SandboxPolicy) -> String {
     );
 
     let proxy = policy.active_proxy();
-    if !policy.allow_network || proxy.is_some() {
+    if policy.limits_network() {
         lines.push("(deny network*)".to_string());
+        lines.extend(MACOS_HELPERS.map(str::to_string));
     }
     // The last matching rule applies, so these open the ports again.
     for port in proxy.map(ProxyEndpoint::ports).unwrap_or_default() {
@@ -600,8 +617,8 @@ pub fn build_bwrap_args(policy: &SandboxPolicy, program: &str, args: &[String]) 
         }
     }
 
-    // With a proxy, its socket is the only way out of the new network namespace.
-    if !policy.allow_network || policy.proxy.is_some() {
+    // This leaves Unix sockets with a path, which the launcher refuses.
+    if policy.limits_network() {
         out.push("--unshare-net".to_string());
     }
     if let Some(socket) = policy.active_proxy().and_then(|proxy| proxy.local.as_ref()) {
@@ -615,8 +632,8 @@ pub fn build_bwrap_args(policy: &SandboxPolicy, program: &str, args: &[String]) 
     out
 }
 
-/// Like [`build_bwrap_args`], with the launcher inside the sandbox where a proxy or the
-/// system call filter needs it.
+/// Like [`build_bwrap_args`], with the launcher inside the sandbox where a limited network or
+/// the system call filter needs it.
 #[must_use]
 pub fn build_bwrap_launch_args(
     policy: &SandboxPolicy,
@@ -626,12 +643,14 @@ pub fn build_bwrap_launch_args(
     args: &[String],
 ) -> Vec<String> {
     let proxy = policy.active_proxy().cloned();
-    if proxy.is_none() && !syscall_filter {
+    let no_unix_sockets = policy.limits_network();
+    if !no_unix_sockets && !syscall_filter {
         return build_bwrap_args(policy, program, args);
     }
     let spec = ExecSpec {
         proxy,
         syscall_filter,
+        no_unix_sockets,
         container: None,
     };
     let argv = exec_argv(launcher, &spec, program, args);
@@ -709,8 +728,7 @@ mod tests {
             (c.fs_write_isolation, c.network_block) = (true, true);
             (c.network_allowlist, c.syscall_filter) = (true, true);
         });
-        let linux_without_launcher =
-            system(|c| (c.fs_write_isolation, c.network_block) = (true, true));
+        let linux_without_launcher = system(|c| c.fs_write_isolation = true);
         let macos = system(|c| {
             (c.fs_write_isolation, c.network_block) = (true, true);
             c.network_allowlist = true;
@@ -751,7 +769,11 @@ mod tests {
             (linux, listed, None),
             (linux, filter, None),
             (linux, boxed, Some("app_container")),
-            (linux_without_launcher, offline, None),
+            (
+                linux_without_launcher,
+                offline,
+                Some("allow_network = false"),
+            ),
             (linux_without_launcher, listed, Some("network_allowlist")),
             (linux_without_launcher, filter, Some("syscall_filter")),
             (macos, listed, None),

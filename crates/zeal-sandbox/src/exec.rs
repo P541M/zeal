@@ -17,7 +17,7 @@ use tokio::process::Command;
 
 use crate::appcontainer::{ContainerSpec, PREFIX, is_profile_name};
 use crate::policy::ProxyEndpoint;
-use crate::seccomp::{BpfInstruction, filter_program, native_arch};
+use crate::seccomp::{BpfInstruction, FilterRules, filter_program, native_arch};
 
 /// The hidden subcommand of the registered launcher.
 pub const EXEC_SUBCOMMAND: &str = "sandbox-exec";
@@ -47,7 +47,10 @@ pub fn launcher() -> Option<&'static Path> {
 #[serde(deny_unknown_fields)]
 pub struct ExecSpec {
     pub proxy: Option<ProxyEndpoint>,
+    /// The deny list of the system call filter.
     pub syscall_filter: bool,
+    /// Refuses Unix sockets, which lead round a limited network on Linux.
+    pub no_unix_sockets: bool,
     pub container: Option<ContainerSpec>,
 }
 
@@ -149,11 +152,15 @@ fn check(spec: &ExecSpec) -> Result<Option<Vec<BpfInstruction>>, &'static str> {
     if !cfg!(unix) && !contained && spec.proxy.as_ref().is_some_and(|p| p.local.is_some()) {
         return Err("no relay to the proxy on this system");
     }
-    if !spec.syscall_filter {
+    let rules = FilterRules {
+        deny_list: spec.syscall_filter,
+        no_unix_sockets: spec.no_unix_sockets,
+    };
+    if !rules.deny_list && !rules.no_unix_sockets {
         return Ok(None);
     }
     native_arch()
-        .map(|arch| Some(filter_program(arch)))
+        .map(|arch| Some(filter_program(arch, rules)))
         .ok_or("no system call filter for this system")
 }
 

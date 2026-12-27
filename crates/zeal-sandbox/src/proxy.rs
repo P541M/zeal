@@ -23,6 +23,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+use crate::chunked::ChunkScanner;
 use crate::net_policy::{AddressRule, HostVerdict, NetPolicy, check_address};
 
 /// Maximum allowed size of an HTTP request head (16 KiB).
@@ -33,6 +34,8 @@ pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum concurrent client connections accepted by one proxy instance.
 pub const MAX_CONNECTIONS: usize = 256;
+/// How much of a request body is read at once.
+const BODY_BUFFER: usize = 16 * 1024;
 /// Maximum number of refused `host:port` entries retained in memory.
 pub const MAX_REFUSALS: usize = 50;
 /// Pause after a failed `accept`, for example when the process has no free handles.
@@ -962,38 +965,22 @@ async fn forward<S: AsyncRead + AsyncWrite + Unpin>(
             if upstream.write_all(&rewritten).await.is_err() {
                 return;
             }
-            match framing {
-                BodyFraming::None => relay_answer(stream, upstream).await,
-                BodyFraming::ContentLength(total) => {
-                    if !leftover.is_empty() && upstream.write_all(&leftover).await.is_err() {
-                        return;
-                    }
-                    let remaining = total.saturating_sub(leftover.len() as u64);
-                    if remaining > 0 {
-                        let mut limited = (&mut stream).take(remaining);
-                        if tokio::io::copy(&mut limited, &mut *upstream).await.is_err() {
-                            return;
-                        }
-                    }
-                    relay_answer(stream, upstream).await;
-                }
-                BodyFraming::Chunked => {
-                    if !leftover.is_empty() && upstream.write_all(&leftover).await.is_err() {
-                        return;
-                    }
-                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut *upstream).await;
-                }
-            }
+            exchange_plain(stream, upstream, leftover, framing).await;
         }
     }
 }
 
-/// Carries the answer to the client. The upstream sees an end of stream only after the client
-/// ended its side, because many servers cancel a request then. More data from the client would
-/// be a second request, which was not checked, so it ends the connection.
-async fn relay_answer<S: AsyncRead + AsyncWrite + Unpin>(
+/// Carries the body to the server and the answer to the client, side by side: a server may
+/// answer before it has read all of the body.
+///
+/// The server sees an end of stream only after the client ended its side, because many
+/// servers cancel a request then. More data from the client would be a second request, which
+/// was not checked, so it ends the connection, and so does a body with broken framing.
+async fn exchange_plain<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     upstream: Box<dyn ProxyStream>,
+    leftover: Vec<u8>,
+    framing: BodyFraming,
 ) {
     let (mut client_read, mut client_write) = tokio::io::split(stream);
     let (mut upstream_read, mut upstream_write) = tokio::io::split(upstream);
@@ -1002,14 +989,62 @@ async fn relay_answer<S: AsyncRead + AsyncWrite + Unpin>(
         let _ = client_write.shutdown().await;
     };
     let client = async {
-        let mut byte = [0u8; 1];
-        if let Ok(0) = client_read.read(&mut byte).await {
-            let _ = upstream_write.shutdown().await;
-            std::future::pending::<()>().await;
+        let mut body = BodyEnd::new(&framing);
+        let mut buffer = leftover;
+        loop {
+            let Some(part) = body.part_of(&buffer) else {
+                return;
+            };
+            if !part.is_empty() && upstream_write.write_all(part).await.is_err() {
+                // The server may still have an answer.
+                break;
+            }
+            if part.len() < buffer.len() {
+                return;
+            }
+            buffer.resize(BODY_BUFFER, 0);
+            match client_read.read(&mut buffer).await {
+                Ok(0) => {
+                    let _ = upstream_write.shutdown().await;
+                    break;
+                }
+                Ok(read) => buffer.truncate(read),
+                Err(_) => return,
+            }
         }
+        std::future::pending::<()>().await;
     };
     tokio::select! {
         () = answer => {}
         () = client => {}
+    }
+}
+
+/// Where the body of a request ends.
+enum BodyEnd {
+    After(u64),
+    Chunked(ChunkScanner),
+}
+
+impl BodyEnd {
+    fn new(framing: &BodyFraming) -> Self {
+        match framing {
+            BodyFraming::None => Self::After(0),
+            BodyFraming::ContentLength(length) => Self::After(*length),
+            BodyFraming::Chunked => Self::Chunked(ChunkScanner::new()),
+        }
+    }
+
+    /// The start of `data` that belongs to the body. `None` if the framing is broken.
+    fn part_of<'a>(&mut self, data: &'a [u8]) -> Option<&'a [u8]> {
+        let len = match self {
+            Self::After(left) => {
+                let len = data.len().min(usize::try_from(*left).unwrap_or(usize::MAX));
+                *left -= len as u64;
+                len
+            }
+            Self::Chunked(scanner) => scanner.scan(data).ok()?,
+        };
+        Some(&data[..len])
     }
 }

@@ -1,11 +1,23 @@
 //! System call filter for Linux: a classic BPF deny list against kernel attack surface and
-//! sandbox escapes. The program is built by a pure function, on every system.
+//! sandbox escapes, and a rule against Unix sockets, which lead round a network limit. The
+//! program is built by a pure function, on every system.
 
 /// Architectures for which there is a filter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilterArch {
     X86_64,
     Aarch64,
+}
+
+/// What a filter refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FilterRules {
+    /// The calls that attack the kernel or leave the sandbox.
+    pub deny_list: bool,
+    /// Sockets other than those of the internet. A network namespace does not hold back a
+    /// Unix socket with a path, and a service behind one (D-Bus, Docker, `tmux`) would open
+    /// a connection or start a program outside.
+    pub no_unix_sockets: bool,
 }
 
 /// One classic BPF instruction, laid out like `struct sock_filter`.
@@ -31,6 +43,8 @@ const RET_KILL_PROCESS: u32 = 0x8000_0000;
 const RET_EPERM: u32 = 0x0005_0000 | 1;
 /// `SECCOMP_RET_ERRNO` with `ENOSYS`.
 const RET_ENOSYS: u32 = 0x0005_0000 | 38;
+/// `SECCOMP_RET_ERRNO` with `EAFNOSUPPORT`.
+const RET_EAFNOSUPPORT: u32 = 0x0005_0000 | 97;
 
 // Offsets in `struct seccomp_data`. Both architectures are little-endian, so the low 32 bits
 // of an argument come first.
@@ -53,6 +67,18 @@ const NAMESPACE_FLAGS: u32 = 0x0000_0080
 const TIOCSTI: u32 = 0x5412;
 const TIOCLINUX: u32 = 0x541C;
 
+const AF_INET: u32 = 2;
+const AF_INET6: u32 = 10;
+/// Lists the network interfaces of the own namespace.
+const AF_NETLINK: u32 = 16;
+/// Set in the types `SOCK_DGRAM` (2) and `SOCK_RAW` (3), and not in `SOCK_STREAM` (1) and
+/// `SOCK_SEQPACKET` (5).
+const DATAGRAM_BIT: u32 = 2;
+
+/// `io_uring_setup`, `io_uring_enter` and `io_uring_register`, on both architectures. A ring
+/// makes sockets that no filter sees.
+const IO_URING: [u32; 3] = [425, 426, 427];
+
 /// Set in the number of every call of the x32 ABI.
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 /// The numbers of the entry points that only x32 has. Before Linux 5.4, x86_64 code could
@@ -66,7 +92,9 @@ struct Table {
     clone: u32,
     clone3: u32,
     ioctl: u32,
-    refused: [u32; 30],
+    socket: u32,
+    socketpair: u32,
+    refused: [u32; 27],
 }
 
 /// Numbers of the kernel table `arch/x86/entry/syscalls/syscall_64.tbl`.
@@ -75,6 +103,8 @@ const X86_64: Table = Table {
     clone: 56,
     clone3: 435,
     ioctl: 16,
+    socket: 41,
+    socketpair: 53,
     refused: [
         101, // ptrace
         310, // process_vm_readv
@@ -102,9 +132,6 @@ const X86_64: Table = Table {
         175, // init_module
         313, // finit_module
         176, // delete_module
-        425, // io_uring_setup
-        426, // io_uring_enter
-        427, // io_uring_register
         438, // pidfd_getfd, which takes descriptors as `ptrace` would
     ],
 };
@@ -115,6 +142,8 @@ const AARCH64: Table = Table {
     clone: 220,
     clone3: 435,
     ioctl: 29,
+    socket: 198,
+    socketpair: 199,
     refused: [
         117, // ptrace
         270, // process_vm_readv
@@ -142,9 +171,6 @@ const AARCH64: Table = Table {
         105, // init_module
         273, // finit_module
         106, // delete_module
-        425, // io_uring_setup
-        426, // io_uring_enter
-        427, // io_uring_register
         438, // pidfd_getfd, which takes descriptors as `ptrace` would
     ],
 };
@@ -173,9 +199,10 @@ fn ret(value: u32) -> BpfInstruction {
 
 /// The filter for `arch`. Another architecture and x32 calls kill the process. The refused
 /// calls return `EPERM`, and `clone3` returns `ENOSYS`, so that the C library uses `clone`,
-/// whose flags the filter can read.
+/// whose flags the filter can read. Refused address families return `EAFNOSUPPORT`, as on a
+/// kernel without them.
 #[must_use]
-pub fn filter_program(arch: FilterArch) -> Vec<BpfInstruction> {
+pub fn filter_program(arch: FilterArch, rules: FilterRules) -> Vec<BpfInstruction> {
     let table = match arch {
         FilterArch::X86_64 => &X86_64,
         FilterArch::Aarch64 => &AARCH64,
@@ -195,27 +222,55 @@ pub fn filter_program(arch: FilterArch) -> Vec<BpfInstruction> {
             ret(RET_KILL_PROCESS),
         ]);
     }
-    program.extend([jump(JEQ, table.clone3, 0, 1), ret(RET_ENOSYS)]);
-    for nr in table.refused {
+    for nr in IO_URING {
         program.extend([jump(JEQ, nr, 0, 1), ret(RET_EPERM)]);
     }
-    // The blocks below replace the number in the accumulator, so each of them ends.
-    program.extend([
-        jump(JEQ, table.clone, 0, 4),
-        load(ARG0),
-        jump(JSET, NAMESPACE_FLAGS, 0, 1),
-        ret(RET_EPERM),
-        ret(RET_ALLOW),
-    ]);
-    // The kernel reads the request as 32 bits, so only those are compared.
-    program.extend([
-        jump(JEQ, table.ioctl, 0, 5),
-        load(ARG1),
-        jump(JEQ, TIOCSTI, 1, 0),
-        jump(JEQ, TIOCLINUX, 0, 1),
-        ret(RET_EPERM),
-        ret(RET_ALLOW),
-    ]);
+    if rules.deny_list {
+        program.extend([jump(JEQ, table.clone3, 0, 1), ret(RET_ENOSYS)]);
+        for nr in table.refused {
+            program.extend([jump(JEQ, nr, 0, 1), ret(RET_EPERM)]);
+        }
+    }
+    // The blocks below replace the number in the accumulator, so each of them ends. The
+    // kernel reads these arguments as 32 bits, except the flags of `clone`, whose high bits
+    // mean nothing.
+    if rules.deny_list {
+        program.extend([
+            jump(JEQ, table.clone, 0, 4),
+            load(ARG0),
+            jump(JSET, NAMESPACE_FLAGS, 0, 1),
+            ret(RET_EPERM),
+            ret(RET_ALLOW),
+        ]);
+        program.extend([
+            jump(JEQ, table.ioctl, 0, 5),
+            load(ARG1),
+            jump(JEQ, TIOCSTI, 1, 0),
+            jump(JEQ, TIOCLINUX, 0, 1),
+            ret(RET_EPERM),
+            ret(RET_ALLOW),
+        ]);
+    }
+    if rules.no_unix_sockets {
+        program.extend([
+            jump(JEQ, table.socket, 0, 6),
+            load(ARG0),
+            jump(JEQ, AF_INET, 3, 0),
+            jump(JEQ, AF_INET6, 2, 0),
+            jump(JEQ, AF_NETLINK, 1, 0),
+            ret(RET_EAFNOSUPPORT),
+            ret(RET_ALLOW),
+        ]);
+        // Many programs talk to their children through a pair, which stays connected to
+        // itself. Only a datagram socket can be connected again, to a path.
+        program.extend([
+            jump(JEQ, table.socketpair, 0, 4),
+            load(ARG1),
+            jump(JSET, DATAGRAM_BIT, 0, 1),
+            ret(RET_EPERM),
+            ret(RET_ALLOW),
+        ]);
+    }
     program.push(ret(RET_ALLOW));
     program
 }

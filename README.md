@@ -39,7 +39,8 @@ Zeal installs a newer release only if its signature and hash are right, and keep
 program if replacing it fails. If turns, tasks or terminals are running, it changes nothing
 and says so; `zeal update --force` interrupts them. Open windows keep the old version until
 you close them. No request is made unless you ask. To be told about new versions, set the
-following in `config.toml`; Zeal then asks once a day and never installs by itself.
+following in `config.toml`; Zeal then asks once a day (again after an hour if that failed)
+and never installs by itself.
 
 ```toml
 [updates]
@@ -149,11 +150,17 @@ A setting that the system cannot enforce is **refused**: the process does not st
 
 | | Linux with `bwrap` | macOS | Windows, default | Windows, `app_container` |
 | :--- | :--- | :--- | :--- | :--- |
-| `allow_network = false` | Yes (network namespace) | Yes (Seatbelt) | **Refused** | Yes (no network capability) |
-| `network_allowlist` | Yes: only a socket to Zeal's proxy leads out | Yes: only Zeal's ports on `localhost` | **Refused** | Yes: only a pipe to Zeal's proxy leads out |
+| `allow_network = false` | Yes (network namespace, no Unix sockets) | Direct connections only (Seatbelt) | **Refused** | Yes (no network capability) |
+| `network_allowlist` | Yes: only a socket to Zeal's proxy leads out | Direct connections only: Zeal's ports on `localhost` | **Refused** | Yes: only a pipe to Zeal's proxy leads out |
 | Write limit | Yes | Yes | No | Yes, by file permissions |
 | `read_only` | Yes | Yes | **Refused** | **Refused** |
 | System call filter | Yes (x86_64, aarch64) | – | – | – |
+
+Both network settings apply to every program that Zeal starts in the sandbox, with these limits:
+
+- **Linux:** while the network is limited, programs cannot open Unix sockets, because a service behind one (D-Bus, Docker, `tmux`) could connect for them. Docker, `ssh-agent`, and databases that are reached through a socket file therefore do not work. This holds with `syscall_filter = false` too. On processors other than x86_64 and aarch64 a limited network is refused.
+- **macOS:** a program can still ask other programs and system services to connect for it. The common ways (`open`, Apple events, `launchctl`) are blocked, but not all of them.
+- These limits have not been tried on a real Linux or macOS system yet: the automated tests run on Windows and check only the rules that Zeal generates.
 
 Linux without `bwrap` behaves like "Windows, default". `mode = "off"` together with a list, `app_container = true`, or `syscall_filter = true` is a configuration error.
 
@@ -179,7 +186,7 @@ Sandboxed processes cannot trace other processes, mount, create namespaces, or l
 - The terminal is refused, and so is `read_only`.
 - A container has no network of its own. Without a list it still uses Zeal's proxy, which then allows every public host and no private address.
 - Apart from Windows' own files, it reads only what it was given: the workspace and other writable folders, and `app_container_read_roots` for toolchains and agent programs. A drive, your user folder, `%WINDIR%`, and Zeal's state directory are not accepted.
-- Zeal **changes the file permissions** of the granted folders and records each change. `zeal sandbox revoke` removes them again. The first preparation of a large folder can take a while.
+- Zeal **changes the file permissions** of the granted folders and records each change. `zeal sandbox revoke` removes them again, and names files and folders that were replaced in the meantime, which it does not touch. The first preparation of a large folder can take a while.
 - The container's own app data folder is deleted after each run.
 - No external agent has been tested in a container yet.
 

@@ -41,13 +41,15 @@
 
 | | Linux with `bwrap` | macOS | Windows, default | Windows, `app_container` |
 | :--- | :--- | :--- | :--- | :--- |
-| `allow_network = false` | Yes (network namespace) | Yes (Seatbelt) | **Refused** | Yes (no network capability) |
-| `network_allowlist` | Yes: only a Unix socket leads to the proxy | Yes: only `localhost:<proxy port>` and the bridge port | **Refused** | Yes: only a named pipe leads to the proxy |
+| `allow_network = false` | Yes (network namespace, no Unix sockets) | Direct connections (Seatbelt) | **Refused** | Yes (no network capability) |
+| `network_allowlist` | Yes: only a Unix socket leads to the proxy | Direct connections: only `localhost:<proxy port>` and the bridge port | **Refused** | Yes: only a named pipe leads to the proxy |
 | Write limit | Yes, as today | Yes, as today | No, as today | Yes, by file permissions |
 | `read_only` | Yes | Yes | **Refused** | **Refused**, as today |
 | System call filter | Yes (x86_64, aarch64) | – | – | – |
 
 - **Refused** means that the process does not start and the message names the setting. Linux without `bwrap` behaves like "Windows, default".
+- **Linux:** a network namespace does not hold back Unix sockets with a path, and a service behind one (D-Bus, Docker, `tmux`) would connect or start programs outside. So a limited network also needs the rule against Unix sockets of §4.4. Without the launcher or on another architecture it is refused.
+- **macOS:** the profile allows system services by default. `open`, Apple events, `launchctl` and LaunchServices are blocked while the network is limited; other services may still connect for a program. Documented as such.
 - `mode = "off"` together with a non-empty `network_allowlist` or `app_container = true` is a config error, since nothing would enforce it.
 - `allow_network = false` wins over the list. An empty list means no host limit (behaviour of today). A Windows container has no way out of its own, so with an empty list it still uses the proxy, which then allows every public host, but no private address.
 - **Not covered, and documented:** the proxy sees host names, not content. A CDN that serves several hosts can carry traffic for a host that is not listed (domain fronting). An allowed host can forward data. Name lookups are done by the proxy only for allowed names, so DNS is no side channel.
@@ -64,15 +66,15 @@
 **Address check after the lookup, for every answer:**
 | Address | Allowed when |
 | :--- | :--- |
-| Unspecified, multicast, broadcast, link-local, `169.254.169.254`, `fd00:ec2::254` | Never |
+| Unspecified, multicast, broadcast, link-local, `169.254.169.254`, `fd00:ec2::254`, local-use NAT64 (`64:ff9b:1::/48`) | Never |
 | Loopback | The pattern is `localhost` or a loopback address, or the local gate of the browser is open and the *requested name* is local |
-| Private, CGNAT, ULA | The pattern names the exact host (no wildcard) |
+| Private, CGNAT, ULA, site-local (`fec0::/10`) | The pattern names the exact host (no wildcard) |
 | Other | The host is allowed |
 
 IPv4 addresses inside IPv6 (`::ffff:`, `64:ff9b::/96`, `2002::/16`) are unpacked first. An answer that is an address of the block list is refused too, whatever name or spelling was requested. If any answer is refused, the request is refused; the connection goes to a checked address, never to a second lookup.
 
 ### 4.2 Proxy (`zeal-sandbox::proxy`)
-HTTP/1.1 forward proxy on tokio, without new dependencies: `CONNECT host:port` and absolute-form requests (`GET http://…`). Head at most 16 KiB and 10 s; hop-by-hop headers removed, `Host` replaced by the checked authority, `Connection: close`, one request per connection. Both `Content-Length` and `Transfer-Encoding` in one request → 400. Refused → `403` with the text `Zeal network policy: <host:port> is not allowed`. At most 256 connections. It listens on `127.0.0.1:0`, on a Unix socket (`0600`), or on a named pipe with entries for the user and for the capability `zeal.net`, which every container of Zeal gets. Refusals are kept (last 50, host and port only) and logged at `info`.
+HTTP/1.1 forward proxy on tokio, without new dependencies: `CONNECT host:port` and absolute-form requests (`GET http://…`). Head at most 16 KiB and 10 s; hop-by-hop headers removed, `Host` replaced by the checked authority, `Connection: close`, one request per connection. Nothing after the end of a body is forwarded, and a chunked body with irregular framing ends the connection. Both `Content-Length` and `Transfer-Encoding` in one request → 400. Refused → `403` with the text `Zeal network policy: <host:port> is not allowed`. At most 256 connections. It listens on `127.0.0.1:0`, on a Unix socket (`0600`), or on a named pipe with entries for the user and for the capability `zeal.net`, which every container of Zeal gets. Refusals are kept (last 50, host and port only) and logged at `info`.
 
 One proxy per daemon serves all sandboxes, since the list is global. It starts at the first sandboxed process with a non-empty list or in a Windows container; a changed list applies at once to new connections. If it cannot start, network access counts as `false` (blocked or refused), never as open. The browsers of 5A have their own proxies.
 
@@ -80,13 +82,15 @@ One proxy per daemon serves all sandboxes, since the list is global. It starts a
 Hidden subcommand, handled in `main` before config and logging. The CLI registers its executable once (`zeal_sandbox::register_launcher(path)`). **Without a registered launcher the capabilities that need it are false**, so tests and other hosts of the library fail closed.
 
 - **Linux:** `bwrap … --unshare-net --bind <socket> <socket> -- zeal sandbox-exec --spec <json> -- <program> <args…>`. The launcher listens inside the namespace on `127.0.0.1:<proxy port>` and on each pass-through port, relays both to the socket, sets the proxy variables, applies the filter in the child, starts the program with inherited stdio and exits with its code. A pass-through connection is sent as `CONNECT 127.0.0.1:<port>`.
-- **macOS:** no launcher. The Seatbelt profile keeps `(deny network*)` and adds `(allow network-outbound (remote ip "localhost:<port>"))` for the proxy and pass-through ports only. The program starts through `/usr/bin/env` with the proxy variables. Development servers on other loopback ports are not reachable; documented.
+- **macOS:** no launcher. The Seatbelt profile keeps `(deny network*)` and adds rules against helpers (`lsopen`, `appleevent-send`, `job-creation`, the LaunchServices names) and `(allow network-outbound (remote ip "localhost:<port>"))` for the proxy and pass-through ports only. The program starts through `/usr/bin/env` with the proxy variables. Development servers on other loopback ports are not reachable; documented.
 - **Windows:** the outer launcher creates the container process, which is the launcher again (`--inner`). That one relays from loopback inside the container to the pipe and starts the program. Children inherit the container and the Job Object.
 
 **Pass-through** is only the bridge port of Zeal: an agent has access to the bridge anyway, protected by its token. The proxy allows it through `internal_allow`. Variables: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and lower-case forms; `NO_PROXY=localhost,127.0.0.1,::1`.
 
 ### 4.4 System call filter
 Classic BPF. A wrong architecture and x32 calls are killed. `EPERM` for: `ptrace`, `process_vm_readv`, `process_vm_writev`, `mount`, `umount2`, `pivot_root`, `move_mount`, `open_tree`, `fsopen`, `fsconfig`, `fsmount`, `mount_setattr`, `chroot`, `setns`, `unshare`, `clone` with `CLONE_NEW*` flags, `keyctl`, `add_key`, `request_key`, `bpf`, `perf_event_open`, `userfaultfd`, `kexec_load`, `kexec_file_load`, `init_module`, `finit_module`, `delete_module`, `io_uring_setup`, `io_uring_enter`, `io_uring_register`, `ioctl` with `TIOCSTI` or `TIOCLINUX`. `clone3` returns `ENOSYS`, so that libc uses `clone`, whose flags can be checked.
+
+**Unix sockets:** while the network is limited, `socket` allows only `AF_INET`, `AF_INET6` and `AF_NETLINK` and returns `EAFNOSUPPORT` otherwise. `socketpair` returns `EPERM` for datagram sockets, which could be connected again to a path. `io_uring` is refused, since it makes sockets without these calls. This rule belongs to the network limit and stays with `syscall_filter = false`. The launcher itself has no filter, so it can reach the proxy.
 
 `[sandbox] syscall_filter`: absent = on where possible; `true` = refused where impossible; `false` = off (for debuggers, or browsers with their own sandbox as part of tests). It applies in `read_only` and `workspace_write`.
 
@@ -95,7 +99,7 @@ Classic BPF. A wrong architecture and x32 calls are killed. `EPERM` for: `ptrace
 - **Identity:** one profile per run, `zeal.<16 hex>`, deleted when the run ends; leftovers from crashes are deleted at daemon start by prefix. **No capabilities** for network are given, only the custom ones named here.
 - **File access:** one custom capability SID per path and right, `zeal.fs.<rw|ro>.<first 32 hex of SHA-256 of the path>`. The path gets one inherited entry for it (`rw`: modify, `ro`: read and execute), and the container gets the capability. Entries stay, so large folders are changed only once. `rw`: workspace, temp directory, `extra_writable_roots`, `always_writable_roots`. `ro`: `app_container_read_roots` and `zeal.exe` itself.
 - Refused: a root that is a drive, the user folder or a parent of it, `%WINDIR%`, the state directory; a root that contains a denied path. Links are resolved first.
-- Every change is recorded first in `<state_dir>/sandbox/acl_grants.json`. `zeal sandbox revoke` removes exactly these entries.
+- Every change is recorded first in `<state_dir>/sandbox/acl_grants.json`. `zeal sandbox revoke` removes exactly these entries. A path that names another file or folder by then is not touched, reported once and dropped from the record. Entries of paths that are gone are dropped at the next change.
 - If the program or a tool is outside the granted roots, the error names `app_container_read_roots`.
 - `SandboxCapabilities.fs_write_isolation` **stays `false` on Windows**, because it also decides about `read_only` agents and reviewers.
 - Terminals (ConPTY) use the same launcher. See open risks.

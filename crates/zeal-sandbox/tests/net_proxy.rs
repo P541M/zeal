@@ -772,6 +772,115 @@ async fn the_server_does_not_see_an_end_of_stream_before_it_answers() {
     assert_eq!(response, "HTTP/1.1 200 OK\r\n\r\ndone");
 }
 
+/// The body of a chunked request, with an extension and a trailer.
+const CHUNKED_BODY: &str = "5;note=x\r\nhello\r\n0A\r\n0123456789\r\n0\r\nX-Sum: 1\r\n\r\n";
+
+/// Sends the `parts` one after the other, and returns what the server got and what the client
+/// got. The server answers once `answer_after` has arrived.
+async fn chunked_exchange(parts: &[&str], answer_after: &'static str) -> (String, String) {
+    let received = Arc::new(Mutex::new(String::new()));
+    let seen = Arc::clone(&received);
+    let answers = HashMap::from([(
+        "example.com".to_string(),
+        vec![vec!["93.184.216.34".parse().unwrap()]],
+    )]);
+    let dialer = FakeDialer::new(answers, move |_addr| {
+        let (client_side, mut server_side) = tokio::io::duplex(1024);
+        let seen = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let mut answered = false;
+            while let Ok(n @ 1..) = server_side.read(&mut buf).await {
+                let all = {
+                    let mut all = seen.lock().unwrap();
+                    all.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+                    all.clone()
+                };
+                if !answered && all.contains(answer_after) {
+                    answered = true;
+                    let _ = server_side
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                }
+            }
+        });
+        Ok(Box::new(client_side))
+    });
+    let proxy = NetProxy::start_with(allow_policy(&["example.com"]), dialer).unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
+    stream.set_nodelay(true).unwrap();
+    stream
+        .write_all(
+            b"POST http://example.com/first HTTP/1.1\r\nHost: example.com\r\n\
+              Transfer-Encoding: chunked\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut answer = Vec::new();
+    for part in parts {
+        // The proxy may have ended the connection already.
+        let _ = stream.write_all(part.as_bytes()).await;
+        if answer.is_empty() && received.lock().unwrap().contains(answer_after) {
+            let mut buf = [0u8; 64];
+            let n = timeout(TEST_TIMEOUT, stream.read(&mut buf)).await.unwrap();
+            answer.extend_from_slice(&buf[..n.unwrap_or(0)]);
+        }
+    }
+    let _ = stream.shutdown().await;
+    let _ = timeout(TEST_TIMEOUT, stream.read_to_end(&mut answer))
+        .await
+        .expect("the connection ends");
+    drop(proxy);
+    let received = received.lock().unwrap().clone();
+    (received, String::from_utf8_lossy(&answer).into_owned())
+}
+
+#[tokio::test]
+async fn a_chunked_body_arrives_and_is_answered() {
+    let bytes: Vec<String> = CHUNKED_BODY.chars().map(String::from).collect();
+    let bytes: Vec<&str> = bytes.iter().map(String::as_str).collect();
+    for parts in [&[CHUNKED_BODY][..], &bytes] {
+        let (received, answer) = chunked_exchange(parts, "X-Sum: 1\r\n\r\n").await;
+        assert!(received.ends_with(CHUNKED_BODY), "{received:?}");
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
+    }
+}
+
+/// The second request was not checked, and could name any host.
+#[tokio::test]
+async fn nothing_is_forwarded_after_a_chunked_body() {
+    let second = "GET http://example.com/second HTTP/1.1\r\nHost: other.test\r\n\r\n";
+    let joined = format!("{CHUNKED_BODY}{second}");
+    for parts in [&[joined.as_str()][..], &[CHUNKED_BODY, second]] {
+        let (received, _) = chunked_exchange(parts, "X-Sum: 1\r\n\r\n").await;
+        assert!(received.contains("/first"), "{received:?}");
+        assert!(!received.contains("/second"), "{received:?}");
+    }
+}
+
+/// The server could read such a body in another way than the proxy, and find a second request.
+#[tokio::test]
+async fn a_chunked_body_with_odd_framing_ends_the_connection() {
+    for start in [
+        "5\nhello\r\n",
+        "+5\r\nhello\r\n",
+        " 5\r\nhello\r\n",
+        "0x5\r\nhello\r\n",
+        "\r\n5\r\nhello\r\n",
+        "5\r\nhelloo\r\n",
+        "5\r\nhello\n",
+        "5;a\nb\r\nhello\r\n",
+        "11112222333344445\r\nhello\r\n",
+        "0\r\nX: 1\n\r\n",
+    ] {
+        let parts = [start, "0\r\n\r\nGET /second HTTP/1.1\r\n\r\n"];
+        let (received, _) = chunked_exchange(&parts, "no answer").await;
+        assert!(!received.contains("/second"), "{start:?}: {received:?}");
+    }
+}
+
 #[tokio::test]
 async fn odd_targets_and_encodings_get_400() {
     let proxy = NetProxy::start_with(allow_policy(&["example.com"]), echo_dialer()).unwrap();

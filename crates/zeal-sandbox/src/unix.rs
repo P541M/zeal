@@ -8,34 +8,32 @@ use zeal_protocol::SandboxMode;
 
 #[must_use]
 pub fn capabilities() -> SandboxCapabilities {
-    // Whether the wrapper is there, which isolates writes and cuts the network; whether it
-    // can leave a way to the proxy open; and whether the filter can be put on a process.
+    // Whether the wrapper is there, which isolates writes; whether the network can be
+    // limited; and whether the filter can be put on a process.
     #[cfg(target_os = "macos")]
-    let (wrapper, allowlist, filter) = {
+    let (wrapper, network, filter) = {
         let wrapper = std::path::Path::new("/usr/bin/sandbox-exec").is_file();
         (wrapper, wrapper, false)
     };
-    // On Linux, the launcher relays to the proxy and sets the filter.
+    // On Linux, the launcher sets the filter and relays to the proxy. `bwrap` alone does not
+    // limit the network: Unix sockets with a path lead out of its network namespace.
     #[cfg(target_os = "linux")]
-    let (wrapper, allowlist, filter) = {
+    let (wrapper, network, filter) = {
         let wrapper = find_in_path("bwrap").is_some();
-        let launched = wrapper && crate::exec::launcher().is_some();
-        (
-            wrapper,
-            launched,
-            launched && crate::seccomp::native_arch().is_some(),
-        )
+        let filter =
+            wrapper && crate::exec::launcher().is_some() && crate::seccomp::native_arch().is_some();
+        (wrapper, filter, filter)
     };
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let (wrapper, allowlist, filter) = (false, false, false);
+    let (wrapper, network, filter) = (false, false, false);
 
     SandboxCapabilities {
         process_tree_kill: true,
         resource_quotas: false,
         restricted_token: false,
         fs_write_isolation: wrapper,
-        network_block: wrapper,
-        network_allowlist: allowlist,
+        network_block: network,
+        network_allowlist: network,
         syscall_filter: filter,
         app_container: false,
     }
@@ -52,7 +50,8 @@ fn find_in_path(name: &str) -> Option<std::path::PathBuf> {
 
 /// Wraps `(program, args)` with `sandbox-exec` (macOS) or `bwrap` (Linux) when
 /// `policy.mode != SandboxMode::Off` and the platform wrapper binary is installed. On Linux,
-/// the launcher is inside the wrapper when a proxy or the system call filter is active.
+/// the launcher is inside the wrapper when the network is limited or the system call filter
+/// is active. [`capabilities`] tells whether that is possible, and callers check it first.
 #[must_use]
 pub fn wrap_command_argv(
     policy: &SandboxPolicy,
@@ -98,8 +97,7 @@ pub fn wrap_command_argv(
                         &resolved, &launcher, filter, program, args,
                     )
                 }
-                // The network is cut all the same, so a proxy that nothing relays to leaves
-                // no way out.
+                // A policy that limits the network was refused before.
                 None => crate::policy::build_bwrap_args(&resolved, program, args),
             };
             if !denied_files.is_empty()

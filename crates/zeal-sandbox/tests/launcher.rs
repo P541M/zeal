@@ -187,7 +187,8 @@ fn program(args: &[OsString]) -> i32 {
     }
 }
 
-/// Runs inside the sandbox: `net <host port without a way in> <pass-through port>`.
+/// Runs inside the sandbox:
+/// `net <host port without a way in> <pass-through port> <socket of a service>`.
 #[cfg(target_os = "linux")]
 fn net_program(args: &[OsString]) -> i32 {
     use std::net::TcpStream;
@@ -219,6 +220,9 @@ fn net_program(args: &[OsString]) -> i32 {
     assert!(status.contains("Seccomp:\t2"), "no filter: {status}");
 
     assert!(connect(port(0)).is_err(), "a direct connection went out");
+    let service = std::os::unix::net::UnixStream::connect(&args[2]);
+    let error = service.expect_err("a socket of the host was reached");
+    assert_eq!(error.raw_os_error(), Some(libc::EAFNOSUPPORT), "{error}");
     let outside = SocketAddr::from(([93, 184, 216, 34], 443));
     assert!(TcpStream::connect_timeout(&outside, WAIT).is_err());
 
@@ -482,10 +486,14 @@ fn default_policies_give_the_same_arguments_as_before() {
 (allow file-read-metadata (literal "/data"))
 (allow file-write* (subpath "/data/tmp/one"))
 (deny file-write-unlink (literal "/data/tmp/one"))
-(deny network*)"#
+(deny network*)
+(deny lsopen)
+(deny appleevent-send)
+(deny job-creation)
+(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.lsd.open"))"#
     );
 
-    // Without a proxy and without the filter there is no launcher.
+    // With the whole network and without the filter there is no launcher.
     let launcher = Path::new("/opt/zeal/zeal");
     assert_eq!(
         build_bwrap_launch_args(&write, launcher, false, "/bin/sh", &args),
@@ -531,6 +539,7 @@ fn bwrap_with_a_proxy_unshares_the_network_and_binds_only_the_socket() {
         ExecSpec {
             proxy: policy.proxy.clone(),
             syscall_filter: true,
+            no_unix_sockets: true,
             container: None,
         }
     );
@@ -552,6 +561,7 @@ fn bwrap_with_a_proxy_unshares_the_network_and_binds_only_the_socket() {
     let filtered = build_bwrap_launch_args(&base, outside, true, "/bin/sh", &args);
     assert!(has(&filtered, &["--unshare-net"]).is_none());
     assert_eq!(launched(&filtered).1.proxy, None);
+    assert!(!launched(&filtered).1.no_unix_sockets);
 
     // `allow_network = false` wins over the list: no way out at all.
     policy.allow_network = false;
@@ -559,6 +569,15 @@ fn bwrap_with_a_proxy_unshares_the_network_and_binds_only_the_socket() {
     assert!(has(&closed, &["--unshare-net"]).is_some());
     assert!(!closed[..closed.iter().position(|a| a == "--").expect("--")].contains(&socket.into()));
     assert_eq!(launched(&closed).1.proxy, None);
+
+    // Without the deny list, Unix sockets stay refused: they lead out of the namespace.
+    policy.proxy = None;
+    for filter in [true, false] {
+        let argv = build_bwrap_launch_args(&policy, outside, filter, "/bin/sh", &args);
+        assert!(has(&argv, &["--unshare-net"]).is_some());
+        let spec = launched(&argv).1;
+        assert_eq!((spec.syscall_filter, spec.no_unix_sockets), (filter, true));
+    }
 }
 
 fn seatbelt_with_a_proxy_opens_two_loopback_ports_only() {
@@ -566,11 +585,16 @@ fn seatbelt_with_a_proxy_opens_two_loopback_ports_only() {
     let mut policy = base.clone();
     policy.proxy = Some(endpoint(4100, None, &[4200]));
 
+    // `open` and `launchctl` would have another program make the connection.
+    let helpers = "(deny lsopen)\n(deny appleevent-send)\n(deny job-creation)\n\
+                   (deny mach-lookup \
+                   (global-name \"com.apple.coreservices.launchservicesd\") \
+                   (global-name \"com.apple.lsd.open\"))";
     let profile = build_seatbelt_profile(&policy);
     assert_eq!(
         profile,
         format!(
-            "{}\n(deny network*)\n\
+            "{}\n(deny network*)\n{helpers}\n\
              (allow network-outbound (remote ip \"localhost:4100\"))\n\
              (allow network-outbound (remote ip \"localhost:4200\"))",
             build_seatbelt_profile(&base)
@@ -596,7 +620,7 @@ fn seatbelt_with_a_proxy_opens_two_loopback_ports_only() {
 
     policy.allow_network = false;
     let closed = build_seatbelt_profile(&policy);
-    assert!(closed.ends_with("(deny network*)"));
+    assert!(closed.ends_with(&format!("(deny network*)\n{helpers}")));
     assert!(!closed.contains("network-outbound"));
     assert_eq!(
         build_seatbelt_args(&policy, "/bin/sh", &[]),
@@ -608,6 +632,7 @@ fn the_launcher_sets_proxy_variables_and_returns_the_exit_code() {
     let spec = ExecSpec {
         proxy: Some(endpoint(4567, None, &[])),
         syscall_filter: false,
+        no_unix_sockets: false,
         container: None,
     };
     let own = own_path();
@@ -652,7 +677,7 @@ fn a_bad_spec_exits_2_and_starts_nothing() {
         args.extend(program_args(&["touch", &marker]));
         args
     };
-    let good = r#"{"proxy":null,"syscall_filter":false,"container":null}"#;
+    let good = r#"{"proxy":null,"syscall_filter":false,"no_unix_sockets":false,"container":null}"#;
 
     let mut no_separator = program(good);
     no_separator.remove(2);
@@ -665,18 +690,25 @@ fn a_bad_spec_exits_2_and_starts_nothing() {
         program(good)[..3].to_vec(),
         program("not json"),
         program("{}"),
-        program(r#"{"proxy":null,"syscall_filter":false,"container":null,"extra":1}"#),
+        program(
+            r#"{"proxy":null,"syscall_filter":false,"no_unix_sockets":false,"container":null,"extra":1}"#,
+        ),
         // Containers are not there yet.
-        program(r#"{"proxy":null,"syscall_filter":false,"container":{}}"#),
+        program(r#"{"proxy":null,"syscall_filter":false,"no_unix_sockets":false,"container":{}}"#),
     ];
     if !cfg!(target_os = "linux") {
-        bad.push(program(
-            r#"{"proxy":null,"syscall_filter":true,"container":null}"#,
-        ));
+        for limits in [
+            r#""syscall_filter":true,"no_unix_sockets":false"#,
+            r#""syscall_filter":false,"no_unix_sockets":true"#,
+        ] {
+            bad.push(program(&format!(
+                r#"{{"proxy":null,{limits},"container":null}}"#
+            )));
+        }
     }
     if !cfg!(unix) {
         bad.push(program(
-            r#"{"proxy":{"port":4567,"local":"x","passthrough":[]},"syscall_filter":false,"container":null}"#,
+            r#"{"proxy":{"port":4567,"local":"x","passthrough":[]},"syscall_filter":false,"no_unix_sockets":false,"container":null}"#,
         ));
     }
     for args in bad {
@@ -781,11 +813,11 @@ fn the_proxy_accepts_the_tunnel_of_the_relay() {
 
 #[cfg(target_os = "linux")]
 fn a_direct_connection_fails_and_the_proxy_works() {
+    register_launcher(own_path());
     if !SandboxRunner::capabilities().network_block {
         eprintln!("skipped: bwrap is not installed");
         return;
     }
-    register_launcher(own_path());
     let dir = TempDir::new().expect("tempdir");
     let workspace = dir.path().join("ws");
     let state = dir.path().join("state");
@@ -812,6 +844,9 @@ fn a_direct_connection_fails_and_the_proxy_works() {
             workspace.clone(),
             dir.path().join("tmp"),
         );
+        // Stands for a service of the user, such as D-Bus or Docker.
+        let service = workspace.join("service.sock");
+        let _service = std::os::unix::net::UnixListener::bind(&service).expect("service");
         // The socket stays reachable inside a denied folder.
         policy.denied_read_paths = vec![state.clone()];
         policy.proxy = Some(ProxyEndpoint {
@@ -826,6 +861,7 @@ fn a_direct_connection_fails_and_the_proxy_works() {
                 "net",
                 &direct.to_string(),
                 &bridge_port.to_string(),
+                &service.to_string_lossy(),
             ]))
             .current_dir(&workspace);
         let mut child = SandboxRunner::spawn(&mut command, &policy).expect("spawn");

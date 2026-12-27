@@ -285,6 +285,9 @@ struct Pinned {
     index: u64,
 }
 
+/// What [`Pinned::open`] fails with if the path leads through a link.
+const LINKED: io::ErrorKind = io::ErrorKind::InvalidData;
+
 impl Pinned {
     /// Opens `path`, which must have no link in it.
     fn open(path: &Path) -> io::Result<Self> {
@@ -312,7 +315,7 @@ impl Pinned {
         }
         let real = PathBuf::from(OsString::from_wide(&buffer[..len]));
         if link || normalized(&real) != normalized(path) {
-            return Err(io::Error::other("the path leads through a link"));
+            return Err(io::Error::new(LINKED, "the path leads through a link"));
         }
         Ok(Self {
             _handle: handle,
@@ -552,6 +555,8 @@ impl GrantLedger {
 
         // The record comes first: a stop between the two leaves an entry too many in it.
         let mut record = self.load()?;
+        // Such as the folders of sessions that ended.
+        record.entries.retain(|entry| !is_gone(&entry.path));
         let entry = Entry {
             path: path.to_path_buf(),
             right,
@@ -582,7 +587,8 @@ impl GrantLedger {
     }
 
     /// Removes the permissions of the record, and nothing else. What could not be removed
-    /// stays in it.
+    /// stays in it, except entries of files and folders that were replaced: those are only
+    /// reported, because no later try can succeed.
     pub fn revoke_all(&mut self) -> Vec<(PathBuf, Result<(), String>)> {
         let failed = |err: io::Error| vec![(self.file.clone(), Err(err.to_string()))];
         let _locked = match self.lock.lock() {
@@ -599,11 +605,19 @@ impl GrantLedger {
         let mut results = Vec::new();
         let mut kept = Record::default();
         for entry in record.entries {
-            let result = remove(&entry).map_err(|err| err.to_string());
-            results.push((entry.path.clone(), result.clone()));
-            if result.is_err() {
-                kept.entries.push(entry);
-            }
+            let path = entry.path.clone();
+            let result = match remove(&entry) {
+                Ok(Removal::Done) => Ok(()),
+                Ok(Removal::Replaced(what)) => Err(format!(
+                    "not touched: {what}. If the one that had the permission was moved, it \
+                     still has it"
+                )),
+                Err(err) => {
+                    kept.entries.push(entry);
+                    Err(format!("not removed, run this again later: {err}"))
+                }
+            };
+            results.push((path, result));
         }
         if let Err(err) = self.save(&kept) {
             results.extend(failed(err));
@@ -612,28 +626,42 @@ impl GrantLedger {
     }
 }
 
+/// Whether there is nothing at `path`, on a drive that is there.
+fn is_gone(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+        && path.ancestors().last().is_some_and(Path::is_dir)
+}
+
+enum Removal {
+    Done,
+    /// The path names something else now. Says what.
+    Replaced(String),
+}
+
 /// Takes the entry of the record off its file or folder, if that is still the same one.
-fn remove(entry: &Entry) -> io::Result<()> {
+fn remove(entry: &Entry) -> io::Result<Removal> {
+    if is_gone(&entry.path) {
+        return Ok(Removal::Done);
+    }
     let pinned = match Pinned::open(&entry.path) {
         Ok(pinned) => pinned,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(io::Error::other(format!("not touched: {err}"))),
+        Err(err) if err.kind() == LINKED => return Ok(Removal::Replaced(err.to_string())),
+        Err(err) => return Err(err),
     };
     if (pinned.volume, pinned.index) != (entry.volume, entry.index) {
-        return Err(io::Error::other(
-            "not touched: it is a different file or folder now",
-        ));
+        let what = "it is a different file or folder now";
+        return Ok(Removal::Replaced(what.to_string()));
     }
     let name = wide(&entry.path);
     let dacl = Dacl::read(&name)?;
     if dacl.acl.is_null() {
-        return Ok(());
+        return Ok(Removal::Done);
     }
     let capability = Capability::derive(&capability_name(&entry.path, entry.right))?;
     let inherit = if pinned.directory { INHERIT } else { 0 };
     let positions = dacl.entries_of(capability.sid(), mask(entry.right), inherit)?;
     if positions.is_empty() {
-        return Ok(());
+        return Ok(Removal::Done);
     }
     // A copy of the list, to take the entries out of.
     let size = dacl.size()?;
@@ -650,7 +678,8 @@ fn remove(entry: &Entry) -> io::Result<()> {
             return Err(last_error("DeleteAce"));
         }
     }
-    dacl.write(&name, acl)
+    dacl.write(&name, acl)?;
+    Ok(Removal::Done)
 }
 
 // ---------------------------------------------------------------------------
@@ -1213,6 +1242,7 @@ pub(crate) fn launch_argv(
     let spec = ExecSpec {
         proxy,
         syscall_filter: false,
+        no_unix_sockets: false,
         container: Some(ContainerSpec {
             name: profile.name().to_string(),
             capabilities,

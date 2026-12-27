@@ -178,6 +178,9 @@ fn addresses() {
         ("fd00:ec2::254", false, false, false, false),
         ("::7f00:1", false, false, false, false),
         ("::a00:1", false, false, false, false),
+        // Addresses that a local NAT64 translates, to where it alone knows
+        ("64:ff9b:1::7f00:1", false, false, false, false),
+        ("64:ff9b:1:a00:0:100::", false, false, false, false),
         // Loopback (direct and IPv4-in-IPv6 unpacked)
         ("127.0.0.1", false, true, false, true),
         ("127.255.0.1", false, true, false, true),
@@ -192,6 +195,8 @@ fn addresses() {
         ("100.64.0.1", false, false, true, true),
         ("fc00::1", false, false, true, true),
         ("fd12:3456::1", false, false, true, true),
+        ("fec0::1", false, false, true, true),
+        ("feff::1", false, false, true, true),
         ("::ffff:10.0.0.1", false, false, true, true),
         ("::ffff:169.254.169.254", false, false, false, false),
         // Public

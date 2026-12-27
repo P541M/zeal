@@ -510,7 +510,7 @@ fn unpack_ipv4(ip: IpAddr) -> IpAddr {
 /// Checks whether a single resolved IP address is permitted under `rule`.
 ///
 /// Embedded IPv4 addresses (`::ffff:`, `64:ff9b::/96`, `2002::/16`) are unpacked
-/// before classification. Unspecified, multicast, broadcast, link-local, and
+/// before classification. Unspecified, local-use NAT64 (`64:ff9b:1::/48`), multicast, broadcast, link-local, and
 /// cloud metadata addresses (`169.254.169.254`, `fd00:ec2::254`) are never allowed.
 #[must_use]
 pub fn check_address(ip: IpAddr, rule: AddressRule) -> bool {
@@ -561,8 +561,13 @@ fn check_ipv6(v6: Ipv6Addr, rule: AddressRule) -> bool {
     if seg[..6] == [0; 6] {
         return false;
     }
-    // Unique local address (fc00::/7)
-    if (seg[0] & 0xfe00) == 0xfc00 {
+    // Local-use NAT64 (64:ff9b:1::/48). Only the local network knows which part of the
+    // address holds the IPv4 address.
+    if seg[..3] == [0x64, 0xff9b, 1] {
+        return false;
+    }
+    // Unique local address (fc00::/7) and its predecessor, site-local (fec0::/10)
+    if (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfec0 {
         return rule.private;
     }
     true

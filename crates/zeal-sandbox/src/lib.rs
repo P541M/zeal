@@ -5,6 +5,7 @@
 //! process-tree kill-on-drop, and platform resource quotas.
 
 mod appcontainer;
+mod chunked;
 mod exec;
 pub mod net_policy;
 mod policy;
@@ -39,7 +40,7 @@ pub use proxy::{
 pub use relay::{relay, serve_relay};
 #[cfg(target_os = "linux")]
 pub use seccomp::apply_to_current_thread;
-pub use seccomp::{BpfInstruction, FilterArch, filter_program, native_arch};
+pub use seccomp::{BpfInstruction, FilterArch, FilterRules, filter_program, native_arch};
 #[cfg(windows)]
 pub use windows::{JobObjectGuard, attach_pid_to_sandbox_job, create_restricted_token};
 

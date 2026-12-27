@@ -55,6 +55,10 @@ pub const TESTS: &[(&str, fn())] = &[
     ),
     ("a_link_is_not_granted", a_link_is_not_granted),
     (
+        "entries_of_folders_that_are_gone_are_dropped",
+        entries_of_folders_that_are_gone_are_dropped,
+    ),
+    (
         "a_container_policy_without_support_is_refused",
         a_container_policy_without_support_is_refused,
     ),
@@ -704,12 +708,38 @@ fn a_folder_that_was_replaced_is_not_touched() {
         "{revoked:?}"
     );
     assert_eq!([sddl(&replaced), sddl(&elsewhere)], before);
-    assert_eq!(ledger_entries(&state), 2);
+
+    // Said once. Nothing can ever be done about them, so the next run has no failure.
+    assert_eq!(ledger_entries(&state), 0);
+    assert!(ledger.revoke_all().is_empty());
+}
+
+fn entries_of_folders_that_are_gone_are_dropped() {
+    let setup = Setup::new();
+    let state = setup.path("state");
+    let mut ledger = GrantLedger::open(&state).expect("ledger");
+    let session = setup.path("session");
+    std::fs::create_dir(&session).expect("dir");
+    let session = std::fs::canonicalize(&session).expect("canonical");
+    ledger
+        .grant(&session, GrantRight::ReadWrite)
+        .expect("grant");
+    assert_eq!(ledger_entries(&state), 1);
+
+    // The next grant takes out the folder of a session that ended.
+    std::fs::remove_dir(&session).expect("remove");
+    ledger
+        .grant(&setup.workspace, GrantRight::ReadWrite)
+        .expect("grant");
+    assert_eq!(ledger_entries(&state), 1);
 
     // A folder that is gone has nothing left to remove.
-    std::fs::remove_dir(&replaced).expect("remove");
-    std::fs::remove_dir(&linked).expect("remove");
-    assert!(ledger.revoke_all().iter().all(|(_, result)| result.is_ok()));
+    std::fs::remove_dir(&setup.workspace).expect("remove");
+    let revoked = ledger.revoke_all();
+    assert!(
+        matches!(revoked.as_slice(), [(path, Ok(()))] if *path == setup.workspace),
+        "{revoked:?}"
+    );
     assert_eq!(ledger_entries(&state), 0);
 }
 
@@ -783,7 +813,7 @@ fn the_launcher_refuses_what_is_not_a_container_of_zeal() {
         ("zeal.0123456789abcdef", "internetClient"),
     ] {
         let spec = format!(
-            r#"{{"proxy":null,"syscall_filter":false,"container":{{"name":"{name}","capabilities":["{capability}"],"inner":false}}}}"#
+            r#"{{"proxy":null,"syscall_filter":false,"no_unix_sockets":false,"container":{{"name":"{name}","capabilities":["{capability}"],"inner":false}}}}"#
         );
         let mut command = std::process::Command::new(launcher_copy());
         command

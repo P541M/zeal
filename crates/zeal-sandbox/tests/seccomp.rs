@@ -1,7 +1,7 @@
 //! The system call filter, run by a small interpreter of the classic BPF opcodes it uses,
 //! so that it is tested on every system.
 
-use zeal_sandbox::{BpfInstruction, FilterArch, filter_program};
+use zeal_sandbox::{BpfInstruction, FilterArch, FilterRules, filter_program};
 
 const LD_W_ABS: u16 = 0x20;
 const JEQ: u16 = 0x15;
@@ -13,6 +13,7 @@ const ALLOW: u32 = 0x7fff_0000;
 const KILL_PROCESS: u32 = 0x8000_0000;
 const EPERM: u32 = 0x0005_0000 | 1;
 const ENOSYS: u32 = 0x0005_0000 | 38;
+const EAFNOSUPPORT: u32 = 0x0005_0000 | 97;
 
 const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
 const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
@@ -24,6 +25,19 @@ const TIOCSTI: u64 = 0x5412;
 const TIOCLINUX: u64 = 0x541C;
 
 const ARCHES: [FilterArch; 2] = [FilterArch::X86_64, FilterArch::Aarch64];
+
+const DENY_LIST: FilterRules = FilterRules {
+    deny_list: true,
+    no_unix_sockets: false,
+};
+const NO_UNIX_SOCKETS: FilterRules = FilterRules {
+    deny_list: false,
+    no_unix_sockets: true,
+};
+const BOTH: FilterRules = FilterRules {
+    deny_list: true,
+    no_unix_sockets: true,
+};
 
 /// `(name, x86_64, aarch64)`, from `SYS_*` of the `libc` crate (`gnu/b64/x86_64/not_x32.rs`
 /// and `gnu/b64/aarch64/mod.rs`).
@@ -67,6 +81,7 @@ struct Numbers {
     openat: u32,
     execve: u32,
     socket: u32,
+    socketpair: u32,
     connect: u32,
     mmap: u32,
     futex: u32,
@@ -84,6 +99,7 @@ fn numbers(arch: FilterArch) -> Numbers {
             openat: 257,
             execve: 59,
             socket: 41,
+            socketpair: 53,
             connect: 42,
             mmap: 9,
             futex: 202,
@@ -98,6 +114,7 @@ fn numbers(arch: FilterArch) -> Numbers {
             openat: 56,
             execve: 221,
             socket: 198,
+            socketpair: 199,
             connect: 203,
             mmap: 222,
             futex: 98,
@@ -139,7 +156,69 @@ fn run(program: &[BpfInstruction], nr: u32, audit: u32, args: [u64; 6]) -> u32 {
 }
 
 fn verdict(arch: FilterArch, nr: u32, args: [u64; 6]) -> u32 {
-    run(&filter_program(arch), nr, numbers(arch).audit, args)
+    verdict_of(DENY_LIST, arch, nr, args)
+}
+
+fn verdict_of(rules: FilterRules, arch: FilterArch, nr: u32, args: [u64; 6]) -> u32 {
+    run(&filter_program(arch, rules), nr, numbers(arch).audit, args)
+}
+
+fn every_filter() -> impl Iterator<Item = (FilterArch, FilterRules)> {
+    ARCHES.into_iter().flat_map(|arch| {
+        [DENY_LIST, NO_UNIX_SOCKETS, BOTH]
+            .into_iter()
+            .map(move |rules| (arch, rules))
+    })
+}
+
+/// A service of the user, such as D-Bus or Docker, would open a connection for the program.
+#[test]
+fn without_unix_sockets_only_internet_sockets_are_left() {
+    const AF_UNIX: u64 = 1;
+    const AF_VSOCK: u64 = 40;
+    for arch in ARCHES {
+        let n = numbers(arch);
+        for rules in [NO_UNIX_SOCKETS, BOTH] {
+            let socket = |family| verdict_of(rules, arch, n.socket, [family, 1, 0, 0, 0, 0]);
+            // AF_INET, AF_INET6 and AF_NETLINK, which lists the interfaces.
+            for family in [2, 10, 16] {
+                assert_eq!(socket(family), ALLOW, "{arch:?} {family}");
+            }
+            // The kernel reads the family as 32 bits.
+            for family in [0, AF_UNIX, AF_VSOCK, 17, 38, 1 << 32 | AF_UNIX] {
+                assert_eq!(socket(family), EAFNOSUPPORT, "{arch:?} {family}");
+            }
+
+            // A pair is connected for good, except one of datagram sockets (2), which are
+            // also what an AF_UNIX socket of type SOCK_RAW (3) is.
+            let pair = |kind| verdict_of(rules, arch, n.socketpair, [AF_UNIX, kind, 0, 0, 0, 0]);
+            // SOCK_CLOEXEC | SOCK_NONBLOCK
+            for flags in [0, 0o2_000_000 | 0o4000] {
+                for kind in [1, 5] {
+                    assert_eq!(pair(kind | flags), ALLOW, "{arch:?} {kind}");
+                }
+                for kind in [2, 3] {
+                    assert_eq!(pair(kind | flags), EPERM, "{arch:?} {kind}");
+                }
+            }
+            // A ring opens and connects sockets without the calls above.
+            for nr in [425, 426, 427] {
+                assert_eq!(verdict_of(rules, arch, nr, [0; 6]), EPERM, "{arch:?} {nr}");
+            }
+            for nr in [n.read, n.openat, n.execve, n.connect] {
+                assert_eq!(verdict_of(rules, arch, nr, [0; 6]), ALLOW, "{arch:?} {nr}");
+            }
+        }
+        // The rest of the deny list is only there if it is asked for.
+        assert_eq!(
+            verdict_of(NO_UNIX_SOCKETS, arch, n.clone3, [0; 6]),
+            ALLOW,
+            "{arch:?}"
+        );
+        assert_eq!(verdict_of(BOTH, arch, n.clone3, [0; 6]), ENOSYS);
+        assert_eq!(verdict(arch, n.socket, [AF_UNIX, 1, 0, 0, 0, 0]), ALLOW);
+        assert_eq!(verdict(arch, n.socketpair, [AF_UNIX, 2, 0, 0, 0, 0]), ALLOW);
+    }
 }
 
 #[test]
@@ -227,8 +306,8 @@ fn terminal_injection_returns_eperm() {
 
 #[test]
 fn another_architecture_and_x32_calls_are_killed() {
-    for arch in ARCHES {
-        let program = filter_program(arch);
+    for (arch, rules) in every_filter() {
+        let program = filter_program(arch, rules);
         let own = numbers(arch).audit;
         for audit in [
             AUDIT_ARCH_X86_64,
@@ -243,11 +322,13 @@ fn another_architecture_and_x32_calls_are_killed() {
         }
     }
     // The x32 numbers are those of x86_64 with bit 30 set.
-    for nr in [0u32, 1, 101, 520] {
-        assert_eq!(
-            verdict(FilterArch::X86_64, nr | 0x4000_0000, [0; 6]),
-            KILL_PROCESS
-        );
+    for rules in [DENY_LIST, NO_UNIX_SOCKETS, BOTH] {
+        for nr in [0u32, 1, 41, 101, 520] {
+            assert_eq!(
+                verdict_of(rules, FilterArch::X86_64, nr | 0x4000_0000, [0; 6]),
+                KILL_PROCESS
+            );
+        }
     }
 }
 
@@ -269,8 +350,8 @@ fn x32_entry_points_without_the_x32_bit_are_killed() {
 
 #[test]
 fn the_program_is_valid() {
-    for arch in ARCHES {
-        let program = filter_program(arch);
+    for (arch, rules) in every_filter() {
+        let program = filter_program(arch, rules);
         assert!(program.len() <= 4096);
         // Jumps only go forward, so a program whose every way on stays inside it ends in
         // a `RET`.
@@ -305,23 +386,33 @@ fn the_native_architecture_is_only_known_on_linux() {
 /// The test runs itself again in a child that has the filter.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_filtered_child_cannot_unshare() {
+async fn a_filtered_child_cannot_unshare_or_open_unix_sockets() {
     const CHILD: &str = "SBX_SECCOMP_CHILD";
     if std::env::var_os(CHILD).is_some() {
         // SAFETY: `unshare` takes only flags.
         let result = unsafe { libc::unshare(libc::CLONE_NEWUSER) };
         let error = std::io::Error::last_os_error();
         assert_eq!((result, error.raw_os_error()), (-1, Some(libc::EPERM)));
+        // SAFETY: `socket` takes only numbers.
+        let result = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        let error = std::io::Error::last_os_error();
+        let refused = (-1, Some(libc::EAFNOSUPPORT));
+        assert_eq!((result, error.raw_os_error()), refused);
+        std::net::TcpListener::bind("127.0.0.1:0").expect("internet sockets are left");
         return;
     }
     let Some(arch) = zeal_sandbox::native_arch() else {
         eprintln!("skipped: no system call filter for this architecture");
         return;
     };
-    let program = filter_program(arch);
+    let program = filter_program(arch, BOTH);
     let mut command = tokio::process::Command::new(std::env::current_exe().expect("test binary"));
     command
-        .args(["--exact", "a_filtered_child_cannot_unshare", "--nocapture"])
+        .args([
+            "--exact",
+            "a_filtered_child_cannot_unshare_or_open_unix_sockets",
+            "--nocapture",
+        ])
         .env(CHILD, "1")
         .kill_on_drop(true);
     // SAFETY: the filter is applied with system calls only, and the program was built
