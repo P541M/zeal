@@ -7,17 +7,18 @@ use crate::actions::{KeyTarget, sanitize_single_line};
 use crate::anim::{
     MODEL_POPUP_DURATION, context_ring_color, ease_out_cubic, nearest_stop_index, popup_duration,
     slider_fraction_from_x, stop_fraction, thermal_color_at_fraction, thermal_matrix_cell,
-    thermal_reasoning_color, thermal_text_color, with_packed_alpha,
+    thermal_text_color, with_packed_alpha,
 };
-use crate::icons::{Icon, lucide_icon, provider_brand_color, provider_logo};
+use crate::icons::{Icon, lucide_icon, provider_logo};
 use crate::models::{ReasoningLevel, filter_provider_groups, has_any_connected_provider};
 use crate::settings_model::{SettingsSection, format_compact_number};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
-    Animation, AnimationExt, Bounds, Context, Corners, Edges, FontWeight, HighlightStyle,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, PathBuilder, Pixels,
-    Point, Styled, StyledText, canvas, div, point, prelude::*, px, quad, size,
+    Animation, AnimationExt, Bounds, BoxShadow, Context, Corners, Edges, FontWeight,
+    HighlightStyle, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
+    PathBuilder, Pixels, Point, Styled, StyledText, canvas, div, point, prelude::*, px, quad, rgba,
+    size,
 };
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Instant;
@@ -68,10 +69,8 @@ pub(crate) fn render_composer(
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let state = &app.state;
-    let theme_mode = state.theme_mode;
     let active_spec = state.active_model_spec();
     let active_reasoning = state.active_reasoning_level();
-    let brand_color = provider_brand_color(active_spec.provider, theme_mode);
     let (mode_icon, mode_label, is_elevated_mode) = match state.autonomy_mode {
         AutonomyMode::Plan => (Icon::Lock, "Plan", false),
         AutonomyMode::Supervised => (Icon::Shield, "Supervised", false),
@@ -91,9 +90,10 @@ pub(crate) fn render_composer(
         None => "no git".to_string(),
     };
     let ring_fill = app.context_ring_fill;
+    let has_content = !state.composer_text.trim().is_empty() || !state.attached_files.is_empty();
 
     let text_display = if state.composer_text.is_empty() {
-        "Ask Zeal anything… (@ to mention, / for commands)".to_string()
+        "Ask Zeal anything, @ to mention…".to_string()
     } else {
         state.composer_text.clone()
     };
@@ -116,21 +116,28 @@ pub(crate) fn render_composer(
         .min_w_0()
         .flex()
         .flex_col()
-        .gap_1p5()
+        .gap_2()
         // Chat input box: attached file chips on top, input in middle, circular
-        // Attach (+) and Send buttons inline along the bottom.
+        // Attach (+) and Send (↑) buttons inline along the bottom.
         .child(
             div()
                 .w_full()
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .p(px(if compact { 8.0 } else { 12.0 }))
-                .rounded_2xl()
+                .gap_2p5()
+                .px(px(if compact { 12.0 } else { 16.0 }))
+                .py(px(if compact { 10.0 } else { 14.0 }))
+                .rounded(px(radius::COMPOSER))
                 .border_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
-                .bg(ThemeTokens::color(tokens.bg_surface))
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .bg(ThemeTokens::color(tokens.surface_composer))
+                .shadow(vec![BoxShadow {
+                    color: rgba(0x0000_0029).into(),
+                    offset: point(px(0.0), px(6.0)),
+                    blur_radius: px(20.0),
+                    spread_radius: px(0.0),
+                }])
                 .when(!state.attached_files.is_empty(), |box_el| {
                     let mut chips = div().flex().flex_wrap().items_center().gap_1p5();
                     for (idx, file) in state.attached_files.iter().enumerate() {
@@ -199,12 +206,13 @@ pub(crate) fn render_composer(
                         div()
                             .w_full()
                             .min_w_0()
+                            .pl(px(2.0))
                             .flex()
                             .items_center()
                             .when(focused, |row| {
-                                row.child(caret_bar(app.caret_visible, 15.0, tokens))
+                                row.child(caret_bar(app.caret_visible, 16.0, tokens))
                             })
-                            .child(div().flex_1().min_w_0().child(text_display))
+                            .child(div().flex_1().min_w_0().pl(px(1.0)).child(text_display))
                             .into_any_element()
                     } else {
                         let styled = if let Some(range) = selection.clone() {
@@ -224,12 +232,13 @@ pub(crate) fn render_composer(
                         div()
                             .w_full()
                             .min_w_0()
+                            .pl(px(2.0))
                             .flex()
                             .items_center()
                             .flex_wrap()
                             .child(div().min_w_0().child(styled))
                             .when(focused && selection.is_none(), |row| {
-                                row.child(caret_bar(app.caret_visible, 15.0, tokens))
+                                row.child(caret_bar(app.caret_visible, 16.0, tokens))
                             })
                             .into_any_element()
                     };
@@ -268,10 +277,10 @@ pub(crate) fn render_composer(
                                 cx.notify();
                             }),
                         )
-                        .min_h(px(if compact { 28.0 } else { 38.0 }))
-                        .text_sm()
+                        .min_h(px(if compact { 28.0 } else { 36.0 }))
+                        .text_size(px(font_size::COMPOSER))
                         .text_color(ThemeTokens::color(if is_empty {
-                            tokens.text_muted
+                            tokens.text_secondary
                         } else {
                             tokens.text_primary
                         }))
@@ -288,14 +297,14 @@ pub(crate) fn render_composer(
                                 .id("attach-files-btn")
                                 .cursor_pointer()
                                 .flex_shrink_0()
-                                .size(px(30.0))
+                                .size(px(28.0))
                                 .rounded_full()
-                                .bg(ThemeTokens::color(tokens.bg_pill))
-                                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(lucide_icon(Icon::Plus, 15.0, tokens.text_secondary))
+                                .child(lucide_icon(Icon::Plus, 14.0, tokens.text_secondary))
                                 .tooltip(text_tooltip("Attach files or images", tokens))
                                 .on_click(cx.listener(|app, _ev, _w, cx| {
                                     app.open_attach_file_picker(cx);
@@ -304,15 +313,27 @@ pub(crate) fn render_composer(
                         .child(
                             div()
                                 .id("send-btn")
-                                .cursor_pointer()
+                                .when(has_content, |el| el.cursor_pointer())
                                 .flex_shrink_0()
-                                .size(px(30.0))
+                                .size(px(28.0))
                                 .rounded_full()
-                                .bg(ThemeTokens::color(tokens.accent))
+                                .bg(ThemeTokens::color(if has_content {
+                                    tokens.accent
+                                } else {
+                                    tokens.send_disabled_bg
+                                }))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(lucide_icon(Icon::Send, 14.0, tokens.bg_canvas))
+                                .child(lucide_icon(
+                                    Icon::ArrowUp,
+                                    14.0,
+                                    if has_content {
+                                        tokens.surface_canvas
+                                    } else {
+                                        tokens.send_disabled_fg
+                                    },
+                                ))
                                 .tooltip(text_tooltip("Send message (Enter)", tokens))
                                 .on_click(cx.listener(|app, _ev, _w, cx| {
                                     app.submit_composer(cx);
@@ -320,7 +341,7 @@ pub(crate) fn render_composer(
                         ),
                 ),
         )
-        // Indicators & controls bar sitting underneath the chat box
+        // Borderless inline metadata triggers directly below composer
         .child(
             div()
                 .flex()
@@ -334,67 +355,48 @@ pub(crate) fn render_composer(
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap_1p5()
+                        .gap_1()
                         .child({
-                            let pill_reasoning =
+                            let inline_reasoning =
                                 active_reasoning.filter(|&lvl| lvl != ReasoningLevel::Off);
                             div()
                                 .id("model-selector-btn")
                                 .cursor_pointer()
                                 .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(ThemeTokens::color(if state.model_menu_open {
-                                    tokens.border_hairline
-                                } else {
-                                    0x0000_0000
-                                }))
-                                .bg(ThemeTokens::color(if state.model_menu_open {
-                                    tokens.bg_surface_elevated
-                                } else {
-                                    tokens.bg_pill
-                                }))
-                                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                                .py_1()
+                                .rounded(px(radius::TRIGGER))
+                                .when(state.model_menu_open, |el| {
+                                    el.bg(ThemeTokens::color(tokens.surface_subtle))
+                                })
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(provider_logo(active_spec.provider, 13.0, brand_color))
+                                .text_size(px(font_size::TRIGGER))
+                                .text_color(ThemeTokens::color(if state.model_menu_open {
+                                    tokens.text_primary
+                                } else {
+                                    tokens.text_secondary
+                                }))
+                                .child(provider_logo(
+                                    active_spec.provider,
+                                    13.0,
+                                    tokens.text_secondary,
+                                ))
                                 .child(
                                     div()
                                         .font_weight(FontWeight::MEDIUM)
                                         .child(sanitize_single_line(&active_spec.display_name)),
                                 )
-                                .when_some(pill_reasoning, |btn, lvl| {
-                                    let chip_color =
-                                        thermal_reasoning_color(lvl, theme_mode, tokens);
+                                .when_some(inline_reasoning, |btn, lvl| {
                                     btn.child(
                                         div()
-                                            .px_1p5()
-                                            .py(px(1.0))
-                                            .rounded_full()
-                                            .bg(ThemeTokens::color(with_packed_alpha(
-                                                chip_color, 0.16,
-                                            )))
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(ThemeTokens::color(thermal_text_color(
-                                                lvl, theme_mode, tokens,
-                                            )))
+                                            .pl_0p5()
+                                            .text_size(px(font_size::TRIGGER))
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
                                             .child(lvl.tick_label()),
                                     )
                                 })
-                                .child(lucide_icon(
-                                    if state.model_menu_open {
-                                        Icon::ChevronUp
-                                    } else {
-                                        Icon::ChevronDown
-                                    },
-                                    12.0,
-                                    tokens.text_muted,
-                                ))
                                 .tooltip(text_tooltip("Select model & reasoning mode", tokens))
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -422,10 +424,10 @@ pub(crate) fn render_composer(
                                 .id("toggle-checkout")
                                 .cursor_pointer()
                                 .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(ThemeTokens::color(tokens.bg_pill))
-                                .text_xs()
+                                .py_1()
+                                .rounded(px(radius::TRIGGER))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                .text_size(px(font_size::TRIGGER))
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
                                 .child(checkout_label)
                                 .tooltip(text_tooltip(
@@ -443,12 +445,14 @@ pub(crate) fn render_composer(
                         )
                         .child(
                             div()
+                                .px_1p5()
+                                .py_1()
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .text_xs()
+                                .text_size(px(font_size::TRIGGER))
                                 .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child(lucide_icon(Icon::GitBranch, 13.0, tokens.text_muted))
+                                .child(lucide_icon(Icon::GitBranch, 12.5, tokens.text_muted))
                                 .child(sanitize_single_line(&branch_label)),
                         ),
                 )
@@ -456,25 +460,23 @@ pub(crate) fn render_composer(
                     div()
                         .flex()
                         .items_center()
-                        .gap_2()
-                        // Dedicated Autonomy / Workspace Trust selector trigger
+                        .gap_1p5()
+                        // Borderless inline Autonomy / Workspace Trust trigger
                         .child(
                             div()
                                 .id("autonomy-mode-btn")
                                 .cursor_pointer()
                                 .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(ThemeTokens::color(if state.autonomy_menu_open {
-                                    tokens.bg_surface_elevated
-                                } else {
-                                    tokens.bg_pill
-                                }))
-                                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                                .py_1()
+                                .rounded(px(radius::TRIGGER))
+                                .when(state.autonomy_menu_open, |el| {
+                                    el.bg(ThemeTokens::color(tokens.surface_subtle))
+                                })
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .text_xs()
+                                .text_size(px(font_size::TRIGGER))
                                 .text_color(ThemeTokens::color(mode_text_color))
                                 .child(lucide_icon(mode_icon, 13.0, mode_icon_color))
                                 .child(mode_label)
@@ -485,7 +487,6 @@ pub(crate) fn render_composer(
                                         tokens.warning,
                                     ))
                                 })
-                                .child(lucide_icon(Icon::ChevronDown, 12.0, tokens.text_muted))
                                 .tooltip(text_tooltip(
                                     "Change autonomy mode & workspace trust",
                                     tokens,
@@ -529,20 +530,25 @@ pub(crate) fn render_composer(
             |el| el.child(render_slash_popover(app, tokens, cx)),
         )
         .when(state.model_menu_open, |el| {
-            el.child(render_model_popover(app, tokens, cx))
+            el.child(render_model_popover_anchored(
+                app,
+                state.blocks.is_empty(),
+                tokens,
+                cx,
+            ))
         })
         .when(state.autonomy_menu_open, |el| {
             el.child(render_autonomy_popover(app, tokens, cx))
         })
 }
 
-fn render_model_popover(
+pub(crate) fn render_model_popover_anchored(
     app: &ZealGuiApp,
+    open_downward: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let state = &app.state;
-    let theme_mode = state.theme_mode;
     let reduced_motion = state.appearance.reduced_motion;
     let dur = if reduced_motion {
         std::time::Duration::from_millis(1)
@@ -551,391 +557,161 @@ fn render_model_popover(
     };
     let all_groups = state.visible_model_groups();
     let search_query = state.model_search_query.trim();
-    let is_searching = !search_query.is_empty();
-    let filtered_groups = if is_searching {
-        filter_provider_groups(&all_groups, search_query)
+    let visible_groups = if search_query.is_empty() {
+        all_groups
     } else {
-        Vec::new()
+        filter_provider_groups(&all_groups, search_query)
     };
     let active_spec = state.active_model_spec();
     let active_reasoning = state.active_reasoning_level();
     let display_reasoning = app.reasoning_drag_preview_level.or(active_reasoning);
-    let opens_downward = state.is_launchpad();
     let any_connected =
         has_any_connected_provider(&state.settings.provider_keys, &state.available_backends);
     let streaming = state.streaming;
     let popover_bg = tokens.popover_bg();
     let search_focused = state.key_target() == KeyTarget::ModelSearch;
 
-    // Resolve which provider tab is active in the left rail (defaults to the active model's provider).
-    let selected_provider = app
-        .model_selected_provider
-        .filter(|brand| all_groups.iter().any(|g| g.brand == *brand))
-        .or_else(|| {
-            all_groups
-                .iter()
-                .find(|g| g.brand == active_spec.provider)
-                .map(|g| g.brand)
-        })
-        .or_else(|| all_groups.first().map(|g| g.brand));
-
-    // Top slim search bar (~75% compact scale)
-    let search_bar =
-        div()
-            .w_full()
-            .px_2p5()
-            .py_1p5()
-            .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border_hairline))
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .child(lucide_icon(Icon::Search, 12.0, tokens.text_muted))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .text_size(px(11.5))
-                    .text_color(ThemeTokens::color(if state.model_search_query.is_empty() {
-                        tokens.text_muted
-                    } else {
-                        tokens.text_primary
-                    }))
-                    .when(
-                        search_focused && state.model_search_query.is_empty(),
-                        |row| row.child(caret_bar(app.caret_visible, 12.0, tokens)),
-                    )
-                    .child(div().min_w_0().truncate().child(
-                        if state.model_search_query.is_empty() {
-                            "Search models…".to_string()
-                        } else {
-                            sanitize_single_line(&state.model_search_query)
-                        },
-                    ))
-                    .when(
-                        search_focused && !state.model_search_query.is_empty(),
-                        |row| row.child(caret_bar(app.caret_visible, 12.0, tokens)),
-                    ),
-            )
-            .when(!state.model_search_query.is_empty(), |bar| {
-                bar.child(
-                    div()
-                        .id("model-search-clear")
-                        .cursor_pointer()
-                        .p_0p5()
-                        .rounded_full()
-                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
-                        .child(lucide_icon(Icon::X, 10.5, tokens.text_muted))
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            app.state.model_search_query.clear();
-                            cx.notify();
-                        })),
-                )
-            });
-
-    // Main body: either two-column split (PROVIDERS | MODELS) or unified search results
-    let body = if is_searching {
-        let mut results = div()
-            .id("model-search-results")
-            .w_full()
-            .max_h(px(164.0))
-            .overflow_y_scroll()
-            .px_1p5()
-            .py_1p5()
-            .flex()
-            .flex_col()
-            .gap_0p5();
-
-        if filtered_groups.is_empty() {
-            results = results.child(
-                div()
-                    .py_4()
-                    .px_2()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child("No models found"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child("Try another model or provider."),
-                    ),
-            );
-        } else {
-            let mut row_uid = 0usize;
-            for group in &filtered_groups {
-                let brand_color = provider_brand_color(group.brand, theme_mode);
-                for spec in &group.models {
-                    let selected = spec.backend == active_spec.backend
-                        && spec.id == active_spec.id
-                        && spec.acp_agent == active_spec.acp_agent;
-                    let spec_for_click = spec.clone();
-                    let ctx_label = spec.context_window_label();
-                    let id_idx = row_uid;
-                    row_uid += 1;
-
-                    results = results.child(
-                        div()
-                            .id(("model-search-opt", id_idx))
-                            .when(!streaming, |el| el.cursor_pointer())
-                            .when(streaming, |el| el.opacity(0.55))
-                            .px_2()
-                            .py_1()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(ThemeTokens::color(if selected {
-                                tokens.border_hairline
-                            } else {
-                                0x0000_0000
-                            }))
-                            .bg(ThemeTokens::color(if selected {
-                                tokens.bg_pill
-                            } else {
-                                0x0000_0000
-                            }))
-                            .when(!streaming, |el| {
-                                el.hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_1p5()
-                            .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                app.select_model_spec(&spec_for_click, cx);
-                            }))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(provider_logo(group.brand, 12.0, brand_color))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(px(11.5))
-                                            .font_weight(if selected {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(ThemeTokens::color(tokens.text_primary))
-                                            .truncate()
-                                            .child(sanitize_single_line(&spec.display_name)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .py(px(0.5))
-                                            .rounded_full()
-                                            .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                                            .text_size(px(9.5))
-                                            .text_color(ThemeTokens::color(tokens.text_muted))
-                                            .child(ctx_label),
-                                    )
-                                    .when(selected, |right| {
-                                        right.child(lucide_icon(Icon::Check, 11.5, tokens.accent))
-                                    }),
-                            ),
-                    );
-                }
-            }
-        }
-        results.into_any_element()
-    } else {
-        // Left rail: connected providers (compact ~110px)
-        let mut provider_rail = div()
-            .w(px(110.0))
-            .flex_shrink_0()
-            .border_r_1()
-            .border_color(ThemeTokens::color(tokens.border_hairline))
-            .bg(ThemeTokens::color(tokens.bg_surface))
-            .px_1()
-            .py_1p5()
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            .child(
-                div()
-                    .px_1p5()
-                    .pb_0p5()
-                    .text_size(px(9.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child("PROVIDERS"),
-            );
-
-        for (p_idx, group) in all_groups.iter().enumerate() {
-            let brand = group.brand;
-            let is_selected_tab = selected_provider == Some(brand);
-            let owns_active = active_spec.provider == brand;
-            let brand_color = provider_brand_color(brand, theme_mode);
-            let logo_color = if is_selected_tab || owns_active {
-                brand_color
-            } else {
-                tokens.text_muted
-            };
-
-            provider_rail = provider_rail.child(
-                div()
-                    .id(("provider-tab", p_idx))
-                    .cursor_pointer()
-                    .relative()
-                    .px_1p5()
-                    .py_1()
-                    .rounded_md()
-                    .bg(ThemeTokens::color(if is_selected_tab {
-                        tokens.bg_pill
-                    } else {
-                        0x0000_0000
-                    }))
-                    .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .on_click(cx.listener(move |app, _ev, _w, cx| {
-                        app.model_selected_provider = Some(brand);
-                        cx.notify();
-                    }))
-                    .when(is_selected_tab, |row| {
-                        row.child(
-                            div()
-                                .absolute()
-                                .left(px(0.0))
-                                .top(px(4.0))
-                                .bottom(px(4.0))
-                                .w(px(2.0))
-                                .rounded_full()
-                                .bg(ThemeTokens::color(brand_color)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(provider_logo(brand, 11.5, logo_color))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(11.0))
-                                    .font_weight(if is_selected_tab {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(ThemeTokens::color(if is_selected_tab {
-                                        tokens.text_primary
-                                    } else {
-                                        tokens.text_secondary
-                                    }))
-                                    .truncate()
-                                    .child(brand.label()),
-                            ),
-                    )
-                    .when(owns_active, |row| {
-                        row.child(
-                            div()
-                                .flex_shrink_0()
-                                .size(px(4.5))
-                                .rounded_full()
-                                .bg(ThemeTokens::color(brand_color)),
-                        )
-                    }),
-            );
-        }
-
-        // Right pane: models for the selected provider
-        let selected_group =
-            selected_provider.and_then(|brand| all_groups.iter().find(|g| g.brand == brand));
-
-        let mut models_pane = div().flex_1().min_w_0().flex().flex_col().child(
+    // Pinned top search input in a soft borderless pill (compact ~80% sizing)
+    let search_bar = div()
+        .w_full()
+        .flex_shrink_0()
+        .px_1p5()
+        .pt_1p5()
+        .pb_0p5()
+        .child(
             div()
-                .px_2p5()
-                .pt_1p5()
-                .pb_0p5()
+                .w_full()
+                .px_2()
+                .py_1()
+                .rounded(px(radius::CONTROL))
+                .bg(ThemeTokens::color(tokens.surface_input_subtle))
                 .flex()
                 .items_center()
-                .justify_between()
+                .gap_1p5()
+                .child(lucide_icon(Icon::Search, 12.0, tokens.text_muted))
                 .child(
                     div()
-                        .text_size(px(9.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child("MODELS"),
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .text_size(px(font_size::TRIGGER))
+                        .text_color(ThemeTokens::color(if state.model_search_query.is_empty() {
+                            tokens.text_secondary
+                        } else {
+                            tokens.text_primary
+                        }))
+                        .when(
+                            search_focused && state.model_search_query.is_empty(),
+                            |row| row.child(caret_bar(app.caret_visible, 12.5, tokens)),
+                        )
+                        .child(div().min_w_0().truncate().child(
+                            if state.model_search_query.is_empty() {
+                                "Search models…".to_string()
+                            } else {
+                                sanitize_single_line(&state.model_search_query)
+                            },
+                        ))
+                        .when(
+                            search_focused && !state.model_search_query.is_empty(),
+                            |row| row.child(caret_bar(app.caret_visible, 12.5, tokens)),
+                        ),
                 )
-                .when_some(selected_group, |hdr, g| {
-                    hdr.child(
+                .when(!state.model_search_query.is_empty(), |bar| {
+                    bar.child(
                         div()
-                            .text_size(px(9.0))
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child(format!("{}", g.models.len())),
+                            .id("model-search-clear")
+                            .cursor_pointer()
+                            .p_0p5()
+                            .rounded_full()
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                            .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
+                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                app.state.model_search_query.clear();
+                                cx.notify();
+                            })),
                     )
                 }),
         );
 
-        let mut model_list = div()
-            .id("model-selector-list")
-            .max_h(px(154.0))
-            .overflow_y_scroll()
-            .px_1p5()
-            .pb_1p5()
-            .flex()
-            .flex_col()
-            .gap_0p5();
+    // Compact single-column grouped model list (~80% height) so header & reasoning footer never clip
+    let mut model_list = div()
+        .id("model-selector-list")
+        .w_full()
+        .max_h(px(176.0))
+        .overflow_y_scroll()
+        .px_1p5()
+        .py_0p5()
+        .flex()
+        .flex_col()
+        .gap(px(1.0));
 
-        if let Some(group) = selected_group {
-            for (m_idx, spec) in group.models.iter().enumerate() {
+    if visible_groups.is_empty() {
+        model_list = model_list.child(
+            div()
+                .py_4()
+                .px_2p5()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(font_size::TRIGGER))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child("No models found"),
+                )
+                .child(
+                    div()
+                        .text_size(px(font_size::CAPTION))
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child("Try another model or provider."),
+                ),
+        );
+    } else {
+        let mut row_uid = 0usize;
+        for (g_idx, group) in visible_groups.iter().enumerate() {
+            model_list = model_list.child(
+                div()
+                    .px_2()
+                    .pt(px(if g_idx == 0 { 2.0 } else { 7.0 }))
+                    .pb_0p5()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(provider_logo(group.brand, 10.5, tokens.text_muted))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child(group.brand.label()),
+                    ),
+            );
+
+            for spec in &group.models {
                 let selected = spec.backend == active_spec.backend
                     && spec.id == active_spec.id
                     && spec.acp_agent == active_spec.acp_agent;
                 let spec_for_click = spec.clone();
                 let ctx_label = spec.context_window_label();
+                let id_idx = row_uid;
+                row_uid += 1;
 
                 model_list = model_list.child(
                     div()
-                        .id(("model-opt", m_idx))
+                        .id(("model-opt", id_idx))
                         .when(!streaming, |el| el.cursor_pointer())
                         .when(streaming, |el| el.opacity(0.55))
+                        .h(px(28.0))
                         .px_2()
-                        .py_1()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(ThemeTokens::color(if selected {
-                            tokens.border_hairline
-                        } else {
-                            0x0000_0000
-                        }))
-                        .bg(ThemeTokens::color(if selected {
-                            tokens.bg_pill
-                        } else {
-                            0x0000_0000
-                        }))
-                        .when(!streaming, |el| {
-                            el.hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                        .rounded(px(radius::ROW))
+                        .when(selected, |el| {
+                            el.bg(ThemeTokens::color(tokens.surface_active_item))
+                        })
+                        .when(!streaming && !selected, |el| {
+                            el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                         })
                         .flex()
                         .items_center()
@@ -948,12 +724,8 @@ fn render_model_popover(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(11.5))
-                                .font_weight(if selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
+                                .text_size(px(font_size::TRIGGER))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(ThemeTokens::color(tokens.text_primary))
                                 .truncate()
                                 .child(sanitize_single_line(&spec.display_name)),
@@ -963,35 +735,21 @@ fn render_model_popover(
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap_1()
+                                .gap_1p5()
                                 .child(
                                     div()
-                                        .px_1p5()
-                                        .py(px(0.5))
-                                        .rounded_full()
-                                        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                                        .text_size(px(9.5))
+                                        .text_size(px(10.5))
                                         .text_color(ThemeTokens::color(tokens.text_muted))
                                         .child(ctx_label),
                                 )
                                 .when(selected, |right| {
-                                    right.child(lucide_icon(Icon::Check, 11.5, tokens.accent))
+                                    right.child(lucide_icon(Icon::Check, 12.0, tokens.text_primary))
                                 }),
                         ),
                 );
             }
         }
-
-        models_pane = models_pane.child(model_list);
-
-        div()
-            .w_full()
-            .min_h(px(122.0))
-            .flex()
-            .child(provider_rail)
-            .child(models_pane)
-            .into_any_element()
-    };
+    }
 
     let effort_footer =
         render_thermal_matrix_slider(app, &active_spec, display_reasoning, tokens, cx);
@@ -1000,15 +758,20 @@ fn render_model_popover(
         .id("model-selector-popover")
         .occlude()
         .absolute()
-        .when(opens_downward, |el| el.top_full())
-        .when(!opens_downward, |el| el.bottom(px(36.0)))
         .left(px(0.0))
-        .w(px(330.0))
-        .rounded_xl()
+        .when(open_downward, |el| el.top_full())
+        .when(!open_downward, |el| el.bottom(px(36.0)))
+        .w(px(256.0))
+        .rounded(px(radius::POPOVER))
         .border_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .border_color(ThemeTokens::color(tokens.border_subtle))
         .bg(ThemeTokens::color(popover_bg))
-        .shadow_lg()
+        .shadow(vec![BoxShadow {
+            color: rgba(0x0000_0052).into(),
+            offset: point(px(0.0), px(8.0)),
+            blur_radius: px(24.0),
+            spread_radius: px(0.0),
+        }])
         .overflow_hidden()
         .on_mouse_down(
             MouseButton::Left,
@@ -1038,23 +801,23 @@ fn render_model_popover(
         .flex()
         .flex_col()
         .child(search_bar)
-        .child(body)
+        .child(model_list)
         .when(!any_connected, |card| {
             card.child(
                 div()
-                    .mx_2p5()
-                    .my_1p5()
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded_xl()
-                    .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                    .mx_2()
+                    .my_1()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(radius::CONTROL))
+                    .bg(ThemeTokens::color(tokens.surface_subtle))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(10.5))
                             .text_color(ThemeTokens::color(tokens.text_muted))
                             .child("No providers connected"),
                     )
@@ -1062,17 +825,20 @@ fn render_model_popover(
                         div()
                             .id("open-models-settings-btn")
                             .cursor_pointer()
-                            .px_2()
+                            .px_1p5()
                             .py_0p5()
-                            .rounded_full()
-                            .bg(ThemeTokens::color(tokens.bg_pill))
-                            .hover(|s| s.bg(ThemeTokens::color(tokens.accent_soft)))
-                            .text_xs()
+                            .rounded(px(radius::TRIGGER))
+                            .bg(ThemeTokens::color(tokens.surface_button_secondary))
+                            .hover(|s| {
+                                s.bg(ThemeTokens::color(tokens.surface_button_secondary_hover))
+                            })
+                            .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(ThemeTokens::color(tokens.accent_text))
+                            .text_color(ThemeTokens::color(tokens.text_primary))
                             .child("Models & Keys")
                             .on_click(cx.listener(|app, _ev, _w, cx| {
                                 app.state.model_menu_open = false;
+                                app.side_model_menu_open = false;
                                 app.state.model_search_query.clear();
                                 app.open_settings(SettingsSection::Models, cx);
                             })),
@@ -1082,13 +848,13 @@ fn render_model_popover(
         .when(streaming, |card| {
             card.child(
                 div()
-                    .mx_2p5()
-                    .mb_1p5()
-                    .px_2p5()
+                    .mx_2()
+                    .mb_1()
+                    .px_2()
                     .py_1()
-                    .rounded_lg()
-                    .bg(ThemeTokens::color(tokens.bg_surface))
-                    .text_xs()
+                    .rounded(px(radius::CONTROL))
+                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                    .text_size(px(10.5))
                     .text_color(ThemeTokens::color(tokens.text_muted))
                     .child("Wait for current turn to finish"),
             )
@@ -1098,10 +864,10 @@ fn render_model_popover(
             "model-popover-enter",
             Animation::new(dur).with_easing(ease_out_cubic),
             move |el, delta| {
-                if opens_downward {
-                    el.opacity(delta).mt(px(-6.0 + delta * 12.0))
+                if open_downward {
+                    el.opacity(delta).mt(px(delta * 6.0))
                 } else {
-                    el.opacity(delta).bottom(px(24.0 + delta * 12.0))
+                    el.opacity(delta).bottom(px(28.0 + delta * 8.0))
                 }
             },
         )
@@ -1126,11 +892,11 @@ fn render_thermal_matrix_slider(
     if stops.len() < 2 {
         return div()
             .w_full()
-            .px_2p5()
-            .py_2()
-            .border_t_1()
-            .border_color(ThemeTokens::color(tokens.border_hairline))
-            .bg(ThemeTokens::color(tokens.bg_surface))
+            .flex_shrink_0()
+            .px(px(14.0))
+            .pt(px(8.0))
+            .pb(px(12.0))
+            .bg(ThemeTokens::color(tokens.popover_bg()))
             .flex()
             .items_center()
             .justify_between()
@@ -1216,16 +982,15 @@ fn render_thermal_matrix_slider(
 
     div()
         .w_full()
-        .px_2p5()
-        .pt_2()
-        .pb_2()
-        .border_t_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
-        .bg(ThemeTokens::color(tokens.bg_surface))
+        .flex_shrink_0()
+        .px(px(14.0))
+        .pt(px(10.0))
+        .pb(px(12.0))
+        .bg(ThemeTokens::color(tokens.popover_bg()))
         .when(streaming, |el| el.opacity(0.55))
         .flex()
         .flex_col()
-        .gap_1()
+        .gap_1p5()
         // Compact single-line header: REASONING on left, active level on right
         .child(
             div()
@@ -1584,12 +1349,17 @@ fn render_autonomy_popover(
         .bottom(px(36.0))
         .right(px(0.0))
         .w(px(336.0))
-        .p_2p5()
-        .rounded_2xl()
+        .p_2()
+        .rounded(px(radius::POPOVER))
         .border_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .border_color(ThemeTokens::color(tokens.border_subtle))
         .bg(ThemeTokens::color(popover_bg))
-        .shadow_lg()
+        .shadow(vec![BoxShadow {
+            color: rgba(0x0000_0052).into(),
+            offset: point(px(0.0), px(8.0)),
+            blur_radius: px(24.0),
+            spread_radius: px(0.0),
+        }])
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
@@ -1628,13 +1398,13 @@ fn render_autonomy_popover(
                 .cursor_pointer()
                 .px_2p5()
                 .py_2()
-                .rounded_lg()
-                .bg(ThemeTokens::color(if selected {
-                    tokens.bg_pill
-                } else {
-                    popover_bg
-                }))
-                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                .rounded(px(radius::ROW))
+                .when(selected, |el| {
+                    el.bg(ThemeTokens::color(tokens.surface_active_item))
+                })
+                .when(!selected, |el| {
+                    el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                })
                 .flex()
                 .items_start()
                 .gap_2p5()
@@ -1748,15 +1518,15 @@ fn render_mention_popover(
         .bottom(px(110.0))
         .left(px(0.0))
         .w(px(360.0))
-        .p_2()
-        .rounded_2xl()
+        .p_1p5()
+        .rounded(px(radius::POPOVER))
         .border_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .border_color(ThemeTokens::color(tokens.border_subtle))
         .bg(ThemeTokens::color(tokens.popover_bg()))
         .shadow_lg()
         .flex()
         .flex_col()
-        .gap_1();
+        .gap_0p5();
 
     for (idx, item) in app.state.mention_suggestions.iter().enumerate() {
         let selected = idx == app.state.mention_selected;
@@ -1769,15 +1539,15 @@ fn render_mention_popover(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .bg(ThemeTokens::color(if selected {
-                    tokens.accent_soft
-                } else {
-                    tokens.bg_surface_elevated
-                }))
-                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                .px_2p5()
+                .py_1p5()
+                .rounded(px(radius::ROW))
+                .when(selected, |el| {
+                    el.bg(ThemeTokens::color(tokens.surface_active_item))
+                })
+                .when(!selected, |el| {
+                    el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                })
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                     app.state.accept_mention(&insert);
                     cx.notify();
@@ -1817,15 +1587,15 @@ fn render_slash_popover(
         .bottom(px(110.0))
         .left(px(0.0))
         .w(px(320.0))
-        .p_2()
-        .rounded_2xl()
+        .p_1p5()
+        .rounded(px(radius::POPOVER))
         .border_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .border_color(ThemeTokens::color(tokens.border_subtle))
         .bg(ThemeTokens::color(tokens.popover_bg()))
         .shadow_lg()
         .flex()
         .flex_col()
-        .gap_1();
+        .gap_0p5();
 
     for (idx, (cmd, desc)) in SLASH_COMMANDS.iter().enumerate() {
         let cmd_owned = (*cmd).to_string();
@@ -1837,10 +1607,10 @@ fn render_slash_popover(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                .px_2p5()
+                .py_1p5()
+                .rounded(px(radius::ROW))
+                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                     app.state.composer_text = format!("{cmd_owned} ");
                     app.state.slash_open = false;

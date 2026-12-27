@@ -5,7 +5,7 @@
 
 A fast, native Rust coding agent workspace (interactive `ratatui` TUI, headless CLI, and native `gpui` desktop app) that treats its own native Rust agent engine and subscribed CLI agents (**Claude Code**, **Codex CLI**, **Gemini CLI**, **OpenCode**, and custom ACP agents) as equal, first-class peers.
 
-> **Status:** Early development — **Phases 0–4 complete**, next up **Phase 5 (browser automation, network policies, packaging & release)**.
+> **Status:** Early development — **Phases 0–5 built** (browser automation, network policies, packaging & release are the newest); no release is published yet.
 
 ## Why Zeal?
 
@@ -71,6 +71,7 @@ Credential Manager. Delete them yourself if you want them gone.
 - [Phase 4A Design](docs/superpowers/specs/2026-12-25-phase-4a-design.md) & [Phase 4A Implementation Plan](docs/superpowers/plans/2026-12-25-phase-4a-gpui-shell-and-chat.md) — Completed design and task-by-task plan for Phase 4A.
 - [Phase 4B Design](docs/superpowers/specs/2026-12-25-phase-4b-design.md) & [Phase 4B Implementation Plan](docs/superpowers/plans/2026-12-25-phase-4b-mission-control-and-palette.md) — Completed design and task-by-task plan for Phase 4B (3-pane Mission Control, Side Chat, Diffs/Worktrees, Files viewer, Checkpoints, embedded PTY terminal & Command Palette).
 - [Phase 4C Design](docs/superpowers/specs/2026-12-25-phase-4c-design.md) & [Phase 4C Implementation Plan](docs/superpowers/plans/2026-12-25-phase-4c-settings-heatmap-and-skills.md) — Settings hot-reload, Profile 90-day heatmap, Skills Hub & TUI Settings/heatmap parity.
+- [Model Selector & Reasoning Slider Design](docs/superpowers/specs/2026-12-26-model-selector-reasoning-slider-design.md) & [Implementation Plan](docs/superpowers/plans/2026-12-26-model-selector-reasoning-slider.md) — Unified model selector popover and animated OLED dot-matrix Reasoning Effort bar.
 
 ## Roadmap
 
@@ -89,7 +90,7 @@ Credential Manager. Delete them yourself if you want them gone.
 | **Phase 4A** | GPUI desktop shell (`zeal-gui`), daemon bridge, launchpad & streaming Markdown chat, FTS5 search, `@` autocomplete, Solid/Frosted themes | Complete |
 | **Phase 4B** | GPUI 3-pane Mission Control (Left Pane, Right Pane Side Chat/Diffs/Files/Checkpoints/Terminal), Focus Mode & Command Palette (`Ctrl+K`) | Complete |
 | **Phase 4C** | Settings hot-reload (`Ctrl+,`), Profile 90-day heatmap, Skills Hub, full Settings UI & TUI Settings/heatmap parity | Complete |
-| **Phase 5** | CDP browser automation (`zeal-browser`), advanced sandbox network policies, packaging & release | In progress |
+| **Phase 5** | CDP browser automation (`zeal-browser`), advanced sandbox network policies, packaging & release | Complete |
 
 ## Desktop App (`zeal gui`)
 
@@ -101,11 +102,13 @@ zeal gui --session <session-id>
 zeal gui --no-daemon --backend native
 ```
 
-- **Zero-Clutter Canvas:** Opens into a centered New-Chat launchpad (`workspace @ hostname`, checkout mode `Local`/`Worktree`, active Git branch, context gauge) and docks into a ~720px streaming Markdown reading column with auto-folding tool activity trees, inline permission approval cards, and Workspace Trust banners.
-- **3-Pane Mission Control & Focus Mode:** Toggle the collapsible Left Pane (`Ctrl+B` / `◧`: workspaces, virtualized threads, background tasks/subagents, live provider health) and tabbed Right Pane (`Ctrl+J` / `◨`: Side Chat, Diffs & Worktrees with hunk selection and inline cross-review findings, protected-path-safe Files viewer with `@path:start-end` line mentions, Checkpoints rewind timeline, and daemon-managed Embedded PTY Terminal). Toggle Focus Mode (`Ctrl+Shift+F`) to collapse both panes and restore them later.
-- **Command Palette & Keyboard Shortcuts:** Press `Ctrl+K` / `Cmd+K` to fuzzy-search commands, sessions, and workspace files. While the embedded terminal has focus, all keys (including `Ctrl+C`, `Ctrl+K`, `Tab`, and `Escape`) go directly to the shell; press `F6` at any time to leave terminal focus back to the composer.
+- **Zero-Clutter Canvas & Model Selector:** Opens into a centered New-Chat launchpad (`project / session title` in the titlebar, borderless composer footer with checkout mode `Local`/`Worktree`, active Git branch, autonomy selector, and circular context gauge) and docks into a ~720px streaming Markdown reading column with auto-folding tool activity trees, inline permission approval cards, floating status toasts, and Workspace Trust banners. Includes a compact single-column grouped Model Selector popover with live search and an animated OLED dot-matrix Reasoning Effort bar.
+- **3-Pane Mission Control & Focus Mode:** Softly rounded inset 3-pane shell with draggable, clamped pane splitters and Focus Mode (`Ctrl+Shift+F`):
+  - **Left Pane (`Ctrl+B`):** Project folders with `+` new-chat button, `...` project menu (pin/unpin, inline rename, copy name, show in File Explorer, delete with confirmation), smooth animated expand/collapse, sticky drag-to-reorder, indented nested chats with right-click / `...` menus (Rename, Pin, Archive, **Add/Move to project**, Delete), plus background tasks/subagents.
+  - **Right Pane (`Ctrl+J`):** Supports **multiple independent tabs** for **Terminal** (isolated daemon PTYs per tab), **Side Chat** (centered launchpad/chat layout with file attachments and shared Model Selector), **Files** (dedicated split-pane expandable file tree on the left with clamped drag-resize splitter + IDE syntax-highlighted code viewer on the right with `@path:start-end` line mentions), and **Review** (Diffs & Worktrees with hunk selection and inline cross-review findings), plus **History** (Checkpoints rewind timeline).
+- **Command Palette & Keyboard Shortcuts:** Press `Ctrl+K` / `Cmd+K` (or click Search in the top-left titlebar) to fuzzy-search commands, sessions, settings, and workspace files. While an embedded terminal has focus, all keys (including `Ctrl+C`, `Ctrl+K`, `Tab`, and `Escape`) go directly to the shell; press `F6` at any time to leave terminal focus back to the composer.
 - **Search & Mentions:** Full-text FTS5 thread search (`SearchSessions`) across titles and redacted messages, plus live `@` mention autocomplete (`ResolveMentionQuery`) across workspace files, symbols, Git diffs, and connected plugins (protected secret paths excluded).
-- **Themes & Surfaces:** Supports Light and Dark modes with Solid and Frosted Glass (`WindowBackgroundAppearance::Blurred`) window surfaces.
+- **Themes, Presets & Translucent Surfaces:** Supports Light, Dark, and System modes with built-in Light & Dark presets (**Default**, **Catppuccin** Mocha/Latte, **Everforest** Dark/Light, **Gruvbox Material** Dark/Light, **One Dark Pro / One Light**, **Tokyo Night / Day**, **Nord**, **Rosé Pine / Dawn**, and **Solarized**), Solid and real Windows 11 DWM Acrylic **Frosted Glass** (`WindowBackgroundAppearance::Blurred`) surfaces, and a live **Window Opacity** slider (`35%–100%`).
 
 ## Browser
 

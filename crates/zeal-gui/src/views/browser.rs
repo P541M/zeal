@@ -4,8 +4,8 @@
 use crate::actions::{InputFocus, KeyTarget};
 use crate::browser_model::{BrowserSubTab, MAX_PASTE_CHARS, from_page_point, to_page_point};
 use crate::icons::{Icon, lucide_icon};
-use crate::theme::ThemeTokens;
-use crate::views::{MONO_FONT, ZealGuiApp, caret_bar, text_tooltip};
+use crate::theme::{ThemeTokens, radius};
+use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
     Bounds, Context, Corners, Edges, Image, ImageFormat, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point,
@@ -266,7 +266,7 @@ fn pill(
         .flex_shrink_0()
         .px_2()
         .py_0p5()
-        .rounded_md()
+        .rounded(px(radius::TRIGGER))
         .text_xs()
         .bg(ThemeTokens::color(if selected {
             tokens.accent_soft
@@ -294,7 +294,7 @@ fn nav_button(
         .id(id)
         .flex_shrink_0()
         .p_1()
-        .rounded_md()
+        .rounded(px(radius::TRIGGER))
         .tooltip(text_tooltip(label, tokens))
         .child(lucide_icon(
             icon,
@@ -330,7 +330,7 @@ fn url_bar(
         .min_w_0()
         .px_2()
         .py_0p5()
-        .rounded_md()
+        .rounded(px(radius::TRIGGER))
         .bg(ThemeTokens::color(tokens.bg_surface_elevated))
         .border_1()
         .border_color(ThemeTokens::color(if focused {
@@ -463,13 +463,14 @@ pub(crate) fn render_browser_tab(
             .child(view.title.clone()),
     );
 
+    let mono_family = app.state.appearance.mono_font_family();
     let body = match sub_tab {
         BrowserSubTab::Page => render_page(app, tokens, cx).into_any_element(),
         BrowserSubTab::Console => {
-            render_log("browser-console", &view.console, tokens).into_any_element()
+            render_log("browser-console", &view.console, mono_family, tokens).into_any_element()
         }
         BrowserSubTab::Network => {
-            render_log("browser-network", &view.requests, tokens).into_any_element()
+            render_log("browser-network", &view.requests, mono_family, tokens).into_any_element()
         }
     };
 
@@ -488,7 +489,7 @@ pub(crate) fn render_browser_tab(
                     .mb_1()
                     .px_2()
                     .py_1()
-                    .rounded_md()
+                    .rounded(px(radius::TRIGGER))
                     .bg(ThemeTokens::color(tokens.accent_soft))
                     .text_xs()
                     .text_color(ThemeTokens::color(tokens.accent_text))
@@ -546,7 +547,7 @@ fn render_page(
             .items_center()
             .justify_center()
             .text_xs()
-            .text_color(ThemeTokens::color(tokens.text_muted))
+            .text_color(ThemeTokens::color(tokens.text_secondary))
             .child(text)
             .into_any_element();
     };
@@ -620,6 +621,7 @@ fn render_page(
 fn render_log(
     id: &'static str,
     entries: &std::collections::VecDeque<BrowserLogEntry>,
+    mono_family: &'static str,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let mut list = div()
@@ -634,7 +636,7 @@ fn render_log(
         .flex_col()
         .gap_1()
         .text_xs()
-        .font_family(MONO_FONT);
+        .font_family(mono_family);
     if entries.is_empty() {
         return list.child(
             div()

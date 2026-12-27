@@ -36,6 +36,26 @@ pub enum RightPaneTab {
     Browser,
 }
 
+impl RightPaneTab {
+    /// Returns `true` for tool kinds that support multiple simultaneous tabs.
+    #[must_use]
+    pub const fn allows_multiple(self) -> bool {
+        matches!(
+            self,
+            Self::Terminal | Self::SideChat | Self::Files | Self::Diffs
+        )
+    }
+}
+
+/// One open tab instance inside the Right Pane's tab strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RightPaneTabEntry {
+    pub id: u64,
+    pub kind: RightPaneTab,
+    /// 1-based instance number among tabs of the same `kind`.
+    pub instance: u32,
+}
+
 /// One question/answer exchange inside the Side Chat tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SideChatEntry {
@@ -570,12 +590,31 @@ pub struct FileRow {
     pub text: String,
 }
 
-/// Pure state for the Files viewer tab with line-range `@` mention formatting.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+/// One visible node in the expandable left-side file explorer tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileTreeRow {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub depth: usize,
+    pub expanded: bool,
+    pub loading: bool,
+}
+
+/// Pure state for the Files explorer + code viewer tab with line-range `@` mention formatting.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileViewerState {
     pub current_dir: Option<String>,
     pub requested_dir: Option<Option<String>>,
     pub entries: Vec<WorkspaceFileEntry>,
+    /// Cached directory listings keyed by relative directory path (`None` = workspace root).
+    pub dir_cache: HashMap<Option<String>, Vec<WorkspaceFileEntry>>,
+    /// Relative directory paths currently expanded in the explorer tree.
+    pub expanded_dirs: HashSet<String>,
+    /// Directories with an in-flight `ListWorkspaceFiles` request.
+    pub pending_dirs: HashSet<Option<String>>,
+    /// Whether the left-side file explorer column is visible.
+    pub explorer_open: bool,
     pub open_path: Option<String>,
     pub requested_file: Option<String>,
     pub start_line: usize,
@@ -586,12 +625,37 @@ pub struct FileViewerState {
     rows: CachedRows<FileRow>,
 }
 
+impl Default for FileViewerState {
+    fn default() -> Self {
+        Self {
+            current_dir: None,
+            requested_dir: None,
+            entries: Vec::new(),
+            dir_cache: HashMap::new(),
+            expanded_dirs: HashSet::new(),
+            pending_dirs: HashSet::new(),
+            explorer_open: true,
+            open_path: None,
+            requested_file: None,
+            start_line: 0,
+            total_lines: 0,
+            truncated: false,
+            content: String::new(),
+            selected_lines: None,
+            rows: None,
+        }
+    }
+}
+
 impl FileViewerState {
     /// Clears all directory, open file, and selection state.
     pub fn reset(&mut self) {
         self.current_dir = None;
         self.requested_dir = None;
         self.entries.clear();
+        self.dir_cache.clear();
+        self.expanded_dirs.clear();
+        self.pending_dirs.clear();
         self.open_path = None;
         self.requested_file = None;
         self.start_line = 0;
@@ -671,7 +735,98 @@ impl FileViewerState {
     /// Records the directory currently requested so late responses for earlier
     /// directories are ignored.
     pub fn expect_dir(&mut self, path: Option<String>) {
-        self.requested_dir = Some(path);
+        self.requested_dir = Some(path.clone());
+        self.pending_dirs.insert(path);
+    }
+
+    /// Marks a subdirectory in the tree as having an in-flight listing request
+    /// without changing `current_dir`.
+    pub fn expect_tree_dir(&mut self, path: Option<String>) {
+        self.pending_dirs.insert(path);
+    }
+
+    /// Toggles expansion of `dir_path` in the explorer tree.
+    /// Returns `true` if the directory needs to be fetched from the daemon.
+    pub fn toggle_dir(&mut self, dir_path: &str) -> bool {
+        if self.expanded_dirs.remove(dir_path) {
+            false
+        } else {
+            self.expanded_dirs.insert(dir_path.to_string());
+            let key = Some(dir_path.to_string());
+            if self.dir_cache.contains_key(&key) {
+                false
+            } else {
+                self.pending_dirs.insert(key);
+                true
+            }
+        }
+    }
+
+    /// Collapses all expanded folders in the explorer tree.
+    pub fn collapse_all_dirs(&mut self) {
+        self.expanded_dirs.clear();
+    }
+
+    /// Clears cached directory listings and returns the list of directories
+    /// (current root + expanded subdirectories) to re-fetch.
+    pub fn prepare_refresh(&mut self) -> Vec<Option<String>> {
+        self.dir_cache.clear();
+        let mut dirs = vec![self.current_dir.clone()];
+        self.pending_dirs.insert(self.current_dir.clone());
+        self.requested_dir = Some(self.current_dir.clone());
+        let mut expanded: Vec<String> = self.expanded_dirs.iter().cloned().collect();
+        expanded.sort();
+        for dir in expanded {
+            let key = Some(dir);
+            self.pending_dirs.insert(key.clone());
+            dirs.push(key);
+        }
+        dirs
+    }
+
+    /// Builds the flattened visible tree rows starting from `current_dir`,
+    /// sorting directories before files alphabetically.
+    #[must_use]
+    pub fn flattened_tree(&self) -> Vec<FileTreeRow> {
+        let mut out = Vec::new();
+        self.push_tree_level(&self.current_dir, 0, &mut out);
+        out
+    }
+
+    fn push_tree_level(&self, dir: &Option<String>, depth: usize, out: &mut Vec<FileTreeRow>) {
+        let entries: &[WorkspaceFileEntry] = self
+            .dir_cache
+            .get(dir)
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| {
+                if dir == &self.current_dir {
+                    self.entries.as_slice()
+                } else {
+                    &[]
+                }
+            });
+        for entry in entries {
+            let name = entry
+                .path
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&entry.path)
+                .to_string();
+            let expanded = entry.is_dir && self.expanded_dirs.contains(&entry.path);
+            let loading = expanded && self.pending_dirs.contains(&Some(entry.path.clone()));
+            out.push(FileTreeRow {
+                path: entry.path.clone(),
+                name,
+                is_dir: entry.is_dir,
+                depth,
+                expanded,
+                loading,
+            });
+            if expanded && depth < 12 {
+                self.push_tree_level(&Some(entry.path.clone()), depth + 1, out);
+            }
+        }
     }
 
     /// Records the file currently requested so late responses for earlier files
@@ -682,15 +837,25 @@ impl FileViewerState {
     }
 
     /// Applies a `WorkspaceFileList` response unless it is stale.
-    pub fn apply_file_list(&mut self, path: Option<String>, entries: Vec<WorkspaceFileEntry>) {
-        if let Some(ref expected) = self.requested_dir
-            && expected != &path
-        {
+    pub fn apply_file_list(&mut self, path: Option<String>, mut entries: Vec<WorkspaceFileEntry>) {
+        let is_pending_tree = self.pending_dirs.remove(&path);
+        let matches_requested = self.requested_dir.as_ref() == Some(&path);
+        if !is_pending_tree && self.requested_dir.is_some() && !matches_requested {
             return;
         }
-        self.current_dir = path;
-        self.entries = entries;
-        self.requested_dir = None;
+        entries.sort_by(|a, b| {
+            b.is_dir.cmp(&a.is_dir).then_with(|| {
+                a.path
+                    .to_ascii_lowercase()
+                    .cmp(&b.path.to_ascii_lowercase())
+            })
+        });
+        self.dir_cache.insert(path.clone(), entries.clone());
+        if matches_requested || (self.requested_dir.is_none() && path == self.current_dir) {
+            self.current_dir = path;
+            self.entries = entries;
+            self.requested_dir = None;
+        }
     }
 
     /// Applies a `WorkspaceFileContent` response unless it is stale.
@@ -823,12 +988,30 @@ pub struct LeftPaneState {
     pub thread_menu_session_id: Option<String>,
     /// Window-space `(x, y)` position where the 3-dots trigger was clicked.
     pub thread_menu_anchor: Option<(i32, i32)>,
+    /// Whether the inline "Add to project" picker inside the thread menu is expanded.
+    pub thread_menu_assign_open: bool,
     /// Session currently being renamed inline in the left pane.
     pub renaming_session_id: Option<String>,
     /// Editable draft title while `renaming_session_id` is active.
     pub rename_draft: String,
     /// Whether the collapsible `Archived` section in the left pane is expanded.
     pub show_archived: bool,
+    /// Project (`workspace_root`) whose 3-dots overflow menu is currently open.
+    pub project_menu_workspace: Option<String>,
+    /// Window-space `(x, y)` position where the project 3-dots trigger was clicked.
+    pub project_menu_anchor: Option<(i32, i32)>,
+    /// Normalized workspace keys pinned to the top of the project list.
+    pub pinned_projects: HashSet<String>,
+    /// Custom user-renamed display names keyed by normalized workspace key.
+    pub project_display_names: HashMap<String, String>,
+    /// Project (`workspace_root`) currently being renamed inline in the left pane.
+    pub renaming_project_workspace: Option<String>,
+    /// Editable draft display name while `renaming_project_workspace` is active.
+    pub project_rename_draft: String,
+    /// Normalized workspace keys whose chat lists are currently collapsed.
+    pub collapsed_projects: HashSet<String>,
+    /// Custom user-defined order of normalized workspace keys.
+    pub project_order: Vec<String>,
 }
 
 impl LeftPaneState {
@@ -909,6 +1092,7 @@ impl LeftPaneState {
     pub fn close_thread_menu(&mut self) {
         self.thread_menu_session_id = None;
         self.thread_menu_anchor = None;
+        self.thread_menu_assign_open = false;
     }
 
     /// Starts inline renaming for `session_id`, pre-filling `current_title`.
@@ -941,6 +1125,63 @@ impl LeftPaneState {
         pinned
     }
 
+    /// Returns unpinned, non-archived sessions that are not assigned to any project
+    /// (empty `workspace_root`), ordered most-recent first.
+    #[must_use]
+    pub fn unassigned_sessions<'a>(
+        &self,
+        sessions: &'a [SessionSummary],
+    ) -> Vec<&'a SessionSummary> {
+        let filter = self.thread_filter.trim().to_lowercase();
+        let mut unassigned: Vec<&'a SessionSummary> = sessions
+            .iter()
+            .filter(|s| {
+                !s.pinned
+                    && !s.archived
+                    && s.workspace_root.trim().is_empty()
+                    && s.title.to_lowercase().contains(&filter)
+            })
+            .collect();
+        unassigned.sort_by_key(|s| std::cmp::Reverse(session_activity_ts(s)));
+        unassigned
+    }
+
+    /// Returns all known non-empty project workspace roots in sidebar order.
+    #[must_use]
+    pub fn known_projects(
+        &self,
+        sessions: &[SessionSummary],
+        active_workspace: &str,
+    ) -> Vec<String> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut projects: Vec<String> = Vec::new();
+        let mut push_ws = |ws: &str| {
+            let trimmed = ws.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let key = normalize_workspace_key(trimmed);
+            if seen.insert(key) {
+                projects.push(trimmed.to_string());
+            }
+        };
+        for s in sessions {
+            push_ws(&s.workspace_root);
+        }
+        push_ws(active_workspace);
+        projects.sort_by_key(|ws_root| {
+            let key = normalize_workspace_key(ws_root);
+            let pinned = self.pinned_projects.contains(&key);
+            let pos = self
+                .project_order
+                .iter()
+                .position(|k| k == &key)
+                .unwrap_or(usize::MAX);
+            (!pinned, pos)
+        });
+        projects
+    }
+
     /// Groups unpinned, non-archived sessions matching `thread_filter` by workspace,
     /// ordered most-recent first within each workspace.
     #[must_use]
@@ -954,6 +1195,7 @@ impl LeftPaneState {
         for session in sessions.iter().filter(|session| {
             !session.pinned
                 && !session.archived
+                && !session.workspace_root.trim().is_empty()
                 && (session.title.to_lowercase().contains(&filter)
                     || session.workspace_root.to_lowercase().contains(&filter))
         }) {
@@ -969,7 +1211,150 @@ impl LeftPaneState {
         for (_, items) in &mut groups {
             items.sort_by_key(|s| std::cmp::Reverse(session_activity_ts(s)));
         }
+        let order_rank = |ws_root: &str| -> (bool, usize) {
+            let key = normalize_workspace_key(ws_root);
+            let pinned = self.pinned_projects.contains(&key);
+            let pos = self
+                .project_order
+                .iter()
+                .position(|k| k == &key)
+                .unwrap_or(usize::MAX);
+            (!pinned, pos)
+        };
+        groups.sort_by_key(|(ws_root, _)| order_rank(ws_root));
         groups
+    }
+
+    /// Closes any open project 3-dots overflow menu.
+    pub fn close_project_menu(&mut self) {
+        self.project_menu_workspace = None;
+        self.project_menu_anchor = None;
+    }
+
+    /// Returns `true` if the project is pinned to the top of the sidebar.
+    #[must_use]
+    pub fn is_project_pinned(&self, workspace_root: &str) -> bool {
+        self.pinned_projects
+            .contains(&normalize_workspace_key(workspace_root))
+    }
+
+    /// Toggles pin state for a project workspace.
+    pub fn toggle_pin_project(&mut self, workspace_root: &str) -> bool {
+        let key = normalize_workspace_key(workspace_root);
+        if self.pinned_projects.remove(&key) {
+            false
+        } else {
+            self.pinned_projects.insert(key);
+            true
+        }
+    }
+
+    /// Returns the display name for a project (custom renamed label or folder basename).
+    #[must_use]
+    pub fn project_display_name(&self, workspace_root: &str) -> String {
+        let key = normalize_workspace_key(workspace_root);
+        if let Some(custom) = self.project_display_names.get(&key)
+            && !custom.trim().is_empty()
+        {
+            return sanitize_single_line(custom);
+        }
+        let base = std::path::Path::new(workspace_root)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| workspace_root.to_string());
+        sanitize_single_line(&base)
+    }
+
+    /// Begins inline renaming for `workspace_root`.
+    pub fn start_project_rename(&mut self, workspace_root: String, current_name: &str) {
+        self.close_project_menu();
+        self.close_thread_menu();
+        self.renaming_session_id = None;
+        self.renaming_project_workspace = Some(workspace_root);
+        self.project_rename_draft = current_name.to_string();
+    }
+
+    /// Cancels any active inline project rename.
+    pub fn cancel_project_rename(&mut self) {
+        self.renaming_project_workspace = None;
+        self.project_rename_draft.clear();
+    }
+
+    /// Commits the active inline project rename, resetting to folder basename if blank.
+    pub fn commit_project_rename(&mut self) {
+        if let Some(ws_root) = self.renaming_project_workspace.take() {
+            let key = normalize_workspace_key(&ws_root);
+            let trimmed = self.project_rename_draft.trim().to_string();
+            if trimmed.is_empty() {
+                self.project_display_names.remove(&key);
+            } else {
+                self.project_display_names.insert(key, trimmed);
+            }
+        }
+        self.project_rename_draft.clear();
+    }
+
+    /// Returns `true` if the project's chat list is collapsed.
+    #[must_use]
+    pub fn is_project_collapsed(&self, workspace_root: &str) -> bool {
+        self.collapsed_projects
+            .contains(&normalize_workspace_key(workspace_root))
+    }
+
+    /// Toggles collapsed state for a project.
+    pub fn toggle_project_collapsed(&mut self, workspace_root: &str) -> bool {
+        let key = normalize_workspace_key(workspace_root);
+        if self.collapsed_projects.remove(&key) {
+            false
+        } else {
+            self.collapsed_projects.insert(key);
+            true
+        }
+    }
+
+    /// Moves `from_ws` to the position of `target_index` in the visible project list.
+    pub fn reorder_project(
+        &mut self,
+        current_order: &[String],
+        from_ws: &str,
+        target_index: usize,
+    ) {
+        let mut keys: Vec<String> = current_order
+            .iter()
+            .map(|w| normalize_workspace_key(w))
+            .collect();
+        let from_key = normalize_workspace_key(from_ws);
+        let Some(old_idx) = keys.iter().position(|k| k == &from_key) else {
+            return;
+        };
+        let item = keys.remove(old_idx);
+        let insert_idx = target_index.min(keys.len());
+        keys.insert(insert_idx, item);
+        self.project_order = keys;
+    }
+
+    /// Removes local UI metadata for a deleted project.
+    pub fn forget_project(&mut self, workspace_root: &str) {
+        let key = normalize_workspace_key(workspace_root);
+        self.pinned_projects.remove(&key);
+        self.project_display_names.remove(&key);
+        self.collapsed_projects.remove(&key);
+        self.project_order.retain(|k| k != &key);
+        if self
+            .project_menu_workspace
+            .as_deref()
+            .is_some_and(|w| normalize_workspace_key(w) == key)
+        {
+            self.close_project_menu();
+        }
+        if self
+            .renaming_project_workspace
+            .as_deref()
+            .is_some_and(|w| normalize_workspace_key(w) == key)
+        {
+            self.cancel_project_rename();
+        }
     }
 
     /// Returns archived sessions matching `thread_filter`, ordered most-recent first.
@@ -1037,12 +1422,18 @@ fn normalize_workspace_key(path: &str) -> String {
     }
 }
 
-/// Aggregate state for the tabbed Right Pane, including per-session terminals.
+/// Aggregate state for the tabbed Right Pane, including per-session terminals
+/// and multi-instance tabs for Terminal, Side Chat, Files, and Review.
 #[derive(Debug)]
 pub struct RightPaneState {
     pub active_tab: RightPaneTab,
-    /// Tabs currently opened by the user in the right pane's tab strip.
+    /// Distinct tab kinds currently open (synced with `tab_entries`).
     pub open_tabs: Vec<RightPaneTab>,
+    /// Ordered open tab instances in the right pane's tab strip.
+    pub tab_entries: Vec<RightPaneTabEntry>,
+    /// Currently active tab instance ID (if any).
+    pub active_tab_id: Option<u64>,
+    next_tab_id: u64,
     /// Whether the right pane is showing the centered tool launcher list instead
     /// of an open tab's view (e.g. on initial open or after clicking `+`).
     pub launcher_open: bool,
@@ -1050,6 +1441,10 @@ pub struct RightPaneState {
     pub diffs: DiffPanelState,
     pub files: FileViewerState,
     pub checkpoints: CheckpointsPanelState,
+    /// Saved per-tab-instance state for inactive tabs of multi-instance kinds.
+    side_chats_by_tab: HashMap<u64, SideChatPanelState>,
+    files_by_tab: HashMap<u64, FileViewerState>,
+    diffs_by_tab: HashMap<u64, DiffPanelState>,
     pub terminals: HashMap<String, TerminalScreen>,
     pub browser: BrowserView,
     /// Which output each terminal screen shows.
@@ -1061,11 +1456,17 @@ impl Default for RightPaneState {
         Self {
             active_tab: RightPaneTab::default(),
             open_tabs: Vec::new(),
+            tab_entries: Vec::new(),
+            active_tab_id: None,
+            next_tab_id: 1,
             launcher_open: true,
             side_chat: SideChatPanelState::default(),
             diffs: DiffPanelState::default(),
             files: FileViewerState::default(),
             checkpoints: CheckpointsPanelState::default(),
+            side_chats_by_tab: HashMap::new(),
+            files_by_tab: HashMap::new(),
+            diffs_by_tab: HashMap::new(),
             terminals: HashMap::new(),
             browser: BrowserView::default(),
             terminal_positions: HashMap::new(),
@@ -1080,13 +1481,116 @@ struct TerminalPosition {
 }
 
 impl RightPaneState {
-    /// Opens `tab` in the right pane's tab strip (without duplicating it) and
-    /// switches away from the launcher view to display it.
-    pub fn open_tab(&mut self, tab: RightPaneTab) {
-        if !self.open_tabs.contains(&tab) {
-            self.open_tabs.push(tab);
+    fn sync_open_tabs(&mut self) {
+        self.open_tabs.clear();
+        for entry in &self.tab_entries {
+            if !self.open_tabs.contains(&entry.kind) {
+                self.open_tabs.push(entry.kind);
+            }
         }
+    }
+
+    fn save_active_tab_state(&mut self) {
+        let Some(active_id) = self.active_tab_id else {
+            return;
+        };
+        let Some(entry) = self.tab_entries.iter().find(|e| e.id == active_id).copied() else {
+            return;
+        };
+        match entry.kind {
+            RightPaneTab::SideChat => {
+                let state = std::mem::take(&mut self.side_chat);
+                self.side_chats_by_tab.insert(active_id, state);
+            }
+            RightPaneTab::Files => {
+                let state = std::mem::take(&mut self.files);
+                self.files_by_tab.insert(active_id, state);
+            }
+            RightPaneTab::Diffs => {
+                let state = std::mem::take(&mut self.diffs);
+                self.diffs_by_tab.insert(active_id, state);
+            }
+            RightPaneTab::Terminal | RightPaneTab::Checkpoints | RightPaneTab::Browser => {}
+        }
+    }
+
+    fn load_tab_state(&mut self, entry: RightPaneTabEntry) {
+        match entry.kind {
+            RightPaneTab::SideChat => {
+                self.side_chat = self.side_chats_by_tab.remove(&entry.id).unwrap_or_default();
+            }
+            RightPaneTab::Files => {
+                self.files = self.files_by_tab.remove(&entry.id).unwrap_or_default();
+            }
+            RightPaneTab::Diffs => {
+                self.diffs = self.diffs_by_tab.remove(&entry.id).unwrap_or_default();
+            }
+            RightPaneTab::Terminal | RightPaneTab::Checkpoints | RightPaneTab::Browser => {}
+        }
+    }
+
+    fn next_instance_number(&self, kind: RightPaneTab) -> u32 {
+        let used: HashSet<u32> = self
+            .tab_entries
+            .iter()
+            .filter(|e| e.kind == kind)
+            .map(|e| e.instance)
+            .collect();
+        let mut n = 1u32;
+        while used.contains(&n) {
+            n += 1;
+        }
+        n
+    }
+
+    /// Opens `tab` in the right pane's tab strip (focusing an existing instance
+    /// if already open, or creating one) and switches away from the launcher.
+    pub fn open_tab(&mut self, tab: RightPaneTab) {
+        if let Some(existing) = self.tab_entries.iter().find(|e| e.kind == tab).copied() {
+            self.activate_tab_id(existing.id);
+        } else {
+            self.open_new_tab(tab);
+        }
+    }
+
+    /// Opens a fresh tab instance for `tab` when `tab.allows_multiple()`, or
+    /// focuses the existing tab for singleton kinds (`Checkpoints`, `Browser`).
+    pub fn open_new_tab(&mut self, tab: RightPaneTab) -> u64 {
+        if !tab.allows_multiple()
+            && let Some(existing) = self.tab_entries.iter().find(|e| e.kind == tab).copied()
+        {
+            self.activate_tab_id(existing.id);
+            return existing.id;
+        }
+        self.save_active_tab_state();
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let instance = self.next_instance_number(tab);
+        let entry = RightPaneTabEntry {
+            id,
+            kind: tab,
+            instance,
+        };
+        self.tab_entries.push(entry);
+        self.active_tab_id = Some(id);
         self.active_tab = tab;
+        self.launcher_open = false;
+        self.load_tab_state(entry);
+        self.sync_open_tabs();
+        id
+    }
+
+    /// Activates an already-open tab instance by its unique `id`.
+    pub fn activate_tab_id(&mut self, id: u64) {
+        let Some(entry) = self.tab_entries.iter().find(|e| e.id == id).copied() else {
+            return;
+        };
+        if self.active_tab_id != Some(id) {
+            self.save_active_tab_state();
+            self.active_tab_id = Some(id);
+            self.active_tab = entry.kind;
+            self.load_tab_state(entry);
+        }
         self.launcher_open = false;
     }
 
@@ -1095,17 +1599,105 @@ impl RightPaneState {
         self.launcher_open = true;
     }
 
-    /// Closes `tab` from the tab strip, falling back to an adjacent open tab or
-    /// returning to the launcher list when the last tab is closed.
+    /// Closes the active (or first) tab of kind `tab`.
     pub fn close_tab(&mut self, tab: RightPaneTab) {
-        let Some(pos) = self.open_tabs.iter().position(|t| *t == tab) else {
-            return;
-        };
-        self.open_tabs.remove(pos);
-        if self.open_tabs.is_empty() {
+        let target_id = self
+            .active_tab_id
+            .filter(|id| {
+                self.tab_entries
+                    .iter()
+                    .any(|e| e.id == *id && e.kind == tab)
+            })
+            .or_else(|| {
+                self.tab_entries
+                    .iter()
+                    .find(|e| e.kind == tab)
+                    .map(|e| e.id)
+            });
+        if let Some(id) = target_id {
+            let _ = self.close_tab_id(id);
+        }
+    }
+
+    /// Closes the specific tab instance `id`, returning the removed entry.
+    pub fn close_tab_id(&mut self, id: u64) -> Option<RightPaneTabEntry> {
+        let pos = self.tab_entries.iter().position(|e| e.id == id)?;
+        let was_active = self.active_tab_id == Some(id);
+        let removed = self.tab_entries.remove(pos);
+        self.side_chats_by_tab.remove(&id);
+        self.files_by_tab.remove(&id);
+        self.diffs_by_tab.remove(&id);
+        if was_active {
+            match removed.kind {
+                RightPaneTab::SideChat => self.side_chat.clear(),
+                RightPaneTab::Files => self.files.reset(),
+                RightPaneTab::Diffs => self.diffs.reset(),
+                RightPaneTab::Terminal | RightPaneTab::Checkpoints | RightPaneTab::Browser => {}
+            }
+            self.active_tab_id = None;
+        }
+        self.sync_open_tabs();
+        if self.tab_entries.is_empty() {
             self.launcher_open = true;
-        } else if !self.launcher_open && self.active_tab == tab {
-            self.active_tab = self.open_tabs[pos.min(self.open_tabs.len() - 1)];
+            self.active_tab_id = None;
+        } else if was_active {
+            let next = self.tab_entries[pos.min(self.tab_entries.len() - 1)];
+            self.active_tab_id = Some(next.id);
+            self.active_tab = next.kind;
+            self.load_tab_state(next);
+        }
+        Some(removed)
+    }
+
+    /// Returns the currently active tab entry, if any (even if launcher is open).
+    #[must_use]
+    pub fn active_entry(&self) -> Option<RightPaneTabEntry> {
+        let id = self.active_tab_id?;
+        self.tab_entries.iter().find(|e| e.id == id).copied()
+    }
+
+    /// Returns the number of currently open tabs of kind `tab`.
+    #[must_use]
+    pub fn count_tabs_of_kind(&self, tab: RightPaneTab) -> usize {
+        self.tab_entries.iter().filter(|e| e.kind == tab).count()
+    }
+
+    /// Returns the daemon/screen terminal key for a specific tab entry.
+    /// Instance 1 uses the raw `session_id` for full compatibility with daemon/TUI;
+    /// extra terminal tabs get isolated `"{session_id}--term-{id}"` PTY keys.
+    #[must_use]
+    pub fn terminal_key_for_entry(session_id: &str, entry: RightPaneTabEntry) -> String {
+        if entry.instance <= 1 {
+            session_id.to_string()
+        } else {
+            format!("{session_id}--term-{}", entry.id)
+        }
+    }
+
+    /// Returns the terminal key for the currently active terminal tab (or `session_id`
+    /// when no secondary terminal tab is active).
+    #[must_use]
+    pub fn active_terminal_key(&self, session_id: &str) -> String {
+        if let Some(entry) = self.active_entry()
+            && entry.kind == RightPaneTab::Terminal
+        {
+            return Self::terminal_key_for_entry(session_id, entry);
+        }
+        session_id.to_string()
+    }
+
+    /// Returns the open file path (if any) for a specific `Files` tab entry.
+    #[must_use]
+    pub fn open_file_path_for_tab(&self, entry: RightPaneTabEntry) -> Option<&str> {
+        if entry.kind != RightPaneTab::Files {
+            return None;
+        }
+        if self.active_tab_id == Some(entry.id) {
+            self.files.open_path.as_deref()
+        } else {
+            self.files_by_tab
+                .get(&entry.id)
+                .and_then(|f| f.open_path.as_deref())
         }
     }
 
@@ -1119,7 +1711,7 @@ impl RightPaneState {
     /// Returns the currently visible tab, or `None` when the launcher is shown.
     #[must_use]
     pub fn visible_tab(&self) -> Option<RightPaneTab> {
-        if self.launcher_open || self.open_tabs.is_empty() {
+        if self.launcher_open || self.tab_entries.is_empty() {
             None
         } else {
             Some(self.active_tab)
@@ -1133,6 +1725,9 @@ impl RightPaneState {
         self.diffs.reset();
         self.files.reset();
         self.checkpoints.reset();
+        self.side_chats_by_tab.clear();
+        self.files_by_tab.clear();
+        self.diffs_by_tab.clear();
         self.reset_browser();
     }
 
@@ -1391,5 +1986,103 @@ mod tests {
         assert!(right.open_tabs.is_empty());
         assert!(right.launcher_open);
         assert_eq!(right.visible_tab(), None);
+    }
+
+    #[test]
+    fn right_pane_supports_multiple_terminal_side_chat_files_and_review_tabs() {
+        let mut right = RightPaneState::default();
+
+        // Open two Terminal tabs -> distinct PTY keys.
+        let t1 = right.open_new_tab(RightPaneTab::Terminal);
+        assert_eq!(right.active_terminal_key("sess-1"), "sess-1");
+        let t2 = right.open_new_tab(RightPaneTab::Terminal);
+        assert_ne!(t1, t2);
+        assert_eq!(right.count_tabs_of_kind(RightPaneTab::Terminal), 2);
+        assert_eq!(
+            right.active_terminal_key("sess-1"),
+            format!("sess-1--term-{t2}")
+        );
+
+        // Open two Files tabs -> independent open_path preserved across switches.
+        let f1 = right.open_new_tab(RightPaneTab::Files);
+        right.files.open_path = Some("src/main.rs".to_string());
+        let f2 = right.open_new_tab(RightPaneTab::Files);
+        assert_eq!(right.files.open_path, None);
+        right.files.open_path = Some("src/theme.rs".to_string());
+
+        right.activate_tab_id(f1);
+        assert_eq!(right.files.open_path.as_deref(), Some("src/main.rs"));
+        right.activate_tab_id(f2);
+        assert_eq!(right.files.open_path.as_deref(), Some("src/theme.rs"));
+
+        // History (Checkpoints) remains singleton.
+        let h1 = right.open_new_tab(RightPaneTab::Checkpoints);
+        let h2 = right.open_new_tab(RightPaneTab::Checkpoints);
+        assert_eq!(h1, h2);
+        assert_eq!(right.count_tabs_of_kind(RightPaneTab::Checkpoints), 1);
+
+        // Closing t2 leaves t1 intact.
+        let removed = right.close_tab_id(t2);
+        assert_eq!(removed.map(|e| e.id), Some(t2));
+        assert_eq!(right.count_tabs_of_kind(RightPaneTab::Terminal), 1);
+    }
+
+    #[test]
+    fn file_explorer_tree_sorts_dirs_first_and_expands_nested_folders() {
+        let mut files = FileViewerState::default();
+        assert!(files.explorer_open);
+
+        files.expect_dir(None);
+        files.apply_file_list(
+            None,
+            vec![
+                WorkspaceFileEntry {
+                    path: "README.md".to_string(),
+                    is_dir: false,
+                    size_bytes: Some(100),
+                },
+                WorkspaceFileEntry {
+                    path: "src".to_string(),
+                    is_dir: true,
+                    size_bytes: None,
+                },
+                WorkspaceFileEntry {
+                    path: "Cargo.toml".to_string(),
+                    is_dir: false,
+                    size_bytes: Some(200),
+                },
+            ],
+        );
+
+        let root_rows = files.flattened_tree();
+        assert_eq!(
+            root_rows
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["src", "Cargo.toml", "README.md"]
+        );
+
+        // Expanding `src` requests its children once and flattens them at depth 1.
+        assert!(files.toggle_dir("src"));
+        files.apply_file_list(
+            Some("src".to_string()),
+            vec![WorkspaceFileEntry {
+                path: "src/main.rs".to_string(),
+                is_dir: false,
+                size_bytes: Some(50),
+            }],
+        );
+
+        let expanded_rows = files.flattened_tree();
+        assert_eq!(expanded_rows.len(), 4);
+        assert_eq!(expanded_rows[0].name, "src");
+        assert!(expanded_rows[0].expanded);
+        assert_eq!(expanded_rows[1].name, "main.rs");
+        assert_eq!(expanded_rows[1].depth, 1);
+
+        // Collapsing all returns to the 3 root entries.
+        files.collapse_all_dirs();
+        assert_eq!(files.flattened_tree().len(), 3);
     }
 }

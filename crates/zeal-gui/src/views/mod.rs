@@ -34,14 +34,15 @@ use crate::shortcuts::{Movement, ShortcutAction, scrolled};
 use crate::state::{GuiState, NewProjectField, NewProjectMode, format_prompt_with_attachments};
 use crate::terminal_model::TerminalModifiers;
 use crate::text_cursor::{CursorStep, TextCursor};
-use crate::theme::{SurfaceStyle, ThemeTokens, parse_hex_rgb};
+use crate::theme::{SurfaceStyle, ThemeMode, ThemeTokens, parse_hex_rgb, radius};
 use gpui::{
-    Bounds, ClipboardItem, Context, CursorStyle, FocusHandle, IntoElement, KeyDownEvent,
+    Bounds, BoxShadow, ClipboardItem, Context, CursorStyle, FocusHandle, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, PathPromptOptions, Pixels, Point,
-    Render, ScrollHandle, Size, Styled, TextLayout, Window, WindowAppearance, div, font,
-    prelude::*, px,
+    Render, ScrollHandle, Size, Styled, TextLayout, Window, WindowAppearance, div, font, point,
+    prelude::*, px, rgba,
 };
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -62,7 +63,7 @@ const DRAIN_BUDGET: Duration = Duration::from_millis(8);
 const DRAIN_PAUSE: Duration = Duration::from_millis(4);
 /// Terminal output that is processed between two looks at the clock.
 const TERMINAL_SLICE_BYTES: usize = 2048;
-pub(crate) const TERM_PADDING_PX: f32 = 8.0;
+pub(crate) const TERM_PADDING_PX: f32 = 14.0;
 /// Files that the palette shows for a query.
 const PALETTE_FILE_LIMIT: u32 = 50;
 const DEFAULT_TERMINAL_GRID: (u16, u16) = (24, 80);
@@ -105,7 +106,7 @@ pub(crate) fn text_tooltip(
 ) -> impl Fn(&mut Window, &mut gpui::App) -> gpui::AnyView + 'static {
     let text = text.into();
     let bg = tokens.popover_bg();
-    let border = tokens.border_hairline;
+    let border = tokens.border_subtle;
     let fg = tokens.text_primary;
     move |_w, cx| {
         let text = text.clone();
@@ -119,7 +120,7 @@ pub(crate) fn text_tooltip(
     }
 }
 
-/// Renders a crisp, blinking accent-colored vertical text caret with zero
+/// Renders a crisp, blinking neutral vertical text caret with zero
 /// layout width so focusing or blurring an input never shifts placeholder text.
 pub(crate) fn caret_bar(visible: bool, height_px: f32, tokens: &ThemeTokens) -> impl IntoElement {
     div()
@@ -132,20 +133,33 @@ pub(crate) fn caret_bar(visible: bool, height_px: f32, tokens: &ThemeTokens) -> 
         .child(
             div()
                 .absolute()
-                .left_0()
+                .left(px(-1.0))
                 .top(px(1.0))
                 .w(px(1.5))
                 .h(px(height_px))
                 .rounded_full()
-                .bg(ThemeTokens::color(tokens.accent))
+                .bg(ThemeTokens::color(tokens.text_primary))
                 .opacity(if visible { 1.0 } else { 0.0 }),
         )
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ProjectDragState {
+    pub workspace_root: String,
+    pub display_name: String,
+    pub start_y: f32,
+    pub current_y: f32,
+    pub active: bool,
+    pub was_collapsed: bool,
+    pub target_index: usize,
+    pub project_order: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PaneResizeSide {
+pub(crate) enum PaneResizeSide {
     Left,
     Right,
+    FileExplorer,
 }
 
 /// Root GPUI view binding [`GuiState`] to [`GuiBridge`].
@@ -173,7 +187,19 @@ pub struct ZealGuiApp {
     pub(crate) chat_scroll: ScrollHandle,
     pub(crate) settings_scroll: ScrollHandle,
     last_applied_surface: SurfaceStyle,
+    last_applied_theme_mode: ThemeMode,
+    last_applied_window_opacity: u8,
     last_applied_rem_size: f32,
+    pub(crate) theme_preset_menu_open: bool,
+    pub(crate) ui_font_menu_open: bool,
+    pub(crate) mono_font_menu_open: bool,
+    pub(crate) side_model_menu_open: bool,
+    pub(crate) opacity_dragging: bool,
+    pub(crate) opacity_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(crate) project_expand_anims: HashMap<String, SmoothValue>,
+    pub(crate) project_expand_values: HashMap<String, f32>,
+    pub(crate) project_drag: Option<ProjectDragState>,
+    pub(crate) project_header_bounds: Rc<RefCell<Vec<(String, f32, f32)>>>,
     left_pane_anim: SmoothValue,
     right_pane_anim: SmoothValue,
     context_gauge_anim: SmoothValue,
@@ -190,7 +216,8 @@ pub struct ZealGuiApp {
     pub(crate) reasoning_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     left_pane_width_override: Option<f32>,
     right_pane_width_override: Option<f32>,
-    resizing_pane: Option<PaneResizeSide>,
+    pub(crate) file_explorer_width_override: Option<f32>,
+    pub(crate) resizing_pane: Option<PaneResizeSide>,
     pub(crate) last_caret_activity: Instant,
     pub(crate) caret_visible: bool,
     pub(crate) composer_layout: Rc<RefCell<Option<TextLayout>>>,
@@ -256,6 +283,14 @@ impl ZealGuiApp {
         };
 
         let last_applied_surface = state.surface_style;
+        let last_applied_theme_mode = state.theme_mode;
+        let last_applied_window_opacity = state.appearance.window_opacity;
+        crate::backdrop::apply_window_backdrop(
+            window,
+            last_applied_surface,
+            last_applied_window_opacity,
+            last_applied_theme_mode,
+        );
         let last_applied_rem_size = state.appearance.rem_size_px();
         let left_init = if state.left_pane_open { 1.0 } else { 0.0 };
         let right_init = if state.right_pane_open { 1.0 } else { 0.0 };
@@ -289,7 +324,19 @@ impl ZealGuiApp {
             chat_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
             last_applied_surface,
+            last_applied_theme_mode,
+            last_applied_window_opacity,
             last_applied_rem_size,
+            theme_preset_menu_open: false,
+            ui_font_menu_open: false,
+            mono_font_menu_open: false,
+            side_model_menu_open: false,
+            opacity_dragging: false,
+            opacity_slider_bounds: Rc::new(RefCell::new(None)),
+            project_expand_anims: HashMap::new(),
+            project_expand_values: HashMap::new(),
+            project_drag: None,
+            project_header_bounds: Rc::new(RefCell::new(Vec::new())),
             left_pane_anim: SmoothValue::new(left_init, PANE_SLIDE_DURATION),
             right_pane_anim: SmoothValue::new(right_init, PANE_SLIDE_DURATION),
             context_gauge_anim: SmoothValue::new(gauge_init, CONTEXT_RING_DURATION),
@@ -306,6 +353,7 @@ impl ZealGuiApp {
             reasoning_slider_bounds: Rc::new(RefCell::new(None)),
             left_pane_width_override: None,
             right_pane_width_override: None,
+            file_explorer_width_override: None,
             resizing_pane: None,
             last_caret_activity: Instant::now(),
             caret_visible: true,
@@ -607,6 +655,15 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn create_new_session(&mut self, cx: &mut Context<Self>) {
+        let ws = self.state.workspace_root.clone();
+        self.create_new_session_in_workspace(ws, cx);
+    }
+
+    pub(crate) fn create_new_session_in_workspace(
+        &mut self,
+        workspace_root: String,
+        cx: &mut Context<Self>,
+    ) {
         // Prefer the user's current active session settings, falling back to CLI launch flags.
         let backend = Some(self.state.active_backend).or(self.launch_backend);
         let model = self
@@ -621,10 +678,14 @@ impl ZealGuiApp {
             .clone()
             .or_else(|| self.launch_acp_agent.clone());
 
+        self.state.workspace_root = workspace_root.clone();
         self.state.begin_new_session();
         self.initial_list_requested = false;
+        self.send(ClientCommand::GetWorkspaceInfo {
+            workspace_root: workspace_root.clone(),
+        });
         self.send(ClientCommand::CreateSession {
-            workspace_root: self.state.workspace_root.clone(),
+            workspace_root,
             title: None,
             backend,
             model,
@@ -632,6 +693,64 @@ impl ZealGuiApp {
             acp_agent,
             reasoning_effort: None,
         });
+        cx.notify();
+    }
+
+    pub(crate) fn copy_project_name(&mut self, display_name: String, cx: &mut Context<Self>) {
+        self.state.left_pane.close_project_menu();
+        cx.write_to_clipboard(ClipboardItem::new_string(display_name.clone()));
+        self.state.status_message = Some(format!(
+            "Copied \"{}\"",
+            sanitize_single_line(&display_name)
+        ));
+        cx.notify();
+    }
+
+    pub(crate) fn open_project_in_explorer(
+        &mut self,
+        workspace_root: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.left_pane.close_project_menu();
+        #[cfg(target_os = "windows")]
+        let res = std::process::Command::new("explorer")
+            .arg(workspace_root)
+            .spawn();
+        #[cfg(target_os = "macos")]
+        let res = std::process::Command::new("open")
+            .arg(workspace_root)
+            .spawn();
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let res = std::process::Command::new("xdg-open")
+            .arg(workspace_root)
+            .spawn();
+        if let Err(err) = res {
+            self.state.status_message = Some(format!("Could not open folder: {err}"));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn request_delete_project(
+        &mut self,
+        workspace_root: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.left_pane.close_project_menu();
+        let display_name = self.state.left_pane.project_display_name(&workspace_root);
+        let target_norm = workspace_root.replace('\\', "/").to_lowercase();
+        let session_ids: Vec<String> = self
+            .state
+            .sessions
+            .iter()
+            .filter(|s| s.workspace_root.replace('\\', "/").to_lowercase() == target_norm)
+            .map(|s| s.session_id.clone())
+            .collect();
+        self.state
+            .request_confirmation(PendingConfirmation::DeleteProject {
+                workspace_root,
+                display_name,
+                session_ids,
+            });
         cx.notify();
     }
 
@@ -728,6 +847,72 @@ impl ZealGuiApp {
         }
     }
 
+    pub(crate) fn assign_session_to_project(
+        &mut self,
+        session_id: String,
+        workspace_root: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.left_pane.close_thread_menu();
+        let trimmed = workspace_root.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(session) = self
+            .state
+            .sessions
+            .iter_mut()
+            .find(|s| s.session_id == session_id)
+        {
+            session.workspace_root = trimmed.clone();
+        }
+        if self.state.active_session_id.as_deref() == Some(session_id.as_str()) {
+            self.state.workspace_root = trimmed.clone();
+            self.send(ClientCommand::GetWorkspaceInfo {
+                workspace_root: trimmed.clone(),
+            });
+            self.send(ClientCommand::GetWorkspaceTrust {
+                workspace: WorkspaceRef::Path {
+                    workspace_root: trimmed.clone(),
+                },
+            });
+        }
+        let proj_name = self.state.left_pane.project_display_name(&trimmed);
+        self.send(ClientCommand::MoveSessionWorkspace {
+            session_id,
+            workspace_root: trimmed,
+        });
+        self.state.status_message = Some(format!("Added chat to {proj_name}"));
+        cx.notify();
+    }
+
+    pub(crate) fn browse_and_assign_session_to_project(
+        &mut self,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.left_pane.close_thread_menu();
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose project folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let ws_root = path.to_string_lossy().into_owned();
+            let _ = this.update(cx, |app, cx| {
+                app.assign_session_to_project(session_id, ws_root, cx);
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn delete_session(&mut self, session_id: String, cx: &mut Context<Self>) {
         self.state.left_pane.close_thread_menu();
         if self.state.left_pane.renaming_session_id.as_deref() == Some(session_id.as_str()) {
@@ -807,6 +992,7 @@ impl ZealGuiApp {
             && current_spec.acp_agent == spec.acp_agent
         {
             self.state.model_menu_open = false;
+            self.side_model_menu_open = false;
             self.reasoning_dragging = false;
             self.reasoning_drag_fraction = None;
             self.reasoning_drag_preview_level = None;
@@ -882,6 +1068,116 @@ impl ZealGuiApp {
             });
         }
         cx.notify();
+    }
+
+    pub(crate) fn start_project_pointer_down(
+        &mut self,
+        workspace_root: String,
+        display_name: String,
+        pointer_y: Pixels,
+        project_order: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let was_collapsed = self.state.left_pane.is_project_collapsed(&workspace_root);
+        let initial_idx = project_order
+            .iter()
+            .position(|w| {
+                w.replace('\\', "/").to_lowercase()
+                    == workspace_root.replace('\\', "/").to_lowercase()
+            })
+            .unwrap_or(0);
+        self.project_drag = Some(ProjectDragState {
+            workspace_root,
+            display_name,
+            start_y: f32::from(pointer_y),
+            current_y: f32::from(pointer_y),
+            active: false,
+            was_collapsed,
+            target_index: initial_idx,
+            project_order,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn update_project_drag(&mut self, pointer_y: Pixels, cx: &mut Context<Self>) {
+        let y = f32::from(pointer_y);
+        let Some(drag) = self.project_drag.as_mut() else {
+            return;
+        };
+        drag.current_y = y;
+        if !drag.active && (y - drag.start_y).abs() > 5.0 {
+            drag.active = true;
+            // Smoothly retract chats inside the project while dragging.
+            let key = drag.workspace_root.replace('\\', "/").to_lowercase();
+            self.state.left_pane.collapsed_projects.insert(key);
+            self.state.left_pane.close_project_menu();
+            self.state.left_pane.close_thread_menu();
+        }
+        if drag.active {
+            let bounds = self.project_header_bounds.borrow();
+            if !bounds.is_empty() {
+                let mut target = bounds.len().saturating_sub(1);
+                for (idx, (_, top, height)) in bounds.iter().enumerate() {
+                    let mid = top + height * 0.5;
+                    if y < mid {
+                        target = idx;
+                        break;
+                    }
+                }
+                drag.target_index = target;
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn finish_project_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.project_drag.take() else {
+            return;
+        };
+        if drag.active {
+            self.state.left_pane.reorder_project(
+                &drag.project_order,
+                &drag.workspace_root,
+                drag.target_index,
+            );
+            // Smoothly re-expand the project if it was expanded before dragging.
+            if !drag.was_collapsed {
+                let key = drag.workspace_root.replace('\\', "/").to_lowercase();
+                self.state.left_pane.collapsed_projects.remove(&key);
+            }
+        } else {
+            // Short click without dragging: toggle expand/collapse smoothly.
+            self.state
+                .left_pane
+                .toggle_project_collapsed(&drag.workspace_root);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn update_opacity_drag(&mut self, pointer_x: Pixels, cx: &mut Context<Self>) {
+        let Some(bounds) = *self.opacity_slider_bounds.borrow() else {
+            return;
+        };
+        let frac = slider_fraction_from_x(
+            f32::from(pointer_x),
+            f32::from(bounds.origin.x),
+            f32::from(bounds.size.width),
+            7.0,
+        );
+        let pct = (35.0 + frac * 65.0).round().clamp(35.0, 100.0) as u8;
+        if self.state.appearance.window_opacity != pct {
+            self.state.appearance.window_opacity = pct;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn finish_opacity_drag(&mut self, cx: &mut Context<Self>) {
+        if !self.opacity_dragging {
+            return;
+        }
+        self.opacity_dragging = false;
+        let pct = self.state.appearance.window_opacity.clamp(35, 100);
+        self.set_config_value("appearance", "window_opacity", &pct.to_string(), cx);
     }
 
     pub(crate) fn update_reasoning_drag(&mut self, pointer_x: Pixels, cx: &mut Context<Self>) {
@@ -1028,6 +1324,24 @@ impl ZealGuiApp {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = this.update(cx, |app, cx| {
                     app.state.attach_files(paths);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_side_attach_file_picker(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files to side chat".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update(cx, |app, cx| {
+                    app.state.attach_side_files(paths);
                     cx.notify();
                 });
             }
@@ -1366,7 +1680,7 @@ impl ZealGuiApp {
     pub(crate) fn resize_terminal(&mut self, area: Size<Pixels>, cx: &mut Context<Self>) {
         self.terminal_area = Some(area);
         let (rows, cols) = self.terminal_grid();
-        let Some(session_id) = self.state.active_session_id.clone() else {
+        let Some(session_id) = self.state.active_terminal_session_key() else {
             return;
         };
         let Some(screen) = self.state.active_terminal_mut() else {
@@ -1410,6 +1724,25 @@ impl ZealGuiApp {
         self.state.right_pane_open = true;
         self.state.saved_panes_before_focus = None;
         self.state.right_pane.open_tab(tab);
+        self.after_right_tab_activated(tab, cx);
+    }
+
+    pub(crate) fn open_new_right_tab(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {
+        self.state.right_pane_open = true;
+        self.state.saved_panes_before_focus = None;
+        self.state.right_pane.open_new_tab(tab);
+        self.after_right_tab_activated(tab, cx);
+    }
+
+    pub(crate) fn activate_right_tab_id(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.state.right_pane_open = true;
+        self.state.saved_panes_before_focus = None;
+        self.state.right_pane.activate_tab_id(id);
+        let tab = self.state.right_pane.active_tab;
+        self.after_right_tab_activated(tab, cx);
+    }
+
+    fn after_right_tab_activated(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {
         if tab == RightPaneTab::Terminal {
             self.state.input_focus = InputFocus::Terminal;
         } else if matches!(
@@ -1425,8 +1758,19 @@ impl ZealGuiApp {
         cx.notify();
     }
 
-    pub(crate) fn close_right_tab(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {
-        self.state.right_pane.close_tab(tab);
+    pub(crate) fn close_right_tab_id(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(removed) = self.state.right_pane.close_tab_id(id)
+            && removed.kind == RightPaneTab::Terminal
+            && removed.instance > 1
+            && let Some(base_sid) = self.state.active_session_id.as_deref()
+        {
+            let term_key =
+                crate::right_pane::RightPaneState::terminal_key_for_entry(base_sid, removed);
+            self.state.right_pane.terminals.remove(&term_key);
+            self.send(ClientCommand::CloseTerminal {
+                session_id: term_key,
+            });
+        }
         match self.state.right_pane.visible_tab() {
             Some(RightPaneTab::Terminal) => {
                 self.state.input_focus = InputFocus::Terminal;
@@ -1452,9 +1796,13 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn toggle_right_launcher(&mut self, cx: &mut Context<Self>) {
-        if self.state.right_pane.launcher_open && !self.state.right_pane.open_tabs.is_empty() {
-            let tab = self.state.right_pane.active_tab;
-            self.select_right_tab(tab, cx);
+        if self.state.right_pane.launcher_open && !self.state.right_pane.tab_entries.is_empty() {
+            if let Some(id) = self.state.right_pane.active_tab_id {
+                self.activate_right_tab_id(id, cx);
+            } else {
+                let tab = self.state.right_pane.active_tab;
+                self.select_right_tab(tab, cx);
+            }
         } else {
             self.state.right_pane.show_launcher();
             if self.state.input_focus.is_in_right_pane() {
@@ -1465,7 +1813,7 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn restart_terminal(&mut self, cx: &mut Context<Self>) {
-        let Some(session_id) = self.state.active_session_id.clone() else {
+        let Some(session_id) = self.state.active_terminal_session_key() else {
             return;
         };
         let (rows, cols) = self.terminal_grid();
@@ -1490,7 +1838,7 @@ impl ZealGuiApp {
 
     pub(crate) fn close_terminal(&mut self, cx: &mut Context<Self>) {
         if self.is_shell_running()
-            && let Some(session_id) = self.state.active_session_id.clone()
+            && let Some(session_id) = self.state.active_terminal_session_key()
         {
             self.state
                 .request_confirmation(PendingConfirmation::CloseTerminal { session_id });
@@ -1577,10 +1925,15 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn submit_side_chat(&mut self, cx: &mut Context<Self>) {
-        let content = self.state.side_chat_input.trim().to_string();
-        if content.is_empty() {
+        let raw = self.state.side_chat_input.trim().to_string();
+        if raw.is_empty() && self.state.side_attached_files.is_empty() {
             return;
         }
+        let content = format_prompt_with_attachments(
+            &raw,
+            &self.state.side_attached_files,
+            &self.state.workspace_root,
+        );
         let Some(sid) = self.state.active_session_id.as_deref() else {
             return;
         };
@@ -1591,6 +1944,7 @@ impl ZealGuiApp {
             .build_send_command(sid, content, false);
         if self.send(cmd) {
             self.state.side_chat_input.clear();
+            self.state.side_attached_files.clear();
         }
         cx.notify();
     }
@@ -1621,6 +1975,7 @@ impl ZealGuiApp {
             KeyTarget::SideChat => edit(&mut self.state.side_chat_input),
             KeyTarget::ThreadFilter => edit(&mut self.state.left_pane.thread_filter),
             KeyTarget::ThreadRename => edit(&mut self.state.left_pane.rename_draft),
+            KeyTarget::ProjectRename => edit(&mut self.state.left_pane.project_rename_draft),
             KeyTarget::ModelSearch => edit(&mut self.state.model_search_query),
             KeyTarget::Composer => {
                 edit(&mut self.state.composer_text);
@@ -1826,8 +2181,9 @@ impl ZealGuiApp {
             self.state.autonomy_menu_open = false;
             cx.notify();
         }
-        if self.state.model_menu_open && key == "escape" {
+        if (self.state.model_menu_open || self.side_model_menu_open) && key == "escape" {
             self.state.model_menu_open = false;
+            self.side_model_menu_open = false;
             self.state.model_search_query.clear();
             self.reasoning_dragging = false;
             self.reasoning_drag_fraction = None;
@@ -2066,7 +2422,7 @@ impl ZealGuiApp {
         if ks.modifiers.platform && !paste {
             return false;
         }
-        let Some(session_id) = self.state.active_session_id.clone() else {
+        let Some(session_id) = self.state.active_terminal_session_key() else {
             return true;
         };
         let modes = self
@@ -2159,6 +2515,14 @@ impl ZealGuiApp {
                 self.commit_thread_rename(cx);
                 return true;
             }
+            (KeyTarget::ProjectRename, "escape") => {
+                self.state.left_pane.cancel_project_rename();
+                self.state.focus_composer();
+            }
+            (KeyTarget::ProjectRename, "enter") => {
+                self.state.left_pane.commit_project_rename();
+                self.state.focus_composer();
+            }
             (KeyTarget::SideChat, "enter") if !shift => self.submit_side_chat(cx),
             (KeyTarget::SideChat | KeyTarget::Composer, "enter") if shift => {
                 self.edit_text(target, cx, |input| input.push('\n'));
@@ -2207,11 +2571,19 @@ impl Render for ZealGuiApp {
         self.sync_browser_watch();
         self.sync_browser_picture(window, cx);
 
-        if self.state.surface_style != self.last_applied_surface {
+        if self.state.surface_style != self.last_applied_surface
+            || self.state.theme_mode != self.last_applied_theme_mode
+            || self.state.appearance.window_opacity != self.last_applied_window_opacity
+        {
             self.last_applied_surface = self.state.surface_style;
-            window.set_background_appearance(ThemeTokens::window_background(
+            self.last_applied_theme_mode = self.state.theme_mode;
+            self.last_applied_window_opacity = self.state.appearance.window_opacity;
+            crate::backdrop::apply_window_backdrop(
+                window,
                 self.state.surface_style,
-            ));
+                self.state.appearance.window_opacity,
+                self.state.theme_mode,
+            );
         }
 
         let target_rem = self.state.appearance.rem_size_px();
@@ -2263,7 +2635,8 @@ impl Render for ZealGuiApp {
             self.reasoning_thumb_fraction = self.reasoning_thumb_anim.value_at(now);
         }
 
-        if !self.state.model_menu_open {
+        let any_model_menu_open = self.state.model_menu_open || self.side_model_menu_open;
+        if !any_model_menu_open {
             self.state.model_search_query.clear();
             self.reasoning_dragging = false;
             self.reasoning_drag_fraction = None;
@@ -2276,7 +2649,7 @@ impl Render for ZealGuiApp {
             .reasoning_drag_preview_level
             .or(active_reasoning)
             .map_or(0.0, ReasoningLevel::thermal_intensity);
-        let wave_active = self.state.model_menu_open
+        let wave_active = any_model_menu_open
             && !reduced_motion
             && active_spec.supported_reasoning.len() >= 2
             && display_intensity > 0.05;
@@ -2289,11 +2662,38 @@ impl Render for ZealGuiApp {
             self.reasoning_wave_phase = 0.0;
         }
 
+        // Update smooth expand/collapse animations for every visible project.
+        let mut any_project_anim = false;
+        let grouped_keys: Vec<String> = self
+            .state
+            .left_pane
+            .unpinned_sessions_by_workspace(&self.state.sessions)
+            .into_iter()
+            .map(|(ws, _)| ws.replace('\\', "/").to_lowercase())
+            .collect();
+        self.project_expand_values.clear();
+        for key in grouped_keys {
+            let collapsed = self.state.left_pane.collapsed_projects.contains(&key);
+            let target = if collapsed { 0.0 } else { 1.0 };
+            let anim = self
+                .project_expand_anims
+                .entry(key.clone())
+                .or_insert_with(|| SmoothValue::new(target, PANE_SLIDE_DURATION));
+            anim.set_target_at(target, now, reduced_motion);
+            let val = anim.value_at(now);
+            if anim.is_animating(now) {
+                any_project_anim = true;
+            }
+            anim.settle_if_done(now);
+            self.project_expand_values.insert(key, val);
+        }
+
         let any_animating = self.left_pane_anim.is_animating(now)
             || self.right_pane_anim.is_animating(now)
             || self.context_gauge_anim.is_animating(now)
             || self.reasoning_thumb_anim.is_animating(now)
-            || wave_active;
+            || wave_active
+            || any_project_anim;
         self.left_pane_anim.settle_if_done(now);
         self.right_pane_anim.settle_if_done(now);
         self.context_gauge_anim.settle_if_done(now);
@@ -2315,27 +2715,24 @@ impl Render for ZealGuiApp {
         );
         let rendered_left_w = (full_left_w * left_progress).round();
         let rendered_right_w = (full_right_w * right_progress).round();
-        let left_handle_w = if self.state.left_pane_open && left_progress >= 0.95 {
-            6.0
-        } else {
-            0.0
-        };
         let chat_left_offset_px = if left_visible {
-            rendered_left_w + left_handle_w
+            rendered_left_w + 8.0
         } else {
-            0.0
+            8.0
         };
         let is_resizing = self.resizing_pane.is_some();
         let resizing_left = self.resizing_pane == Some(PaneResizeSide::Left);
         let resizing_right = self.resizing_pane == Some(PaneResizeSide::Right);
 
         let text_system = window.text_system();
-        let mono = text_system.resolve_font(&font(MONO_FONT));
+        let mono_family = self.state.appearance.mono_font_family();
+        let mono = text_system.resolve_font(&font(mono_family));
         let mono_size = px(self.state.appearance.mono_px());
         if let Ok(width) = text_system.ch_advance(mono, mono_size) {
             self.code_cell_width = f32::from(width).max(1.0);
         }
 
+        let ui_font_family = self.state.appearance.ui_font_family();
         let body = if self.state.is_launchpad() {
             launchpad::render_launchpad(self, &tokens, cx).into_any_element()
         } else {
@@ -2344,6 +2741,7 @@ impl Render for ZealGuiApp {
 
         div()
             .id("zeal-root")
+            .when_some(ui_font_family, |el, family| el.font_family(family))
             .relative()
             .when(is_resizing, |el| el.cursor(CursorStyle::ResizeColumn))
             .on_key_down(cx.listener(Self::handle_key_down))
@@ -2358,8 +2756,9 @@ impl Render for ZealGuiApp {
                         app.state.autonomy_menu_open = false;
                         changed = true;
                     }
-                    if app.state.model_menu_open {
+                    if app.state.model_menu_open || app.side_model_menu_open {
                         app.state.model_menu_open = false;
+                        app.side_model_menu_open = false;
                         app.state.model_search_query.clear();
                         app.reasoning_dragging = false;
                         app.reasoning_drag_fraction = None;
@@ -2372,6 +2771,22 @@ impl Render for ZealGuiApp {
                 }),
             )
             .on_mouse_move(cx.listener(|app, ev: &MouseMoveEvent, window, cx| {
+                if app.project_drag.is_some() {
+                    if !ev.dragging() {
+                        app.finish_project_drag(cx);
+                    } else {
+                        app.update_project_drag(ev.position.y, cx);
+                    }
+                    return;
+                }
+                if app.opacity_dragging {
+                    if !ev.dragging() {
+                        app.finish_opacity_drag(cx);
+                    } else {
+                        app.update_opacity_drag(ev.position.x, cx);
+                    }
+                    return;
+                }
                 if app.reasoning_dragging {
                     if !ev.dragging() {
                         app.finish_reasoning_drag(cx);
@@ -2416,12 +2831,24 @@ impl Render for ZealGuiApp {
                         app.right_pane_width_override =
                             Some(clamp_dragged_right_width(pointer_x, vp_w, cur_left));
                     }
+                    PaneResizeSide::FileExplorer => {
+                        let right_pane_left = vp_w - cur_right - 8.0;
+                        let desired = pointer_x - right_pane_left;
+                        let max_w = (cur_right - 160.0).clamp(136.0, 360.0);
+                        app.file_explorer_width_override = Some(desired.clamp(136.0, max_w));
+                    }
                 }
                 cx.notify();
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|app, _ev, _w, cx| {
+                    if app.project_drag.is_some() {
+                        app.finish_project_drag(cx);
+                    }
+                    if app.opacity_dragging {
+                        app.finish_opacity_drag(cx);
+                    }
                     if app.reasoning_dragging {
                         app.finish_reasoning_drag(cx);
                     }
@@ -2438,6 +2865,12 @@ impl Render for ZealGuiApp {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|app, _ev, _w, cx| {
+                    if app.project_drag.is_some() {
+                        app.finish_project_drag(cx);
+                    }
+                    if app.opacity_dragging {
+                        app.finish_opacity_drag(cx);
+                    }
                     if app.reasoning_dragging {
                         app.finish_reasoning_drag(cx);
                     }
@@ -2454,7 +2887,7 @@ impl Render for ZealGuiApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(ThemeTokens::color(tokens.bg_surface))
+            .bg(ThemeTokens::color(tokens.surface_chrome))
             .text_color(ThemeTokens::color(tokens.text_primary))
             .child(titlebar::render_titlebar(
                 self,
@@ -2466,6 +2899,7 @@ impl Render for ZealGuiApp {
             .child(
                 div()
                     .id("zeal-body")
+                    .relative()
                     .track_focus(&self.focus_handle)
                     .flex_1()
                     .min_h_0()
@@ -2478,13 +2912,15 @@ impl Render for ZealGuiApp {
                             div()
                                 .mx_2()
                                 .mb_1p5()
-                                .rounded_lg()
+                                .rounded(px(radius::CONTROL))
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .px_3()
                                 .py_1p5()
-                                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                                .bg(ThemeTokens::color(tokens.surface_raised))
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .text_xs()
                                 .child(div().text_color(ThemeTokens::color(tokens.danger)).child(
                                     format!("Disconnected: {}", sanitize_single_line(&reason)),
@@ -2496,9 +2932,9 @@ impl Render for ZealGuiApp {
                                             .cursor_pointer()
                                             .px_2p5()
                                             .py_0p5()
-                                            .rounded_md()
+                                            .rounded(px(radius::TRIGGER))
                                             .bg(ThemeTokens::color(tokens.accent))
-                                            .text_color(ThemeTokens::color(tokens.bg_canvas))
+                                            .text_color(ThemeTokens::color(tokens.surface_canvas))
                                             .child("Reconnect")
                                             .on_click(cx.listener(|app, _ev, _w, cx| {
                                                 app.reconnect_daemon(cx);
@@ -2512,13 +2948,15 @@ impl Render for ZealGuiApp {
                             div()
                                 .mx_2()
                                 .mb_1p5()
-                                .rounded_lg()
+                                .rounded(px(radius::CONTROL))
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .px_3()
-                                .py_1()
-                                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                                .py_1p5()
+                                .bg(ThemeTokens::color(tokens.surface_raised))
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .text_xs()
                                 .child(
                                     div()
@@ -2541,50 +2979,14 @@ impl Render for ZealGuiApp {
                                 ),
                         )
                     })
-                    .when_some(self.state.status_message.clone(), |el, msg| {
-                        let is_rejection = msg.starts_with("Rejected:");
-                        el.child(
-                            div()
-                                .mx_2()
-                                .mb_1p5()
-                                .rounded_lg()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .px_3()
-                                .py_1()
-                                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                                .text_xs()
-                                .child(
-                                    div()
-                                        .text_color(ThemeTokens::color(if is_rejection {
-                                            tokens.danger
-                                        } else {
-                                            tokens.text_secondary
-                                        }))
-                                        .truncate()
-                                        .child(sanitize_single_line(&msg)),
-                                )
-                                .child(
-                                    div()
-                                        .id("dismiss-status")
-                                        .cursor_pointer()
-                                        .px_1p5()
-                                        .flex()
-                                        .items_center()
-                                        .child(lucide_icon(Icon::X, 13.0, tokens.text_muted))
-                                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                                            app.state.status_message = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                    })
                     .child(
                         div()
                             .flex_1()
                             .min_h_0()
                             .w_full()
+                            .pb_2()
+                            .pr_2()
+                            .when(!left_visible, |el| el.pl_2())
                             .flex()
                             .flex_row()
                             .when(left_visible && rendered_left_w > 0.0, |el| {
@@ -2605,42 +3007,50 @@ impl Render for ZealGuiApp {
                                         )),
                                 )
                             })
-                            .when(self.state.left_pane_open && left_progress >= 0.95, |el| {
+                            .when(left_visible && rendered_left_w > 0.0, |el| {
+                                let can_resize = self.state.left_pane_open && left_progress >= 0.95;
                                 el.child(
                                     div()
                                         .id("left-pane-resize-handle")
                                         .group("left-resize")
-                                        .cursor(CursorStyle::ResizeColumn)
-                                        .w(px(6.0))
+                                        .when(can_resize, |h| h.cursor(CursorStyle::ResizeColumn))
+                                        .w(px(8.0))
                                         .h_full()
                                         .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
-                                                if ev.click_count >= 2 {
-                                                    app.left_pane_width_override = None;
-                                                    app.resizing_pane = None;
-                                                } else {
-                                                    app.resizing_pane = Some(PaneResizeSide::Left);
-                                                }
-                                                cx.notify();
-                                            }),
-                                        )
+                                        .when(can_resize, |h| {
+                                            h.on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
+                                                    if ev.click_count >= 2 {
+                                                        app.left_pane_width_override = None;
+                                                        app.resizing_pane = None;
+                                                    } else {
+                                                        app.resizing_pane =
+                                                            Some(PaneResizeSide::Left);
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .w(px(2.0))
                                                 .h(px(36.0))
                                                 .rounded_full()
                                                 .bg(ThemeTokens::color(if resizing_left {
-                                                    tokens.accent
+                                                    tokens.border_focus
                                                 } else {
-                                                    tokens.bg_pill
+                                                    tokens.surface_active_item
                                                 }))
                                                 .opacity(if resizing_left { 1.0 } else { 0.0 })
-                                                .group_hover("left-resize", |s| s.opacity(1.0)),
+                                                .when(can_resize, |pill| {
+                                                    pill.group_hover("left-resize", |s| {
+                                                        s.opacity(1.0)
+                                                    })
+                                                }),
                                         ),
                                 )
                             })
@@ -2649,52 +3059,60 @@ impl Render for ZealGuiApp {
                                     .flex_1()
                                     .min_w_0()
                                     .min_h_0()
-                                    .mb_1p5()
-                                    .when(!left_visible, |el| el.ml_1p5())
-                                    .when(!right_visible, |el| el.mr_1p5())
-                                    .rounded_xl()
+                                    .rounded(px(radius::PANE))
+                                    .border_1()
+                                    .border_color(ThemeTokens::color(tokens.border_hairline))
                                     .overflow_hidden()
-                                    .bg(ThemeTokens::color(tokens.bg_canvas))
+                                    .bg(ThemeTokens::color(tokens.surface_canvas))
                                     .flex()
                                     .flex_col()
                                     .child(body),
                             )
-                            .when(self.state.right_pane_open && right_progress >= 0.95, |el| {
+                            .when(right_visible && rendered_right_w > 0.0, |el| {
+                                let can_resize =
+                                    self.state.right_pane_open && right_progress >= 0.95;
                                 el.child(
                                     div()
                                         .id("right-pane-resize-handle")
                                         .group("right-resize")
-                                        .cursor(CursorStyle::ResizeColumn)
-                                        .w(px(6.0))
+                                        .when(can_resize, |h| h.cursor(CursorStyle::ResizeColumn))
+                                        .w(px(8.0))
                                         .h_full()
                                         .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
-                                                if ev.click_count >= 2 {
-                                                    app.right_pane_width_override = None;
-                                                    app.resizing_pane = None;
-                                                } else {
-                                                    app.resizing_pane = Some(PaneResizeSide::Right);
-                                                }
-                                                cx.notify();
-                                            }),
-                                        )
+                                        .when(can_resize, |h| {
+                                            h.on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
+                                                    if ev.click_count >= 2 {
+                                                        app.right_pane_width_override = None;
+                                                        app.resizing_pane = None;
+                                                    } else {
+                                                        app.resizing_pane =
+                                                            Some(PaneResizeSide::Right);
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .w(px(2.0))
                                                 .h(px(36.0))
                                                 .rounded_full()
                                                 .bg(ThemeTokens::color(if resizing_right {
-                                                    tokens.accent
+                                                    tokens.border_focus
                                                 } else {
-                                                    tokens.bg_pill
+                                                    tokens.surface_active_item
                                                 }))
                                                 .opacity(if resizing_right { 1.0 } else { 0.0 })
-                                                .group_hover("right-resize", |s| s.opacity(1.0)),
+                                                .when(can_resize, |pill| {
+                                                    pill.group_hover("right-resize", |s| {
+                                                        s.opacity(1.0)
+                                                    })
+                                                }),
                                         ),
                                 )
                             })
@@ -2704,6 +3122,9 @@ impl Render for ZealGuiApp {
                                         .w(px(rendered_right_w))
                                         .h_full()
                                         .flex_shrink_0()
+                                        .rounded(px(radius::PANE))
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(tokens.border_hairline))
                                         .overflow_hidden()
                                         .opacity(right_progress.clamp(0.0, 1.0))
                                         .flex()
@@ -2716,10 +3137,90 @@ impl Render for ZealGuiApp {
                                         )),
                                 )
                             }),
-                    ),
+                    )
+                    // Floating pill toast overlay (never shifts the workspace layout)
+                    .when_some(self.state.status_message.clone(), |el, msg| {
+                        let is_rejection = msg.starts_with("Rejected:");
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(12.0))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .px_4()
+                                .child(
+                                    div()
+                                        .occlude()
+                                        .max_w(px(520.0))
+                                        .px_3p5()
+                                        .py_1p5()
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                                        .bg(ThemeTokens::color(tokens.popover_bg()))
+                                        .shadow(vec![BoxShadow {
+                                            color: rgba(0x0000_0038).into(),
+                                            offset: point(px(0.0), px(6.0)),
+                                            blur_radius: px(18.0),
+                                            spread_radius: px(0.0),
+                                        }])
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .text_color(ThemeTokens::color(if is_rejection {
+                                                    tokens.danger
+                                                } else {
+                                                    tokens.text_primary
+                                                }))
+                                                .truncate()
+                                                .child(sanitize_single_line(&msg)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("dismiss-status")
+                                                .cursor_pointer()
+                                                .p_0p5()
+                                                .rounded_full()
+                                                .hover(|s| {
+                                                    s.bg(ThemeTokens::color(tokens.surface_subtle))
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .child(lucide_icon(
+                                                    Icon::X,
+                                                    12.0,
+                                                    tokens.text_muted,
+                                                ))
+                                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                                    app.state.status_message = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                    }),
             )
             .when_some(
                 left_pane::render_thread_menu_overlay(
+                    self,
+                    f32::from(vp.width),
+                    f32::from(vp.height),
+                    &tokens,
+                    cx,
+                ),
+                |el, menu| el.child(menu),
+            )
+            .when_some(
+                left_pane::render_project_drag_ghost(self, &tokens),
+                |el, ghost| el.child(ghost),
+            )
+            .when_some(
+                left_pane::render_project_menu_overlay(
                     self,
                     f32::from(vp.width),
                     f32::from(vp.height),

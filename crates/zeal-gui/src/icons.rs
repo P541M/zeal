@@ -7,18 +7,18 @@ use std::borrow::Cow;
 
 pub use lucide_static_svg::Icon;
 
-/// Crisp embedded monochrome vector logos for connected LLM & CLI providers.
-const PROVIDER_ANTHROPIC_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M13.83 4.5h3.05L22 19.5h-3.05l-5.12-15zm-6.71 0h3.15l5.12 15h-3.05l-1.08-3.32H6.11L5.04 19.5H2l5.12-15zm-.08 9.02h3.32L8.7 8.43l-1.66 5.09z"/></svg>"#;
+/// Crisp embedded minimalist vector logos for connected LLM & CLI providers.
+const PROVIDER_ANTHROPIC_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M14.2 5h2.5L21 19h-2.55l-4.25-14zM7.3 5h2.7l4.25 14h-2.5l-.88-3.15H6.43L5.55 19H3L7.3 5zm-.2 8.75h3.1L8.65 8.25 7.1 13.75z"/></svg>"#;
 
-const PROVIDER_GEMINI_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2c.65 5.15 4.85 9.35 10 10-5.15.65-9.35 4.85-10 10-.65-5.15-4.85-9.35-10-10 5.15-.65 9.35-4.85 10-10z"/></svg>"#;
+const PROVIDER_GEMINI_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5C12.85 8.15 15.85 11.15 21.5 12C15.85 12.85 12.85 15.85 12 21.5C11.15 15.85 8.15 12.85 2.5 12C8.15 11.15 11.15 8.15 12 2.5Z"/></svg>"#;
 
-const PROVIDER_OPENAI_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.2a4.4 4.4 0 0 1 4.1 2.8 4.4 4.4 0 0 1 4.2 5.7 4.4 4.4 0 0 1-1.9 6.6 4.4 4.4 0 0 1-6.4 2.5 4.4 4.4 0 0 1-6.4-2.5 4.4 4.4 0 0 1-1.9-6.6A4.4 4.4 0 0 1 7.9 6 4.4 4.4 0 0 1 12 3.2z"/><polygon points="12 8.2 15.3 10.1 15.3 13.9 12 15.8 8.7 13.9 8.7 10.1"/></svg>"#;
+const PROVIDER_OPENAI_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><polygon points="12 7.2 16.15 9.6 16.15 14.4 12 16.8 7.85 14.4 7.85 9.6"/><line x1="12" y1="3.5" x2="12" y2="7.2"/><line x1="19.35" y1="7.75" x2="16.15" y2="9.6"/><line x1="19.35" y1="16.25" x2="16.15" y2="14.4"/><line x1="12" y1="20.5" x2="12" y2="16.8"/><line x1="4.65" y1="16.25" x2="7.85" y2="14.4"/><line x1="4.65" y1="7.75" x2="7.85" y2="9.6"/></svg>"#;
 
-const PROVIDER_CLAUDE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="12" y1="2.5" x2="12" y2="21.5"/><line x1="2.5" y1="12" x2="21.5" y2="12"/><line x1="5.3" y1="5.3" x2="18.7" y2="18.7"/><line x1="18.7" y1="5.3" x2="5.3" y2="18.7"/></svg>"#;
+const PROVIDER_CLAUDE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="12" y1="3.5" x2="12" y2="20.5"/><line x1="3.5" y1="12" x2="20.5" y2="12"/><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>"#;
 
-const PROVIDER_CODEX_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2.5 20.2 7.25 20.2 16.75 12 21.5 3.8 16.75 3.8 7.25"/><polyline points="9 9.5 11.8 12 9 14.5"/><line x1="13" y1="14.5" x2="15.8" y2="14.5"/></svg>"#;
+const PROVIDER_CODEX_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 3 19.8 7.5 19.8 16.5 12 21 4.2 16.5 4.2 7.5"/><polyline points="9.2 9.8 11.8 12 9.2 14.2"/><line x1="13" y1="14.2" x2="15.5" y2="14.2"/></svg>"#;
 
-const PROVIDER_ACP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5.5" r="2.5"/><circle cx="5.5" cy="17.5" r="2.5"/><circle cx="18.5" cy="17.5" r="2.5"/><line x1="10.7" y1="7.7" x2="6.8" y2="15.3"/><line x1="13.3" y1="7.7" x2="17.2" y2="15.3"/><line x1="8" y1="17.5" x2="16" y2="17.5"/></svg>"#;
+const PROVIDER_ACP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5.5" r="2.3"/><circle cx="5.8" cy="17.2" r="2.3"/><circle cx="18.2" cy="17.2" r="2.3"/><line x1="10.8" y1="7.6" x2="7" y2="15.1"/><line x1="13.2" y1="7.6" x2="17" y2="15.1"/><line x1="8.1" y1="17.2" x2="15.9" y2="17.2"/></svg>"#;
 
 fn provider_asset_bytes(path: &str) -> Option<&'static [u8]> {
     match path {
@@ -114,6 +114,7 @@ mod tests {
             Icon::PanelRight,
             Icon::ArrowLeft,
             Icon::ArrowRight,
+            Icon::ArrowUp,
             Icon::Plus,
             Icon::Minus,
             Icon::Search,

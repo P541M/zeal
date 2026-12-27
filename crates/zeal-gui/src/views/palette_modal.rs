@@ -6,7 +6,7 @@ use crate::anim::{ease_out_cubic, popup_duration};
 use crate::icons::{Icon, lucide_icon};
 use crate::palette::{PaletteAction, PaletteDisplayRow, build_palette_display_rows};
 use crate::state::{NewProjectField, NewProjectMode};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, radius};
 use crate::views::{ZealGuiApp, caret_bar};
 use gpui::{
     Animation, AnimationExt, Context, FontWeight, IntoElement, ParentElement, Styled, div,
@@ -113,7 +113,7 @@ pub(crate) fn render_palette_modal(
                             let (icon, label, shortcut) = &filtered[idx];
                             let is_sel = idx == selected;
                             let icon_color = if is_sel {
-                                tokens_copy.accent
+                                tokens_copy.text_primary
                             } else {
                                 tokens_copy.text_muted
                             };
@@ -123,16 +123,18 @@ pub(crate) fn render_palette_modal(
                                 .w_full()
                                 .h(px(36.0))
                                 .px_3()
-                                .rounded_xl()
+                                .rounded(px(radius::ROW))
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap_3()
                                 .when(is_sel, |row| {
-                                    row.bg(ThemeTokens::color(tokens_copy.bg_surface_elevated))
+                                    row.bg(ThemeTokens::color(tokens_copy.surface_active_item))
                                 })
-                                .hover(|s| {
-                                    s.bg(ThemeTokens::color(tokens_copy.bg_surface_elevated))
+                                .when(!is_sel, |row| {
+                                    row.hover(|s| {
+                                        s.bg(ThemeTokens::color(tokens_copy.surface_subtle))
+                                    })
                                 })
                                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                                     app.confirm_palette_index(idx, cx);
@@ -206,9 +208,9 @@ pub(crate) fn render_palette_modal(
                 .w(px(560.0))
                 .max_w(px(560.0))
                 .p_2()
-                .rounded_2xl()
+                .rounded(px(radius::MODAL))
                 .border_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .border_color(ThemeTokens::color(tokens.border_subtle))
                 .bg(ThemeTokens::color(tokens.popover_bg()))
                 .shadow_lg()
                 .flex()

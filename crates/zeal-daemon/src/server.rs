@@ -633,7 +633,14 @@ async fn handle_connection(
             term_res = terminal_rx.recv(), if allow_privileged => {
                 match term_res {
                     Ok(envelope) => {
-                        if !subscriptions.contains_key(&envelope.session_id) {
+                        let base_session_id = envelope
+                            .session_id
+                            .split("--term-")
+                            .next()
+                            .unwrap_or(&envelope.session_id);
+                        if !subscriptions.contains_key(&envelope.session_id)
+                            && !subscriptions.contains_key(base_session_id)
+                        {
                             continue;
                         }
                         terminals.note(&envelope.event);

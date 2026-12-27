@@ -20,8 +20,7 @@ pub(crate) fn render_chat_canvas(
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let compact = app.state.appearance.density.is_compact();
-    let mono_px = app.state.appearance.mono_px();
-    let reduced_motion = app.state.appearance.reduced_motion;
+    let mono_family = app.state.appearance.mono_font_family();
 
     let mut column = div()
         .w_full()
@@ -52,13 +51,12 @@ pub(crate) fn render_chat_canvas(
                 markdown,
                 *streaming,
                 app.state.thinking_started_at,
-                mono_px,
-                reduced_motion,
+                &app.state.appearance,
                 tokens,
             )
             .into_any_element(),
             ChatBlock::ToolGroup(group) => {
-                render_tool_group(idx, group, tokens, cx).into_any_element()
+                render_tool_group(idx, group, mono_family, tokens, cx).into_any_element()
             }
             ChatBlock::SystemNotice(notice) => div()
                 .px_3()
@@ -99,6 +97,7 @@ pub(crate) fn render_chat_canvas(
         column = column.child(render_permission_card(
             approval,
             app.state.pending_approvals.len(),
+            mono_family,
             tokens,
             cx,
         ));
@@ -165,10 +164,12 @@ fn render_assistant_block(
     markdown: &str,
     streaming: bool,
     thinking_started_at: Option<Instant>,
-    mono_px: f32,
-    reduced_motion: bool,
+    appearance: &crate::theme::GuiAppearance,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
+    let mono_px = appearance.mono_px();
+    let mono_family = appearance.mono_font_family();
+    let reduced_motion = appearance.reduced_motion;
     let mut container = div().w_full().flex().flex_col().gap_2();
     if !thinking.is_empty() {
         let label = if streaming {
@@ -204,7 +205,7 @@ fn render_assistant_block(
     }
 
     for block in parse_streaming_markdown(markdown) {
-        container = container.child(render_markdown_block(&block, mono_px, tokens));
+        container = container.child(render_markdown_block(&block, mono_px, mono_family, tokens));
     }
     container
 }
@@ -212,6 +213,7 @@ fn render_assistant_block(
 fn render_markdown_block(
     block: &MarkdownBlock,
     mono_px: f32,
+    mono_family: &'static str,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     match block {
@@ -294,7 +296,7 @@ fn render_markdown_block(
             .child(
                 div()
                     .p_3()
-                    .font_family(crate::views::MONO_FONT)
+                    .font_family(mono_family)
                     .text_size(px(mono_px))
                     .text_color(ThemeTokens::color(tokens.text_primary))
                     .child(code.clone()),
@@ -364,6 +366,7 @@ fn styled_inline_text(spans: &[InlineSpan], tokens: &ThemeTokens) -> StyledText 
 fn render_tool_group(
     block_idx: usize,
     group: &ToolActivityGroup,
+    mono_family: &'static str,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
@@ -454,7 +457,7 @@ fn render_tool_group(
                                 .py_1()
                                 .rounded_sm()
                                 .bg(ThemeTokens::color(tokens.bg_code))
-                                .font_family("Consolas")
+                                .font_family(mono_family)
                                 .text_xs()
                                 .text_color(ThemeTokens::color(tokens.text_muted))
                                 .child(preview),
@@ -596,6 +599,7 @@ fn render_trust_banner(
 fn render_permission_card(
     approval: &crate::state::PendingApproval,
     queue_len: usize,
+    mono_family: &'static str,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
@@ -649,7 +653,7 @@ fn render_permission_card(
                     .p_2()
                     .rounded_md()
                     .bg(ThemeTokens::color(tokens.bg_code))
-                    .font_family("Consolas")
+                    .font_family(mono_family)
                     .text_xs()
                     .text_color(ThemeTokens::color(tokens.text_secondary))
                     .child(approval.detail.clone()),

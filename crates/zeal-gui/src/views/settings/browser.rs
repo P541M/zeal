@@ -4,9 +4,9 @@ use super::{
 };
 use crate::actions::sanitize_single_line;
 use crate::settings_model::{OriginList, SettingsFocus, format_bytes};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, radius};
 use crate::views::{ZealGuiApp, caret_bar};
-use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*};
+use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px};
 use zeal_core::config::BrowserViewport;
 
 impl ZealGuiApp {
@@ -54,7 +54,7 @@ fn note(text: impl Into<String>, tokens: &ThemeTokens) -> gpui::Div {
         .px_4()
         .py_2p5()
         .text_xs()
-        .text_color(ThemeTokens::color(tokens.text_muted))
+        .text_color(ThemeTokens::color(tokens.text_secondary))
         .child(text.into())
 }
 
@@ -145,12 +145,15 @@ fn origin_card(
         .cursor_text()
         .flex_1()
         .min_w_0()
-        .px_3()
-        .py_1p5()
-        .rounded_xl()
-        .border_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
-        .bg(ThemeTokens::color(tokens.bg_canvas))
+        .h(px(30.0))
+        .px_2p5()
+        .rounded(px(radius::CONTROL))
+        .when(focused, |field| {
+            field
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_focus))
+        })
+        .bg(ThemeTokens::color(tokens.surface_canvas))
         .flex()
         .items_center()
         .text_xs()

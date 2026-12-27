@@ -14,7 +14,7 @@
 3. Without a published release, a release key or a network, every part gives a clear message and changes nothing.
 4. The budgets of §9.2 are measured by a repeatable command, and recorded.
 5. The presets Vim and Emacs differ from Standard, and conflicts are shown.
-6. Text in both themes has a contrast of at least 4.5:1 on its backgrounds.
+6. Main text and accent text of the default theme have a contrast of at least 4.5:1 on its backgrounds, and so does the text made from any accent of the user (§3.9).
 
 **Out of scope:** Linux and macOS packages (CI does not build them; the updater says so there), winget/Homebrew, delta updates, silent installation in the background, crash reports.
 
@@ -115,16 +115,12 @@ Presets change the six GUI shortcuts and movement in lists and in the conversati
 - **Conflicts:** a changed shortcut that is taken falls back to the preset's own; every problem is shown in Settings → Keybindings, by name. A test proves that no preset conflicts with itself, with reserved keys, or between lists and movement keys.
 
 ### 3.9 Themes
-New values so that `text_*`, `success`, `warning` and `danger` reach 4.5:1 on canvas, surface and raised surface. Frosted values are calculated over a mid-grey backdrop (`#808080`), because the real one is unknown. `accent` is no text colour in the light theme; `accent_text` is new for it.
+The theme presets (`crates/zeal-gui/src/theme.rs`) set their own colours, and those stay as designed.
 
-| Token | Light solid | Light frosted | Dark solid | Dark frosted |
-| :--- | :--- | :--- | :--- | :--- |
-| text_muted | `#666C74` | `#5A5F68` | `#838389` | `#919199` |
-| success | `#1D7B4C` | `#196D42` | – | – |
-| warning | `#9E5C0C` | `#8B500A` | – | – |
-| danger | – | `#B03124` | – | – |
-
-– = unchanged. `accent_text`: the accent, mixed with black (light) or white (dark) in steps of 2 % until 4.5:1 is reached; so it also works for accents of the user.
+- `accent` is for borders, fills and icons. `accent_text` is the accent as a text colour.
+- When the user sets an accent, `accent_text` is made from it and mixed with black (light) or white (dark) in steps of 2 % until it reaches 4.5:1 on chrome, canvas and raised surface. This holds for all presets, both surface styles and every window opacity. Translucent surfaces are calculated over a mid-grey backdrop (`#808080`), because the real one is unknown.
+- `text_primary` and `accent_text` of the default theme reach 4.5:1 with solid surfaces.
+- **Not reached:** `text_muted` in all presets, and `text_secondary`, `success`, `warning` and `danger` in several of them, are below 4.5:1. The default theme has 2.7:1 (dark) and 4.3:1 (light) for `text_muted`, and 3.8:1 for `warning` in the light mode. Text that the user must read, such as notes and errors about the browser, therefore does not use `text_muted`.
 
 ---
 

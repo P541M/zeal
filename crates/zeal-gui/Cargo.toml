@@ -20,6 +20,10 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"]
 toml.workspace = true
 tracing.workspace = true
 vt100.workspace = true
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_Controls"] }
 
 [dev-dependencies]
 tempfile.workspace = true

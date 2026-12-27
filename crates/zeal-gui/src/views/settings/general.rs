@@ -1,12 +1,12 @@
 use super::{
     group_label, grouped_card, icon_pill, option_pill, row_divider, section_heading, segment_pill,
-    segmented_group, setting_row, toggle_switch,
+    segmented_group, setting_row, stepper_pill, toggle_switch,
 };
 use crate::actions::sanitize_single_line;
 use crate::icons::Icon;
 use crate::settings_model::step_value;
 use crate::theme::ThemeTokens;
-use crate::views::{MONO_FONT, ZealGuiApp};
+use crate::views::ZealGuiApp;
 use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*};
 use zeal_core::config::UpdateChannel;
 
@@ -149,51 +149,36 @@ pub(super) fn render_general_section(
                 .child(setting_row(
                     "Max checkpointed file size",
                     Some("Larger files are skipped when creating shadow snapshots."),
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(ThemeTokens::color(tokens.bg_canvas))
-                                .text_xs()
-                                .font_family(MONO_FONT)
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(format!("{cp_mb} MiB")),
-                        )
-                        .child(
-                            icon_pill(("cp-mb", 0), Icon::Minus, tokens).on_click(cx.listener(
-                                move |app, _ev, _w, cx| {
-                                    let Some(next) = step_value(cp_mb, -1, 1..=u64::MAX) else {
-                                        return;
-                                    };
-                                    app.set_config_value(
-                                        "checkpoints",
-                                        "max_file_mb",
-                                        &next.to_string(),
-                                        cx,
-                                    );
-                                },
-                            )),
-                        )
-                        .child(
-                            icon_pill(("cp-mb", 1), Icon::Plus, tokens).on_click(cx.listener(
-                                move |app, _ev, _w, cx| {
-                                    let Some(next) = step_value(cp_mb, 1, 0..=100) else {
-                                        return;
-                                    };
-                                    app.set_config_value(
-                                        "checkpoints",
-                                        "max_file_mb",
-                                        &next.to_string(),
-                                        cx,
-                                    );
-                                },
-                            )),
-                        ),
+                    stepper_pill(
+                        format!("{cp_mb} MiB"),
+                        icon_pill(("cp-mb", 0), Icon::Minus, tokens).on_click(cx.listener(
+                            move |app, _ev, _w, cx| {
+                                let Some(next) = step_value(cp_mb, -1, 1..=u64::MAX) else {
+                                    return;
+                                };
+                                app.set_config_value(
+                                    "checkpoints",
+                                    "max_file_mb",
+                                    &next.to_string(),
+                                    cx,
+                                );
+                            },
+                        )),
+                        icon_pill(("cp-mb", 1), Icon::Plus, tokens).on_click(cx.listener(
+                            move |app, _ev, _w, cx| {
+                                let Some(next) = step_value(cp_mb, 1, 0..=100) else {
+                                    return;
+                                };
+                                app.set_config_value(
+                                    "checkpoints",
+                                    "max_file_mb",
+                                    &next.to_string(),
+                                    cx,
+                                );
+                            },
+                        )),
+                        tokens,
+                    ),
                     tokens,
                 )),
         )

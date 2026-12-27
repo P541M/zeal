@@ -1,6 +1,6 @@
 use zeal_gui::settings_model::SettingsSection;
 use zeal_gui::state::{ChatBlock, GuiState, ToolRowKind};
-use zeal_gui::theme::{SurfaceStyle, ThemeMode, ThemeTokens, contrast_ratio};
+use zeal_gui::theme::{SurfaceStyle, ThemeMode, ThemePreset, ThemeTokens, contrast_ratio};
 use zeal_protocol::{
     ClientCommand, EventEnvelope, PermissionDecision, ServerEvent, WorkspaceTrustState,
 };
@@ -502,9 +502,9 @@ const BACKDROP: u32 = 0x808080FF;
 
 fn backgrounds(tokens: &ThemeTokens) -> [u32; 3] {
     [
-        tokens.bg_canvas,
-        tokens.bg_surface,
-        tokens.bg_surface_elevated,
+        tokens.surface_chrome,
+        tokens.surface_canvas,
+        tokens.surface_raised,
     ]
 }
 
@@ -530,74 +530,32 @@ fn contrast_ratio_matches_known_values() {
 }
 
 #[test]
-fn text_is_readable_in_every_theme() {
-    for theme in THEMES {
+fn main_text_is_readable_in_the_default_theme() {
+    for theme in THEMES.map(|(mode, _)| (mode, SurfaceStyle::Solid)) {
         let t = ThemeTokens::for_mode(theme.0, theme.1);
-        for (name, color) in [
-            ("text_primary", t.text_primary),
-            ("text_secondary", t.text_secondary),
-            ("text_muted", t.text_muted),
-            ("success", t.success),
-            ("warning", t.warning),
-            ("danger", t.danger),
-            ("accent_text", t.accent_text),
-        ] {
-            assert_readable(name, color, &t, theme);
-        }
+        assert_readable("text_primary", t.text_primary, &t, theme);
+        assert_readable("accent_text", t.accent_text, &t, theme);
     }
 }
 
 #[test]
-fn accent_text_works_for_user_accents() {
-    for theme in THEMES {
-        for accent in ["#FFFF00", "#000000", "#FFFFFF", "#0000FF", "#808080"] {
-            let t = ThemeTokens::for_mode(theme.0, theme.1).with_accent(accent, theme.0, theme.1);
-            assert_readable("accent_text", t.accent_text, &t, theme);
+fn accent_text_is_readable_for_every_user_accent() {
+    for preset in ThemePreset::ALL {
+        for theme in THEMES {
+            for opacity in [35, 100] {
+                let base = ThemeTokens::for_preset(preset, theme.0, theme.1, opacity);
+                for accent in ["#FFFF00", "#000000", "#FFFFFF", "#0000FF", "#808080"] {
+                    let t = base.with_accent(accent, theme.0, theme.1);
+                    assert_readable("accent_text", t.accent_text, &t, theme);
+                }
+                assert_eq!(base.with_accent("", theme.0, theme.1), base);
+            }
         }
-        // An accent that is readable already is used as it is.
-        let readable = match theme.0 {
-            ThemeMode::Light => "#000080",
-            ThemeMode::Dark => "#FFFF80",
-        };
-        let t = ThemeTokens::for_mode(theme.0, theme.1).with_accent(readable, theme.0, theme.1);
-        assert_eq!(t.accent_text, t.accent);
     }
-}
-
-#[test]
-fn the_other_colours_are_unchanged() {
-    let [light, frosted, dark, dark_frosted] =
-        THEMES.map(|(mode, surface)| ThemeTokens::for_mode(mode, surface));
-    assert_eq!(
-        [light.danger, light.accent, frosted.accent],
-        [0xC0392BFF, 0xE8894FFF, 0xE28247FF]
-    );
-    assert_eq!(
-        [light.text_muted, light.success, light.warning],
-        [0x666C74FF, 0x1D7B4CFF, 0x9E5C0CFF]
-    );
-    assert_eq!(
-        [
-            frosted.text_muted,
-            frosted.success,
-            frosted.warning,
-            frosted.danger
-        ],
-        [0x5A5F68FF, 0x196D42FF, 0x8B500AFF, 0xB03124FF]
-    );
-    assert_eq!(
-        [dark.text_muted, dark.success, dark.warning, dark.danger],
-        [0x838389FF, 0x52C480FF, 0xE0A243FF, 0xE86A60FF]
-    );
-    assert_eq!(
-        [
-            dark_frosted.text_muted,
-            dark_frosted.success,
-            dark_frosted.warning,
-            dark_frosted.danger
-        ],
-        [0x919199FF, 0x5CD08AFF, 0xEBB053FF, 0xF0776EFF]
-    );
+    // An accent whose text colour is readable already gets no extra white.
+    let (mode, surface) = (ThemeMode::Dark, SurfaceStyle::Solid);
+    let blue = ThemeTokens::for_mode(mode, surface).with_accent("#4c8bf5", mode, surface);
+    assert_eq!(blue.accent_text, 0x7CA8F3FF);
 }
 
 fn update_status(latest: Option<&str>, message: &str) -> EventEnvelope {

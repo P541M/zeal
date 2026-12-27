@@ -6,7 +6,7 @@ use crate::actions::sanitize_single_line;
 use crate::icons::{Icon, lucide_icon};
 use crate::sandbox_settings::network_note;
 use crate::settings_model::SettingsFocus;
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{MONO_FONT, ZealGuiApp, caret_bar};
 use gpui::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px};
 use zeal_protocol::{AutonomyMode, ClientCommand, PermissionDecision, SandboxMode};
@@ -85,42 +85,37 @@ pub(super) fn render_permissions_section(
     let audit_focused = settings.focus == SettingsFocus::AuditFilter;
 
     let mut audit_card = grouped_card(tokens).child(
-        div().px_4().py_2p5().child(
-            div()
-                .id("audit-filter-input")
-                .cursor_text()
-                .px_2p5()
-                .py_1p5()
-                .rounded_lg()
-                .border_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
-                .bg(ThemeTokens::color(tokens.bg_canvas))
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .text_xs()
-                .text_color(ThemeTokens::color(if settings.audit_filter.is_empty() {
-                    tokens.text_muted
-                } else {
-                    tokens.text_primary
-                }))
-                .child(lucide_icon(Icon::Search, 12.0, tokens.text_muted))
-                .when(audit_focused && settings.audit_filter.is_empty(), |row| {
-                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
-                })
-                .child(if settings.audit_filter.is_empty() {
-                    "Filter audit log by tool, backend, or rule…".to_string()
-                } else {
-                    sanitize_single_line(&settings.audit_filter)
-                })
-                .when(audit_focused && !settings.audit_filter.is_empty(), |row| {
-                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
-                })
-                .on_click(cx.listener(|app, _ev, _w, cx| {
-                    app.state.settings.focus = SettingsFocus::AuditFilter;
-                    cx.notify();
-                })),
-        ),
+        div()
+            .id("audit-filter-input")
+            .cursor_text()
+            .w_full()
+            .px_4()
+            .py_2p5()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(px(font_size::BASE))
+            .text_color(ThemeTokens::color(if settings.audit_filter.is_empty() {
+                tokens.text_secondary
+            } else {
+                tokens.text_primary
+            }))
+            .child(lucide_icon(Icon::Search, 13.5, tokens.text_muted))
+            .when(audit_focused && settings.audit_filter.is_empty(), |row| {
+                row.child(caret_bar(app.caret_visible, 14.0, tokens))
+            })
+            .child(if settings.audit_filter.is_empty() {
+                "Filter audit log by tool, backend, or rule…".to_string()
+            } else {
+                sanitize_single_line(&settings.audit_filter)
+            })
+            .when(audit_focused && !settings.audit_filter.is_empty(), |row| {
+                row.child(caret_bar(app.caret_visible, 14.0, tokens))
+            })
+            .on_click(cx.listener(|app, _ev, _w, cx| {
+                app.state.settings.focus = SettingsFocus::AuditFilter;
+                cx.notify();
+            })),
     );
 
     let filtered_audit: Vec<_> = settings
@@ -298,12 +293,15 @@ fn sandbox_rows(
         .id("sandbox-host-input")
         .cursor_text()
         .w(px(220.0))
+        .h(px(30.0))
         .px_2p5()
-        .py_1p5()
-        .rounded_lg()
-        .border_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
-        .bg(ThemeTokens::color(tokens.bg_canvas))
+        .rounded(px(radius::CONTROL))
+        .when(focused, |field| {
+            field
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_focus))
+        })
+        .bg(ThemeTokens::color(tokens.surface_canvas))
         .flex()
         .items_center()
         .text_xs()
