@@ -325,6 +325,10 @@ pub(crate) fn build_sandbox_policy_with_mode(
             .max_memory_mb
             .map(|mb| mb.saturating_mul(1024 * 1024)),
         max_processes: settings.max_processes,
+        proxy: None,
+        syscall_filter: None,
+        app_container: false,
+        app_container_read_roots: Vec::new(),
     }
 }
 

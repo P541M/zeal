@@ -4,23 +4,31 @@
 //! (`zeal-agents`) with scrubbed `ZEAL_*` env vars, isolated temp directories,
 //! process-tree kill-on-drop, and platform resource quotas.
 
+mod exec;
 pub mod net_policy;
 mod policy;
 pub mod proxy;
+mod relay;
 pub mod seccomp;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
 
+pub use exec::{
+    ContainerSpec, EXEC_SUBCOMMAND, ExecSpec, exec_argv, launcher, proxy_env, register_launcher,
+    run_exec,
+};
 pub use net_policy::{
     AddressRule, HostPattern, HostVerdict, NetDefault, NetPolicy, PatternError, check_address,
 };
 pub use policy::{
-    SandboxCapabilities, SandboxPolicy, build_bwrap_args, build_env, build_env_os,
-    build_seatbelt_profile, clean_temp_path, validate_policy,
+    ProxyEndpoint, SandboxCapabilities, SandboxPolicy, build_bwrap_args, build_bwrap_launch_args,
+    build_env, build_env_os, build_seatbelt_args, build_seatbelt_profile, clean_temp_path,
+    validate_policy,
 };
 pub use proxy::{Dialer, NetProxy, ProxyShared, ProxyStream, SystemDialer, serve_connection};
+pub use relay::{relay, serve_relay};
 #[cfg(target_os = "linux")]
 pub use seccomp::apply_to_current_thread;
 pub use seccomp::{BpfInstruction, FilterArch, filter_program, native_arch};
@@ -126,6 +134,10 @@ impl SandboxRunner {
                 resource_quotas: false,
                 restricted_token: false,
                 fs_write_isolation: false,
+                network_block: false,
+                network_allowlist: false,
+                syscall_filter: false,
+                app_container: false,
             }
         }
     }

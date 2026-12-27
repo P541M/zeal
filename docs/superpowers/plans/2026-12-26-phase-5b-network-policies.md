@@ -160,7 +160,7 @@ pub async fn relay<A, B>(inside: A, upstream: B, connect_to: Option<u16>) -> io:
 
 `check_enforceable`, new rules in this order, for modes other than `Off`: `read_only` as today; `!allow_network` needs `network_block`, or on Windows `app_container` (policy) and the capability; `proxy.is_some()` needs `network_allowlist`, or on Windows the same pair; `syscall_filter == Some(true)` needs its capability; `app_container` needs its capability. Messages: `sandbox setting '<name>' cannot be enforced on this system`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
   - `default_policies_give_the_same_arguments_as_before`: `build_bwrap_args` and `build_seatbelt_profile` compared with text recorded from the present code before the change.
   - `bwrap_with_a_proxy_unshares_the_network_and_binds_only_the_socket`; the launcher follows `--`.
   - `seatbelt_with_a_proxy_opens_two_loopback_ports_only`: exact lines; `(deny network*)` stays; the order lets the allow rule win.
@@ -170,10 +170,10 @@ pub async fn relay<A, B>(inside: A, upstream: B, connect_to: Option<u16>) -> io:
   - `the_relay_connects_a_loopback_port_to_the_proxy` and `a_passthrough_port_sends_connect_first`: `duplex` streams.
   - `a_bad_spec_exits_2_and_starts_nothing`.
   - Linux only: `a_direct_connection_fails_and_the_proxy_works` with `bwrap`; skipped **with a printed reason** if `bwrap` is missing, and then `strict_settings…` covers the refusal.
-- [ ] **Step 2:** `cargo test -p zeal-sandbox --test launcher` → does not compile.
-- [ ] **Step 3: Implement** §4.3. `wrap_command_argv` puts the launcher inside the wrapper when a proxy or the filter is active. `hidden.rs` calls `register_launcher(current_exe)` first and handles `sandbox-exec`. On Linux the launcher is still visible when its folder is covered by a masked path: bind it read-only.
-- [ ] **Step 4:** Checks. Expected: pass.
-- [ ] **Step 5:** `git commit -m "feat(sandbox): enforce the network allowlist on linux and macos"`
+- [x] **Step 2:** `cargo test -p zeal-sandbox --test launcher` → does not compile.
+- [x] **Step 3: Implement** §4.3. `wrap_command_argv` puts the launcher inside the wrapper when a proxy or the filter is active. `hidden.rs` calls `register_launcher(current_exe)` first and handles `sandbox-exec`. On Linux the launcher is still visible when its folder is covered by a masked path: bind it read-only.
+- [x] **Step 4:** Checks. Expected: pass.
+- [x] **Step 5:** `git commit -m "feat(sandbox): enforce the network allowlist on linux and macos"`
 
 ### Task 4: AppContainer
 

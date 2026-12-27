@@ -63,6 +63,10 @@ pub fn capabilities() -> SandboxCapabilities {
         resource_quotas: true,
         restricted_token: false,
         fs_write_isolation: false,
+        network_block: false,
+        network_allowlist: false,
+        syscall_filter: false,
+        app_container: false,
     }
 }
 

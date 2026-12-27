@@ -1,40 +1,43 @@
 //! Unix baseline sandbox: process group kill-on-drop, macOS Seatbelt
 //! (`sandbox-exec`), and Linux `bubblewrap` (`bwrap`).
 
-use crate::policy::{SandboxCapabilities, SandboxPolicy, build_bwrap_args, build_seatbelt_profile};
+use crate::policy::{SandboxCapabilities, SandboxPolicy};
 use crate::{SandboxError, SandboxedChild};
-use std::path::Path;
 use tokio::process::Command;
 use zeal_protocol::SandboxMode;
 
 #[must_use]
 pub fn capabilities() -> SandboxCapabilities {
+    // Whether the wrapper is there, which isolates writes and cuts the network; whether it
+    // can leave a way to the proxy open; and whether the filter can be put on a process.
     #[cfg(target_os = "macos")]
-    {
-        SandboxCapabilities {
-            process_tree_kill: true,
-            resource_quotas: false,
-            restricted_token: false,
-            fs_write_isolation: Path::new("/usr/bin/sandbox-exec").is_file(),
-        }
-    }
+    let (wrapper, allowlist, filter) = {
+        let wrapper = std::path::Path::new("/usr/bin/sandbox-exec").is_file();
+        (wrapper, wrapper, false)
+    };
+    // On Linux, the launcher relays to the proxy and sets the filter.
     #[cfg(target_os = "linux")]
-    {
-        SandboxCapabilities {
-            process_tree_kill: true,
-            resource_quotas: false,
-            restricted_token: false,
-            fs_write_isolation: find_in_path("bwrap").is_some(),
-        }
-    }
+    let (wrapper, allowlist, filter) = {
+        let wrapper = find_in_path("bwrap").is_some();
+        let launched = wrapper && crate::exec::launcher().is_some();
+        (
+            wrapper,
+            launched,
+            launched && crate::seccomp::native_arch().is_some(),
+        )
+    };
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        SandboxCapabilities {
-            process_tree_kill: true,
-            resource_quotas: false,
-            restricted_token: false,
-            fs_write_isolation: false,
-        }
+    let (wrapper, allowlist, filter) = (false, false, false);
+
+    SandboxCapabilities {
+        process_tree_kill: true,
+        resource_quotas: false,
+        restricted_token: false,
+        fs_write_isolation: wrapper,
+        network_block: wrapper,
+        network_allowlist: allowlist,
+        syscall_filter: filter,
+        app_container: false,
     }
 }
 
@@ -48,7 +51,8 @@ fn find_in_path(name: &str) -> Option<std::path::PathBuf> {
 }
 
 /// Wraps `(program, args)` with `sandbox-exec` (macOS) or `bwrap` (Linux) when
-/// `policy.mode != SandboxMode::Off` and the platform wrapper binary is installed.
+/// `policy.mode != SandboxMode::Off` and the platform wrapper binary is installed. On Linux,
+/// the launcher is inside the wrapper when a proxy or the system call filter is active.
 #[must_use]
 pub fn wrap_command_argv(
     policy: &SandboxPolicy,
@@ -61,15 +65,10 @@ pub fn wrap_command_argv(
 
     #[cfg(target_os = "macos")]
     {
-        if Path::new("/usr/bin/sandbox-exec").is_file() {
-            let resolved = policy.resolved();
-            let profile = build_seatbelt_profile(&resolved);
-            let mut argv = vec!["-p".to_string(), profile, program.to_string()];
-            argv.extend(args.iter().cloned());
-            let _ = build_bwrap_args;
+        if std::path::Path::new("/usr/bin/sandbox-exec").is_file() {
+            let argv = crate::policy::build_seatbelt_args(&policy.resolved(), program, args);
             return Some(("/usr/bin/sandbox-exec".to_string(), argv));
         }
-        let _ = (build_bwrap_args, build_seatbelt_profile, program, args);
         None
     }
 
@@ -90,7 +89,19 @@ pub fn wrap_command_argv(
                 }
             }
             resolved.denied_read_paths = denied_dirs;
-            let mut argv = build_bwrap_args(&resolved, program, args);
+            let filter = resolved.syscall_filter != Some(false) && capabilities().syscall_filter;
+            let mut argv = match crate::exec::launcher() {
+                Some(launcher) => {
+                    let launcher =
+                        std::fs::canonicalize(launcher).unwrap_or_else(|_| launcher.to_path_buf());
+                    crate::policy::build_bwrap_launch_args(
+                        &resolved, &launcher, filter, program, args,
+                    )
+                }
+                // The network is cut all the same, so a proxy that nothing relays to leaves
+                // no way out.
+                None => crate::policy::build_bwrap_args(&resolved, program, args),
+            };
             if !denied_files.is_empty()
                 && let Some(sep_idx) = argv.iter().position(|a| a == "--")
             {
@@ -102,16 +113,14 @@ pub fn wrap_command_argv(
                 }
                 argv.splice(sep_idx..sep_idx, inserts);
             }
-            let _ = build_seatbelt_profile;
             return Some((bwrap.to_string_lossy().into_owned(), argv));
         }
-        let _ = (build_seatbelt_profile, build_bwrap_args, program, args);
         None
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (build_bwrap_args, build_seatbelt_profile, program, args);
+        let _ = (program, args);
         None
     }
 }
