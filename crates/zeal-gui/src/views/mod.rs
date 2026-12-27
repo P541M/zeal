@@ -2302,7 +2302,7 @@ impl Render for ZealGuiApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(ThemeTokens::color(tokens.bg_surface))
+            .bg(ThemeTokens::color(tokens.bg_chrome))
             .text_color(ThemeTokens::color(tokens.text_primary))
             .child(titlebar::render_titlebar(
                 self,
@@ -2355,45 +2355,6 @@ impl Render for ZealGuiApp {
                                 }),
                         )
                     })
-                    .when_some(self.state.status_message.clone(), |el, msg| {
-                        let is_rejection = msg.starts_with("Rejected:");
-                        el.child(
-                            div()
-                                .mx_2()
-                                .mb_1p5()
-                                .rounded_lg()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .px_3()
-                                .py_1()
-                                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                                .text_xs()
-                                .child(
-                                    div()
-                                        .text_color(ThemeTokens::color(if is_rejection {
-                                            tokens.danger
-                                        } else {
-                                            tokens.text_secondary
-                                        }))
-                                        .truncate()
-                                        .child(sanitize_single_line(&msg)),
-                                )
-                                .child(
-                                    div()
-                                        .id("dismiss-status")
-                                        .cursor_pointer()
-                                        .px_1p5()
-                                        .flex()
-                                        .items_center()
-                                        .child(lucide_icon(Icon::X, 13.0, tokens.text_muted))
-                                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                                            app.state.status_message = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                    })
                     .child(
                         div()
                             .flex_1()
@@ -2425,7 +2386,7 @@ impl Render for ZealGuiApp {
                                         .id("left-pane-resize-handle")
                                         .group("left-resize")
                                         .cursor(CursorStyle::ResizeColumn)
-                                        .w(px(6.0))
+                                        .w(px(7.0))
                                         .h_full()
                                         .flex_shrink_0()
                                         .flex()
@@ -2463,10 +2424,12 @@ impl Render for ZealGuiApp {
                                     .flex_1()
                                     .min_w_0()
                                     .min_h_0()
-                                    .mb_1p5()
-                                    .when(!left_visible, |el| el.ml_1p5())
-                                    .when(!right_visible, |el| el.mr_1p5())
-                                    .rounded_xl()
+                                    .mb_2()
+                                    .when(!left_visible, |el| el.ml_2())
+                                    .when(!right_visible, |el| el.mr_2())
+                                    .rounded(px(14.0))
+                                    .border_1()
+                                    .border_color(ThemeTokens::color(tokens.border_hairline))
                                     .overflow_hidden()
                                     .bg(ThemeTokens::color(tokens.bg_canvas))
                                     .flex()
@@ -2479,7 +2442,7 @@ impl Render for ZealGuiApp {
                                         .id("right-pane-resize-handle")
                                         .group("right-resize")
                                         .cursor(CursorStyle::ResizeColumn)
-                                        .w(px(6.0))
+                                        .w(px(7.0))
                                         .h_full()
                                         .flex_shrink_0()
                                         .flex()
@@ -2517,21 +2480,90 @@ impl Render for ZealGuiApp {
                                     div()
                                         .w(px(rendered_right_w))
                                         .h_full()
+                                        .pb_2()
+                                        .pr_2()
                                         .flex_shrink_0()
                                         .overflow_hidden()
                                         .opacity(right_progress.clamp(0.0, 1.0))
                                         .flex()
                                         .justify_start()
-                                        .child(right_pane::render_right_pane(
-                                            self,
-                                            full_right_w,
-                                            &tokens,
-                                            cx,
-                                        )),
+                                        .child(
+                                            div()
+                                                .size_full()
+                                                .rounded(px(14.0))
+                                                .border_1()
+                                                .border_color(ThemeTokens::color(
+                                                    tokens.border_hairline,
+                                                ))
+                                                .bg(ThemeTokens::color(tokens.bg_canvas))
+                                                .overflow_hidden()
+                                                .child(right_pane::render_right_pane(
+                                                    self,
+                                                    full_right_w,
+                                                    &tokens,
+                                                    cx,
+                                                )),
+                                        ),
                                 )
                             }),
                     ),
             )
+            // Floating toast overlay for transient status notifications (never shifts layout)
+            .when_some(self.state.status_message.clone(), |el, msg| {
+                let is_rejection = msg.starts_with("Rejected:");
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(50.0))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("floating-status-toast")
+                                .occlude()
+                                .max_w(px(520.0))
+                                .px_3p5()
+                                .py_1p5()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .bg(ThemeTokens::color(tokens.popover_bg()))
+                                .shadow_md()
+                                .flex()
+                                .items_center()
+                                .gap_2p5()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(ThemeTokens::color(if is_rejection {
+                                            tokens.danger
+                                        } else {
+                                            tokens.text_primary
+                                        }))
+                                        .child(sanitize_single_line(&msg)),
+                                )
+                                .child(
+                                    div()
+                                        .id("dismiss-status")
+                                        .cursor_pointer()
+                                        .p_0p5()
+                                        .rounded_full()
+                                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                        .flex()
+                                        .items_center()
+                                        .child(lucide_icon(Icon::X, 12.0, tokens.text_muted))
+                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            app.state.status_message = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
             .when_some(
                 left_pane::render_thread_menu_overlay(
                     self,

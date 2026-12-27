@@ -126,10 +126,10 @@ pub(crate) fn render_composer(
                 .flex()
                 .flex_col()
                 .gap_2()
-                .p(px(if compact { 8.0 } else { 12.0 }))
-                .rounded_2xl()
+                .p(px(if compact { 10.0 } else { 14.0 }))
+                .rounded(px(20.0))
                 .border_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .border_color(ThemeTokens::color(tokens.border_subtle))
                 .bg(ThemeTokens::color(tokens.bg_surface))
                 .when(!state.attached_files.is_empty(), |box_el| {
                     let mut chips = div().flex().flex_wrap().items_center().gap_1p5();

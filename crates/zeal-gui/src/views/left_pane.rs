@@ -265,9 +265,9 @@ pub(crate) fn render_left_pane(
                                 .justify_between()
                                 .gap_1p5()
                                 .bg(ThemeTokens::color(if *active {
-                                    tokens_copy.accent_soft
+                                    tokens_copy.bg_pill
                                 } else {
-                                    tokens_copy.bg_surface
+                                    0x0000_0000
                                 }))
                                 .hover(|s| {
                                     s.bg(ThemeTokens::color(tokens_copy.bg_surface_elevated))
@@ -567,7 +567,6 @@ pub(crate) fn render_left_pane(
         .flex()
         .flex_col()
         .gap_2()
-        .bg(ThemeTokens::color(tokens.bg_surface))
         // Top action list: New chat + Filter chats
         .child(
             div()
