@@ -297,6 +297,8 @@ fn proxy_program(passthrough: u16) -> i32 {
 
 struct Setup {
     dir: TempDir,
+    /// The real path of `dir`, which may be given by a short name.
+    base: PathBuf,
     workspace: PathBuf,
     policy: SandboxPolicy,
 }
@@ -318,13 +320,14 @@ impl Setup {
         policy.state_dir = Some(state);
         Self {
             dir,
+            base,
             workspace,
             policy,
         }
     }
 
     fn path(&self, name: &str) -> PathBuf {
-        self.dir.path().join(name)
+        self.base.join(name)
     }
 }
 
