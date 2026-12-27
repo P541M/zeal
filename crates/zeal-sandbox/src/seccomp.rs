@@ -55,6 +55,10 @@ const TIOCLINUX: u32 = 0x541C;
 
 /// Set in the number of every call of the x32 ABI.
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+/// The numbers of the entry points that only x32 has. Before Linux 5.4, x86_64 code could
+/// call them without the bit.
+const X32_ONLY_FIRST: u32 = 512;
+const X32_ONLY_END: u32 = 548;
 
 struct Table {
     /// `AUDIT_ARCH_*`: the ELF machine with the 64-bit and little-endian bits.
@@ -62,7 +66,7 @@ struct Table {
     clone: u32,
     clone3: u32,
     ioctl: u32,
-    refused: [u32; 29],
+    refused: [u32; 30],
 }
 
 /// Numbers of the kernel table `arch/x86/entry/syscalls/syscall_64.tbl`.
@@ -101,6 +105,7 @@ const X86_64: Table = Table {
         425, // io_uring_setup
         426, // io_uring_enter
         427, // io_uring_register
+        438, // pidfd_getfd, which takes descriptors as `ptrace` would
     ],
 };
 
@@ -140,6 +145,7 @@ const AARCH64: Table = Table {
         425, // io_uring_setup
         426, // io_uring_enter
         427, // io_uring_register
+        438, // pidfd_getfd, which takes descriptors as `ptrace` would
     ],
 };
 
@@ -181,7 +187,13 @@ pub fn filter_program(arch: FilterArch) -> Vec<BpfInstruction> {
         load(NR),
     ];
     if arch == FilterArch::X86_64 {
-        program.extend([jump(JGE, X32_SYSCALL_BIT, 0, 1), ret(RET_KILL_PROCESS)]);
+        program.extend([
+            jump(JGE, X32_SYSCALL_BIT, 0, 1),
+            ret(RET_KILL_PROCESS),
+            jump(JGE, X32_ONLY_FIRST, 0, 2),
+            jump(JGE, X32_ONLY_END, 1, 0),
+            ret(RET_KILL_PROCESS),
+        ]);
     }
     program.extend([jump(JEQ, table.clone3, 0, 1), ret(RET_ENOSYS)]);
     for nr in table.refused {

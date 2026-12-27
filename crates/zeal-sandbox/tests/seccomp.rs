@@ -27,7 +27,7 @@ const ARCHES: [FilterArch; 2] = [FilterArch::X86_64, FilterArch::Aarch64];
 
 /// `(name, x86_64, aarch64)`, from `SYS_*` of the `libc` crate (`gnu/b64/x86_64/not_x32.rs`
 /// and `gnu/b64/aarch64/mod.rs`).
-const REFUSED: [(&str, u32, u32); 29] = [
+const REFUSED: [(&str, u32, u32); 30] = [
     ("ptrace", 101, 117),
     ("process_vm_readv", 310, 270),
     ("process_vm_writev", 311, 271),
@@ -57,6 +57,7 @@ const REFUSED: [(&str, u32, u32); 29] = [
     ("io_uring_setup", 425, 425),
     ("io_uring_enter", 426, 426),
     ("io_uring_register", 427, 427),
+    ("pidfd_getfd", 438, 438),
 ];
 
 struct Numbers {
@@ -247,6 +248,22 @@ fn another_architecture_and_x32_calls_are_killed() {
             verdict(FilterArch::X86_64, nr | 0x4000_0000, [0; 6]),
             KILL_PROCESS
         );
+    }
+}
+
+/// Before Linux 5.4, x86_64 code could reach the entry points of x32 by their numbers alone,
+/// among them `ptrace` (521) and `process_vm_writev` (540).
+#[test]
+fn x32_entry_points_without_the_x32_bit_are_killed() {
+    for nr in 512..=547 {
+        assert_eq!(
+            verdict(FilterArch::X86_64, nr, [0; 6]),
+            KILL_PROCESS,
+            "{nr}"
+        );
+    }
+    for nr in [511, 548] {
+        assert_eq!(verdict(FilterArch::X86_64, nr, [0; 6]), ALLOW, "{nr}");
     }
 }
 
