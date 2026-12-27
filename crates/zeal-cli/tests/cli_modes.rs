@@ -684,3 +684,34 @@ fn cli_help_lists_gui_subcommand() {
         );
     }
 }
+
+#[test]
+fn browser_host_without_arguments_exits_2_and_prints_nothing_to_stdout() {
+    let output = Command::new(zeal_bin())
+        .arg("browser-host")
+        .output()
+        .expect("run zeal browser-host");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "expected exit code 2, got {:?}, stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "expected empty stdout, got {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let help = Command::new(zeal_bin())
+        .arg("--help")
+        .output()
+        .expect("run zeal --help");
+    assert!(help.status.success());
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        !stdout.contains("browser-host"),
+        "helper subcommand must not appear in --help:\n{stdout}"
+    );
+}

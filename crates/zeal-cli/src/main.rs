@@ -1,3 +1,5 @@
+mod hidden;
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::{IsTerminal, Read, Write};
@@ -1618,6 +1620,9 @@ async fn run_usage(
 }
 
 fn main() -> Result<()> {
+    if let Some(code) = hidden::dispatch(&std::env::args_os().collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
     let cli = Cli::parse();
     let paths = ZealPaths::resolve()?;
     let config = ZealConfig::load_or_default(&paths.config_file)?;
