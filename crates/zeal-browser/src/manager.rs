@@ -225,6 +225,8 @@ struct Session {
     taken_over: Arc<AtomicBool>,
     watched: bool,
     page: Option<Arc<Page>>,
+    /// How often the browser of this session was asked to close.
+    closes: u64,
 }
 
 #[derive(Default)]
@@ -786,9 +788,49 @@ impl BrowserManager {
         target: &PageUrl,
         by_user: bool,
     ) -> Result<OpenResult, BrowserError> {
-        let result = self.try_open(session, workspace, target, by_user).await;
+        let ticket = self.ticket(session);
+        self.open_unless_closed(session, workspace, target, by_user, ticket)
+            .await
+    }
+
+    /// The number to pass to [`Self::open_unless_closed`] for an address that is opened later.
+    #[must_use]
+    pub fn ticket(&self, session: &str) -> u64 {
+        lock(&self.sessions)
+            .get(session)
+            .map_or(0, |session| session.closes)
+    }
+
+    /// Gives up the loads of `session` that are running or waiting, because its browser is
+    /// about to be closed. [`Self::close`] must follow.
+    pub fn request_close(&self, session: &str) {
+        let page = {
+            let mut sessions = lock(&self.sessions);
+            let entry = sessions.entry(session.to_string()).or_default();
+            entry.closes += 1;
+            entry.page.clone()
+        };
+        if let Some(page) = page {
+            page.changed.send_replace(());
+        }
+    }
+
+    /// Like [`Self::open`], but given up if the browser of `session` was asked to close
+    /// after `ticket` was taken.
+    pub async fn open_unless_closed(
+        &self,
+        session: &str,
+        workspace: &Path,
+        target: &PageUrl,
+        by_user: bool,
+        ticket: u64,
+    ) -> Result<OpenResult, BrowserError> {
+        let result = self
+            .try_open(session, workspace, target, by_user, ticket)
+            .await;
         if let Err(err) = &result
             && !matches!(err, BrowserError::TakenOver)
+            && self.ticket(session) == ticket
         {
             self.status(session, BrowserPhase::Failed, Some(err.to_string()));
         }
@@ -801,13 +843,26 @@ impl BrowserManager {
         workspace: &Path,
         target: &PageUrl,
         by_user: bool,
+        ticket: u64,
     ) -> Result<OpenResult, BrowserError> {
+        let closed = || self.ticket(session) != ticket;
+        if closed() {
+            return Err(BrowserError::Closed);
+        }
         if !by_user && self.taken_over(session) {
             return Err(BrowserError::TakenOver);
         }
         self.options().check_target(target)?;
         let (browser, page) = self.open_page(session, workspace).await?;
+        if closed() {
+            // Closed while this started it.
+            self.close(session).await;
+            return Err(BrowserError::Closed);
+        }
         let _turn = page.turn.lock().await;
+        if closed() {
+            return Err(BrowserError::Closed);
+        }
         if !by_user {
             // The wait for the turn may have been long.
             if self.taken_over(session) {
@@ -834,7 +889,13 @@ impl BrowserManager {
                     )));
                 }
                 if page.state().public() {
-                    leave_public_page(&page).await?;
+                    tokio::select! {
+                        biased;
+                        () = self.closed_since(&page, session, ticket) => {
+                            return Err(BrowserError::Closed);
+                        }
+                        left = leave_public_page(&page) => left?,
+                    }
                 }
             } else {
                 page.update(|state| {
@@ -845,7 +906,11 @@ impl BrowserManager {
         }
         browser.update_gate();
         self.status(session, BrowserPhase::Loading, None);
-        let loading = self.navigate(&browser, &page, url, by_user).await?;
+        let loading = tokio::select! {
+            biased;
+            () = self.closed_since(&page, session, ticket) => return Err(BrowserError::Closed),
+            loading = self.navigate(&browser, &page, url, by_user) => loading?,
+        };
 
         let info = browser
             .client
@@ -886,6 +951,16 @@ impl BrowserManager {
             loading,
             errors,
         })
+    }
+
+    /// Ends when the browser of `session` is asked to close.
+    async fn closed_since(&self, page: &Page, session: &str, ticket: u64) {
+        let mut changed = page.changed.subscribe();
+        while self.ticket(session) == ticket {
+            if changed.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     /// Navigates and waits for the load. Returns whether the page is still loading.

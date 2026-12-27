@@ -47,6 +47,7 @@ A spot check with installed Chrome 159 and Edge 159 confirmed option 1 on Window
 
 ### 3.1 Process, lifetime and D18
 - One browser process per workspace, one page target per session. Started by the first `browser_open` or `BrowserNavigate`, closed with the last session page, on `CloseBrowser`, and after 10 minutes without a command or a watcher.
+- The commands of the user for a session run one after another. `CloseBrowser` does not wait for a loading page: the load is given up, and waiting addresses and input are dropped. `BrowserTakeover` is not queued.
 - `ManagedChild` puts the helper and all descendants in a kill-on-close Job Object (Windows) or a process group (Unix). Its PID goes through `CoreEngine::process_callbacks()` into the `ChildPidRegistry`, so nothing in the browser tree can use the control plane. A daemon crash closes the job handle on Windows; on every OS it also closes the pipe, on which Chromium exits.
 - The environment is scrubbed (`apply_scrubbed_env`). **`SandboxRunner` does not wrap the browser.** Chromium's own sandbox cannot start inside Seatbelt, `bwrap` or an AppContainer, and `--no-sandbox` would be weaker. Zeal never passes `--no-sandbox`; if Chromium cannot start its sandbox, the launch fails with that message.
 - The executable is `browser.executable`, or the first found of Chrome, Edge, Brave, Chromium in fixed install locations (Windows: `Program Files`, `Program Files (x86)`, `%LOCALAPPDATA%`; macOS: `/Applications`; Linux: `PATH`). A path inside the workspace is refused.

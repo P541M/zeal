@@ -1160,3 +1160,35 @@ async fn a_network_list_approves_no_origin() {
     }
 }
 
+#[tokio::test]
+async fn closing_the_browser_does_not_wait_for_a_loading_page() {
+    let harness = Harness::new(BackendKind::Native, AutonomyMode::Yolo).await;
+    let mut pages = harness.engine.subscribe_browser_events();
+    let navigate = |url: &str| ClientCommand::BrowserNavigate {
+        session_id: harness.session_id.clone(),
+        url: SecretText::new(url),
+    };
+    harness.command(navigate("about:blank")).await;
+    wait_status(&mut pages, |phase, _| phase == BrowserPhase::Ready).await;
+    let browser = harness.launcher.browser(0);
+    browser.no_load_event();
+    harness.command(navigate("http://localhost:3000/")).await;
+    wait_status(&mut pages, |_, url| url.contains("localhost")).await;
+
+    for command in [
+        ClientCommand::BrowserTakeover {
+            session_id: harness.session_id.clone(),
+            take: true,
+        },
+        ClientCommand::CloseBrowser {
+            session_id: harness.session_id.clone(),
+        },
+    ] {
+        harness.command(command).await;
+    }
+    // The load that was given up reports nothing more: one status for taking control, and
+    // then the end.
+    let loading = wait_status(&mut pages, |phase, _| phase == BrowserPhase::Closed).await;
+    assert_eq!(loading, 0);
+    browser.wait_count("Browser.close", 1).await;
+}

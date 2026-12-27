@@ -18,7 +18,7 @@ use crate::questions;
 use crate::store::{PermissionAuditRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -80,9 +80,10 @@ pub(crate) struct BrowserService {
     incoming: Mutex<Option<mpsc::Receiver<PageEvent>>>,
     /// Latest status of each session, for a client that missed events.
     statuses: Arc<Mutex<HashMap<String, EventEnvelope>>>,
-    /// One queue per session, so that commands of the user keep their order.
-    queues: Mutex<HashMap<String, mpsc::Sender<UserCommand>>>,
-    stopped: AtomicBool,
+    /// The waiting commands of the user per session, so that they keep their order. A
+    /// session has an entry only while a task runs its commands.
+    queues: Arc<Mutex<HashMap<String, VecDeque<UserCommand>>>>,
+    stopped: Arc<AtomicBool>,
     /// How many clients watch each session.
     watchers: Mutex<HashMap<String, usize>>,
 }
@@ -104,8 +105,8 @@ impl BrowserService {
             events,
             incoming: Mutex::new(Some(incoming)),
             statuses: Arc::default(),
-            queues: Mutex::default(),
-            stopped: AtomicBool::new(false),
+            queues: Arc::default(),
+            stopped: Arc::default(),
             watchers: Mutex::default(),
         };
         service.refresh();
@@ -190,21 +191,52 @@ impl BrowserService {
 
     /// Queues `command` behind the other commands of the user for this session. Returns
     /// `false` if too many are waiting.
+    ///
+    /// Closing does not wait for a page that is loading: the load is given up, and so are
+    /// the addresses and input that still wait for the page.
     pub(super) fn queue(&self, session: &str, command: UserCommand) -> bool {
         self.start();
         let mut queues = lock(&self.queues);
-        let queue = queues.entry(session.to_string()).or_insert_with(|| {
-            let (queue, mut commands) = mpsc::channel(COMMAND_CAPACITY);
-            let manager = Arc::clone(&self.manager);
-            let session = session.to_string();
-            tokio::spawn(async move {
-                while let Some(command) = commands.recv().await {
-                    run_user_command(&manager, &session, command).await;
-                }
-            });
-            queue
+        let close = matches!(command, UserCommand::Close);
+        if let Some(waiting) = queues.get_mut(session) {
+            if close {
+                waiting.retain(|command| matches!(command, UserCommand::Watch(_)));
+            }
+            if waiting.len() >= COMMAND_CAPACITY {
+                return false;
+            }
+        }
+        if close {
+            self.manager.request_close(session);
+        }
+        if let Some(waiting) = queues.get_mut(session) {
+            waiting.push_back(command);
+            return true;
+        }
+        queues.insert(session.to_string(), VecDeque::from([command]));
+        let manager = Arc::clone(&self.manager);
+        let waiting = Arc::clone(&self.queues);
+        let stopped = Arc::clone(&self.stopped);
+        let session = session.to_string();
+        tokio::spawn(async move {
+            loop {
+                // The ticket is taken under the lock, so a later close counts for it.
+                let (command, ticket) = {
+                    let mut waiting = lock(&waiting);
+                    if stopped.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let Some(command) = waiting.get_mut(&session).and_then(VecDeque::pop_front)
+                    else {
+                        waiting.remove(&session);
+                        return;
+                    };
+                    (command, manager.ticket(&session))
+                };
+                run_user_command(&manager, &session, command, ticket).await;
+            }
         });
-        queue.try_send(command).is_ok()
+        true
     }
 
     /// Like [`Self::queue`] for a caller that may run while the runtime ends.
@@ -298,11 +330,16 @@ fn network_lists(config: &ZealConfig) -> NetworkLists {
     lists(allowed, origins, blocked, NetDefault::Deny)
 }
 
-async fn run_user_command(manager: &BrowserManager, session: &str, command: UserCommand) {
+async fn run_user_command(
+    manager: &BrowserManager,
+    session: &str,
+    command: UserCommand,
+    ticket: u64,
+) {
     let result = match command {
         // A failure reaches the client as a status of the page.
         UserCommand::Navigate(workspace, target) => manager
-            .open(session, &workspace, &target, true)
+            .open_unless_closed(session, &workspace, &target, true, ticket)
             .await
             .map(|_| ()),
         UserCommand::Input(input) => manager.user_input(session, input).await,
@@ -1498,6 +1535,41 @@ mod tests {
         assert!(message.contains("still being deleted"), "{message}");
         // The deletion was not given up.
         on_finish.await.expect("finished");
+    }
+
+    struct NoBrowser;
+
+    impl Launcher for NoBrowser {
+        fn launch<'a>(
+            &'a self,
+            _spec: zeal_browser::launch::LaunchSpec,
+        ) -> zeal_browser::manager::BoxFuture<
+            'a,
+            Result<zeal_browser::manager::Launched, BrowserError>,
+        > {
+            Box::pin(async { Err(BrowserError::NotFound) })
+        }
+    }
+
+    #[tokio::test]
+    async fn no_queue_stays_behind_the_commands_of_a_session() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let service = BrowserService::new(
+            dir.path().to_path_buf(),
+            LiveConfig::new(ZealConfig::default()),
+            Arc::new(NoBrowser),
+            broadcast::channel(EVENT_CAPACITY).0,
+        );
+        for command in [UserCommand::Watch(true), UserCommand::Close] {
+            assert!(service.queue("s1", command));
+        }
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !lock(&service.queues).is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the queue is dropped");
     }
 
     #[test]
