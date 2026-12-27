@@ -1273,7 +1273,11 @@ impl GuiState {
                 }
                 return;
             }
-            ServerEvent::BrowserInfo { .. } => {
+            ServerEvent::BrowserInfo {
+                detected,
+                profile_bytes,
+            } => {
+                self.settings.apply_browser_info(detected, *profile_bytes);
                 self.right_pane.browser.apply(&envelope.event);
                 return;
             }
