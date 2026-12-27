@@ -188,6 +188,7 @@ pub struct ZealGuiApp {
     last_applied_window_opacity: u8,
     last_applied_rem_size: f32,
     pub(crate) theme_preset_menu_open: bool,
+    pub(crate) side_model_menu_open: bool,
     pub(crate) opacity_dragging: bool,
     pub(crate) opacity_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub(crate) project_expand_anims: HashMap<String, SmoothValue>,
@@ -313,6 +314,7 @@ impl ZealGuiApp {
             last_applied_window_opacity,
             last_applied_rem_size,
             theme_preset_menu_open: false,
+            side_model_menu_open: false,
             opacity_dragging: false,
             opacity_slider_bounds: Rc::new(RefCell::new(None)),
             project_expand_anims: HashMap::new(),
@@ -966,6 +968,7 @@ impl ZealGuiApp {
             && current_spec.acp_agent == spec.acp_agent
         {
             self.state.model_menu_open = false;
+            self.side_model_menu_open = false;
             self.reasoning_dragging = false;
             self.reasoning_drag_fraction = None;
             self.reasoning_drag_preview_level = None;
@@ -1297,6 +1300,24 @@ impl ZealGuiApp {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = this.update(cx, |app, cx| {
                     app.state.attach_files(paths);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_side_attach_file_picker(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files to side chat".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update(cx, |app, cx| {
+                    app.state.attach_side_files(paths);
                     cx.notify();
                 });
             }
@@ -1864,10 +1885,15 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn submit_side_chat(&mut self, cx: &mut Context<Self>) {
-        let content = self.state.side_chat_input.trim().to_string();
-        if content.is_empty() {
+        let raw = self.state.side_chat_input.trim().to_string();
+        if raw.is_empty() && self.state.side_attached_files.is_empty() {
             return;
         }
+        let content = format_prompt_with_attachments(
+            &raw,
+            &self.state.side_attached_files,
+            &self.state.workspace_root,
+        );
         let Some(sid) = self.state.active_session_id.as_deref() else {
             return;
         };
@@ -1878,6 +1904,7 @@ impl ZealGuiApp {
             .build_send_command(sid, content, false);
         if self.send(cmd) {
             self.state.side_chat_input.clear();
+            self.state.side_attached_files.clear();
         }
         cx.notify();
     }
@@ -2080,8 +2107,9 @@ impl ZealGuiApp {
             self.state.autonomy_menu_open = false;
             cx.notify();
         }
-        if self.state.model_menu_open && key == "escape" {
+        if (self.state.model_menu_open || self.side_model_menu_open) && key == "escape" {
             self.state.model_menu_open = false;
+            self.side_model_menu_open = false;
             self.state.model_search_query.clear();
             self.reasoning_dragging = false;
             self.reasoning_drag_fraction = None;
@@ -2451,7 +2479,8 @@ impl Render for ZealGuiApp {
             self.reasoning_thumb_fraction = self.reasoning_thumb_anim.value_at(now);
         }
 
-        if !self.state.model_menu_open {
+        let any_model_menu_open = self.state.model_menu_open || self.side_model_menu_open;
+        if !any_model_menu_open {
             self.state.model_search_query.clear();
             self.reasoning_dragging = false;
             self.reasoning_drag_fraction = None;
@@ -2464,7 +2493,7 @@ impl Render for ZealGuiApp {
             .reasoning_drag_preview_level
             .or(active_reasoning)
             .map_or(0.0, ReasoningLevel::thermal_intensity);
-        let wave_active = self.state.model_menu_open
+        let wave_active = any_model_menu_open
             && !reduced_motion
             && active_spec.supported_reasoning.len() >= 2
             && display_intensity > 0.05;
@@ -2568,8 +2597,9 @@ impl Render for ZealGuiApp {
                         app.state.autonomy_menu_open = false;
                         changed = true;
                     }
-                    if app.state.model_menu_open {
+                    if app.state.model_menu_open || app.side_model_menu_open {
                         app.state.model_menu_open = false;
+                        app.side_model_menu_open = false;
                         app.state.model_search_query.clear();
                         app.reasoning_dragging = false;
                         app.reasoning_drag_fraction = None;

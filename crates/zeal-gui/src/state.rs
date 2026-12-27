@@ -514,6 +514,7 @@ pub struct GuiState {
     pub context_gauge: ContextGauge,
     pub composer_text: String,
     pub attached_files: Vec<AttachedFile>,
+    pub side_attached_files: Vec<AttachedFile>,
     pub mention_suggestions: Vec<MentionSuggestion>,
     pub mention_selected: usize,
     pub mention_query_in_flight: Option<String>,
@@ -584,6 +585,7 @@ impl GuiState {
             context_gauge: ContextGauge::default(),
             composer_text: String::new(),
             attached_files: Vec::new(),
+            side_attached_files: Vec::new(),
             mention_suggestions: Vec::new(),
             mention_selected: 0,
             mention_query_in_flight: None,
@@ -648,6 +650,7 @@ impl GuiState {
         self.sync_context_window_for_active_model();
         self.composer_text.clear();
         self.attached_files.clear();
+        self.side_attached_files.clear();
         self.mention_suggestions.clear();
         self.mention_selected = 0;
         self.mention_query_in_flight = None;
@@ -1026,6 +1029,22 @@ impl GuiState {
     pub fn remove_attached_file(&mut self, index: usize) {
         if index < self.attached_files.len() {
             self.attached_files.remove(index);
+        }
+    }
+
+    /// Appends local file paths to the side chat attachment list, deduplicating by path.
+    pub fn attach_side_files(&mut self, paths: Vec<std::path::PathBuf>) {
+        for path in paths {
+            if !self.side_attached_files.iter().any(|f| f.path == path) {
+                self.side_attached_files.push(AttachedFile::from_path(path));
+            }
+        }
+    }
+
+    /// Removes the side chat attached file at `index` if present.
+    pub fn remove_side_attached_file(&mut self, index: usize) {
+        if index < self.side_attached_files.len() {
+            self.side_attached_files.remove(index);
         }
     }
 

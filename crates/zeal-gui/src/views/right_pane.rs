@@ -6,7 +6,8 @@ use crate::actions::{
     term_color_packed,
 };
 use crate::anim::{ease_out_cubic, popup_duration};
-use crate::icons::{Icon, lucide_icon};
+use crate::icons::{Icon, lucide_icon, provider_logo};
+use crate::models::ReasoningLevel;
 use crate::right_pane::{
     DiffRow, FileRow, FileTreeRow, MAX_LISTED_ENTRIES, RightPaneTab, RightPaneTabEntry,
 };
@@ -14,12 +15,12 @@ use crate::syntax::{SyntaxLang, highlight_code_line};
 use crate::terminal_model::TerminalCell;
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{
-    MONO_FONT, PaneResizeSide, TERM_PADDING_PX, ZealGuiApp, caret_bar, text_tooltip,
+    MONO_FONT, PaneResizeSide, TERM_PADDING_PX, ZealGuiApp, caret_bar, composer, text_tooltip,
 };
 use gpui::{
-    Animation, AnimationExt, Context, CursorStyle, FontWeight, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, ScrollDelta, Styled, StyledText, canvas, div, prelude::*, px,
-    uniform_list,
+    Animation, AnimationExt, BoxShadow, Context, CursorStyle, FontWeight, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, ScrollDelta, Styled, StyledText, canvas, div, point, prelude::*,
+    px, rgba, uniform_list,
 };
 use zeal_protocol::{CheckpointKind, ClientCommand, DiffLineKind, ReviewSeverity};
 
@@ -482,239 +483,435 @@ fn render_side_chat_tab(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let side = &app.state.right_pane.side_chat;
+    let state = &app.state;
+    let side = &state.right_pane.side_chat;
     let streaming = side.is_streaming();
-    let focused = app.state.key_target() == KeyTarget::SideChat;
-
-    let mut entries_el = div()
-        .id("side-chat-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .p_2()
-        .flex()
-        .flex_col()
-        .gap_2();
-
-    if side.entries.is_empty() {
-        entries_el = entries_el.child(
-            div()
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .p_2()
-                .child("Quick side questions without polluting the main chat context."),
-        );
-    } else {
-        for (idx, entry) in side.entries.iter().enumerate() {
-            let q_seq = entry.question_seq;
-            let mut card = div()
-                .id(("side-entry", idx))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_2()
-                .rounded_lg()
-                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child(format!("Q: {}", sanitize_untrusted_text(&entry.question))),
-                );
-
-            match &entry.answer {
-                None => {
-                    card = card.child(
-                        div()
-                            .text_xs()
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child("Thinking…"),
-                    );
-                }
-                Some(Ok(ans)) => {
-                    card = card
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(sanitize_untrusted_text(ans)),
-                        )
-                        .child(div().flex().items_center().justify_end().pt_1().child(
-                            if entry.promoted {
-                                div()
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(tokens.success))
-                                    .child("Promoted to main")
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .id(("promote-side", idx))
-                                    .cursor_pointer()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .bg(ThemeTokens::color(tokens.bg_pill))
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(tokens.accent))
-                                    .child("Promote to Main")
-                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                        if let Some(sid) = app.state.active_session_id.as_deref() {
-                                            let cmd = app
-                                                .state
-                                                .right_pane
-                                                .side_chat
-                                                .build_promote_command(sid, Some(q_seq));
-                                            app.send(cmd);
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .into_any_element()
-                            },
-                        ));
-                }
-                Some(Err(err)) => {
-                    card = card.child(
-                        div()
-                            .text_xs()
-                            .text_color(ThemeTokens::color(tokens.danger))
-                            .child(format!("Error: {}", sanitize_untrusted_text(err))),
-                    );
-                }
-            }
-            entries_el = entries_el.child(card);
-        }
-    }
-
-    let has_side_input = !app.state.side_chat_input.trim().is_empty();
-    let input_display = if app.state.side_chat_input.is_empty() {
+    let focused = state.key_target() == KeyTarget::SideChat;
+    let is_empty_chat = side.entries.is_empty();
+    let has_side_input =
+        !state.side_chat_input.trim().is_empty() || !state.side_attached_files.is_empty();
+    let input_display = if state.side_chat_input.is_empty() {
         "Ask a side question…".to_string()
     } else {
-        app.state.side_chat_input.clone()
+        state.side_chat_input.clone()
     };
+
+    let active_spec = state.active_model_spec();
+    let active_reasoning = state.active_reasoning_level();
+    let inline_reasoning = active_reasoning.filter(|&lvl| lvl != ReasoningLevel::Off);
+
+    let side_composer = div()
+        .relative()
+        .w_full()
+        .max_w(px(520.0))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .id("side-chat-input")
+                .cursor_text()
+                .w_full()
+                .px_3p5()
+                .py_3()
+                .rounded(px(radius::COMPOSER))
+                .border_1()
+                .border_color(ThemeTokens::color(if focused {
+                    tokens.border_focus
+                } else {
+                    tokens.border_subtle
+                }))
+                .bg(ThemeTokens::color(tokens.surface_composer))
+                .shadow(vec![BoxShadow {
+                    color: rgba(0x0000_0029).into(),
+                    offset: point(px(0.0), px(6.0)),
+                    blur_radius: px(20.0),
+                    spread_radius: px(0.0),
+                }])
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    app.state.input_focus = InputFocus::SideChatInput;
+                    cx.notify();
+                }))
+                .when(!state.side_attached_files.is_empty(), |box_el| {
+                    let mut chips = div().flex().flex_wrap().items_center().gap_1p5();
+                    for (idx, file) in state.side_attached_files.iter().enumerate() {
+                        let icon = if file.is_image {
+                            Icon::Image
+                        } else {
+                            Icon::FileText
+                        };
+                        chips = chips.child(
+                            div()
+                                .id(("side-attached-file-chip", idx))
+                                .px_2()
+                                .py_0p5()
+                                .rounded_xl()
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.border_hairline))
+                                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(lucide_icon(icon, 12.0, tokens.text_secondary))
+                                .child(
+                                    div()
+                                        .max_w(px(140.0))
+                                        .text_xs()
+                                        .text_color(ThemeTokens::color(tokens.text_primary))
+                                        .truncate()
+                                        .child(sanitize_single_line(&file.name)),
+                                )
+                                .child(
+                                    div()
+                                        .id(("remove-side-attached-file", idx))
+                                        .cursor_pointer()
+                                        .p_0p5()
+                                        .rounded_full()
+                                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(lucide_icon(Icon::X, 10.5, tokens.text_muted))
+                                        .tooltip(text_tooltip("Remove attachment", tokens))
+                                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                            cx.stop_propagation();
+                                            app.state.remove_side_attached_file(idx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        );
+                    }
+                    box_el.child(chips)
+                })
+                .child(
+                    div()
+                        .min_h(px(32.0))
+                        .pl(px(2.0))
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .text_size(px(font_size::COMPOSER))
+                        .text_color(ThemeTokens::color(if state.side_chat_input.is_empty() {
+                            tokens.text_secondary
+                        } else {
+                            tokens.text_primary
+                        }))
+                        .when(focused && state.side_chat_input.is_empty(), |row| {
+                            row.child(caret_bar(app.caret_visible, 15.0, tokens))
+                        })
+                        .child(input_display)
+                        .when(focused && !state.side_chat_input.is_empty(), |row| {
+                            row.child(caret_bar(app.caret_visible, 15.0, tokens))
+                        }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .id("side-attach-files-btn")
+                                        .cursor_pointer()
+                                        .flex_shrink_0()
+                                        .size(px(26.0))
+                                        .rounded_full()
+                                        .bg(ThemeTokens::color(tokens.surface_subtle))
+                                        .hover(|s| {
+                                            s.bg(ThemeTokens::color(tokens.surface_active_item))
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(lucide_icon(Icon::Plus, 13.5, tokens.text_secondary))
+                                        .tooltip(text_tooltip("Attach files or images", tokens))
+                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            cx.stop_propagation();
+                                            app.open_side_attach_file_picker(cx);
+                                        })),
+                                )
+                                .when(streaming, |slot| {
+                                    slot.child(
+                                        div()
+                                            .id("side-cancel-btn")
+                                            .cursor_pointer()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(radius::TRIGGER))
+                                            .bg(ThemeTokens::color(tokens.surface_button_secondary))
+                                            .hover(|s| {
+                                                s.bg(ThemeTokens::color(
+                                                    tokens.surface_button_secondary_hover,
+                                                ))
+                                            })
+                                            .text_xs()
+                                            .text_color(ThemeTokens::color(tokens.danger))
+                                            .child("Cancel")
+                                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(sid) =
+                                                    app.state.active_session_id.as_deref()
+                                                {
+                                                    let cmd = app
+                                                        .state
+                                                        .right_pane
+                                                        .side_chat
+                                                        .build_cancel_command(sid);
+                                                    app.send(cmd);
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("side-send-btn")
+                                .when(has_side_input, |el| el.cursor_pointer())
+                                .flex_shrink_0()
+                                .size(px(26.0))
+                                .rounded_full()
+                                .bg(ThemeTokens::color(if has_side_input {
+                                    tokens.accent
+                                } else {
+                                    tokens.send_disabled_bg
+                                }))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .tooltip(text_tooltip("Send side question (Enter)", tokens))
+                                .child(lucide_icon(
+                                    Icon::ArrowUp,
+                                    13.0,
+                                    if has_side_input {
+                                        tokens.surface_canvas
+                                    } else {
+                                        tokens.send_disabled_fg
+                                    },
+                                ))
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    app.submit_side_chat(cx);
+                                })),
+                        ),
+                ),
+        )
+        // Borderless Model Selector footer directly below side chat composer
+        .child(
+            div().flex().items_center().justify_between().px_1().child(
+                div()
+                    .id("side-model-selector-btn")
+                    .cursor_pointer()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(radius::TRIGGER))
+                    .when(app.side_model_menu_open, |el| {
+                        el.bg(ThemeTokens::color(tokens.surface_subtle))
+                    })
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(px(font_size::TRIGGER))
+                    .text_color(ThemeTokens::color(if app.side_model_menu_open {
+                        tokens.text_primary
+                    } else {
+                        tokens.text_secondary
+                    }))
+                    .child(provider_logo(
+                        active_spec.provider,
+                        13.0,
+                        tokens.text_secondary,
+                    ))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(sanitize_single_line(&active_spec.display_name)),
+                    )
+                    .when_some(inline_reasoning, |btn, lvl| {
+                        btn.child(
+                            div()
+                                .pl_0p5()
+                                .text_size(px(font_size::TRIGGER))
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child(lvl.tick_label()),
+                        )
+                    })
+                    .tooltip(text_tooltip("Select model & reasoning mode", tokens))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        cx.stop_propagation();
+                        app.state.model_menu_open = false;
+                        app.state.autonomy_menu_open = false;
+                        app.side_model_menu_open = !app.side_model_menu_open;
+                        cx.notify();
+                    })),
+            ),
+        )
+        // Reuse the main central composer's compact Model Selector popover
+        .when(app.side_model_menu_open, |el| {
+            el.child(composer::render_model_popover_anchored(
+                app,
+                is_empty_chat,
+                tokens,
+                cx,
+            ))
+        });
+
+    if is_empty_chat {
+        return div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .px_4()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(font_size::TRIGGER))
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child("Quick side questions without polluting the main chat context."),
+            )
+            .child(side_composer)
+            .into_any_element();
+    }
+
+    let mut entries_col = div()
+        .w_full()
+        .max_w(px(520.0))
+        .py_3()
+        .flex()
+        .flex_col()
+        .gap_2p5();
+
+    for (idx, entry) in side.entries.iter().enumerate() {
+        let q_seq = entry.question_seq;
+        let mut card = div()
+            .id(("side-entry", idx))
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .p_3()
+            .rounded(px(radius::CARD))
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .bg(ThemeTokens::color(tokens.surface_raised))
+            .child(
+                div()
+                    .text_size(px(font_size::BASE))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(sanitize_untrusted_text(&entry.question)),
+            );
+
+        match &entry.answer {
+            None => {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child("Thinking…"),
+                );
+            }
+            Some(Ok(ans)) => {
+                card = card
+                    .child(
+                        div()
+                            .text_size(px(font_size::BASE))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(sanitize_untrusted_text(ans)),
+                    )
+                    .child(div().flex().items_center().justify_end().pt_1().child(
+                        if entry.promoted {
+                            div()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.success))
+                                .child("Promoted to main")
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id(("promote-side", idx))
+                                .cursor_pointer()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(radius::TRIGGER))
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.accent_text))
+                                .child("Promote to Main")
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    if let Some(sid) = app.state.active_session_id.as_deref() {
+                                        let cmd = app
+                                            .state
+                                            .right_pane
+                                            .side_chat
+                                            .build_promote_command(sid, Some(q_seq));
+                                        app.send(cmd);
+                                        cx.notify();
+                                    }
+                                }))
+                                .into_any_element()
+                        },
+                    ));
+            }
+            Some(Err(err)) => {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.danger))
+                        .child(format!("Error: {}", sanitize_untrusted_text(err))),
+                );
+            }
+        }
+        entries_col = entries_col.child(card);
+    }
 
     div()
         .flex_1()
         .min_h_0()
+        .w_full()
         .flex()
         .flex_col()
-        .child(entries_el)
         .child(
-            div().px_3().pb_3().pt_2().child(
-                div()
-                    .id("side-chat-input")
-                    .cursor_text()
-                    .w_full()
-                    .p_2p5()
-                    .rounded(px(radius::MINI_COMPOSER))
-                    .border_1()
-                    .border_color(ThemeTokens::color(if focused {
-                        tokens.border_focus
-                    } else {
-                        tokens.border_subtle
-                    }))
-                    .bg(ThemeTokens::color(tokens.surface_raised))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                        app.state.input_focus = InputFocus::SideChatInput;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .min_h(px(28.0))
-                            .pl(px(2.0))
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .text_size(px(font_size::BASE))
-                            .text_color(ThemeTokens::color(
-                                if app.state.side_chat_input.is_empty() {
-                                    tokens.text_secondary
-                                } else {
-                                    tokens.text_primary
-                                },
-                            ))
-                            .when(focused && app.state.side_chat_input.is_empty(), |row| {
-                                row.child(caret_bar(app.caret_visible, 14.0, tokens))
-                            })
-                            .child(input_display)
-                            .when(focused && !app.state.side_chat_input.is_empty(), |row| {
-                                row.child(caret_bar(app.caret_visible, 14.0, tokens))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().when(streaming, |slot| {
-                                slot.child(
-                                    div()
-                                        .id("side-cancel-btn")
-                                        .cursor_pointer()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(px(radius::TRIGGER))
-                                        .bg(ThemeTokens::color(tokens.surface_button_secondary))
-                                        .hover(|s| {
-                                            s.bg(ThemeTokens::color(
-                                                tokens.surface_button_secondary_hover,
-                                            ))
-                                        })
-                                        .text_xs()
-                                        .text_color(ThemeTokens::color(tokens.danger))
-                                        .child("Cancel")
-                                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                                            cx.stop_propagation();
-                                            if let Some(sid) =
-                                                app.state.active_session_id.as_deref()
-                                            {
-                                                let cmd = app
-                                                    .state
-                                                    .right_pane
-                                                    .side_chat
-                                                    .build_cancel_command(sid);
-                                                app.send(cmd);
-                                                cx.notify();
-                                            }
-                                        })),
-                                )
-                            }))
-                            .child(
-                                div()
-                                    .id("side-send-btn")
-                                    .when(has_side_input, |el| el.cursor_pointer())
-                                    .flex_shrink_0()
-                                    .size(px(26.0))
-                                    .rounded_full()
-                                    .bg(ThemeTokens::color(if has_side_input {
-                                        tokens.accent
-                                    } else {
-                                        tokens.send_disabled_bg
-                                    }))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .tooltip(text_tooltip("Send side question (Enter)", tokens))
-                                    .child(lucide_icon(
-                                        Icon::ArrowUp,
-                                        13.0,
-                                        if has_side_input {
-                                            tokens.surface_canvas
-                                        } else {
-                                            tokens.send_disabled_fg
-                                        },
-                                    ))
-                                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                                        cx.stop_propagation();
-                                        app.submit_side_chat(cx);
-                                    })),
-                            ),
-                    ),
-            ),
+            div()
+                .id("side-chat-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px_4()
+                .flex()
+                .justify_center()
+                .child(entries_col),
         )
+        .child(
+            div()
+                .w_full()
+                .px_4()
+                .pb_3()
+                .pt_2()
+                .flex()
+                .justify_center()
+                .child(side_composer),
+        )
+        .into_any_element()
 }
 
 fn render_diffs_tab(

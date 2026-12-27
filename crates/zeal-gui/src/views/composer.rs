@@ -530,15 +530,21 @@ pub(crate) fn render_composer(
             |el| el.child(render_slash_popover(app, tokens, cx)),
         )
         .when(state.model_menu_open, |el| {
-            el.child(render_model_popover(app, tokens, cx))
+            el.child(render_model_popover_anchored(
+                app,
+                state.blocks.is_empty(),
+                tokens,
+                cx,
+            ))
         })
         .when(state.autonomy_menu_open, |el| {
             el.child(render_autonomy_popover(app, tokens, cx))
         })
 }
 
-fn render_model_popover(
+pub(crate) fn render_model_popover_anchored(
     app: &ZealGuiApp,
+    open_downward: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
@@ -747,7 +753,6 @@ fn render_model_popover(
 
     let effort_footer =
         render_thermal_matrix_slider(app, &active_spec, display_reasoning, tokens, cx);
-    let open_downward = state.blocks.is_empty();
 
     div()
         .id("model-selector-popover")
@@ -833,6 +838,7 @@ fn render_model_popover(
                             .child("Models & Keys")
                             .on_click(cx.listener(|app, _ev, _w, cx| {
                                 app.state.model_menu_open = false;
+                                app.side_model_menu_open = false;
                                 app.state.model_search_query.clear();
                                 app.open_settings(SettingsSection::Models, cx);
                             })),
