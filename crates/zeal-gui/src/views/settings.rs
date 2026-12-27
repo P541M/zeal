@@ -3,6 +3,11 @@
 //! viewer/editor + New Skill wizard), Audit Log, Memory Browser, Usage export,
 //! Data & Storage cleanup, and comment-preserving raw `config.toml` editor.
 
+mod browser;
+mod general;
+mod keybindings;
+mod permissions;
+
 use crate::actions::{PendingConfirmation, sanitize_single_line, sanitize_untrusted_text};
 use crate::anim::{ease_out_cubic, popup_duration};
 use crate::icons::{Icon, lucide_icon, provider_brand_color, provider_logo};
@@ -13,7 +18,6 @@ use crate::settings_model::{
     format_compact_number, format_cost_micros, provider_label, step_value, usage_query_days,
     validate_skill_markdown,
 };
-use crate::shortcuts::ShortcutAction;
 use crate::theme::{SurfaceStyle, ThemePreference, ThemeTokens, UiDensity, parse_hex_rgb};
 use crate::views::{MONO_FONT, ZealGuiApp, caret_bar, profile};
 use gpui::{
@@ -21,9 +25,8 @@ use gpui::{
     Styled, div, prelude::*, px,
 };
 use zeal_protocol::{
-    ApiKeySource, AutonomyMode, ClientCommand, ExtensionScope, LlmProviderKind, McpServerState,
-    MemoryProvenance, MemoryScope, PermissionDecision, ProviderHealthStatus, SandboxMode,
-    SkillState,
+    ApiKeySource, ClientCommand, ExtensionScope, LlmProviderKind, McpServerState, MemoryProvenance,
+    MemoryScope, ProviderHealthStatus, SkillState,
 };
 
 const ACCENT_PRESETS: [(&str, &str, u32); 6] = [
@@ -402,7 +405,9 @@ pub(crate) fn render_settings_overlay(
             SettingsSection::Profile => {
                 profile::render_profile_section(app, tokens, cx).into_any_element()
             }
-            SettingsSection::General => render_general_section(app, tokens, cx).into_any_element(),
+            SettingsSection::General => {
+                general::render_general_section(app, tokens, cx).into_any_element()
+            }
             SettingsSection::Appearance => {
                 render_appearance_section(app, tokens, cx).into_any_element()
             }
@@ -417,18 +422,18 @@ pub(crate) fn render_settings_overlay(
             SettingsSection::Plugins => render_plugins_section(app, tokens, cx).into_any_element(),
             SettingsSection::McpServers => render_mcp_section(app, tokens, cx).into_any_element(),
             SettingsSection::Permissions => {
-                render_permissions_section(app, tokens, cx).into_any_element()
+                permissions::render_permissions_section(app, tokens, cx).into_any_element()
             }
             SettingsSection::Hooks => render_hooks_section(app, tokens, cx).into_any_element(),
             SettingsSection::ContextMemory => {
                 render_context_memory_section(app, tokens, cx).into_any_element()
             }
             SettingsSection::BrowserPreview => {
-                render_browser_placeholder(tokens).into_any_element()
+                browser::render_browser_section(app, tokens, cx).into_any_element()
             }
             SettingsSection::Usage => render_usage_section(app, tokens, cx).into_any_element(),
             SettingsSection::Keybindings => {
-                render_keybindings_section(app, tokens, cx).into_any_element()
+                keybindings::render_keybindings_section(app, tokens, cx).into_any_element()
             }
             SettingsSection::DataStorage => {
                 render_data_storage_section(app, tokens, cx).into_any_element()
@@ -649,7 +654,11 @@ pub(crate) fn render_settings_overlay(
         )
 }
 
-fn section_heading(title: &str, subtitle: &str, tokens: &ThemeTokens) -> impl IntoElement {
+pub(super) fn section_heading(
+    title: &str,
+    subtitle: &str,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
@@ -671,7 +680,7 @@ fn section_heading(title: &str, subtitle: &str, tokens: &ThemeTokens) -> impl In
 }
 
 /// Calm muted group label placed directly above a [`grouped_card`].
-fn group_label(title: &str, tokens: &ThemeTokens) -> impl IntoElement {
+pub(super) fn group_label(title: &str, tokens: &ThemeTokens) -> impl IntoElement {
     div()
         .px_1()
         .pt_2()
@@ -682,7 +691,7 @@ fn group_label(title: &str, tokens: &ThemeTokens) -> impl IntoElement {
 }
 
 /// Unified Zeron-style rounded settings card holding hairline-separated rows.
-fn grouped_card(tokens: &ThemeTokens) -> gpui::Div {
+pub(super) fn grouped_card(tokens: &ThemeTokens) -> gpui::Div {
     div()
         .w_full()
         .rounded_xl()
@@ -695,7 +704,7 @@ fn grouped_card(tokens: &ThemeTokens) -> gpui::Div {
 }
 
 /// Crisp `1px` horizontal hairline separating rows inside a [`grouped_card`].
-fn row_divider(tokens: &ThemeTokens) -> gpui::Div {
+pub(super) fn row_divider(tokens: &ThemeTokens) -> gpui::Div {
     div()
         .w_full()
         .h(px(1.0))
@@ -704,7 +713,7 @@ fn row_divider(tokens: &ThemeTokens) -> gpui::Div {
 
 /// Standard horizontal setting row inside a [`grouped_card`]: title + optional
 /// muted description on the left, right-aligned control on the right.
-fn setting_row(
+pub(super) fn setting_row(
     title: impl Into<String>,
     description: Option<&str>,
     control: impl IntoElement,
@@ -744,7 +753,7 @@ fn setting_row(
         .child(div().flex_shrink_0().child(control))
 }
 
-fn setting_card(tokens: &ThemeTokens) -> gpui::Div {
+pub(super) fn setting_card(tokens: &ThemeTokens) -> gpui::Div {
     div()
         .w_full()
         .p_4()
@@ -757,7 +766,7 @@ fn setting_card(tokens: &ThemeTokens) -> gpui::Div {
         .gap_3()
 }
 
-fn segmented_group(tokens: &ThemeTokens) -> gpui::Div {
+pub(super) fn segmented_group(tokens: &ThemeTokens) -> gpui::Div {
     div()
         .flex_shrink_0()
         .p(px(2.0))
@@ -771,7 +780,7 @@ fn segmented_group(tokens: &ThemeTokens) -> gpui::Div {
         .gap(px(2.0))
 }
 
-fn segment_pill(
+pub(super) fn segment_pill(
     id: (&'static str, usize),
     label: &str,
     active: bool,
@@ -809,7 +818,7 @@ fn segment_pill(
         .child(label.to_string())
 }
 
-fn icon_pill(
+pub(super) fn icon_pill(
     id: (&'static str, usize),
     icon: Icon,
     tokens: &ThemeTokens,
@@ -831,7 +840,7 @@ fn icon_pill(
         .child(lucide_icon(icon, 12.5, tokens.text_secondary))
 }
 
-fn option_pill(
+pub(super) fn option_pill(
     id: (&'static str, usize),
     label: &str,
     active: bool,
@@ -870,7 +879,7 @@ fn option_pill(
 }
 
 /// Sleek, minimal pill toggle switch for boolean settings.
-fn toggle_switch(
+pub(super) fn toggle_switch(
     id: (&'static str, usize),
     checked: bool,
     tokens: &ThemeTokens,
@@ -910,144 +919,6 @@ fn toggle_switch(
                 } else {
                     tokens.text_secondary
                 })),
-        )
-}
-
-fn render_general_section(
-    app: &ZealGuiApp,
-    tokens: &ThemeTokens,
-    cx: &mut Context<ZealGuiApp>,
-) -> impl IntoElement {
-    let cfg = &app.state.settings.parsed_config;
-    let levels = ["error", "warn", "info", "debug", "trace"];
-    let mut level_row = segmented_group(tokens);
-    for (idx, level) in levels.iter().enumerate() {
-        let active = cfg.logging.level.eq_ignore_ascii_case(level);
-        let lit = format!("\"{level}\"");
-        level_row = level_row.child(
-            segment_pill(("log-level", idx), level, active, tokens).on_click(cx.listener(
-                move |app, _ev, _w, cx| {
-                    app.set_config_value("logging", "level", &lit, cx);
-                },
-            )),
-        );
-    }
-
-    let idle_presets: [(&str, Option<u64>); 4] = [
-        ("Off", None),
-        ("5m", Some(300)),
-        ("15m", Some(900)),
-        ("30m", Some(1800)),
-    ];
-    let mut idle_row = segmented_group(tokens);
-    for (idx, (label, secs)) in idle_presets.iter().copied().enumerate() {
-        let active = cfg.daemon.idle_shutdown_secs == secs;
-        idle_row = idle_row.child(
-            segment_pill(("daemon-idle", idx), label, active, tokens).on_click(cx.listener(
-                move |app, _ev, _w, cx| match secs {
-                    Some(v) => {
-                        app.set_config_value("daemon", "idle_shutdown_secs", &v.to_string(), cx)
-                    }
-                    None => app.remove_config_key("daemon", "idle_shutdown_secs", cx),
-                },
-            )),
-        );
-    }
-
-    let cp_enabled = cfg.checkpoints.enabled;
-    let cp_mb = cfg.checkpoints.max_file_mb;
-
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(section_heading(
-            "General",
-            "Daemon lifecycle, logging, and shadow checkpoint defaults.",
-            tokens,
-        ))
-        .child(group_label("Daemon & logging", tokens))
-        .child(
-            grouped_card(tokens)
-                .child(setting_row(
-                    "Log level",
-                    Some("Applies after restarting Zeal."),
-                    level_row,
-                    tokens,
-                ))
-                .child(row_divider(tokens))
-                .child(setting_row(
-                    "Daemon idle shutdown",
-                    Some("Automatically stop the background daemon when idle."),
-                    idle_row,
-                    tokens,
-                )),
-        )
-        .child(group_label("Checkpoints", tokens))
-        .child(
-            grouped_card(tokens)
-                .child(setting_row(
-                    "Shadow Git checkpoints",
-                    Some("Snapshot workspace changes before each agent turn."),
-                    toggle_switch(("cp-enabled", 0), cp_enabled, tokens).on_click(cx.listener(
-                        move |app, _ev, _w, cx| {
-                            let next = if cp_enabled { "false" } else { "true" };
-                            app.set_config_value("checkpoints", "enabled", next, cx);
-                        },
-                    )),
-                    tokens,
-                ))
-                .child(row_divider(tokens))
-                .child(setting_row(
-                    "Max checkpointed file size",
-                    Some("Larger files are skipped when creating shadow snapshots."),
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(ThemeTokens::color(tokens.bg_canvas))
-                                .text_xs()
-                                .font_family(MONO_FONT)
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(format!("{cp_mb} MiB")),
-                        )
-                        .child(
-                            icon_pill(("cp-mb", 0), Icon::Minus, tokens).on_click(cx.listener(
-                                move |app, _ev, _w, cx| {
-                                    let Some(next) = step_value(cp_mb, -1, 1..=u64::MAX) else {
-                                        return;
-                                    };
-                                    app.set_config_value(
-                                        "checkpoints",
-                                        "max_file_mb",
-                                        &next.to_string(),
-                                        cx,
-                                    );
-                                },
-                            )),
-                        )
-                        .child(
-                            icon_pill(("cp-mb", 1), Icon::Plus, tokens).on_click(cx.listener(
-                                move |app, _ev, _w, cx| {
-                                    let Some(next) = step_value(cp_mb, 1, 0..=100) else {
-                                        return;
-                                    };
-                                    app.set_config_value(
-                                        "checkpoints",
-                                        "max_file_mb",
-                                        &next.to_string(),
-                                        cx,
-                                    );
-                                },
-                            )),
-                        ),
-                    tokens,
-                )),
         )
 }
 
@@ -2847,277 +2718,6 @@ fn render_mcp_section(
         .child(card)
 }
 
-fn render_permissions_section(
-    app: &ZealGuiApp,
-    tokens: &ThemeTokens,
-    cx: &mut Context<ZealGuiApp>,
-) -> impl IntoElement {
-    let settings = &app.state.settings;
-    let cfg = &settings.parsed_config;
-
-    let mut mode_row = segmented_group(tokens);
-    for (idx, (label, val, is_active)) in [
-        (
-            "Plan",
-            "{ type = \"plan\" }",
-            cfg.permissions.default_mode == AutonomyMode::Plan,
-        ),
-        (
-            "Supervised",
-            "{ type = \"supervised\" }",
-            cfg.permissions.default_mode == AutonomyMode::Supervised,
-        ),
-        (
-            "Auto",
-            "{ type = \"auto_workspace\" }",
-            cfg.permissions.default_mode == AutonomyMode::AutoWorkspace,
-        ),
-        (
-            "YOLO",
-            "{ type = \"yolo\" }",
-            cfg.permissions.default_mode == AutonomyMode::Yolo,
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        mode_row = mode_row.child(
-            segment_pill(("perm-mode", idx), label, is_active, tokens).on_click(cx.listener(
-                move |app, _ev, _w, cx| {
-                    app.set_config_value("permissions", "default_mode", val, cx);
-                },
-            )),
-        );
-    }
-
-    let mut sandbox_row = segmented_group(tokens);
-    for (idx, (label, val, is_active)) in [
-        ("Off", "\"off\"", cfg.sandbox.mode == SandboxMode::Off),
-        (
-            "Workspace Write",
-            "\"workspace_write\"",
-            cfg.sandbox.mode == SandboxMode::WorkspaceWrite,
-        ),
-        (
-            "Read Only",
-            "\"read_only\"",
-            cfg.sandbox.mode == SandboxMode::ReadOnly,
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        sandbox_row = sandbox_row.child(
-            segment_pill(("sb-mode", idx), label, is_active, tokens).on_click(cx.listener(
-                move |app, _ev, _w, cx| {
-                    app.set_config_value("sandbox", "mode", val, cx);
-                },
-            )),
-        );
-    }
-
-    let allow_net = cfg.sandbox.allow_network;
-    let filter_lower = settings.audit_filter.trim().to_lowercase();
-    let audit_focused = settings.focus == SettingsFocus::AuditFilter;
-
-    let mut audit_card = grouped_card(tokens).child(
-        div().px_4().py_2p5().child(
-            div()
-                .id("audit-filter-input")
-                .cursor_text()
-                .px_2p5()
-                .py_1p5()
-                .rounded_lg()
-                .border_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
-                .bg(ThemeTokens::color(tokens.bg_canvas))
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .text_xs()
-                .text_color(ThemeTokens::color(if settings.audit_filter.is_empty() {
-                    tokens.text_muted
-                } else {
-                    tokens.text_primary
-                }))
-                .child(lucide_icon(Icon::Search, 12.0, tokens.text_muted))
-                .when(audit_focused && settings.audit_filter.is_empty(), |row| {
-                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
-                })
-                .child(if settings.audit_filter.is_empty() {
-                    "Filter audit log by tool, backend, or rule…".to_string()
-                } else {
-                    sanitize_single_line(&settings.audit_filter)
-                })
-                .when(audit_focused && !settings.audit_filter.is_empty(), |row| {
-                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
-                })
-                .on_click(cx.listener(|app, _ev, _w, cx| {
-                    app.state.settings.focus = SettingsFocus::AuditFilter;
-                    cx.notify();
-                })),
-        ),
-    );
-
-    let filtered_audit: Vec<_> = settings
-        .audit_log
-        .iter()
-        .filter(|entry| {
-            if filter_lower.is_empty() {
-                return true;
-            }
-            entry.tool_name.to_lowercase().contains(&filter_lower)
-                || entry.backend.to_lowercase().contains(&filter_lower)
-                || entry.rule_matched.to_lowercase().contains(&filter_lower)
-        })
-        .take(50)
-        .collect();
-
-    if filtered_audit.is_empty() {
-        audit_card = audit_card.child(row_divider(tokens)).child(
-            div()
-                .px_4()
-                .py_3()
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .child("No matching audit entries."),
-        );
-    } else {
-        for entry in filtered_audit {
-            let (dec_label, dec_color) = match entry.decision {
-                PermissionDecision::AllowOnce => ("Allow Once", tokens.success),
-                PermissionDecision::AllowSession => ("Allow Session", tokens.success),
-                PermissionDecision::Deny => ("Deny", tokens.danger),
-            };
-            audit_card =
-                audit_card.child(row_divider(tokens)).child(
-                    div()
-                        .px_4()
-                        .py_2p5()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .text_xs()
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(ThemeTokens::color(tokens.text_primary))
-                                        .child(format!(
-                                            "{} · {}",
-                                            sanitize_single_line(&entry.backend),
-                                            sanitize_single_line(&entry.tool_name)
-                                        )),
-                                )
-                                .child(div().text_color(ThemeTokens::color(dec_color)).child(
-                                    format!(
-                                        "{dec_label} ({})",
-                                        sanitize_single_line(&entry.decided_by)
-                                    ),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_family(MONO_FONT)
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .truncate()
-                                .child(format!(
-                                    "rule: {} · args: {}",
-                                    sanitize_single_line(&entry.rule_matched),
-                                    sanitize_single_line(&entry.args_json)
-                                )),
-                        ),
-                );
-        }
-    }
-
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(section_heading(
-            "Permissions & Sandbox",
-            "Authoritative permission policy, OS sandbox settings, and redacted audit log.",
-            tokens,
-        ))
-        .child(group_label("Policy & sandbox", tokens))
-        .child(
-            grouped_card(tokens)
-                .child(setting_row(
-                    "Default autonomy mode",
-                    Some("Controls whether agents ask before editing files or running commands."),
-                    mode_row,
-                    tokens,
-                ))
-                .child(row_divider(tokens))
-                .child(setting_row(
-                    "OS sandbox mode",
-                    Some("Process-level filesystem isolation for agent commands."),
-                    sandbox_row,
-                    tokens,
-                ))
-                .child(row_divider(tokens))
-                .child(setting_row(
-                    "Sandbox network access",
-                    Some("Allow outbound network requests from sandboxed shells."),
-                    toggle_switch(("sb-net", 0), allow_net, tokens).on_click(cx.listener(
-                        move |app, _ev, _w, cx| {
-                            let next = if allow_net { "false" } else { "true" };
-                            app.set_config_value("sandbox", "allow_network", next, cx);
-                        },
-                    )),
-                    tokens,
-                ))
-                .child(row_divider(tokens))
-                .child(
-                    div()
-                        .px_4()
-                        .py_2p5()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child(format!(
-                            "Allowlist: {} rule(s) · Denylist: {} rule(s) · Protected globs: {} (edit lists in Raw config.toml)",
-                            cfg.permissions.shell_allowlist.len(),
-                            cfg.permissions.shell_denylist.len(),
-                            cfg.permissions.extra_protected_globs.len()
-                        )),
-                ),
-        )
-        .child(
-            div()
-                .px_1()
-                .pt_2()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child("Permission audit log"),
-                )
-                .child(
-                    option_pill(("audit-refresh", 0), "Refresh", false, tokens).on_click(
-                        cx.listener(|app, _ev, _w, cx| {
-                            app.send(ClientCommand::GetAuditLog {
-                                session_id: None,
-                                limit: 100,
-                            });
-                            cx.notify();
-                        }),
-                    ),
-                ),
-        )
-        .child(audit_card)
-}
-
 fn render_hooks_section(
     app: &ZealGuiApp,
     tokens: &ThemeTokens,
@@ -3506,37 +3106,6 @@ fn render_context_memory_section(
         .child(mem_card)
 }
 
-fn render_browser_placeholder(tokens: &ThemeTokens) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(section_heading(
-            "Browser & Preview",
-            "Integrated CDP automation and live preview.",
-            tokens,
-        ))
-        .child(group_label("Roadmap", tokens))
-        .child(
-            grouped_card(tokens).child(setting_row(
-                "Built-in Chromium CDP",
-                Some("Live screencast preview and automation are planned for Phase 5. Attach an external browser MCP server under MCP Servers in the meantime."),
-                div()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(ThemeTokens::color(tokens.border_hairline))
-                    .bg(ThemeTokens::color(tokens.bg_canvas))
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child("Phase 5"),
-                tokens,
-            )),
-        )
-}
-
 fn render_usage_section(
     app: &ZealGuiApp,
     tokens: &ThemeTokens,
@@ -3667,90 +3236,6 @@ fn render_usage_section(
             tokens,
         ))
         .child(group_label("Token & spend breakdown", tokens))
-        .child(table)
-}
-
-fn render_keybindings_section(
-    app: &ZealGuiApp,
-    tokens: &ThemeTokens,
-    _cx: &mut Context<ZealGuiApp>,
-) -> impl IntoElement {
-    let shortcuts = &app.state.shortcuts;
-    let rows = ShortcutAction::ALL
-        .map(|action| (action.label(), action.name(), shortcuts.label(action)))
-        .into_iter()
-        .chain([("Leave the terminal", "fixed", "F6".to_string())]);
-
-    let mut table = grouped_card(tokens);
-    for (idx, (label, name, keys)) in rows.enumerate() {
-        if idx > 0 {
-            table = table.child(row_divider(tokens));
-        }
-        table = table.child(
-            div()
-                .px_4()
-                .py_2p5()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .text_xs()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .font_family(MONO_FONT)
-                                .text_size(px(10.5))
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child(name),
-                        ),
-                )
-                .child(
-                    div()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(ThemeTokens::color(tokens.border_hairline))
-                        .bg(ThemeTokens::color(tokens.bg_canvas))
-                        .font_family(MONO_FONT)
-                        .text_size(px(11.0))
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child(keys),
-                ),
-        );
-    }
-    for problem in shortcuts.problems() {
-        table = table.child(row_divider(tokens)).child(
-            div()
-                .px_4()
-                .py_2()
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.warning))
-                .child(format!("Not used: {}", sanitize_single_line(problem))),
-        );
-    }
-
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(section_heading(
-            "Keybindings",
-            "Override any shortcut under [keybindings.bindings] in Raw config.toml (e.g. palette = \"ctrl+shift+p\").",
-            tokens,
-        ))
-        .child(group_label("Keyboard shortcuts", tokens))
         .child(table)
 }
 

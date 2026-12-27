@@ -184,10 +184,10 @@ Dependencies to declare now: `zeal-browser`: `base64 = "0.22"`, `serde`, `serde_
 
 **Interfaces — Produces:** `pub(super) fn render_browser_section`, `render_general_section`, `render_keybindings_section`, `render_permissions_section`, each `(app: &ZealGuiApp, tokens: ThemeTokens, cx: &mut Context<ZealGuiApp>) -> impl IntoElement`, moved with the helpers only they use. Shared helpers stay in `settings.rs` as `pub(super)`.
 
-- [ ] **Step 1:** Run `cargo test -p zeal-gui` and note the number of tests.
-- [ ] **Step 2:** Move the four functions; rename `render_browser_placeholder` to `render_browser_section`. If a present signature lacks `cx`, add it.
-- [ ] **Step 3:** `cargo test -p zeal-gui`: same number, all pass. `git diff --color-moved=dimmed-zebra` shows moves only, except paths and visibility.
-- [ ] **Step 4:** Run the checks, then `git commit -m "refactor(gui): move four settings sections to their own files"`
+- [x] **Step 1:** Run `cargo test -p zeal-gui` and note the number of tests.
+- [x] **Step 2:** Move the four functions; rename `render_browser_placeholder` to `render_browser_section`. If a present signature lacks `cx`, add it.
+- [x] **Step 3:** `cargo test -p zeal-gui`: same number, all pass. `git diff --color-moved=dimmed-zebra` shows moves only, except paths and visibility.
+- [x] **Step 4:** Run the checks, then `git commit -m "refactor(gui): move four settings sections to their own files"`
 
 ### Task 3: Find and start the browser, CDP client
 
