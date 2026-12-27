@@ -130,6 +130,8 @@ pub(crate) struct PageState {
     pub url: String,
     /// Address of a top-level request that was let through and has not committed.
     pub pending: Option<String>,
+    /// Network id of that request, once it is known.
+    pub pending_request: Option<String>,
     /// Clean-ups that must finish before the page counts as not public.
     pub sealing: u32,
     pub title: String,

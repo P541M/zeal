@@ -296,6 +296,19 @@ impl Browser {
             })
     }
 
+    /// Lets the gate open again after a page is gone, once the service workers that it may
+    /// have left are stopped. If no page can do that, the gate stays closed.
+    async fn page_left(&self) {
+        for page in self.pages() {
+            if stop_workers(&page).await.is_ok() {
+                *lock(&self.closing) -= 1;
+                self.update_gate();
+                return;
+            }
+        }
+        tracing::warn!("could not stop service workers; local pages stay closed");
+    }
+
     fn send(&self, method: &'static str, params: Value) {
         let client = self.client.clone();
         tokio::spawn(async move {
@@ -406,7 +419,7 @@ impl BrowserManager {
             && !options
                 .blocked
                 .iter()
-                .any(|pattern| pattern.matches(host, port))
+                .any(|pattern| pattern.blocks(host, port))
     }
 
     fn emit(&self, event: PageEvent) {
@@ -741,7 +754,10 @@ impl BrowserManager {
                     leave_public_page(&page).await?;
                 }
             } else {
-                page.update(|state| state.pending = Some(url.to_string()));
+                page.update(|state| {
+                    state.pending = Some(url.to_string());
+                    state.pending_request = None;
+                });
             }
         }
         browser.update_gate();
@@ -946,7 +962,10 @@ impl BrowserManager {
         self.options().check_target(&target)?;
         // A document from the history may come back without a request.
         if is_public(url) {
-            page.update(|state| state.pending = Some(url.to_string()));
+            page.update(|state| {
+                state.pending = Some(url.to_string());
+                state.pending_request = None;
+            });
             browser.update_gate();
         }
         page.call(
@@ -1040,11 +1059,55 @@ impl BrowserManager {
         {
             tracing::warn!(error = %err, "could not close a browser page");
         }
-        if let Some(other) = browser.pages().first() {
-            stop_workers(other).await;
-        }
-        *lock(&browser.closing) -= 1;
+        browser.page_left().await;
+    }
+
+    /// Removes a page that ended by itself. The gate stays closed until its service workers
+    /// are stopped, and the browser ends with its last page.
+    fn page_ended(&self, browser: &Arc<Browser>, page: &Arc<Page>, message: &str, crashed: bool) {
+        *lock(&browser.closing) += 1;
+        lock(&browser.pages).remove(&page.cdp_session);
         browser.update_gate();
+        self.forget_page(page, message);
+        let manager = self.weak.clone();
+        let browser = Arc::clone(browser);
+        let target = page.target.clone();
+        tokio::spawn(async move {
+            if crashed {
+                let params = json!({ "targetId": target });
+                if let Err(err) = browser
+                    .client
+                    .call(None, "Target.closeTarget", params)
+                    .await
+                {
+                    tracing::debug!(error = %err, "could not close a crashed page");
+                }
+            }
+            let Some(manager) = manager.upgrade() else {
+                return;
+            };
+            let home = manager.workspaces().into_iter().find(|workspace| {
+                lock(&workspace.running)
+                    .as_ref()
+                    .is_some_and(|own| Arc::ptr_eq(own, &browser))
+            });
+            let Some(workspace) = home else { return };
+            let _turn = workspace.lifecycle.lock().await;
+            if !browser.pages().is_empty() {
+                browser.page_left().await;
+                return;
+            }
+            let running = {
+                let mut running = lock(&workspace.running);
+                let same = running
+                    .as_ref()
+                    .is_some_and(|own| Arc::ptr_eq(own, &browser));
+                same.then(|| running.take()).flatten()
+            };
+            if let Some(browser) = running {
+                shut_down(browser).await;
+            }
+        });
     }
 
     pub async fn close_all(&self) {
@@ -1147,10 +1210,9 @@ impl BrowserManager {
         match event.method.as_str() {
             "Target.attachedToTarget" => return self.attached(browser, &params),
             "Target.detachedFromTarget" => {
-                let page = lock(&browser.pages).remove(&text("sessionId"));
+                let page = lock(&browser.pages).get(&text("sessionId")).cloned();
                 if let Some(page) = page {
-                    self.forget_page(&page, "the page was closed");
-                    browser.update_gate();
+                    self.page_ended(browser, &page, "the page was closed", false);
                 }
                 return;
             }
@@ -1195,10 +1257,7 @@ impl BrowserManager {
             }
             "Page.screencastFrame" => self.frame(&page, &params),
             "Inspector.targetCrashed" => {
-                lock(&browser.pages).remove(&page.cdp_session);
-                self.forget_page(&page, "the page crashed");
-                browser.send("Target.closeTarget", json!({ "targetId": page.target }));
-                browser.update_gate();
+                self.page_ended(browser, &page, "the page crashed", true);
             }
             "Network.requestWillBeSent" => {
                 let url = params
@@ -1212,6 +1271,9 @@ impl BrowserManager {
                 state.requests.insert(text("requestId"), display_url(url));
             }
             method => {
+                if method == "Network.loadingFailed" {
+                    self.request_failed(browser, &page, &text("requestId"));
+                }
                 let Some((kind, level, message, mut url, status)) = from_cdp(method, &params)
                 else {
                     return;
@@ -1318,7 +1380,11 @@ impl BrowserManager {
         };
         match refusal {
             None => {
-                page.update(|state| state.pending = Some(url.to_string()));
+                let network_id = params.get("networkId").and_then(Value::as_str);
+                page.update(|state| {
+                    state.pending = Some(url.to_string());
+                    state.pending_request = network_id.map(str::to_string);
+                });
                 browser.update_gate();
                 page.send("Fetch.continueRequest", json!({ "requestId": request }));
             }
@@ -1342,6 +1408,22 @@ impl BrowserManager {
         }
     }
 
+    /// A request ended without an answer. If it was the one for the next document, as for a
+    /// download, the page stays where it is.
+    fn request_failed(&self, browser: &Browser, page: &Page, request: &str) {
+        let stays = page.update(|state| {
+            let stays = !request.is_empty() && state.pending_request.as_deref() == Some(request);
+            if stays {
+                state.pending = None;
+                state.pending_request = None;
+            }
+            stays
+        });
+        if stays {
+            browser.update_gate();
+        }
+    }
+
     /// The page shows a new document.
     fn committed(&self, browser: &Arc<Browser>, page: &Arc<Page>, url: String) {
         let local_now = !is_public(&url);
@@ -1349,6 +1431,7 @@ impl BrowserManager {
             let crossed = is_public(&state.url) != !local_now;
             state.url = url;
             state.pending = None;
+            state.pending_request = None;
             state.title.clear();
             state.refs.clear();
             state.sealing += u32::from(crossed);
@@ -1363,8 +1446,10 @@ impl BrowserManager {
                 if let Err(err) = page.call("Page.resetNavigationHistory", json!({})).await {
                     tracing::warn!(error = %err, "could not reset the browser history");
                 }
-                if local_now {
-                    stop_workers(&page).await;
+                // Otherwise the page keeps counting as public.
+                if local_now && let Err(err) = stop_workers(&page).await {
+                    tracing::warn!(error = %err, "could not stop service workers");
+                    return;
                 }
                 page.update(|state| state.sealing -= 1);
                 if let Some(browser) = browser.upgrade() {
@@ -1560,12 +1645,11 @@ async fn leave_public_page(page: &Page) -> Result<(), BrowserError> {
 
 /// Ends the service workers, which live on after their page and could reach local servers
 /// once the gate opens.
-async fn stop_workers(page: &Page) {
+async fn stop_workers(page: &Page) -> Result<(), BrowserError> {
     for method in ["ServiceWorker.enable", "ServiceWorker.stopAllWorkers"] {
-        if let Err(err) = page.call(method, json!({})).await {
-            tracing::debug!(method, error = %err, "could not stop service workers");
-        }
+        page.call(method, json!({})).await?;
     }
+    Ok(())
 }
 
 async fn start_screencast(page: &Page, mobile: bool) {

@@ -26,11 +26,21 @@ impl fmt::Display for Origin {
 }
 
 /// A validated top-level page URL together with its normalized origin and locality flag.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PageUrl {
     pub url: Url,
     pub origin: Origin,
     pub local: bool,
+}
+
+// A query can hold a token, which must not reach logs.
+impl fmt::Debug for PageUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PageUrl")
+            .field("url", &display_url(self.url.as_str()))
+            .field("local", &self.local)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Returns `true` if `host` refers to loopback (`localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`).

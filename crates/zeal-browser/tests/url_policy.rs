@@ -161,3 +161,11 @@ fn display_url_hides_credentials_of_a_url_that_cannot_be_parsed() {
     assert!(!shown.contains("token=abc"), "{shown}");
     assert!(shown.contains("mple.com"), "{shown}");
 }
+
+#[test]
+fn debug_output_has_no_query() {
+    let page = parse_page_url("https://a.test/reset?token=hunter2#hunter3").expect("url");
+    let debug = format!("{page:?}");
+    assert!(debug.contains("https://a.test/reset"), "{debug}");
+    assert!(!debug.contains("hunter"), "{debug}");
+}

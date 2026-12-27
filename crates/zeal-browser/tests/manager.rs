@@ -355,6 +355,63 @@ async fn actions_fail_when_the_page_moved() {
     assert_eq!(browser.count("Runtime.evaluate"), 0);
 }
 
+#[tokio::test]
+async fn a_request_that_never_becomes_a_page_does_not_stop_later_actions() {
+    let mut f = Fixture::new();
+    local_server(&f).await;
+    f.open("s1", LOCAL).await;
+    let browser = f.browser();
+    let session = browser.page_session(0);
+    let paused = |request: &str, network: &str, url: &str| {
+        browser.event(
+            Some(&session),
+            "Fetch.requestPaused",
+            json!({ "requestId": request, "networkId": network, "frameId": "main",
+                    "resourceType": "Document", "request": { "url": url } }),
+        );
+    };
+    let failed = |network: &str| {
+        browser.event(
+            Some(&session),
+            "Network.loadingFailed",
+            json!({ "requestId": network, "type": "Document", "canceled": true,
+                    "errorText": "net::ERR_ABORTED" }),
+        );
+    };
+
+    // A link to a download on another local port.
+    paused("r1", "n1", "http://localhost:8000/export.csv");
+    browser.wait_count("Fetch.continueRequest", 2).await;
+    let err = f.act(LOCAL, PageAction::Snapshot).await.expect_err("open");
+    assert!(matches!(err, BrowserError::PageChanged), "{err}");
+
+    // The end of another request changes nothing.
+    failed("n0");
+    f.event(|event| matches!(event, PageEvent::Log { .. }))
+        .await;
+    let err = f.act(LOCAL, PageAction::Snapshot).await.expect_err("open");
+    assert!(matches!(err, BrowserError::PageChanged), "{err}");
+    failed("n1");
+    f.event(|event| matches!(event, PageEvent::Log { .. }))
+        .await;
+    f.act(LOCAL, PageAction::Snapshot).await.expect("snapshot");
+
+    // A failed public request does not keep the gate closed either.
+    f.manager.set_options(BrowserOptions {
+        executable: Some(f.dir.path().join("fake-browser")),
+        allowed: vec!["a.test".parse().expect("pattern")],
+        ..BrowserOptions::default()
+    });
+    let probe = f.launcher.probe_port.lock().expect("probe").expect("port");
+    paused("r2", "n2", "http://a.test/export.csv");
+    browser.wait_count("Fetch.continueRequest", 3).await;
+    assert!(!probe_gate(browser.spec.proxy_port, probe).await);
+    failed("n2");
+    f.event(|event| matches!(event, PageEvent::Log { .. }))
+        .await;
+    assert!(probe_gate(browser.spec.proxy_port, probe).await);
+}
+
 fn input_events(browser: &FakeBrowser) -> usize {
     browser
         .methods()
@@ -887,15 +944,32 @@ async fn real_browser_smoke() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
-    let url = format!("http://{}/", listener.local_addr().expect("address"));
+    let address = listener.local_addr().expect("address");
+    let url = format!("http://{address}/");
+    // The same server under another origin.
+    let download = format!("http://localhost:{}/export.csv", address.port());
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
+            let download = download.clone();
             tokio::spawn(async move {
                 let mut request = [0u8; 4096];
-                let _ = stream.read(&mut request).await;
-                let body = "<title>Smoke</title><button>Send</button><input aria-label=Name>";
+                let read = stream.read(&mut request).await.unwrap_or(0);
+                let (kind, body) = if request[..read].windows(11).any(|w| w == b"/export.csv") {
+                    (
+                        "text/csv\r\nContent-Disposition: attachment",
+                        "a,b".to_string(),
+                    )
+                } else {
+                    (
+                        "text/html",
+                        format!(
+                            "<title>Smoke</title><button>Send</button><input aria-label=Name>\
+                             <a href='{download}'>Export</a>"
+                        ),
+                    )
+                };
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
                      Connection: close\r\n\r\n{body}",
                     body.len()
                 );
@@ -927,21 +1001,61 @@ async fn real_browser_smoke() {
     .await
     .expect("timeout")
     .expect("snapshot");
-    let reference: i64 = snapshot
-        .text
-        .lines()
-        .find(|line| line.contains("button \"Send\""))
-        .and_then(|line| line.split("[ref=").nth(1))
-        .and_then(|rest| rest.split(']').next())
-        .and_then(|number| number.parse().ok())
-        .unwrap_or_else(|| panic!("no button in {}", snapshot.text));
+    let reference = |name: &str| -> i64 {
+        snapshot
+            .text
+            .lines()
+            .find(|line| line.contains(name))
+            .and_then(|line| line.split("[ref=").nth(1))
+            .and_then(|rest| rest.split(']').next())
+            .and_then(|number| number.parse().ok())
+            .unwrap_or_else(|| panic!("no {name} in {}", snapshot.text))
+    };
     timeout(
         WAIT,
-        manager.act("s1", &target.origin, PageAction::Click { r#ref: reference }),
+        manager.act(
+            "s1",
+            &target.origin,
+            PageAction::Click {
+                r#ref: reference("button \"Send\""),
+            },
+        ),
     )
     .await
     .expect("timeout")
     .expect("click");
+    // A download from another origin is refused, and the page stays usable.
+    timeout(
+        WAIT,
+        manager.act(
+            "s1",
+            &target.origin,
+            PageAction::Click {
+                r#ref: reference("link \"Export\""),
+            },
+        ),
+    )
+    .await
+    .expect("timeout")
+    .expect("click on a download");
+    timeout(WAIT, async {
+        loop {
+            if let Some(PageEvent::Log { entry, .. }) = events.recv().await
+                && entry.url.contains("/export.csv")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the end of the download");
+    timeout(
+        WAIT,
+        manager.act("s1", &target.origin, PageAction::Snapshot),
+    )
+    .await
+    .expect("timeout")
+    .expect("snapshot after a download");
     manager.watch("s1", true).await;
     timeout(WAIT, async {
         loop {
@@ -953,4 +1067,60 @@ async fn real_browser_smoke() {
     .await
     .expect("a frame");
     timeout(WAIT, manager.close_all()).await.expect("close");
+}
+
+/// How a page can end without a request of Zeal.
+const ENDS: [&str; 2] = ["Target.detachedFromTarget", "Inspector.targetCrashed"];
+
+fn end_page(browser: &FakeBrowser, session: &str, event: &str) {
+    if event == "Target.detachedFromTarget" {
+        browser.event(None, event, json!({ "sessionId": session }));
+    } else {
+        browser.event(Some(session), event, json!({}));
+    }
+}
+
+#[tokio::test]
+async fn the_gate_stays_closed_until_the_workers_of_an_ended_public_page_are_stopped() {
+    for event in ENDS {
+        let mut f = Fixture::new();
+        local_server(&f).await;
+        f.open("s1", LOCAL).await;
+        f.open("s2", PUBLIC).await;
+        let browser = f.browser();
+        let probe = f.launcher.probe_port.lock().expect("probe").expect("port");
+        let gate = || probe_gate(browser.spec.proxy_port, probe);
+        assert!(!gate().await);
+
+        let stopped = browser.count("ServiceWorker.stopAllWorkers");
+        browser.hold("ServiceWorker.stopAllWorkers");
+        end_page(&browser, &browser.page_session(1), event);
+        f.event(is_closed_status).await;
+        browser
+            .wait_count("ServiceWorker.stopAllWorkers", stopped + 1)
+            .await;
+        assert!(!gate().await, "{event}: a worker may still run");
+
+        browser.release("ServiceWorker.stopAllWorkers");
+        timeout(WAIT, async {
+            while !gate().await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the gate opens");
+    }
+}
+
+#[tokio::test]
+async fn the_browser_ends_with_its_last_page_however_that_ends() {
+    for event in ENDS {
+        let f = Fixture::new();
+        f.open("s1", PUBLIC).await;
+        let browser = f.browser();
+        end_page(&browser, &browser.page_session(0), event);
+        browser.wait_count("Browser.close", 1).await;
+        f.open("s1", LOCAL).await;
+        assert_eq!(f.launcher.launches(), 2, "{event}");
+    }
 }
