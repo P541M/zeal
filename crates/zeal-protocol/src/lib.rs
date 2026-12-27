@@ -9,7 +9,7 @@ pub use redact::{StreamRedactor, redact_secrets};
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 /// Kind of client connecting to `zeal-daemon`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -798,6 +798,100 @@ impl std::fmt::Debug for SecretText {
     }
 }
 
+/// Mouse event kind sent to the managed browser during user takeover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserMouseKind {
+    Move,
+    Down,
+    Up,
+}
+
+/// Non-character navigation/editing key sent to the managed browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserKey {
+    Enter,
+    Tab,
+    Escape,
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    SelectAll,
+}
+
+/// Interactive user input forwarded to the managed browser during takeover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BrowserInput {
+    Mouse {
+        kind: BrowserMouseKind,
+        x: i32,
+        y: i32,
+        click_count: u8,
+    },
+    Wheel {
+        x: i32,
+        y: i32,
+        dy: i32,
+    },
+    Text {
+        text: SecretText,
+    },
+    Key {
+        key: BrowserKey,
+        shift: bool,
+    },
+    Back,
+    Forward,
+    Reload,
+}
+
+/// Category of a browser page diagnostic entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserLogKind {
+    Console,
+    Exception,
+    Request,
+}
+
+/// One console, exception, or failed network entry from a managed browser page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserLogEntry {
+    pub seq: u64,
+    pub kind: BrowserLogKind,
+    pub level: String,
+    pub text: String,
+    pub url: String,
+    pub status: Option<u16>,
+}
+
+/// Lifecycle phase of a session's managed browser page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserPhase {
+    Starting,
+    Ready,
+    Loading,
+    Closed,
+    Failed,
+}
+
+/// One installed Chromium-based browser detected on this machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedBrowser {
+    pub name: String,
+    pub path: String,
+}
+
 /// Commands sent from a client (TUI, GUI, CLI, or test harness) to `zeal-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1148,6 +1242,46 @@ pub enum ClientCommand {
     CleanupOrphanWorktrees {
         workspace_root: String,
     },
+    /// Navigates `session_id`'s managed browser page to `url` on behalf of the user.
+    BrowserNavigate {
+        session_id: String,
+        url: SecretText,
+    },
+    /// Sends interactive pointer, wheel, text, or key input to `session_id`'s browser page.
+    BrowserUserInput {
+        session_id: String,
+        input: BrowserInput,
+    },
+    /// Grants (`take: true`) or releases (`take: false`) interactive user control of the browser.
+    BrowserTakeover {
+        session_id: String,
+        take: bool,
+    },
+    /// Starts or stops live screencast frame delivery for `session_id`'s browser page.
+    WatchBrowser {
+        session_id: String,
+        watch: bool,
+    },
+    /// Closes `session_id`'s managed browser page (and browser process if it was the last page).
+    CloseBrowser {
+        session_id: String,
+    },
+    /// Deletes the persisted isolated browser profile directory for `workspace_root`.
+    ClearBrowserProfile {
+        workspace_root: String,
+    },
+    /// Queries detected browsers and optional profile size for `workspace_root`.
+    GetBrowserInfo {
+        #[serde(default)]
+        workspace_root: Option<String>,
+    },
+    /// Triggers an on-demand signed release check.
+    CheckForUpdate,
+    /// Requests a graceful daemon shutdown (`force: true` interrupts running turns/tasks/terminals).
+    ShutdownDaemon {
+        #[serde(default)]
+        force: bool,
+    },
 }
 
 impl ClientCommand {
@@ -1198,6 +1332,15 @@ impl ClientCommand {
                 | Self::RunTerminalInput { .. }
                 | Self::ResizeTerminal { .. }
                 | Self::CloseTerminal { .. }
+                | Self::BrowserNavigate { .. }
+                | Self::BrowserUserInput { .. }
+                | Self::BrowserTakeover { .. }
+                | Self::WatchBrowser { .. }
+                | Self::CloseBrowser { .. }
+                | Self::ClearBrowserProfile { .. }
+                | Self::GetBrowserInfo { .. }
+                | Self::CheckForUpdate
+                | Self::ShutdownDaemon { .. }
         )
     }
 }
@@ -1523,6 +1666,46 @@ pub enum ServerEvent {
         #[serde(default)]
         kept: Vec<KeptWorktree>,
     },
+    /// Current lifecycle, location, and takeover state of a session's managed browser page.
+    BrowserStatus {
+        session_id: String,
+        phase: BrowserPhase,
+        url: SecretText,
+        title: SecretText,
+        taken_over: bool,
+        #[serde(default)]
+        message: Option<String>,
+    },
+    /// One base64-encoded JPEG live-view frame from a watched browser page.
+    BrowserFrame {
+        session_id: String,
+        frame_seq: u64,
+        width: u32,
+        height: u32,
+        data: SecretText,
+    },
+    /// One console, exception, or failed network entry from a managed browser page.
+    BrowserConsoleEvent {
+        session_id: String,
+        entry: BrowserLogEntry,
+    },
+    /// Detected browsers and optional profile storage size for Settings -> Browser.
+    BrowserInfo {
+        detected: Vec<DetectedBrowser>,
+        #[serde(default)]
+        profile_bytes: Option<u64>,
+    },
+    /// Result of a scheduled or on-demand signed update check.
+    UpdateStatus {
+        current_version: String,
+        #[serde(default)]
+        latest_version: Option<String>,
+        message: String,
+    },
+    /// Broadcast to every connected client just before `zeal-daemon` shuts down.
+    DaemonStopping {
+        reason: String,
+    },
 }
 
 impl ServerEvent {
@@ -1536,7 +1719,12 @@ impl ServerEvent {
             | Self::AuditLogReport { .. }
             | Self::TerminalStarted { .. }
             | Self::TerminalOutput { .. }
-            | Self::TerminalExited { .. } => true,
+            | Self::TerminalExited { .. }
+            | Self::BrowserStatus { .. }
+            | Self::BrowserFrame { .. }
+            | Self::BrowserConsoleEvent { .. }
+            | Self::BrowserInfo { .. }
+            | Self::UpdateStatus { .. } => true,
 
             Self::SessionCreated { .. }
             | Self::SessionUpdated { .. }
@@ -1594,7 +1782,8 @@ impl ServerEvent {
             | Self::SkillSaved { .. }
             | Self::SkillContent { .. }
             | Self::DiskUsageReportEvent { .. }
-            | Self::OrphanWorktreesCleaned { .. } => false,
+            | Self::OrphanWorktreesCleaned { .. }
+            | Self::DaemonStopping { .. } => false,
         }
     }
 }
@@ -1605,7 +1794,7 @@ mod tests {
 
     #[test]
     fn protocol_version_is_nonzero() {
-        assert_eq!(PROTOCOL_VERSION, 12);
+        assert_eq!(PROTOCOL_VERSION, 13);
     }
 
     #[test]

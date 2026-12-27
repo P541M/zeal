@@ -362,6 +362,12 @@ impl SettingsModalState {
         self.message = None;
     }
 
+    /// `true` while the modal is reading typed text (an API key or an open editor).
+    #[allow(dead_code)] // Used by keybinding presets in Phase 5C.
+    pub(crate) fn takes_text(&self) -> bool {
+        self.key_entry.is_some() || self.editor.is_some()
+    }
+
     /// Drops what belongs to the workspace of the previous session.
     pub(crate) fn reset_for_session(&mut self) {
         self.skills = None;
@@ -1721,5 +1727,23 @@ mod tests {
         assert!(state.drop_stale_list());
         assert!(!state.drop_stale_list());
         assert!(state.take_skills(&[skill("deploy", SkillState::Active)]));
+    }
+
+    #[test]
+    fn settings_know_when_they_take_text() {
+        let mut state = with_config("a = 1\n");
+        assert!(!state.takes_text());
+
+        // Opening the config editor takes text.
+        type_text(&mut state, "e");
+        assert!(state.takes_text());
+        state.handle_key(press(KeyCode::Esc), CONTEXT);
+        assert!(!state.takes_text());
+
+        // Entering an API key takes text.
+        type_text(&mut state, "a");
+        assert!(state.takes_text());
+        state.handle_key(press(KeyCode::Esc), CONTEXT);
+        assert!(!state.takes_text());
     }
 }

@@ -556,6 +556,60 @@ impl KeybindingsConfig {
     }
 }
 
+/// Viewport preset for the managed browser (`[browser] viewport`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserViewport {
+    #[default]
+    Desktop,
+    Mobile,
+}
+
+/// Managed browser configuration (`[browser]`, global config only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserSettings {
+    pub enabled: bool,
+    pub executable: Option<PathBuf>,
+    pub viewport: BrowserViewport,
+    pub headless: bool,
+    pub ephemeral_profile: bool,
+    pub allowed_origins: Vec<String>,
+    pub blocked_origins: Vec<String>,
+    pub attach_errors: bool,
+}
+
+impl Default for BrowserSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            executable: None,
+            viewport: BrowserViewport::Desktop,
+            headless: true,
+            ephemeral_profile: false,
+            allowed_origins: Vec::new(),
+            blocked_origins: Vec::new(),
+            attach_errors: true,
+        }
+    }
+}
+
+/// Release channel for signed update checks (`[updates] channel`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    #[default]
+    Off,
+    Stable,
+}
+
+/// Signed update check configuration (`[updates]`, global config only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateSettings {
+    pub channel: UpdateChannel,
+}
+
 /// Top-level Zeal configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -581,6 +635,8 @@ pub struct ZealConfig {
     pub appearance: AppearanceConfig,
     pub notifications: NotificationConfig,
     pub keybindings: KeybindingsConfig,
+    pub browser: BrowserSettings,
+    pub updates: UpdateSettings,
 }
 
 impl ZealConfig {

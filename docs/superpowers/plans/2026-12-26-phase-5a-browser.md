@@ -163,7 +163,7 @@ pub enum BrowserError {
 
 Dependencies to declare now: `zeal-browser`: `base64 = "0.22"`, `serde`, `serde_json`, `thiserror`, `tokio`, `tokio-util`, `tracing`, `url`, `libc` (Unix), `windows-sys` 0.59 (Windows), dev `tempfile`. `zeal-update`: `base64`, `reqwest`, `ring = "0.17"`, `semver = "1"`, `serde`, `serde_json`, `sha2`, `thiserror`, `tokio`, `tracing`, dev `tempfile`. `zeal-sandbox`: `serde_json`, `sha2`, `uuid`, and the tokio features `net`, `sync`, `io-util`. `zeal-core`: both new crates and `base64`. `zeal-cli`: both new crates; dev `ratatui`. `zeal-gui`: `base64`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
   - `protocol_version_is_13`.
   - `phase_5_commands_and_events_round_trip`: every variant above through JSON.
   - `every_phase_5_command_and_event_is_privileged`: all nine commands, all six events except `DaemonStopping`, which every client may get.
@@ -171,10 +171,10 @@ Dependencies to declare now: `zeal-browser`: `base64 = "0.22"`, `serde`, `serde_
   - `browser_and_updates_sections_have_safe_defaults`: empty TOML gives `enabled`, `headless`, `attach_errors` true, `ephemeral_profile` false, empty lists, `UpdateChannel::Off`; `updates.channel = "nightly"` is an error.
   - `project_config_cannot_set_browser_or_updates`: a trusted project file with both sections changes nothing.
   - `settings_know_when_they_take_text` in `settings_view.rs`: `pub(crate) fn takes_text(&self) -> bool` is true for key entry and any open editor, else false (used by C5).
-- [ ] **Step 2:** Run `cargo test -p zeal-protocol -p zeal-core --test protocol_roundtrip --test config_and_paths`. Expected: does not compile, missing variants.
-- [ ] **Step 3: Implement.** Match arms: the engine answers new browser and update commands with `CommandRejected { reason: "not available yet" }` until Tasks 7 and C2; the event store refuses to append the six events (as for terminal events); TUI ignores them; the GUI state ignores them. In `AGENTS.md`: the nine commands in the D18 list; in §2 `zeal-browser` ("CDP client, browser processes. Depends only on `zeal-protocol`, `zeal-process`, and `zeal-sandbox`."), `zeal-update` ("Signed update check and installation. Depends on no other Zeal crate."), and both in the lines of `zeal-core` and `zeal-cli`.
-- [ ] **Step 4:** Run the checks. Expected: all pass; `git diff Cargo.lock` shows no new download except the two workspace crates (all versions are already locked).
-- [ ] **Step 5:** `git commit -m "feat(protocol): add protocol 13 with browser and update messages"`
+- [x] **Step 2:** Run `cargo test -p zeal-protocol -p zeal-core --test protocol_roundtrip --test config_and_paths`. Expected: does not compile, missing variants.
+- [x] **Step 3: Implement.** Match arms: the engine answers new browser and update commands with `CommandRejected { reason: "not available yet" }` until Tasks 7 and C2; the event store refuses to append the six events (as for terminal events); TUI ignores them; the GUI state ignores them. In `AGENTS.md`: the nine commands in the D18 list; in §2 `zeal-browser` ("CDP client, browser processes. Depends only on `zeal-protocol`, `zeal-process`, and `zeal-sandbox`."), `zeal-update` ("Signed update check and installation. Depends on no other Zeal crate."), and both in the lines of `zeal-core` and `zeal-cli`.
+- [x] **Step 4:** Run the checks. Expected: all pass; `git diff Cargo.lock` shows no new download except the two workspace crates (all versions are already locked).
+- [x] **Step 5:** `git commit -m "feat(protocol): add protocol 13 with browser and update messages"`
 
 ### Task 2: Split the settings view
 

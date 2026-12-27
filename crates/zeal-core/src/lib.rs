@@ -41,11 +41,12 @@ pub use bridge::{
     AgentCapability, BridgeDispatcher, BridgeToken, CapabilityRegistry, InternalMcpBridge,
 };
 pub use config::{
-    AcpAgentEntry, AcpSettings, AppearanceConfig, CheckpointConfig, CodexSettings, ContextConfig,
-    DaemonConfig, KeybindingsConfig, LiveConfig, LlmConfig, LoggingConfig, LspConfig,
-    LspServerConfig, McpConfig, MemoryConfig, NotificationConfig, PermissionsConfig,
-    PluginSettings, QueueConfig, RepoMapConfig, ReviewConfig, RoutingConfig, SandboxSettings,
-    SideChatConfig, ZealConfig,
+    AcpAgentEntry, AcpSettings, AppearanceConfig, BrowserSettings, BrowserViewport,
+    CheckpointConfig, CodexSettings, ContextConfig, DaemonConfig, KeybindingsConfig, LiveConfig,
+    LlmConfig, LoggingConfig, LspConfig, LspServerConfig, McpConfig, MemoryConfig,
+    NotificationConfig, PermissionsConfig, PluginSettings, QueueConfig, RepoMapConfig,
+    ReviewConfig, RoutingConfig, SandboxSettings, SideChatConfig, UpdateChannel, UpdateSettings,
+    ZealConfig,
 };
 pub use engine::{BackendRegistry, CommandOutcome, CoreEngine};
 pub use handoff::{HandoffRecord, MAX_HANDOFF_BYTES, build_handoff_bundle};

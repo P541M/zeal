@@ -70,7 +70,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 12);
+    assert_eq!(PROTOCOL_VERSION, 13);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -510,7 +510,7 @@ fn restricted_trust_states() {
 async fn roundtrip_phase_3a_acp_and_worktree_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 12);
+    assert_eq!(PROTOCOL_VERSION, 13);
     assert_eq!(BackendKind::Acp.as_str(), "acp");
 
     for mode in [CheckoutMode::Local, CheckoutMode::Worktree] {
@@ -690,7 +690,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 12);
+    assert_eq!(PROTOCOL_VERSION, 13);
     assert_eq!(SandboxMode::default(), SandboxMode::WorkspaceWrite);
 
     for mode in [
@@ -774,7 +774,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 async fn phase_2b2_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 12);
+    assert_eq!(PROTOCOL_VERSION, 13);
 
     let commands = [
         ClientCommand::CompactSession {
@@ -944,7 +944,7 @@ async fn phase_2b2_types_round_trip() {
 async fn phase_2b3_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 12);
+    assert_eq!(PROTOCOL_VERSION, 13);
 
     let commands = [
         ClientCommand::SendPrompt {
@@ -1096,7 +1096,7 @@ fn redaction_takes_linear_time_for_repeated_markers() {
 async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 12);
+    assert_eq!(PROTOCOL_VERSION, 13);
     assert_eq!(HookStage::PreMerge.as_str(), "pre_merge");
     assert_eq!(TaskIsolation::default(), TaskIsolation::Worktree);
 
@@ -1281,7 +1281,7 @@ async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
 async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 12);
+    assert_eq!(PROTOCOL_VERSION, 13);
 
     let kinds = [
         MentionSuggestionKind::File,
@@ -1385,7 +1385,7 @@ async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
 async fn roundtrip_phase_4b_files_and_terminal_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 12);
+    assert_eq!(PROTOCOL_VERSION, 13);
 
     let entries = vec![
         WorkspaceFileEntry {
@@ -1565,7 +1565,7 @@ fn run_terminal_input_debug_redacts_data() {
 async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
     let (mut client, mut server) = tokio::io::duplex(64 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 12);
+    assert_eq!(PROTOCOL_VERSION, 13);
 
     let commands: Vec<(ClientCommand, bool)> = vec![
         (ClientCommand::GetSettings, true),
@@ -2009,4 +2009,349 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
             ..
         }
     ));
+}
+
+#[test]
+fn protocol_version_is_13() {
+    assert_eq!(PROTOCOL_VERSION, 13);
+}
+
+#[tokio::test]
+async fn phase_5_commands_and_events_round_trip() {
+    use zeal_protocol::{
+        BrowserInput, BrowserKey, BrowserLogEntry, BrowserLogKind, BrowserMouseKind, BrowserPhase,
+        DetectedBrowser,
+    };
+
+    let (mut client, mut server) = tokio::io::duplex(32 * 1024);
+
+    let commands = [
+        ClientCommand::BrowserNavigate {
+            session_id: "sess-5".to_string(),
+            url: SecretText::from("https://example.com/?token=secret"),
+        },
+        ClientCommand::BrowserUserInput {
+            session_id: "sess-5".to_string(),
+            input: BrowserInput::Mouse {
+                kind: BrowserMouseKind::Down,
+                x: 120,
+                y: 240,
+                click_count: 1,
+            },
+        },
+        ClientCommand::BrowserUserInput {
+            session_id: "sess-5".to_string(),
+            input: BrowserInput::Wheel {
+                x: 100,
+                y: 200,
+                dy: -120,
+            },
+        },
+        ClientCommand::BrowserUserInput {
+            session_id: "sess-5".to_string(),
+            input: BrowserInput::Text {
+                text: SecretText::from("hello"),
+            },
+        },
+        ClientCommand::BrowserUserInput {
+            session_id: "sess-5".to_string(),
+            input: BrowserInput::Key {
+                key: BrowserKey::SelectAll,
+                shift: true,
+            },
+        },
+        ClientCommand::BrowserUserInput {
+            session_id: "sess-5".to_string(),
+            input: BrowserInput::Back,
+        },
+        ClientCommand::BrowserUserInput {
+            session_id: "sess-5".to_string(),
+            input: BrowserInput::Forward,
+        },
+        ClientCommand::BrowserUserInput {
+            session_id: "sess-5".to_string(),
+            input: BrowserInput::Reload,
+        },
+        ClientCommand::BrowserTakeover {
+            session_id: "sess-5".to_string(),
+            take: true,
+        },
+        ClientCommand::WatchBrowser {
+            session_id: "sess-5".to_string(),
+            watch: true,
+        },
+        ClientCommand::CloseBrowser {
+            session_id: "sess-5".to_string(),
+        },
+        ClientCommand::ClearBrowserProfile {
+            workspace_root: "C:\\repo".to_string(),
+        },
+        ClientCommand::GetBrowserInfo {
+            workspace_root: Some("C:\\repo".to_string()),
+        },
+        ClientCommand::CheckForUpdate,
+        ClientCommand::ShutdownDaemon { force: true },
+    ];
+
+    for cmd in commands {
+        write_frame(&mut client, &cmd).await.unwrap();
+        let decoded: Option<ClientCommand> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(cmd));
+    }
+
+    for mouse_kind in [
+        BrowserMouseKind::Move,
+        BrowserMouseKind::Down,
+        BrowserMouseKind::Up,
+    ] {
+        write_frame(&mut client, &mouse_kind).await.unwrap();
+        let decoded: Option<BrowserMouseKind> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(mouse_kind));
+    }
+
+    for key in [
+        BrowserKey::Enter,
+        BrowserKey::Tab,
+        BrowserKey::Escape,
+        BrowserKey::Backspace,
+        BrowserKey::Delete,
+        BrowserKey::Left,
+        BrowserKey::Right,
+        BrowserKey::Up,
+        BrowserKey::Down,
+        BrowserKey::Home,
+        BrowserKey::End,
+        BrowserKey::PageUp,
+        BrowserKey::PageDown,
+        BrowserKey::SelectAll,
+    ] {
+        write_frame(&mut client, &key).await.unwrap();
+        let decoded: Option<BrowserKey> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(key));
+    }
+
+    for log_kind in [
+        BrowserLogKind::Console,
+        BrowserLogKind::Exception,
+        BrowserLogKind::Request,
+    ] {
+        write_frame(&mut client, &log_kind).await.unwrap();
+        let decoded: Option<BrowserLogKind> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(log_kind));
+    }
+
+    for phase in [
+        BrowserPhase::Starting,
+        BrowserPhase::Ready,
+        BrowserPhase::Loading,
+        BrowserPhase::Closed,
+        BrowserPhase::Failed,
+    ] {
+        write_frame(&mut client, &phase).await.unwrap();
+        let decoded: Option<BrowserPhase> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(phase));
+    }
+
+    let events = [
+        ServerEvent::BrowserStatus {
+            session_id: "sess-5".to_string(),
+            phase: BrowserPhase::Ready,
+            url: SecretText::from("https://example.com/"),
+            title: SecretText::from("Example Domain"),
+            taken_over: false,
+            message: Some("loaded".to_string()),
+        },
+        ServerEvent::BrowserFrame {
+            session_id: "sess-5".to_string(),
+            frame_seq: 42,
+            width: 1280,
+            height: 800,
+            data: SecretText::from("/9j/4AAQSkZJRg=="),
+        },
+        ServerEvent::BrowserConsoleEvent {
+            session_id: "sess-5".to_string(),
+            entry: BrowserLogEntry {
+                seq: 1,
+                kind: BrowserLogKind::Console,
+                level: "error".to_string(),
+                text: "boom".to_string(),
+                url: "https://example.com/app.js".to_string(),
+                status: Some(500),
+            },
+        },
+        ServerEvent::BrowserInfo {
+            detected: vec![DetectedBrowser {
+                name: "Chrome".to_string(),
+                path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe".to_string(),
+            }],
+            profile_bytes: Some(1_048_576),
+        },
+        ServerEvent::UpdateStatus {
+            current_version: "0.1.0".to_string(),
+            latest_version: Some("0.2.0".to_string()),
+            message: "Zeal 0.2.0 is available.".to_string(),
+        },
+        ServerEvent::DaemonStopping {
+            reason: "shutdown requested".to_string(),
+        },
+    ];
+
+    for (idx, event) in events.into_iter().enumerate() {
+        let env = EventEnvelope {
+            session_id: String::new(),
+            seq: idx as u64 + 1,
+            event,
+        };
+        write_frame(&mut server, &env).await.unwrap();
+        let decoded: Option<EventEnvelope> = read_frame(&mut client).await.unwrap();
+        assert_eq!(decoded, Some(env));
+    }
+}
+
+#[test]
+fn every_phase_5_command_and_event_is_privileged() {
+    use zeal_protocol::{
+        BrowserInput, BrowserLogEntry, BrowserLogKind, BrowserPhase, DetectedBrowser,
+    };
+
+    let commands = [
+        ClientCommand::BrowserNavigate {
+            session_id: "s1".to_string(),
+            url: SecretText::from("https://example.com"),
+        },
+        ClientCommand::BrowserUserInput {
+            session_id: "s1".to_string(),
+            input: BrowserInput::Reload,
+        },
+        ClientCommand::BrowserTakeover {
+            session_id: "s1".to_string(),
+            take: true,
+        },
+        ClientCommand::WatchBrowser {
+            session_id: "s1".to_string(),
+            watch: true,
+        },
+        ClientCommand::CloseBrowser {
+            session_id: "s1".to_string(),
+        },
+        ClientCommand::ClearBrowserProfile {
+            workspace_root: "C:\\repo".to_string(),
+        },
+        ClientCommand::GetBrowserInfo {
+            workspace_root: None,
+        },
+        ClientCommand::CheckForUpdate,
+        ClientCommand::ShutdownDaemon { force: false },
+    ];
+    for cmd in commands {
+        assert!(cmd.is_privileged(), "expected privileged command: {cmd:?}");
+    }
+
+    let events = [
+        (
+            ServerEvent::BrowserStatus {
+                session_id: "s1".to_string(),
+                phase: BrowserPhase::Ready,
+                url: SecretText::from("https://example.com"),
+                title: SecretText::from("Example"),
+                taken_over: false,
+                message: None,
+            },
+            true,
+        ),
+        (
+            ServerEvent::BrowserFrame {
+                session_id: "s1".to_string(),
+                frame_seq: 1,
+                width: 1280,
+                height: 800,
+                data: SecretText::from("jpeg"),
+            },
+            true,
+        ),
+        (
+            ServerEvent::BrowserConsoleEvent {
+                session_id: "s1".to_string(),
+                entry: BrowserLogEntry {
+                    seq: 1,
+                    kind: BrowserLogKind::Request,
+                    level: "error".to_string(),
+                    text: "failed".to_string(),
+                    url: "https://example.com".to_string(),
+                    status: Some(404),
+                },
+            },
+            true,
+        ),
+        (
+            ServerEvent::BrowserInfo {
+                detected: vec![DetectedBrowser {
+                    name: "Edge".to_string(),
+                    path: "msedge.exe".to_string(),
+                }],
+                profile_bytes: None,
+            },
+            true,
+        ),
+        (
+            ServerEvent::UpdateStatus {
+                current_version: "0.1.0".to_string(),
+                latest_version: None,
+                message: "up to date".to_string(),
+            },
+            true,
+        ),
+        (
+            ServerEvent::DaemonStopping {
+                reason: "update".to_string(),
+            },
+            false,
+        ),
+    ];
+    for (event, expected_privileged) in events {
+        assert_eq!(
+            event.is_privileged(),
+            expected_privileged,
+            "unexpected privilege for {event:?}"
+        );
+    }
+}
+
+#[test]
+fn browser_text_and_frames_are_not_in_debug_output() {
+    use zeal_protocol::{BrowserInput, BrowserPhase};
+
+    let secret = "hunter2";
+    let input = BrowserInput::Text {
+        text: SecretText::from(secret),
+    };
+    let frame = ServerEvent::BrowserFrame {
+        session_id: "s1".to_string(),
+        frame_seq: 1,
+        width: 100,
+        height: 100,
+        data: SecretText::from(secret),
+    };
+    let status = ServerEvent::BrowserStatus {
+        session_id: "s1".to_string(),
+        phase: BrowserPhase::Ready,
+        url: SecretText::from(format!("https://example.com/?pw={secret}")),
+        title: SecretText::from(format!("Title {secret}")),
+        taken_over: false,
+        message: None,
+    };
+    let nav = ClientCommand::BrowserNavigate {
+        session_id: "s1".to_string(),
+        url: SecretText::from(format!("https://example.com/?pw={secret}")),
+    };
+
+    for dbg in [
+        format!("{input:?}"),
+        format!("{frame:?}"),
+        format!("{status:?}"),
+        format!("{nav:?}"),
+    ] {
+        assert!(dbg.contains("<redacted>"), "missing redaction in: {dbg}");
+        assert!(!dbg.contains(secret), "debug output leaked secret: {dbg}");
+    }
 }
