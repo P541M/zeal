@@ -226,7 +226,7 @@ pub fn dispatch(args: &[OsString]) -> Option<i32>;       // Some(exit code) if a
 
 Message limit 16 MiB; a larger one closes the client. The event channel holds 1 024; when full, `Page.screencastFrame` and `Runtime.consoleAPICalled` are dropped (and counted), others wait. `run_host` runs before configuration and logging and writes nothing to stdout except CDP bytes of the browser.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
   - `launch::arguments_are_exact_and_never_weaken_the_browser`: equals the list of §3.1; none starts with `--no-sandbox`, `--remote-debugging-port`, `--disable-web-security`.
   - `detect::candidates_for_each_system`: fixed environment → exact paths for the three values of `Os`.
   - `cdp::replies_are_matched_by_id_in_any_order`, `cdp::an_error_reply_is_an_error`, `cdp::end_of_stream_fails_open_calls` (`Closed`), `cdp::a_silent_peer_times_out` (paused time, `Timeout`), `cdp::an_oversized_message_closes_the_client`, `cdp::a_console_flood_does_not_block_replies` (10 000 events, then a reply arrives).
@@ -235,10 +235,10 @@ Message limit 16 MiB; a larger one closes the client. The event channel holds 1 
   - `host::only_the_two_pipes_are_inherited` (Windows): the parent holds another inheritable event handle; the fake reports `GetHandleInformation` failing for that number.
   - `host::zeal_variables_do_not_reach_the_browser`.
   - `cli_modes::browser_host_without_arguments_exits_2_and_prints_nothing_to_stdout`.
-- [ ] **Step 2:** `cargo test -p zeal-browser` → does not compile.
-- [ ] **Step 3: Implement** after §2 B and §3.1. Windows: `DuplicateHandle` with inherit, `CreateProcessW` with `EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW`, handle list = read, write, `NUL`; then close own copies. Unix: `dup2` in `pre_exec`, `CLOEXEC` for the rest. The helper is not listed in `--help`.
-- [ ] **Step 4:** Targeted tests, then the checks. Expected: pass.
-- [ ] **Step 5:** `git commit -m "feat(browser): start a browser through a helper and speak cdp over pipes"`
+- [x] **Step 2:** `cargo test -p zeal-browser` → does not compile.
+- [x] **Step 3: Implement** after §2 B and §3.1. Windows: `DuplicateHandle` with inherit, `CreateProcessW` with `EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW`, handle list = read, write, `NUL`; then close own copies. Unix: `dup2` in `pre_exec`, `CLOEXEC` for the rest. The helper is not listed in `--help`.
+- [x] **Step 4:** Targeted tests, then the checks. Expected: pass.
+- [x] **Step 5:** `git commit -m "feat(browser): start a browser through a helper and speak cdp over pipes"`
 
 ### Task 4: Address rules, snapshots and logs (pure)
 
@@ -271,7 +271,7 @@ pub fn from_cdp(event: &str, params: &Value) -> Option<(BrowserLogKind, String, 
 
 Tree line: two spaces per level, `role "name" [ref=ID] value="…" (checked|disabled|focused)`. Ignored nodes are skipped and their children lifted. Refs only for focusable or clickable roles. Text of `protected` fields and `autocomplete` password fields → `value=[hidden]`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
   - `page_urls_that_are_refused`: `file:///C:/x`, `chrome://version`, `edge://settings`, `devtools://x`, `view-source:http://a`, `data:text/html,x`, `javascript:1`, `blob:http://a/1`, `ftp://a`, `http://user:pw@a/`, ` JaVaScRiPt:1`, empty. `about:blank` passes.
   - `origins_are_normalised`: `HTTP://Example.COM:80/x` → `http://example.com`; `http://0x7f.1/` and `http://2130706433/` are local; `http://localhost.evil.com` is not local.
   - `hops`: a table with all rows of the paragraph above.
@@ -279,10 +279,10 @@ Tree line: two spaces per level, `role "name" [ref=ID] value="…" (checked|disa
   - `snapshot_lists_roles_names_and_refs`: exact text for `ax_form.json`. `snapshot_hides_password_values`: `hunter2` absent. `snapshot_is_cut_with_a_notice`: at most 40 000 characters, ends with `[cut: N more nodes]`.
   - `log_keeps_200_entries_and_redacts`: after 10 000 pushes 200 remain, `seq` continues; an API key pattern becomes the marker of `redact_secrets`.
   - `new_errors_are_attached_once`: second call empty.
-- [ ] **Step 2:** `cargo test -p zeal-browser --test url_policy --test snapshot` → does not compile.
-- [ ] **Step 3: Implement.** Use `url::Url` for all parsing, no own string rules for hosts.
-- [ ] **Step 4:** Checks. Expected: pass.
-- [ ] **Step 5:** `git commit -m "feat(browser): add address rules, page snapshots and page logs"`
+- [x] **Step 2:** `cargo test -p zeal-browser --test url_policy --test snapshot` → does not compile.
+- [x] **Step 3: Implement.** Use `url::Url` for all parsing, no own string rules for hosts.
+- [x] **Step 4:** Checks. Expected: pass.
+- [x] **Step 5:** `git commit -m "feat(browser): add address rules, page snapshots and page logs"`
 
 ### Task 5: Pages, manager and screencast
 
