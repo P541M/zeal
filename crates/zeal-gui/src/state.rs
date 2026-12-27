@@ -11,7 +11,7 @@ use crate::settings_model::{SettingsSection, SettingsViewState};
 use crate::shortcuts::Shortcuts;
 use crate::terminal_model::TerminalScreen;
 use crate::theme::{
-    GuiAppearance, SurfaceStyle, ThemeMode, ThemePreference, ThemeTokens, UiDensity,
+    GuiAppearance, SurfaceStyle, ThemeMode, ThemePreference, ThemePreset, ThemeTokens, UiDensity,
 };
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -1029,6 +1029,8 @@ impl GuiState {
         self.theme_mode = self.theme_preference.resolve(self.system_dark);
         self.surface_style = SurfaceStyle::from_config_str(&cfg.surface_style);
         self.appearance = GuiAppearance {
+            theme_preset: ThemePreset::from_config_str(&cfg.theme_preset),
+            window_opacity: cfg.window_opacity.clamp(35, 100),
             accent_color: cfg.accent_color.clone(),
             ui_font_size: cfg.ui_font_size.clamp(8, 32),
             mono_font_size: cfg.mono_font_size.clamp(8, 32),
@@ -1037,10 +1039,16 @@ impl GuiState {
         };
     }
 
-    /// Returns the resolved [`ThemeTokens`] including any configured accent override.
+    /// Returns the resolved [`ThemeTokens`] including preset, opacity, and custom accent.
     #[must_use]
     pub fn resolved_theme_tokens(&self) -> ThemeTokens {
-        ThemeTokens::for_mode(self.theme_mode, self.surface_style).with_accent(
+        ThemeTokens::for_preset(
+            self.appearance.theme_preset,
+            self.theme_mode,
+            self.surface_style,
+            self.appearance.window_opacity,
+        )
+        .with_accent(
             &self.appearance.accent_color,
             self.theme_mode,
             self.surface_style,

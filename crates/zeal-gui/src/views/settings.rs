@@ -15,12 +15,13 @@ use crate::settings_model::{
 };
 use crate::shortcuts::ShortcutAction;
 use crate::theme::{
-    SurfaceStyle, ThemePreference, ThemeTokens, UiDensity, font_size, parse_hex_rgb, radius,
+    SurfaceStyle, ThemePreference, ThemePreset, ThemeTokens, UiDensity, font_size, parse_hex_rgb,
+    radius,
 };
 use crate::views::{MONO_FONT, ZealGuiApp, caret_bar, profile};
 use gpui::{
-    Animation, AnimationExt, ClipboardItem, Context, FontWeight, IntoElement, ParentElement,
-    Styled, div, prelude::*, px,
+    Animation, AnimationExt, ClipboardItem, Context, FontWeight, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement, Styled, canvas, div, prelude::*, px, relative,
 };
 use zeal_protocol::{
     ApiKeySource, AutonomyMode, BackendKind, ClientCommand, ExtensionScope, LlmProviderKind,
@@ -500,6 +501,23 @@ pub(crate) fn render_settings_overlay(
                 .on_click(cx.listener(|_app, _ev, _w, cx| {
                     cx.stop_propagation();
                 }))
+                .on_mouse_move(cx.listener(|app, ev: &MouseMoveEvent, _w, cx| {
+                    if app.opacity_dragging {
+                        if !ev.dragging() {
+                            app.finish_opacity_drag(cx);
+                        } else {
+                            app.update_opacity_drag(ev.position.x, cx);
+                        }
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|app, _ev, _w, cx| {
+                        if app.opacity_dragging {
+                            app.finish_opacity_drag(cx);
+                        }
+                    }),
+                )
                 .child(rail)
                 // Right content pane: subtle tonal separation, zero harsh divider lines
                 .child(
@@ -1119,6 +1137,199 @@ fn render_appearance_section(
     let mono_sz = appearance.mono_font_size;
     let density = appearance.density;
     let reduced = appearance.reduced_motion;
+    let active_preset = appearance.theme_preset;
+    let theme_mode = app.state.theme_mode;
+    let preset_open = app.theme_preset_menu_open;
+    let opacity = appearance.window_opacity.clamp(35, 100);
+    let opacity_frac = (f32::from(opacity - 35) / 65.0).clamp(0.0, 1.0);
+    let opacity_bounds_slot = app.opacity_slider_bounds.clone();
+
+    let active_swatches = active_preset.preview_swatches(theme_mode);
+    let preset_trigger = div()
+        .id("theme-preset-dropdown-btn")
+        .cursor_pointer()
+        .h(px(32.0))
+        .min_w(px(210.0))
+        .px_2p5()
+        .rounded(px(radius::CONTROL))
+        .bg(ThemeTokens::color(tokens.surface_subtle))
+        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2p5()
+        .on_click(cx.listener(|app, _ev, _w, cx| {
+            app.theme_preset_menu_open = !app.theme_preset_menu_open;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex().items_center().gap(px(3.0)).children(
+                    active_swatches.into_iter().map(|c| {
+                        div()
+                            .size(px(9.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .bg(ThemeTokens::color(c))
+                    }),
+                ))
+                .child(
+                    div()
+                        .text_size(px(font_size::TRIGGER))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child(active_preset.display_name(theme_mode)),
+                ),
+        )
+        .child(lucide_icon(
+            if preset_open {
+                Icon::ChevronUp
+            } else {
+                Icon::ChevronDown
+            },
+            13.0,
+            tokens.text_muted,
+        ));
+
+    let mut preset_menu = div()
+        .w_full()
+        .px(px(14.0))
+        .pb(px(10.0))
+        .flex()
+        .flex_col()
+        .gap_1();
+    for (idx, preset) in ThemePreset::ALL.into_iter().enumerate() {
+        let selected = preset == active_preset;
+        let swatches = preset.preview_swatches(theme_mode);
+        let lit = format!("\"{}\"", preset.as_config_str());
+        preset_menu = preset_menu.child(
+            div()
+                .id(("theme-preset-opt", idx))
+                .cursor_pointer()
+                .w_full()
+                .h(px(34.0))
+                .px_3()
+                .rounded(px(radius::ROW))
+                .when(selected, |el| {
+                    el.bg(ThemeTokens::color(tokens.surface_active_item))
+                })
+                .when(!selected, |el| {
+                    el.bg(ThemeTokens::color(tokens.surface_canvas))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                })
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    app.state.appearance.theme_preset = preset;
+                    app.theme_preset_menu_open = false;
+                    app.set_config_value("appearance", "theme_preset", &lit, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .child(div().flex().items_center().gap(px(4.0)).children(
+                            swatches.into_iter().map(|c| {
+                                div()
+                                    .size(px(10.0))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                                    .bg(ThemeTokens::color(c))
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(font_size::BASE))
+                                .font_weight(if selected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(preset.display_name(theme_mode)),
+                        ),
+                )
+                .when(selected, |row| {
+                    row.child(lucide_icon(Icon::Check, 13.5, tokens.text_primary))
+                }),
+        );
+    }
+
+    let opacity_control = div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(
+            div()
+                .id("window-opacity-slider")
+                .relative()
+                .cursor_pointer()
+                .w(px(172.0))
+                .h(px(24.0))
+                .flex()
+                .items_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        app.opacity_dragging = true;
+                        app.update_opacity_drag(ev.position.x, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(ThemeTokens::color(tokens.surface_subtle))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(opacity_frac))
+                                .rounded_full()
+                                .bg(ThemeTokens::color(tokens.accent)),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px((opacity_frac * 158.0).clamp(0.0, 158.0)))
+                        .size(px(14.0))
+                        .rounded_full()
+                        .bg(ThemeTokens::color(tokens.text_primary))
+                        .border_2()
+                        .border_color(ThemeTokens::color(tokens.surface_raised)),
+                )
+                .child(
+                    canvas(
+                        move |bounds, _w, _cx| {
+                            *opacity_bounds_slot.borrow_mut() = Some(bounds);
+                        },
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                ),
+        )
+        .child(
+            div()
+                .w(px(38.0))
+                .text_size(px(font_size::TRIGGER))
+                .font_family(MONO_FONT)
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(format!("{opacity}%")),
+        );
 
     div()
         .flex()
@@ -1126,7 +1337,7 @@ fn render_appearance_section(
         .gap_3()
         .child(section_heading(
             "Appearance",
-            "Live theme, window surface, accent color, typography, density, and motion.",
+            "Live theme, presets, window surface, opacity, accent color, typography, and motion.",
             tokens,
         ))
         .child(group_label("Theme & surface", tokens))
@@ -1140,9 +1351,24 @@ fn render_appearance_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    "Theme preset",
+                    Some("Built-in dark and light color palettes."),
+                    preset_trigger,
+                    tokens,
+                ))
+                .when(preset_open, |card| card.child(preset_menu))
+                .child(row_divider(tokens))
+                .child(setting_row(
                     "Window surface",
-                    Some("Choose solid opacity or subtle frosted glass."),
+                    Some("Choose solid opacity or native frosted glass blur."),
                     surface_row,
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    "Window opacity",
+                    Some("Fine-tune window translucency (35%–100%)."),
+                    opacity_control,
                     tokens,
                 ))
                 .child(row_divider(tokens))

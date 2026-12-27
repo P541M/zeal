@@ -447,8 +447,12 @@ pub struct ReviewConfig {
 pub struct AppearanceConfig {
     /// `dark`, `light`, or `system`.
     pub theme_mode: String,
+    /// `default`, `catppuccin`, `everforest`, `gruvbox_material`, or `one_pro`.
+    pub theme_preset: String,
     /// `solid` or `frosted`.
     pub surface_style: String,
+    /// Window background opacity percentage (`35..=100`).
+    pub window_opacity: u8,
     /// `#rrggbb`, or empty for the accent color of the theme.
     pub accent_color: String,
     pub ui_font_size: u16,
@@ -462,7 +466,9 @@ impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
             theme_mode: "dark".to_string(),
+            theme_preset: "default".to_string(),
             surface_style: "solid".to_string(),
+            window_opacity: 100,
             accent_color: String::new(),
             ui_font_size: 14,
             mono_font_size: 13,
@@ -481,7 +487,21 @@ impl AppearanceConfig {
             Err(format!("{key} must be one of: {}", allowed.join(", ")))
         };
         one_of("theme_mode", &self.theme_mode, &["dark", "light", "system"])?;
+        one_of(
+            "theme_preset",
+            &self.theme_preset,
+            &[
+                "default",
+                "catppuccin",
+                "everforest",
+                "gruvbox_material",
+                "one_pro",
+            ],
+        )?;
         one_of("surface_style", &self.surface_style, &["solid", "frosted"])?;
+        if !(35..=100).contains(&self.window_opacity) {
+            return Err("window_opacity must be between 35 and 100".to_string());
+        }
         one_of("density", &self.density, &["comfortable", "compact"])?;
         let is_color = self
             .accent_color

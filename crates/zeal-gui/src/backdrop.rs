@@ -6,21 +6,38 @@
 //! GPUI surfaces reveal real compositor blur behind the window.
 
 use crate::theme::{SurfaceStyle, ThemeMode, ThemeTokens};
-use gpui::Window;
+use gpui::{Window, WindowBackgroundAppearance};
 
-/// Applies the requested surface style and theme polarity to the native window.
-pub(crate) fn apply_window_backdrop(window: &mut Window, surface: SurfaceStyle, mode: ThemeMode) {
-    window.set_background_appearance(ThemeTokens::window_background(surface));
+/// Applies the requested surface style, window opacity, and theme polarity to the native window.
+pub(crate) fn apply_window_backdrop(
+    window: &mut Window,
+    surface: SurfaceStyle,
+    window_opacity: u8,
+    mode: ThemeMode,
+) {
+    let appearance = if surface == SurfaceStyle::Frosted {
+        ThemeTokens::window_background(SurfaceStyle::Frosted)
+    } else if window_opacity < 100 {
+        WindowBackgroundAppearance::Transparent
+    } else {
+        ThemeTokens::window_background(SurfaceStyle::Solid)
+    };
+    window.set_background_appearance(appearance);
 
     #[cfg(target_os = "windows")]
-    apply_windows_dwm_backdrop(window, surface, mode);
+    apply_windows_dwm_backdrop(window, surface, window_opacity, mode);
 
     #[cfg(not(target_os = "windows"))]
-    let _ = mode;
+    let _ = (window_opacity, mode);
 }
 
 #[cfg(target_os = "windows")]
-fn apply_windows_dwm_backdrop(window: &Window, surface: SurfaceStyle, mode: ThemeMode) {
+fn apply_windows_dwm_backdrop(
+    window: &Window,
+    surface: SurfaceStyle,
+    window_opacity: u8,
+    mode: ThemeMode,
+) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::HWND;
@@ -87,8 +104,15 @@ fn apply_windows_dwm_backdrop(window: &Window, surface: SurfaceStyle, mode: Them
         }
         SurfaceStyle::Solid => {
             let none = DWMSBT_NONE as u32;
-            // SAFETY: `hwnd` is a live native Win32 handle; `none` is a valid `u32`.
+            let margins = MARGINS {
+                cxLeftWidth: if window_opacity < 100 { -1 } else { 0 },
+                cxRightWidth: if window_opacity < 100 { -1 } else { 0 },
+                cyTopHeight: if window_opacity < 100 { -1 } else { 0 },
+                cyBottomHeight: if window_opacity < 100 { -1 } else { 0 },
+            };
+            // SAFETY: `hwnd` is a live native Win32 handle; `none` and `margins` are valid stack values.
             unsafe {
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &raw const margins);
                 let _ = DwmSetWindowAttribute(
                     hwnd,
                     DWMWA_SYSTEMBACKDROP_TYPE as u32,

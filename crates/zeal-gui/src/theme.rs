@@ -119,9 +119,82 @@ impl UiDensity {
     }
 }
 
+/// Built-in color theme preset supporting both Light and Dark polarities.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ThemePreset {
+    #[default]
+    Default,
+    Catppuccin,
+    Everforest,
+    GruvboxMaterial,
+    OnePro,
+}
+
+impl ThemePreset {
+    /// Ordered list of all built-in presets for the Settings dropdown.
+    pub const ALL: [Self; 5] = [
+        Self::Default,
+        Self::Catppuccin,
+        Self::Everforest,
+        Self::GruvboxMaterial,
+        Self::OnePro,
+    ];
+
+    /// Parses the config string (`"default"`, `"catppuccin"`, `"everforest"`,
+    /// `"gruvbox_material"`, `"one_pro"`).
+    #[must_use]
+    pub fn from_config_str(value: &str) -> Self {
+        match value {
+            "catppuccin" => Self::Catppuccin,
+            "everforest" => Self::Everforest,
+            "gruvbox_material" => Self::GruvboxMaterial,
+            "one_pro" => Self::OnePro,
+            _ => Self::Default,
+        }
+    }
+
+    /// Returns the canonical `config.toml` string value.
+    #[must_use]
+    pub const fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Catppuccin => "catppuccin",
+            Self::Everforest => "everforest",
+            Self::GruvboxMaterial => "gruvbox_material",
+            Self::OnePro => "one_pro",
+        }
+    }
+
+    /// Human-readable display label tuned for the active [`ThemeMode`].
+    #[must_use]
+    pub const fn display_name(self, mode: ThemeMode) -> &'static str {
+        match (self, mode) {
+            (Self::Default, ThemeMode::Dark) => "Zeal Dark",
+            (Self::Default, ThemeMode::Light) => "Zeal Light",
+            (Self::Catppuccin, ThemeMode::Dark) => "Catppuccin Mocha",
+            (Self::Catppuccin, ThemeMode::Light) => "Catppuccin Latte",
+            (Self::Everforest, ThemeMode::Dark) => "Everforest Dark",
+            (Self::Everforest, ThemeMode::Light) => "Everforest Light",
+            (Self::GruvboxMaterial, ThemeMode::Dark) => "Gruvbox Material Dark",
+            (Self::GruvboxMaterial, ThemeMode::Light) => "Gruvbox Material Light",
+            (Self::OnePro, ThemeMode::Dark) => "One Dark Pro",
+            (Self::OnePro, ThemeMode::Light) => "One Light",
+        }
+    }
+
+    /// Three preview swatch colors `(chrome, canvas, accent)` for the active [`ThemeMode`].
+    #[must_use]
+    pub const fn preview_swatches(self, mode: ThemeMode) -> [u32; 3] {
+        let t = ThemeTokens::for_preset_solid(self, mode);
+        [t.surface_chrome, t.surface_canvas, t.accent]
+    }
+}
+
 /// Live appearance parameters synchronized from `[appearance]` in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuiAppearance {
+    pub theme_preset: ThemePreset,
+    pub window_opacity: u8,
     pub accent_color: String,
     pub ui_font_size: u16,
     pub mono_font_size: u16,
@@ -132,6 +205,8 @@ pub struct GuiAppearance {
 impl Default for GuiAppearance {
     fn default() -> Self {
         Self {
+            theme_preset: ThemePreset::Default,
+            window_opacity: 100,
             accent_color: String::new(),
             ui_font_size: 14,
             mono_font_size: 13,
@@ -194,6 +269,21 @@ const fn unpack_rgb(packed: u32) -> (u8, u8, u8) {
         ((packed >> 16) & 0xFF) as u8,
         ((packed >> 8) & 0xFF) as u8,
     )
+}
+
+#[inline]
+const fn with_alpha_scaled(packed: u32, scale_pct: u16) -> u32 {
+    let (r, g, b) = unpack_rgb(packed);
+    let a = (packed & 0xFF) as u16;
+    let next = (a * scale_pct + 50) / 100;
+    let clamped = if next > 255 { 255 } else { next as u8 };
+    pack_rgba(r, g, b, clamped)
+}
+
+#[inline]
+const fn with_alpha(packed: u32, alpha: u8) -> u32 {
+    let (r, g, b) = unpack_rgb(packed);
+    pack_rgba(r, g, b, alpha)
 }
 
 #[inline]
@@ -332,12 +422,92 @@ pub struct ThemeTokens {
 }
 
 impl ThemeTokens {
-    /// Returns the semantic color palette for `(mode, surface)`.
+    /// Returns the semantic color palette for `(mode, surface)` using the default preset.
     /// Colors are packed `0xRRGGBBAA`.
     #[must_use]
     pub const fn for_mode(mode: ThemeMode, surface: SurfaceStyle) -> Self {
+        Self::for_preset(ThemePreset::Default, mode, surface, 100)
+    }
+
+    /// Returns the semantic color palette for `(preset, mode, surface, window_opacity)`.
+    #[must_use]
+    pub const fn for_preset(
+        preset: ThemePreset,
+        mode: ThemeMode,
+        surface: SurfaceStyle,
+        window_opacity: u8,
+    ) -> Self {
+        let opacity = if window_opacity < 35 {
+            35
+        } else if window_opacity > 100 {
+            100
+        } else {
+            window_opacity
+        };
+        let mut t = Self::for_preset_solid(preset, mode);
         match (mode, surface) {
-            (ThemeMode::Light, SurfaceStyle::Solid) => Self {
+            (ThemeMode::Dark, SurfaceStyle::Frosted) => {
+                let s = opacity as u16;
+                t.surface_chrome = with_alpha_scaled(with_alpha(t.surface_chrome, 0x94), s);
+                t.surface_canvas = with_alpha_scaled(with_alpha(t.surface_canvas, 0xB8), s);
+                t.surface_raised = with_alpha_scaled(with_alpha(t.surface_raised, 0xC7), s);
+                t.surface_composer = with_alpha_scaled(with_alpha(t.surface_composer, 0xCC), s);
+                t.surface_subtle = with_alpha_scaled(with_alpha(t.surface_subtle, 0xA6), s);
+                t.surface_active_item =
+                    with_alpha_scaled(with_alpha(t.surface_active_item, 0xC2), s);
+                t.surface_button_secondary =
+                    with_alpha_scaled(with_alpha(t.surface_button_secondary, 0xB8), s);
+                t.surface_button_secondary_hover =
+                    with_alpha_scaled(with_alpha(t.surface_button_secondary_hover, 0xD1), s);
+                t.surface_input_subtle = 0xFFFFFF0F;
+                t.surface_row_hover = 0xFFFFFF0A;
+                t.modal_backdrop = 0x00000059;
+                t.border_hairline = 0xFFFFFF0F;
+                t.border_subtle = 0xFFFFFF17;
+                t.border_focus = 0xFFFFFF2E;
+            }
+            (ThemeMode::Light, SurfaceStyle::Frosted) => {
+                let s = opacity as u16;
+                t.surface_chrome = with_alpha_scaled(with_alpha(t.surface_chrome, 0x99), s);
+                t.surface_canvas = with_alpha_scaled(with_alpha(t.surface_canvas, 0xC2), s);
+                t.surface_raised = with_alpha_scaled(with_alpha(t.surface_raised, 0xD6), s);
+                t.surface_composer = with_alpha_scaled(with_alpha(t.surface_composer, 0xDB), s);
+                t.surface_subtle = with_alpha_scaled(with_alpha(t.surface_subtle, 0xB3), s);
+                t.surface_active_item =
+                    with_alpha_scaled(with_alpha(t.surface_active_item, 0xCC), s);
+                t.surface_button_secondary =
+                    with_alpha_scaled(with_alpha(t.surface_button_secondary, 0xC2), s);
+                t.surface_button_secondary_hover =
+                    with_alpha_scaled(with_alpha(t.surface_button_secondary_hover, 0xD6), s);
+                t.surface_input_subtle = 0x0000000D;
+                t.surface_row_hover = 0x0000000A;
+                t.modal_backdrop = 0x00000038;
+                t.border_hairline = 0x00000012;
+                t.border_subtle = 0x0000001A;
+                t.border_focus = 0x00000038;
+            }
+            (_, SurfaceStyle::Solid) if opacity < 100 => {
+                let s = opacity as u16;
+                t.surface_chrome = with_alpha_scaled(t.surface_chrome, s);
+                t.surface_canvas = with_alpha_scaled(t.surface_canvas, s);
+                t.surface_raised = with_alpha_scaled(t.surface_raised, s);
+                t.surface_composer = with_alpha_scaled(t.surface_composer, s);
+            }
+            (_, SurfaceStyle::Solid) => {}
+        }
+        t.bg_canvas = t.surface_canvas;
+        t.bg_surface = t.surface_chrome;
+        t.bg_surface_elevated = t.surface_raised;
+        t.bg_pill = t.surface_subtle;
+        t.bg_code = t.surface_canvas;
+        t
+    }
+
+    /// Solid base palette for each `(preset, mode)` pair.
+    #[must_use]
+    pub const fn for_preset_solid(preset: ThemePreset, mode: ThemeMode) -> Self {
+        match (preset, mode) {
+            (ThemePreset::Default, ThemeMode::Light) => Self {
                 surface_chrome: 0xF2F2F0FF,
                 surface_canvas: 0xFAFAFAFF,
                 surface_raised: 0xFFFFFFFF,
@@ -375,45 +545,7 @@ impl ThemeTokens {
                 send_disabled_bg: 0xD4D4D8FF,
                 send_disabled_fg: 0xFAFAFAFF,
             },
-            (ThemeMode::Light, SurfaceStyle::Frosted) => Self {
-                surface_chrome: 0xF2F2F599,
-                surface_canvas: 0xFAFAFCC2,
-                surface_raised: 0xFFFFFFD6,
-                surface_composer: 0xFFFFFFDB,
-                surface_subtle: 0xE8E8EEB3,
-                surface_active_item: 0xDFDFE7CC,
-                surface_button_secondary: 0xE8E8EEC2,
-                surface_button_secondary_hover: 0xDDDDE6D6,
-                surface_input_subtle: 0x0000000D,
-                surface_row_hover: 0x0000000A,
-                modal_backdrop: 0x00000038,
-                bg_canvas: 0xFAFAFCC2,
-                bg_surface: 0xF2F2F599,
-                bg_surface_elevated: 0xFFFFFFD6,
-                bg_user_bubble: 0xEFEFF4CC,
-                bg_pill: 0xE8E8EEB3,
-                bg_code: 0xF5F5F8CC,
-                border_hairline: 0x00000012,
-                border_subtle: 0x0000001A,
-                border_focus: 0x00000038,
-                text_primary: 0x18181BFF,
-                text_secondary: 0x4A4A52FF,
-                text_muted: 0x6E6E78FF,
-                accent: 0x7C69E6FF,
-                accent_soft: 0x7C69E629,
-                accent_text: 0x624FD1FF,
-                status_ready_bg: 0x10B98124,
-                status_ready_text: 0x0F7A53FF,
-                status_warning_bg: 0xD9770624,
-                status_danger_bg: 0xDC262624,
-                success: 0x0F7A53FF,
-                warning: 0xAA620CFF,
-                danger: 0xB93426FF,
-                terminal_fg: 0x242429FF,
-                send_disabled_bg: 0xD4D4D8FF,
-                send_disabled_fg: 0xFAFAFAFF,
-            },
-            (ThemeMode::Dark, SurfaceStyle::Solid) => Self {
+            (ThemePreset::Default, ThemeMode::Dark) => Self {
                 surface_chrome: 0x101012FF,
                 surface_canvas: 0x151518FF,
                 surface_raised: 0x1B1B1FFF,
@@ -451,44 +583,309 @@ impl ThemeTokens {
                 send_disabled_bg: 0x4A4A50FF,
                 send_disabled_fg: 0x151518FF,
             },
-            (ThemeMode::Dark, SurfaceStyle::Frosted) => Self {
-                // Calibrated semi-transparent dark-glass fills so native DWM Acrylic/Mica blur shines through.
-                surface_chrome: 0x0E0E1294,      // rgba(14, 14, 18, 0.58)
-                surface_canvas: 0x141418B8,      // rgba(20, 20, 24, 0.72)
-                surface_raised: 0x1C1C22C7,      // rgba(28, 28, 34, 0.78)
-                surface_composer: 0x1C1C22CC,    // rgba(28, 28, 34, 0.80)
-                surface_subtle: 0x2A2A32A6,      // rgba(42, 42, 50, 0.65)
-                surface_active_item: 0x363640C2, // rgba(54, 54, 64, 0.76)
-                surface_button_secondary: 0x2C2C34B8,
-                surface_button_secondary_hover: 0x383842D1,
-                surface_input_subtle: 0xFFFFFF0F, // rgba(255, 255, 255, 0.06)
-                surface_row_hover: 0xFFFFFF0A,    // rgba(255, 255, 255, 0.04)
-                modal_backdrop: 0x00000059,       // rgba(0, 0, 0, 0.35)
-                bg_canvas: 0x141418B8,
-                bg_surface: 0x0E0E1294,
-                bg_surface_elevated: 0x1C1C22C7,
-                bg_user_bubble: 0x222228C7,
-                bg_pill: 0x2A2A32A6,
-                bg_code: 0x141418CC,
-                border_hairline: 0xFFFFFF0F, // rgba(255, 255, 255, 0.06)
-                border_subtle: 0xFFFFFF17,   // rgba(255, 255, 255, 0.09)
-                border_focus: 0xFFFFFF2E,
-                text_primary: 0xECECEFFF,
-                text_secondary: 0x9898A0FF,
-                text_muted: 0x6A6A74FF,
-                accent: 0x9482F0FF,
-                accent_soft: 0x9482F02E,
-                accent_text: 0xB4A7F7FF,
-                status_ready_bg: 0x34D39924,
-                status_ready_text: 0x5ED0A5FF,
-                status_warning_bg: 0xE0A24324,
-                status_danger_bg: 0xE86A6024,
-                success: 0x5ED0A5FF,
-                warning: 0xEBB053FF,
-                danger: 0xF0776EFF,
-                terminal_fg: 0xDCDCE0FF,
-                send_disabled_bg: 0x4A4A50FF,
-                send_disabled_fg: 0x141418FF,
+            (ThemePreset::Catppuccin, ThemeMode::Dark) => Self {
+                surface_chrome: 0x11111BFF,
+                surface_canvas: 0x1E1E2EFF,
+                surface_raised: 0x252538FF,
+                surface_composer: 0x28283DFF,
+                surface_subtle: 0x313244FF,
+                surface_active_item: 0x45475AFF,
+                surface_button_secondary: 0x313244FF,
+                surface_button_secondary_hover: 0x45475AFF,
+                surface_input_subtle: 0x181825FF,
+                surface_row_hover: 0xFFFFFF0A,
+                modal_backdrop: 0x0000007A,
+                bg_canvas: 0x1E1E2EFF,
+                bg_surface: 0x11111BFF,
+                bg_surface_elevated: 0x252538FF,
+                bg_user_bubble: 0x2A2B3EFF,
+                bg_pill: 0x313244FF,
+                bg_code: 0x1E1E2EFF,
+                border_hairline: 0xCDD6F40D,
+                border_subtle: 0xCDD6F417,
+                border_focus: 0xCBA6F74D,
+                text_primary: 0xCDD6F4FF,
+                text_secondary: 0xA6ADC8FF,
+                text_muted: 0x6C7086FF,
+                accent: 0xCBA6F7FF,
+                accent_soft: 0xCBA6F729,
+                accent_text: 0xDEC4FBFF,
+                status_ready_bg: 0xA6E3A124,
+                status_ready_text: 0xA6E3A1FF,
+                status_warning_bg: 0xF9E2AF24,
+                status_danger_bg: 0xF38BA824,
+                success: 0xA6E3A1FF,
+                warning: 0xF9E2AFFF,
+                danger: 0xF38BA8FF,
+                terminal_fg: 0xCDD6F4FF,
+                send_disabled_bg: 0x45475AFF,
+                send_disabled_fg: 0x1E1E2EFF,
+            },
+            (ThemePreset::Catppuccin, ThemeMode::Light) => Self {
+                surface_chrome: 0xDCE0E8FF,
+                surface_canvas: 0xEFF1F5FF,
+                surface_raised: 0xF7F8FBFF,
+                surface_composer: 0xFFFFFFFF,
+                surface_subtle: 0xE6E9EFFF,
+                surface_active_item: 0xCCD0DAFF,
+                surface_button_secondary: 0xE6E9EFFF,
+                surface_button_secondary_hover: 0xCCD0DAFF,
+                surface_input_subtle: 0xE6E9EFFF,
+                surface_row_hover: 0x4C4F690A,
+                modal_backdrop: 0x00000040,
+                bg_canvas: 0xEFF1F5FF,
+                bg_surface: 0xDCE0E8FF,
+                bg_surface_elevated: 0xF7F8FBFF,
+                bg_user_bubble: 0xE6E9EFFF,
+                bg_pill: 0xE6E9EFFF,
+                bg_code: 0xEFF1F5FF,
+                border_hairline: 0x4C4F6912,
+                border_subtle: 0x4C4F691C,
+                border_focus: 0x8839EF4D,
+                text_primary: 0x4C4F69FF,
+                text_secondary: 0x6C6F85FF,
+                text_muted: 0x8C8FA1FF,
+                accent: 0x8839EFFF,
+                accent_soft: 0x8839EF24,
+                accent_text: 0x7225D6FF,
+                status_ready_bg: 0x40A02B24,
+                status_ready_text: 0x40A02BFF,
+                status_warning_bg: 0xDF8E1D24,
+                status_danger_bg: 0xD20F3924,
+                success: 0x40A02BFF,
+                warning: 0xDF8E1DFF,
+                danger: 0xD20F39FF,
+                terminal_fg: 0x4C4F69FF,
+                send_disabled_bg: 0xBCC0CCFF,
+                send_disabled_fg: 0xEFF1F5FF,
+            },
+            (ThemePreset::Everforest, ThemeMode::Dark) => Self {
+                surface_chrome: 0x232A2EFF,
+                surface_canvas: 0x2D353BFF,
+                surface_raised: 0x343F44FF,
+                surface_composer: 0x374247FF,
+                surface_subtle: 0x3D484DFF,
+                surface_active_item: 0x475258FF,
+                surface_button_secondary: 0x3D484DFF,
+                surface_button_secondary_hover: 0x475258FF,
+                surface_input_subtle: 0x272E33FF,
+                surface_row_hover: 0xD3C6AA0A,
+                modal_backdrop: 0x0000007A,
+                bg_canvas: 0x2D353BFF,
+                bg_surface: 0x232A2EFF,
+                bg_surface_elevated: 0x343F44FF,
+                bg_user_bubble: 0x3A454BFF,
+                bg_pill: 0x3D484DFF,
+                bg_code: 0x2D353BFF,
+                border_hairline: 0xD3C6AA0D,
+                border_subtle: 0xD3C6AA1A,
+                border_focus: 0xA7C0804D,
+                text_primary: 0xD3C6AAFF,
+                text_secondary: 0x9DA9A0FF,
+                text_muted: 0x7A8478FF,
+                accent: 0xA7C080FF,
+                accent_soft: 0xA7C08029,
+                accent_text: 0xC2D6A3FF,
+                status_ready_bg: 0xA7C08024,
+                status_ready_text: 0xA7C080FF,
+                status_warning_bg: 0xDBBC7F24,
+                status_danger_bg: 0xE67E8024,
+                success: 0xA7C080FF,
+                warning: 0xDBBC7FFF,
+                danger: 0xE67E80FF,
+                terminal_fg: 0xD3C6AAFF,
+                send_disabled_bg: 0x4F585EFF,
+                send_disabled_fg: 0x2D353BFF,
+            },
+            (ThemePreset::Everforest, ThemeMode::Light) => Self {
+                surface_chrome: 0xEFEBD4FF,
+                surface_canvas: 0xFDF6E3FF,
+                surface_raised: 0xFFFBEFFF,
+                surface_composer: 0xFFFDF5FF,
+                surface_subtle: 0xF4F0D9FF,
+                surface_active_item: 0xE6E2CCFF,
+                surface_button_secondary: 0xF4F0D9FF,
+                surface_button_secondary_hover: 0xE6E2CCFF,
+                surface_input_subtle: 0xF4F0D9FF,
+                surface_row_hover: 0x5C6A720A,
+                modal_backdrop: 0x00000040,
+                bg_canvas: 0xFDF6E3FF,
+                bg_surface: 0xEFEBD4FF,
+                bg_surface_elevated: 0xFFFBEFFF,
+                bg_user_bubble: 0xF4F0D9FF,
+                bg_pill: 0xF4F0D9FF,
+                bg_code: 0xFDF6E3FF,
+                border_hairline: 0x5C6A7214,
+                border_subtle: 0x5C6A7220,
+                border_focus: 0x8DA1014D,
+                text_primary: 0x5C6A72FF,
+                text_secondary: 0x708089FF,
+                text_muted: 0x939F91FF,
+                accent: 0x8DA101FF,
+                accent_soft: 0x8DA10124,
+                accent_text: 0x6F8000FF,
+                status_ready_bg: 0x8DA10124,
+                status_ready_text: 0x6F8000FF,
+                status_warning_bg: 0xDFA00024,
+                status_danger_bg: 0xF8555224,
+                success: 0x6F8000FF,
+                warning: 0xB88200FF,
+                danger: 0xD84340FF,
+                terminal_fg: 0x5C6A72FF,
+                send_disabled_bg: 0xD8D3BAFF,
+                send_disabled_fg: 0xFDF6E3FF,
+            },
+            (ThemePreset::GruvboxMaterial, ThemeMode::Dark) => Self {
+                surface_chrome: 0x1D2021FF,
+                surface_canvas: 0x282828FF,
+                surface_raised: 0x32302FFF,
+                surface_composer: 0x363331FF,
+                surface_subtle: 0x3C3836FF,
+                surface_active_item: 0x504945FF,
+                surface_button_secondary: 0x3C3836FF,
+                surface_button_secondary_hover: 0x504945FF,
+                surface_input_subtle: 0x222222FF,
+                surface_row_hover: 0xD4BE980A,
+                modal_backdrop: 0x0000007A,
+                bg_canvas: 0x282828FF,
+                bg_surface: 0x1D2021FF,
+                bg_surface_elevated: 0x32302FFF,
+                bg_user_bubble: 0x3A3634FF,
+                bg_pill: 0x3C3836FF,
+                bg_code: 0x282828FF,
+                border_hairline: 0xD4BE980D,
+                border_subtle: 0xD4BE981A,
+                border_focus: 0xE78A4E4D,
+                text_primary: 0xD4BE98FF,
+                text_secondary: 0xA89984FF,
+                text_muted: 0x7C6F64FF,
+                accent: 0xE78A4EFF,
+                accent_soft: 0xE78A4E29,
+                accent_text: 0xF0A878FF,
+                status_ready_bg: 0xA9B66524,
+                status_ready_text: 0xA9B665FF,
+                status_warning_bg: 0xD8A65724,
+                status_danger_bg: 0xEA696224,
+                success: 0xA9B665FF,
+                warning: 0xD8A657FF,
+                danger: 0xEA6962FF,
+                terminal_fg: 0xD4BE98FF,
+                send_disabled_bg: 0x5A524CFF,
+                send_disabled_fg: 0x282828FF,
+            },
+            (ThemePreset::GruvboxMaterial, ThemeMode::Light) => Self {
+                surface_chrome: 0xF2E5BCFF,
+                surface_canvas: 0xFBF1C7FF,
+                surface_raised: 0xFFF9E2FF,
+                surface_composer: 0xFFFCF0FF,
+                surface_subtle: 0xEBDBB2FF,
+                surface_active_item: 0xDFCFA2FF,
+                surface_button_secondary: 0xEBDBB2FF,
+                surface_button_secondary_hover: 0xDFCFA2FF,
+                surface_input_subtle: 0xF2E5BCFF,
+                surface_row_hover: 0x6547350A,
+                modal_backdrop: 0x00000040,
+                bg_canvas: 0xFBF1C7FF,
+                bg_surface: 0xF2E5BCFF,
+                bg_surface_elevated: 0xFFF9E2FF,
+                bg_user_bubble: 0xF2E5BCFF,
+                bg_pill: 0xEBDBB2FF,
+                bg_code: 0xFBF1C7FF,
+                border_hairline: 0x65473514,
+                border_subtle: 0x65473522,
+                border_focus: 0xC35E0A4D,
+                text_primary: 0x654735FF,
+                text_secondary: 0x7C6F64FF,
+                text_muted: 0x928374FF,
+                accent: 0xC35E0AFF,
+                accent_soft: 0xC35E0A24,
+                accent_text: 0x9E4B06FF,
+                status_ready_bg: 0x6C782E24,
+                status_ready_text: 0x6C782EFF,
+                status_warning_bg: 0xB4710924,
+                status_danger_bg: 0xC14A4A24,
+                success: 0x6C782EFF,
+                warning: 0xB47109FF,
+                danger: 0xC14A4AFF,
+                terminal_fg: 0x654735FF,
+                send_disabled_bg: 0xD5C4A1FF,
+                send_disabled_fg: 0xFBF1C7FF,
+            },
+            (ThemePreset::OnePro, ThemeMode::Dark) => Self {
+                surface_chrome: 0x21252BFF,
+                surface_canvas: 0x282C34FF,
+                surface_raised: 0x2E333DFF,
+                surface_composer: 0x313742FF,
+                surface_subtle: 0x353B45FF,
+                surface_active_item: 0x3E4451FF,
+                surface_button_secondary: 0x353B45FF,
+                surface_button_secondary_hover: 0x424957FF,
+                surface_input_subtle: 0x23272EFF,
+                surface_row_hover: 0xABB2BF0A,
+                modal_backdrop: 0x0000007A,
+                bg_canvas: 0x282C34FF,
+                bg_surface: 0x21252BFF,
+                bg_surface_elevated: 0x2E333DFF,
+                bg_user_bubble: 0x323842FF,
+                bg_pill: 0x353B45FF,
+                bg_code: 0x282C34FF,
+                border_hairline: 0xABB2BF0D,
+                border_subtle: 0xABB2BF1A,
+                border_focus: 0x61AFEF4D,
+                text_primary: 0xABB2BFFF,
+                text_secondary: 0x828997FF,
+                text_muted: 0x5C6370FF,
+                accent: 0x61AFEFFF,
+                accent_soft: 0x61AFEF29,
+                accent_text: 0x8CC7F7FF,
+                status_ready_bg: 0x98C37924,
+                status_ready_text: 0x98C379FF,
+                status_warning_bg: 0xE5C07B24,
+                status_danger_bg: 0xE06C7524,
+                success: 0x98C379FF,
+                warning: 0xE5C07BFF,
+                danger: 0xE06C75FF,
+                terminal_fg: 0xABB2BFFF,
+                send_disabled_bg: 0x4B5263FF,
+                send_disabled_fg: 0x282C34FF,
+            },
+            (ThemePreset::OnePro, ThemeMode::Light) => Self {
+                surface_chrome: 0xEAEAECFF,
+                surface_canvas: 0xFAFAFAFF,
+                surface_raised: 0xFFFFFFFF,
+                surface_composer: 0xFFFFFFFF,
+                surface_subtle: 0xE8E8EAFF,
+                surface_active_item: 0xDBDBDCFF,
+                surface_button_secondary: 0xE8E8EAFF,
+                surface_button_secondary_hover: 0xDBDBDCFF,
+                surface_input_subtle: 0xEEEEF0FF,
+                surface_row_hover: 0x383A420A,
+                modal_backdrop: 0x00000040,
+                bg_canvas: 0xFAFAFAFF,
+                bg_surface: 0xEAEAECFF,
+                bg_surface_elevated: 0xFFFFFFFF,
+                bg_user_bubble: 0xF0F0F2FF,
+                bg_pill: 0xE8E8EAFF,
+                bg_code: 0xFAFAFAFF,
+                border_hairline: 0x383A4212,
+                border_subtle: 0x383A421A,
+                border_focus: 0x4078F24D,
+                text_primary: 0x383A42FF,
+                text_secondary: 0x696C77FF,
+                text_muted: 0xA0A1A7FF,
+                accent: 0x4078F2FF,
+                accent_soft: 0x4078F224,
+                accent_text: 0x295ED4FF,
+                status_ready_bg: 0x50A14F24,
+                status_ready_text: 0x3D8A3CFF,
+                status_warning_bg: 0xC1840124,
+                status_danger_bg: 0xE4564924,
+                success: 0x3D8A3CFF,
+                warning: 0xB07800FF,
+                danger: 0xD84437FF,
+                terminal_fg: 0x383A42FF,
+                send_disabled_bg: 0xCACACEFF,
+                send_disabled_fg: 0xFAFAFAFF,
             },
         }
     }

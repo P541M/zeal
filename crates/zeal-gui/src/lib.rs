@@ -18,7 +18,9 @@ pub mod theme;
 pub mod views;
 
 pub use bridge::GuiBridge;
-pub use theme::{GuiAppearance, SurfaceStyle, ThemeMode, ThemePreference, ThemeTokens, UiDensity};
+pub use theme::{
+    GuiAppearance, SurfaceStyle, ThemeMode, ThemePreference, ThemePreset, ThemeTokens, UiDensity,
+};
 pub use zeal_protocol::PROTOCOL_VERSION;
 
 use gpui::{

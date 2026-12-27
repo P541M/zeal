@@ -171,7 +171,11 @@ pub struct ZealGuiApp {
     pub(crate) editor_scroll: ScrollHandle,
     last_applied_surface: SurfaceStyle,
     last_applied_theme_mode: ThemeMode,
+    last_applied_window_opacity: u8,
     last_applied_rem_size: f32,
+    pub(crate) theme_preset_menu_open: bool,
+    pub(crate) opacity_dragging: bool,
+    pub(crate) opacity_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     left_pane_anim: SmoothValue,
     right_pane_anim: SmoothValue,
     context_gauge_anim: SmoothValue,
@@ -254,9 +258,11 @@ impl ZealGuiApp {
 
         let last_applied_surface = state.surface_style;
         let last_applied_theme_mode = state.theme_mode;
+        let last_applied_window_opacity = state.appearance.window_opacity;
         crate::backdrop::apply_window_backdrop(
             window,
             last_applied_surface,
+            last_applied_window_opacity,
             last_applied_theme_mode,
         );
         let last_applied_rem_size = state.appearance.rem_size_px();
@@ -285,7 +291,11 @@ impl ZealGuiApp {
             editor_scroll: ScrollHandle::new(),
             last_applied_surface,
             last_applied_theme_mode,
+            last_applied_window_opacity,
             last_applied_rem_size,
+            theme_preset_menu_open: false,
+            opacity_dragging: false,
+            opacity_slider_bounds: Rc::new(RefCell::new(None)),
             left_pane_anim: SmoothValue::new(left_init, PANE_SLIDE_DURATION),
             right_pane_anim: SmoothValue::new(right_init, PANE_SLIDE_DURATION),
             context_gauge_anim: SmoothValue::new(gauge_init, CONTEXT_RING_DURATION),
@@ -870,6 +880,32 @@ impl ZealGuiApp {
             });
         }
         cx.notify();
+    }
+
+    pub(crate) fn update_opacity_drag(&mut self, pointer_x: Pixels, cx: &mut Context<Self>) {
+        let Some(bounds) = *self.opacity_slider_bounds.borrow() else {
+            return;
+        };
+        let frac = slider_fraction_from_x(
+            f32::from(pointer_x),
+            f32::from(bounds.origin.x),
+            f32::from(bounds.size.width),
+            7.0,
+        );
+        let pct = (35.0 + frac * 65.0).round().clamp(35.0, 100.0) as u8;
+        if self.state.appearance.window_opacity != pct {
+            self.state.appearance.window_opacity = pct;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn finish_opacity_drag(&mut self, cx: &mut Context<Self>) {
+        if !self.opacity_dragging {
+            return;
+        }
+        self.opacity_dragging = false;
+        let pct = self.state.appearance.window_opacity.clamp(35, 100);
+        self.set_config_value("appearance", "window_opacity", &pct.to_string(), cx);
     }
 
     pub(crate) fn update_reasoning_drag(&mut self, pointer_x: Pixels, cx: &mut Context<Self>) {
@@ -2065,12 +2101,15 @@ impl Render for ZealGuiApp {
 
         if self.state.surface_style != self.last_applied_surface
             || self.state.theme_mode != self.last_applied_theme_mode
+            || self.state.appearance.window_opacity != self.last_applied_window_opacity
         {
             self.last_applied_surface = self.state.surface_style;
             self.last_applied_theme_mode = self.state.theme_mode;
+            self.last_applied_window_opacity = self.state.appearance.window_opacity;
             crate::backdrop::apply_window_backdrop(
                 window,
                 self.state.surface_style,
+                self.state.appearance.window_opacity,
                 self.state.theme_mode,
             );
         }
@@ -2228,6 +2267,14 @@ impl Render for ZealGuiApp {
                 }),
             )
             .on_mouse_move(cx.listener(|app, ev: &MouseMoveEvent, window, cx| {
+                if app.opacity_dragging {
+                    if !ev.dragging() {
+                        app.finish_opacity_drag(cx);
+                    } else {
+                        app.update_opacity_drag(ev.position.x, cx);
+                    }
+                    return;
+                }
                 if app.reasoning_dragging {
                     if !ev.dragging() {
                         app.finish_reasoning_drag(cx);
@@ -2278,6 +2325,9 @@ impl Render for ZealGuiApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|app, _ev, _w, cx| {
+                    if app.opacity_dragging {
+                        app.finish_opacity_drag(cx);
+                    }
                     if app.reasoning_dragging {
                         app.finish_reasoning_drag(cx);
                     }
@@ -2294,6 +2344,9 @@ impl Render for ZealGuiApp {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|app, _ev, _w, cx| {
+                    if app.opacity_dragging {
+                        app.finish_opacity_drag(cx);
+                    }
                     if app.reasoning_dragging {
                         app.finish_reasoning_drag(cx);
                     }
