@@ -211,6 +211,11 @@ impl TaskQueueScheduler {
         });
     }
 
+    /// Tasks that are running or wait for an approval.
+    pub(crate) async fn running_count(&self) -> usize {
+        self.state.lock().await.running.len()
+    }
+
     /// Stops the scheduler loop and cancels all active background tasks.
     pub async fn shutdown(&self) {
         self.shutdown.cancel();

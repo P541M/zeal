@@ -12,6 +12,8 @@ use thiserror::Error;
 
 pub use install::{UpdateLock, download, remove_old_programs, replace_program, verify_program};
 pub use manifest::{Artifact, Decision, Manifest, ReleaseKey, decide, verify_manifest};
+/// Versions of releases, for callers of [`check`] and [`download`].
+pub use semver::Version;
 pub use source::{BoxFuture, ByteStream, GithubReleases, ReleaseSource, check, http_source};
 
 /// Target triple of the current build. Only `x86_64-pc-windows-msvc` has release packages.

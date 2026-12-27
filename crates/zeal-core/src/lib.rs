@@ -31,6 +31,7 @@ pub mod store;
 pub mod terminal;
 pub mod transport;
 pub mod trust;
+pub mod updates;
 pub mod usage;
 
 use std::path::PathBuf;
@@ -48,7 +49,7 @@ pub use config::{
     ReviewConfig, RoutingConfig, SandboxSettings, SideChatConfig, UpdateChannel, UpdateSettings,
     ZealConfig,
 };
-pub use engine::{BackendRegistry, CommandOutcome, CoreEngine};
+pub use engine::{BackendRegistry, CommandOutcome, CoreEngine, EngineActivity};
 pub use handoff::{HandoffRecord, MAX_HANDOFF_BYTES, build_handoff_bundle};
 pub use hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
 pub use instructions::{DisabledSkills, InstructionFile, ProjectContext, SkillMeta};
@@ -68,6 +69,7 @@ pub use store::{
 };
 pub use transport::InProcessClient;
 pub use trust::{ProjectLsp, ProjectPolicy, WorkspaceTrust, workspace_key};
+pub use updates::{ReleaseCheck, UpdateCheck, UpdateOutcome};
 pub use zeal_protocol::PROTOCOL_VERSION;
 
 /// Errors returned by `zeal-core` operations.

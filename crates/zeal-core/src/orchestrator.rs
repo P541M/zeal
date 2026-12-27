@@ -174,6 +174,13 @@ impl Orchestrator {
         }
     }
 
+    /// Child subagents that are running, over all sessions.
+    pub(crate) fn running_count(&self) -> usize {
+        self.active_children
+            .lock()
+            .map_or(0, |map| map.values().map(Vec::len).sum())
+    }
+
     /// Cancels all active child subagents across every session (used during shutdown).
     pub fn cancel_all(&self) {
         let all: Vec<(String, CancellationToken)> = self

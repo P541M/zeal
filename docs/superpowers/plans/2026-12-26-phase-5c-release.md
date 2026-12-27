@@ -121,7 +121,7 @@ zeal daemon stop [--force]             // exit 0 stopped or not running; 3 busy
 
 `zeal daemon` without a subcommand and `zeal daemon --background` keep working as they do now.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
   - `daemon_ipc::shutdown_ends_the_daemon_and_tells_clients`: second client gets `DaemonStopping`, `serve` returns, a new daemon can bind the same endpoint.
   - `daemon_ipc::a_busy_daemon_refuses_without_force`: echo turn that waits; the text has the counts; with `force` it ends, and the fake child process is gone.
   - `daemon_ipc::shutdown_needs_the_control_token`; `daemon_ipc::commands_after_shutdown_are_refused`.
@@ -130,10 +130,10 @@ zeal daemon stop [--force]             // exit 0 stopped or not running; 3 busy
   - `daemon_ipc::a_newer_daemon_gives_a_clear_message`: `Hello` with version 12 or 14 → client text contains "Zeal was updated. Close this window and open it again."
   - `updates::off_makes_no_request`, `updates::stable_checks_after_60_seconds_and_then_daily` (paused time, counting `UpdateCheck`), `updates::the_last_result_survives_a_restart` (`update.json`), `updates::check_for_update_answers_the_asking_client`.
   - `update_cli::a_build_without_a_key_says_so_and_exits_1`; `update_cli::daemon_stop_without_a_daemon_exits_0`. The flow of §3.2 is tested as a function `run_update(source, key, exe, stop, …)` with a fake source and a fake `stop`: order download → verify → stop → replace; busy → exit 3 and the program unchanged; no release → exit 0 with the text of §3.1.
-- [ ] **Step 2:** Run these → do not compile.
-- [ ] **Step 3: Implement** §3.2 to §3.4. The daemon removes old programs at its start. `zeal gui`: on Windows call `FreeConsole` when `GetConsoleProcessList` returns 1, before the window opens and after the log file is set up.
-- [ ] **Step 4:** Checks. Expected: pass.
-- [ ] **Step 5:** `git commit -m "feat(cli): add zeal update and zeal daemon stop"`
+- [x] **Step 2:** Run these → do not compile.
+- [x] **Step 3: Implement** §3.2 to §3.4. The daemon removes old programs at its start. `zeal gui`: on Windows call `FreeConsole` when `GetConsoleProcessList` returns 1, before the window opens and after the log file is set up.
+- [x] **Step 4:** Checks. Expected: pass.
+- [x] **Step 5:** `git commit -m "feat(cli): add zeal update and zeal daemon stop"`
 
 ### Task 3: Installer and release workflow
 

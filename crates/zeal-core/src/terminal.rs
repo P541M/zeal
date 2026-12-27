@@ -650,6 +650,16 @@ impl TerminalManager {
         session.resize(cols, rows)
     }
 
+    /// Terminals that are open.
+    #[must_use]
+    pub fn running_count(&self) -> usize {
+        self.sessions.lock().map_or(0, |map| {
+            map.values()
+                .filter(|session| !session.closed.load(Ordering::SeqCst))
+                .count()
+        })
+    }
+
     /// Closes `session_id`'s terminal and terminates its process tree.
     pub fn close(&self, session_id: &str) {
         let removed = self
