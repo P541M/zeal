@@ -219,6 +219,24 @@ fn closing_the_pipes_ends_the_browser() {
     });
 }
 
+/// Whether `handle` is one of this process for the event `name`. The number alone says
+/// nothing: another object of this process can have the same.
+#[cfg(windows)]
+fn is_event(handle: usize, name: &str) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, CompareObjectHandles};
+    use windows_sys::Win32::System::Threading::{EVENT_ALL_ACCESS, OpenEventW};
+
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: the name ends in zero.
+    let event = unsafe { OpenEventW(EVENT_ALL_ACCESS, 0, name.as_ptr()) };
+    assert!(!event.is_null(), "the event does not exist");
+    // SAFETY: `event` is open, and an invalid `handle` only makes the call fail.
+    let same = unsafe { CompareObjectHandles(handle as *mut std::ffi::c_void, event) } != 0;
+    // SAFETY: closes the handle that was opened above.
+    unsafe { CloseHandle(event) };
+    same
+}
+
 #[cfg(windows)]
 fn only_the_two_pipes_are_inherited() {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -232,14 +250,17 @@ fn only_the_two_pipes_are_inherited() {
             lpSecurityDescriptor: std::ptr::null_mut(),
             bInheritHandle: 1,
         };
-        // SAFETY: Creating an anonymous manual-reset event with valid security attributes.
-        let event_handle = unsafe { CreateEventW(&sa, 1, 0, std::ptr::null()) };
+        let name = format!("zeal-test-{}", std::process::id());
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: Creating a manual-reset event with valid security attributes and name.
+        let event_handle = unsafe { CreateEventW(&sa, 1, 0, wide.as_ptr()) };
         assert!(!event_handle.is_null(), "CreateEventW failed");
 
         let handle_num = event_handle as usize;
+        assert!(is_event(handle_num, &name));
         fs::write(
             dir.path().join("fake_config.json"),
-            json!({ "check_handle": handle_num }).to_string(),
+            json!({ "check_handle": handle_num, "event": name }).to_string(),
         )
         .expect("write fake_config.json");
 
@@ -358,10 +379,11 @@ fn run_fake_browser(args: &[OsString]) -> i32 {
         s.strip_prefix("--user-data-dir=").map(PathBuf::from)
     });
 
-    let check_handle: Option<usize> = profile_dir.as_ref().and_then(|dir| {
+    let check_handle: Option<(usize, String)> = profile_dir.as_ref().and_then(|dir| {
         let text = fs::read_to_string(dir.join("fake_config.json")).ok()?;
         let v: Value = serde_json::from_str(&text).ok()?;
-        v.get("check_handle")?.as_u64().map(|n| n as usize)
+        let handle = v.get("check_handle")?.as_u64()?;
+        Some((handle as usize, v.get("event")?.as_str()?.to_string()))
     });
 
     #[cfg(windows)]
@@ -394,17 +416,14 @@ fn run_fake_browser(args: &[OsString]) -> i32 {
         unsafe { (fs::File::from_raw_fd(3), fs::File::from_raw_fd(4)) }
     };
 
-    let handle_inherited = check_handle.map(|h| {
+    let handle_inherited = check_handle.map(|(handle, event)| {
         #[cfg(windows)]
         {
-            use windows_sys::Win32::Foundation::GetHandleInformation;
-            let mut flags: u32 = 0;
-            // SAFETY: Querying handle info on a candidate handle value; returns 0 if invalid.
-            unsafe { GetHandleInformation(h as *mut std::ffi::c_void, &mut flags) != 0 }
+            is_event(handle, &event)
         }
         #[cfg(not(windows))]
         {
-            let _ = h;
+            let _ = (handle, event);
             false
         }
     });
