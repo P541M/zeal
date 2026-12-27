@@ -8,10 +8,11 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeal_core::{CoreEngine, EventStore, ZealConfig, ZealPaths};
-use zeal_daemon::{DaemonClient, DaemonError, DaemonServer, ipc};
+use zeal_daemon::{DaemonClient, DaemonError, DaemonServer, StopOutcome, ipc};
 use zeal_protocol::{
-    AutonomyMode, ClientCommand, ClientKind, EventEnvelope, Hello, HelloResponse, PROTOCOL_VERSION,
-    SecretText, ServerEvent, WorkspaceRef, WorkspaceTrustState, read_frame, write_frame,
+    AutonomyMode, BackendKind, ClientCommand, ClientKind, EventEnvelope, Hello, HelloResponse,
+    PROTOCOL_VERSION, SecretText, ServerEvent, WorkspaceRef, WorkspaceTrustState, read_frame,
+    write_frame,
 };
 
 fn test_paths(dir: &TempDir) -> ZealPaths {
@@ -1245,4 +1246,447 @@ async fn settings_reach_every_client_of_the_user_and_no_child_process() {
         .await
         .expect("server join")
         .expect("server exit");
+}
+
+const HANG_GUARD: Duration = Duration::from_secs(30);
+const STOPPING: &str = "Zeal is stopping.";
+
+struct RunningDaemon {
+    _dir: TempDir,
+    paths: ZealPaths,
+    engine: Arc<CoreEngine>,
+    server: tokio::task::JoinHandle<Result<(), DaemonError>>,
+    shutdown: CancellationToken,
+}
+
+fn start_daemon(config: ZealConfig) -> RunningDaemon {
+    let dir = TempDir::new().expect("tempdir");
+    let paths = test_paths(&dir);
+    paths.ensure_dirs().expect("ensure dirs");
+    let store = EventStore::open(&paths.db_file).expect("open event store");
+    let engine = Arc::new(CoreEngine::new(store, config));
+    let server = DaemonServer::bind(paths.clone(), Arc::clone(&engine)).expect("bind server");
+    let shutdown = CancellationToken::new();
+    let server = tokio::spawn(server.serve(shutdown.clone()));
+    RunningDaemon {
+        _dir: dir,
+        paths,
+        engine,
+        server,
+        shutdown,
+    }
+}
+
+async fn ended(server: tokio::task::JoinHandle<Result<(), DaemonError>>) {
+    timeout(HANG_GUARD, server)
+        .await
+        .expect("server end")
+        .expect("server join")
+        .expect("server result");
+}
+
+async fn connect(paths: &ZealPaths) -> DaemonClient {
+    timeout(HANG_GUARD, DaemonClient::connect(paths, ClientKind::Test))
+        .await
+        .expect("connect in time")
+        .expect("connect")
+}
+
+/// Reads events until `wanted` matches one.
+async fn wait_for(client: &mut DaemonClient, wanted: impl Fn(&ServerEvent) -> bool) -> ServerEvent {
+    timeout(HANG_GUARD, async {
+        loop {
+            let envelope = client.recv_event().await.expect("event").expect("open");
+            if wanted(&envelope.event) {
+                return envelope.event;
+            }
+        }
+    })
+    .await
+    .expect("event in time")
+}
+
+async fn create_and_subscribe(client: &mut DaemonClient, workspace: &std::path::Path) -> String {
+    create_session(client, workspace, None).await
+}
+
+async fn create_session(
+    client: &mut DaemonClient,
+    workspace: &std::path::Path,
+    acp_agent: Option<&str>,
+) -> String {
+    client
+        .send_command(ClientCommand::CreateSession {
+            workspace_root: workspace.to_string_lossy().into_owned(),
+            title: None,
+            backend: acp_agent.map(|_| BackendKind::Acp),
+            model: None,
+            autonomy_mode: None,
+            acp_agent: acp_agent.map(String::from),
+            reasoning_effort: None,
+        })
+        .await
+        .expect("create");
+    let ServerEvent::SessionCreated { session_id, .. } =
+        wait_for(client, |e| matches!(e, ServerEvent::SessionCreated { .. })).await
+    else {
+        unreachable!()
+    };
+    client
+        .send_command(ClientCommand::SubscribeSession {
+            session_id: session_id.clone(),
+            last_seen_seq: 0,
+        })
+        .await
+        .expect("subscribe");
+    wait_for(client, |e| matches!(e, ServerEvent::ReplayComplete { .. })).await;
+    session_id
+}
+
+/// Not a test of its own: an agent process that never answers. It tells the test that it
+/// runs, and its connection closes when it is gone.
+#[test]
+fn waiting_child() {
+    let Some(address) =
+        std::env::args().find_map(|a| a.strip_prefix("waiting-child=").map(String::from))
+    else {
+        return;
+    };
+    let mut stream = std::net::TcpStream::connect(address).expect("connect to the test");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(300)))
+        .expect("read timeout");
+    let mut byte = [0u8; 1];
+    let _ = std::io::Read::read(&mut stream, &mut byte);
+}
+
+/// A daemon with a turn that never ends, because its agent does not answer.
+async fn start_busy_daemon() -> (RunningDaemon, DaemonClient, tokio::net::TcpStream) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listen");
+    let address = listener.local_addr().expect("address");
+    let exe = std::env::current_exe().expect("test executable");
+    let mut config = ZealConfig::default();
+    config.acp.agents.insert(
+        "waiter".to_string(),
+        zeal_core::config::AcpAgentEntry {
+            command: exe.to_string_lossy().into_owned(),
+            args: [
+                "--exact",
+                "waiting_child",
+                "--nocapture",
+                &format!("waiting-child={address}"),
+            ]
+            .map(String::from)
+            .to_vec(),
+            env: Default::default(),
+        },
+    );
+    let daemon = start_daemon(config);
+    let mut client = connect(&daemon.paths).await;
+    let session_id = create_session(&mut client, &daemon.paths.state_dir, Some("waiter")).await;
+    client
+        .send_command(ClientCommand::SendMessage {
+            session_id,
+            content: "wait".to_string(),
+        })
+        .await
+        .expect("send");
+    let (child, _) = timeout(HANG_GUARD, listener.accept())
+        .await
+        .expect("child in time")
+        .expect("child connects");
+    (daemon, client, child)
+}
+
+async fn gone(mut child: tokio::net::TcpStream) {
+    let mut byte = [0u8; 1];
+    let read = timeout(
+        HANG_GUARD,
+        tokio::io::AsyncReadExt::read(&mut child, &mut byte),
+    )
+    .await
+    .expect("the child process is still running");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_ends_the_daemon_and_tells_clients() {
+    let daemon = start_daemon(ZealConfig::default());
+    let mut other = connect(&daemon.paths).await;
+    // The daemon has taken the connection over once it has answered.
+    other
+        .send_command(ClientCommand::ListSessions)
+        .await
+        .expect("list");
+    wait_for(&mut other, |e| matches!(e, ServerEvent::SessionList { .. })).await;
+
+    let outcome = DaemonClient::stop_daemon(&daemon.paths, false, HANG_GUARD)
+        .await
+        .expect("stop");
+    assert_eq!(outcome, StopOutcome::Stopped);
+    wait_for(&mut other, |e| {
+        matches!(e, ServerEvent::DaemonStopping { .. })
+    })
+    .await;
+    ended(daemon.server).await;
+
+    // The endpoint is free again, although the old client is still around.
+    let next = DaemonServer::bind(daemon.paths.clone(), new_test_engine(&daemon.paths))
+        .expect("bind the same endpoint");
+    drop(next);
+    assert_eq!(
+        DaemonClient::stop_daemon(&daemon.paths, false, HANG_GUARD)
+            .await
+            .expect("nothing to stop"),
+        StopOutcome::NotRunning
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_daemon_refuses_without_force() {
+    let (daemon, mut client, child) = start_busy_daemon().await;
+
+    let outcome = DaemonClient::stop_daemon(&daemon.paths, false, HANG_GUARD)
+        .await
+        .expect("refusal");
+    let StopOutcome::Busy(text) = outcome else {
+        panic!("expected Busy, got {outcome:?}");
+    };
+    assert!(
+        text.contains("1 running turn, 0 running tasks and 0 open terminals"),
+        "{text}"
+    );
+    // Still working.
+    client
+        .send_command(ClientCommand::ListSessions)
+        .await
+        .expect("list");
+    wait_for(&mut client, |e| {
+        matches!(e, ServerEvent::SessionList { .. })
+    })
+    .await;
+
+    let outcome = DaemonClient::stop_daemon(&daemon.paths, true, HANG_GUARD)
+        .await
+        .expect("forced stop");
+    assert_eq!(outcome, StopOutcome::Stopped);
+    gone(child).await;
+    ended(daemon.server).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_does_not_read_cannot_keep_the_daemon_alive() {
+    let daemon = start_daemon(ZealConfig::default());
+    let mut stuck = connect(&daemon.paths).await;
+    let session_id = create_and_subscribe(&mut stuck, &daemon.paths.state_dir).await;
+    // Far more output than the pipe and the client's queue hold, and nobody reads it.
+    for _ in 0..40 {
+        stuck
+            .send_command(ClientCommand::SendMessage {
+                session_id: session_id.clone(),
+                content: "x".repeat(64 * 1024),
+            })
+            .await
+            .expect("send");
+    }
+
+    let outcome = DaemonClient::stop_daemon(&daemon.paths, true, HANG_GUARD)
+        .await
+        .expect("stop");
+    assert_eq!(outcome, StopOutcome::Stopped);
+    ended(daemon.server).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_needs_the_control_token() {
+    let daemon = start_daemon(ZealConfig::default());
+
+    // Without the token there is no connection, and so no command.
+    let mut stream = ipc::connect_raw(&daemon.paths.ipc_endpoint)
+        .await
+        .expect("raw connect");
+    write_frame(
+        &mut stream,
+        &Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: ClientKind::Test,
+            control_token: "0".repeat(64),
+        },
+    )
+    .await
+    .expect("hello");
+    let response: Option<HelloResponse> = timeout(HANG_GUARD, read_frame(&mut stream))
+        .await
+        .expect("in time")
+        .expect("read");
+    assert!(matches!(response, Some(HelloResponse::Rejected { .. })));
+
+    // A child of a process that the daemon started has the token and is still refused.
+    daemon.shutdown.cancel();
+    ended(daemon.server).await;
+
+    let dir = TempDir::new().expect("tempdir");
+    let paths = test_paths(&dir);
+    let engine = new_test_engine(&paths);
+    let server = DaemonServer::bind(paths.clone(), engine).expect("bind");
+    server.child_registry().register_child(std::process::id());
+    let shutdown = CancellationToken::new();
+    let server = tokio::spawn(server.serve(shutdown.clone()));
+    for force in [false, true] {
+        let error = DaemonClient::stop_daemon(&paths, force, HANG_GUARD)
+            .await
+            .expect_err("refused");
+        assert!(matches!(error, DaemonError::Rejected(_)), "{error}");
+    }
+    connect(&paths).await;
+    shutdown.cancel();
+    ended(server).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commands_after_shutdown_are_refused() {
+    let daemon = start_daemon(ZealConfig::default());
+    let mut other = connect(&daemon.paths).await;
+    other
+        .send_command(ClientCommand::ListSessions)
+        .await
+        .expect("list");
+    wait_for(&mut other, |e| matches!(e, ServerEvent::SessionList { .. })).await;
+    let asking = connect(&daemon.paths).await;
+    asking
+        .send_command(ClientCommand::ShutdownDaemon { force: false })
+        .await
+        .expect("shutdown");
+
+    wait_for(&mut other, |e| {
+        matches!(e, ServerEvent::DaemonStopping { .. })
+    })
+    .await;
+    other
+        .send_command(ClientCommand::ListSessions)
+        .await
+        .expect("list");
+    let refused = wait_for(&mut other, |e| {
+        matches!(
+            e,
+            ServerEvent::CommandRejected { .. } | ServerEvent::SessionList { .. }
+        )
+    })
+    .await;
+    assert_eq!(
+        refused,
+        ServerEvent::CommandRejected {
+            reason: STOPPING.to_string()
+        }
+    );
+    ended(daemon.server).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_c_path_shuts_the_engine_down() {
+    let daemon = start_daemon(ZealConfig::default());
+    let mut client = connect(&daemon.paths).await;
+    let session_id = create_and_subscribe(&mut client, &daemon.paths.state_dir).await;
+    client
+        .send_command(ClientCommand::StartTerminal {
+            session_id,
+            cols: 80,
+            rows: 24,
+        })
+        .await
+        .expect("start terminal");
+    wait_for(&mut client, |e| {
+        matches!(e, ServerEvent::TerminalStarted { .. })
+    })
+    .await;
+    assert_eq!(daemon.engine.activity().await.terminals, 1);
+
+    // What `run_daemon` does on Ctrl+C.
+    daemon.shutdown.cancel();
+    wait_for(&mut client, |e| {
+        matches!(e, ServerEvent::DaemonStopping { .. })
+    })
+    .await;
+    ended(daemon.server).await;
+    assert_eq!(daemon.engine.activity().await.terminals, 0);
+}
+
+#[tokio::test]
+async fn in_process_shutdown_is_rejected() {
+    let dir = TempDir::new().expect("tempdir");
+    let engine = new_test_engine(&test_paths(&dir));
+    let outcome = engine
+        .handle_command(ClientCommand::ShutdownDaemon { force: true }, true)
+        .await
+        .expect("handled");
+    assert!(
+        matches!(&outcome, zeal_core::CommandOutcome::Rejected { reason }
+            if reason == "There is no daemon to stop."),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_newer_daemon_gives_a_clear_message() {
+    const UPDATED: &str = "Zeal was updated. Close this window and open it again.";
+
+    // A window of another version meets this daemon.
+    let daemon = start_daemon(ZealConfig::default());
+    let token = std::fs::read_to_string(&daemon.paths.control_token_file).expect("token");
+    for protocol_version in [PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
+        let mut stream = ipc::connect_raw(&daemon.paths.ipc_endpoint)
+            .await
+            .expect("raw connect");
+        write_frame(
+            &mut stream,
+            &Hello {
+                protocol_version,
+                client_kind: ClientKind::Test,
+                control_token: token.clone(),
+            },
+        )
+        .await
+        .expect("hello");
+        let response: Option<HelloResponse> = timeout(HANG_GUARD, read_frame(&mut stream))
+            .await
+            .expect("in time")
+            .expect("read");
+        let Some(HelloResponse::Rejected { reason }) = response else {
+            panic!("expected a rejection, got {response:?}");
+        };
+        assert!(reason.contains(UPDATED), "{reason}");
+    }
+    daemon.shutdown.cancel();
+    ended(daemon.server).await;
+
+    // This window meets a daemon of another version, which words it its own way.
+    let dir = TempDir::new().expect("tempdir");
+    let paths = test_paths(&dir);
+    paths.ensure_dirs().expect("ensure dirs");
+    std::fs::write(&paths.control_token_file, "token").expect("token");
+    let mut listener = ipc::IpcListener::bind(&paths.ipc_endpoint).expect("bind");
+    let theirs = PROTOCOL_VERSION + 1;
+    let fake = tokio::spawn(async move {
+        let mut stream = listener.accept().await.expect("accept");
+        let _: Option<Hello> = read_frame(&mut stream).await.expect("hello");
+        write_frame(
+            &mut stream,
+            &HelloResponse::Rejected {
+                reason: format!(
+                    "unsupported protocol version {PROTOCOL_VERSION} (expected {theirs})"
+                ),
+            },
+        )
+        .await
+        .expect("reject");
+    });
+    let error = timeout(HANG_GUARD, DaemonClient::connect(&paths, ClientKind::Gui))
+        .await
+        .expect("in time")
+        .err()
+        .expect("rejected");
+    assert_eq!(error.to_string(), UPDATED);
+    fake.await.expect("fake daemon");
 }

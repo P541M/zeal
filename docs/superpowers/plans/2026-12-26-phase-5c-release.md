@@ -121,7 +121,7 @@ zeal daemon stop [--force]             // exit 0 stopped or not running; 3 busy
 
 `zeal daemon` without a subcommand and `zeal daemon --background` keep working as they do now.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
   - `daemon_ipc::shutdown_ends_the_daemon_and_tells_clients`: second client gets `DaemonStopping`, `serve` returns, a new daemon can bind the same endpoint.
   - `daemon_ipc::a_busy_daemon_refuses_without_force`: echo turn that waits; the text has the counts; with `force` it ends, and the fake child process is gone.
   - `daemon_ipc::shutdown_needs_the_control_token`; `daemon_ipc::commands_after_shutdown_are_refused`.
@@ -130,10 +130,10 @@ zeal daemon stop [--force]             // exit 0 stopped or not running; 3 busy
   - `daemon_ipc::a_newer_daemon_gives_a_clear_message`: `Hello` with version 12 or 14 → client text contains "Zeal was updated. Close this window and open it again."
   - `updates::off_makes_no_request`, `updates::stable_checks_after_60_seconds_and_then_daily` (paused time, counting `UpdateCheck`), `updates::the_last_result_survives_a_restart` (`update.json`), `updates::check_for_update_answers_the_asking_client`.
   - `update_cli::a_build_without_a_key_says_so_and_exits_1`; `update_cli::daemon_stop_without_a_daemon_exits_0`. The flow of §3.2 is tested as a function `run_update(source, key, exe, stop, …)` with a fake source and a fake `stop`: order download → verify → stop → replace; busy → exit 3 and the program unchanged; no release → exit 0 with the text of §3.1.
-- [ ] **Step 2:** Run these → do not compile.
-- [ ] **Step 3: Implement** §3.2 to §3.4. The daemon removes old programs at its start. `zeal gui`: on Windows call `FreeConsole` when `GetConsoleProcessList` returns 1, before the window opens and after the log file is set up.
-- [ ] **Step 4:** Checks. Expected: pass.
-- [ ] **Step 5:** `git commit -m "feat(cli): add zeal update and zeal daemon stop"`
+- [x] **Step 2:** Run these → do not compile.
+- [x] **Step 3: Implement** §3.2 to §3.4. The daemon removes old programs at its start. `zeal gui`: on Windows call `FreeConsole` when `GetConsoleProcessList` returns 1, before the window opens and after the log file is set up.
+- [x] **Step 4:** Checks. Expected: pass.
+- [x] **Step 5:** `git commit -m "feat(cli): add zeal update and zeal daemon stop"`
 
 ### Task 3: Installer and release workflow
 
@@ -141,17 +141,17 @@ zeal daemon stop [--force]             // exit 0 stopped or not running; 3 busy
 
 **Interfaces — Produces:** `packaging/windows/build.ps1 -Version <x.y.z> [-SkipInstaller]` → `target/release-files/` with the names of §3.1; exit 1 if the version differs from `cargo metadata`; the same script runs locally and in the workflow.
 
-- [ ] **Step 1: Write the failing tests** (`release_workflow.rs` reads files as text; no YAML crate)
+- [x] **Step 1: Write the failing tests** (`release_workflow.rs` reads files as text; no YAML crate)
   - `the_workflow_runs_only_on_tags_and_by_hand`: the `on:` block equals exactly `push: tags: ['v*']` and `workflow_dispatch`; no `pull_request`, `schedule`, `branches`.
   - `the_build_job_has_no_secrets`: text between `build:` and `sign:` has no `secrets.`; the top-level permission is `contents: read`.
   - `a_release_is_only_a_draft`: every `gh release create` has `--draft` and `--verify-tag`; no `gh release edit`, no `--draft=false`; `sign` has `environment: release` and a condition on `refs/tags/v`.
   - `actions_are_pinned`: each `uses:` ends in `@` + 40 hex characters, followed by a comment with the version.
   - `the_installer_needs_no_administrator`: `PrivilegesRequired=lowest`, fixed `AppId`, `{localappdata}\Programs\Zeal`, and `daemon stop`.
-- [ ] **Step 2:** `cargo test -p zeal-update --test release_workflow` → fails, files missing.
-- [ ] **Step 3: Implement** §3.5 and §3.6. Look up commit hashes with `gh api repos/<owner>/<action>/commits/<tag> --jq .sha` (read only). Inno Setup: use `iscc` if present, else `choco install innosetup --version <fixed 6.x> -y`. Values from the tag reach scripts through `env:`, never by insertion into a command. Order in `sign`: Authenticode (if the secret exists) → installer → `SHA256SUMS` → manifest → signature → `release_tool verify` with the public key → draft. Without key or variable: `::notice::`, no draft.
-- [ ] **Step 4:** Run `pwsh -File packaging/windows/build.ps1 -Version 0.1.0 -SkipInstaller` (or `powershell`). Expected: one `.exe` and `SHA256SUMS` below `target/release-files`; `<exe> --version` prints 0.1.0. A release build takes long: run it once. If `iscc` is missing locally, say so in the report; the installer then stays untested until the first run of the workflow.
-- [ ] **Step 5:** `docs/RELEASING.md`: "Owner setup" from spec §4 word for word, steps of a release, lost key, how to test the draft. README: SmartScreen note, "Linux and macOS: build from source".
-- [ ] **Step 6:** Checks, then `git commit -m "build: add windows installer and draft release workflow"`
+- [x] **Step 2:** `cargo test -p zeal-update --test release_workflow` → fails, files missing.
+- [x] **Step 3: Implement** §3.5 and §3.6. Look up commit hashes with `gh api repos/<owner>/<action>/commits/<tag> --jq .sha` (read only). Inno Setup: use `iscc` if present, else `choco install innosetup --version <fixed 6.x> -y`. Values from the tag reach scripts through `env:`, never by insertion into a command. Order in `sign`: Authenticode (if the secret exists) → installer → `SHA256SUMS` → manifest → signature → `release_tool verify` with the public key → draft. Without key or variable: `::notice::`, no draft.
+- [x] **Step 4:** Run `pwsh -File packaging/windows/build.ps1 -Version 0.1.0 -SkipInstaller` (or `powershell`). Expected: one `.exe` and `SHA256SUMS` below `target/release-files`; `<exe> --version` prints 0.1.0. A release build takes long: run it once. If `iscc` is missing locally, say so in the report; the installer then stays untested until the first run of the workflow.
+- [x] **Step 5:** `docs/RELEASING.md`: "Owner setup" from spec §4 word for word, steps of a release, lost key, how to test the draft. README: SmartScreen note, "Linux and macOS: build from source".
+- [x] **Step 6:** Checks, then `git commit -m "build: add windows installer and draft release workflow"`
 
 ### Task 4: Performance
 

@@ -15,9 +15,47 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI, headless 
 - **Built-in Code Intelligence:** `tree-sitter` repo maps, live LSP diagnostics injected on edit, and in-process `ripgrep` search—shared with external agents via an Internal MCP Bridge.
 - **Windows-First, Cross-Platform Rust:** Built and tested on Windows first (named pipes, ConPTY, Job Objects), with macOS and Linux support. Zero Electron/Node runtime.
 
+## Install, Update, Uninstall
+
+Packages are made for Windows on x86_64. **Linux and macOS: build from source**
+(`cargo build --release -p zeal-cli`).
+
+**Install.** Download `zeal-<version>-setup.exe` from the
+[releases page](https://github.com/P541M/zeal/releases) and run it. It installs for your
+user only, without administrator rights, into `%LOCALAPPDATA%\Programs\Zeal`, adds a
+Start menu entry, and can add `zeal` to your `PATH`. Windows SmartScreen may warn that the
+publisher is unknown, because releases are not always code signed: check the file against
+`SHA256SUMS`, then choose *More info* and *Run anyway*. Until a first release is published,
+build from source.
+
+**Update.**
+
+```bash
+zeal update --check   # is there a newer version?
+zeal update           # install it
+```
+
+Zeal installs a newer release only if its signature and hash are right, and keeps the old
+program if replacing it fails. If turns, tasks or terminals are running, it changes nothing
+and says so; `zeal update --force` interrupts them. Open windows keep the old version until
+you close them. No request is made unless you ask. To be told about new versions, set the
+following in `config.toml`; Zeal then asks once a day and never installs by itself.
+
+```toml
+[updates]
+channel = "stable"   # default: "off"
+```
+
+`zeal daemon stop` ends the background daemon (`--force` interrupts running work).
+
+**Uninstall.** Use *Installed apps* in the Windows settings. Your settings, sessions and
+keys stay: `.config\zeal` and `.local\state\zeal` in your user folder, and the Windows
+Credential Manager. Delete them yourself if you want them gone.
+
 ## Documentation
 
 - [Architecture & Feature Specification](docs/ARCHITECTURE_SPEC.md) — Full design, security model, protocol, and data schema.
+- [Releasing](docs/RELEASING.md) — How releases are built, signed, tested and published.
 - [Engineering Guidelines](AGENTS.md) — Crate boundaries, coding conventions, Windows-first rules, and testing standards.
 - [Phase 0 Implementation Plan](docs/superpowers/plans/2026-12-23-phase-0-workspace-and-daemon-ipc.md) — Completed task-by-task plan for Phase 0.
 - [Phase 1A Design](docs/superpowers/specs/2026-12-23-phase-1a-design.md) & [Phase 1A Implementation Plan](docs/superpowers/plans/2026-12-23-phase-1a-tui-broker-claude.md) — Completed design and task-by-task plan for Phase 1A.

@@ -1,16 +1,19 @@
 //! Authenticated local IPC daemon server.
 
-use crate::DaemonError;
 use crate::auth::{ChildPidRegistry, ControlToken};
 use crate::ipc::{IpcListener, IpcStream};
+use crate::{BUSY_PREFIX, DaemonError, UPDATED_MESSAGE};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncWriteExt, WriteHalf};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{RwLock, broadcast, mpsc};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use zeal_core::terminal::TerminalFollower;
-use zeal_core::{CommandOutcome, CoreEngine, ZealPaths, write_owner_only_file};
+use zeal_core::{CommandOutcome, CoreEngine, EngineActivity, ZealPaths, write_owner_only_file};
 use zeal_protocol::{
     ClientCommand, EventEnvelope, Hello, HelloResponse, PROTOCOL_VERSION, ServerEvent, read_frame,
     write_frame,
@@ -18,6 +21,77 @@ use zeal_protocol::{
 
 /// Capacity of the per-connection decoded command channel.
 const CONNECTION_CMD_CAPACITY: usize = 256;
+
+/// Longest time the engine gets to end its work when the daemon stops.
+const ENGINE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long clients get to close their connection after the engine ended.
+const CLOSE_GRACE: Duration = Duration::from_secs(2);
+/// Longest wait for a client to take the stop notice.
+const NOTICE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Longest wait for running commands before the daemon counts them as work.
+const COMMAND_WAIT: Duration = Duration::from_secs(5);
+/// Answer to every command once the daemon stops.
+const STOPPING: &str = "Zeal is stopping.";
+
+/// The state of stopping, shared by the accept loop and every connection.
+#[derive(Default)]
+struct Stopping {
+    /// A client asked the daemon to stop.
+    requested: CancellationToken,
+    /// Every client is told, and commands are refused.
+    announced: CancellationToken,
+    /// The engine ended and the endpoint is released.
+    finished: CancellationToken,
+    /// Read while a command runs, so that the check for running work sees what it starts.
+    commands: RwLock<()>,
+}
+
+impl Stopping {
+    fn refuses_commands(&self) -> bool {
+        self.requested.is_cancelled() || self.announced.is_cancelled()
+    }
+
+    /// Accepts a request to stop, or says why work keeps the daemon running.
+    async fn request(&self, engine: &CoreEngine, force: bool) -> Result<(), String> {
+        // Held until the request is accepted, so that no command starts work in between.
+        let _no_commands = if force {
+            None
+        } else {
+            let Ok(guard) = timeout(COMMAND_WAIT, self.commands.write()).await else {
+                return Err(format!("{BUSY_PREFIX} a command is still running."));
+            };
+            let activity = engine.activity().await;
+            if activity != EngineActivity::default() {
+                return Err(busy_text(activity));
+            }
+            Some(guard)
+        };
+        self.requested.cancel();
+        Ok(())
+    }
+}
+
+fn busy_text(activity: EngineActivity) -> String {
+    let count = |n: usize, what: &str| {
+        let plural = if n == 1 { "" } else { "s" };
+        format!("{n} {what}{plural}")
+    };
+    format!(
+        "{BUSY_PREFIX} {}, {} and {}.",
+        count(activity.turns, "running turn"),
+        count(activity.tasks, "running task"),
+        count(activity.terminals, "open terminal")
+    )
+}
+
+/// Aborts the task when the connection ends in any way.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// Local IPC server that authenticates clients via [`ControlToken`], checks
 /// peer-PID ancestry against [`ChildPidRegistry`], and bridges [`CoreEngine`].
@@ -77,17 +151,31 @@ impl DaemonServer {
         &self.paths
     }
 
-    /// Runs the IPC accept loop until `shutdown` is cancelled.
-    pub async fn serve(mut self, shutdown: CancellationToken) -> Result<(), DaemonError> {
-        debug!(endpoint = %self.paths.ipc_endpoint, "zeal-daemon IPC server listening");
+    /// Runs the daemon until `shutdown` is cancelled or a client asks it to stop. Then
+    /// tells every client, ends the engine's work and releases the endpoint.
+    pub async fn serve(self, shutdown: CancellationToken) -> Result<(), DaemonError> {
+        let Self {
+            paths,
+            engine,
+            mut listener,
+            control_token,
+            child_registry,
+        } = self;
+        debug!(endpoint = %paths.ipc_endpoint, "zeal-daemon IPC server listening");
+
+        let stopping = Arc::new(Stopping::default());
+        let mut connections = JoinSet::new();
+        let update_checks = AbortOnDrop(tokio::spawn({
+            let engine = Arc::clone(&engine);
+            async move { engine.run_update_checks().await }
+        }));
 
         loop {
             tokio::select! {
-                () = shutdown.cancelled() => {
-                    debug!("zeal-daemon shutting down");
-                    break;
-                }
-                accept_res = self.listener.accept() => {
+                () = shutdown.cancelled() => break,
+                () = stopping.requested.cancelled() => break,
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                accept_res = listener.accept() => {
                     match accept_res {
                         Ok(stream) => {
                             let peer_pid = match stream.peer_pid() {
@@ -98,22 +186,14 @@ impl DaemonServer {
                                 }
                             };
 
-                            let engine = Arc::clone(&self.engine);
-                            let token = self.control_token.clone();
-                            let registry = Arc::clone(&self.child_registry);
-                            let conn_shutdown = shutdown.child_token();
-
-                            tokio::spawn(async move {
-                                handle_connection(
-                                    stream,
-                                    peer_pid,
-                                    engine,
-                                    token,
-                                    registry,
-                                    conn_shutdown,
-                                )
-                                .await;
-                            });
+                            connections.spawn(handle_connection(
+                                stream,
+                                peer_pid,
+                                Arc::clone(&engine),
+                                control_token.clone(),
+                                Arc::clone(&child_registry),
+                                Arc::clone(&stopping),
+                            ));
                         }
                         Err(err) => {
                             warn!(error = %err, "IPC accept error");
@@ -123,7 +203,25 @@ impl DaemonServer {
             }
         }
 
-        self.engine.shutdown().await;
+        debug!("zeal-daemon shutting down");
+        drop(update_checks);
+        stopping.announced.cancel();
+        if timeout(ENGINE_SHUTDOWN_TIMEOUT, engine.shutdown())
+            .await
+            .is_err()
+        {
+            warn!("the engine did not end in time");
+        }
+        drop(listener);
+        stopping.finished.cancel();
+        let drained = timeout(CLOSE_GRACE + NOTICE_TIMEOUT, async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await;
+        if drained.is_err() {
+            // A client that does not read must not keep the daemon alive.
+            connections.shutdown().await;
+        }
         Ok(())
     }
 }
@@ -147,13 +245,13 @@ async fn handle_connection(
     engine: Arc<CoreEngine>,
     control_token: ControlToken,
     child_registry: Arc<ChildPidRegistry>,
-    shutdown: CancellationToken,
+    stopping: Arc<Stopping>,
 ) {
     let (mut reader, mut writer) = tokio::io::split(stream);
 
     // 1. Authenticate via Hello handshake before accepting any ClientCommand.
     let hello: Hello = tokio::select! {
-        () = shutdown.cancelled() => return,
+        () = stopping.announced.cancelled() => return,
         res = read_frame(&mut reader) => match res {
             Ok(Some(hello)) => hello,
             Ok(None) => return,
@@ -165,8 +263,9 @@ async fn handle_connection(
     };
 
     if hello.protocol_version != PROTOCOL_VERSION {
+        // Clients of other versions show this text as it is.
         let reason = format!(
-            "unsupported protocol version {} (expected {PROTOCOL_VERSION})",
+            "{UPDATED_MESSAGE} (unsupported protocol version {} (expected {PROTOCOL_VERSION}))",
             hello.protocol_version
         );
         let _ = write_frame(&mut writer, &HelloResponse::Rejected { reason }).await;
@@ -216,23 +315,51 @@ async fn handle_connection(
     // Dedicated cancel-safe reader task so `tokio::select!` never drops
     // `read_frame` mid-frame.
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<ClientCommand>(CONNECTION_CMD_CAPACITY);
-    let reader_task = tokio::spawn(async move {
+    let mut reader_task = AbortOnDrop(tokio::spawn(async move {
         while let Ok(Some(cmd)) = read_frame::<_, ClientCommand>(&mut reader).await {
             if cmd_tx.send(cmd).await.is_err() {
                 break;
             }
         }
-    });
+    }));
 
     // Active session subscriptions mapped to their highest delivered sequence number.
     let mut subscriptions: HashMap<String, u64> = HashMap::new();
     // Highest sequence number already delivered to this client per session.
     let mut delivered_seq: HashMap<String, u64> = HashMap::new();
     let mut terminals = TerminalFollower::default();
+    let mut told_to_stop = false;
+    let mut asked_to_stop = false;
+    let mut close_at: Option<Instant> = None;
 
     loop {
         tokio::select! {
-            () = shutdown.cancelled() => {
+            () = stopping.announced.cancelled(), if !told_to_stop => {
+                told_to_stop = true;
+                let notice = EventEnvelope {
+                    session_id: String::new(),
+                    seq: 0,
+                    event: ServerEvent::DaemonStopping {
+                        reason: STOPPING.to_string(),
+                    },
+                };
+                if !matches!(
+                    timeout(NOTICE_TIMEOUT, write_frame(&mut writer, &notice)).await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
+
+            () = stopping.finished.cancelled(), if close_at.is_none() => {
+                // The client that asked waits for the end of the connection.
+                if asked_to_stop {
+                    break;
+                }
+                close_at = Some(Instant::now() + CLOSE_GRACE);
+            }
+
+            () = sleep_until(close_at.unwrap_or_else(Instant::now)), if close_at.is_some() => {
                 break;
             }
 
@@ -242,6 +369,30 @@ async fn handle_connection(
                 };
 
                 match cmd {
+                    ClientCommand::ShutdownDaemon { force } => {
+                        let refused = if !allow_privileged {
+                            Some("privileged command rejected for unprivileged caller".to_string())
+                        } else if stopping.refuses_commands() {
+                            Some(STOPPING.to_string())
+                        } else {
+                            stopping.request(&engine, force).await.err()
+                        };
+                        match refused {
+                            Some(reason) => {
+                                if !send_rejected(&mut writer, reason).await {
+                                    return;
+                                }
+                            }
+                            None => asked_to_stop = true,
+                        }
+                    }
+
+                    _ if stopping.refuses_commands() => {
+                        if !send_rejected(&mut writer, STOPPING.to_string()).await {
+                            return;
+                        }
+                    }
+
                     replay_cmd @ (ClientCommand::SubscribeSession { .. }
                     | ClientCommand::ResyncSession { .. }) => {
                         let (session_id, last_seen_seq, from_start) = match replay_cmd {
@@ -272,7 +423,6 @@ async fn handle_connection(
                                         subscriptions.insert(session_id.clone(), high_water);
                                         delivered_seq.insert(session_id.clone(), high_water);
                                         if write_frame(&mut writer, &env).await.is_err() {
-                                            reader_task.abort();
                                             return;
                                         }
                                     }
@@ -289,13 +439,11 @@ async fn handle_connection(
                                     },
                                 };
                                 if write_frame(&mut writer, &replay_done).await.is_err() {
-                                    reader_task.abort();
                                     return;
                                 }
                             }
                             Err(err) => {
                                 if !send_rejected(&mut writer, err.to_string()).await {
-                                    reader_task.abort();
                                     return;
                                 }
                             }
@@ -306,7 +454,17 @@ async fn handle_connection(
                         let is_create_session =
                             matches!(other_cmd, ClientCommand::CreateSession { .. });
 
-                        match engine.handle_command(other_cmd, allow_privileged).await {
+                        let outcome = {
+                            let _running = stopping.commands.read().await;
+                            if stopping.refuses_commands() {
+                                Ok(CommandOutcome::Rejected {
+                                    reason: STOPPING.to_string(),
+                                })
+                            } else {
+                                engine.handle_command(other_cmd, allow_privileged).await
+                            }
+                        };
+                        match outcome {
                             Ok(CommandOutcome::Accepted { session_id }) => {
                                 if is_create_session
                                     && let Some(sid) = session_id
@@ -322,7 +480,6 @@ async fn handle_connection(
                                                     high_water = env.seq;
                                                     delivered_seq.insert(sid.clone(), high_water);
                                                     if write_frame(&mut writer, &env).await.is_err() {
-                                                        reader_task.abort();
                                                         return;
                                                     }
                                                 }
@@ -330,7 +487,6 @@ async fn handle_connection(
                                         }
                                         Err(err) => {
                                             if !send_rejected(&mut writer, err.to_string()).await {
-                                                reader_task.abort();
                                                 return;
                                             }
                                         }
@@ -345,7 +501,6 @@ async fn handle_connection(
                                         high_water = env.seq;
                                         delivered_seq.insert(session_id.clone(), high_water);
                                         if write_frame(&mut writer, &env).await.is_err() {
-                                            reader_task.abort();
                                             return;
                                         }
                                     }
@@ -358,7 +513,6 @@ async fn handle_connection(
                                     event: ServerEvent::SessionList { sessions },
                                 };
                                 if write_frame(&mut writer, &env).await.is_err() {
-                                    reader_task.abort();
                                     return;
                                 }
                             }
@@ -371,7 +525,6 @@ async fn handle_connection(
                                     )
                                     .await
                                     {
-                                        reader_task.abort();
                                         return;
                                     }
                                     continue;
@@ -383,19 +536,16 @@ async fn handle_connection(
                                     event,
                                 };
                                 if write_frame(&mut writer, &env).await.is_err() {
-                                    reader_task.abort();
                                     return;
                                 }
                             }
                             Ok(CommandOutcome::Rejected { reason }) => {
                                 if !send_rejected(&mut writer, reason).await {
-                                    reader_task.abort();
                                     return;
                                 }
                             }
                             Err(err) => {
                                 if !send_rejected(&mut writer, err.to_string()).await {
-                                    reader_task.abort();
                                     return;
                                 }
                             }
@@ -413,7 +563,6 @@ async fn handle_connection(
                         let is_global = envelope.session_id.is_empty() && envelope.seq == 0;
                         if is_global {
                             if write_frame(&mut writer, &envelope).await.is_err() {
-                                reader_task.abort();
                                 return;
                             }
                         } else if let Some(high_water) =
@@ -423,7 +572,6 @@ async fn handle_connection(
                             *high_water = envelope.seq;
                             delivered_seq.insert(envelope.session_id.clone(), envelope.seq);
                             if write_frame(&mut writer, &envelope).await.is_err() {
-                                reader_task.abort();
                                 return;
                             }
                         }
@@ -434,7 +582,6 @@ async fn handle_connection(
                             && let Some(envelope) = engine.missed_settings().await
                             && write_frame(&mut writer, &envelope).await.is_err()
                         {
-                            reader_task.abort();
                             return;
                         }
                         let session_ids: Vec<(String, u64)> = subscriptions
@@ -450,7 +597,6 @@ async fn handle_connection(
                                             subscriptions.insert(sid.clone(), high_water);
                                             delivered_seq.insert(sid.clone(), high_water);
                                             if write_frame(&mut writer, &env).await.is_err() {
-                                                reader_task.abort();
                                                 return;
                                             }
                                         }
@@ -458,7 +604,6 @@ async fn handle_connection(
                                 }
                                 Err(err) => {
                                     if !send_rejected(&mut writer, err.to_string()).await {
-                                        reader_task.abort();
                                         return;
                                     }
                                 }
@@ -479,7 +624,6 @@ async fn handle_connection(
                         }
                         terminals.note(&envelope.event);
                         if write_frame(&mut writer, &envelope).await.is_err() {
-                            reader_task.abort();
                             return;
                         }
                     }
@@ -489,7 +633,6 @@ async fn handle_connection(
                         for env in engine.catch_up_terminals(&terminals) {
                             terminals.note(&env.event);
                             if write_frame(&mut writer, &env).await.is_err() {
-                                reader_task.abort();
                                 return;
                             }
                         }
@@ -500,6 +643,8 @@ async fn handle_connection(
         }
     }
 
-    reader_task.abort();
+    // Wait for the reader, so that the connection is closed when this task ends.
+    reader_task.0.abort();
+    let _ = (&mut reader_task.0).await;
     let _ = writer.shutdown().await;
 }

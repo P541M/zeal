@@ -1,4 +1,5 @@
 mod hidden;
+mod update;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -12,8 +13,8 @@ use zeal_agents::{
     process::resolve_cli, run_acp_server,
 };
 use zeal_core::{
-    BackendRegistry, CoreEngine, EventStore, InProcessClient, LiveConfig, OsNotifier, ZealConfig,
-    ZealPaths,
+    BackendRegistry, CoreEngine, EventStore, InProcessClient, LiveConfig, OsNotifier, ReleaseCheck,
+    ZealConfig, ZealPaths,
 };
 use zeal_daemon::{DaemonClient, DaemonServer};
 use zeal_gui::{GuiLaunchOptions, SurfaceStyle, ThemeMode, run_gui};
@@ -142,6 +143,17 @@ enum Commands {
         /// Run in background mode (used by client auto-spawn).
         #[arg(long)]
         background: bool,
+        #[command(subcommand)]
+        action: Option<DaemonAction>,
+    },
+    /// Install the newest release, if it is newer than this program.
+    Update {
+        /// Only say whether a newer version exists.
+        #[arg(long)]
+        check: bool,
+        /// Interrupt running turns, tasks and terminals.
+        #[arg(long)]
+        force: bool,
     },
     /// Execute a prompt headlessly (reads piped stdin when non-TTY).
     Run {
@@ -207,6 +219,16 @@ enum Commands {
     },
     /// Launch the native GPUI desktop application.
     Gui,
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonAction {
+    /// Stop the running daemon.
+    Stop {
+        /// Interrupt running turns, tasks and terminals.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -305,17 +327,56 @@ enum AuthAction {
     ClearSecret { name: String },
 }
 
-fn init_tracing(level: &str) {
+fn init_tracing(level: &str, file: Option<std::fs::File>) {
     let filter = EnvFilter::try_from_default_env()
         .or_else(|_| EnvFilter::try_new(level))
         .unwrap_or_else(|_| EnvFilter::new("info"));
 
     // Always write diagnostics to stderr, never stdout (required for TUI and
-    // scriptable stdout modes).
-    let _ = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(filter)
-        .try_init();
+    // scriptable stdout modes). `file` is for a window without a console.
+    let builder = tracing_subscriber::fmt().with_env_filter(filter);
+    let _ = match file {
+        Some(file) => builder
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .try_init(),
+        None => builder.with_writer(std::io::stderr).try_init(),
+    };
+}
+
+/// The console window that Windows opens for this program when it is started without
+/// one, from the Start menu for example.
+#[cfg(windows)]
+mod console {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleProcessList(process_list: *mut u32, process_count: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+
+    /// `true` if no other process uses the console of this one.
+    pub fn is_own() -> bool {
+        let mut processes = [0u32; 2];
+        // SAFETY: the buffer holds as many IDs as the count says.
+        unsafe { GetConsoleProcessList(processes.as_mut_ptr(), 2) == 1 }
+    }
+
+    /// Closes the console window.
+    pub fn release() {
+        // SAFETY: takes no arguments; later writes to the standard streams are discarded.
+        unsafe {
+            FreeConsole();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod console {
+    pub fn is_own() -> bool {
+        false
+    }
+
+    pub fn release() {}
 }
 
 fn current_workspace_root() -> Result<String> {
@@ -348,6 +409,7 @@ fn build_engine(paths: &ZealPaths, config: ZealConfig) -> Result<Arc<CoreEngine>
     .with_safety_net()
     .with_code_intel()
     .with_global_hooks(paths.config_dir.clone())
+    .with_updates(Arc::new(ReleaseCheck::github()))
     .with_extensions(paths.config_dir.clone(), engine_secrets);
     Ok(Arc::new(engine))
 }
@@ -505,6 +567,10 @@ async fn connect_client(
 async fn run_daemon(paths: ZealPaths, config: ZealConfig, background: bool) -> Result<()> {
     let engine = build_engine(&paths, config)?;
     let server = DaemonServer::bind(paths, engine)?;
+    // Left behind by an update that replaced a running program.
+    if let Ok(exe) = std::env::current_exe() {
+        zeal_update::remove_old_programs(&exe);
+    }
 
     info!(
         endpoint = %server.paths().ipc_endpoint,
@@ -1626,9 +1692,18 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let paths = ZealPaths::resolve()?;
     let config = ZealConfig::load_or_default(&paths.config_file)?;
-    init_tracing(&config.logging.level);
+    let gui = matches!(cli.command, Some(Commands::Gui));
+    let own_console = gui && console::is_own();
+    // Without its console window the program would have nowhere to write to.
+    let log_file = own_console
+        .then(|| {
+            paths.ensure_dirs().ok()?;
+            std::fs::File::create(paths.state_dir.join("gui.log")).ok()
+        })
+        .flatten();
+    init_tracing(&config.logging.level, log_file);
 
-    if matches!(cli.command, Some(Commands::Gui)) {
+    if gui {
         let workspace_root = current_workspace_root()?;
         let exe_path =
             std::env::current_exe().context("failed to determine current zeal executable path")?;
@@ -1651,6 +1726,9 @@ fn main() -> Result<()> {
             theme_mode: ThemeMode::Dark,
             surface_style: SurfaceStyle::Solid,
         };
+        if own_console {
+            console::release();
+        }
         run_gui(opts).context("zeal gui failed")?;
         return Ok(());
     }
@@ -1669,6 +1747,15 @@ fn main() -> Result<()> {
     })
 }
 
+/// Ends the process with `code` if it is not success.
+fn exit_with(code: i32) -> Result<()> {
+    if code != 0 {
+        let _ = std::io::stdout().flush();
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
 async fn run_command(
     cli: Cli,
     paths: ZealPaths,
@@ -1679,7 +1766,17 @@ async fn run_command(
     let autonomy_mode = cli.mode.map(Into::into);
 
     match cli.command {
-        Some(Commands::Daemon { background }) => run_daemon(paths, config, background).await,
+        Some(Commands::Daemon {
+            background,
+            action: None,
+        }) => run_daemon(paths, config, background).await,
+        Some(Commands::Daemon {
+            action: Some(DaemonAction::Stop { force }),
+            ..
+        }) => exit_with(update::stop_daemon(&paths, force).await),
+        Some(Commands::Update { check, force }) => {
+            exit_with(update::update(&paths, check, force).await?)
+        }
         Some(Commands::Run { json, prompt }) => {
             let combined_prompt = read_prompt(prompt)?;
             let workspace_root = current_workspace_root()?;

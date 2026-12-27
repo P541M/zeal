@@ -40,6 +40,7 @@ use crate::store::{
 };
 use crate::terminal::{TERMINAL_BROADCAST_CAPACITY, TerminalFollower, TerminalManager};
 use crate::trust::{ProjectPolicy, WorkspaceTrust};
+use crate::updates::{UpdateCheck, Updates, publish};
 use crate::usage::{LedgerEntry, TurnUsage};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -1085,6 +1086,20 @@ impl Drop for PendingPermissionGuard {
     }
 }
 
+/// Longest time [`CoreEngine::shutdown`] waits for turns and tasks to end.
+const SHUTDOWN_WORK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Work that would be interrupted by stopping the engine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EngineActivity {
+    /// Sessions with a running or queued turn, and running side questions.
+    pub turns: usize,
+    /// Running or parked background tasks, and running subagents.
+    pub tasks: usize,
+    /// Open terminals.
+    pub terminals: usize,
+}
+
 /// Core session command processor backed by [`EventStore`], [`PermissionBroker`],
 /// [`BackendRegistry`], and live broadcast.
 pub struct CoreEngine {
@@ -1123,6 +1138,9 @@ pub struct CoreEngine {
     queue: Arc<TaskQueueScheduler>,
     terminal_tx: broadcast::Sender<EventEnvelope>,
     terminals: Arc<TerminalManager>,
+    /// Cancels every turn, and keeps new ones from starting, when the engine ends.
+    turns_stop: CancellationToken,
+    updates: Option<Arc<Updates>>,
 }
 
 impl CoreEngine {
@@ -1257,6 +1275,40 @@ impl CoreEngine {
             queue,
             terminal_tx,
             terminals,
+            turns_stop: CancellationToken::new(),
+            updates: None,
+        }
+    }
+
+    /// Enables `CheckForUpdate` and the daily check. The `zeal` binary always calls this.
+    #[must_use]
+    pub fn with_updates(mut self, checker: Arc<dyn UpdateCheck>) -> Self {
+        self.updates = Some(Arc::new(Updates::new(checker, &self.state_dir)));
+        self
+    }
+
+    /// Checks for new versions as long as `[updates] channel` asks for it. Returns only
+    /// for an engine without update checks; the daemon runs this until it stops.
+    pub async fn run_update_checks(&self) {
+        if let Some(updates) = &self.updates {
+            updates.run(&self.config, &self.tx).await;
+        }
+    }
+
+    /// Counts the running work.
+    pub async fn activity(&self) -> EngineActivity {
+        let busy_sessions = self
+            .session_turns
+            .lock()
+            .await
+            .values()
+            .filter(|state| Arc::strong_count(&state.busy) > 1)
+            .count();
+        let side_questions = self.side_chats.lock().map_or(0, |running| running.len());
+        EngineActivity {
+            turns: busy_sessions + side_questions,
+            tasks: self.queue.running_count().await + self.orchestrator.running_count(),
+            terminals: self.terminals.running_count(),
         }
     }
 
@@ -1371,9 +1423,24 @@ impl CoreEngine {
         self.queue.list().await
     }
 
-    /// Cancels side questions, background tasks, terminals, the Internal MCP Bridge, and all MCP servers.
-    /// Call this before the process ends.
+    /// Cancels turns, side questions, background tasks, terminals, the Internal MCP Bridge,
+    /// and all MCP servers. Call this before the process ends.
     pub async fn shutdown(&self) {
+        self.turns_stop.cancel();
+        let waiting: Vec<PendingPermission> = self
+            .pending_permissions
+            .lock()
+            .await
+            .drain()
+            .map(|(_, pending)| pending)
+            .collect();
+        for pending in waiting {
+            let _ = pending.responder.send((
+                PermissionDecision::Deny,
+                Some("Zeal is stopping".to_string()),
+                "cancelled",
+            ));
+        }
         // Closing a terminal can block.
         let terminals = Arc::clone(&self.terminals);
         let closing = tokio::task::spawn_blocking(move || terminals.close_all());
@@ -1389,6 +1456,20 @@ impl CoreEngine {
         }
         if let Err(err) = closing.await {
             warn!(error = %err, "failed to close the terminals");
+        }
+        // A cancelled turn ends its child processes before it reports that it is done.
+        let ended = tokio::time::timeout(SHUTDOWN_WORK_TIMEOUT, async {
+            loop {
+                let activity = self.activity().await;
+                if activity.turns == 0 && activity.tasks == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        if ended.is_err() {
+            warn!("some work did not end in time");
         }
     }
 
@@ -3034,15 +3115,34 @@ impl CoreEngine {
                 }))
             }
 
+            ClientCommand::CheckForUpdate => {
+                let Some(updates) = self.updates.clone() else {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: "this program cannot check for updates".to_string(),
+                    });
+                };
+                // A request can take a while, and the caller's connection must not wait.
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    if let Some(event) = updates.check_on_request().await {
+                        publish(&tx, event);
+                    }
+                });
+                Ok(CommandOutcome::Accepted { session_id: None })
+            }
+
+            // The daemon answers this itself and never passes it on.
+            ClientCommand::ShutdownDaemon { .. } => Ok(CommandOutcome::Rejected {
+                reason: "There is no daemon to stop.".to_string(),
+            }),
+
             ClientCommand::BrowserNavigate { .. }
             | ClientCommand::BrowserUserInput { .. }
             | ClientCommand::BrowserTakeover { .. }
             | ClientCommand::WatchBrowser { .. }
             | ClientCommand::CloseBrowser { .. }
             | ClientCommand::ClearBrowserProfile { .. }
-            | ClientCommand::GetBrowserInfo { .. }
-            | ClientCommand::CheckForUpdate
-            | ClientCommand::ShutdownDaemon { .. } => Ok(CommandOutcome::Rejected {
+            | ClientCommand::GetBrowserInfo { .. } => Ok(CommandOutcome::Rejected {
                 reason: "not available yet".to_string(),
             }),
         }
@@ -3310,11 +3410,16 @@ impl CoreEngine {
         let shared = self.shared();
         let session_turns = Arc::downgrade(&self.session_turns);
         let sid_worker = session_id.to_string();
+        let turns_stop = self.turns_stop.clone();
 
         tokio::spawn(async move {
             while let Some(queued) = queue_rx.recv().await {
+                if turns_stop.is_cancelled() {
+                    // Dropping the work releases its guards.
+                    continue;
+                }
                 let shared = shared.for_next_turn();
-                let cancel = CancellationToken::new();
+                let cancel = turns_stop.child_token();
                 if let Some(turns_arc) = session_turns.upgrade() {
                     let mut turns = turns_arc.lock().await;
                     if let Some(state) = turns.get_mut(&sid_worker) {
