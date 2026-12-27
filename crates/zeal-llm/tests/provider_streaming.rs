@@ -219,6 +219,7 @@ async fn anthropic_streams_thinking_text_tool_use_and_usage() {
     assert!(events.contains(&LlmStreamEvent::ThinkingSignature("sig_abc".into())));
     assert!(events.contains(&LlmStreamEvent::TextDelta("Let me read it.".into())));
     assert!(events.contains(&LlmStreamEvent::ToolUseComplete {
+        gemini: None,
         id: "toolu_1".into(),
         name: "read_file".into(),
         input: serde_json::json!({ "path": "Cargo.toml" }),
@@ -274,6 +275,7 @@ async fn openai_streams_text_tool_calls_and_usage() {
     }
     assert!(events.contains(&LlmStreamEvent::TextDelta("Checking...".into())));
     assert!(events.contains(&LlmStreamEvent::ToolUseComplete {
+        gemini: None,
         id: "call_1".into(),
         name: "read_file".into(),
         input: serde_json::json!({ "path": "Cargo.toml" }),
@@ -337,6 +339,109 @@ async fn gemini_streams_thought_text_function_call_and_usage() {
         LlmStreamEvent::Usage(u) if u.input_tokens == Some(60) && u.cached_tokens == Some(12) && u.output_tokens == Some(18)
     )));
     assert_eq!(events.last(), Some(&LlmStreamEvent::Done));
+}
+
+#[tokio::test]
+async fn gemini_replays_sequential_tool_calls_with_their_own_results() {
+    let mut request = sample_request("gemini-3.1-pro-preview", false);
+    for (fixture, replayed_signature) in [
+        (include_str!("fixtures/gemini_tool_step_1.sse"), None),
+        (
+            include_str!("fixtures/gemini_tool_step_2.sse"),
+            Some("Y2FsbC0x+/8="),
+        ),
+    ] {
+        let (base_url, captured, handle) = spawn_mock_server(MockResponse {
+            status: "200 OK".to_string(),
+            headers: vec![("Content-Type".to_string(), "text/event-stream".to_string())],
+            body: fixture.to_string(),
+        })
+        .await;
+        let provider = GeminiProvider::new(SecretString::new("gem-key".into()), Some(base_url));
+        let (tx, mut rx) = mpsc::channel(32);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            provider.stream(request.clone(), tx, CancellationToken::new()),
+        )
+        .await
+        .expect("provider timeout")
+        .expect("tool step stream");
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("server timeout")
+            .expect("server join");
+
+        if let Some(signature) = replayed_signature {
+            let (_, _, body) = captured.lock().expect("lock").take().expect("request");
+            let body: serde_json::Value = serde_json::from_str(&body).expect("json body");
+            assert_eq!(
+                body["contents"][1]["parts"][0]["thoughtSignature"],
+                signature
+            );
+        }
+
+        let Some(LlmStreamEvent::ToolUseComplete {
+            id,
+            name,
+            input,
+            gemini,
+        }) = rx.recv().await
+        else {
+            panic!("expected a tool call");
+        };
+        request.messages.extend([
+            LlmMessage {
+                role: MessageRole::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name,
+                    input,
+                    gemini,
+                }],
+            },
+            LlmMessage {
+                role: MessageRole::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: "ok".to_string(),
+                    is_error: false,
+                }],
+            },
+        ]);
+    }
+
+    let body = sent_body(
+        |url| {
+            Box::new(GeminiProvider::new(
+                SecretString::new("gem-key".into()),
+                Some(url),
+            ))
+        },
+        request,
+    )
+    .await;
+    assert_eq!(
+        body["contents"][3]["parts"][0]["thoughtSignature"],
+        "Y2FsbC0y+v8="
+    );
+    assert!(
+        body["contents"][1]["parts"][0]["functionCall"]
+            .get("id")
+            .is_none()
+    );
+    assert!(
+        body["contents"][2]["parts"][0]["functionResponse"]
+            .get("id")
+            .is_none()
+    );
+    assert_eq!(
+        body["contents"][2]["parts"][0]["functionResponse"]["name"],
+        "read_file"
+    );
+    assert_eq!(
+        body["contents"][4]["parts"][0]["functionResponse"]["name"],
+        "edit_file"
+    );
 }
 
 #[tokio::test]
@@ -729,6 +834,7 @@ async fn missing_output_gives_no_cost() {
 /// A tool step of two calls, their results, and the image of the first one.
 fn image_request(model: &str) -> LlmRequest {
     let call = |id: &str, name: &str| ContentBlock::ToolUse {
+        gemini: None,
         id: id.to_string(),
         name: name.to_string(),
         input: serde_json::json!({}),

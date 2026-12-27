@@ -203,6 +203,7 @@ async fn repo_map_is_in_the_system_prompt_and_stable_within_a_turn() {
         vec![
             vec![
                 LlmStreamEvent::ToolUseComplete {
+                    gemini: None,
                     id: "t1".into(),
                     name: "read_file".into(),
                     input: json!({ "path": "src/engine.rs" }),
@@ -294,11 +295,13 @@ async fn agent_uses_symbol_search_and_ast_outline() {
         vec![
             vec![
                 LlmStreamEvent::ToolUseComplete {
+                    gemini: None,
                     id: "t1".into(),
                     name: "symbol_search".into(),
                     input: json!({ "query": "Engine" }),
                 },
                 LlmStreamEvent::ToolUseComplete {
+                    gemini: None,
                     id: "t2".into(),
                     name: "ast_outline".into(),
                     input: json!({ "path": "src/lib.rs" }),
@@ -342,6 +345,7 @@ async fn symbol_index_works_in_an_untrusted_workspace() {
         vec![
             vec![
                 LlmStreamEvent::ToolUseComplete {
+                    gemini: None,
                     id: "t1".into(),
                     name: "symbol_search".into(),
                     input: json!({ "query": "untrusted_visible" }),
@@ -375,6 +379,7 @@ async fn a_long_outline_is_cut_and_says_so() {
         vec![
             vec![
                 LlmStreamEvent::ToolUseComplete {
+                    gemini: None,
                     id: "t1".into(),
                     name: "ast_outline".into(),
                     input: json!({ "path": "src/lib.rs" }),

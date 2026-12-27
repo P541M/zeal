@@ -189,7 +189,12 @@ impl LlmProvider for AnthropicProvider {
                                 })?
                             };
                             if tx
-                                .send(LlmStreamEvent::ToolUseComplete { id, name, input })
+                                .send(LlmStreamEvent::ToolUseComplete {
+                                    id,
+                                    name,
+                                    input,
+                                    gemini: None,
+                                })
                                 .await
                                 .is_err()
                             {
@@ -256,17 +261,20 @@ impl LlmProvider for AnthropicProvider {
 }
 
 fn build_request_body(req: &LlmRequest) -> Value {
-    let thinking_budget = req
+    let effort = req
         .reasoning_effort
         .as_deref()
-        .map(str::trim)
-        .and_then(|effort| match effort.to_ascii_lowercase().as_str() {
-            "low" => Some(2_048u32),
-            "medium" => Some(8_192u32),
-            "high" => Some(16_384u32),
-            "xhigh" | "max" => Some(32_768u32),
-            _ => None,
-        });
+        .map(|effort| effort.trim().to_ascii_lowercase());
+    let adaptive_effort = effort
+        .as_deref()
+        .and_then(|effort| adaptive_effort(&req.model, effort));
+    let thinking_budget = match (adaptive_effort, effort.as_deref()) {
+        (None, Some("low")) => Some(2_048u32),
+        (None, Some("medium")) => Some(8_192u32),
+        (None, Some("high")) => Some(16_384u32),
+        (None, Some("xhigh" | "max")) => Some(32_768u32),
+        _ => None,
+    };
     let max_tokens = match thinking_budget {
         Some(budget) if req.max_tokens <= budget => budget.saturating_add(4_096),
         _ => req.max_tokens,
@@ -279,7 +287,10 @@ fn build_request_body(req: &LlmRequest) -> Value {
         "messages": req.messages.iter().map(encode_message).collect::<Vec<_>>(),
     });
 
-    if let Some(budget) = thinking_budget {
+    if let Some(effort) = adaptive_effort {
+        body["thinking"] = json!({ "type": "adaptive" });
+        body["output_config"] = json!({ "effort": effort });
+    } else if let Some(budget) = thinking_budget {
         body["thinking"] = json!({
             "type": "enabled",
             "budget_tokens": budget,
@@ -323,6 +334,34 @@ fn build_request_body(req: &LlmRequest) -> Value {
     body
 }
 
+fn adaptive_effort(model: &str, effort: &str) -> Option<&'static str> {
+    let model = model.to_ascii_lowercase();
+    let (family, version) = model.strip_prefix("claude-")?.split_once('-')?;
+    if !matches!(family, "opus" | "sonnet" | "haiku" | "fable" | "mythos") {
+        return None;
+    }
+    let mut components = version.split('-');
+    let major: u8 = components.next()?.parse().ok()?;
+    let minor: u8 = components
+        .next()
+        .and_then(|part| part.parse().ok())
+        .unwrap_or(0);
+    if (major, minor) < (4, 6) {
+        return None;
+    }
+
+    match effort {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        // Claude 4.6 accepts max but predates the xhigh API value.
+        "xhigh" if (major, minor) == (4, 6) => Some("max"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => None,
+    }
+}
+
 fn encode_message(msg: &LlmMessage) -> Value {
     let role = match msg.role {
         MessageRole::User => "user",
@@ -340,7 +379,9 @@ fn encode_message(msg: &LlmMessage) -> Value {
                 }
                 obj
             }
-            ContentBlock::ToolUse { id, name, input } => json!({
+            ContentBlock::ToolUse {
+                id, name, input, ..
+            } => json!({
                 "type": "tool_use",
                 "id": id,
                 "name": name,
@@ -374,7 +415,7 @@ mod tests {
 
     fn sample_req(reasoning_effort: Option<&str>, max_tokens: u32) -> LlmRequest {
         LlmRequest {
-            model: "claude-opus-4-6".to_string(),
+            model: "claude-haiku-4-5-20251001".to_string(),
             system: None,
             messages: vec![LlmMessage {
                 role: MessageRole::User,
@@ -386,6 +427,24 @@ mod tests {
             max_tokens,
             reasoning_effort: reasoning_effort.map(str::to_string),
             prompt_caching: false,
+        }
+    }
+
+    #[test]
+    fn newer_models_use_adaptive_thinking_with_model_supported_effort() {
+        for (model, effort, expected) in [
+            ("claude-opus-4-6", "xhigh", "max"),
+            ("claude-sonnet-4-6", "low", "low"),
+            ("claude-opus-4-8", "high", "high"),
+            ("claude-sonnet-5", "xhigh", "xhigh"),
+            ("claude-haiku-5-5", "medium", "medium"),
+        ] {
+            let mut request = sample_req(Some(effort), 8192);
+            request.model = model.to_string();
+            let body = build_request_body(&request);
+            assert_eq!(body["thinking"], json!({"type": "adaptive"}), "{model}");
+            assert_eq!(body["output_config"]["effort"], expected, "{model}");
+            assert_eq!(body["max_tokens"], 8192, "{model}");
         }
     }
 

@@ -121,6 +121,7 @@ fn reply(text: &str) -> Vec<LlmStreamEvent> {
 fn tool_call(id: &str, name: &str, input: serde_json::Value) -> Vec<LlmStreamEvent> {
     vec![
         LlmStreamEvent::ToolUseComplete {
+            gemini: None,
             id: id.into(),
             name: name.into(),
             input,

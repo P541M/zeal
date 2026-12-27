@@ -99,7 +99,9 @@ async fn native_agent_reads_edits_file_and_completes_through_permission_broker()
 
     let (provider, captured) = ScriptedProvider::new(vec![
         vec![
+            LlmStreamEvent::ThinkingSignature("opaque-signature".into()),
             LlmStreamEvent::ToolUseComplete {
+                gemini: None,
                 id: "t1".into(),
                 name: "read_file".into(),
                 input: json!({ "path": "hello.txt" }),
@@ -114,6 +116,7 @@ async fn native_agent_reads_edits_file_and_completes_through_permission_broker()
         ],
         vec![
             LlmStreamEvent::ToolUseComplete {
+                gemini: None,
                 id: "t2".into(),
                 name: "edit_file".into(),
                 input: json!({
@@ -239,6 +242,16 @@ async fn native_agent_reads_edits_file_and_completes_through_permission_broker()
     // Ensure second LLM call received the read_file content + sha256.
     let reqs = captured.lock().expect("captured");
     assert_eq!(reqs.len(), 3);
+    assert!(
+        reqs[1]
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .any(|block| {
+                matches!(block, ContentBlock::Thinking { text, signature: Some(signature) }
+            if text.is_empty() && signature == "opaque-signature")
+            })
+    );
     assert!(reqs[1].messages.iter().any(|m| {
         m.content.iter().any(|b| match b {
             ContentBlock::ToolResult {
@@ -263,6 +276,7 @@ async fn native_agent_feeds_permission_denial_back_to_llm_without_executing_tool
     let (provider, captured) = ScriptedProvider::new(vec![
         vec![
             LlmStreamEvent::ToolUseComplete {
+                gemini: None,
                 id: "w1".into(),
                 name: "write_file".into(),
                 input: json!({ "path": "blocked.txt", "content": "nope" }),
@@ -381,6 +395,7 @@ async fn native_agent_loads_skill_on_demand_and_enforces_max_steps() {
     let (skill_provider, skill_captured) = ScriptedProvider::new(vec![
         vec![
             LlmStreamEvent::ToolUseComplete {
+                gemini: None,
                 id: "s1".into(),
                 name: "load_skill".into(),
                 input: json!({ "name": "demo" }),
@@ -483,6 +498,7 @@ async fn native_agent_loads_skill_on_demand_and_enforces_max_steps() {
         .map(|i| {
             vec![
                 LlmStreamEvent::ToolUseComplete {
+                    gemini: None,
                     id: format!("l{i}"),
                     name: "list_files".into(),
                     input: json!({}),
@@ -741,11 +757,13 @@ async fn native_agent_merges_consecutive_user_messages_and_aborts_sequential_bat
     let second_file = ws.path().join("must_not_exist.txt");
     let (provider, captured) = ScriptedProvider::new(vec![vec![
         LlmStreamEvent::ToolUseComplete {
+            gemini: None,
             id: "s1".into(),
             name: "write_file".into(),
             input: json!({ "path": "first.txt", "content": "one" }),
         },
         LlmStreamEvent::ToolUseComplete {
+            gemini: None,
             id: "s2".into(),
             name: "write_file".into(),
             input: json!({ "path": "must_not_exist.txt", "content": "two" }),
@@ -957,6 +975,7 @@ async fn native_model_sees_a_failed_post_edit_hook_in_the_tool_result() {
     let session = NativeSession::new(vec![
         vec![
             LlmStreamEvent::ToolUseComplete {
+                gemini: None,
                 id: "t1".into(),
                 name: "write_file".into(),
                 input: json!({ "path": "a.txt", "content": "x" }),
@@ -990,6 +1009,7 @@ async fn native_model_sees_gate_feedback_once_in_its_history() {
     let write = |path: &str| {
         vec![
             LlmStreamEvent::ToolUseComplete {
+                gemini: None,
                 id: "t1".into(),
                 name: "write_file".into(),
                 input: json!({ "path": path, "content": "x" }),
@@ -1083,6 +1103,7 @@ async fn image_turn() -> (Vec<LlmRequest>, Vec<EventEnvelope>) {
     let ws = TempDir::new().expect("ws");
     let state = TempDir::new().expect("state");
     let call = |id: &str, name: &str| LlmStreamEvent::ToolUseComplete {
+        gemini: None,
         id: id.into(),
         name: name.into(),
         input: json!({}),

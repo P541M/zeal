@@ -567,6 +567,7 @@ fn make_tool_step(id: &str, result_size: usize) -> (LlmMessage, LlmMessage) {
                 signature: Some("sig".to_string()),
             },
             ContentBlock::ToolUse {
+                gemini: None,
                 id: id.to_string(),
                 name: "read_file".to_string(),
                 input: json!({ "path": "src/lib.rs" }),
@@ -773,11 +774,13 @@ fn fit_cuts_last_step_results_largest_first_and_keeps_2000_chars() {
         role: MessageRole::Assistant,
         content: vec![
             ContentBlock::ToolUse {
+                gemini: None,
                 id: "small".to_string(),
                 name: "read_file".to_string(),
                 input: json!({ "path": "a.txt" }),
             },
             ContentBlock::ToolUse {
+                gemini: None,
                 id: "large".to_string(),
                 name: "read_file".to_string(),
                 input: json!({ "path": "b.txt" }),
@@ -1291,6 +1294,7 @@ fn shell_step(id: &str, output: String) -> [LlmMessage; 2] {
         LlmMessage {
             role: MessageRole::Assistant,
             content: vec![ContentBlock::ToolUse {
+                gemini: None,
                 id: id.to_string(),
                 name: "run_shell".to_string(),
                 input: json!({ "command": "deploy" }),

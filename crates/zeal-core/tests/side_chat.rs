@@ -705,6 +705,7 @@ async fn tool_call_or_empty_answer_is_an_error() {
     let h1 = setup_backend(
         vec![StepBehavior::Events(vec![
             LlmStreamEvent::ToolUseComplete {
+                gemini: None,
                 id: "call_1".to_string(),
                 name: "read_file".to_string(),
                 input: json!({ "path": "Cargo.toml" }),

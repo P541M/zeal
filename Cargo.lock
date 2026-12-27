@@ -8218,6 +8218,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
  "zeal-protocol",
 ]
 

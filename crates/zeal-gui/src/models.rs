@@ -281,9 +281,9 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
             provider: ProviderBrand::OpenAi,
             backend: BackendKind::Native,
             acp_agent: None,
-            supported_reasoning: vec![R::Low, R::Medium, R::High, R::XHigh],
-            default_reasoning: Some(R::Medium),
-            unset_display_reasoning: Some(R::Medium),
+            supported_reasoning: Vec::new(),
+            default_reasoning: None,
+            unset_display_reasoning: None,
             context_window_tokens: 200_000,
             speed: 4,
             intelligence: 5,
@@ -782,6 +782,21 @@ mod tests {
                     && model_matches_active(spec, BackendKind::Native, Some(&default), None)
             }),
             "default model missing from catalog: {default}"
+        );
+    }
+
+    #[test]
+    fn native_gpt_54_hides_reasoning_but_codex_keeps_it() {
+        let models = curated_catalog(&[]);
+        let native = models
+            .iter()
+            .find(|spec| spec.id == "openai/gpt-5.4")
+            .unwrap();
+        let codex = models.iter().find(|spec| spec.id == "gpt-5.4").unwrap();
+        assert_eq!(effective_reasoning_level(native, Some("high")), None);
+        assert_eq!(
+            effective_reasoning_level(codex, Some("high")),
+            Some(ReasoningLevel::High)
         );
     }
 

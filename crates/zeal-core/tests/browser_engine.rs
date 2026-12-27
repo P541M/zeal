@@ -62,6 +62,7 @@ impl LlmProvider for Scripted {
             let step = self.steps.lock().expect("steps").pop_front();
             if let Some((name, input)) = step {
                 let call = LlmStreamEvent::ToolUseComplete {
+                    gemini: None,
                     id: format!("call-{number}"),
                     name,
                     input,

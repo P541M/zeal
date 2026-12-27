@@ -788,6 +788,7 @@ async fn every_turn_has_a_ledger_row_before_it_completes() {
         vec![
             StepBehavior::Events(vec![
                 LlmStreamEvent::ToolUseComplete {
+                    gemini: None,
                     id: "c1".to_string(),
                     name: "write_file".to_string(),
                     input: serde_json::json!({"path": "a.txt", "content": "hi"}),

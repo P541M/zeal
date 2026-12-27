@@ -1,0 +1,5 @@
+data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"edit_file","args":{"path":"Cargo.toml"}},"thoughtSignature":"Y2FsbC0y+v8="}]}}]}
+
+data: {"candidates":[{"finishReason":"STOP"}]}
+
+: end of fixture
