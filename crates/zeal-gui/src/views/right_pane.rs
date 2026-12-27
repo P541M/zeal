@@ -242,7 +242,6 @@ pub(crate) fn render_right_pane(
             .justify_between()
             .gap_1p5()
             .px_2p5()
-            .bg(ThemeTokens::color(tokens.surface_canvas))
             .child(tabs_row)
             .child(
                 div()
@@ -336,14 +335,12 @@ pub(crate) fn render_right_pane(
         .h_full()
         .flex()
         .flex_col()
-        .bg(ThemeTokens::color(tokens.surface_canvas))
         .when_some(tab_bar, |pane, bar| pane.child(bar))
         .child(
             div()
                 .flex_1()
                 .min_h_0()
                 .overflow_hidden()
-                .bg(ThemeTokens::color(tokens.surface_canvas))
                 .flex()
                 .flex_col()
                 .child(body),
@@ -1526,7 +1523,6 @@ fn render_terminal_tab(
         .min_h_0()
         .w_full()
         .p(px(TERM_PADDING_PX))
-        .bg(ThemeTokens::color(tokens.surface_canvas))
         .font_family(MONO_FONT)
         .flex()
         .flex_col()
