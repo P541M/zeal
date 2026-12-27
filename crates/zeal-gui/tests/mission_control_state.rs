@@ -1340,6 +1340,7 @@ fn settings_snapshot_hydrates_available_backends_and_model_groups() {
         ],
         restart_required: Vec::new(),
         problem: None,
+        sandbox_support: None,
     }));
 
     let groups = state.visible_model_groups();

@@ -14,17 +14,17 @@ use zeal_agents::{
 };
 use zeal_core::{
     BackendRegistry, CoreEngine, EventStore, InProcessClient, LiveConfig, OsNotifier, ReleaseCheck,
-    ZealConfig, ZealPaths,
+    SandboxSettings, ZealConfig, ZealPaths,
 };
 use zeal_daemon::{DaemonClient, DaemonServer};
 use zeal_gui::{GuiLaunchOptions, SurfaceStyle, ThemeMode, run_gui};
 use zeal_llm::{KeyringSecretStore, SecretStore, SecretString};
 use zeal_protocol::{
     AutonomyMode, BackendKind, ClientCommand, ClientKind, DiffLineKind, FileDiff, FileDiffStatus,
-    LlmProviderKind, ProviderHealthEntry, ProviderHealthStatus, ServerEvent, TaskIsolation,
-    UsageRow, WorkspaceRef, WorkspaceTrustState,
+    LlmProviderKind, ProviderHealthEntry, ProviderHealthStatus, SandboxMode, ServerEvent,
+    TaskIsolation, UsageRow, WorkspaceRef, WorkspaceTrustState,
 };
-use zeal_sandbox::SandboxRunner;
+use zeal_sandbox::{SandboxCapabilities, SandboxRunner};
 use zeal_tui::{ClientConnection, TrustReview, TuiLaunchOptions, escape_untrusted, run_tui};
 
 /// CLI value enum selecting the agent backend for a session or queued task.
@@ -1465,6 +1465,46 @@ async fn run_worktree_cmd(
     }
 }
 
+/// The configured sandbox limits that this system cannot enforce, so that the processes they
+/// apply to are refused.
+fn unenforceable_limits(
+    settings: &SandboxSettings,
+    capabilities: SandboxCapabilities,
+) -> Vec<&'static str> {
+    if settings.mode == SandboxMode::Off {
+        return Vec::new();
+    }
+    let container = settings.app_container && capabilities.app_container;
+    let limits = [
+        (
+            "mode = \"read_only\"",
+            settings.mode == SandboxMode::ReadOnly && !capabilities.fs_write_isolation,
+        ),
+        (
+            "allow_network = false",
+            !settings.allow_network && !(capabilities.network_block || container),
+        ),
+        (
+            "network_allowlist",
+            settings.allow_network
+                && !settings.network_allowlist.is_empty()
+                && !(capabilities.network_allowlist || container),
+        ),
+        (
+            "syscall_filter",
+            settings.syscall_filter == Some(true) && !capabilities.syscall_filter,
+        ),
+        (
+            "app_container",
+            settings.app_container && !capabilities.app_container,
+        ),
+    ];
+    limits
+        .into_iter()
+        .filter_map(|(name, refused)| refused.then_some(name))
+        .collect()
+}
+
 async fn run_health(
     paths: &ZealPaths,
     config: ZealConfig,
@@ -1474,6 +1514,9 @@ async fn run_health(
 ) -> Result<()> {
     let sandbox_mode = config.sandbox.mode;
     let capabilities = SandboxRunner::capabilities();
+    let not_enforceable = unenforceable_limits(&config.sandbox, capabilities);
+    // Only Windows has containers, and `git` in one needs this device.
+    let nul_device = cfg!(windows).then(|| zeal_sandbox::check_container().nul_device);
     let workspace_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1619,10 +1662,15 @@ async fn run_health(
     }
 
     if json {
+        let mut enforced = serde_json::to_value(capabilities)?;
+        if let Some(nul_device) = nul_device {
+            enforced["nul_device"] = nul_device.into();
+        }
         let payload = serde_json::json!({
             "sandbox": {
                 "mode": sandbox_mode,
-                "capabilities": capabilities,
+                "capabilities": enforced,
+                "not_enforceable": not_enforceable,
             },
             "providers": providers,
         });
@@ -1638,6 +1686,28 @@ async fn run_health(
         capabilities.restricted_token,
         capabilities.fs_write_isolation
     );
+    println!(
+        "  network_block={} network_allowlist={} syscall_filter={} app_container={}",
+        capabilities.network_block,
+        capabilities.network_allowlist,
+        capabilities.syscall_filter,
+        capabilities.app_container
+    );
+    match nul_device {
+        Some(true) => println!("  NUL device in a container: yes"),
+        Some(false) => println!(
+            "  NUL device in a container: no (git and Git Bash do not work with app_container)"
+        ),
+        None => {}
+    }
+    for limit in not_enforceable {
+        println!("  {limit} cannot be enforced on this system, so sandboxed processes are refused");
+    }
+    if !config.sandbox.network_allowlist.is_empty() {
+        println!(
+            "  The network list does not cover hooks, language servers, or requests of Zeal itself"
+        );
+    }
     println!("\nProviders:");
     for entry in &providers {
         let name = match entry.acp_agent.as_deref() {

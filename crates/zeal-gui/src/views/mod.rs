@@ -1273,6 +1273,24 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    pub(crate) fn add_allowlist_host(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.settings.build_add_host_command()
+            && !self.send(cmd)
+        {
+            self.state.settings.saving_config = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn remove_allowlist_host(&mut self, host: &str, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.settings.build_remove_host_command(host)
+            && !self.send(cmd)
+        {
+            self.state.settings.saving_config = false;
+        }
+        cx.notify();
+    }
+
     pub(crate) fn apply_accent_input(&mut self, cx: &mut Context<Self>) {
         let raw = self.state.settings.accent_input.trim().to_string();
         if !raw.is_empty() && parse_hex_rgb(&raw).is_none() {
@@ -1626,6 +1644,7 @@ impl ZealGuiApp {
             }
             SettingsFocus::AccentHex => edit(&mut self.state.settings.accent_input),
             SettingsFocus::DefaultModel => edit(&mut self.state.settings.default_model_input),
+            SettingsFocus::AllowlistHost => edit(&mut self.state.settings.host_input),
             SettingsFocus::MemoryFilter => edit(&mut self.state.settings.memory_filter),
             SettingsFocus::AuditFilter => edit(&mut self.state.settings.audit_filter),
             SettingsFocus::SectionSearch => edit(&mut self.state.settings.section_search),
@@ -1740,6 +1759,7 @@ impl ZealGuiApp {
                 SettingsFocus::ApiKey(_) => self.submit_api_key(cx),
                 SettingsFocus::AccentHex => self.apply_accent_input(cx),
                 SettingsFocus::DefaultModel => self.apply_default_model_input(cx),
+                SettingsFocus::AllowlistHost => self.add_allowlist_host(cx),
                 SettingsFocus::MemoryFilter => {
                     if let Some(sid) = self.state.active_session_id.clone() {
                         let cmd = self.state.settings.build_list_memories_command(&sid);

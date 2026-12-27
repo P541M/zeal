@@ -1884,7 +1884,9 @@ impl GuiState {
                 available_backends,
                 restart_required,
                 problem,
+                sandbox_support,
             } => {
+                self.settings.sandbox_support = sandbox_support;
                 self.available_backends = available_backends;
                 let has_appearance_section = toml::from_str::<toml::Table>(raw_toml.expose())
                     .ok()
@@ -1912,7 +1914,9 @@ impl GuiState {
                 available_backends,
                 restart_required,
                 problem,
+                sandbox_support,
             } => {
+                self.settings.sandbox_support = sandbox_support;
                 self.available_backends = available_backends;
                 if let Some(cfg) = self.settings.apply_settings_update(
                     raw_toml,

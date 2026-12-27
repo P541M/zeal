@@ -1161,6 +1161,7 @@ impl TuiApp {
                 available_backends: _,
                 restart_required,
                 problem,
+                ..
             } => {
                 self.settings.set_config(
                     raw_toml,
@@ -1178,6 +1179,7 @@ impl TuiApp {
                 available_backends: _,
                 restart_required,
                 problem,
+                ..
             } => {
                 self.settings.set_config(
                     raw_toml,
