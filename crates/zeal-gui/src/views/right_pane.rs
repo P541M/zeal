@@ -7,7 +7,7 @@ use crate::actions::{
 };
 use crate::anim::{ease_out_cubic, popup_duration};
 use crate::icons::{Icon, lucide_icon};
-use crate::right_pane::{DiffRow, FileRow, MAX_LISTED_ENTRIES, RightPaneTab};
+use crate::right_pane::{DiffRow, FileRow, MAX_LISTED_ENTRIES, RightPaneTab, RightPaneTabEntry};
 use crate::terminal_model::TerminalCell;
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{MONO_FONT, TERM_PADDING_PX, ZealGuiApp, caret_bar, text_tooltip};
@@ -74,9 +74,9 @@ fn tab_meta(tab: RightPaneTab) -> &'static RightPaneOptionMeta {
         .unwrap_or(&RIGHT_PANE_OPTIONS[0])
 }
 
-fn dynamic_tab_title(app: &ZealGuiApp, tab: RightPaneTab) -> String {
-    if tab == RightPaneTab::Files
-        && let Some(path) = app.state.right_pane.files.open_path.as_deref()
+fn dynamic_tab_title(app: &ZealGuiApp, entry: RightPaneTabEntry) -> String {
+    if entry.kind == RightPaneTab::Files
+        && let Some(path) = app.state.right_pane.open_file_path_for_tab(entry)
     {
         let name = std::path::Path::new(path)
             .file_name()
@@ -86,7 +86,12 @@ fn dynamic_tab_title(app: &ZealGuiApp, tab: RightPaneTab) -> String {
             return sanitize_single_line(&name);
         }
     }
-    tab_meta(tab).tab_label.to_string()
+    let base = tab_meta(entry.kind).tab_label;
+    if entry.instance > 1 {
+        format!("{base} {}", entry.instance)
+    } else {
+        base.to_string()
+    }
 }
 
 pub(crate) fn render_right_pane(
@@ -95,10 +100,11 @@ pub(crate) fn render_right_pane(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let open_tabs = app.state.right_pane.open_tabs.clone();
+    let tab_entries = app.state.right_pane.tab_entries.clone();
+    let active_tab_id = app.state.right_pane.active_tab_id;
     let visible_tab = app.state.right_pane.visible_tab();
     let launcher_open = visible_tab.is_none();
-    let has_tabs = !open_tabs.is_empty();
+    let has_tabs = !tab_entries.is_empty();
     let code_cols = |other: f32| ((width - other).max(0.0) / app.code_cell_width) as usize;
     let diff_cols = code_cols(CODE_ROW_PADDING);
     let file_cols = code_cols(CODE_ROW_PADDING + LINE_NUMBER_WIDTH);
@@ -121,16 +127,17 @@ pub(crate) fn render_right_pane(
             .items_center()
             .gap_1();
 
-        for (idx, tab) in open_tabs.iter().copied().enumerate() {
-            let meta = tab_meta(tab);
-            let title = dynamic_tab_title(app, tab);
-            let is_active = visible_tab == Some(tab);
+        for (idx, entry) in tab_entries.iter().copied().enumerate() {
+            let meta = tab_meta(entry.kind);
+            let title = dynamic_tab_title(app, entry);
+            let is_active = !launcher_open && active_tab_id == Some(entry.id);
             let icon_color = if is_active {
                 tokens.text_primary
             } else {
                 tokens.text_muted
             };
             let tab_grp = format!("right-tab-grp-{idx}");
+            let tab_id = entry.id;
 
             tabs_row = tabs_row.child(
                 div()
@@ -197,11 +204,11 @@ pub(crate) fn render_right_pane(
                             .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
                                 cx.stop_propagation();
-                                app.close_right_tab(tab, cx);
+                                app.close_right_tab_id(tab_id, cx);
                             })),
                     )
                     .on_click(cx.listener(move |app, _ev, _w, cx| {
-                        app.select_right_tab(tab, cx);
+                        app.activate_right_tab_id(tab_id, cx);
                     })),
             );
         }
@@ -352,7 +359,6 @@ fn render_right_pane_launcher(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let open_tabs = &app.state.right_pane.open_tabs;
     let dur = popup_duration(app.state.appearance.reduced_motion);
 
     let mut list = div()
@@ -373,7 +379,7 @@ fn render_right_pane_launcher(
 
     for (idx, opt) in RIGHT_PANE_OPTIONS.iter().enumerate() {
         let tab = opt.tab;
-        let already_open = open_tabs.contains(&tab);
+        let open_count = app.state.right_pane.count_tabs_of_kind(tab);
         list = list.child(
             div()
                 .id(("right-launcher-item", idx))
@@ -409,12 +415,25 @@ fn render_right_pane_launcher(
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .when(already_open, |row| {
+                        .when(open_count == 1, |row| {
                             row.child(
                                 div()
                                     .size(px(5.0))
                                     .rounded_full()
                                     .bg(ThemeTokens::color(tokens.accent)),
+                            )
+                        })
+                        .when(open_count > 1, |row| {
+                            row.child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .bg(ThemeTokens::color(tokens.accent_soft))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ThemeTokens::color(tokens.accent_text))
+                                    .child(format!("{open_count}")),
                             )
                         })
                         .child(
@@ -431,7 +450,7 @@ fn render_right_pane_launcher(
                         ),
                 )
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
-                    app.select_right_tab(tab, cx);
+                    app.open_new_right_tab(tab, cx);
                 })),
         );
     }

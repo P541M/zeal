@@ -992,18 +992,25 @@ impl GuiState {
         confirmed.into_commands()
     }
 
-    /// Returns the embedded terminal screen for the active session, if any.
+    /// Returns the terminal key for the active session and active Terminal tab.
     #[must_use]
-    pub fn active_terminal(&self) -> Option<&TerminalScreen> {
+    pub fn active_terminal_session_key(&self) -> Option<String> {
         let id = self.active_session_id.as_deref()?;
-        self.right_pane.terminal_for_session(id)
+        Some(self.right_pane.active_terminal_key(id))
     }
 
-    /// Returns a mutable reference to the active session's terminal screen, if any.
+    /// Returns the embedded terminal screen for the active session/tab, if any.
+    #[must_use]
+    pub fn active_terminal(&self) -> Option<&TerminalScreen> {
+        let key = self.active_terminal_session_key()?;
+        self.right_pane.terminal_for_session(&key)
+    }
+
+    /// Returns a mutable reference to the active session/tab's terminal screen, if any.
     #[must_use]
     pub fn active_terminal_mut(&mut self) -> Option<&mut TerminalScreen> {
-        let id = self.active_session_id.as_deref()?;
-        self.right_pane.terminal_for_session_mut(id)
+        let key = self.active_terminal_session_key()?;
+        self.right_pane.terminal_for_session_mut(&key)
     }
 
     /// Appends local file paths to the composer attachment list, deduplicating by path.

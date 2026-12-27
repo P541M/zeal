@@ -591,12 +591,13 @@ pub fn commands_for_right_tab(
         }
         RightPaneTab::Checkpoints => vec![ClientCommand::ListCheckpoints { session_id }],
         RightPaneTab::Terminal => {
-            if state.right_pane.terminal_for_session(&session_id).is_none() {
+            let term_key = state.right_pane.active_terminal_key(&session_id);
+            if state.right_pane.terminal_for_session(&term_key).is_none() {
                 let rows = term_rows.max(2);
                 let cols = term_cols.max(2);
-                state.right_pane.open_terminal(&session_id, rows, cols);
+                state.right_pane.open_terminal(&term_key, rows, cols);
                 vec![ClientCommand::StartTerminal {
-                    session_id,
+                    session_id: term_key,
                     cols,
                     rows,
                 }]

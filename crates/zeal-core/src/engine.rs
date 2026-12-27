@@ -2967,8 +2967,12 @@ impl CoreEngine {
                     return Ok(CommandOutcome::Rejected { reason });
                 }
                 let store = Arc::clone(&self.store);
-                let sid = session_id.clone();
-                let session = blocking(move || store.get_session(&sid)).await?;
+                let base_sid = session_id
+                    .split("--term-")
+                    .next()
+                    .unwrap_or(&session_id)
+                    .to_string();
+                let session = blocking(move || store.get_session(&base_sid)).await?;
                 let root_use = match self.use_root(&session.workspace_root).await? {
                     Ok(root_use) => root_use,
                     Err(reason) => return Ok(CommandOutcome::Rejected { reason }),

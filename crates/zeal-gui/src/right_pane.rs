@@ -34,6 +34,26 @@ pub enum RightPaneTab {
     Terminal,
 }
 
+impl RightPaneTab {
+    /// Returns `true` for tool kinds that support multiple simultaneous tabs.
+    #[must_use]
+    pub const fn allows_multiple(self) -> bool {
+        matches!(
+            self,
+            Self::Terminal | Self::SideChat | Self::Files | Self::Diffs
+        )
+    }
+}
+
+/// One open tab instance inside the Right Pane's tab strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RightPaneTabEntry {
+    pub id: u64,
+    pub kind: RightPaneTab,
+    /// 1-based instance number among tabs of the same `kind`.
+    pub instance: u32,
+}
+
 /// One question/answer exchange inside the Side Chat tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SideChatEntry {
@@ -1255,12 +1275,18 @@ fn normalize_workspace_key(path: &str) -> String {
     }
 }
 
-/// Aggregate state for the tabbed Right Pane, including per-session terminals.
+/// Aggregate state for the tabbed Right Pane, including per-session terminals
+/// and multi-instance tabs for Terminal, Side Chat, Files, and Review.
 #[derive(Debug)]
 pub struct RightPaneState {
     pub active_tab: RightPaneTab,
-    /// Tabs currently opened by the user in the right pane's tab strip.
+    /// Distinct tab kinds currently open (synced with `tab_entries`).
     pub open_tabs: Vec<RightPaneTab>,
+    /// Ordered open tab instances in the right pane's tab strip.
+    pub tab_entries: Vec<RightPaneTabEntry>,
+    /// Currently active tab instance ID (if any).
+    pub active_tab_id: Option<u64>,
+    next_tab_id: u64,
     /// Whether the right pane is showing the centered tool launcher list instead
     /// of an open tab's view (e.g. on initial open or after clicking `+`).
     pub launcher_open: bool,
@@ -1268,6 +1294,10 @@ pub struct RightPaneState {
     pub diffs: DiffPanelState,
     pub files: FileViewerState,
     pub checkpoints: CheckpointsPanelState,
+    /// Saved per-tab-instance state for inactive tabs of multi-instance kinds.
+    side_chats_by_tab: HashMap<u64, SideChatPanelState>,
+    files_by_tab: HashMap<u64, FileViewerState>,
+    diffs_by_tab: HashMap<u64, DiffPanelState>,
     pub terminals: HashMap<String, TerminalScreen>,
     /// Which output each terminal screen shows.
     terminal_positions: HashMap<String, TerminalPosition>,
@@ -1278,11 +1308,17 @@ impl Default for RightPaneState {
         Self {
             active_tab: RightPaneTab::default(),
             open_tabs: Vec::new(),
+            tab_entries: Vec::new(),
+            active_tab_id: None,
+            next_tab_id: 1,
             launcher_open: true,
             side_chat: SideChatPanelState::default(),
             diffs: DiffPanelState::default(),
             files: FileViewerState::default(),
             checkpoints: CheckpointsPanelState::default(),
+            side_chats_by_tab: HashMap::new(),
+            files_by_tab: HashMap::new(),
+            diffs_by_tab: HashMap::new(),
             terminals: HashMap::new(),
             terminal_positions: HashMap::new(),
         }
@@ -1296,13 +1332,116 @@ struct TerminalPosition {
 }
 
 impl RightPaneState {
-    /// Opens `tab` in the right pane's tab strip (without duplicating it) and
-    /// switches away from the launcher view to display it.
-    pub fn open_tab(&mut self, tab: RightPaneTab) {
-        if !self.open_tabs.contains(&tab) {
-            self.open_tabs.push(tab);
+    fn sync_open_tabs(&mut self) {
+        self.open_tabs.clear();
+        for entry in &self.tab_entries {
+            if !self.open_tabs.contains(&entry.kind) {
+                self.open_tabs.push(entry.kind);
+            }
         }
+    }
+
+    fn save_active_tab_state(&mut self) {
+        let Some(active_id) = self.active_tab_id else {
+            return;
+        };
+        let Some(entry) = self.tab_entries.iter().find(|e| e.id == active_id).copied() else {
+            return;
+        };
+        match entry.kind {
+            RightPaneTab::SideChat => {
+                let state = std::mem::take(&mut self.side_chat);
+                self.side_chats_by_tab.insert(active_id, state);
+            }
+            RightPaneTab::Files => {
+                let state = std::mem::take(&mut self.files);
+                self.files_by_tab.insert(active_id, state);
+            }
+            RightPaneTab::Diffs => {
+                let state = std::mem::take(&mut self.diffs);
+                self.diffs_by_tab.insert(active_id, state);
+            }
+            RightPaneTab::Terminal | RightPaneTab::Checkpoints => {}
+        }
+    }
+
+    fn load_tab_state(&mut self, entry: RightPaneTabEntry) {
+        match entry.kind {
+            RightPaneTab::SideChat => {
+                self.side_chat = self.side_chats_by_tab.remove(&entry.id).unwrap_or_default();
+            }
+            RightPaneTab::Files => {
+                self.files = self.files_by_tab.remove(&entry.id).unwrap_or_default();
+            }
+            RightPaneTab::Diffs => {
+                self.diffs = self.diffs_by_tab.remove(&entry.id).unwrap_or_default();
+            }
+            RightPaneTab::Terminal | RightPaneTab::Checkpoints => {}
+        }
+    }
+
+    fn next_instance_number(&self, kind: RightPaneTab) -> u32 {
+        let used: HashSet<u32> = self
+            .tab_entries
+            .iter()
+            .filter(|e| e.kind == kind)
+            .map(|e| e.instance)
+            .collect();
+        let mut n = 1u32;
+        while used.contains(&n) {
+            n += 1;
+        }
+        n
+    }
+
+    /// Opens `tab` in the right pane's tab strip (focusing an existing instance
+    /// if already open, or creating one) and switches away from the launcher.
+    pub fn open_tab(&mut self, tab: RightPaneTab) {
+        if let Some(existing) = self.tab_entries.iter().find(|e| e.kind == tab).copied() {
+            self.activate_tab_id(existing.id);
+        } else {
+            self.open_new_tab(tab);
+        }
+    }
+
+    /// Opens a fresh tab instance for `tab` when `tab.allows_multiple()`, or
+    /// focuses the existing tab for singleton kinds (`Checkpoints`).
+    pub fn open_new_tab(&mut self, tab: RightPaneTab) -> u64 {
+        if !tab.allows_multiple()
+            && let Some(existing) = self.tab_entries.iter().find(|e| e.kind == tab).copied()
+        {
+            self.activate_tab_id(existing.id);
+            return existing.id;
+        }
+        self.save_active_tab_state();
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let instance = self.next_instance_number(tab);
+        let entry = RightPaneTabEntry {
+            id,
+            kind: tab,
+            instance,
+        };
+        self.tab_entries.push(entry);
+        self.active_tab_id = Some(id);
         self.active_tab = tab;
+        self.launcher_open = false;
+        self.load_tab_state(entry);
+        self.sync_open_tabs();
+        id
+    }
+
+    /// Activates an already-open tab instance by its unique `id`.
+    pub fn activate_tab_id(&mut self, id: u64) {
+        let Some(entry) = self.tab_entries.iter().find(|e| e.id == id).copied() else {
+            return;
+        };
+        if self.active_tab_id != Some(id) {
+            self.save_active_tab_state();
+            self.active_tab_id = Some(id);
+            self.active_tab = entry.kind;
+            self.load_tab_state(entry);
+        }
         self.launcher_open = false;
     }
 
@@ -1311,17 +1450,105 @@ impl RightPaneState {
         self.launcher_open = true;
     }
 
-    /// Closes `tab` from the tab strip, falling back to an adjacent open tab or
-    /// returning to the launcher list when the last tab is closed.
+    /// Closes the active (or first) tab of kind `tab`.
     pub fn close_tab(&mut self, tab: RightPaneTab) {
-        let Some(pos) = self.open_tabs.iter().position(|t| *t == tab) else {
-            return;
-        };
-        self.open_tabs.remove(pos);
-        if self.open_tabs.is_empty() {
+        let target_id = self
+            .active_tab_id
+            .filter(|id| {
+                self.tab_entries
+                    .iter()
+                    .any(|e| e.id == *id && e.kind == tab)
+            })
+            .or_else(|| {
+                self.tab_entries
+                    .iter()
+                    .find(|e| e.kind == tab)
+                    .map(|e| e.id)
+            });
+        if let Some(id) = target_id {
+            let _ = self.close_tab_id(id);
+        }
+    }
+
+    /// Closes the specific tab instance `id`, returning the removed entry.
+    pub fn close_tab_id(&mut self, id: u64) -> Option<RightPaneTabEntry> {
+        let pos = self.tab_entries.iter().position(|e| e.id == id)?;
+        let was_active = self.active_tab_id == Some(id);
+        let removed = self.tab_entries.remove(pos);
+        self.side_chats_by_tab.remove(&id);
+        self.files_by_tab.remove(&id);
+        self.diffs_by_tab.remove(&id);
+        if was_active {
+            match removed.kind {
+                RightPaneTab::SideChat => self.side_chat.clear(),
+                RightPaneTab::Files => self.files.reset(),
+                RightPaneTab::Diffs => self.diffs.reset(),
+                RightPaneTab::Terminal | RightPaneTab::Checkpoints => {}
+            }
+            self.active_tab_id = None;
+        }
+        self.sync_open_tabs();
+        if self.tab_entries.is_empty() {
             self.launcher_open = true;
-        } else if !self.launcher_open && self.active_tab == tab {
-            self.active_tab = self.open_tabs[pos.min(self.open_tabs.len() - 1)];
+            self.active_tab_id = None;
+        } else if was_active {
+            let next = self.tab_entries[pos.min(self.tab_entries.len() - 1)];
+            self.active_tab_id = Some(next.id);
+            self.active_tab = next.kind;
+            self.load_tab_state(next);
+        }
+        Some(removed)
+    }
+
+    /// Returns the currently active tab entry, if any (even if launcher is open).
+    #[must_use]
+    pub fn active_entry(&self) -> Option<RightPaneTabEntry> {
+        let id = self.active_tab_id?;
+        self.tab_entries.iter().find(|e| e.id == id).copied()
+    }
+
+    /// Returns the number of currently open tabs of kind `tab`.
+    #[must_use]
+    pub fn count_tabs_of_kind(&self, tab: RightPaneTab) -> usize {
+        self.tab_entries.iter().filter(|e| e.kind == tab).count()
+    }
+
+    /// Returns the daemon/screen terminal key for a specific tab entry.
+    /// Instance 1 uses the raw `session_id` for full compatibility with daemon/TUI;
+    /// extra terminal tabs get isolated `"{session_id}--term-{id}"` PTY keys.
+    #[must_use]
+    pub fn terminal_key_for_entry(session_id: &str, entry: RightPaneTabEntry) -> String {
+        if entry.instance <= 1 {
+            session_id.to_string()
+        } else {
+            format!("{session_id}--term-{}", entry.id)
+        }
+    }
+
+    /// Returns the terminal key for the currently active terminal tab (or `session_id`
+    /// when no secondary terminal tab is active).
+    #[must_use]
+    pub fn active_terminal_key(&self, session_id: &str) -> String {
+        if let Some(entry) = self.active_entry()
+            && entry.kind == RightPaneTab::Terminal
+        {
+            return Self::terminal_key_for_entry(session_id, entry);
+        }
+        session_id.to_string()
+    }
+
+    /// Returns the open file path (if any) for a specific `Files` tab entry.
+    #[must_use]
+    pub fn open_file_path_for_tab(&self, entry: RightPaneTabEntry) -> Option<&str> {
+        if entry.kind != RightPaneTab::Files {
+            return None;
+        }
+        if self.active_tab_id == Some(entry.id) {
+            self.files.open_path.as_deref()
+        } else {
+            self.files_by_tab
+                .get(&entry.id)
+                .and_then(|f| f.open_path.as_deref())
         }
     }
 
@@ -1335,7 +1562,7 @@ impl RightPaneState {
     /// Returns the currently visible tab, or `None` when the launcher is shown.
     #[must_use]
     pub fn visible_tab(&self) -> Option<RightPaneTab> {
-        if self.launcher_open || self.open_tabs.is_empty() {
+        if self.launcher_open || self.tab_entries.is_empty() {
             None
         } else {
             Some(self.active_tab)
@@ -1349,6 +1576,9 @@ impl RightPaneState {
         self.diffs.reset();
         self.files.reset();
         self.checkpoints.reset();
+        self.side_chats_by_tab.clear();
+        self.files_by_tab.clear();
+        self.diffs_by_tab.clear();
     }
 
     /// Returns the terminal screen for `session_id`, if present.
@@ -1598,5 +1828,44 @@ mod tests {
         assert!(right.open_tabs.is_empty());
         assert!(right.launcher_open);
         assert_eq!(right.visible_tab(), None);
+    }
+
+    #[test]
+    fn right_pane_supports_multiple_terminal_side_chat_files_and_review_tabs() {
+        let mut right = RightPaneState::default();
+
+        // Open two Terminal tabs -> distinct PTY keys.
+        let t1 = right.open_new_tab(RightPaneTab::Terminal);
+        assert_eq!(right.active_terminal_key("sess-1"), "sess-1");
+        let t2 = right.open_new_tab(RightPaneTab::Terminal);
+        assert_ne!(t1, t2);
+        assert_eq!(right.count_tabs_of_kind(RightPaneTab::Terminal), 2);
+        assert_eq!(
+            right.active_terminal_key("sess-1"),
+            format!("sess-1--term-{t2}")
+        );
+
+        // Open two Files tabs -> independent open_path preserved across switches.
+        let f1 = right.open_new_tab(RightPaneTab::Files);
+        right.files.open_path = Some("src/main.rs".to_string());
+        let f2 = right.open_new_tab(RightPaneTab::Files);
+        assert_eq!(right.files.open_path, None);
+        right.files.open_path = Some("src/theme.rs".to_string());
+
+        right.activate_tab_id(f1);
+        assert_eq!(right.files.open_path.as_deref(), Some("src/main.rs"));
+        right.activate_tab_id(f2);
+        assert_eq!(right.files.open_path.as_deref(), Some("src/theme.rs"));
+
+        // History (Checkpoints) remains singleton.
+        let h1 = right.open_new_tab(RightPaneTab::Checkpoints);
+        let h2 = right.open_new_tab(RightPaneTab::Checkpoints);
+        assert_eq!(h1, h2);
+        assert_eq!(right.count_tabs_of_kind(RightPaneTab::Checkpoints), 1);
+
+        // Closing t2 leaves t1 intact.
+        let removed = right.close_tab_id(t2);
+        assert_eq!(removed.map(|e| e.id), Some(t2));
+        assert_eq!(right.count_tabs_of_kind(RightPaneTab::Terminal), 1);
     }
 }

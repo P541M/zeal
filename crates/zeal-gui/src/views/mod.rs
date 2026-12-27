@@ -1614,7 +1614,7 @@ impl ZealGuiApp {
     pub(crate) fn resize_terminal(&mut self, area: Size<Pixels>, cx: &mut Context<Self>) {
         self.terminal_area = Some(area);
         let (rows, cols) = self.terminal_grid();
-        let Some(session_id) = self.state.active_session_id.clone() else {
+        let Some(session_id) = self.state.active_terminal_session_key() else {
             return;
         };
         let Some(screen) = self.state.active_terminal_mut() else {
@@ -1658,6 +1658,25 @@ impl ZealGuiApp {
         self.state.right_pane_open = true;
         self.state.saved_panes_before_focus = None;
         self.state.right_pane.open_tab(tab);
+        self.after_right_tab_activated(tab, cx);
+    }
+
+    pub(crate) fn open_new_right_tab(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {
+        self.state.right_pane_open = true;
+        self.state.saved_panes_before_focus = None;
+        self.state.right_pane.open_new_tab(tab);
+        self.after_right_tab_activated(tab, cx);
+    }
+
+    pub(crate) fn activate_right_tab_id(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.state.right_pane_open = true;
+        self.state.saved_panes_before_focus = None;
+        self.state.right_pane.activate_tab_id(id);
+        let tab = self.state.right_pane.active_tab;
+        self.after_right_tab_activated(tab, cx);
+    }
+
+    fn after_right_tab_activated(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {
         if tab == RightPaneTab::Terminal {
             self.state.input_focus = InputFocus::Terminal;
         } else if self.state.input_focus == InputFocus::Terminal {
@@ -1669,8 +1688,20 @@ impl ZealGuiApp {
         cx.notify();
     }
 
-    pub(crate) fn close_right_tab(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {
-        self.state.right_pane.close_tab(tab);
+    pub(crate) fn close_right_tab_id(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(removed) = self.state.right_pane.close_tab_id(id)
+            && removed.kind == RightPaneTab::Terminal
+            && removed.instance > 1
+            && let Some(base_sid) = self.state.active_session_id.as_deref()
+        {
+            let term_key = crate::right_pane::RightPaneState::terminal_key_for_entry(
+                base_sid, removed,
+            );
+            self.state.right_pane.terminals.remove(&term_key);
+            self.send(ClientCommand::CloseTerminal {
+                session_id: term_key,
+            });
+        }
         match self.state.right_pane.visible_tab() {
             Some(RightPaneTab::Terminal) => {
                 self.state.input_focus = InputFocus::Terminal;
@@ -1699,9 +1730,13 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn toggle_right_launcher(&mut self, cx: &mut Context<Self>) {
-        if self.state.right_pane.launcher_open && !self.state.right_pane.open_tabs.is_empty() {
-            let tab = self.state.right_pane.active_tab;
-            self.select_right_tab(tab, cx);
+        if self.state.right_pane.launcher_open && !self.state.right_pane.tab_entries.is_empty() {
+            if let Some(id) = self.state.right_pane.active_tab_id {
+                self.activate_right_tab_id(id, cx);
+            } else {
+                let tab = self.state.right_pane.active_tab;
+                self.select_right_tab(tab, cx);
+            }
         } else {
             self.state.right_pane.show_launcher();
             if matches!(
@@ -1715,7 +1750,7 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn restart_terminal(&mut self, cx: &mut Context<Self>) {
-        let Some(session_id) = self.state.active_session_id.clone() else {
+        let Some(session_id) = self.state.active_terminal_session_key() else {
             return;
         };
         let (rows, cols) = self.terminal_grid();
@@ -1740,7 +1775,7 @@ impl ZealGuiApp {
 
     pub(crate) fn close_terminal(&mut self, cx: &mut Context<Self>) {
         if self.is_shell_running()
-            && let Some(session_id) = self.state.active_session_id.clone()
+            && let Some(session_id) = self.state.active_terminal_session_key()
         {
             self.state
                 .request_confirmation(PendingConfirmation::CloseTerminal { session_id });
@@ -2215,7 +2250,7 @@ impl ZealGuiApp {
         if ks.modifiers.platform && !paste {
             return false;
         }
-        let Some(session_id) = self.state.active_session_id.clone() else {
+        let Some(session_id) = self.state.active_terminal_session_key() else {
             return true;
         };
         let modes = self
