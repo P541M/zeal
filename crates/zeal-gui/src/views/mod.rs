@@ -104,7 +104,7 @@ pub(crate) fn text_tooltip(
 ) -> impl Fn(&mut Window, &mut gpui::App) -> gpui::AnyView + 'static {
     let text = text.into();
     let bg = tokens.popover_bg();
-    let border = tokens.border_hairline;
+    let border = tokens.border_subtle;
     let fg = tokens.text_primary;
     move |_w, cx| {
         let text = text.clone();
@@ -118,7 +118,7 @@ pub(crate) fn text_tooltip(
     }
 }
 
-/// Renders a crisp, blinking accent-colored vertical text caret with zero
+/// Renders a crisp, blinking neutral vertical text caret with zero
 /// layout width so focusing or blurring an input never shifts placeholder text.
 pub(crate) fn caret_bar(visible: bool, height_px: f32, tokens: &ThemeTokens) -> impl IntoElement {
     div()
@@ -131,12 +131,12 @@ pub(crate) fn caret_bar(visible: bool, height_px: f32, tokens: &ThemeTokens) -> 
         .child(
             div()
                 .absolute()
-                .left_0()
+                .left(px(-1.0))
                 .top(px(1.0))
                 .w(px(1.5))
                 .h(px(height_px))
                 .rounded_full()
-                .bg(ThemeTokens::color(tokens.accent))
+                .bg(ThemeTokens::color(tokens.text_primary))
                 .opacity(if visible { 1.0 } else { 0.0 }),
         )
 }
@@ -2163,8 +2163,8 @@ impl Render for ZealGuiApp {
         );
         let rendered_left_w = (full_left_w * left_progress).round();
         let rendered_right_w = (full_right_w * right_progress).round();
-        let left_handle_w = if self.state.left_pane_open && left_progress >= 0.95 {
-            6.0
+        let left_handle_w = if left_visible && rendered_left_w > 0.0 {
+            1.0
         } else {
             0.0
         };
@@ -2302,7 +2302,7 @@ impl Render for ZealGuiApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(ThemeTokens::color(tokens.bg_surface))
+            .bg(ThemeTokens::color(tokens.surface_chrome))
             .text_color(ThemeTokens::color(tokens.text_primary))
             .child(titlebar::render_titlebar(
                 self,
@@ -2419,43 +2419,47 @@ impl Render for ZealGuiApp {
                                         )),
                                 )
                             })
-                            .when(self.state.left_pane_open && left_progress >= 0.95, |el| {
+                            .when(left_visible && rendered_left_w > 0.0, |el| {
+                                let can_resize = self.state.left_pane_open && left_progress >= 0.95;
                                 el.child(
                                     div()
-                                        .id("left-pane-resize-handle")
-                                        .group("left-resize")
-                                        .cursor(CursorStyle::ResizeColumn)
-                                        .w(px(6.0))
+                                        .relative()
+                                        .w(px(1.0))
                                         .h_full()
                                         .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
-                                                if ev.click_count >= 2 {
-                                                    app.left_pane_width_override = None;
-                                                    app.resizing_pane = None;
-                                                } else {
-                                                    app.resizing_pane = Some(PaneResizeSide::Left);
-                                                }
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(2.0))
-                                                .h(px(36.0))
-                                                .rounded_full()
-                                                .bg(ThemeTokens::color(if resizing_left {
-                                                    tokens.accent
-                                                } else {
-                                                    tokens.bg_pill
-                                                }))
-                                                .opacity(if resizing_left { 1.0 } else { 0.0 })
-                                                .group_hover("left-resize", |s| s.opacity(1.0)),
-                                        ),
+                                        .bg(ThemeTokens::color(if resizing_left {
+                                            tokens.border_focus
+                                        } else {
+                                            tokens.border_hairline
+                                        }))
+                                        .when(can_resize, |divider| {
+                                            divider.child(
+                                                div()
+                                                    .id("left-pane-resize-handle")
+                                                    .cursor(CursorStyle::ResizeColumn)
+                                                    .absolute()
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .left(px(-3.0))
+                                                    .w(px(7.0))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(
+                                                            |app, ev: &MouseDownEvent, _w, cx| {
+                                                                if ev.click_count >= 2 {
+                                                                    app.left_pane_width_override =
+                                                                        None;
+                                                                    app.resizing_pane = None;
+                                                                } else {
+                                                                    app.resizing_pane =
+                                                                        Some(PaneResizeSide::Left);
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ),
+                                                    ),
+                                            )
+                                        }),
                                 )
                             })
                             .child(
@@ -2463,53 +2467,54 @@ impl Render for ZealGuiApp {
                                     .flex_1()
                                     .min_w_0()
                                     .min_h_0()
-                                    .mb_1p5()
-                                    .when(!left_visible, |el| el.ml_1p5())
-                                    .when(!right_visible, |el| el.mr_1p5())
-                                    .rounded_xl()
                                     .overflow_hidden()
-                                    .bg(ThemeTokens::color(tokens.bg_canvas))
+                                    .bg(ThemeTokens::color(tokens.surface_canvas))
                                     .flex()
                                     .flex_col()
                                     .child(body),
                             )
-                            .when(self.state.right_pane_open && right_progress >= 0.95, |el| {
+                            .when(right_visible && rendered_right_w > 0.0, |el| {
+                                let can_resize =
+                                    self.state.right_pane_open && right_progress >= 0.95;
                                 el.child(
                                     div()
-                                        .id("right-pane-resize-handle")
-                                        .group("right-resize")
-                                        .cursor(CursorStyle::ResizeColumn)
-                                        .w(px(6.0))
+                                        .relative()
+                                        .w(px(1.0))
                                         .h_full()
                                         .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
-                                                if ev.click_count >= 2 {
-                                                    app.right_pane_width_override = None;
-                                                    app.resizing_pane = None;
-                                                } else {
-                                                    app.resizing_pane = Some(PaneResizeSide::Right);
-                                                }
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(2.0))
-                                                .h(px(36.0))
-                                                .rounded_full()
-                                                .bg(ThemeTokens::color(if resizing_right {
-                                                    tokens.accent
-                                                } else {
-                                                    tokens.bg_pill
-                                                }))
-                                                .opacity(if resizing_right { 1.0 } else { 0.0 })
-                                                .group_hover("right-resize", |s| s.opacity(1.0)),
-                                        ),
+                                        .bg(ThemeTokens::color(if resizing_right {
+                                            tokens.border_focus
+                                        } else {
+                                            tokens.border_hairline
+                                        }))
+                                        .when(can_resize, |divider| {
+                                            divider.child(
+                                                div()
+                                                    .id("right-pane-resize-handle")
+                                                    .cursor(CursorStyle::ResizeColumn)
+                                                    .absolute()
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .left(px(-3.0))
+                                                    .w(px(7.0))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(
+                                                            |app, ev: &MouseDownEvent, _w, cx| {
+                                                                if ev.click_count >= 2 {
+                                                                    app.right_pane_width_override =
+                                                                        None;
+                                                                    app.resizing_pane = None;
+                                                                } else {
+                                                                    app.resizing_pane =
+                                                                        Some(PaneResizeSide::Right);
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ),
+                                                    ),
+                                            )
+                                        }),
                                 )
                             })
                             .when(right_visible && rendered_right_w > 0.0, |el| {

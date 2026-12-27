@@ -1,16 +1,16 @@
 //! Collapsible Left Pane: Workspaces & Threads (virtualized), Background Tasks,
 //! Delegated Subagents, and live Provider/ACP health badges.
 
-use crate::actions::{InputFocus, KeyTarget, PendingConfirmation, sanitize_single_line};
+use crate::actions::{InputFocus, PendingConfirmation, sanitize_single_line};
 use crate::anim::{ease_out_cubic, popup_duration};
 use crate::icons::{Icon, lucide_icon};
 use crate::right_pane::{LeftPaneState, format_relative_time, is_running, session_activity_ts};
 use crate::shortcuts::ShortcutAction;
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
-    Animation, AnimationExt, ClickEvent, Context, IntoElement, ParentElement, Styled, div,
-    prelude::*, px, uniform_list,
+    Animation, AnimationExt, ClickEvent, Context, FontWeight, IntoElement, ParentElement, Styled,
+    div, prelude::*, px, uniform_list,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeal_protocol::TaskStatus;
@@ -41,7 +41,6 @@ pub(crate) fn render_left_pane(
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let state = &app.state;
-    let filter = &state.left_pane.thread_filter;
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -137,11 +136,12 @@ pub(crate) fn render_left_pane(
                             .id(("pinned-hdr", idx))
                             .w_full()
                             .h(px(row_h))
-                            .px_2()
+                            .px_2p5()
                             .flex()
                             .items_center()
                             .gap_1()
-                            .text_xs()
+                            .text_size(px(font_size::SECTION_HEADER))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(ThemeTokens::color(tokens_copy.text_muted))
                             .child(lucide_icon(Icon::Pin, 11.0, tokens_copy.text_muted))
                             .child("Pinned")
@@ -150,10 +150,11 @@ pub(crate) fn render_left_pane(
                             .id(("ws-hdr", idx))
                             .w_full()
                             .h(px(row_h))
-                            .px_2()
+                            .px_2p5()
                             .flex()
                             .items_center()
-                            .text_xs()
+                            .text_size(px(font_size::SECTION_HEADER))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(ThemeTokens::color(tokens_copy.text_muted))
                             .truncate()
                             .child(name.clone())
@@ -163,13 +164,13 @@ pub(crate) fn render_left_pane(
                             .cursor_pointer()
                             .w_full()
                             .h(px(row_h))
-                            .px_2()
-                            .rounded_lg()
-                            .hover(|s| s.bg(ThemeTokens::color(tokens_copy.bg_surface_elevated)))
+                            .px_2p5()
+                            .rounded(px(radius::ROW))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens_copy.surface_subtle)))
                             .flex()
                             .items_center()
                             .gap_1()
-                            .text_xs()
+                            .text_size(px(font_size::SECTION_HEADER))
                             .text_color(ThemeTokens::color(tokens_copy.text_muted))
                             .child(lucide_icon(
                                 if *expanded {
@@ -258,19 +259,19 @@ pub(crate) fn render_left_pane(
                                 .cursor_pointer()
                                 .w_full()
                                 .h(px(row_h))
-                                .px_2()
-                                .rounded_lg()
+                                .px_2p5()
+                                .rounded(px(radius::ROW))
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap_1p5()
-                                .bg(ThemeTokens::color(if *active {
-                                    tokens_copy.accent_soft
-                                } else {
-                                    tokens_copy.bg_surface
-                                }))
-                                .hover(|s| {
-                                    s.bg(ThemeTokens::color(tokens_copy.bg_surface_elevated))
+                                .when(*active, |row| {
+                                    row.bg(ThemeTokens::color(tokens_copy.surface_active_item))
+                                })
+                                .when(!*active, |row| {
+                                    row.hover(|s| {
+                                        s.bg(ThemeTokens::color(tokens_copy.surface_subtle))
+                                    })
                                 })
                                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                                     app.state.left_pane.close_thread_menu();
@@ -280,8 +281,17 @@ pub(crate) fn render_left_pane(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_xs()
-                                        .text_color(ThemeTokens::color(tokens_copy.text_primary))
+                                        .text_size(px(font_size::BASE))
+                                        .font_weight(if *active {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(ThemeTokens::color(if *active {
+                                            tokens_copy.text_primary
+                                        } else {
+                                            tokens_copy.text_secondary
+                                        }))
                                         .truncate()
                                         .child(title.clone()),
                                 )
@@ -560,6 +570,12 @@ pub(crate) fn render_left_pane(
         }
     }
 
+    let action_row_h = if state.appearance.density.is_compact() {
+        26.0
+    } else {
+        30.0
+    };
+
     div()
         .id("left-pane")
         .w(px(width))
@@ -567,24 +583,24 @@ pub(crate) fn render_left_pane(
         .flex()
         .flex_col()
         .gap_2()
-        .bg(ThemeTokens::color(tokens.bg_surface))
-        // Top action list: New chat + Filter chats
+        .bg(ThemeTokens::color(tokens.surface_chrome))
+        // Top action list: New chat, Search, New project (borderless 30px rows)
         .child(
             div()
                 .px_2()
-                .pt_1()
+                .pt_2()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap_0p5()
                 .child(
                     div()
                         .id("left-new-session")
                         .cursor_pointer()
                         .w_full()
+                        .h(px(action_row_h))
                         .px_2p5()
-                        .py_1p5()
-                        .rounded_xl()
-                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                        .rounded(px(radius::ROW))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -598,7 +614,8 @@ pub(crate) fn render_left_pane(
                                 .child(lucide_icon(Icon::Plus, 14.0, tokens.text_secondary))
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(font_size::BASE))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(ThemeTokens::color(tokens.text_primary))
                                         .truncate()
                                         .child("New chat"),
@@ -607,7 +624,7 @@ pub(crate) fn render_left_pane(
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_xs()
+                                .text_size(px(font_size::CAPTION))
                                 .text_color(ThemeTokens::color(tokens.text_muted))
                                 .child(state.shortcuts.label(ShortcutAction::NewSession)),
                         )
@@ -617,20 +634,62 @@ pub(crate) fn render_left_pane(
                 )
                 .child(
                     div()
+                        .id("left-search-palette")
+                        .cursor_pointer()
+                        .w_full()
+                        .h(px(action_row_h))
+                        .px_2p5()
+                        .rounded(px(radius::ROW))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(lucide_icon(Icon::Search, 14.0, tokens.text_secondary))
+                                .child(
+                                    div()
+                                        .text_size(px(font_size::BASE))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ThemeTokens::color(tokens.text_primary))
+                                        .truncate()
+                                        .child("Search"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(font_size::CAPTION))
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child(state.shortcuts.label(ShortcutAction::Palette)),
+                        )
+                        .on_click(cx.listener(|app, _ev, window, cx| {
+                            app.focus_handle.focus(window);
+                            app.toggle_palette(cx);
+                        })),
+                )
+                .child(
+                    div()
                         .id("left-new-project")
                         .cursor_pointer()
                         .w_full()
+                        .h(px(action_row_h))
                         .px_2p5()
-                        .py_1p5()
-                        .rounded_xl()
-                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                        .rounded(px(radius::ROW))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                         .flex()
                         .items_center()
                         .gap_2()
                         .child(lucide_icon(Icon::FolderPlus, 14.0, tokens.text_secondary))
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(font_size::BASE))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(ThemeTokens::color(tokens.text_primary))
                                 .truncate()
                                 .child("New project"),
@@ -639,62 +698,13 @@ pub(crate) fn render_left_pane(
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.open_new_project_modal(cx);
                         })),
-                )
-                .child(
-                    div()
-                        .id("thread-filter")
-                        .cursor_text()
-                        .w_full()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded_xl()
-                        .border_1()
-                        .border_color(ThemeTokens::color(tokens.border_hairline))
-                        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(if filter.is_empty() {
-                            tokens.text_muted
-                        } else {
-                            tokens.text_primary
-                        }))
-                        .child(lucide_icon(Icon::Search, 13.0, tokens.text_muted))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .when(
-                                    state.key_target() == KeyTarget::ThreadFilter
-                                        && filter.is_empty(),
-                                    |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
-                                )
-                                .child(div().min_w_0().truncate().child(if filter.is_empty() {
-                                    "Filter chats…".to_string()
-                                } else {
-                                    filter.clone()
-                                }))
-                                .when(
-                                    state.key_target() == KeyTarget::ThreadFilter
-                                        && !filter.is_empty(),
-                                    |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
-                                ),
-                        )
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            app.state.search_open = false;
-                            app.state.input_focus = InputFocus::ThreadFilter;
-                            cx.notify();
-                        })),
                 ),
         )
         .child(
             div()
                 .flex_1()
                 .min_h_0()
-                .p_1()
+                .px_2()
                 .flex()
                 .flex_col()
                 .child(threads_section),
@@ -702,46 +712,51 @@ pub(crate) fn render_left_pane(
         // Tasks & Subagents
         .child(
             div()
-                .px_2()
+                .px_2p5()
                 .py_1p5()
                 .flex()
                 .flex_col()
                 .gap_1()
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(font_size::SECTION_HEADER))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.text_muted))
                         .child("Tasks & Subagents"),
                 )
                 .child(tasks_list),
         )
-        // Settings gear trigger
+        // Clean, unboxed bottom Settings footer row flush with sidebar padding
         .child(
             div().px_2().pb_2().pt_1().child(
                 div()
                     .id("left-settings-btn")
                     .cursor_pointer()
                     .w_full()
-                    .px_2()
-                    .py_1p5()
-                    .rounded_lg()
-                    .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                    .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                    .h(px(action_row_h))
+                    .px_2p5()
+                    .rounded(px(radius::ROW))
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .text_xs()
-                    .text_color(ThemeTokens::color(tokens.text_primary))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap_2()
                             .child(lucide_icon(Icon::Settings, 14.0, tokens.text_secondary))
-                            .child("Settings"),
+                            .child(
+                                div()
+                                    .text_size(px(font_size::BASE))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ThemeTokens::color(tokens.text_primary))
+                                    .child("Settings"),
+                            ),
                     )
                     .child(
                         div()
+                            .text_size(px(font_size::CAPTION))
                             .text_color(ThemeTokens::color(tokens.text_muted))
                             .child(state.shortcuts.label(ShortcutAction::Settings)),
                     )
@@ -810,9 +825,9 @@ pub(crate) fn render_thread_menu_overlay(
                     .top(px(top_px))
                     .w(px(menu_w))
                     .p_1()
-                    .rounded_xl()
+                    .rounded(px(radius::POPOVER))
                     .border_1()
-                    .border_color(ThemeTokens::color(tokens.border_hairline))
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
                     .bg(ThemeTokens::color(tokens.popover_bg()))
                     .shadow_lg()
                     .flex()

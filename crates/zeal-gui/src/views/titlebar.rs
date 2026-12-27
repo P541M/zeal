@@ -4,11 +4,11 @@
 
 use crate::actions::sanitize_single_line;
 use crate::icons::{Icon, lucide_icon};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
-    Context, Decorations, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window,
-    WindowControlArea, div, prelude::*, px, rgba,
+    Context, Decorations, FontWeight, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    Styled, Window, WindowControlArea, div, prelude::*, px, rgba,
 };
 
 /// Horizontal padding on macOS to clear the native traffic lights when windowed.
@@ -86,7 +86,7 @@ pub(crate) fn render_titlebar(
     let bar_height = if state.appearance.density.is_compact() {
         34.0
     } else {
-        42.0
+        38.0
     };
 
     let is_maximized = window.is_maximized();
@@ -108,7 +108,9 @@ pub(crate) fn render_titlebar(
         .pt(px(chrome.top_resize_inset_px))
         .pl(px(chrome.left_padding_px))
         .pr(px(chrome.right_padding_px))
-        .bg(ThemeTokens::color(tokens.bg_surface))
+        .bg(ThemeTokens::color(tokens.surface_chrome))
+        .border_b_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
         // Left cluster aligned over the left sidebar so the breadcrumb starts
         // right at the beginning of the chat pane.
         .child(
@@ -144,21 +146,6 @@ pub(crate) fn render_titlebar(
                                 .on_click(cx.listener(|app, _ev, _w, cx| {
                                     app.navigate_forward(cx);
                                 })),
-                        )
-                        .child(
-                            title_icon_btn("new-chat", Icon::Plus, true, tokens)
-                                .tooltip(text_tooltip("New chat (Ctrl+N)", tokens))
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
-                                    app.create_new_session(cx);
-                                })),
-                        )
-                        .child(
-                            title_icon_btn("toggle-search", Icon::Search, true, tokens)
-                                .tooltip(text_tooltip("Command palette (Ctrl+K)", tokens))
-                                .on_click(cx.listener(|app, _ev, window, cx| {
-                                    app.focus_handle.focus(window);
-                                    app.toggle_palette(cx);
-                                })),
                         ),
                 )
                 .child(
@@ -177,6 +164,7 @@ pub(crate) fn render_titlebar(
                 .flex_1()
                 .h_full()
                 .min_w_0()
+                .pl_3()
                 .pr_3()
                 .flex()
                 .items_center()
@@ -195,14 +183,14 @@ pub(crate) fn render_titlebar(
                                 .flex_shrink_0()
                                 .max_w(px(200.0))
                                 .truncate()
-                                .text_sm()
+                                .text_size(px(font_size::BASE))
                                 .text_color(ThemeTokens::color(tokens.text_muted))
                                 .child(sanitize_single_line(&project_name)),
                         )
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_sm()
+                                .text_size(px(font_size::BASE))
                                 .text_color(ThemeTokens::color(tokens.text_muted))
                                 .child("/"),
                         ),
@@ -217,13 +205,14 @@ pub(crate) fn render_titlebar(
                             .max_w(px(360.0))
                             .px_2()
                             .py_0p5()
-                            .rounded_md()
+                            .rounded(px(radius::CONTROL))
                             .border_1()
-                            .border_color(ThemeTokens::color(tokens.accent))
-                            .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                            .border_color(ThemeTokens::color(tokens.border_focus))
+                            .bg(ThemeTokens::color(tokens.surface_raised))
                             .flex()
                             .items_center()
-                            .text_sm()
+                            .text_size(px(font_size::BASE))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(ThemeTokens::color(tokens.text_primary))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -241,10 +230,10 @@ pub(crate) fn render_titlebar(
                             .max_w(px(360.0))
                             .px_1p5()
                             .py_0p5()
-                            .rounded_md()
+                            .rounded(px(radius::TRIGGER))
                             .when(can_rename, |el| {
                                 el.cursor_pointer()
-                                    .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                                     .tooltip(text_tooltip("Double-click to rename chat", tokens))
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -259,7 +248,8 @@ pub(crate) fn render_titlebar(
                             .when(!can_rename, |el| {
                                 el.window_control_area(WindowControlArea::Drag)
                             })
-                            .text_sm()
+                            .text_size(px(font_size::BASE))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(ThemeTokens::color(tokens.text_primary))
                             .truncate()
                             .child(sanitize_single_line(&state.session_title))
@@ -412,13 +402,13 @@ fn title_icon_btn(
         .id(id)
         .when(enabled, |el| el.cursor_pointer())
         .p_1p5()
-        .rounded_md()
+        .rounded(px(radius::CONTROL))
         .flex()
         .items_center()
         .justify_center()
         .hover(|s| {
             if enabled {
-                s.bg(ThemeTokens::color(tokens.bg_pill))
+                s.bg(ThemeTokens::color(tokens.surface_subtle))
             } else {
                 s
             }
