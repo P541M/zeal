@@ -119,16 +119,16 @@ pub fn native_arch() -> Option<FilterArch>;                          // None out
 #[cfg(target_os = "linux")] pub fn apply_to_current_thread(program: &[BpfInstruction]) -> io::Result<()>; // async-signal-safe, for pre_exec
 ```
 
-- [ ] **Step 1: Write the failing tests** with an interpreter for the used opcodes (`LD|W|ABS`, `JEQ`, `JGE`, `JSET`, `RET`) over a `seccomp_data` value
+- [x] **Step 1: Write the failing tests** with an interpreter for the used opcodes (`LD|W|ABS`, `JEQ`, `JGE`, `JSET`, `RET`) over a `seccomp_data` value
   - `ordinary_calls_are_allowed`: read, write, openat, execve, socket, connect, mmap, futex, clone with thread flags, `ioctl(TCGETS)`, both architectures.
   - `listed_calls_return_eperm`: every name of §4.4 with its number per architecture. The table in the test is written out by hand, not taken from the code.
   - `clone3_returns_enosys`; `clone_with_a_namespace_flag_returns_eperm` (each `CLONE_NEW*`); `terminal_injection_returns_eperm` (`TIOCSTI`, `TIOCLINUX`, also with bits set above 32).
   - `another_architecture_and_x32_calls_are_killed`.
   - `the_program_is_valid`: at most 4 096 instructions, jumps inside the program, every path ends in `RET`.
   - Linux only: `a_filtered_child_cannot_unshare` (child process calls `unshare(CLONE_NEWUSER)` and gets `EPERM`).
-- [ ] **Step 2:** `cargo test -p zeal-sandbox --test seccomp` → does not compile.
-- [ ] **Step 3: Implement.** Numbers as constants per architecture, with the source (kernel table name) in a comment. `apply_to_current_thread` sets `PR_SET_NO_NEW_PRIVS`, then `PR_SET_SECCOMP`.
-- [ ] **Step 4:** Checks. **Step 5:** `git commit -m "feat(sandbox): add a system call filter for linux"`
+- [x] **Step 2:** `cargo test -p zeal-sandbox --test seccomp` → does not compile.
+- [x] **Step 3: Implement.** Numbers as constants per architecture, with the source (kernel table name) in a comment. `apply_to_current_thread` sets `PR_SET_NO_NEW_PRIVS`, then `PR_SET_SECCOMP`.
+- [x] **Step 4:** Checks. **Step 5:** `git commit -m "feat(sandbox): add a system call filter for linux"`
 
 ### Task 3: Launcher, Linux and macOS
 

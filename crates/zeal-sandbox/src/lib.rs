@@ -7,6 +7,7 @@
 pub mod net_policy;
 mod policy;
 pub mod proxy;
+pub mod seccomp;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -20,6 +21,9 @@ pub use policy::{
     build_seatbelt_profile, clean_temp_path, validate_policy,
 };
 pub use proxy::{Dialer, NetProxy, ProxyShared, ProxyStream, SystemDialer, serve_connection};
+#[cfg(target_os = "linux")]
+pub use seccomp::apply_to_current_thread;
+pub use seccomp::{BpfInstruction, FilterArch, filter_program, native_arch};
 #[cfg(windows)]
 pub use windows::{JobObjectGuard, attach_pid_to_sandbox_job, create_restricted_token};
 
