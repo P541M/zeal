@@ -159,12 +159,12 @@ zeal daemon stop [--force]             // exit 0 stopped or not running; 3 busy
 
 **Interfaces — Produces:** `cargo bench -p zeal-cli --bench budgets [-- --enforce] [-- --json]`; four measurements with names `attach`, `attach_large_session`, `tui_frame`, `gui_deltas` and the budgets of §3.7; at least 50 samples each (10 for `attach_large_session`), first sample dropped.
 
-- [ ] **Step 1:** Write the bench: real `DaemonServer` and `DaemonClient` with an own endpoint and `TempDir`; echo backend; `TuiApp::render` on ratatui's `TestBackend` with 120×40; GUI state without a window. A unit test for the percentile function: `p95_of_1_to_100_is_95`.
-- [ ] **Step 2:** `cargo bench -p zeal-cli --bench budgets -- --json`. Expected: one JSON object with four names, each `median_ms`, `p95_ms`, `budget_ms`.
-- [ ] **Step 3:** Set the release profile of §3.7. Note size of `zeal.exe` and build time before and after. If `lto = "thin"` makes the build fail for lack of memory, use `lto = false` and record why.
-- [ ] **Step 4:** For each value over budget: find the cause with timings in the bench, fix it with a test that shows the unnecessary work (for example a count of renders or queries), measure again. A cause in a file that another task of this wave owns is only recorded.
-- [ ] **Step 5:** `docs/PERFORMANCE.md`: command, table with date, processor class and results, how to check GPUI frame time by hand. No names of people or computers.
-- [ ] **Step 6:** Checks, then `git commit -m "perf: measure attach and frame budgets and tune the release build"`
+- [x] **Step 1:** Write the bench: real `DaemonServer` and `DaemonClient` with an own endpoint and `TempDir`; echo backend; `TuiApp::render` on ratatui's `TestBackend` with 120×40; GUI state without a window. A unit test for the percentile function: `p95_of_1_to_100_is_95`.
+- [x] **Step 2:** `cargo bench -p zeal-cli --bench budgets -- --json`. Expected: one JSON object with four names, each `median_ms`, `p95_ms`, `budget_ms`.
+- [x] **Step 3:** Set the release profile of §3.7. Note size of `zeal.exe` and build time before and after. If `lto = "thin"` makes the build fail for lack of memory, use `lto = false` and record why.
+- [x] **Step 4:** For each value over budget: find the cause with timings in the bench, fix it with a test that shows the unnecessary work (for example a count of renders or queries), measure again. A cause in a file that another task of this wave owns is only recorded.
+- [x] **Step 5:** `docs/PERFORMANCE.md`: command, table with date, processor class and results, how to check GPUI frame time by hand. No names of people or computers.
+- [x] **Step 6:** Checks, then `git commit -m "perf: measure attach and frame budgets and tune the release build"`
 
 ### Task 5: Keybinding presets
 

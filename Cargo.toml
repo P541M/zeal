@@ -88,3 +88,9 @@ unsafe_op_in_unsafe_fn = "warn"
 
 [workspace.lints.clippy]
 all = "warn"
+
+# Unwinding stays: a panic in one task must not end the daemon.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
