@@ -93,17 +93,17 @@ impl NetProxy {
 pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream: S, shared: Arc<ProxyShared>);
 ```
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
   - `patterns_that_parse`: `example.com`, `Example.COM.` → `example.com`, `*.example.com:8443`, `127.0.0.1:3000`, `[::1]:3000`, `localhost`. `patterns_that_do_not`: `*`, `*.`, `http://a`, `a/b`, `a b`, `a:0`, `a:70000`, `a.*.b`, `münchen.de`, empty.
   - `wildcards_do_not_match_the_domain_itself`; `ports_default_to_80_and_443` (22 refused); `loopback_patterns_match_every_port`.
   - `rules_apply_in_order`: a port in both internal lists is refused; `block` beats `allow`.
   - `addresses`: a table with every row of §4.1, including `::ffff:127.0.0.1`, `64:ff9b::7f00:1`, `2002:7f00:1::`, `100.64.0.1`, `0.0.0.0`, `fd00:ec2::254`.
   - `the_gate_opens_only_local_names`: gate open: `localhost:3000` passes, `rebind.example.com` → `127.0.0.1` does not.
   - Proxy with a fake dialer: `connect_tunnels_both_ways`; `plain_http_is_rewritten` (origin-form path, one `Host`, no `Proxy-*`, `Connection: close`); `one_bad_answer_refuses_the_request`; `the_checked_address_is_dialled` (dialer changes its answer at the second call; `resolve` called once); `refused_hosts_get_403_with_the_name`; `ambiguous_requests_get_400` (each case of Review Focus 3); `a_large_or_slow_head_is_closed` (paused time); `the_257th_connection_is_refused`; `a_new_policy_applies_to_new_connections`; `dropping_the_proxy_closes_the_port`.
-- [ ] **Step 2:** `cargo test -p zeal-sandbox --test net_policy --test net_proxy` → does not compile.
-- [ ] **Step 3: Implement** §4.1 and §4.2. The parser of request heads is one pure function: `fn parse_head(bytes: &[u8]) -> Result<ProxyRequest, HeadError>`.
-- [ ] **Step 4:** Targeted tests, then the checks. Expected: pass.
-- [ ] **Step 5:** `git commit -m "feat(sandbox): add host rules and a checking forward proxy"`
+- [x] **Step 2:** `cargo test -p zeal-sandbox --test net_policy --test net_proxy` → does not compile.
+- [x] **Step 3: Implement** §4.1 and §4.2. The parser of request heads is one pure function: `fn parse_head(bytes: &[u8]) -> Result<ProxyRequest, HeadError>`.
+- [x] **Step 4:** Targeted tests, then the checks. Expected: pass.
+- [x] **Step 5:** `git commit -m "feat(sandbox): add host rules and a checking forward proxy"`
 
 ### Task 2: System call filter
 
