@@ -608,7 +608,8 @@ impl SandboxNetwork {
     /// of Zeal that the process of the policy may reach.
     ///
     /// With a list, the process gets out through the proxy only. If there is no proxy, it
-    /// does not get out at all.
+    /// does not get out at all. A Windows container has no other way out, so it gets the
+    /// proxy without a list too, which then allows every public host.
     pub(crate) fn apply(
         &self,
         settings: &SandboxSettings,
@@ -617,7 +618,7 @@ impl SandboxNetwork {
     ) {
         if policy.mode == SandboxMode::Off
             || !policy.allow_network
-            || settings.network_allowlist.is_empty()
+            || (settings.network_allowlist.is_empty() && !is_contained(policy))
         {
             return;
         }
@@ -626,7 +627,7 @@ impl SandboxNetwork {
             Err(err) => {
                 warn!(
                     error = %err,
-                    "network_allowlist: there is no proxy, so sandboxed processes get no network"
+                    "there is no network proxy, so sandboxed processes get no network"
                 );
                 policy.allow_network = false;
             }
@@ -645,7 +646,7 @@ impl SandboxNetwork {
         self.apply(settings, port, policy);
         // A Windows container shares loopback ports with the host, so what is passed
         // through to the host is on IPv6 inside it.
-        let contained = cfg!(windows) && policy.mode != SandboxMode::Off && policy.app_container;
+        let contained = is_contained(policy);
         bridge_url.map(|url| {
             if contained {
                 url.replacen("//127.0.0.1:", "//[::1]:", 1)
@@ -718,6 +719,11 @@ impl SandboxNetwork {
         let local = listen_local(&proxy, &self.state_dir)?;
         Ok(RunningProxy { proxy, local })
     }
+}
+
+/// Whether the process of `policy` runs in a Windows container.
+fn is_contained(policy: &SandboxPolicy) -> bool {
+    cfg!(windows) && policy.mode != SandboxMode::Off && policy.app_container
 }
 
 /// A Windows container reaches the proxy through a named pipe.
@@ -805,6 +811,38 @@ mod tests {
         assert_eq!(applied, built);
         assert_eq!(built.proxy, None);
         assert!(built.allow_network && !built.app_container);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_container_without_a_list_still_has_a_network() {
+        let settings = SandboxSettings {
+            app_container: true,
+            ..SandboxSettings::default()
+        };
+        let network = SandboxNetwork::new(PathBuf::from("state/zeal"));
+        let mut policy = turn_policy(&settings);
+        let url = Some("http://127.0.0.1:5000/mcp".to_string());
+        let url = network.apply_for_agent(&settings, url, &mut policy);
+        // The bridge is only reachable if its port is passed through.
+        assert_eq!(url.as_deref(), Some("http://[::1]:5000/mcp"));
+        assert!(policy.allow_network);
+        let endpoint = policy.proxy.expect("the only way out of a container");
+        assert!(endpoint.local.is_some());
+        assert_eq!(endpoint.passthrough, [5000]);
+        // Without a list there is no limit on hosts.
+        let rules = network_rules(&settings, Some(5000));
+        assert_eq!(rules.default, NetDefault::Public);
+
+        // Without network access it stays closed.
+        let closed = SandboxSettings {
+            allow_network: false,
+            ..settings
+        };
+        let mut policy = turn_policy(&closed);
+        network.apply(&closed, None, &mut policy);
+        assert_eq!(policy.proxy, None);
+        assert!(!policy.allow_network);
     }
 
     #[test]

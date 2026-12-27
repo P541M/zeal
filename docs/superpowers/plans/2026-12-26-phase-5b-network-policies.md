@@ -227,7 +227,7 @@ impl SandboxNetwork { pub(crate) fn new(state_dir: PathBuf) -> Arc<Self>;
     pub(crate) fn settings_changed(&self, settings: &SandboxSettings); }
 ```
 
-`apply`: empty list → unchanged. List and `allow_network` → start the proxy if needed, set `policy.proxy`. Start fails → `policy.allow_network = false`, `warn!`, so the process is blocked or refused. Socket: `<state_dir>/sandbox/net.sock`, made readable for the sandbox by the bind only; pipe: `\\.\pipe\zeal-net-<random>`.
+`apply`: empty list → unchanged, except in a Windows container, whose only way out is the proxy. List and `allow_network` → start the proxy if needed, set `policy.proxy`. Start fails → `policy.allow_network = false`, `warn!`, so the process is blocked or refused. Socket: `<state_dir>/sandbox/net.sock`, made readable for the sandbox by the bind only; pipe: `\\.\pipe\zeal-net-<random>`.
 
 - [x] **Step 1: Write the failing tests**
   - `config`: `a_list_with_mode_off_is_an_error`, `app_container_with_mode_off_is_an_error`, `an_unreadable_entry_names_its_text`, `a_project_file_cannot_set_network_keys`, `old_files_load_unchanged`.

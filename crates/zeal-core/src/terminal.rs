@@ -16,9 +16,7 @@ use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::warn;
-#[cfg(windows)]
-use zeal_protocol::SandboxMode;
-use zeal_protocol::{EventEnvelope, ServerEvent};
+use zeal_protocol::{EventEnvelope, SandboxMode, ServerEvent};
 use zeal_sandbox::{SandboxPolicy, SandboxRunner};
 
 /// Minimum allowed terminal columns or rows.

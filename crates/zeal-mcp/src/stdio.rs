@@ -199,7 +199,9 @@ impl StdioClient {
         let resolved = resolve_outside_workspace(Path::new(program), &spec.workspace_root)
             .map_err(|e| McpError::Start(cleaner.clean_detail(&e.to_string())))?;
 
-        let mut env_vars = build_child_env_os(std::env::vars_os(), &spec.config.env, resolved_env);
+        let env_vars = build_child_env_os(std::env::vars_os(), &spec.config.env, resolved_env);
+        #[cfg(windows)]
+        let mut env_vars = env_vars;
         #[cfg(windows)]
         set_env_var_os(&mut env_vars, "NoDefaultCurrentDirectoryInExePath", "1");
 

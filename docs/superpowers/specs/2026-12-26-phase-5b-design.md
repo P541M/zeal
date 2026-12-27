@@ -49,7 +49,7 @@
 
 - **Refused** means that the process does not start and the message names the setting. Linux without `bwrap` behaves like "Windows, default".
 - `mode = "off"` together with a non-empty `network_allowlist` or `app_container = true` is a config error, since nothing would enforce it.
-- `allow_network = false` wins over the list. An empty list means no host limit (behaviour of today).
+- `allow_network = false` wins over the list. An empty list means no host limit (behaviour of today). A Windows container has no way out of its own, so with an empty list it still uses the proxy, which then allows every public host, but no private address.
 - **Not covered, and documented:** the proxy sees host names, not content. A CDN that serves several hosts can carry traffic for a host that is not listed (domain fronting). An allowed host can forward data. Name lookups are done by the proxy only for allowed names, so DNS is no side channel.
 
 ---
@@ -74,7 +74,7 @@ IPv4 addresses inside IPv6 (`::ffff:`, `64:ff9b::/96`, `2002::/16`) are unpacked
 ### 4.2 Proxy (`zeal-sandbox::proxy`)
 HTTP/1.1 forward proxy on tokio, without new dependencies: `CONNECT host:port` and absolute-form requests (`GET http://…`). Head at most 16 KiB and 10 s; hop-by-hop headers removed, `Host` replaced by the checked authority, `Connection: close`, one request per connection. Both `Content-Length` and `Transfer-Encoding` in one request → 400. Refused → `403` with the text `Zeal network policy: <host:port> is not allowed`. At most 256 connections. It listens on `127.0.0.1:0`, on a Unix socket (`0600`), or on a named pipe with entries for the user and for the capability `zeal.net`, which every container of Zeal gets. Refusals are kept (last 50, host and port only) and logged at `info`.
 
-One proxy per daemon serves all sandboxes, since the list is global. It starts at the first sandboxed process with a non-empty list; a changed list applies at once to new connections. If it cannot start, network access counts as `false` (blocked or refused), never as open. The browsers of 5A have their own proxies.
+One proxy per daemon serves all sandboxes, since the list is global. It starts at the first sandboxed process with a non-empty list or in a Windows container; a changed list applies at once to new connections. If it cannot start, network access counts as `false` (blocked or refused), never as open. The browsers of 5A have their own proxies.
 
 ### 4.3 Launcher `zeal sandbox-exec`
 Hidden subcommand, handled in `main` before config and logging. The CLI registers its executable once (`zeal_sandbox::register_launcher(path)`). **Without a registered launcher the capabilities that need it are false**, so tests and other hosts of the library fail closed.
