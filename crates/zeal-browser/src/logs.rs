@@ -55,6 +55,14 @@ impl PageLog {
         entry
     }
 
+    /// Forgets the entries of the documents before the one at `url`, except the answers to
+    /// the request for that one, which come before it is shown.
+    pub fn start_origin(&mut self, url: &str) {
+        let url = display_url(url);
+        self.entries
+            .retain(|entry| entry.kind == BrowserLogKind::Request && entry.url == url);
+    }
+
     /// Returns buffered console and exception entries in chronological order.
     #[must_use]
     pub fn console(&self) -> Vec<BrowserLogEntry> {

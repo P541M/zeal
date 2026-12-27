@@ -509,6 +509,78 @@ async fn a_sub_agent_gets_an_error_instead_of_a_question() {
     harness.finish.notify_one();
 }
 
+/// The own prompt of an external program for `browser_eval_js`.
+fn eval_prompt(turn: &Turn) -> tokio::task::JoinHandle<BackendPermissionReply> {
+    tokio::spawn((turn.on_permission)(BackendPermissionQuery {
+        request_id: "1".to_string(),
+        tool_name: "mcp__zeal__zeal_browser_eval_js".to_string(),
+        input: json!({ "expression": "'EXPRMARKER'" }),
+    }))
+}
+
+#[tokio::test]
+async fn a_question_of_a_queued_task_shows_the_expression_and_does_not_store_it() {
+    let mut harness = Harness::new(BackendKind::Claude, AutonomyMode::Supervised).await;
+    let workspace_root = harness.dir.path().join("ws").to_string_lossy().into_owned();
+    harness
+        .command(ClientCommand::EnqueueTask {
+            workspace_root,
+            prompt: "go".to_string(),
+            backend: Some(BackendKind::Claude),
+            model: None,
+            acp_agent: None,
+            isolation: TaskIsolation::Local,
+            autonomy_mode: AutonomyMode::Supervised,
+            verification_gate: None,
+        })
+        .await;
+    let turn = harness.external_turn().await;
+    let asked = eval_prompt(&turn);
+    let event = harness
+        .wait_event(|event| matches!(event, ServerEvent::PermissionRequested { .. }))
+        .await;
+    let ServerEvent::PermissionRequested {
+        request_id,
+        session_id,
+        detail,
+        ..
+    } = event
+    else {
+        unreachable!("filtered above");
+    };
+    assert!(detail.contains("EXPRMARKER"), "{detail}");
+    let replayed = harness.engine.events_since(&session_id, 0).await;
+    assert!(format!("{replayed:?}").contains("EXPRMARKER"));
+    let stored = harness.store.events_since(&session_id, 0).expect("events");
+    assert!(!format!("{stored:?}").contains("EXPRMARKER"));
+
+    harness.approve(request_id).await;
+    let reply = tokio::time::timeout(WAIT, asked)
+        .await
+        .expect("answered")
+        .expect("reply");
+    assert!(matches!(reply, BackendPermissionReply::Allow { .. }));
+    let replayed = harness.engine.events_since(&session_id, 0).await;
+    assert!(!format!("{replayed:?}").contains("EXPRMARKER"));
+    harness.finish.notify_one();
+}
+
+#[tokio::test]
+async fn the_expression_of_a_dropped_question_is_forgotten() {
+    let mut harness = Harness::new(BackendKind::Claude, AutonomyMode::Supervised).await;
+    harness.prompt().await;
+    let turn = harness.external_turn().await;
+    let asked = eval_prompt(&turn);
+    harness.question().await;
+    asked.abort();
+    harness
+        .wait_event(|event| matches!(event, ServerEvent::PermissionResolved { .. }))
+        .await;
+    let replayed = harness.engine.events_since(&harness.session_id, 0).await;
+    assert!(!format!("{replayed:?}").contains("EXPRMARKER"));
+    harness.finish.notify_one();
+}
+
 #[tokio::test]
 async fn an_unanswered_bridge_question_ends_after_5_minutes() {
     let mut harness = Harness::new(BackendKind::Claude, AutonomyMode::Supervised).await;

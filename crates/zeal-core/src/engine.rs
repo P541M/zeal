@@ -29,6 +29,7 @@ use crate::permissions::{
     canonicalize_with_ancestors, redact_secrets,
 };
 use crate::pins;
+use crate::questions::{self, LiveQuestion, LiveQuestions, Question};
 use crate::queue::{EnqueueTaskRequest, NoopNotifier, Notifier, QueueDeps, TaskQueueScheduler};
 use crate::routing::{RateLimitTracker, TRACKED_PROVIDERS};
 use crate::sandbox::{
@@ -277,9 +278,6 @@ struct EngineShared {
 /// See `EngineShared::browser_turns`.
 type BrowserTurns = Arc<std::sync::Mutex<HashMap<String, Arc<TurnScope>>>>;
 
-/// Full detail of open questions that must not be stored, by request id.
-type LiveQuestions = Arc<std::sync::Mutex<HashMap<String, String>>>;
-
 impl EngineShared {
     /// The same handles with the current settings, which the turn keeps to its end.
     fn for_next_turn(&self) -> Self {
@@ -297,51 +295,16 @@ impl EngineShared {
         )
     }
 
-    /// Stores and sends a `PermissionRequested`. With `stored_detail`, `detail` reaches the
-    /// clients of this run of the engine but is never written.
-    async fn ask_permission(
-        &self,
-        session_id: &str,
-        request_id: &str,
-        tool_name: &str,
-        summary: String,
-        detail: String,
-        stored_detail: Option<String>,
-    ) {
-        let detail = redact_secrets(&detail);
-        let event = |detail: String| ServerEvent::PermissionRequested {
-            request_id: request_id.to_string(),
-            session_id: session_id.to_string(),
-            tool_name: tool_name.to_string(),
-            summary: summary.clone(),
-            detail,
-        };
-        let Some(stored) = stored_detail else {
-            self.emit(session_id, event(detail)).await;
-            return;
-        };
-        // Known before the row exists, so that a replay never shows less than a live client.
-        self.live_questions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(request_id.to_string(), detail.clone());
-        let _guard = self.write_lock.lock().await;
-        let store = Arc::clone(&self.store);
-        let (sid, row) = (session_id.to_string(), event(stored));
-        match blocking(move || store.append_event(&sid, None, &row)).await {
-            Ok(mut envelope) => {
-                envelope.event = event(detail);
-                let _ = self.tx.send(envelope);
-            }
-            Err(err) => warn!(session_id, error = %err, "failed to persist event"),
-        }
-    }
-
-    fn forget_question(&self, request_id: &str) {
-        self.live_questions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(request_id);
+    /// See [`questions::ask`]. The question is open until the result is dropped.
+    async fn ask_permission(&self, question: Question) -> Option<LiveQuestion> {
+        questions::ask(
+            &self.store,
+            &self.write_lock,
+            &self.tx,
+            &self.live_questions,
+            question,
+        )
+        .await
     }
 
     /// The checkpoint service, if checkpoints are on.
@@ -1308,8 +1271,10 @@ impl CoreEngine {
                 Arc::clone(&child_pid_exit_hook),
             ),
         );
+        let live_questions = LiveQuestions::default();
         let queue = Arc::new(TaskQueueScheduler::new(
             QueueDeps {
+                live_questions: live_questions.clone(),
                 store: Arc::clone(&store),
                 write_lock: Arc::clone(&write_lock),
                 tx: tx.clone(),
@@ -1366,7 +1331,7 @@ impl CoreEngine {
             browser: None,
             browser_tx: broadcast::channel(browser::EVENT_CAPACITY).0,
             browser_turns: BrowserTurns::default(),
-            live_questions: LiveQuestions::default(),
+            live_questions,
         }
     }
 
@@ -1656,22 +1621,7 @@ impl CoreEngine {
             tokio::task::spawn_blocking(move || store.events_since(&session_id, last_seen_seq))
                 .await
                 .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))??;
-        let live = self
-            .live_questions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !live.is_empty() {
-            for envelope in &mut events {
-                if let ServerEvent::PermissionRequested {
-                    request_id, detail, ..
-                } = &mut envelope.event
-                    && let Some(full) = live.get(request_id)
-                {
-                    detail.clone_from(full);
-                }
-            }
-        }
-        drop(live);
+        self.live_questions.restore(&mut events);
         Ok(events)
     }
 
@@ -3522,7 +3472,7 @@ impl CoreEngine {
             bridge_url: Arc::clone(&self.bridge_url),
             browser: self.browser.clone(),
             browser_turns: Arc::clone(&self.browser_turns),
-            live_questions: Arc::clone(&self.live_questions),
+            live_questions: self.live_questions.clone(),
         }
     }
 
@@ -4872,15 +4822,8 @@ async fn evaluate_and_await_permission(
     // An agent over ACP names a browser tool only by the form of its arguments, which other
     // tools can have too. So hooks and the person who is asked get the input as it is.
     let known = crate::permissions::is_browser_call(&backend_name, &query.tool_name);
-    let live_detail = match safe_input {
-        None => None,
-        Some(_) if !known => Some(raw.clone()),
-        Some(_) => query
-            .input
-            .get("expression")
-            .and_then(serde_json::Value::as_str)
-            .map(|expression| format!("Run in the page:\n{expression}")),
-    };
+    let live_detail =
+        crate::permissions::live_detail(&backend_name, &query.tool_name, &query.input);
     let safe_input = safe_input.filter(|_: &serde_json::Value| known);
     let raw_args_json = storable.into_owned();
     let perm_req = ToolPermissionRequest {
@@ -5007,15 +4950,15 @@ async fn evaluate_and_await_permission(
                 Some(live) => (live, Some(detail)),
                 None => (detail, None),
             };
-            shared
-                .ask_permission(
-                    &session_id,
-                    &request_id,
-                    &query.tool_name,
+            let open = shared
+                .ask_permission(Question {
+                    session_id: session_id.clone(),
+                    request_id: request_id.clone(),
+                    tool_name: query.tool_name.clone(),
                     summary,
                     detail,
                     stored_detail,
-                )
+                })
                 .await;
 
             let (decision, deny_reason, decided_by) = tokio::select! {
@@ -5031,7 +4974,7 @@ async fn evaluate_and_await_permission(
             };
 
             guard.completed = true;
-            shared.forget_question(&request_id);
+            drop(open);
 
             // Files may have changed while the prompt was open.
             if decision != PermissionDecision::Deny

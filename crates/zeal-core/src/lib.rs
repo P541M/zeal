@@ -20,6 +20,7 @@ pub mod paths;
 pub mod permissions;
 pub mod pins;
 pub mod profile;
+mod questions;
 pub mod queue;
 pub mod review;
 pub mod routing;

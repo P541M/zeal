@@ -11,8 +11,10 @@ use crate::handoff::{HandoffRecord, build_handoff_bundle};
 use crate::hooks::{Hook, HookContext, HookSource, run_hook_in};
 use crate::orchestrator::Orchestrator;
 use crate::permissions::{
-    BrokerVerdict, PermissionBroker, PolicyOverlay, ToolPermissionRequest, redact_secrets,
+    BrokerVerdict, PermissionBroker, PolicyOverlay, ToolPermissionRequest, live_detail,
+    redact_secrets,
 };
+use crate::questions::{self, LiveQuestions, Question};
 use crate::routing::RateLimitTracker;
 use crate::sandbox::{build_queue_sandbox_policy, gate_sandbox_policy};
 use crate::storage::WorktreeUses;
@@ -121,6 +123,7 @@ pub(crate) struct QueueDeps {
     pub(crate) tx: broadcast::Sender<EventEnvelope>,
     pub(crate) backends: Arc<BackendRegistry>,
     pub(crate) broker: Arc<PermissionBroker>,
+    pub(crate) live_questions: LiveQuestions,
     pub(crate) pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
     pub(crate) rate_limits: Arc<RateLimitTracker>,
     pub(crate) capabilities: Arc<CapabilityRegistry>,
@@ -1106,6 +1109,12 @@ impl TaskQueueScheduler {
                     BrokerVerdict::Ask {
                         summary, detail, ..
                     } => {
+                        let live = live_detail(&req.backend, &query.tool_name, &query.input);
+                        // The user must see what would run, also what is never stored.
+                        let (detail, stored_detail) = match live {
+                            Some(live) => (live, Some(detail)),
+                            None => (detail, None),
+                        };
                         let request_id = Uuid::new_v4().to_string();
                         let (resp_tx, resp_rx) = oneshot::channel();
                         {
@@ -1120,17 +1129,18 @@ impl TaskQueueScheduler {
                                 },
                             );
                         }
-                        emit_session_event(
+                        let open = questions::ask(
                             &scheduler.deps.store,
                             &scheduler.deps.write_lock,
                             &scheduler.deps.tx,
-                            &session_id,
-                            ServerEvent::PermissionRequested {
-                                request_id: request_id.clone(),
+                            &scheduler.deps.live_questions,
+                            Question {
                                 session_id: session_id.clone(),
+                                request_id: request_id.clone(),
                                 tool_name: query.tool_name,
                                 summary: summary.clone(),
-                                detail: redact_secrets(&detail),
+                                detail,
+                                stored_detail,
                             },
                         )
                         .await;
@@ -1150,6 +1160,7 @@ impl TaskQueueScheduler {
                                 Err(_) => (PermissionDecision::Deny, Some("permission channel closed".to_string()), "cancelled"),
                             }
                         };
+                        drop(open);
 
                         emit_session_event(
                             &scheduler.deps.store,

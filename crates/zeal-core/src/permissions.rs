@@ -141,6 +141,23 @@ pub(crate) fn storable_args<'a>(backend: &str, tool_name: &str, raw: &'a str) ->
     Cow::Owned(Value::Object(kept).to_string())
 }
 
+/// What the user must see of a call before it runs, if [`storable_args`] leaves it out.
+#[must_use]
+pub(crate) fn live_detail(backend: &str, tool_name: &str, input: &Value) -> Option<String> {
+    let raw = input.to_string();
+    if matches!(storable_args(backend, tool_name, &raw), Cow::Borrowed(_)) {
+        return None;
+    }
+    // Over ACP the call may be of any tool, so all of it is shown.
+    if !is_browser_call(backend, tool_name) {
+        return Some(raw);
+    }
+    input
+        .get("expression")
+        .and_then(Value::as_str)
+        .map(|expression| format!("Run in the page:\n{expression}"))
+}
+
 /// What a browser call does, as one group of "Allow for session".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BrowserActionKind {
@@ -420,7 +437,9 @@ impl PermissionBroker {
             (Read, _) => approved,
             (_, AutonomyMode::Supervised | AutonomyMode::Plan) => false,
             (Open, _) => approved,
-            (Act | Eval, AutonomyMode::AutoWorkspace) => access.local || access.listed,
+            (Act, AutonomyMode::AutoWorkspace) => access.local || access.listed,
+            // A script can send data to any host that the network rules let the page reach.
+            (Eval, AutonomyMode::AutoWorkspace) => false,
             (Act | Eval, AutonomyMode::Yolo) => approved,
         };
         if allowed {

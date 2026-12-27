@@ -1666,9 +1666,10 @@ fn browser_matrix() {
         row("open opened", Open, false, false, true, "D?AA"),
         row("open other", Open, false, false, false, "D???"),
     ];
-    for action in [Act, Eval] {
-        rows.push(row("act local", action, true, false, true, "D?AA"));
-        rows.push(row("act listed", action, false, true, true, "D?AA"));
+    // A script in a page can send data to any public host, so it is asked about.
+    for (action, trusted) in [(Act, "D?AA"), (Eval, "D??A")] {
+        rows.push(row("act local", action, true, false, true, trusted));
+        rows.push(row("act listed", action, false, true, true, trusted));
         rows.push(row("act opened", action, false, false, true, "D??A"));
         rows.push(row("act unapproved", action, false, false, false, "D???"));
     }

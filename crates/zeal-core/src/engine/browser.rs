@@ -14,6 +14,7 @@ use crate::permissions::{
     BROWSER_TOOLS, BrokerVerdict, BrowserAccess, BrowserActionKind, PolicyOverlay, ToolActionKind,
     bridge_browser_tool, redact_secrets, storable_args,
 };
+use crate::questions;
 use crate::store::{PermissionAuditRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
 use serde_json::{Map, Value, json};
@@ -916,15 +917,15 @@ async fn ask(
         request_id: request_id.clone(),
         audit: Some(question.audit),
     };
-    shared
-        .ask_permission(
-            &caller.session_id,
-            &request_id,
-            question.tool,
-            question.summary,
-            question.detail,
-            question.stored_detail,
-        )
+    let live = shared
+        .ask_permission(questions::Question {
+            session_id: caller.session_id.clone(),
+            request_id: request_id.clone(),
+            tool_name: question.tool.to_string(),
+            summary: question.summary,
+            detail: question.detail,
+            stored_detail: question.stored_detail,
+        })
         .await;
 
     let limit = async {
@@ -960,7 +961,7 @@ async fn ask(
     };
     shared.pending_permissions.lock().await.remove(&request_id);
     open.audit = None;
-    shared.forget_question(&request_id);
+    drop(live);
     let _ = persist_and_broadcast(
         &shared.store,
         &shared.write_lock,
@@ -988,7 +989,6 @@ impl Drop for OpenQuestion {
         let Some(mut audit) = self.audit.take() else {
             return;
         };
-        self.shared.forget_question(&self.request_id);
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };

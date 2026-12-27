@@ -16,7 +16,7 @@ use crate::host::{BrowserProcess, ProcessCallbacks, spawn_browser};
 use crate::launch::LaunchSpec;
 use crate::logs::from_cdp;
 pub use crate::page::{ActionResult, OpenResult, PageAction};
-use crate::page::{Page, PageState, is_public, viewport};
+use crate::page::{Page, PageState, is_public, origin_of, viewport};
 use crate::url_policy::{Hop, Origin, PageUrl, decide_hop, display_url, parse_page_url};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -1459,6 +1459,14 @@ impl BrowserManager {
         let local_now = !is_public(&url);
         let crossed = page.update(|state| {
             let crossed = is_public(&state.url) != !local_now;
+            // Whoever may read this origin may not know what another one logged.
+            if origin_of(&state.url) != origin_of(&url) {
+                state.log.start_origin(&url);
+                let document = state.pending_request.take();
+                state
+                    .requests
+                    .retain(|request, _| Some(request) == document.as_ref());
+            }
             state.url = url;
             state.pending = None;
             state.pending_request = None;

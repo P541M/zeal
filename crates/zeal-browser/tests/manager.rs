@@ -932,6 +932,57 @@ async fn errors_are_attached_and_secrets_stay_out_of_debug_output() {
     assert!(!format!("{typed:?}").contains("hunter2"));
 }
 
+#[tokio::test]
+async fn logs_of_another_origin_are_gone() {
+    const NEXT: &str = "http://b.test/";
+    let f = Fixture::new();
+    f.open("s1", PUBLIC).await;
+    let browser = f.browser();
+    let session = browser.page_session(0);
+    let send = |method: &str, params: Value| {
+        browser.send(support::fake_cdp::event(Some(&session), method, params));
+    };
+    // Acts on the page at `url` until `done` accepts the text.
+    let read = async |url: &str, action: PageAction, done: &dyn Fn(&str) -> bool| {
+        timeout(WAIT, async {
+            loop {
+                if let Ok(result) = f.act(url, action.clone()).await
+                    && done(&result)
+                {
+                    return result;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the log in time")
+    };
+    send(
+        "Runtime.exceptionThrown",
+        json!({ "exceptionDetails": { "text": "private note" } }),
+    );
+    send(
+        "Network.responseReceived",
+        json!({ "response": { "url": "http://a.test/account", "status": 500 } }),
+    );
+    // A document answers before it is shown.
+    send(
+        "Network.responseReceived",
+        json!({ "response": { "url": NEXT, "status": 404 } }),
+    );
+    read(PUBLIC, PageAction::Console, &|text| {
+        text.contains("private note")
+    })
+    .await;
+
+    browser.commit(&session, NEXT);
+    let console = read(NEXT, PageAction::Console, &|_| true).await;
+    assert_eq!(console, "");
+    let requests = read(NEXT, PageAction::Requests, &|_| true).await;
+    assert!(requests.contains("404"), "{requests}");
+    assert!(!requests.contains("account"), "{requests}");
+}
+
 /// Needs an installed browser and the built `zeal` program.
 #[tokio::test]
 #[ignore = "needs an installed browser; set ZEAL_HOST_EXE to the built zeal program"]

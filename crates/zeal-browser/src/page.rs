@@ -119,7 +119,7 @@ pub(crate) fn is_public(url: &str) -> bool {
     !parse_page_url(url).is_ok_and(|page| page.local)
 }
 
-fn origin_of(url: &str) -> Option<Origin> {
+pub(crate) fn origin_of(url: &str) -> Option<Origin> {
     parse_page_url(url).ok().map(|page| page.origin)
 }
 
@@ -271,6 +271,16 @@ impl Page {
         }
     }
 
+    /// The state while its log is that of `expected`.
+    fn log_of(&self, expected: &Origin) -> Result<MutexGuard<'_, PageState>, BrowserError> {
+        let state = self.state();
+        if origin_of(&state.url).as_ref() == Some(expected) {
+            Ok(state)
+        } else {
+            Err(BrowserError::PageChanged)
+        }
+    }
+
     fn check_ref(&self, element: i64) -> Result<(), BrowserError> {
         if self.state().refs.contains(&element) {
             Ok(())
@@ -405,7 +415,7 @@ impl Page {
             }
             PageAction::Console => {
                 let lines: Vec<String> = self
-                    .state()
+                    .log_of(expected)?
                     .log
                     .console()
                     .iter()
@@ -415,7 +425,7 @@ impl Page {
             }
             PageAction::Requests => {
                 let lines: Vec<String> = self
-                    .state()
+                    .log_of(expected)?
                     .log
                     .requests()
                     .iter()

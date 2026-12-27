@@ -81,10 +81,13 @@ An **origin** is `scheme://host:port` in lower case with the default port left o
 | Read on other origin (after the user navigated there) | Deny | Ask | Ask | Ask |
 | Open approved origin | Deny | Ask | Allow | Allow |
 | Open other origin | Deny | Ask | Ask | Ask |
-| Click, type, eval on local or `allowed_origins` | Deny | Ask | Allow | Allow |
-| Click, type, eval on other approved origin | Deny | Ask | Ask | Allow |
+| Click, type on local or `allowed_origins` | Deny | Ask | Allow | Allow |
+| Click, type on other approved origin | Deny | Ask | Ask | Allow |
+| Eval on approved origin | Deny | Ask | Ask | Allow |
 | Anything the table of §3.2 refuses | Deny | Deny | Deny | Deny |
 
+- Eval asks in Auto-Workspace also on local pages: a script can send data to any public host, which opening that host would ask about.
+- The logs belong to the origin that is shown: they are emptied when the page moves to another one.
 - "Allow for session" is stored per action group and origin: `browser_open@<origin>`, `browser_read@<origin>`, `browser_act@<origin>`, `browser_eval@<origin>`.
 - The check runs in one place, the dispatcher in `engine/browser.rs`: current or target origin → `pre_tool` hooks → broker → ask → audit → execution with `expected_origin`. If the page moved meanwhile, the call fails with "the page changed; take a new snapshot".
 - Native calls skip the second question of the generic path; the dispatcher asks. Bridge calls may ask (limit 5 minutes) only for the root agent of an interactive turn. Sub-agents, queue tasks and reviewers get "this needs approval in an interactive session".

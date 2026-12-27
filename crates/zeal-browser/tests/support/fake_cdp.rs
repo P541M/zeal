@@ -259,7 +259,7 @@ impl FakeBrowser {
         change(&mut self.state.lock().expect("state").script);
     }
 
-    fn send(&self, message: Value) {
+    pub fn send(&self, message: Value) {
         let _ = self.out.send(message);
     }
 
