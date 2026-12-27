@@ -209,6 +209,40 @@ fn blend_rgb(base: u32, target: u32, weight: f32, alpha: u8) -> u32 {
     pack_rgba(mix(br, tr), mix(bg, tg), mix(bb, tb), alpha)
 }
 
+/// What is behind a frosted window is unknown, so text is measured over mid grey.
+const FROSTED_BACKDROP: u32 = 0x8080_80FF;
+/// Contrast that WCAG 2 asks of normal text.
+const MIN_TEXT_CONTRAST: f32 = 4.5;
+
+/// Draws `top` over the opaque colour `under`, according to the alpha of `top`.
+fn over(top: u32, under: u32) -> u32 {
+    let alpha = f32::from((top & 0xFF) as u8) / 255.0;
+    blend_rgb(under, top, alpha, 0xFF)
+}
+
+/// Relative luminance of WCAG 2.
+fn luminance(color: u32) -> f32 {
+    let linear = |channel: u8| {
+        let c = f32::from(channel) / 255.0;
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let (r, g, b) = unpack_rgb(color);
+    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+}
+
+/// Contrast ratio of WCAG 2 between text `fg` and its background `bg`, both
+/// `0xRRGGBBAA`, on a window whose background is the opaque colour `backdrop`.
+#[must_use]
+pub fn contrast_ratio(fg: u32, bg: u32, backdrop: u32) -> f32 {
+    let bg = over(bg, backdrop);
+    let (a, b) = (luminance(over(fg, bg)), luminance(bg));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
 /// Semantic RGBA palette for the Zeal GPUI frontend.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThemeTokens {
@@ -224,6 +258,8 @@ pub struct ThemeTokens {
     pub text_muted: u32,
     pub accent: u32,
     pub accent_soft: u32,
+    /// The accent as a text colour. `accent` itself is for borders, fills and icons.
+    pub accent_text: u32,
     pub success: u32,
     pub warning: u32,
     pub danger: u32,
@@ -233,8 +269,8 @@ impl ThemeTokens {
     /// Returns the semantic color palette for `(mode, surface)`.
     /// Colors are packed `0xRRGGBBAA`.
     #[must_use]
-    pub const fn for_mode(mode: ThemeMode, surface: SurfaceStyle) -> Self {
-        match (mode, surface) {
+    pub fn for_mode(mode: ThemeMode, surface: SurfaceStyle) -> Self {
+        let mut tokens = match (mode, surface) {
             (ThemeMode::Light, SurfaceStyle::Solid) => Self {
                 bg_canvas: 0xF7F7F5FF,
                 bg_surface: 0xFFFFFFFF,
@@ -245,11 +281,12 @@ impl ThemeTokens {
                 border_hairline: 0xDCDDDAFF,
                 text_primary: 0x1A1B1EFF,
                 text_secondary: 0x4A4E57FF,
-                text_muted: 0x7A808AFF,
+                text_muted: 0x666C74FF,
                 accent: 0xE8894FFF,
                 accent_soft: 0xFCECE0FF,
-                success: 0x1E7E4EFF,
-                warning: 0xB4690EFF,
+                accent_text: 0,
+                success: 0x1D7B4CFF,
+                warning: 0x9E5C0CFF,
                 danger: 0xC0392BFF,
             },
             (ThemeMode::Light, SurfaceStyle::Frosted) => Self {
@@ -262,12 +299,13 @@ impl ThemeTokens {
                 border_hairline: 0xC8CCC699,
                 text_primary: 0x18191CFF,
                 text_secondary: 0x444852FF,
-                text_muted: 0x6F7580FF,
+                text_muted: 0x5A5F68FF,
                 accent: 0xE28247FF,
                 accent_soft: 0xF9E6D8CC,
-                success: 0x1B7849FF,
-                warning: 0xAA620CFF,
-                danger: 0xB93426FF,
+                accent_text: 0,
+                success: 0x196D42FF,
+                warning: 0x8B500AFF,
+                danger: 0xB03124FF,
             },
             (ThemeMode::Dark, SurfaceStyle::Solid) => Self {
                 bg_canvas: 0x0A0A0BFF,
@@ -279,9 +317,10 @@ impl ThemeTokens {
                 border_hairline: 0x232327FF,
                 text_primary: 0xEDEDEEFF,
                 text_secondary: 0xA1A1AAFF,
-                text_muted: 0x6B6B73FF,
+                text_muted: 0x838389FF,
                 accent: 0xFFB380FF,
                 accent_soft: 0x2E2018FF,
+                accent_text: 0,
                 success: 0x52C480FF,
                 warning: 0xE0A243FF,
                 danger: 0xE86A60FF,
@@ -296,14 +335,35 @@ impl ThemeTokens {
                 border_hairline: 0xFFFFFF1C,
                 text_primary: 0xF0F0F2FF,
                 text_secondary: 0xACABB5FF,
-                text_muted: 0x767680FF,
+                text_muted: 0x919199FF,
                 accent: 0xFFBE92FF,
                 accent_soft: 0x35251CCC,
+                accent_text: 0,
                 success: 0x5CD08AFF,
                 warning: 0xEBB053FF,
                 danger: 0xF0776EFF,
             },
-        }
+        };
+        tokens.accent_text = tokens.readable_accent(mode);
+        tokens
+    }
+
+    /// The accent, mixed with black (light) or white (dark) in steps of 2 % until it is
+    /// readable on every background. The last step is plain black or white.
+    fn readable_accent(&self, mode: ThemeMode) -> u32 {
+        let toward = match mode {
+            ThemeMode::Light => 0x0000_00FF,
+            ThemeMode::Dark => 0xFFFF_FFFF,
+        };
+        let backgrounds = [self.bg_canvas, self.bg_surface, self.bg_surface_elevated];
+        (0..=50u8)
+            .map(|step| blend_rgb(self.accent, toward, f32::from(step) * 0.02, 0xFF))
+            .find(|&color| {
+                backgrounds.iter().all(|&background| {
+                    contrast_ratio(color, background, FROSTED_BACKDROP) >= MIN_TEXT_CONTRAST
+                })
+            })
+            .unwrap_or(toward)
     }
 
     /// Returns a palette with an optional `#rrggbb` accent override applied.
@@ -321,6 +381,7 @@ impl ThemeTokens {
             };
             self.accent = accent;
             self.accent_soft = blend_rgb(self.bg_surface, accent, weight, soft_alpha);
+            self.accent_text = self.readable_accent(mode);
         }
         self
     }

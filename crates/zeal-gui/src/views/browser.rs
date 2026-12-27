@@ -274,7 +274,7 @@ fn pill(
             tokens.bg_pill
         }))
         .text_color(ThemeTokens::color(if selected {
-            tokens.accent
+            tokens.accent_text
         } else {
             tokens.text_secondary
         }))
@@ -491,7 +491,7 @@ pub(crate) fn render_browser_tab(
                     .rounded_md()
                     .bg(ThemeTokens::color(tokens.accent_soft))
                     .text_xs()
-                    .text_color(ThemeTokens::color(tokens.accent))
+                    .text_color(ThemeTokens::color(tokens.accent_text))
                     .child("You control the browser. Press Escape twice to give it back."),
             )
         })

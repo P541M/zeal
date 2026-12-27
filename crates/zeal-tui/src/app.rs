@@ -241,6 +241,10 @@ pub struct TuiApp {
     outbox: Vec<ClientCommand>,
     /// History is being replayed; only live events may trigger commands.
     replaying: bool,
+    /// The version of the last update notice, which is not shown a second time.
+    announced_update: Option<String>,
+    /// An update notice that waits for the end of the replay.
+    pending_update_line: Option<String>,
     trust: Option<TrustReview>,
     /// Review the user closed without trusting. It does not open by itself again.
     dismissed_trust: Option<TrustReview>,
@@ -290,6 +294,8 @@ impl TuiApp {
             active_modal: ActiveModal::None,
             outbox: Vec::new(),
             replaying: true,
+            announced_update: None,
+            pending_update_line: None,
             trust: None,
             dismissed_trust: None,
             trust_requested: false,
@@ -816,6 +822,9 @@ impl TuiApp {
             }
             ServerEvent::ReplayComplete { .. } => {
                 self.replaying = false;
+                if let Some(line) = self.pending_update_line.take() {
+                    self.push_system(line);
+                }
                 self.query_trust();
             }
             ServerEvent::UserMessage { content } => {
@@ -1249,6 +1258,23 @@ impl TuiApp {
                     true,
                 );
             }
+            ServerEvent::UpdateStatus {
+                latest_version,
+                message,
+                ..
+            } => {
+                if latest_version.is_some() && self.announced_update != latest_version {
+                    self.announced_update = latest_version;
+                    let line = escape_untrusted(&message);
+                    // A replay would push the line out of sight, or clear it.
+                    if self.replaying {
+                        self.pending_update_line = Some(line);
+                    } else {
+                        self.push_system(line);
+                    }
+                }
+                self.settings.set_update_result(message);
+            }
             ServerEvent::ProfileStatsReport { stats } => self.settings.set_stats(stats),
             ServerEvent::DiskUsageReportEvent { report } => self.settings.set_storage(report),
             ServerEvent::OrphanWorktreesCleaned { removed, kept } => {
@@ -1269,7 +1295,6 @@ impl TuiApp {
             | ServerEvent::BrowserFrame { .. }
             | ServerEvent::BrowserConsoleEvent { .. }
             | ServerEvent::BrowserInfo { .. }
-            | ServerEvent::UpdateStatus { .. }
             | ServerEvent::DaemonStopping { .. } => {}
         }
     }
@@ -3830,6 +3855,94 @@ mod tests {
         assert!(
             rendered.contains("\\u{1b}") && rendered.contains("\\u{202e}"),
             "control/bidi sequences must be escaped visibly:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn an_update_is_shown_once_and_never_installed() {
+        let status = |latest: Option<&str>, message: &str| {
+            direct(ServerEvent::UpdateStatus {
+                current_version: "0.1.0".to_string(),
+                latest_version: latest.map(str::to_string),
+                message: message.to_string(),
+            })
+        };
+        let available = || {
+            status(
+                Some("9.9.9"),
+                "Zeal 9.9.9 is available. Run `zeal update`.\u{202e}",
+            )
+        };
+        let shown = |app: &TuiApp| {
+            render_to_string(app, 100, 30)
+                .matches("Run `zeal update`")
+                .count()
+        };
+        let replayed = || {
+            direct(ServerEvent::ReplayComplete {
+                session_id: "s1".to_string(),
+                last_seq: 1,
+            })
+        };
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+
+        // A history that is still to come would push the line away or clear it.
+        app.apply_event(available());
+        app.apply_event(live(ServerEvent::SessionCreated {
+            session_id: "s1".to_string(),
+            title: "t".to_string(),
+        }));
+        app.apply_event(replayed());
+        app.take_commands();
+        assert_eq!(shown(&app), 1);
+        assert!(
+            render_to_string(&app, 100, 30).contains("\\u{202e}"),
+            "text of the daemon is escaped"
+        );
+
+        app.apply_event(available());
+        assert_eq!(shown(&app), 1);
+        assert!(app.take_commands().is_empty(), "nothing is installed");
+
+        app.reset_for_session(Some("s1".to_string()));
+        app.apply_event(replayed());
+        app.apply_event(available());
+        assert_eq!(shown(&app), 0, "also after the transcript was cleared");
+
+        app.apply_event(status(None, "Zeal 0.1.0 is up to date."));
+        assert!(!render_to_string(&app, 100, 30).contains("up to date"));
+
+        app.apply_event(status(
+            Some("10.0.0"),
+            "Zeal 10.0.0 is available. Run `zeal update`.",
+        ));
+        assert_eq!(shown(&app), 1);
+    }
+
+    #[test]
+    fn the_config_tab_shows_the_last_update_result() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        app.open_settings_modal(SettingsTab::Config);
+        app.apply_event(direct(ServerEvent::SettingsSnapshot {
+            raw_toml: "".into(),
+            sha256: String::new(),
+            provider_keys: Vec::new(),
+            available_backends: Vec::new(),
+            restart_required: Vec::new(),
+            problem: None,
+        }));
+        let rendered = render_to_string(&app, 100, 30);
+        assert!(rendered.contains("Updates: no result yet"), "{rendered}");
+
+        app.apply_event(direct(ServerEvent::UpdateStatus {
+            current_version: "0.1.0".to_string(),
+            latest_version: None,
+            message: "Zeal 0.1.0 is up to date.\u{1b}".to_string(),
+        }));
+        let rendered = render_to_string(&app, 100, 30);
+        assert!(
+            rendered.contains("Updates: Zeal 0.1.0 is up to date.\\u{1b}"),
+            "{rendered}"
         );
     }
 }

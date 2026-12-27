@@ -307,7 +307,7 @@ fn styled_inline_text(spans: &[InlineSpan], tokens: &ThemeTokens) -> StyledText 
     let mut text = String::new();
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let code_bg = ThemeTokens::color(tokens.bg_code);
-    let accent = ThemeTokens::color(tokens.accent);
+    let accent = ThemeTokens::color(tokens.accent_text);
 
     for span in spans {
         let start = text.len();
@@ -622,7 +622,7 @@ fn render_permission_card(
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ThemeTokens::color(tokens.accent))
+                        .text_color(ThemeTokens::color(tokens.accent_text))
                         .child(format!("Permission required: {}", approval.tool_name)),
                 )
                 .when(queue_len > 1, |el| {

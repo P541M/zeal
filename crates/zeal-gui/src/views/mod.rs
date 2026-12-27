@@ -2483,6 +2483,40 @@ impl Render for ZealGuiApp {
                                 }),
                         )
                     })
+                    .when_some(self.state.update.clone(), |el, notice| {
+                        el.child(
+                            div()
+                                .mx_2()
+                                .mb_1p5()
+                                .rounded_lg()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_3()
+                                .py_1()
+                                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .text_color(ThemeTokens::color(tokens.text_primary))
+                                        .truncate()
+                                        .child(sanitize_single_line(&notice.message)),
+                                )
+                                .child(
+                                    div()
+                                        .id("dismiss-update")
+                                        .cursor_pointer()
+                                        .px_1p5()
+                                        .flex()
+                                        .items_center()
+                                        .child(lucide_icon(Icon::X, 13.0, tokens.text_muted))
+                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            app.state.dismiss_update();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
                     .when_some(self.state.status_message.clone(), |el, msg| {
                         let is_rejection = msg.starts_with("Rejected:");
                         el.child(

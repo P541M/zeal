@@ -409,7 +409,7 @@ fn render_side_chat_tab(
                                     .rounded_md()
                                     .bg(ThemeTokens::color(tokens.bg_pill))
                                     .text_xs()
-                                    .text_color(ThemeTokens::color(tokens.accent))
+                                    .text_color(ThemeTokens::color(tokens.accent_text))
                                     .child("Promote to Main")
                                     .on_click(cx.listener(move |app, _ev, _w, cx| {
                                         if let Some(sid) = app.state.active_session_id.as_deref() {
@@ -617,7 +617,7 @@ fn render_diffs_tab(
                                 let (mark, color) = if diffs.is_hunk_merged(&hunk_id) {
                                     ("merged", tokens_copy.success)
                                 } else if diffs.is_hunk_accepted(&hunk_id) {
-                                    ("[x]", tokens_copy.accent)
+                                    ("[x]", tokens_copy.accent_text)
                                 } else {
                                     ("[ ]", tokens_copy.text_muted)
                                 };
@@ -643,7 +643,7 @@ fn render_diffs_tab(
                                 let color = match severity {
                                     ReviewSeverity::Critical => tokens_copy.danger,
                                     ReviewSeverity::Warning => tokens_copy.warning,
-                                    ReviewSeverity::Info => tokens_copy.accent,
+                                    ReviewSeverity::Info => tokens_copy.accent_text,
                                 };
                                 code_row(tokens_copy.bg_surface_elevated, color, text.clone())
                                     .into_any_element()
@@ -705,7 +705,7 @@ fn render_diffs_tab(
                 )
                 .when(has_review, |bar| {
                     bar.child(
-                        action_pill("diff-fix", "Fix Findings", true, tokens.accent, tokens)
+                        action_pill("diff-fix", "Fix Findings", true, tokens.accent_text, tokens)
                             .on_click(cx.listener(|app, _ev, _w, cx| {
                                 if let Some(sid) = app.state.active_session_id.as_deref()
                                     && let Some(cmd) = app
@@ -845,7 +845,7 @@ fn render_files_tab(
                             .hover(|s| s.bg(ThemeTokens::color(tokens_copy.bg_surface_elevated)))
                             .text_xs()
                             .text_color(ThemeTokens::color(if is_dir {
-                                tokens_copy.accent
+                                tokens_copy.accent_text
                             } else {
                                 tokens_copy.text_primary
                             }))
@@ -1034,7 +1034,7 @@ fn render_files_tab(
                                 .rounded_sm()
                                 .bg(ThemeTokens::color(tokens.bg_pill))
                                 .text_xs()
-                                .text_color(ThemeTokens::color(tokens.accent))
+                                .text_color(ThemeTokens::color(tokens.accent_text))
                                 .child("@Side")
                                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                                     if !app.state.side_chat_input.is_empty()
@@ -1431,7 +1431,7 @@ fn render_terminal_tab(
                     div()
                         .text_xs()
                         .text_color(ThemeTokens::color(if focused {
-                            tokens.accent
+                            tokens.accent_text
                         } else {
                             tokens.text_muted
                         }))
@@ -1448,13 +1448,21 @@ fn render_terminal_tab(
                         .gap_1()
                         .when(scroll_offset > 0, |row| {
                             row.child(
-                                action_pill("term-bottom", "Bottom", true, tokens.accent, tokens)
-                                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                                action_pill(
+                                    "term-bottom",
+                                    "Bottom",
+                                    true,
+                                    tokens.accent_text,
+                                    tokens,
+                                )
+                                .on_click(cx.listener(
+                                    |app, _ev, _w, cx| {
                                         if let Some(screen) = app.state.active_terminal_mut() {
                                             screen.scroll_to_bottom();
                                             cx.notify();
                                         }
-                                    })),
+                                    },
+                                )),
                             )
                         })
                         .child(
@@ -1508,7 +1516,7 @@ fn render_terminal_tab(
                             "term-restart-banner",
                             "Restart",
                             true,
-                            tokens.accent,
+                            tokens.accent_text,
                             tokens,
                         )
                         .on_click(cx.listener(|app, _ev, _w, cx| {
