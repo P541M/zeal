@@ -448,6 +448,76 @@ async fn trust_commands_require_a_privileged_caller() {
 }
 
 #[tokio::test]
+async fn unprivileged_queued_turn_stays_supervised_after_session_elevation() {
+    let (dir, ws) = workspace();
+    let release = Arc::new(Notify::new());
+    let turns = vec![
+        vec![Step::Wait(Arc::clone(&release))],
+        vec![edit(&ws, "a.txt", "changed")],
+    ];
+    let mut h = Harness::in_dir(
+        dir,
+        ws,
+        ZealConfig::default(),
+        BackendKind::Claude,
+        AutonomyMode::Supervised,
+        turns,
+    )
+    .await;
+    h.write("a.txt", "original");
+
+    h.command(ClientCommand::SendMessage {
+        session_id: h.session_id.clone(),
+        content: "wait".to_string(),
+    })
+    .await;
+    h.until(
+        |event| matches!(event, ServerEvent::AgentStateChanged { state } if state == "streaming"),
+    )
+    .await;
+    let outcome = h
+        .engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: h.session_id.clone(),
+                content: "edit".to_string(),
+            },
+            false,
+        )
+        .await
+        .expect("queue supervised turn");
+    assert!(matches!(outcome, CommandOutcome::Accepted { .. }));
+    let outcome = h
+        .command(ClientCommand::SetAutonomyMode {
+            session_id: h.session_id.clone(),
+            mode: AutonomyMode::Yolo,
+        })
+        .await;
+    assert!(matches!(outcome, CommandOutcome::Accepted { .. }));
+    release.notify_one();
+
+    let events = h
+        .until(|event| {
+            matches!(
+                event,
+                ServerEvent::PermissionRequested { .. } | ServerEvent::ToolCallCompleted { .. }
+            )
+        })
+        .await;
+    let Some(ServerEvent::PermissionRequested { request_id, .. }) = events.last() else {
+        panic!("expected the queued turn to ask before editing: {events:?}");
+    };
+    h.command(ClientCommand::DenyPermission {
+        request_id: request_id.clone(),
+        reason: None,
+    })
+    .await;
+    h.until(|event| matches!(event, ServerEvent::AgentStateChanged { state } if state == "idle"))
+        .await;
+    assert_eq!(h.read("a.txt"), "original");
+}
+
+#[tokio::test]
 async fn turns_and_changed_files_before_shell_commands_are_checkpointed() {
     let (dir, ws) = workspace();
     let turns = vec![vec![

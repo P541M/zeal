@@ -26,7 +26,7 @@ use crate::native_agent::{NativeAgentBackend, PluginSkillDirs};
 use crate::orchestrator::Orchestrator;
 use crate::permissions::{
     BrokerVerdict, PermissionBroker, PolicyOverlay, ToolActionKind, ToolPermissionRequest,
-    canonicalize_with_ancestors, redact_secrets,
+    canonicalize_with_ancestors, cap_autonomy_for_caller, redact_secrets,
 };
 use crate::pins;
 use crate::questions::{self, LiveQuestion, LiveQuestions, Question};
@@ -999,6 +999,8 @@ struct QueuedTurn {
     content: String,
     backend: Arc<dyn AgentBackend>,
     user_seq: u64,
+    /// An autonomy change while this turn is queued cannot grant it more caller privileges.
+    allow_privileged: bool,
     /// Set only for text that a person typed in an interactive client.
     resolve_mentions: bool,
     /// Optional active worktree directory to run the turn inside while keeping
@@ -1696,6 +1698,7 @@ impl CoreEngine {
         session_id: String,
         content: String,
         resolve_mentions: bool,
+        allow_privileged: bool,
         worktree: Option<(PathBuf, WorktreeUse)>,
     ) -> Result<CommandOutcome, CoreError> {
         let store = Arc::clone(&self.store);
@@ -1799,6 +1802,7 @@ impl CoreEngine {
                 backend,
                 user_seq: user_event.seq,
                 resolve_mentions,
+                allow_privileged,
                 work_dir_override,
                 work_guard,
             }))
@@ -1838,7 +1842,10 @@ impl CoreEngine {
                 reasoning_effort,
             } => {
                 let resolved_backend = backend.unwrap_or(self.default_backend);
-                let resolved_mode = autonomy_mode.unwrap_or(self.config().permissions.default_mode);
+                let resolved_mode = cap_autonomy_for_caller(
+                    autonomy_mode.unwrap_or(self.config().permissions.default_mode),
+                    allow_privileged,
+                );
                 let _guard = self.write_lock.lock().await;
                 let store = Arc::clone(&self.store);
                 let (session_id, envelope) = tokio::task::spawn_blocking(move || {
@@ -2005,8 +2012,14 @@ impl CoreEngine {
                 session_id,
                 content,
             } => {
-                self.enqueue_user_turn(session_id, content, resolve_mentions, None)
-                    .await
+                self.enqueue_user_turn(
+                    session_id,
+                    content,
+                    resolve_mentions,
+                    allow_privileged,
+                    None,
+                )
+                .await
             }
 
             ClientCommand::CancelTurn { session_id } => {
@@ -4026,7 +4039,7 @@ async fn run_single_turn(
         workspace_root: workspace_root.clone(),
         backend: backend_kind,
         backend_name: backend_kind.as_str().to_string(),
-        autonomy_mode: latest.autonomy_mode,
+        autonomy_mode: cap_autonomy_for_caller(latest.autonomy_mode, queued.allow_privileged),
         protected_globs,
         policy: trust.policy.clone(),
         initial_bundle_sha256: trust.bundle_sha256.clone(),
