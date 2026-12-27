@@ -810,9 +810,9 @@ pub fn term_color_packed(color: TermColor, is_fg: bool, tokens: &ThemeTokens) ->
     match color {
         TermColor::Default => {
             if is_fg {
-                tokens.text_primary
+                tokens.terminal_fg
             } else {
-                tokens.bg_code
+                tokens.surface_canvas
             }
         }
         TermColor::Rgb(r, g, b) => pack_rgb(r, g, b),

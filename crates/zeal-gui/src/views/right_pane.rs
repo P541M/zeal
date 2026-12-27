@@ -9,7 +9,7 @@ use crate::anim::{ease_out_cubic, popup_duration};
 use crate::icons::{Icon, lucide_icon};
 use crate::right_pane::{DiffRow, FileRow, MAX_LISTED_ENTRIES, RightPaneTab};
 use crate::terminal_model::TerminalCell;
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{MONO_FONT, TERM_PADDING_PX, ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
     Animation, AnimationExt, Context, FontWeight, IntoElement, ParentElement, ScrollDelta, Styled,
@@ -26,6 +26,7 @@ struct RightPaneOptionMeta {
     icon: Icon,
     launcher_label: &'static str,
     tab_label: &'static str,
+    keycap: &'static str,
 }
 
 const RIGHT_PANE_OPTIONS: &[RightPaneOptionMeta] = &[
@@ -34,30 +35,35 @@ const RIGHT_PANE_OPTIONS: &[RightPaneOptionMeta] = &[
         icon: Icon::FileDiff,
         launcher_label: "Review",
         tab_label: "Review",
+        keycap: "1",
     },
     RightPaneOptionMeta {
         tab: RightPaneTab::Files,
         icon: Icon::File,
         launcher_label: "Files",
         tab_label: "Files",
+        keycap: "2",
     },
     RightPaneOptionMeta {
         tab: RightPaneTab::Terminal,
         icon: Icon::SquareTerminal,
         launcher_label: "Terminal",
         tab_label: "Terminal",
+        keycap: "3",
     },
     RightPaneOptionMeta {
         tab: RightPaneTab::SideChat,
         icon: Icon::MessageSquarePlus,
         launcher_label: "Side Question",
         tab_label: "Side Chat",
+        keycap: "4",
     },
     RightPaneOptionMeta {
         tab: RightPaneTab::Checkpoints,
         icon: Icon::Clock,
         launcher_label: "History",
         tab_label: "History",
+        keycap: "5",
     },
 ];
 
@@ -98,14 +104,21 @@ pub(crate) fn render_right_pane(
     let file_cols = code_cols(CODE_ROW_PADDING + LINE_NUMBER_WIDTH);
 
     let tab_bar = if has_tabs {
-        let mut bar = div()
+        let terminal_active = visible_tab == Some(RightPaneTab::Terminal);
+        let term_scroll_offset = if terminal_active {
+            app.state.active_terminal().map_or(0, |s| s.scroll_offset())
+        } else {
+            0
+        };
+        let term_running = terminal_active && app.is_shell_running();
+
+        let mut tabs_row = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
             .gap_1()
-            .px_2()
-            .py_1p5()
-            .overflow_hidden()
-            .bg(ThemeTokens::color(tokens.bg_surface));
+            .overflow_hidden();
 
         for (idx, tab) in open_tabs.iter().copied().enumerate() {
             let meta = tab_meta(tab);
@@ -114,38 +127,43 @@ pub(crate) fn render_right_pane(
             let icon_color = if is_active {
                 tokens.text_primary
             } else {
-                tokens.text_secondary
+                tokens.text_muted
             };
 
-            bar = bar.child(
+            tabs_row = tabs_row.child(
                 div()
                     .id(("right-tab", idx))
                     .cursor_pointer()
                     .min_w_0()
+                    .h(px(26.0))
                     .px_2()
-                    .py_1()
-                    .rounded_xl()
+                    .rounded(px(radius::ROW))
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .bg(ThemeTokens::color(if is_active {
-                        tokens.bg_surface_elevated
-                    } else {
-                        tokens.bg_surface
-                    }))
+                    .when(is_active, |el| {
+                        el.bg(ThemeTokens::color(tokens.surface_subtle))
+                    })
+                    .when(!is_active, |el| {
+                        el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                    })
                     .text_color(ThemeTokens::color(if is_active {
                         tokens.text_primary
                     } else {
                         tokens.text_secondary
                     }))
-                    .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
                     .child(lucide_icon(meta.icon, 13.0, icon_color))
                     .child(
                         div()
                             .min_w_0()
                             .max_w(px(136.0))
                             .truncate()
-                            .text_xs()
+                            .text_size(px(font_size::TRIGGER))
+                            .font_weight(if is_active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
                             .child(title),
                     )
                     .child(
@@ -157,7 +175,7 @@ pub(crate) fn render_right_pane(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
                             .tooltip(text_tooltip("Close tab", tokens))
                             .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
@@ -171,28 +189,26 @@ pub(crate) fn render_right_pane(
             );
         }
 
-        bar = bar.child(
+        tabs_row = tabs_row.child(
             div()
                 .id("right-pane-new-tab-btn")
                 .cursor_pointer()
-                .w(px(24.0))
-                .h(px(24.0))
+                .w(px(26.0))
+                .h(px(26.0))
                 .flex_shrink_0()
-                .rounded_full()
-                .bg(ThemeTokens::color(if launcher_open {
-                    tokens.accent_soft
-                } else {
-                    tokens.bg_pill
-                }))
-                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                .rounded(px(radius::ROW))
+                .when(launcher_open, |el| {
+                    el.bg(ThemeTokens::color(tokens.surface_active_item))
+                })
+                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(lucide_icon(
                     Icon::Plus,
-                    13.0,
+                    13.5,
                     if launcher_open {
-                        tokens.accent
+                        tokens.text_primary
                     } else {
                         tokens.text_secondary
                     },
@@ -202,6 +218,84 @@ pub(crate) fn render_right_pane(
                     app.toggle_right_launcher(cx);
                 })),
         );
+
+        let bar = div()
+            .h(px(38.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_1()
+            .px_2()
+            .bg(ThemeTokens::color(tokens.surface_canvas))
+            .border_b_1()
+            .border_color(ThemeTokens::color(tokens.border_hairline))
+            .child(tabs_row)
+            .when(terminal_active, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_0p5()
+                        .when(term_scroll_offset > 0, |actions| {
+                            actions.child(
+                                div()
+                                    .id("term-bottom")
+                                    .cursor_pointer()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(radius::TRIGGER))
+                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.accent_text))
+                                    .child("Bottom")
+                                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                                        if let Some(screen) = app.state.active_terminal_mut() {
+                                            screen.scroll_to_bottom();
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("term-restart")
+                                .cursor_pointer()
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded(px(radius::TRIGGER))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .tooltip(text_tooltip("Restart terminal", tokens))
+                                .child(lucide_icon(Icon::RotateCcw, 13.0, tokens.text_secondary))
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                    app.restart_terminal(cx);
+                                })),
+                        )
+                        .when(term_running, |actions| {
+                            actions.child(
+                                div()
+                                    .id("term-close")
+                                    .cursor_pointer()
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(radius::TRIGGER))
+                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(text_tooltip("Stop shell", tokens))
+                                    .child(lucide_icon(Icon::Square, 12.0, tokens.text_secondary))
+                                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                                        app.close_terminal(cx);
+                                    })),
+                            )
+                        }),
+                )
+            });
         Some(bar)
     } else {
         None
@@ -228,17 +322,14 @@ pub(crate) fn render_right_pane(
         .h_full()
         .flex()
         .flex_col()
-        .bg(ThemeTokens::color(tokens.bg_surface))
+        .bg(ThemeTokens::color(tokens.surface_canvas))
         .when_some(tab_bar, |pane, bar| pane.child(bar))
         .child(
             div()
                 .flex_1()
                 .min_h_0()
-                .mr_1p5()
-                .mb_1p5()
-                .rounded_xl()
                 .overflow_hidden()
-                .bg(ThemeTokens::color(tokens.bg_canvas))
+                .bg(ThemeTokens::color(tokens.surface_canvas))
                 .flex()
                 .flex_col()
                 .child(body),
@@ -253,7 +344,21 @@ fn render_right_pane_launcher(
     let open_tabs = &app.state.right_pane.open_tabs;
     let dur = popup_duration(app.state.appearance.reduced_motion);
 
-    let mut list = div().w_full().max_w(px(260.0)).flex().flex_col().gap_1();
+    let mut list = div()
+        .w_full()
+        .max_w(px(260.0))
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(
+            div()
+                .px_2p5()
+                .pb_1p5()
+                .text_size(px(font_size::SECTION_HEADER))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child("Open"),
+        );
 
     for (idx, opt) in RIGHT_PANE_OPTIONS.iter().enumerate() {
         let tab = opt.tab;
@@ -263,10 +368,10 @@ fn render_right_pane_launcher(
                 .id(("right-launcher-item", idx))
                 .cursor_pointer()
                 .w_full()
-                .px_3()
-                .py_2()
-                .rounded_xl()
-                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                .h(px(32.0))
+                .px_2p5()
+                .rounded(px(radius::ROW))
+                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -277,28 +382,43 @@ fn render_right_pane_launcher(
                         .items_center()
                         .gap_2p5()
                         .min_w_0()
-                        .child(lucide_icon(opt.icon, 16.0, tokens.text_secondary))
+                        .child(lucide_icon(opt.icon, 15.0, tokens.text_secondary))
                         .child(
                             div()
-                                .text_sm()
+                                .text_size(px(font_size::BASE))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(ThemeTokens::color(tokens.text_primary))
                                 .truncate()
                                 .child(opt.launcher_label),
                         ),
                 )
-                .when(already_open, |row| {
-                    row.child(
-                        div()
-                            .flex_shrink_0()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_md()
-                            .bg(ThemeTokens::color(tokens.bg_pill))
-                            .text_xs()
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child("Open"),
-                    )
-                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when(already_open, |row| {
+                            row.child(
+                                div()
+                                    .size(px(5.0))
+                                    .rounded_full()
+                                    .bg(ThemeTokens::color(tokens.accent)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .size(px(20.0))
+                                .rounded(px(radius::KEYCAP))
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(font_size::CAPTION))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(opt.keycap),
+                        ),
+                )
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                     app.select_right_tab(tab, cx);
                 })),
@@ -310,10 +430,11 @@ fn render_right_pane_launcher(
         .flex_1()
         .min_h_0()
         .w_full()
-        .p_6()
+        .px(px(24.0))
+        .py_6()
         .flex()
         .flex_col()
-        .items_center()
+        .items_start()
         .justify_center()
         .child(list)
         .with_animation(
@@ -431,8 +552,9 @@ fn render_side_chat_tab(
         }
     }
 
+    let has_side_input = !app.state.side_chat_input.trim().is_empty();
     let input_display = if app.state.side_chat_input.is_empty() {
-        "Ask a side question… (Enter to send)".to_string()
+        "Ask a side question…".to_string()
     } else {
         app.state.side_chat_input.clone()
     };
@@ -444,92 +566,121 @@ fn render_side_chat_tab(
         .flex_col()
         .child(entries_el)
         .child(
-            div()
-                .p_2()
-                .pt_3()
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .child(
-                    div()
-                        .id("side-chat-input")
-                        .cursor_text()
-                        .min_h(px(34.0))
-                        .p_2()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(ThemeTokens::color(tokens.border_hairline))
-                        .bg(ThemeTokens::color(tokens.bg_canvas))
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(
-                            if app.state.side_chat_input.is_empty() {
-                                tokens.text_muted
-                            } else {
-                                tokens.text_primary
-                            },
-                        ))
-                        .when(focused && app.state.side_chat_input.is_empty(), |row| {
-                            row.child(caret_bar(app.caret_visible, 13.0, tokens))
-                        })
-                        .child(input_display)
-                        .when(focused && !app.state.side_chat_input.is_empty(), |row| {
-                            row.child(caret_bar(app.caret_visible, 13.0, tokens))
-                        })
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            app.state.input_focus = InputFocus::SideChatInput;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_1()
-                        .when(streaming, |row| {
-                            row.child(
+            div().px_3().pb_3().pt_2().child(
+                div()
+                    .id("side-chat-input")
+                    .cursor_text()
+                    .w_full()
+                    .p_2p5()
+                    .rounded(px(radius::MINI_COMPOSER))
+                    .border_1()
+                    .border_color(ThemeTokens::color(if focused {
+                        tokens.border_focus
+                    } else {
+                        tokens.border_subtle
+                    }))
+                    .bg(ThemeTokens::color(tokens.surface_raised))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        app.state.input_focus = InputFocus::SideChatInput;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .min_h(px(28.0))
+                            .pl(px(2.0))
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .text_size(px(font_size::BASE))
+                            .text_color(ThemeTokens::color(
+                                if app.state.side_chat_input.is_empty() {
+                                    tokens.text_secondary
+                                } else {
+                                    tokens.text_primary
+                                },
+                            ))
+                            .when(focused && app.state.side_chat_input.is_empty(), |row| {
+                                row.child(caret_bar(app.caret_visible, 14.0, tokens))
+                            })
+                            .child(input_display)
+                            .when(focused && !app.state.side_chat_input.is_empty(), |row| {
+                                row.child(caret_bar(app.caret_visible, 14.0, tokens))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().when(streaming, |slot| {
+                                slot.child(
+                                    div()
+                                        .id("side-cancel-btn")
+                                        .cursor_pointer()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(radius::TRIGGER))
+                                        .bg(ThemeTokens::color(tokens.surface_button_secondary))
+                                        .hover(|s| {
+                                            s.bg(ThemeTokens::color(
+                                                tokens.surface_button_secondary_hover,
+                                            ))
+                                        })
+                                        .text_xs()
+                                        .text_color(ThemeTokens::color(tokens.danger))
+                                        .child("Cancel")
+                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(sid) =
+                                                app.state.active_session_id.as_deref()
+                                            {
+                                                let cmd = app
+                                                    .state
+                                                    .right_pane
+                                                    .side_chat
+                                                    .build_cancel_command(sid);
+                                                app.send(cmd);
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                            }))
+                            .child(
                                 div()
-                                    .id("side-cancel-btn")
-                                    .cursor_pointer()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .bg(ThemeTokens::color(tokens.bg_pill))
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(tokens.danger))
-                                    .child("Cancel")
+                                    .id("side-send-btn")
+                                    .when(has_side_input, |el| el.cursor_pointer())
+                                    .flex_shrink_0()
+                                    .size(px(26.0))
+                                    .rounded_full()
+                                    .bg(ThemeTokens::color(if has_side_input {
+                                        tokens.accent
+                                    } else {
+                                        tokens.send_disabled_bg
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(text_tooltip("Send side question (Enter)", tokens))
+                                    .child(lucide_icon(
+                                        Icon::ArrowUp,
+                                        13.0,
+                                        if has_side_input {
+                                            tokens.surface_canvas
+                                        } else {
+                                            tokens.send_disabled_fg
+                                        },
+                                    ))
                                     .on_click(cx.listener(|app, _ev, _w, cx| {
-                                        if let Some(sid) = app.state.active_session_id.as_deref() {
-                                            let cmd = app
-                                                .state
-                                                .right_pane
-                                                .side_chat
-                                                .build_cancel_command(sid);
-                                            app.send(cmd);
-                                            cx.notify();
-                                        }
+                                        cx.stop_propagation();
+                                        app.submit_side_chat(cx);
                                     })),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id("side-send-btn")
-                                .cursor_pointer()
-                                .px_2p5()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(ThemeTokens::color(tokens.accent))
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.bg_canvas))
-                                .child("Ask")
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
-                                    app.submit_side_chat(cx);
-                                })),
-                        ),
-                ),
+                            ),
+                    ),
+            ),
         )
 }
 
@@ -820,7 +971,7 @@ fn render_files_tab(
                         let is_dir = entry.is_dir;
                         let icon = if is_dir { Icon::Folder } else { Icon::File };
                         let icon_color = if is_dir {
-                            tokens_copy.accent
+                            tokens_copy.text_secondary
                         } else {
                             tokens_copy.text_muted
                         };
@@ -829,19 +980,16 @@ fn render_files_tab(
                             .id(("file-entry", idx))
                             .cursor_pointer()
                             .w_full()
-                            .h(px(22.0))
-                            .px_2()
+                            .h(px(28.0))
+                            .px_2p5()
+                            .rounded(px(radius::ROW))
                             .flex()
                             .items_center()
-                            .gap_1p5()
-                            .hover(|s| s.bg(ThemeTokens::color(tokens_copy.bg_surface_elevated)))
-                            .text_xs()
-                            .text_color(ThemeTokens::color(if is_dir {
-                                tokens_copy.accent
-                            } else {
-                                tokens_copy.text_primary
-                            }))
-                            .child(lucide_icon(icon, 13.0, icon_color))
+                            .gap_2()
+                            .hover(|s| s.bg(ThemeTokens::color(tokens_copy.surface_subtle)))
+                            .text_size(px(font_size::BASE))
+                            .text_color(ThemeTokens::color(tokens_copy.text_primary))
+                            .child(lucide_icon(icon, 14.0, icon_color))
                             .child(div().min_w_0().truncate().child(display))
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
                                 if let Some(sid) = app.state.active_session_id.clone() {
@@ -1123,16 +1271,21 @@ fn render_files_tab(
                         ),
                 )
                 .child(
-                    action_pill(
-                        "files-refresh",
-                        "Refresh",
-                        true,
-                        tokens.text_secondary,
-                        tokens,
-                    )
-                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                        app.select_right_tab(RightPaneTab::Files, cx);
-                    })),
+                    div()
+                        .id("files-refresh")
+                        .cursor_pointer()
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .rounded(px(radius::TRIGGER))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(text_tooltip("Refresh files", tokens))
+                        .child(lucide_icon(Icon::RotateCcw, 14.0, tokens.text_secondary))
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.select_right_tab(RightPaneTab::Files, cx);
+                        })),
                 ),
         )
         .child(tree_el)
@@ -1295,7 +1448,18 @@ fn render_checkpoints_tab(
                         .child("Checkpoints"),
                 )
                 .child(
-                    action_pill("cp-refresh", "Refresh", true, tokens.text_secondary, tokens)
+                    div()
+                        .id("cp-refresh")
+                        .cursor_pointer()
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .rounded(px(radius::TRIGGER))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(text_tooltip("Refresh checkpoints", tokens))
+                        .child(lucide_icon(Icon::RotateCcw, 14.0, tokens.text_secondary))
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.select_right_tab(RightPaneTab::Checkpoints, cx);
                         })),
@@ -1320,12 +1484,10 @@ fn render_terminal_tab(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let focused = app.state.key_target() == KeyTarget::Terminal;
     let screen_opt = app.state.active_terminal();
     let scroll_offset = screen_opt.map_or(0, |s| s.scroll_offset());
     let is_exited = screen_opt.is_some_and(|s| s.is_exited());
     let exit_code = screen_opt.and_then(|s| s.exited());
-    let (rows, cols) = screen_opt.map_or((24, 80), |s| s.size());
 
     let mut grid_el = div()
         .id("terminal-viewport")
@@ -1335,7 +1497,7 @@ fn render_terminal_tab(
         .min_h_0()
         .w_full()
         .p(px(TERM_PADDING_PX))
-        .bg(ThemeTokens::color(tokens.bg_code))
+        .bg(ThemeTokens::color(tokens.surface_canvas))
         .font_family(MONO_FONT)
         .flex()
         .flex_col()
@@ -1411,70 +1573,6 @@ fn render_terminal_tab(
         .min_h_0()
         .flex()
         .flex_col()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_1()
-                .px_2()
-                .py_1p5()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(if focused {
-                            tokens.accent
-                        } else {
-                            tokens.text_muted
-                        }))
-                        .child(if focused {
-                            format!("Focused ({cols}x{rows}) · F6 to leave")
-                        } else {
-                            format!("Terminal ({cols}x{rows}) · click to focus")
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .when(scroll_offset > 0, |row| {
-                            row.child(
-                                action_pill("term-bottom", "Bottom", true, tokens.accent, tokens)
-                                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                                        if let Some(screen) = app.state.active_terminal_mut() {
-                                            screen.scroll_to_bottom();
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                        })
-                        .child(
-                            action_pill(
-                                "term-close",
-                                "Close",
-                                app.is_shell_running(),
-                                tokens.text_secondary,
-                                tokens,
-                            )
-                            .on_click(cx.listener(|app, _ev, _w, cx| app.close_terminal(cx))),
-                        )
-                        .child(
-                            action_pill(
-                                "term-restart",
-                                "Restart",
-                                true,
-                                tokens.text_secondary,
-                                tokens,
-                            )
-                            .on_click(cx.listener(
-                                |app, _ev, _w, cx| {
-                                    app.restart_terminal(cx);
-                                },
-                            )),
-                        ),
-                ),
-        )
         .when(is_exited, |el| {
             let msg = match exit_code {
                 Some(code) => format!("Shell exited with code {code}"),
@@ -1485,10 +1583,11 @@ fn render_terminal_tab(
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_2()
+                    .px_3()
                     .py_1p5()
-                    .mb_1()
-                    .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                    .border_b_1()
+                    .border_color(ThemeTokens::color(tokens.border_hairline))
+                    .bg(ThemeTokens::color(tokens.surface_raised))
                     .child(
                         div()
                             .text_xs()
@@ -1500,7 +1599,7 @@ fn render_terminal_tab(
                             "term-restart-banner",
                             "Restart",
                             true,
-                            tokens.accent,
+                            tokens.text_primary,
                             tokens,
                         )
                         .on_click(cx.listener(|app, _ev, _w, cx| {
@@ -1558,7 +1657,10 @@ fn render_terminal_row(
         let mut fg = term_color_packed(cell.fg, true, tokens);
         let mut bg = term_color_packed(cell.bg, false, tokens);
         let is_cursor = cursor_col == Some(col_idx);
-        if cell.inverse ^ is_cursor {
+        if is_cursor {
+            fg = tokens.surface_canvas;
+            bg = tokens.accent;
+        } else if cell.inverse {
             std::mem::swap(&mut fg, &mut bg);
         }
         let style = RunStyle {
@@ -1606,11 +1708,15 @@ fn action_pill(
     div()
         .id(id)
         .when(enabled, |el| el.cursor_pointer())
-        .px_2()
-        .py_0p5()
-        .rounded_md()
-        .bg(ThemeTokens::color(tokens.bg_pill))
-        .text_xs()
+        .px_2p5()
+        .py_1()
+        .rounded(px(radius::CONTROL))
+        .bg(ThemeTokens::color(tokens.surface_button_secondary))
+        .when(enabled, |el| {
+            el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_button_secondary_hover)))
+        })
+        .text_size(px(font_size::TRIGGER))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(ThemeTokens::color(if enabled {
             color
         } else {

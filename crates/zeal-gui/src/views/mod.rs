@@ -61,7 +61,7 @@ const DRAIN_BUDGET: Duration = Duration::from_millis(8);
 const DRAIN_PAUSE: Duration = Duration::from_millis(4);
 /// Terminal output that is processed between two looks at the clock.
 const TERMINAL_SLICE_BYTES: usize = 2048;
-pub(crate) const TERM_PADDING_PX: f32 = 8.0;
+pub(crate) const TERM_PADDING_PX: f32 = 14.0;
 /// Files that the palette shows for a query.
 const PALETTE_FILE_LIMIT: u32 = 50;
 const DEFAULT_TERMINAL_GRID: (u16, u16) = (24, 80);
