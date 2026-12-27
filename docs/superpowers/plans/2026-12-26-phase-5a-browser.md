@@ -322,7 +322,7 @@ pub struct OpenResult { pub url: String, pub title: String, pub loading: bool, p
 pub struct ActionResult { pub text: String, pub image: Option<(String /*media type*/, String /*base64*/)>, pub errors: Vec<BrowserLogEntry> }
 ```
 
-- [ ] **Step 1: Write the failing tests** (all with the in-memory fake)
+- [x] **Step 1: Write the failing tests** (all with the in-memory fake)
   - `opening_starts_one_browser_per_workspace`: two sessions, one launch, two targets; the second workspace starts another.
   - `the_gate_closes_before_a_public_page_loads`: order seen by fake and proxy: gate closed → `Fetch.continueRequest`.
   - `from_public_to_local_goes_through_a_blank_page`: `about:blank` committed → gate opens → `Page.navigate`.
@@ -336,10 +336,10 @@ pub struct ActionResult { pub text: String, pub image: Option<(String /*media ty
   - `a_dead_browser_reports_closed_and_can_start_again`, `no_first_reply_is_a_launch_error` (names a profile in use).
   - `idle_browsers_close_after_10_minutes`, `clear_profile_refuses_while_running_and_stays_in_the_browser_folder`.
   - `a_missing_load_event_returns_after_15_seconds_as_loading`.
-- [ ] **Step 2:** `cargo test -p zeal-browser --test manager` → does not compile.
-- [ ] **Step 3: Implement** §3.1, §3.2, §3.5, §3.8. Setup order for a page: `Fetch.enable`, `Page.enable`, `Runtime.enable`, `Network.enable`, `Log.enable`, `Emulation.*`, `Page.setInterceptFileChooserDialog`, and only then the first navigation. Never hold a lock across a CDP call; actions of one page run one after another. Add the ignored test `real_browser_smoke`.
-- [ ] **Step 4:** Checks. Expected: pass, 1 ignored.
-- [ ] **Step 5:** `git commit -m "feat(browser): manage pages, network gate, takeover and live frames"`
+- [x] **Step 2:** `cargo test -p zeal-browser --test manager` → does not compile.
+- [x] **Step 3: Implement** §3.1, §3.2, §3.5, §3.8. Setup order for a page: `Fetch.enable`, `Page.enable`, `Runtime.enable`, `Network.enable`, `Log.enable`, `Emulation.*`, `Page.setInterceptFileChooserDialog`, and only then the first navigation. Never hold a lock across a CDP call; actions of one page run one after another. Add the ignored test `real_browser_smoke`.
+- [x] **Step 4:** Checks. Expected: pass, 1 ignored.
+- [x] **Step 5:** `git commit -m "feat(browser): manage pages, network gate, takeover and live frames"`
 
 ### Task 6: Images in tool results
 

@@ -1,0 +1,956 @@
+mod support;
+
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use support::fake_cdp::{FakeBrowser, FakeLauncher, attached, probe_gate};
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+use tokio::time::{Instant, timeout};
+use zeal_browser::BrowserError;
+use zeal_browser::manager::{BrowserManager, BrowserOptions, PageAction, PageEvent};
+use zeal_browser::url_policy::{Origin, PageUrl, parse_page_url};
+use zeal_protocol::{BrowserInput, BrowserPhase, SecretText};
+
+/// Only guards against hanging.
+const WAIT: Duration = Duration::from_secs(60);
+
+const LOCAL: &str = "http://localhost:3000/";
+const PUBLIC: &str = "http://a.test/";
+
+struct Fixture {
+    dir: TempDir,
+    launcher: Arc<FakeLauncher>,
+    manager: Arc<BrowserManager>,
+    events: mpsc::Receiver<PageEvent>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = TempDir::new().expect("tempdir");
+        for name in ["ws", "other-ws"] {
+            std::fs::create_dir_all(dir.path().join(name)).expect("workspace");
+        }
+        let launcher = Arc::new(FakeLauncher::default());
+        let (tx, events) = mpsc::channel(4096);
+        let manager = BrowserManager::new(dir.path().join("state"), launcher.clone(), tx);
+        manager.set_options(BrowserOptions {
+            executable: Some(dir.path().join("fake-browser")),
+            ..BrowserOptions::default()
+        });
+        Self {
+            dir,
+            launcher,
+            manager,
+            events,
+        }
+    }
+
+    fn ws(&self) -> PathBuf {
+        self.dir.path().join("ws")
+    }
+
+    async fn open_in(
+        &self,
+        session: &str,
+        workspace: &Path,
+        url: &str,
+    ) -> Result<(), BrowserError> {
+        let target = page(url);
+        timeout(WAIT, self.manager.open(session, workspace, &target, false))
+            .await
+            .expect("open timeout")
+            .map(|_| ())
+    }
+
+    async fn open(&self, session: &str, url: &str) {
+        let ws = self.ws();
+        self.open_in(session, &ws, url).await.expect("open");
+    }
+
+    async fn act(&self, url: &str, action: PageAction) -> Result<String, BrowserError> {
+        timeout(WAIT, self.manager.act("s1", &origin(url), action))
+            .await
+            .expect("act timeout")
+            .map(|result| result.text)
+    }
+
+    async fn event(&mut self, wanted: impl Fn(&PageEvent) -> bool) -> PageEvent {
+        self.event_within(WAIT, wanted).await
+    }
+
+    async fn event_within(
+        &mut self,
+        limit: Duration,
+        wanted: impl Fn(&PageEvent) -> bool,
+    ) -> PageEvent {
+        timeout(limit, async {
+            loop {
+                let event = self.events.recv().await.expect("events");
+                if wanted(&event) {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("event timeout")
+    }
+
+    fn browser(&self) -> Arc<FakeBrowser> {
+        self.launcher.browser(0)
+    }
+}
+
+fn page(url: &str) -> PageUrl {
+    parse_page_url(url).expect("page url")
+}
+
+fn origin(url: &str) -> Origin {
+    page(url).origin
+}
+
+/// A local server for the proxy to reach, so that a test can see the gate.
+async fn local_server(fixture: &Fixture) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    *fixture.launcher.probe_port.lock().expect("probe") =
+        Some(listener.local_addr().expect("address").port());
+    tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+}
+
+fn gate_at(browser: &FakeBrowser, method: &str) -> Vec<bool> {
+    browser
+        .calls()
+        .iter()
+        .filter(|call| call.method == method)
+        .filter_map(|call| call.gate_open)
+        .collect()
+}
+
+fn is_closed_status(event: &PageEvent) -> bool {
+    matches!(
+        event,
+        PageEvent::Status {
+            phase: BrowserPhase::Closed,
+            ..
+        }
+    )
+}
+
+#[tokio::test]
+async fn opening_starts_one_browser_per_workspace() {
+    let f = Fixture::new();
+    f.open("s1", LOCAL).await;
+    f.open("s2", LOCAL).await;
+    assert_eq!(f.launcher.launches(), 1);
+    assert_eq!(f.browser().count("Target.createTarget"), 2);
+
+    let other = f.dir.path().join("other-ws");
+    f.open_in("s3", &other, LOCAL).await.expect("open");
+    assert_eq!(f.launcher.launches(), 2);
+    let (first, second) = (f.browser(), f.launcher.browser(1));
+    assert_ne!(first.spec.profile_dir, second.spec.profile_dir);
+    assert!(
+        first
+            .spec
+            .profile_dir
+            .starts_with(f.dir.path().join("state").join("browser"))
+    );
+    assert!(first.spec.profile_dir.ends_with("profile"));
+}
+
+#[tokio::test]
+async fn pages_are_set_up_before_the_first_navigation() {
+    let f = Fixture::new();
+    f.open("s1", LOCAL).await;
+    let methods = f.browser().methods();
+    let position = |wanted: &str| {
+        methods
+            .iter()
+            .position(|method| method == wanted)
+            .unwrap_or_else(|| panic!("{wanted} in {methods:?}"))
+    };
+    let order = [
+        "Browser.getVersion",
+        "Target.createTarget",
+        "Fetch.enable",
+        "Page.enable",
+        "Runtime.enable",
+        "Network.enable",
+        "Log.enable",
+        "Emulation.setDeviceMetricsOverride",
+        "Page.setInterceptFileChooserDialog",
+        "Page.navigate",
+    ];
+    for pair in order.windows(2) {
+        assert!(
+            position(pair[0]) < position(pair[1]),
+            "{pair:?}: {methods:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_gate_closes_before_a_public_page_loads() {
+    let f = Fixture::new();
+    local_server(&f).await;
+    f.open("s1", LOCAL).await;
+    assert_eq!(gate_at(&f.browser(), "Fetch.continueRequest"), [true]);
+
+    f.open("s1", PUBLIC).await;
+    assert_eq!(
+        gate_at(&f.browser(), "Fetch.continueRequest"),
+        [true, false]
+    );
+    assert_eq!(gate_at(&f.browser(), "Page.navigate"), [true, false]);
+}
+
+#[tokio::test]
+async fn from_public_to_local_goes_through_a_blank_page() {
+    let f = Fixture::new();
+    local_server(&f).await;
+    f.open("s1", PUBLIC).await;
+    f.open("s1", LOCAL).await;
+    let browser = f.browser();
+    let steps: Vec<(String, Option<bool>)> = browser
+        .calls()
+        .into_iter()
+        .filter(|call| {
+            matches!(
+                call.method.as_str(),
+                "Page.navigate" | "Page.resetNavigationHistory" | "ServiceWorker.stopAllWorkers"
+            )
+        })
+        .map(|call| {
+            let url = call.params["url"].as_str().unwrap_or(&call.method);
+            (url.to_string(), call.gate_open)
+        })
+        .collect();
+    let names: Vec<&str> = steps.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            PUBLIC,
+            "Page.resetNavigationHistory",
+            "about:blank",
+            "Page.resetNavigationHistory",
+            "ServiceWorker.stopAllWorkers",
+            LOCAL,
+        ]
+    );
+    assert_eq!(
+        steps[2].1,
+        Some(false),
+        "closed while the public page is left"
+    );
+    assert_eq!(steps[5].1, Some(true), "open for the local page");
+}
+
+#[tokio::test]
+async fn a_public_page_of_another_session_keeps_local_pages_closed() {
+    let f = Fixture::new();
+    f.open("s1", PUBLIC).await;
+    let ws = f.ws();
+    let err = f.open_in("s2", &ws, LOCAL).await.expect_err("refused");
+    assert!(matches!(err, BrowserError::Refused(_)), "{err}");
+    assert!(err.to_string().contains("a.test"), "{err}");
+}
+
+#[tokio::test]
+async fn a_redirect_to_an_unapproved_origin_is_blocked() {
+    let f = Fixture::new();
+    f.open("s1", LOCAL).await;
+    f.browser()
+        .redirect("http://a.test/", &["http://b.test/x?token=hunter2"]);
+    let ws = f.ws();
+    let err = f.open_in("s1", &ws, PUBLIC).await.expect_err("blocked");
+    let text = err.to_string();
+    assert!(text.contains("browser_open"), "{text}");
+    assert!(text.contains("b.test"), "{text}");
+    assert!(!text.contains("hunter2"), "{text}");
+    let browser = f.browser();
+    browser.wait_count("Fetch.failRequest", 1).await;
+    let failed = browser
+        .calls()
+        .into_iter()
+        .find(|call| call.method == "Fetch.failRequest")
+        .expect("failRequest");
+    assert_eq!(failed.params["errorReason"], "BlockedByClient");
+}
+
+#[tokio::test]
+async fn a_public_page_cannot_redirect_to_a_local_address() {
+    let f = Fixture::new();
+    f.open("s1", LOCAL).await;
+    f.browser()
+        .redirect("http://a.test/", &["http://localhost:3000/admin"]);
+    let ws = f.ws();
+    let err = f.open_in("s1", &ws, PUBLIC).await.expect_err("blocked");
+    assert!(err.to_string().contains("local address"), "{err}");
+}
+
+#[tokio::test]
+async fn refused_addresses_never_reach_the_browser() {
+    let f = Fixture::new();
+    f.manager.set_options(BrowserOptions {
+        executable: Some(f.dir.path().join("fake-browser")),
+        blocked: vec!["blocked.test".parse().expect("pattern")],
+        internal_deny: vec![4100],
+        ..BrowserOptions::default()
+    });
+    let ws = f.ws();
+    for url in [
+        "http://blocked.test/",
+        "http://127.0.0.1:4100/",
+        "http://169.254.169.254/",
+        "http://10.0.0.1/",
+    ] {
+        let err = f.open_in("s1", &ws, url).await.expect_err(url);
+        assert!(matches!(err, BrowserError::Refused(_)), "{url}: {err}");
+    }
+    assert_eq!(f.launcher.launches(), 0);
+}
+
+#[tokio::test]
+async fn changed_lists_apply_to_a_running_browser() {
+    let f = Fixture::new();
+    local_server(&f).await;
+    f.open("s1", LOCAL).await;
+    let browser = f.browser();
+    let port = f.launcher.probe_port.lock().expect("probe").expect("port");
+    assert!(probe_gate(browser.spec.proxy_port, port).await);
+    f.manager.set_options(BrowserOptions {
+        executable: Some(f.dir.path().join("fake-browser")),
+        blocked: vec![format!("localhost:{port}").parse().expect("pattern")],
+        ..BrowserOptions::default()
+    });
+    assert!(!probe_gate(browser.spec.proxy_port, port).await);
+}
+
+#[tokio::test]
+async fn actions_fail_when_the_page_moved() {
+    let f = Fixture::new();
+    f.open("s1", PUBLIC).await;
+    f.act(PUBLIC, PageAction::Snapshot).await.expect("snapshot");
+    let browser = f.browser();
+    browser.commit(&browser.page_session(0), "http://b.test/");
+    for action in [
+        PageAction::Click { r#ref: 7 },
+        PageAction::Type {
+            r#ref: 7,
+            text: "hunter2".into(),
+            submit: true,
+        },
+        PageAction::Eval {
+            expression: "1".into(),
+        },
+    ] {
+        let err = f.act(PUBLIC, action).await.expect_err("moved");
+        assert!(matches!(err, BrowserError::PageChanged), "{err}");
+    }
+    assert_eq!(input_events(&browser), 0);
+    assert_eq!(browser.count("Runtime.evaluate"), 0);
+}
+
+fn input_events(browser: &FakeBrowser) -> usize {
+    browser
+        .methods()
+        .iter()
+        .filter(|method| method.starts_with("Input."))
+        .count()
+}
+
+#[tokio::test]
+async fn an_action_that_waited_checks_again_before_it_sends_input() {
+    for takeover in [true, false] {
+        let f = Fixture::new();
+        f.open("s1", PUBLIC).await;
+        f.act(PUBLIC, PageAction::Snapshot).await.expect("snapshot");
+        let browser = f.browser();
+        browser.hold("DOM.getBoxModel");
+        let manager = f.manager.clone();
+        let click = tokio::spawn(async move {
+            manager
+                .act("s1", &origin(PUBLIC), PageAction::Click { r#ref: 7 })
+                .await
+        });
+        browser.wait_count("DOM.getBoxModel", 1).await;
+        if takeover {
+            timeout(WAIT, f.manager.set_takeover("s1", true))
+                .await
+                .expect("takeover does not wait for the action")
+                .expect("takeover");
+        } else {
+            browser.commit(&browser.page_session(0), "http://b.test/");
+        }
+        browser.release("DOM.getBoxModel");
+        let err = timeout(WAIT, click)
+            .await
+            .expect("click timeout")
+            .expect("join")
+            .expect_err("nothing is clicked");
+        match takeover {
+            true => assert!(matches!(err, BrowserError::TakenOver), "{err}"),
+            false => assert!(matches!(err, BrowserError::PageChanged), "{err}"),
+        }
+        assert_eq!(input_events(&browser), 0);
+    }
+}
+
+#[tokio::test]
+async fn takeover_stops_agent_actions_and_old_refs() {
+    let f = Fixture::new();
+    f.open("s1", PUBLIC).await;
+    f.act(PUBLIC, PageAction::Snapshot).await.expect("snapshot");
+    f.manager.set_takeover("s1", true).await.expect("take");
+
+    let err = f
+        .act(PUBLIC, PageAction::Click { r#ref: 7 })
+        .await
+        .expect_err("taken over");
+    assert!(matches!(err, BrowserError::TakenOver), "{err}");
+    let ws = f.ws();
+    let err = f.open_in("s1", &ws, PUBLIC).await.expect_err("taken over");
+    assert!(matches!(err, BrowserError::TakenOver), "{err}");
+
+    f.manager
+        .set_takeover("s1", false)
+        .await
+        .expect("give back");
+    let err = f
+        .act(PUBLIC, PageAction::Click { r#ref: 7 })
+        .await
+        .expect_err("old reference");
+    assert!(matches!(err, BrowserError::PageChanged), "{err}");
+
+    f.act(PUBLIC, PageAction::Snapshot).await.expect("snapshot");
+    f.act(PUBLIC, PageAction::Click { r#ref: 7 })
+        .await
+        .expect("click");
+    let presses: Vec<Value> = f
+        .browser()
+        .calls()
+        .into_iter()
+        .filter(|call| call.method == "Input.dispatchMouseEvent")
+        .map(|call| call.params)
+        .collect();
+    assert_eq!(presses.len(), 3);
+    assert_eq!(presses[1]["type"], "mousePressed");
+    assert_eq!(
+        (&presses[1]["x"], &presses[1]["y"]),
+        (&json!(20), &json!(30))
+    );
+}
+
+#[tokio::test]
+async fn the_user_opens_any_address_and_it_is_not_approved_for_the_agent() {
+    let f = Fixture::new();
+    f.manager.set_takeover("s1", true).await.expect("take");
+    let ws = f.ws();
+    let target = page(PUBLIC);
+    timeout(WAIT, f.manager.open("s1", &ws, &target, true))
+        .await
+        .expect("timeout")
+        .expect("open");
+    assert!(!f.manager.is_approved("s1", &target.origin));
+    assert!(f.manager.is_approved("s1", &origin(LOCAL)));
+    assert_eq!(
+        f.manager.origin("s1").expect("origin").origin,
+        target.origin
+    );
+}
+
+#[tokio::test]
+async fn user_input_needs_takeover() {
+    let f = Fixture::new();
+    f.open("s1", LOCAL).await;
+    let text = || BrowserInput::Text {
+        text: SecretText::new("hunter2"),
+    };
+    let err = timeout(WAIT, f.manager.user_input("s1", text()))
+        .await
+        .expect("timeout")
+        .expect_err("no takeover");
+    assert!(matches!(err, BrowserError::Refused(_)), "{err}");
+    assert_eq!(input_events(&f.browser()), 0);
+
+    f.manager.set_takeover("s1", true).await.expect("take");
+    timeout(WAIT, f.manager.user_input("s1", text()))
+        .await
+        .expect("timeout")
+        .expect("typed");
+    assert_eq!(f.browser().count("Input.insertText"), 1);
+}
+
+#[tokio::test]
+async fn the_user_can_go_back() {
+    let f = Fixture::new();
+    f.open("s1", PUBLIC).await;
+    f.open("s1", "http://b.test/").await;
+    f.manager.set_takeover("s1", true).await.expect("take");
+    timeout(WAIT, f.manager.user_input("s1", BrowserInput::Back))
+        .await
+        .expect("timeout")
+        .expect("back");
+    assert_eq!(f.browser().count("Page.navigateToHistoryEntry"), 1);
+}
+
+#[tokio::test]
+async fn a_public_document_without_a_request_closes_the_gate() {
+    let f = Fixture::new();
+    local_server(&f).await;
+    f.open("s1", LOCAL).await;
+    let browser = f.browser();
+    let port = f.launcher.probe_port.lock().expect("probe").expect("port");
+    assert!(probe_gate(browser.spec.proxy_port, port).await);
+    browser.commit(&browser.page_session(0), PUBLIC);
+    browser.wait_count("Page.resetNavigationHistory", 1).await;
+    assert!(!probe_gate(browser.spec.proxy_port, port).await);
+}
+
+#[tokio::test]
+async fn a_takeover_between_move_and_press_stops_the_click() {
+    let f = Fixture::new();
+    f.open("s1", PUBLIC).await;
+    f.act(PUBLIC, PageAction::Snapshot).await.expect("snapshot");
+    let browser = f.browser();
+    browser.hold("Input.dispatchMouseEvent");
+    let manager = f.manager.clone();
+    let click = tokio::spawn(async move {
+        manager
+            .act("s1", &origin(PUBLIC), PageAction::Click { r#ref: 7 })
+            .await
+    });
+    browser.wait_count("Input.dispatchMouseEvent", 1).await;
+    f.manager.set_takeover("s1", true).await.expect("take");
+    browser.release("Input.dispatchMouseEvent");
+    let err = timeout(WAIT, click)
+        .await
+        .expect("click timeout")
+        .expect("join")
+        .expect_err("not pressed");
+    assert!(matches!(err, BrowserError::TakenOver), "{err}");
+    assert_eq!(browser.count("Input.dispatchMouseEvent"), 1);
+}
+
+#[tokio::test]
+async fn a_crash_does_not_take_control_from_the_user() {
+    let mut f = Fixture::new();
+    f.open("s1", LOCAL).await;
+    f.manager.set_takeover("s1", true).await.expect("take");
+    f.browser().die();
+    let closed = f.event(is_closed_status).await;
+    assert!(matches!(
+        closed,
+        PageEvent::Status {
+            taken_over: true,
+            ..
+        }
+    ));
+    let ws = f.ws();
+    let err = f.open_in("s1", &ws, LOCAL).await.expect_err("taken over");
+    assert!(matches!(err, BrowserError::TakenOver), "{err}");
+}
+
+#[tokio::test]
+async fn a_failed_open_is_reported_as_failed() {
+    let mut f = Fixture::new();
+    f.open("s1", LOCAL).await;
+    f.browser().redirect("http://a.test/", &["http://b.test/"]);
+    let ws = f.ws();
+    f.open_in("s1", &ws, PUBLIC).await.expect_err("blocked");
+    f.event(|event| {
+        matches!(
+            event,
+            PageEvent::Status {
+                phase: BrowserPhase::Failed,
+                ..
+            }
+        )
+    })
+    .await;
+}
+
+/// The engine runs these on its tasks.
+#[tokio::test]
+async fn futures_of_the_manager_can_move_between_threads() {
+    fn send<T: Send>(_: T) {}
+    let f = Fixture::new();
+    let (m, ws, target) = (&f.manager, f.ws(), page(LOCAL));
+    let target_origin = target.origin.clone();
+    send(m.open("s1", &ws, &target, false));
+    send(m.act("s1", &target_origin, PageAction::Snapshot));
+    send(m.user_input("s1", BrowserInput::Reload));
+    send(m.set_takeover("s1", true));
+    send(m.watch("s1", true));
+    send(m.close("s1"));
+    send(m.close_all());
+    send(m.clear_profile(&ws));
+}
+
+#[tokio::test]
+async fn popups_downloads_dialogs_and_file_choosers_are_refused() {
+    let f = Fixture::new();
+    f.open("s1", LOCAL).await;
+    let browser = f.browser();
+    let params = |method: &str| {
+        browser
+            .calls()
+            .into_iter()
+            .find(|call| call.method == method)
+            .unwrap_or_else(|| panic!("{method}"))
+            .params
+    };
+    assert_eq!(
+        params("Browser.setDownloadBehavior"),
+        json!({ "behavior": "deny" })
+    );
+    assert_eq!(
+        params("Browser.grantPermissions"),
+        json!({ "permissions": [] })
+    );
+    assert_eq!(
+        params("Page.setInterceptFileChooserDialog"),
+        json!({ "enabled": true, "cancel": true })
+    );
+    assert_eq!(
+        params("Target.setAutoAttach"),
+        json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true })
+    );
+
+    let session = browser.page_session(0);
+    browser.event(
+        Some(&session),
+        "Page.javascriptDialogOpening",
+        json!({ "type": "alert", "message": "hello" }),
+    );
+    browser.wait_count("Page.handleJavaScriptDialog", 1).await;
+    assert_eq!(
+        params("Page.handleJavaScriptDialog"),
+        json!({ "accept": false })
+    );
+
+    let resumed = browser.count("Runtime.runIfWaitingForDebugger");
+    let mut popup = attached("popup", "popup-session", "page", Some("target-1"));
+    browser.event(None, "Target.attachedToTarget", popup["params"].take());
+    browser.wait_count("Target.closeTarget", 1).await;
+    assert_eq!(params("Target.closeTarget"), json!({ "targetId": "popup" }));
+    assert_eq!(browser.count("Runtime.runIfWaitingForDebugger"), resumed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn frames_only_while_watched_and_not_faster_than_80_ms() {
+    let mut f = Fixture::new();
+    f.open("s1", LOCAL).await;
+    let browser = f.browser();
+    assert_eq!(browser.count("Page.startScreencast"), 0);
+
+    f.manager.watch("s1", true).await;
+    browser.wait_count("Page.screencastFrameAck", 5).await;
+    let acks: Vec<Instant> = browser
+        .calls()
+        .into_iter()
+        .filter(|call| call.method == "Page.screencastFrameAck")
+        .map(|call| call.at)
+        .collect();
+    for pair in acks.windows(2) {
+        assert!(pair[1] - pair[0] >= Duration::from_millis(80), "{:?}", pair);
+    }
+    let frame = f
+        .event(|event| matches!(event, PageEvent::Frame { .. }))
+        .await;
+    let PageEvent::Frame {
+        frame_seq,
+        width,
+        height,
+        ..
+    } = frame
+    else {
+        unreachable!()
+    };
+    assert_eq!((frame_seq, width, height), (1, 1280, 800));
+
+    f.manager.watch("s1", false).await;
+    assert_eq!(browser.count("Page.stopScreencast"), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_large_frame_is_dropped_but_acknowledged() {
+    let mut f = Fixture::new();
+    f.open("s1", LOCAL).await;
+    let browser = f.browser();
+    browser.frame_bytes(600 * 1024);
+    f.manager.watch("s1", true).await;
+    browser.wait_count("Page.screencastFrameAck", 3).await;
+    while let Ok(event) = f.events.try_recv() {
+        assert!(!matches!(event, PageEvent::Frame { .. }), "{event:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_live_view_recovers_when_frames_are_dropped() {
+    let f = Fixture::new();
+    f.open("s1", LOCAL).await;
+    let browser = f.browser();
+    f.manager.watch("s1", true).await;
+    browser.wait_count("Page.screencastFrameAck", 1).await;
+    assert_eq!(browser.count("Page.startScreencast"), 1);
+
+    // More frames at once than the client can queue: the rest are never acknowledged.
+    let session = browser.page_session(0);
+    browser.flood(&session, 3000);
+    browser.wait_count("Page.startScreencast", 2).await;
+    assert!(browser.client.dropped_events() > 0);
+    assert!(browser.count("Page.stopScreencast") >= 1);
+}
+
+#[tokio::test]
+async fn a_dead_browser_reports_closed_and_can_start_again() {
+    let mut f = Fixture::new();
+    f.open("s1", LOCAL).await;
+    f.browser().die();
+    f.event(is_closed_status).await;
+    assert!(f.manager.origin("s1").is_none());
+
+    f.open("s1", LOCAL).await;
+    assert_eq!(f.launcher.launches(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_first_reply_is_a_launch_error() {
+    let f = Fixture::new();
+    f.launcher.silent.store(true, Ordering::SeqCst);
+    let ws = f.ws();
+    let err = f.open_in("s1", &ws, LOCAL).await.expect_err("silent");
+    assert!(matches!(err, BrowserError::Launch(_)), "{err}");
+    assert!(err.to_string().contains("in use"), "{err}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_browsers_close_after_10_minutes() {
+    let mut f = Fixture::new();
+    f.open("s1", LOCAL).await;
+    f.manager.watch("s1", true).await;
+    tokio::time::sleep(Duration::from_secs(1500)).await;
+    assert!(f.manager.origin("s1").is_some(), "a watcher keeps it open");
+
+    f.manager.watch("s1", false).await;
+    let start = Instant::now();
+    // Virtual time.
+    f.event_within(Duration::from_secs(3600), is_closed_status)
+        .await;
+    let waited = start.elapsed();
+    assert!(waited >= Duration::from_secs(599), "{waited:?}");
+    assert!(waited <= Duration::from_secs(1200), "{waited:?}");
+    f.browser().wait_count("Browser.close", 1).await;
+}
+
+#[tokio::test]
+async fn closing_the_last_page_closes_the_browser() {
+    let f = Fixture::new();
+    local_server(&f).await;
+    f.open("s1", LOCAL).await;
+    f.open("s2", LOCAL).await;
+    timeout(WAIT, f.manager.close("s1")).await.expect("close");
+    let browser = f.browser();
+    assert_eq!(browser.count("Target.closeTarget"), 1);
+    assert_eq!(browser.count("Browser.close"), 0);
+    timeout(WAIT, f.manager.close("s2")).await.expect("close");
+    assert_eq!(browser.count("Browser.close"), 1);
+}
+
+#[tokio::test]
+async fn an_ephemeral_profile_is_deleted_at_close() {
+    let f = Fixture::new();
+    f.manager.set_options(BrowserOptions {
+        executable: Some(f.dir.path().join("fake-browser")),
+        ephemeral: true,
+        ..BrowserOptions::default()
+    });
+    f.open("s1", LOCAL).await;
+    let profile = f.browser().spec.profile_dir.clone();
+    assert!(profile.is_dir());
+    timeout(WAIT, f.manager.close_all()).await.expect("close");
+    assert!(!profile.exists());
+}
+
+fn link_dir(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("symlink");
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("mklink");
+        assert!(status.success());
+    }
+}
+
+#[tokio::test]
+async fn clear_profile_refuses_while_running_and_stays_in_the_browser_folder() {
+    let f = Fixture::new();
+    let ws = f.ws();
+    f.open("s1", LOCAL).await;
+    let profile = f.browser().spec.profile_dir.clone();
+    let err = timeout(WAIT, f.manager.clear_profile(&ws))
+        .await
+        .expect("timeout")
+        .expect_err("running");
+    assert!(matches!(err, BrowserError::Refused(_)), "{err}");
+    timeout(WAIT, f.manager.close_all()).await.expect("close");
+
+    let outside = f.dir.path().join("outside");
+    std::fs::create_dir_all(&outside).expect("outside");
+    std::fs::write(outside.join("keep"), "keep").expect("write");
+    std::fs::write(profile.join("cookies"), "12345").expect("write");
+    link_dir(&profile.join("link"), &outside);
+    assert_eq!(f.manager.profile_bytes(&ws), Some(5));
+    let freed = timeout(WAIT, f.manager.clear_profile(&ws))
+        .await
+        .expect("timeout")
+        .expect("clear");
+    assert_eq!(freed, 5);
+    assert!(!profile.exists());
+    assert!(outside.join("keep").exists());
+
+    // A profile folder that leads somewhere else is left alone.
+    link_dir(&profile, &outside);
+    let err = timeout(WAIT, f.manager.clear_profile(&ws))
+        .await
+        .expect("timeout")
+        .expect_err("link");
+    assert!(matches!(err, BrowserError::Refused(_)), "{err}");
+    assert!(outside.join("keep").exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_load_event_returns_after_15_seconds_as_loading() {
+    let f = Fixture::new();
+    f.open("s1", "about:blank").await;
+    f.browser().no_load_event();
+    let ws = f.ws();
+    let target = page(LOCAL);
+    let start = Instant::now();
+    let result = timeout(WAIT, f.manager.open("s1", &ws, &target, false))
+        .await
+        .expect("timeout")
+        .expect("open");
+    assert!(result.loading);
+    assert_eq!(start.elapsed(), Duration::from_secs(15));
+}
+
+#[tokio::test]
+async fn errors_are_attached_and_secrets_stay_out_of_debug_output() {
+    let f = Fixture::new();
+    f.open("s1", LOCAL).await;
+    let browser = f.browser();
+    browser.before_reply(
+        "Page.navigate",
+        vec![support::fake_cdp::event(
+            Some(&browser.page_session(0)),
+            "Runtime.exceptionThrown",
+            json!({ "exceptionDetails": { "text": "boom" } }),
+        )],
+    );
+    let ws = f.ws();
+    let target = page("http://localhost:3000/?token=hunter2");
+    let result = timeout(WAIT, f.manager.open("s1", &ws, &target, false))
+        .await
+        .expect("timeout")
+        .expect("open");
+    assert!(!result.url.contains("hunter2"), "{}", result.url);
+    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+    let typed = PageAction::Type {
+        r#ref: 7,
+        text: "hunter2".into(),
+        submit: false,
+    };
+    assert!(!format!("{typed:?}").contains("hunter2"));
+}
+
+/// Needs an installed browser and the built `zeal` program.
+#[tokio::test]
+#[ignore = "needs an installed browser; set ZEAL_HOST_EXE to the built zeal program"]
+async fn real_browser_smoke() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use zeal_browser::host::ProcessCallbacks;
+    use zeal_browser::manager::ProcessLauncher;
+
+    let host_exe = PathBuf::from(std::env::var_os("ZEAL_HOST_EXE").expect("ZEAL_HOST_EXE"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}/", listener.local_addr().expect("address"));
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request).await;
+                let body = "<title>Smoke</title><button>Send</button><input aria-label=Name>";
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = TempDir::new().expect("tempdir");
+    let launcher = ProcessLauncher {
+        host_exe,
+        callbacks: ProcessCallbacks {
+            on_spawn: Arc::new(|_| {}),
+            on_exit: Arc::new(|_| {}),
+        },
+    };
+    let (tx, mut events) = mpsc::channel(32);
+    let manager = BrowserManager::new(dir.path().join("state"), Arc::new(launcher), tx);
+    let target = page(&url);
+    let opened = timeout(WAIT, manager.open("s1", dir.path(), &target, false))
+        .await
+        .expect("timeout")
+        .expect("open");
+    assert_eq!(opened.title, "Smoke");
+    let snapshot = timeout(
+        WAIT,
+        manager.act("s1", &target.origin, PageAction::Snapshot),
+    )
+    .await
+    .expect("timeout")
+    .expect("snapshot");
+    let reference: i64 = snapshot
+        .text
+        .lines()
+        .find(|line| line.contains("button \"Send\""))
+        .and_then(|line| line.split("[ref=").nth(1))
+        .and_then(|rest| rest.split(']').next())
+        .and_then(|number| number.parse().ok())
+        .unwrap_or_else(|| panic!("no button in {}", snapshot.text));
+    timeout(
+        WAIT,
+        manager.act("s1", &target.origin, PageAction::Click { r#ref: reference }),
+    )
+    .await
+    .expect("timeout")
+    .expect("click");
+    manager.watch("s1", true).await;
+    timeout(WAIT, async {
+        loop {
+            if let Some(PageEvent::Frame { .. }) = events.recv().await {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("a frame");
+    timeout(WAIT, manager.close_all()).await.expect("close");
+}
