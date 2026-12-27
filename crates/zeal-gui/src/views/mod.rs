@@ -1,5 +1,6 @@
 //! GPUI views composing the 3-Pane Mission Control desktop shell.
 
+mod browser;
 mod chat;
 mod composer;
 mod launchpad;
@@ -193,6 +194,7 @@ pub struct ZealGuiApp {
     pub(crate) composer_layout: Rc<RefCell<Option<TextLayout>>>,
     pub(crate) composer_selection: Option<(usize, usize)>,
     pub(crate) composer_selecting: bool,
+    browser_surface: browser::BrowserSurface,
     _poller: gpui::Task<()>,
 }
 
@@ -257,6 +259,12 @@ impl ZealGuiApp {
         let right_init = if state.right_pane_open { 1.0 } else { 0.0 };
         let gauge_init = state.context_gauge.fill_fraction();
         let poller = Self::spawn_event_loop(bridge.wake_handle(), cx);
+        let app = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            // A window that is already gone has nothing left to stop.
+            let _ = app.update(cx, |app, _cx| app.close_browser_watch());
+            true
+        });
 
         Self {
             bridge,
@@ -300,6 +308,7 @@ impl ZealGuiApp {
             composer_layout: Rc::new(RefCell::new(None)),
             composer_selection: None,
             composer_selecting: false,
+            browser_surface: browser::BrowserSurface::default(),
             _poller: poller,
         }
     }
@@ -341,7 +350,9 @@ impl ZealGuiApp {
                         } else if !app.state.appearance.reduced_motion
                             && !matches!(
                                 app.state.key_target(),
-                                KeyTarget::Terminal | KeyTarget::Confirmation
+                                KeyTarget::Terminal
+                                    | KeyTarget::BrowserPage
+                                    | KeyTarget::Confirmation
                             )
                         {
                             CARET_BLINK_INTERVAL
@@ -515,6 +526,7 @@ impl ZealGuiApp {
                 self.state.status_message = Some("Reconnected to daemon".to_string());
                 self._poller = Self::spawn_event_loop(wake, cx);
                 self.state.right_pane.forget_terminals();
+                self.state.forget_browser();
                 self.state.right_pane.diffs.mark_outdated();
                 self.send(ClientCommand::ListSessions);
                 if let Some(session_id) = self.state.active_session_id.clone() {
@@ -727,6 +739,10 @@ impl ZealGuiApp {
         } else {
             None
         };
+        // Before the session is gone, which the daemon needs to know it.
+        if self.state.visible_browser_session() == Some(session_id.as_str()) {
+            self.close_browser_watch();
+        }
         self.send(ClientCommand::DeleteSession { session_id });
         if deleting_active {
             if let Some(next_id) = next_session {
@@ -1374,7 +1390,11 @@ impl ZealGuiApp {
         self.state.right_pane.open_tab(tab);
         if tab == RightPaneTab::Terminal {
             self.state.input_focus = InputFocus::Terminal;
-        } else if self.state.input_focus == InputFocus::Terminal {
+        } else if matches!(
+            self.state.input_focus,
+            InputFocus::Terminal | InputFocus::BrowserAddress | InputFocus::BrowserPage
+        ) && tab != RightPaneTab::Browser
+        {
             self.state.input_focus = InputFocus::Composer;
         }
         let (rows, cols) = self.terminal_grid();
@@ -1390,9 +1410,9 @@ impl ZealGuiApp {
                 self.state.input_focus = InputFocus::Terminal;
             }
             Some(next) => {
-                if self.state.input_focus == InputFocus::Terminal
-                    || (self.state.input_focus == InputFocus::SideChatInput
-                        && next != RightPaneTab::SideChat)
+                if self.state.input_focus.is_in_right_pane()
+                    && !(self.state.input_focus == InputFocus::SideChatInput
+                        && next == RightPaneTab::SideChat)
                 {
                     self.state.input_focus = InputFocus::Composer;
                 }
@@ -1401,10 +1421,7 @@ impl ZealGuiApp {
                 self.send_commands(cmds);
             }
             None => {
-                if matches!(
-                    self.state.input_focus,
-                    InputFocus::Terminal | InputFocus::SideChatInput
-                ) {
+                if self.state.input_focus.is_in_right_pane() {
                     self.state.input_focus = InputFocus::Composer;
                 }
             }
@@ -1418,10 +1435,7 @@ impl ZealGuiApp {
             self.select_right_tab(tab, cx);
         } else {
             self.state.right_pane.show_launcher();
-            if matches!(
-                self.state.input_focus,
-                InputFocus::Terminal | InputFocus::SideChatInput
-            ) {
+            if self.state.input_focus.is_in_right_pane() {
                 self.state.input_focus = InputFocus::Composer;
             }
             cx.notify();
@@ -1591,7 +1605,12 @@ impl ZealGuiApp {
                 self.schedule_mention_refresh();
             }
             KeyTarget::Settings => self.edit_settings_text(edit),
-            KeyTarget::Confirmation | KeyTarget::NewProjectModal | KeyTarget::Terminal => return,
+            // The URL bar and the page get their keys in `views/browser.rs`.
+            KeyTarget::Confirmation
+            | KeyTarget::NewProjectModal
+            | KeyTarget::Terminal
+            | KeyTarget::BrowserAddress
+            | KeyTarget::BrowserPage => return,
         }
         cx.notify();
     }
@@ -1817,6 +1836,21 @@ impl ZealGuiApp {
         // Keys typed in Settings never reach the terminal, side chat, or composer.
         if target == KeyTarget::Settings {
             self.handle_settings_key(event, cx);
+            return;
+        }
+        // A page under the user's control gets every key but the one that hides it.
+        if target == KeyTarget::BrowserPage
+            && !(primary_mod
+                && !ks.modifiers.alt
+                && self.state.shortcuts.action_for(key, shift) == Some(ShortcutAction::RightPane))
+        {
+            self.handle_page_key(event, cx);
+            return;
+        }
+        if target == KeyTarget::BrowserAddress {
+            if !(primary_mod && !ks.modifiers.alt && self.handle_global_shortcut(key, shift, cx)) {
+                self.handle_address_key(event, cx);
+            }
             return;
         }
         // The terminal gets all other keys, also Ctrl+C, Ctrl+K, Tab and Escape.
@@ -2054,6 +2088,9 @@ impl Render for ZealGuiApp {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         self.state.set_system_dark(is_system_dark);
+        // Every change of what is visible ends here.
+        self.sync_browser_watch();
+        self.sync_browser_picture(window, cx);
 
         if self.state.surface_style != self.last_applied_surface {
             self.last_applied_surface = self.state.surface_style;

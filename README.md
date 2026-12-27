@@ -88,7 +88,7 @@ Credential Manager. Delete them yourself if you want them gone.
 | **Phase 4A** | GPUI desktop shell (`zeal-gui`), daemon bridge, launchpad & streaming Markdown chat, FTS5 search, `@` autocomplete, Solid/Frosted themes | Complete |
 | **Phase 4B** | GPUI 3-pane Mission Control (Left Pane, Right Pane Side Chat/Diffs/Files/Checkpoints/Terminal), Focus Mode & Command Palette (`Ctrl+K`) | Complete |
 | **Phase 4C** | Settings hot-reload (`Ctrl+,`), Profile 90-day heatmap, Skills Hub, full Settings UI & TUI Settings/heatmap parity | Complete |
-| **Phase 5** | CDP browser automation (`zeal-browser`), advanced sandbox network policies, packaging & release | Planned |
+| **Phase 5** | CDP browser automation (`zeal-browser`), advanced sandbox network policies, packaging & release | In progress |
 
 ## Desktop App (`zeal gui`)
 
@@ -105,6 +105,22 @@ zeal gui --no-daemon --backend native
 - **Command Palette & Keyboard Shortcuts:** Press `Ctrl+K` / `Cmd+K` to fuzzy-search commands, sessions, and workspace files. While the embedded terminal has focus, all keys (including `Ctrl+C`, `Ctrl+K`, `Tab`, and `Escape`) go directly to the shell; press `F6` at any time to leave terminal focus back to the composer.
 - **Search & Mentions:** Full-text FTS5 thread search (`SearchSessions`) across titles and redacted messages, plus live `@` mention autocomplete (`ResolveMentionQuery`) across workspace files, symbols, Git diffs, and connected plugins (protected secret paths excluded).
 - **Themes & Surfaces:** Supports Light and Dark modes with Solid and Frosted Glass (`WindowBackgroundAppearance::Blurred`) window surfaces.
+
+## Browser
+
+Agents can open, read and operate web pages in an installed Chrome, Edge, Brave or Chromium: the native agent has the `browser_*` tools, external agents get the same as `zeal_browser_*`. The browser uses its own profile for each workspace, never yours, opens no debugging port, and sends all traffic through Zeal's proxy. Every action goes through the permission broker, by origin: Zeal asks before it opens a public page, and running JavaScript asks in Auto-Workspace mode, on local pages too. Settings are under `[browser]` in your global `config.toml`.
+
+In the desktop app, the **Browser** tab of the Right Pane shows the page live, with its console and failed requests and a URL bar. **Take control** gives you the page, for example to sign in: your pointer and keys go to it, agents cannot act until you give it back, and pressing `Escape` twice gives it back. Frames and typed text are never stored by Zeal.
+
+Known limits:
+
+- A frame or script of a public site inside a **local** page can reach local servers, because the check looks at the top-level page. Browsers without local network checks behave the same. Use `blocked_origins` or a network allowlist to keep such content out.
+- Subresources of an approved page can go to any public host, unless a network allowlist is set.
+- An agent connected over ACP writes its own tool titles. They are stored as sent and may contain text that it typed into a page.
+- An external agent may show its own permission prompt for a browser tool, and then Zeal asks again.
+- Snapshots cover the main frame and same-origin frames only; closed shadow roots are missing.
+- A company policy that forbids remote debugging, or Linux without user namespaces, stops the browser from starting. Zeal never passes `--no-sandbox` and never falls back to a debugging port.
+- Some agents end a tool call after about 60 seconds while Zeal is still asking. The call then does nothing; "Allow for session" still counts when the agent tries again.
 
 ## Sandbox, Handoff & Rate Limits
 

@@ -1,6 +1,7 @@
 //! Headless-testable UI state reducer for `zeal-gui`.
 
 use crate::actions::{InputFocus, KeyTarget, PendingConfirmation};
+use crate::browser_model::{complete_url, key_to_input};
 use crate::models::{
     ModelSpec, ProviderGroup, ReasoningLevel, effective_reasoning_level, resolve_active_model,
     visible_provider_groups,
@@ -17,10 +18,10 @@ use std::collections::VecDeque;
 use std::time::Instant;
 use zeal_core::AppearanceConfig;
 use zeal_protocol::{
-    AutonomyMode, BackendAvailability, BackendKind, CheckoutMode, ClientCommand, EventEnvelope,
-    MemoryChange, MentionSuggestion, MentionSuggestionKind, PermissionDecision, ProjectConfigFile,
-    ServerEvent, SessionSearchMatch, SessionSummary, WorkspaceTrustState, WorktreeStatus,
-    WorktreeSummary,
+    AutonomyMode, BackendAvailability, BackendKind, BrowserInput, CheckoutMode, ClientCommand,
+    EventEnvelope, MemoryChange, MentionSuggestion, MentionSuggestionKind, PermissionDecision,
+    ProjectConfigFile, ServerEvent, SessionSearchMatch, SessionSummary, WorkspaceTrustState,
+    WorktreeStatus, WorktreeSummary,
 };
 
 /// Default context window budget assumed by the composer gauge ring before
@@ -532,6 +533,8 @@ pub struct GuiState {
     pub palette: CommandPaletteState,
     pub left_pane: LeftPaneState,
     pub right_pane: RightPaneState,
+    /// The session whose page the daemon was asked to send pictures of.
+    browser_watching: Option<String>,
     pub left_pane_open: bool,
     pub right_pane_open: bool,
     pub saved_panes_before_focus: Option<(bool, bool)>,
@@ -600,6 +603,7 @@ impl GuiState {
             palette: CommandPaletteState::default(),
             left_pane: LeftPaneState::default(),
             right_pane: RightPaneState::default(),
+            browser_watching: None,
             left_pane_open: false,
             right_pane_open: false,
             saved_panes_before_focus: None,
@@ -789,6 +793,12 @@ impl GuiState {
         }
         match self.input_focus {
             InputFocus::Terminal if shows(RightPaneTab::Terminal) => KeyTarget::Terminal,
+            InputFocus::BrowserAddress if shows(RightPaneTab::Browser) => KeyTarget::BrowserAddress,
+            InputFocus::BrowserPage
+                if shows(RightPaneTab::Browser) && self.right_pane.browser.taken_over =>
+            {
+                KeyTarget::BrowserPage
+            }
             InputFocus::SideChatInput if shows(RightPaneTab::SideChat) => KeyTarget::SideChat,
             InputFocus::Search if self.search_open => KeyTarget::Search,
             InputFocus::ThreadFilter if self.left_pane_open => KeyTarget::ThreadFilter,
@@ -876,9 +886,7 @@ impl GuiState {
         self.right_pane_open = !self.right_pane_open;
         if self.right_pane_open {
             self.saved_panes_before_focus = None;
-        } else if self.input_focus == InputFocus::Terminal
-            || self.input_focus == InputFocus::SideChatInput
-        {
+        } else if self.input_focus.is_in_right_pane() {
             self.input_focus = InputFocus::Composer;
         }
     }
@@ -896,9 +904,7 @@ impl GuiState {
             self.saved_panes_before_focus = Some((self.left_pane_open, self.right_pane_open));
             self.left_pane_open = false;
             self.right_pane_open = false;
-            if self.input_focus == InputFocus::Terminal
-                || self.input_focus == InputFocus::SideChatInput
-            {
+            if self.input_focus.is_in_right_pane() {
                 self.input_focus = InputFocus::Composer;
             }
         } else {
@@ -973,6 +979,133 @@ impl GuiState {
             _ => {}
         }
         confirmed.into_commands()
+    }
+
+    fn apply_browser_event(&mut self, event: &ServerEvent) {
+        let had_control = self.right_pane.browser.taken_over;
+        self.right_pane.browser.apply(event);
+        let browser = &mut self.right_pane.browser;
+        if browser.taken_over && !had_control && std::mem::take(&mut browser.takeover_requested) {
+            self.input_focus = InputFocus::BrowserPage;
+        } else if !browser.taken_over && self.input_focus == InputFocus::BrowserPage {
+            self.input_focus = InputFocus::Composer;
+        }
+    }
+
+    /// The session whose page is visible in the Browser tab.
+    #[must_use]
+    pub fn visible_browser_session(&self) -> Option<&str> {
+        let visible = self.disconnected.is_none()
+            && self.right_pane_open
+            && !self.settings.open
+            && self.right_pane.is_showing_tab(RightPaneTab::Browser);
+        self.active_session_id.as_deref().filter(|_| visible)
+    }
+
+    /// The commands that make the daemon send live pictures of exactly the page that is
+    /// visible. Call it after every change of what is shown.
+    pub fn sync_browser_watch(&mut self) -> Vec<ClientCommand> {
+        // The daemon forgets what a lost connection watched.
+        if self.disconnected.is_some() {
+            self.browser_watching = None;
+            return Vec::new();
+        }
+        let visible = self.visible_browser_session().map(str::to_string);
+        if visible == self.browser_watching {
+            return Vec::new();
+        }
+        let mut commands = self.close_browser_watch();
+        if let Some(session_id) = visible {
+            self.browser_watching = Some(session_id.clone());
+            commands.push(ClientCommand::WatchBrowser {
+                session_id,
+                watch: true,
+            });
+            commands.push(ClientCommand::GetBrowserInfo {
+                workspace_root: None,
+            });
+        }
+        commands
+    }
+
+    /// The command that stops the live pictures, for a window that closes.
+    pub fn close_browser_watch(&mut self) -> Vec<ClientCommand> {
+        self.browser_watching
+            .take()
+            .map(|session_id| ClientCommand::WatchBrowser {
+                session_id,
+                watch: false,
+            })
+            .into_iter()
+            .collect()
+    }
+
+    /// Forgets the page and what was watched, after a new connection to the daemon or a
+    /// command that could not be sent.
+    pub fn forget_browser(&mut self) {
+        self.browser_watching = None;
+        self.right_pane.reset_browser();
+    }
+
+    /// Asks for control of the visible page (`take`), or gives it back.
+    pub fn take_control_command(&mut self, take: bool) -> Option<ClientCommand> {
+        let session_id = self.visible_browser_session()?.to_string();
+        self.right_pane.browser.takeover_requested = take;
+        Some(ClientCommand::BrowserTakeover { session_id, take })
+    }
+
+    /// The command for input to the visible page. `None` until the daemon has confirmed
+    /// that the user has control.
+    #[must_use]
+    pub fn browser_input(&self, input: BrowserInput) -> Option<ClientCommand> {
+        let session_id = self.visible_browser_session()?.to_string();
+        self.right_pane
+            .browser
+            .taken_over
+            .then_some(ClientCommand::BrowserUserInput { session_id, input })
+    }
+
+    /// The command for a key pressed for the page. The second `Escape` in a row gives
+    /// control back.
+    pub fn browser_key(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        ctrl: bool,
+        shift: bool,
+        held: bool,
+        now: Instant,
+    ) -> Option<ClientCommand> {
+        if !self.right_pane.browser.taken_over {
+            return None;
+        }
+        if self
+            .right_pane
+            .browser
+            .escape_twice(key == "escape", held, now)
+        {
+            return self.take_control_command(false);
+        }
+        self.browser_input(key_to_input(key, key_char, ctrl, shift)?)
+    }
+
+    /// Sends keys to the URL bar.
+    pub fn focus_address(&mut self) {
+        self.focus_composer();
+        self.right_pane.browser.address_reset();
+        self.input_focus = InputFocus::BrowserAddress;
+    }
+
+    /// The command that opens what was typed into the URL bar.
+    pub fn navigate_command(&mut self) -> Option<ClientCommand> {
+        let typed = self.right_pane.browser.take_address();
+        self.input_focus = InputFocus::Composer;
+        let url = complete_url(typed?.expose());
+        let session_id = self.visible_browser_session()?.to_string();
+        (!url.is_empty()).then(|| ClientCommand::BrowserNavigate {
+            session_id,
+            url: url.into(),
+        })
     }
 
     /// Returns the embedded terminal screen for the active session, if any.
@@ -1129,6 +1262,23 @@ impl GuiState {
 
     /// Deterministic event reducer shared across live streaming and session replay.
     pub fn apply_event(&mut self, envelope: EventEnvelope) {
+        // Live only: these are not part of the history of a session and have no place
+        // in it.
+        match &envelope.event {
+            ServerEvent::BrowserStatus { session_id, .. }
+            | ServerEvent::BrowserFrame { session_id, .. }
+            | ServerEvent::BrowserConsoleEvent { session_id, .. } => {
+                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    self.apply_browser_event(&envelope.event);
+                }
+                return;
+            }
+            ServerEvent::BrowserInfo { .. } => {
+                self.right_pane.browser.apply(&envelope.event);
+                return;
+            }
+            _ => {}
+        }
         let is_global = matches!(
             envelope.event,
             ServerEvent::SessionList { .. }

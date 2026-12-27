@@ -34,6 +34,19 @@ pub enum InputFocus {
     Search,
     ThreadFilter,
     ThreadRename,
+    BrowserAddress,
+    BrowserPage,
+}
+
+impl InputFocus {
+    /// Whether the input is in the Right Pane, so it loses the keys when that closes.
+    #[must_use]
+    pub const fn is_in_right_pane(self) -> bool {
+        matches!(
+            self,
+            Self::SideChatInput | Self::Terminal | Self::BrowserAddress | Self::BrowserPage
+        )
+    }
 }
 
 /// Where the next key goes. An open modal takes keys from every other target.
@@ -49,6 +62,9 @@ pub enum KeyTarget {
     SideChat,
     ThreadFilter,
     ThreadRename,
+    BrowserAddress,
+    /// The user has control of the page, and the page gets the keys.
+    BrowserPage,
     Composer,
 }
 
@@ -548,7 +564,8 @@ pub fn commands_for_right_tab(
         return Vec::new();
     };
     match tab {
-        RightPaneTab::SideChat => Vec::new(),
+        // The page is watched while its tab is visible: `GuiState::sync_browser_watch`.
+        RightPaneTab::SideChat | RightPaneTab::Browser => Vec::new(),
         RightPaneTab::Diffs => {
             let mut cmds = vec![ClientCommand::ListWorktrees { session_id }];
             if let Some(wt) = state.active_worktree_id.clone() {

@@ -1,6 +1,7 @@
 //! Pure headless-testable state models for the Left and Right Mission Control panes.
 
 use crate::actions::{reveal_hidden_characters, sanitize_single_line, wrap_columns};
+use crate::browser_model::BrowserView;
 use crate::terminal_model::TerminalScreen;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -32,6 +33,7 @@ pub enum RightPaneTab {
     Files,
     Checkpoints,
     Terminal,
+    Browser,
 }
 
 /// One question/answer exchange inside the Side Chat tab.
@@ -1049,6 +1051,7 @@ pub struct RightPaneState {
     pub files: FileViewerState,
     pub checkpoints: CheckpointsPanelState,
     pub terminals: HashMap<String, TerminalScreen>,
+    pub browser: BrowserView,
     /// Which output each terminal screen shows.
     terminal_positions: HashMap<String, TerminalPosition>,
 }
@@ -1064,6 +1067,7 @@ impl Default for RightPaneState {
             files: FileViewerState::default(),
             checkpoints: CheckpointsPanelState::default(),
             terminals: HashMap::new(),
+            browser: BrowserView::default(),
             terminal_positions: HashMap::new(),
         }
     }
@@ -1129,6 +1133,15 @@ impl RightPaneState {
         self.diffs.reset();
         self.files.reset();
         self.checkpoints.reset();
+        self.reset_browser();
+    }
+
+    /// Forgets the page of the Browser tab, also what was typed into its URL bar. The
+    /// chosen list stays.
+    pub fn reset_browser(&mut self) {
+        let sub_tab = self.browser.sub_tab;
+        self.browser = BrowserView::default();
+        self.browser.sub_tab = sub_tab;
     }
 
     /// Returns the terminal screen for `session_id`, if present.

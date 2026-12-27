@@ -429,11 +429,11 @@ pub fn key_to_input(key: &str, key_char: Option<&str>, ctrl: bool, shift: bool) 
 pub fn complete_url(typed: &str) -> String;   // "localhost:3000" → "http://localhost:3000", "example.com" → "https://example.com"
 ```
 
-- [ ] **Step 1: Write the failing tests:** `frames_replace_each_other_and_old_ones_are_ignored`; `logs_keep_200_entries`; `points_are_mapped_inside_the_letterbox` (edges, outside, 390×844 in a wide pane); `keys_become_input` (text, Enter, Ctrl+A, Ctrl+V left to paste); `watching_starts_and_stops_with_the_visible_tab` (exact `WatchBrowser` commands for tab change, pane closed, session change, window closed); `input_is_only_sent_after_takeover`; `urls_are_completed`; `a_bad_frame_keeps_the_last_picture`.
-- [ ] **Step 2:** `cargo test -p zeal-gui --test browser_state` → does not compile.
-- [ ] **Step 3: Implement** §3.8: URL bar, back/forward/reload, "Take control" / "Give back", sub-tabs, empty state for no browser, marker at the last agent click. Show frames as `Image::from_bytes(ImageFormat::Jpeg, …)`; when a new one arrives, call `remove_asset` for the old. While taken over, keys go to the page except the shortcut for the right pane and `Escape` twice, which gives control back; the bar shows this. Typed text in the URL bar is not kept after a session change.
-- [ ] **Step 4:** Checks. Documents: README feature section, status row "In progress"; the limits of spec §5.
-- [ ] **Step 5:** `git commit -m "feat(gui): show and control the browser in the right pane"`
+- [x] **Step 1: Write the failing tests:** `frames_replace_each_other_and_old_ones_are_ignored`; `logs_keep_200_entries`; `points_are_mapped_inside_the_letterbox` (edges, outside, 390×844 in a wide pane); `keys_become_input` (text, Enter, Ctrl+A, Ctrl+V left to paste); `watching_starts_and_stops_with_the_visible_tab` (exact `WatchBrowser` commands for tab change, pane closed, session change, window closed); `input_is_only_sent_after_takeover`; `urls_are_completed`; `a_bad_frame_keeps_the_last_picture`.
+- [x] **Step 2:** `cargo test -p zeal-gui --test browser_state` → does not compile.
+- [x] **Step 3: Implement** §3.8: URL bar, back/forward/reload, "Take control" / "Give back", sub-tabs, empty state for no browser, marker at the last agent click. Show frames as `Image::from_bytes(ImageFormat::Jpeg, …)`; when a new one arrives, call `remove_asset` for the old. While taken over, keys go to the page except the shortcut for the right pane and `Escape` twice, which gives control back; the bar shows this. Typed text in the URL bar is not kept after a session change.
+- [x] **Step 4:** Checks. Documents: README feature section, status row "In progress"; the limits of spec §5.
+- [x] **Step 5:** `git commit -m "feat(gui): show and control the browser in the right pane"`
 
 ### Task 9: Browser settings
 
