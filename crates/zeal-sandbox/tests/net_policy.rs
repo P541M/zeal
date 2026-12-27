@@ -252,3 +252,42 @@ fn the_gate_opens_only_local_names() {
         assert!(!check_address("127.0.0.1".parse().unwrap(), rule));
     }
 }
+
+#[test]
+fn a_block_entry_without_a_port_blocks_every_port() {
+    let policy = |entry: &str, default| NetPolicy {
+        internal_allow: vec![],
+        internal_deny: vec![],
+        block: vec![HostPattern::from_str(entry).unwrap()],
+        allow: vec![HostPattern::from_str("example.com:8443").unwrap()],
+        default,
+    };
+
+    for default in [NetDefault::Public, NetDefault::Deny] {
+        let whole_host = policy("example.com", default);
+        for port in [80, 443, 8443, 9000] {
+            assert_eq!(
+                whole_host.check_host("example.com", port, false),
+                HostVerdict::Deny,
+                "port {port}"
+            );
+        }
+    }
+
+    let wildcard = policy("*.example.com", NetDefault::Public);
+    assert_eq!(
+        wildcard.check_host("a.example.com", 8443, false),
+        HostVerdict::Deny
+    );
+
+    // An entry with a port blocks that port only.
+    let one_port = policy("example.com:9000", NetDefault::Public);
+    assert_eq!(
+        one_port.check_host("example.com", 9000, false),
+        HostVerdict::Deny
+    );
+    assert_ne!(
+        one_port.check_host("example.com", 443, false),
+        HostVerdict::Deny
+    );
+}

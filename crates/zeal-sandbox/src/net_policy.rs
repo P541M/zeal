@@ -38,7 +38,8 @@ pub struct HostPattern {
 }
 
 impl HostPattern {
-    /// Returns `true` if `host` and `port` match this pattern.
+    /// Returns `true` if this pattern, read as an *allow* entry, covers `host` and `port`.
+    /// Without a port it covers 80 and 443, and every port of a loopback host.
     #[must_use]
     pub fn matches(&self, host: &str, port: u16) -> bool {
         if port == 0 {
@@ -53,7 +54,17 @@ impl HostPattern {
                 }
             }
         }
+        self.matches_host(host)
+    }
 
+    /// Returns `true` if this pattern, read as a *block* entry, covers `host` and `port`.
+    /// Without a port it covers every port, so a blocked host has no way around the entry.
+    #[must_use]
+    pub fn blocks(&self, host: &str, port: u16) -> bool {
+        self.port.is_none_or(|p| p == port) && self.matches_host(host)
+    }
+
+    fn matches_host(&self, host: &str) -> bool {
         let norm = normalize_host_for_match(host);
         if norm.is_empty() {
             return false;
@@ -380,7 +391,7 @@ impl NetPolicy {
             }
         }
 
-        if self.block.iter().any(|pat| pat.matches(host, port)) {
+        if self.block.iter().any(|pat| pat.blocks(host, port)) {
             return HostVerdict::Deny;
         }
 

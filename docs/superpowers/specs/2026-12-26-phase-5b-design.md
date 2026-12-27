@@ -57,7 +57,7 @@
 ## 4. Component Design
 
 ### 4.1 Rules (`zeal-sandbox::net_policy`, pure)
-**Host pattern:** `host[:port]`, `*.host[:port]`, `ip[:port]`, `[ipv6][:port]`. Without a port: 80 and 443, for loopback every port. `*.example.com` does not match `example.com`. Names are compared in lower case without final dot; non-ASCII names must be written in punycode. `*` alone, schemes, paths and spaces are errors.
+**Host pattern:** `host[:port]`, `*.host[:port]`, `ip[:port]`, `[ipv6][:port]`. Without a port: 80 and 443, for loopback every port. In a block list an entry without a port blocks every port. `*.example.com` does not match `example.com`. Names are compared in lower case without final dot; non-ASCII names must be written in punycode. `*` alone, schemes, paths and spaces are errors.
 
 **Order:** `internal_deny` → `internal_allow` → `block` → `allow` → default (`Public` for the browser, `Deny` for the sandbox).
 
