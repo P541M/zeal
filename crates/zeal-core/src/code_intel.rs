@@ -46,8 +46,7 @@ pub(crate) fn is_excluded(rel: &str, globs: &[String]) -> bool {
         let lower = lower.trim_end_matches(['.', ' ']).to_string();
         if lower == ".git"
             || lower == ".zeal"
-            || lower == ".env"
-            || lower.starts_with(".env.")
+            || lower.starts_with(".env")
             || lower.ends_with(".pem")
             || lower.ends_with(".key")
         {

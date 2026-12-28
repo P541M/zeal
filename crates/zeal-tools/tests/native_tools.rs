@@ -150,6 +150,8 @@ fn search_and_list_respect_gitignore_zealignore_and_exclude_secrets() {
     std::fs::write(root.join("zeal_ignored.txt"), "NEEDLE zeal_ignored\n").expect("zeal_ignored");
     std::fs::write(root.join(".env"), "SECRET=NEEDLE\n").expect(".env");
     std::fs::write(root.join(".env.local"), "SECRET=NEEDLE\n").expect(".env.local");
+    std::fs::write(root.join(".envrc"), "SECRET=NEEDLE\n").expect(".envrc");
+    std::fs::write(root.join(".ENV-local"), "SECRET=NEEDLE\n").expect(".ENV-local");
 
     std::fs::create_dir_all(root.join(".git")).expect(".git dir");
     std::fs::write(root.join(".git/config"), "NEEDLE git\n").expect(".git/config");
@@ -191,6 +193,8 @@ fn search_and_list_respect_gitignore_zealignore_and_exclude_secrets() {
     for forbidden in [
         ".env",
         ".env.local",
+        ".envrc",
+        ".ENV-local",
         ".git/config",
         ".zeal/config.toml",
         "ignored.txt",
@@ -203,7 +207,15 @@ fn search_and_list_respect_gitignore_zealignore_and_exclude_secrets() {
     }
 
     // Explicitly passing protected directories/files as `args.path` must still exclude them.
-    for blocked_path in [".git", ".git/config", ".zeal", ".zeal/config.toml", ".env"] {
+    for blocked_path in [
+        ".git",
+        ".git/config",
+        ".zeal",
+        ".zeal/config.toml",
+        ".env",
+        ".envrc",
+        ".ENV-local",
+    ] {
         let s = search_files(
             root,
             &SearchFilesArgs {

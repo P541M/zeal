@@ -1055,11 +1055,7 @@ impl PermissionBroker {
 
         if let Some(name) = canonical_target.file_name().and_then(|n| n.to_str()) {
             let lower = normalize_windows_filename(name);
-            if lower == ".env"
-                || lower.starts_with(".env.")
-                || lower.ends_with(".pem")
-                || lower.ends_with(".key")
-            {
+            if lower.starts_with(".env") || lower.ends_with(".pem") || lower.ends_with(".key") {
                 return true;
             }
         }

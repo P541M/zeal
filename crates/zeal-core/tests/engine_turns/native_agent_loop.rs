@@ -831,6 +831,10 @@ struct NativeSession {
 
 impl NativeSession {
     async fn new(steps: Vec<Vec<LlmStreamEvent>>) -> Self {
+        Self::with_config(steps, ZealConfig::default()).await
+    }
+
+    async fn with_config(steps: Vec<Vec<LlmStreamEvent>>, config: ZealConfig) -> Self {
         let dir = TempDir::new().expect("tempdir");
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(&ws).expect("ws");
@@ -847,7 +851,7 @@ impl NativeSession {
         )));
         let engine = CoreEngine::with_shared_store(
             Arc::clone(&store),
-            ZealConfig::default(),
+            config,
             state,
             registry,
             BackendKind::Native,
@@ -925,6 +929,65 @@ impl NativeSession {
 
 fn reply(text: &str) -> Vec<LlmStreamEvent> {
     vec![LlmStreamEvent::TextDelta(text.into()), LlmStreamEvent::Done]
+}
+
+#[tokio::test]
+async fn native_file_discovery_excludes_protected_globs() {
+    let mut config = ZealConfig::default();
+    config.permissions.extra_protected_globs = vec!["*.private".into(), "private/**".into()];
+    let session = NativeSession::with_config(
+        vec![
+            vec![
+                LlmStreamEvent::ToolUseComplete {
+                    id: "search".into(),
+                    name: "search_files".into(),
+                    input: json!({"query": "fixture"}),
+                },
+                LlmStreamEvent::ToolUseComplete {
+                    id: "list".into(),
+                    name: "list_files".into(),
+                    input: json!({}),
+                },
+                LlmStreamEvent::Done,
+            ],
+            reply("done"),
+        ],
+        config,
+    )
+    .await;
+    let ws = session.dir.path().join("ws");
+    std::fs::create_dir(ws.join("private")).expect("private fixture directory");
+    for (path, text) in [
+        ("visible.txt", "fixture public\n"),
+        ("hidden.private", "fixture by suffix\n"),
+        ("private/hidden.txt", "fixture by directory\n"),
+    ] {
+        std::fs::write(ws.join(path), text).expect("write fixture");
+    }
+    session.turn("Find fixture files").await;
+
+    let requests = session.requests.lock().expect("requests");
+    let results = requests[1].messages.iter().flat_map(|m| &m.content);
+    let output = |id| {
+        results
+            .clone()
+            .find_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error: false,
+                } if tool_use_id == id => Some(content),
+                _ => None,
+            })
+            .expect("successful tool result")
+    };
+    let found: serde_json::Value = serde_json::from_str(output("search")).expect("search output");
+    assert_eq!(
+        found,
+        json!([{"path": "visible.txt", "line_number": 1, "line_text": "fixture public"}])
+    );
+    let files: Vec<String> = serde_json::from_str(output("list")).expect("listing output");
+    assert_eq!(files, ["visible.txt"]);
 }
 
 #[tokio::test]

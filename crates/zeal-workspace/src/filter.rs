@@ -72,6 +72,8 @@ mod tests {
         for path in [
             ".env",
             "app/.ENV.local",
+            ".envrc",
+            "config/.ENV-local",
             "certs/server.PEM",
             ".git/config",
             "sub/.Zeal/hooks.toml",
