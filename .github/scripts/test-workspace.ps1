@@ -1,4 +1,9 @@
 # Run from the workspace root with PowerShell 7.
+param(
+    [ValidateSet('all', 'frontend', 'backend', 'platform')]
+    [string]$Group = 'all'
+)
+
 $ErrorActionPreference = 'Stop'
 
 $metadata = cargo metadata --format-version 1 --no-deps
@@ -8,7 +13,20 @@ foreach ($package in ($metadata | ConvertFrom-Json).packages) {
     $packages[$package.id] = Split-Path -Parent $package.manifest_path
 }
 
-$build = cargo test --workspace --no-run --message-format=json
+$frontend = 'zeal-gui', 'zeal-tui', 'zeal-cli'
+$backend = 'zeal-core', 'zeal-daemon', 'zeal-protocol'
+# Include future workspace members in platform by default.
+[string[]]$selection = switch ($Group) {
+    'frontend' { foreach ($name in $frontend) { '-p', $name } }
+    'backend'  { foreach ($name in $backend) { '-p', $name } }
+    'platform' {
+        '--workspace'
+        foreach ($name in ($frontend + $backend)) { '--exclude', $name }
+    }
+    'all' { '--workspace' }
+}
+
+$build = cargo test @selection --timings --no-run --message-format=json
 $buildExit = $LASTEXITCODE
 $messages = $build | ForEach-Object { ConvertFrom-Json -InputObject $_ }
 $messages | Where-Object reason -eq 'compiler-message' | ForEach-Object {
@@ -40,5 +58,5 @@ if ($results.Count -ne $tests.Count -or @($results | Where-Object ExitCode -ne 0
     throw 'One or more workspace test executables failed.'
 }
 
-cargo test --workspace --doc
+cargo test @selection --doc
 if ($LASTEXITCODE -ne 0) { throw 'Workspace doctests failed.' }

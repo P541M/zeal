@@ -363,8 +363,9 @@ cargo test --workspace
 ```
 
 Windows CI runs formatting and Clippy alongside the full workspace test suite.
-The test job builds once, runs up to four test executables at a time, and runs
-doctests through Cargo. Pull requests that only touch `README.md`, `AGENTS.md`,
+Three parallel jobs build and test the frontend, backend and remaining crates.
+Each runs up to four executables at once and checks doctests with Cargo.
+Pull requests that only touch `README.md`, `AGENTS.md`,
 or Markdown under `docs/` take the docs-only fast path. Every push to `main` runs
 the full checks.
 
