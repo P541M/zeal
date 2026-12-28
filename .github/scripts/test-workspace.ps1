@@ -19,7 +19,7 @@ $backend = 'zeal-core', 'zeal-daemon', 'zeal-protocol'
 # Slow zeal-core suites run in the engine job. New suites run in backend by default.
 $engineSuites = @(
     'agents', 'customization', 'engine_turns', 'extensions_engine'
-    'orchestration', 'policy', 'safety_net', 'workspace'
+    'orchestration', 'safety_net'
 )
 # Include future workspace members in platform by default.
 [string[]]$selection = switch ($Group) {
