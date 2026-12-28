@@ -138,7 +138,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap libasound2-dev libfontconfig1-dev libwayland-dev \
+          sudo apt-get install -y bubblewrap libdbus-1-dev libasound2-dev libfontconfig1-dev libwayland-dev \
             libxkbcommon-x11-dev libxcb-xkb-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev
 
       - name: Ensure GPUI can compile Metal shaders
@@ -153,7 +153,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --keep-going --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
   summary:

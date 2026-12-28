@@ -1392,23 +1392,23 @@ async fn checkpoint_failed_reason_and_rewind_errors_redact_secrets() {
     );
 
     // Rewind error returned directly to the client must also redact secrets.
-    let (dir2, ws2) = workspace();
-    let mut h2 = Harness::in_dir(
-        dir2,
-        ws2,
-        ZealConfig::default(),
-        BackendKind::Claude,
-        AutonomyMode::Yolo,
-        vec![Vec::new()],
-    )
-    .await;
-    h2.write("a.txt", "1");
-    h2.turn("first").await;
-    let cp = h2.list().await[0].clone();
-    // Create a file whose name contains a secret and lock it so restore fails with Locked.
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
+        let (dir2, ws2) = workspace();
+        let mut h2 = Harness::in_dir(
+            dir2,
+            ws2,
+            ZealConfig::default(),
+            BackendKind::Claude,
+            AutonomyMode::Yolo,
+            vec![Vec::new()],
+        )
+        .await;
+        h2.write("a.txt", "1");
+        h2.turn("first").await;
+        let cp = h2.list().await[0].clone();
+        // Create a file whose name contains a secret and lock it so restore fails with Locked.
         let locked_name = format!("file-{secret}.txt");
         h2.write(&locked_name, "v2");
         let _lock = fs::OpenOptions::new()
