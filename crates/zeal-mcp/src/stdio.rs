@@ -211,11 +211,6 @@ impl StdioClient {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
 
         let default_policy = SandboxPolicy::off();
         let policy = spec.sandbox_policy.as_ref().unwrap_or(&default_policy);
