@@ -376,7 +376,7 @@ All tool calls—whether from the Native Rust agent, an MCP server, or an extern
 | **Plan** | Auto-allow | Ask user (or Denied for secrets) | Denied (strict read-only) | Denied | Denied | Denied |
 | **Supervised** | Auto-allow | Ask user | Ask user | Ask user | Ask user | Ask user |
 | **Auto-Workspace** | Auto-allow | Ask user | Auto-allow (inside workspace/worktree) | **Ask user (immutable by default)** | Allowlisted only; else Ask | Ask user |
-| **YOLO** | Auto-allow | Ask user (for global secrets/state) | Auto-allow | **Ask user** | Auto-allow (unless denylisted) | Ask (configurable) |
+| **YOLO** | Auto-allow | Ask user (for global secrets/state) | Auto-allow | **Ask user** | Auto-allow (unless denylisted) | Ask for MCP tools, unless in `mcp_allowlist`; else Auto-allow |
 
 - **Canonical Path & Symlink/Junction Enforcement:** All filesystem reads, searches (`ripgrep`, `@file`, `tree-sitter`), and edits resolve final canonical handles (`GetFinalPathNameByHandleW` on Windows / `openat` + `canonicalize` on Unix) at access time so unprivileged Windows directory junctions (`mklink /J`) or Git symlinks inside a repo cannot escape the workspace root or suffer TOCTOU swaps.
 - **Hard-Protected Control & Secret Paths:**
@@ -594,7 +594,7 @@ Lives as the top **Profile** section inside Settings (100% locally computed from
 ### 11.1 Configuration Hierarchy
 1. Global: `~/.config/zeal/config.toml` (providers, ACP registry presets, global hooks, UI theme/keybinds, global allowlists, browser & notification prefs)
 2. Project: `<repo>/.zeal/config.toml` (monotonic safety rules; executable fields such as project LSP overrides, verification gates/hooks, and project `stdio` MCP servers require hash-pinned **Workspace Trust**)
-3. Secrets: OS Keychain via `keyring` (API keys, MCP auth tokens, UI control token fallback); `zeal.db` stored with `0600`/per-user SID file ACLs and automatic high-entropy token/secret-pattern scrubbing on persisted `events` and `permission_audit.args_json`
+3. Secrets: OS Keychain via `keyring` (API keys, MCP auth tokens, UI control token fallback); `zeal.db` stored with `0600`/per-user SID file ACLs and automatic high-entropy token/secret-pattern scrubbing on persisted `events` and `permission_audit.args_json` Answer and thinking text is scrubbed as a stream, so a key split over two events is found too. Text that the user types is stored as typed: it is needed to resume and rewind a conversation.
 4. Instructions & Skills: `AGENTS.md`, `CLAUDE.md`, `.zeal/skills/*/SKILL.md`, `.agents/skills/*/SKILL.md`
 
 ### 11.2 SQLite Schema Overview (`zeal.db`)

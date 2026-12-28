@@ -758,6 +758,22 @@ impl PermissionBroker {
                     rule_matched: "auto_workspace:external".to_string(),
                 },
             },
+            // MCP tools of external agents, whatever their arguments look like. Zeal's own
+            // bridge checks its tools itself.
+            AutonomyMode::Yolo
+                if is_mcp_tool(&req.tool_name) && !req.tool_name.starts_with("mcp__zeal__") =>
+            {
+                match match_mcp_allowlist(&config, &req.tool_name) {
+                    Some(pattern) => BrokerVerdict::Allow {
+                        rule_matched: format!("mcp_allowlist:{pattern}"),
+                    },
+                    None => BrokerVerdict::Ask {
+                        summary: self.default_summary(req),
+                        detail: redact_secrets(&req.raw_args_json),
+                        rule_matched: "yolo:mcp".to_string(),
+                    },
+                }
+            }
             AutonomyMode::Yolo => BrokerVerdict::Allow {
                 rule_matched: "yolo:allow".to_string(),
             },

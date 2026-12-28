@@ -372,9 +372,9 @@ async fn long_session_is_compacted_and_goes_on() {
         max_tokens: 500,
         ..LlmConfig::default()
     };
-    let big1 = format!("OLD_REPLY_ONE {}", "a".repeat(2_500));
-    let big2 = format!("OLD_REPLY_TWO {}", "b".repeat(2_500));
-    let big3 = format!("RECENT_REPLY_THREE {}", "c".repeat(1_500));
+    let big1 = format!("OLD_REPLY_ONE {}", "x".repeat(2_500));
+    let big2 = format!("OLD_REPLY_TWO {}", "y".repeat(2_500));
+    let big3 = format!("RECENT_REPLY_THREE {}", "z".repeat(1_500));
     let session = NativeSession::new(
         vec![
             reply(&big1),
@@ -460,8 +460,8 @@ async fn failed_summary_keeps_the_whole_history() {
         max_tokens: 500,
         ..LlmConfig::default()
     };
-    let big1 = format!("KEEP_ME_ONE {}", "a".repeat(2_000));
-    let big2 = format!("KEEP_ME_TWO {}", "b".repeat(2_000));
+    let big1 = format!("KEEP_ME_ONE {}", "x".repeat(2_000));
+    let big2 = format!("KEEP_ME_TWO {}", "y".repeat(2_000));
 
     // Case 1: provider error; Case 2: empty answer; Case 3: tool call as summary answer.
     let failures = vec![
@@ -524,8 +524,8 @@ async fn cancel_during_the_summary_records_nothing() {
         ..LlmConfig::default()
     };
     let summary_started = Arc::new(Notify::new());
-    let big1 = format!("FULL_HIST_1 {}", "a".repeat(2_000));
-    let big2 = format!("FULL_HIST_2 {}", "b".repeat(2_000));
+    let big1 = format!("FULL_HIST_1 {}", "x".repeat(2_000));
+    let big2 = format!("FULL_HIST_2 {}", "y".repeat(2_000));
 
     let session = NativeSession::new(
         vec![
@@ -814,9 +814,9 @@ async fn rewind_before_a_compaction_restores_the_turns() {
         max_tokens: 500,
         ..LlmConfig::default()
     };
-    let big1 = format!("TURN_ONE_DETAIL {}", "a".repeat(2_500));
-    let big2 = format!("TURN_TWO_DETAIL {}", "b".repeat(2_500));
-    let big3 = format!("TURN_THREE_DETAIL {}", "c".repeat(1_500));
+    let big1 = format!("TURN_ONE_DETAIL {}", "x".repeat(2_500));
+    let big2 = format!("TURN_TWO_DETAIL {}", "y".repeat(2_500));
+    let big3 = format!("TURN_THREE_DETAIL {}", "z".repeat(1_500));
     let session = NativeSession::new(
         vec![
             reply(&big1),
@@ -1484,7 +1484,7 @@ async fn external_turn_taints(external: BackendKind) {
         .iter()
         .position(|e| match &e.event {
             ServerEvent::TokenDelta { text } => {
-                external != BackendKind::Acp && text == "external reply"
+                external != BackendKind::Acp && text.starts_with("external")
             }
             ServerEvent::Error { .. } => external == BackendKind::Acp,
             _ => false,
@@ -1981,8 +1981,8 @@ async fn cancel_during_summary_with_non_cancel_error_records_nothing() {
         ..LlmConfig::default()
     };
     let summary_started = Arc::new(Notify::new());
-    let big1 = format!("FULL_HIST_1 {}", "a".repeat(2_000));
-    let big2 = format!("FULL_HIST_2 {}", "b".repeat(2_000));
+    let big1 = format!("FULL_HIST_1 {}", "x".repeat(2_000));
+    let big2 = format!("FULL_HIST_2 {}", "y".repeat(2_000));
 
     let session = NativeSession::new(
         vec![

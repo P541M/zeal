@@ -44,6 +44,7 @@ use crate::store::{
 };
 use crate::terminal::{TERMINAL_BROADCAST_CAPACITY, TerminalFollower, TerminalManager};
 use crate::trust::{ProjectPolicy, WorkspaceTrust};
+use crate::turn_text::RedactedEvents;
 use crate::updates::{UpdateCheck, Updates, publish};
 use crate::usage::{LedgerEntry, TurnUsage};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -4565,7 +4566,8 @@ async fn run_backend(
     request: BackendTurnRequest,
     on_permission: PermissionCallback,
 ) -> Result<(), AgentError> {
-    let (ev_tx, mut ev_rx) = mpsc::channel::<BackendEvent>(TURN_EVENT_CAPACITY);
+    let (ev_tx, ev_rx) = mpsc::channel::<BackendEvent>(TURN_EVENT_CAPACITY);
+    let mut ev_rx = RedactedEvents::new(ev_rx);
     let forward = shared.clone();
     let forward_sid = scope.session_id.clone();
     let forward_backend = backend.kind();

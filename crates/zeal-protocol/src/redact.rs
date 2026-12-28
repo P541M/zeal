@@ -184,11 +184,18 @@ enum StreamState {
 /// token runs (including preceding `Bearer ` and incomplete PEM headers) until a
 /// delimiter or [`finish`](Self::finish) arrives, and tracks PEM private key blocks
 /// across arbitrary read boundaries.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct StreamRedactor {
     utf8_carry: Vec<u8>,
     pending: String,
     state: StreamState,
+    max_held: usize,
+}
+
+impl Default for StreamRedactor {
+    fn default() -> Self {
+        Self::with_max_held(MAX_HELD_TOKEN_BYTES)
+    }
 }
 
 impl StreamRedactor {
@@ -196,6 +203,17 @@ impl StreamRedactor {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Like [`new`](Self::new), but a word is redacted for its length only above `max_held` bytes.
+    #[must_use]
+    pub fn with_max_held(max_held: usize) -> Self {
+        Self {
+            utf8_carry: Vec::new(),
+            pending: String::new(),
+            state: StreamState::default(),
+            max_held,
+        }
     }
 
     /// Feeds raw bytes from the stream and returns any safely redacted UTF-8 text
@@ -309,7 +327,7 @@ impl StreamRedactor {
                         out.push_str(&redact_secrets(&self.pending[..hold_start]));
                         self.pending.drain(..hold_start);
                     }
-                    if self.pending.len() > MAX_HELD_TOKEN_BYTES {
+                    if self.pending.len() > self.max_held {
                         out.push_str("[REDACTED]");
                         self.pending.clear();
                         self.state = StreamState::DroppingToken;
