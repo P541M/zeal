@@ -472,7 +472,8 @@ impl Harness {
         let pids: Vec<Value> = fake_mcp::read_log(log)
             .into_iter()
             .filter(|entry| entry["event"] == "start")
-            .map(|entry| entry["pid"].clone())
+            // On Linux, Zeal starts `bwrap`, which is the parent of the server.
+            .flat_map(|entry| [entry["pid"].clone(), entry["parent_pid"].clone()])
             .collect();
         let exits = self.exits.lock().expect("exits");
         let of_server = exits.iter().filter(|(pid, _)| pids.contains(&json!(pid)));

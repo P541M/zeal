@@ -1,6 +1,7 @@
 mod support;
 
 use std::collections::BTreeSet;
+use std::env::consts::EXE_SUFFIX;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -143,7 +144,7 @@ async fn wrong_size_or_hash_leaves_no_file() {
     let payload = b"good binary bytes".to_vec();
     let good_hash = sha256_hex(&payload);
     let wrong_hash = sha256_hex(b"different bytes");
-    let file = format!("zeal-0.2.0-{TARGET}.exe");
+    let file = format!("zeal-0.2.0-{TARGET}{EXE_SUFFIX}");
     let version = Version::new(0, 2, 0);
 
     let payload_clone = payload.clone();
@@ -228,7 +229,7 @@ async fn more_bytes_than_announced_stops_early() {
     let dir = tempfile::tempdir().expect("tempdir");
     let artifact = Artifact {
         target: TARGET.to_string(),
-        file: format!("zeal-0.2.0-{TARGET}.exe"),
+        file: format!("zeal-0.2.0-{TARGET}{EXE_SUFFIX}"),
         size: 1024,
         sha256: sha256_hex(&[b'A'; 1024]),
     };
@@ -304,7 +305,7 @@ async fn a_redirect_to_http_is_refused() {
 async fn only_the_generic_user_agent_is_sent() {
     let kp = TestKeyPair::generate();
     let hash = sha256_hex(b"bin");
-    let file = format!("zeal-0.2.0-{TARGET}.exe");
+    let file = format!("zeal-0.2.0-{TARGET}{EXE_SUFFIX}");
     let manifest_bytes = sample_manifest_bytes("0.2.0", TARGET, &file, 3, &hash);
     let sig = kp.sign_base64(&manifest_bytes);
 

@@ -30,18 +30,11 @@ fn zeal_bin() -> &'static str {
 }
 
 fn unique_ipc_endpoint(state_dir: &Path) -> String {
-    let id = Uuid::new_v4();
-    #[cfg(windows)]
-    {
-        let _ = state_dir;
-        format!(r"\\.\pipe\zeal-cli-test-{id}")
-    }
-    #[cfg(not(windows))]
-    {
-        state_dir
-            .join(format!("daemon-{id}.sock"))
-            .to_string_lossy()
-            .into_owned()
+    if cfg!(windows) {
+        format!(r"\\.\pipe\zeal-cli-test-{}", Uuid::new_v4())
+    } else {
+        // Short, because macOS allows only 104 bytes for the path of a socket.
+        state_dir.join("daemon.sock").to_string_lossy().into_owned()
     }
 }
 

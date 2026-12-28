@@ -1,5 +1,7 @@
 mod support;
 
+use std::env::consts::EXE_SUFFIX;
+
 use semver::Version;
 use support::{TestKeyPair, sample_manifest_bytes, sha256_hex};
 use zeal_update::{Decision, ReleaseKey, TARGET, UpdateError, decide, verify_manifest};
@@ -8,7 +10,7 @@ use zeal_update::{Decision, ReleaseKey, TARGET, UpdateError, decide, verify_mani
 fn a_signed_manifest_is_accepted() {
     let kp = TestKeyPair::generate();
     let hash = sha256_hex(b"zeal-binary");
-    let file = format!("zeal-0.2.0-{TARGET}.exe");
+    let file = format!("zeal-0.2.0-{TARGET}{EXE_SUFFIX}");
     let bytes = sample_manifest_bytes("0.2.0", TARGET, &file, 11, &hash);
     let sig = kp.sign_base64(&bytes);
 
@@ -32,7 +34,7 @@ fn a_signed_manifest_is_accepted() {
 fn one_changed_byte_is_refused() {
     let kp = TestKeyPair::generate();
     let hash = sha256_hex(b"zeal-binary");
-    let file = format!("zeal-0.2.0-{TARGET}.exe");
+    let file = format!("zeal-0.2.0-{TARGET}{EXE_SUFFIX}");
     let mut bytes = sample_manifest_bytes("0.2.0", TARGET, &file, 11, &hash);
     let sig = kp.sign_base64(&bytes);
 
@@ -65,7 +67,7 @@ fn an_unknown_schema_is_refused() {
         "published": "2027-01-15",
         "artifacts": [{
             "target": TARGET,
-            "file": format!("zeal-0.2.0-{TARGET}.exe"),
+            "file": format!("zeal-0.2.0-{TARGET}{EXE_SUFFIX}"),
             "size": 11,
             "sha256": hash,
         }]
@@ -84,7 +86,7 @@ fn equal_older_and_prerelease_versions_are_not_updates() {
     let current = Version::new(0, 2, 0);
 
     for ver in ["0.2.0", "0.1.9", "0.3.0-rc.1"] {
-        let file = format!("zeal-{ver}-{TARGET}.exe");
+        let file = format!("zeal-{ver}-{TARGET}{EXE_SUFFIX}");
         let bytes = sample_manifest_bytes(ver, TARGET, &file, 11, &hash);
         let sig = kp.sign_base64(&bytes);
         let manifest = verify_manifest(&bytes, &sig, &kp.release_key()).expect("valid manifest");
@@ -103,7 +105,7 @@ fn file_names_must_match_exactly() {
     let bad_names = [
         "../zeal.exe".to_string(),
         r"C:\zeal.exe".to_string(),
-        format!("zeal-0.1.0-{TARGET}.exe"),
+        format!("zeal-0.1.0-{TARGET}{EXE_SUFFIX}"),
         format!("ZEAL-0.2.0-{TARGET}.EXE"),
     ];
 
