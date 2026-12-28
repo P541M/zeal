@@ -3,9 +3,213 @@
 [![CI](https://github.com/P541M/zeal/actions/workflows/ci.yml/badge.svg)](https://github.com/P541M/zeal/actions/workflows/ci.yml)
 [![License: Apache-2.0 OR MIT](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg)](#license)
 
-A fast, native Rust coding agent workspace (interactive `ratatui` TUI, headless CLI, and native `gpui` desktop app) that treats its own native Rust agent engine and subscribed CLI agents (**Claude Code**, **Codex CLI**, **Gemini CLI**, **OpenCode**, and custom ACP agents) as equal, first-class peers.
+Zeal is a fast, local-first coding assistant workspace written in pure Rust. It gives you a native desktop app (`zeal gui`), an interactive terminal UI (`zeal`), and a scriptable CLI (`zeal run`) backed by one local session engine—so you can use Zeal's built-in Rust coding agent or your existing subscribed CLI agents (**Claude Code**, **Codex CLI**, **Gemini CLI**, **OpenCode**, **Antigravity**, or custom ACP agents) with unified permissions, rewindable checkpoints, and shared session history.
 
-> **Status:** Early development — **Phases 0–5 built** (browser automation, network policies, packaging & release are the newest); no release is published yet.
+> **Status:** Early development — **Phases 0–5 built** (browser automation, network policies, packaging & release are the newest); no prebuilt release is published yet. Until the first release is tagged, [build from source](#build-from-source-linux-macos-or-windows).
+
+## 5-Minute Quickstart
+
+### 1. Supported Systems & Prerequisites
+
+| Platform | Architecture | Installation method |
+| :--- | :--- | :--- |
+| **Windows 10 / 11** | `x86_64` | Prebuilt per-user installer (`zeal-<version>-setup.exe`) or standalone binary (`zeal-<version>-x86_64-pc-windows-msvc.exe`) from [Releases](https://github.com/P541M/zeal/releases), or build from source |
+| **Linux** | `x86_64`, `aarch64` | Build from source (no prebuilt packages yet) |
+| **macOS** | Apple Silicon / Intel | Build from source (no prebuilt packages yet) |
+
+**Prerequisites:**
+
+- **Git 2.32 or newer** on `PATH` — required for shadow checkpoints (`Ctrl+R` rewind) and isolated Git worktrees.
+- **At least one AI provider** — either an API key for Zeal's built-in `native` agent (Anthropic, OpenAI, or Google Gemini) **or** an installed external CLI agent on `PATH` (`claude`, `codex`, `gemini`, `opencode`, or `agy`).
+- **Optional:** `rust-analyzer` (`rustup component add rust-analyzer`) for Rust LSP diagnostics; Chrome, Edge, Brave, or Chromium for browser automation; `bubblewrap` (`bwrap`) on Linux for filesystem and network sandboxing.
+
+### 2. Install Zeal
+
+#### Windows (`x86_64`)
+
+1. Download `zeal-<version>-setup.exe` and `SHA256SUMS` from the [GitHub Releases page](https://github.com/P541M/zeal/releases).
+2. Verify the installer hash in PowerShell before running it:
+
+   ```powershell
+   Get-FileHash .\zeal-<version>-setup.exe -Algorithm SHA256
+   ```
+
+   Compare the output against `SHA256SUMS`.
+3. Run `zeal-<version>-setup.exe`. It installs for your user only (no administrator rights required) into `%LOCALAPPDATA%\Programs\Zeal`, adds a **Zeal** Start menu entry, and can add `zeal` to your user `PATH`.
+   - Windows SmartScreen may warn that the publisher is unknown when a release is not code signed. After verifying `SHA256SUMS`, choose **More info** → **Run anyway**.
+4. Open a **new** terminal and confirm Zeal is installed:
+
+   ```powershell
+   zeal --version
+   ```
+
+*(If no release is published yet, use the source build below.)*
+
+#### Build from Source (Linux, macOS, or Windows)
+
+Install the stable **Rust** toolchain via [rustup](https://rustup.rs/) (edition 2024) and **Git 2.32+**, then install platform build dependencies:
+
+- **Linux (Debian / Ubuntu):**
+
+  ```bash
+  sudo apt-get update
+  sudo apt-get install -y bubblewrap libdbus-1-dev libasound2-dev libfontconfig1-dev libwayland-dev \
+    libxkbcommon-x11-dev libxcb-xkb-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev
+  ```
+
+- **macOS:**
+
+  Install Xcode Command Line Tools and ensure the Metal shader toolchain is available for GPUI:
+
+  ```bash
+  xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+  ```
+
+- **Build the `zeal` binary:**
+
+  ```bash
+  git clone https://github.com/P541M/zeal.git
+  cd zeal
+  cargo build --release -p zeal-cli
+  ```
+
+  The compiled binary is at `target/release/zeal` (or `target\release\zeal.exe` on Windows). Put it on your `PATH` or run it directly.
+
+### 3. Connect an AI Provider (API Billing vs. Subscriptions)
+
+Zeal supports two billing models—use whichever you already have:
+
+- **Pay-as-you-go API keys (`--backend native`):** Zeal calls Anthropic, OpenAI, or Google Gemini directly using your API key. Usage is billed per token by the provider and is separate from consumer chat subscriptions (Claude Pro/Max, ChatGPT Plus/Pro, etc.).
+- **Existing CLI subscriptions (`--backend claude`, `--backend codex`, `--backend acp`):** Zeal drives the external CLI you already installed and signed into, using that CLI's own subscription or API authentication.
+
+Choose one primary setup below:
+
+- **Option A — Zeal Native Agent (Anthropic, OpenAI, or Gemini API key):**
+
+  Store your API key securely in the OS Keychain (prompts with hidden input, or reads piped stdin):
+
+  ```bash
+  zeal auth set-key anthropic   # or: openai, gemini
+  zeal auth status
+  ```
+
+  Alternatively, set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` in your environment (environment variables take precedence over the OS Keychain). The default native model is `claude-sonnet-4-6`; pass `--model` (for example `--model openai/gpt-5.4` or `--model gemini/gemini-2.5-pro`) or set `default_model` under `[llm]` in `config.toml` to use another provider.
+
+- **Option B — Claude Code (default backend):**
+
+  Install and sign in to `claude` so it is on `PATH`. Because `claude` is Zeal's default backend, you can omit `--backend` or pass `--backend claude`.
+
+- **Option C — Codex CLI:**
+
+  Install and sign in to `codex` so it is on `PATH`, then launch Zeal with `--backend codex`.
+
+- **Option D — ACP Agents (Gemini CLI, OpenCode, Antigravity):**
+
+  Install and sign in to `gemini`, `opencode`, or `agy`, then launch with `--backend acp --acp-agent gemini` (or `opencode`, `agy`).
+
+Verify that Zeal sees your provider and check what sandbox features your OS supports:
+
+```bash
+zeal health
+```
+
+Look for `ready` next to your chosen backend (e.g., `native`, `claude`, `codex`, or `acp:gemini`).
+
+### 4. Run Your First Prompt (GUI, TUI & Headless)
+
+Change into any project directory (`cd path/to/your-repo`) and try a harmless read-only prompt in `plan` mode (no files are edited):
+
+> *"Summarize this repository's structure and main entry points without modifying any files."*
+
+- **Desktop App (`zeal gui`):**
+
+  ```bash
+  zeal gui --backend native --mode plan
+  ```
+
+  *(On Windows, you can also open **Zeal** from the Start menu and select your backend/model and **Plan** mode in the composer.)*
+  **Expected result:** The native GPUI window opens to a centered New-Chat launchpad. Send the prompt to see the streamed Markdown summary and read-only tool activity tree. Closing the window leaves the local daemon running.
+
+- **Terminal UI (`zeal`):**
+
+  ```bash
+  zeal --backend native --mode plan
+  ```
+
+  **Expected result:** The interactive `ratatui` TUI opens attached to the same local daemon. Type the prompt and press `Enter` to watch the summary stream live. Press `Ctrl+C` / quit when done.
+
+- **Headless CLI (`zeal run`):**
+
+  ```bash
+  zeal --backend native --mode plan run "Summarize this repository's structure and main entry points without modifying any files."
+  ```
+
+  **Expected result:** Zeal streams the plain-text repository summary to `stdout` and exits with code `0`. Add `--json` after `run` for newline-delimited JSON `EventEnvelope` output, or pipe stdin into `zeal run`. Because `zeal run` is non-interactive, it automatically denies any permission request (fail-closed)—use `--mode plan` for read-only runs.
+
+*(Replace `--backend native` with `--backend claude`, `--backend codex`, or `--backend acp --acp-agent gemini` to use an external CLI instead.)*
+
+## Trust, Sandbox, Config & Storage Paths
+
+- **Workspace Trust:** Repositories containing executable project configuration (`.zeal/config.toml`, `.zeal/hooks.toml`, `.zeal/skills/**`, `.claude/**`, `.codex/**`, or `.mcp.json`) stay untrusted—and agents stay read-only—until you review and hash-pin them (`Ctrl+T` in the TUI, the trust banner in the GUI, or `zeal trust status` followed by `zeal trust grant --sha256 <hash>`). Headless `zeal run` and `zeal send` refuse to run in an untrusted repository unless you pass `--mode plan`.
+- **Sandbox Limits:** Every shell command, external agent, and `stdio` MCP server runs inside an isolated process tree with `ZEAL_*` variables scrubbed. On **Windows (default)**, Zeal enforces process-tree cleanup and process/memory limits, but does **not** restrict file writes or network access (`read_only`, `allow_network = false`, and `network_allowlist` are refused unless `app_container = true` is enabled). On **macOS** and **Linux with `bwrap`**, Zeal enforces workspace-scoped write isolation and network controls. Run `zeal health` to inspect what your system enforces, and see [Sandbox, Handoff & Rate Limits](#sandbox-handoff--rate-limits) for full details.
+- **Configuration, Session Storage & Diagnostics:** On all platforms, Zeal stores files under your user home directory (`%USERPROFILE%` on Windows, `~` on Linux/macOS). Override paths with `ZEAL_CONFIG_DIR`, `ZEAL_STATE_DIR`, and `ZEAL_IPC_ENDPOINT`.
+
+| Purpose | Default path | Notes |
+| :--- | :--- | :--- |
+| **Global config** | `~/.config/zeal/config.toml` | Also `hooks.toml`, `skills/<name>/SKILL.md`, `plugins/<id>/plugin.toml` |
+| **Sessions & state DB** | `~/.local/state/zeal/zeal.db` | SQLite event store (`zeal.db-wal`, `zeal.db-shm`) for sessions, memories, usage, and audit log |
+| **Checkpoints & data** | `~/.local/state/zeal/` | `shadows/` (shadow Git repos), `browser/` (isolated browser profiles), `sandbox/` (Windows AppContainer grant ledger) |
+| **Daemon IPC & auth** | `~/.local/state/zeal/control.token` | IPC endpoint is `\\.\pipe\zeal-daemon` on Windows and `~/.local/state/zeal/daemon.sock` on Linux/macOS |
+| **API keys & secrets** | OS Keychain (service `zeal`) | Windows Credential Manager, macOS Keychain, or Linux Secret Service (`zeal auth status`) |
+| **Diagnostic logs** | `stderr` / `~/.local/state/zeal/gui.log` | Set `RUST_LOG=debug` or `[logging] level = "debug"` in `config.toml`. Run `zeal daemon` in a terminal for live daemon logs; Windows Start-menu GUI launches log to `gui.log` |
+
+## Troubleshooting
+
+| Symptom | Cause & Fix |
+| :--- | :--- |
+| **Windows SmartScreen warns "Unknown publisher"** | Releases without a code-signing certificate trigger SmartScreen. Verify the download against `SHA256SUMS` with `Get-FileHash`, then choose **More info** → **Run anyway**. |
+| **`zeal` is not recognized after Windows install** | Open a new terminal so the updated `PATH` loads, or confirm `%LOCALAPPDATA%\Programs\Zeal` is in your user `PATH` (re-run the installer with the *Add Zeal to PATH* option checked). |
+| **Daemon fails to connect, hangs, or reports a version mismatch** | Stop the background daemon with `zeal daemon stop` (use `zeal daemon stop --force` if work is stuck) and retry. To isolate daemon issues, run with `--no-daemon` or start `zeal daemon` in the foreground with `RUST_LOG=debug`. |
+| **`claude` unavailable when you want the native agent or Codex/ACP** | Zeal defaults to `--backend claude`. Pass `--backend native`, `--backend codex`, or `--backend acp --acp-agent <name>`, and run `zeal health` to verify which backends are `ready`. |
+| **Native agent fails with missing key or `401` / auth error** | Run `zeal auth status`. Save a valid API key with `zeal auth set-key <anthropic\|openai\|gemini>` (or check `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, which override the keychain). Consumer chat subscriptions do not work as direct API keys. Make sure `--model` matches the provider you configured (e.g. `openai/gpt-5.4` for OpenAI, `gemini/gemini-2.5-pro` for Gemini). |
+| **External CLI (`claude`, `codex`, `gemini`, `opencode`, `agy`) not found** | Ensure the CLI is installed, on `PATH`, and signed in (for example `claude --version` or `codex --version`), then re-check with `zeal health`. |
+| **`zeal run` fails with "project configuration ... is not trusted"** | Review the repository's config with `zeal trust status` and approve it with `zeal trust grant --sha256 <hash>`, or pass `--mode plan` for a read-only run. |
+| **Command refused by sandbox policy** | Settings your OS cannot enforce (`read_only`, `allow_network = false`, `network_allowlist` on Windows default or Linux without `bwrap`) are refused rather than silently skipped. Run `zeal health` to see what your system enforces. |
+| **Checkpoints or worktrees fail to initialize** | Install **Git 2.32+** and ensure `git` is on `PATH`, or set `git_binary` under `[checkpoints]` in `config.toml`. |
+| **Linux or macOS source build fails** | Install the required GUI/sandbox system libraries listed in [Build from Source](#build-from-source-linux-macos-or-windows) (`apt-get install ...` on Debian/Ubuntu, `xcodebuild -downloadComponent MetalToolchain` on macOS). |
+
+## Update, Uninstall & Removing Retained Data
+
+**Update (Windows prebuilt installs):**
+
+```bash
+zeal update --check   # check whether a newer release exists
+zeal update           # download, verify signature/hash, and install it
+```
+
+Zeal installs a newer release only if its Ed25519 signature and SHA-256 hash match, and keeps the previous binary if replacement fails. If turns, tasks, or terminals are running, `zeal update` changes nothing and says so; pass `--force` to interrupt them. Open windows keep the old version until you close them. No network check is made unless you ask, or unless you opt in via `config.toml` (checks once a day, never auto-installs):
+
+```toml
+[updates]
+channel = "stable"   # default: "off"
+```
+
+Stop the background daemon at any time with `zeal daemon stop` (`--force` interrupts running work).
+
+**Uninstall:**
+
+- **Windows:** Open **Settings → Apps → Installed apps**, find **Zeal**, and choose **Uninstall**. This removes the binary, Start menu shortcut, and `PATH` entry.
+- **Linux / macOS (source build):** Stop the daemon (`zeal daemon stop`) and delete the compiled `zeal` binary from wherever you placed it.
+
+**Remove retained data (optional):**
+
+Uninstalling keeps your settings, session database, and stored keys. To remove everything completely:
+
+1. Stop the daemon: `zeal daemon stop` (and on Windows, if you ever enabled `app_container = true`, run `zeal sandbox revoke` first to restore folder ACLs).
+2. Delete the config and state directories:
+   - **Windows:** `%USERPROFILE%\.config\zeal` and `%USERPROFILE%\.local\state\zeal`
+   - **Linux / macOS:** `~/.config/zeal` and `~/.local/state/zeal`
+3. Clear stored credentials with `zeal auth clear-key anthropic` / `openai` / `gemini` and `zeal auth clear-secret <name>` (or delete the `zeal` entries directly in Windows Credential Manager, macOS Keychain, or your Linux keyring).
 
 ## Why Zeal?
 
@@ -14,44 +218,6 @@ A fast, native Rust coding agent workspace (interactive `ratatui` TUI, headless 
 - **Authoritative Safety & Isolation:** Unified Permission Broker (`Plan` / `Supervised` / `Auto-Workspace` / `YOLO`), hash-pinned Workspace Trust, shadow Git checkpoints for 1-click rewind, automatic Git worktrees for parallel writers, and process-tree sandboxing.
 - **Built-in Code Intelligence:** `tree-sitter` repo maps, live LSP diagnostics injected on edit, and in-process `ripgrep` search—shared with external agents via an Internal MCP Bridge.
 - **Windows-First, Cross-Platform Rust:** Built and tested on Windows first (named pipes, ConPTY, Job Objects), with macOS and Linux support. Zero Electron/Node runtime.
-
-## Install, Update, Uninstall
-
-Packages are made for Windows on x86_64. **Linux and macOS: build from source**
-(`cargo build --release -p zeal-cli`).
-
-**Install.** Download `zeal-<version>-setup.exe` from the
-[releases page](https://github.com/P541M/zeal/releases) and run it. It installs for your
-user only, without administrator rights, into `%LOCALAPPDATA%\Programs\Zeal`, adds a
-Start menu entry, and can add `zeal` to your `PATH`. Windows SmartScreen may warn that the
-publisher is unknown, because releases are not always code signed: check the file against
-`SHA256SUMS`, then choose *More info* and *Run anyway*. Until a first release is published,
-build from source.
-
-**Update.**
-
-```bash
-zeal update --check   # is there a newer version?
-zeal update           # install it
-```
-
-Zeal installs a newer release only if its signature and hash are right, and keeps the old
-program if replacing it fails. If turns, tasks or terminals are running, it changes nothing
-and says so; `zeal update --force` interrupts them. Open windows keep the old version until
-you close them. No request is made unless you ask. To be told about new versions, set the
-following in `config.toml`; Zeal then asks once a day (again after an hour if that failed)
-and never installs by itself.
-
-```toml
-[updates]
-channel = "stable"   # default: "off"
-```
-
-`zeal daemon stop` ends the background daemon (`--force` interrupts running work).
-
-**Uninstall.** Use *Installed apps* in the Windows settings. Your settings, sessions and
-keys stay: `.config\zeal` and `.local\state\zeal` in your user folder, and the Windows
-Credential Manager. Delete them yourself if you want them gone.
 
 ## Documentation
 
