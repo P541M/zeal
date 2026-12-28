@@ -618,7 +618,12 @@ Lives as the top **Profile** section inside Settings (100% locally computed from
 
 ## 12. Phased Implementation Roadmap
 
-> Every phase must leave the TUI usable as a daily driver (D2). Windows CI runs from Phase 0; macOS/Linux CI from Phase 1.
+> Every phase must leave the TUI usable as a daily driver (D2). The current CI workflow runs on Windows. macOS and Linux coverage remains a design goal.
+
+CI runs formatting and Clippy alongside the full workspace test suite. The
+combined check requires both jobs for code PRs and all pushes to `main`.
+Markdown-only PRs in the documented paths use the docs-only check. See the
+[testing guidelines](../AGENTS.md#6-testing--verification) for test placement.
 
 ### Phase 0 — Workspace Skeleton & Daemon IPC
 - Set up the Cargo workspace (`zeal-protocol`, `zeal-core` stub, `zeal-daemon`, `zeal-cli`, `zeal-tui` stub).
