@@ -1,4 +1,4 @@
-#[path = "../../zeal-workspace/tests/support/git.rs"]
+#[path = "../../../zeal-workspace/tests/support/git.rs"]
 mod isolated_git;
 
 use isolated_git::run_git;

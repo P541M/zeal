@@ -1,5 +1,4 @@
-#[path = "../../zeal-workspace/tests/support/git.rs"]
-mod git;
+use super::git_support as git;
 
 use std::future::Future;
 use std::path::Path;

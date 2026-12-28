@@ -1,7 +1,7 @@
 //! `[sandbox] network_allowlist` and the other settings of Phase 5B as the engine applies
 //! them. Backends are fakes that hand the request they get to the test.
 
-#[path = "../../zeal-workspace/tests/support/git.rs"]
+#[path = "../../../zeal-workspace/tests/support/git.rs"]
 mod git;
 
 use std::fmt::Write as _;

@@ -9,8 +9,7 @@ use zeal_protocol::{
     WorktreeStatus,
 };
 
-#[path = "../../zeal-workspace/tests/support/git.rs"]
-mod git_support;
+use super::git_support;
 use git_support::run_git;
 
 fn init_repo(dir: &Path) {
