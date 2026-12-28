@@ -1,1 +1,1 @@
-Read AGENTS.md and the [START] section of CODEBASE.md before work. Use its task index to read the relevant sections and follow its maintenance instructions.
+Read AGENTS.md first. Limit the first guide read to `Get-Content CODEBASE.md -First 48` or `head -n 48 CODEBASE.md`. A full read can truncate the output. Use its task index to read the relevant sections and follow its maintenance instructions.

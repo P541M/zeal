@@ -5,12 +5,12 @@
 
 Zeal is a Windows-first Rust coding assistant. One session engine serves a terminal UI, a desktop UI, scripts and external agents. A **session** is the durable conversation. A **turn** is one scheduled request and its work. A **backend** executes a turn. A native backend calls an LLM provider and runs Zeal's tool loop. An external backend speaks another program's protocol. A **workspace** is the project security boundary. A **worktree** is a separate checkout for work within that project. A **checkpoint** records recoverable file state. A **permission** answers whether an action may proceed. **Trust** determines which project-supplied configuration may participate at all.
 
-Read this section through the task index. Then fetch only the sections and files your change needs. This is a map of the implementation, initially audited at `a6c2678` on main. Use `git rev-parse --short HEAD` and `git status -sb` to establish your actual checkout. Do not assume that a plan checkbox, a historical commit or a test name describes current production behavior.
+Read only START through the task index first. Avoid an unrestricted file read because the generated tables can truncate the response. Then fetch only the sections and files your change needs. This is a map of the implementation, initially audited at `a6c2678` on main. Use `git rev-parse --short HEAD` and `git status -sb` to establish your actual checkout. Do not assume that a plan checkbox, a historical commit or a test name describes current production behavior.
 
 - [AGENTS.md](AGENTS.md) sets contributor rules. Before implementation consult [the architecture spec](docs/ARCHITECTURE_SPEC.md) and the applicable phase plan in `docs/superpowers/plans/`. The last dated phase here is [5C](docs/superpowers/plans/2026-12-26-phase-5c-release.md). Look up earlier topics in [the file index](#files). Corresponding design documents live in `docs/superpowers/specs/`.
 - Source and manifests describe shipped behavior. Tests describe exercised contracts. If these conflict with a security requirement, preserve the requirement and report the gap. Keep orchestration, persistence and permissions out of the clients. Keep the TUI attach and streaming path usable after each change.
 - All short paths below use `core/engine` for `crates/zeal-core/src/engine.rs`, `gui/views/mod` for `crates/zeal-gui/src/views/mod.rs` and `daemon/tests/daemon_ipc` for `crates/zeal-daemon/tests/daemon_ipc.rs`. Standalone filenames are relative to the subsystem under discussion. Crate paths starting `zeal-` are relative to `crates/`.
-- For a symbol, use `rg -n -F 'enqueue_user_turn' CODEBASE.md`. For section offsets use `rg -n '^## ' CODEBASE.md`. Read from the matching heading up to the next level-two heading. For example, in PowerShell use the following to extract one section.
+- For a symbol, use `rg -n -F 'enqueue_user_turn' CODEBASE.md`. For section offsets use `rg -n '^## ' CODEBASE.md`. Read from the matching heading up to the next level-two heading. In PowerShell replace the ID below to extract a section. For inventory rows use `rg -n '^\| .crates/zeal-llm/src/gemini\.rs. \|' CODEBASE.md` with the desired path.
 
 ```powershell
 $id = 'FLOW-TURN'
@@ -34,6 +34,8 @@ foreach ($line in [IO.File]::ReadLines((Join-Path $PWD 'CODEBASE.md'))) {
 | Wire shape, missing updates, duplicated history | ROUTES, [COMMANDS](#commands), [EVENTS](#events), FLOW-SESSION | `protocol/lib`, `core/engine`, `protocol/tests/protocol_roundtrip` |
 | Submit, cancel, stream, authorize | FLOW-TURN, [POLICY](#policy) | `core/engine`, `core/permissions`, `core/tests/permission_broker` |
 | Settings, secrets, trust, skills, hooks | FLOW-TRUST, [CONFIG](#config), [ENV](#env) | `core/engine/settings`, `core/tests/settings_and_skills_hub` |
+| Gemini tool replay fails or returns the wrong function name | [DEBUG-GEMINI](#debug-gemini) | `llm/gemini::build_request_body`, `llm/tests/provider_streaming` |
+| Queue stalls after restart or cooldown until another enqueue | [DEBUG-QUEUE](#debug-queue) | `core/queue::start`, `dispatch_ready`, `core/routing::resolve_available` |
 | Model picker, reasoning, provider payload | UI, BACKEND-LLM, BACKEND-AGENTS | `gui/models`, `core/native_agent`, `llm/tests/provider_streaming` |
 | Native tool, LSP, symbol search, subprocess | BACKEND-TOOLS, BACKEND-PROCESS, BACKEND-SANDBOX | `tools/lib`, `core/engine`, `tools/tests/native_tools` |
 | MCP, plugin, browser | BACKEND-MCP, BACKEND-PLUGINS, BACKEND-BROWSER | `core/extensions`, `core/engine/browser`, `core/tests/browser_engine` |
@@ -344,6 +346,16 @@ After `run_until_verified` returns, pending permission cleanup tasks are joined 
 
 The connection has a dedicated frame reader task feeding a bounded command channel. A `select!` over a partially read frame would lose bytes if the read future were canceled; the reader instead completes a frame before sending its command. The server loop processes commands and writes frames serially for that connection. A slow writer can delay command handling and increase broadcast lag, so recovery depends on stored history. The server uses the stopping command gate around core command execution; shutdown checks activity under the complementary gate, rejects nonforced busy shutdown, and bounds shutdown and connection draining. Review `daemon_ipc`, `protocol_roundtrip` and `in_process_transport` for framing, attachment and local transport behavior.
 
+<a id="debug-gemini"></a>
+## [DEBUG-GEMINI] Native tool replay and mismatched results
+
+For #41 and #42 follow the **next request within the same native turn**. A later user turn uses `core/context::build_conversation` and reconstructs text history separately. Gemini CLI over ACP takes a different path.
+
+1. `crates/zeal-llm/src/gemini.rs` → `GeminiProvider::stream` parses the function name, arguments and optional nonempty `functionCall.id`. The signature is on the enclosing part. `GeminiToolUse` in `llm/lib` keeps `thought_signature` and `provider_call_id` separate from the correlation ID. A missing ID gets a local `gemini_call_<UUID>`. Never send that synthetic ID back as a provider ID.
+2. `crates/zeal-core/src/native_agent.rs` → `run_turn` carries `LlmStreamEvent::ToolUseComplete` into assistant `ContentBlock::ToolUse`. Inspect `ToolResult.tool_use_id` on the following user message and `context::fit` if trimming separates a pair. Preserve call order, opaque metadata and error results.
+3. `gemini.rs::build_request_body` indexes calls in `tool_calls_by_id`. A missing lookup falls back to the name `tool`. A reused ID can overwrite an earlier name. Inspect each outgoing `functionResponse.name`, the original part's `thoughtSignature` and any real ID on both call and response. Use synthetic captures only.
+4. Run `cargo test -p zeal-llm --test provider_streaming gemini_replays_sequential_tool_calls_with_their_own_results`. In `crates/zeal-llm/tests/fixtures/` the inputs are `gemini_tool_step_1.sse` and `gemini_tool_step_2.sse`. The test assembles history itself. For actual core propagation use the captured requests in `core/tests/engine_turns/native_agent_loop` via `cargo test -p zeal-core --test engine_turns native_agent_loop`. Check both provided and absent IDs, multiple calls in one step and different names across steps.
+
 ## [TRACE-NATIVE-REPLAY] Provider messages and tool execution
 
 `native_agent.rs::run_turn` snapshots live configuration, resolves provider and model, loads disabled skills and discovers project context with the turn's trust flag. It can append a protected-path-aware repository map to the system prompt. It loads durable events, pins and optional matching memories on a blocking worker. Memory lookup failure is logged and execution continues without those memories. The prompt also receives attachments and tool definitions; a built-in tool name wins over a colliding external definition.
@@ -371,6 +383,15 @@ Broker ordering matters independently of the final autonomy matrix. Hard path pr
 `DaemonServer::bind` owns the listener and fresh control token. `ipc.rs` provides platform endpoint security; `auth.rs` checks the token and process ancestry. The peer's OS PID is established before privileged access is determined. `handle_connection` requires a valid versioned Hello and computes `allow_privileged` from the child registry. A valid token alone is insufficient for a daemon descendant. `ClientCommand::is_privileged` is also enforced in core, which matters for in-process transport. Spawned children must be registered before they can connect and unregistered after the backend has exited. A delayed registration or detached process is a security-sensitive race. PID ancestry has limits and the token file's permissions remain important.
 
 Live broadcast filters privileged events for unprivileged peers, and direct outcomes check `ServerEvent::is_privileged`. Replay takes a separate branch through `events_since` and writes returned envelopes directly in the inspected code. Do not infer that the live filter automatically protects replay. Likewise, distinguish access to privileged commands from access to session data. Test the replay path and direct response path independently when changing event sensitivity. Browser watcher commands and terminal/browser live streams are restricted on their own paths. The `daemon_ipc` suite and `in_process_transport` should exercise child callers, wrong tokens, version mismatch and reconnection without using a shared endpoint.
+
+<a id="debug-queue"></a>
+## [DEBUG-QUEUE] Work starts only after another enqueue
+
+Distinguish scheduler startup (#30) from timer wakeup (#31). Both can look healthy immediately after `EnqueueTask`. Inspect stored task states before submitting more work.
+
+- **Restart.** `crates/zeal-core/src/engine.rs` → `CoreEngine::with_shared_store` constructs the scheduler. `list_tasks` only reads. `handle_command` → `EnqueueTask` → `crates/zeal-core/src/queue.rs` → `enqueue` calls `start`. Its started flag guards one recovery pass. It attempts to mark interrupted Running and Parked rows Failed, then spawns `run_loop` to dispatch Queued rows. Preserve that distinction to avoid repeating side effects. For startup changes inspect daemon and in-process initialization, bridge availability and shutdown. Ensure one owner recovers a store, independent of client attachment count.
+- **Cooldown.** `dispatch_ready` uses a fixed backend directly. For automatic routing, `crates/zeal-core/src/routing.rs` → `RateLimitTracker::resolve_available` returns `Err(Some(earliest_reset))` or `Err(None)` when no candidate is ready. The caller's `.ok()` discards the deadline. `run_loop` waits on shutdown or a wake notification. The in-memory tracker becoming ready does not itself wake this loop. For a timer fix recompute the earliest future reset after each wake and retain cancellation. Avoid spinning on past deadlines, capacity limits or no candidates. Keep fixed-backend policy separate.
+- **Regression coverage.** `cargo test -p zeal-core --test task_queue --test rate_limit_routing` covers related concurrency, parking, fallback and routing behavior. Tracker expiry alone cannot prove scheduler progress. Seed Queued, Running and Parked rows in isolated state and reopen without enqueueing. Separately advance a controlled clock with all automatic candidates cooling down, no other wakeups and no restart. Verify exactly one dispatch, slot limits, cancellation and shutdown. See TRACE-DELEGATION-QUEUE for claim ordering.
 
 ## [TRACE-DELEGATION-QUEUE] Child and background lifecycles
 
@@ -837,7 +858,7 @@ cargo test --workspace
 2. Update the relevant human-written trace, decision, task route, constraint and regression target above the marker. Keep stable section IDs. Update AGENTS.md only when contributor policy changes. Avoid copying secrets, private user history or ephemeral review status.
 3. Run `python .github/scripts/codebase.py --write` with Python 3.11+ from the root. It replaces everything below the marker. Review the diff and run `python .github/scripts/codebase.py` without the flag. Stage CODEBASE.md alongside the implementation. Python is used for documentation maintenance and CI only.
 4. For new conventions in Rust declarations, SQL or manifests, update the extractor and verify the new rows. For changes in behavior inspect the dispatch branch, producer, consumer, failure path and test. A clean regeneration cannot prove the human-written explanation correct.
-5. Test navigation from a fresh context. For example, look up `SendPrompt` in COMMANDS, follow `submit_composer` or `handle_terminal_event` into `handle_command`, then use FLOW-TURN and EVENTS to find `TokenDelta` and the UI reducers. Verify source before editing.
+5. Keep the entire task index within the first 48 lines advertised by the agent entry files. Test navigation from a fresh context. For example, look up `SendPrompt` in COMMANDS, follow `submit_composer` or `handle_terminal_event` into `handle_command`, then use FLOW-TURN and EVENTS to find `TokenDelta` and the UI reducers. Verify source before editing.
 
 ### Maintaining history and status
 

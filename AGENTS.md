@@ -2,7 +2,7 @@
 
 This file defines the permanent engineering rules, crate boundaries, and safety invariants for contributors and coding agents working on **Zeal**.
 
-Before investigation, changes or review, read [CODEBASE.md](CODEBASE.md#start) through its task index. Open the relevant sections by ID, then verify the affected code and tests. Use the inventory before broad searches. Follow the maintenance checklist in `[MAINTAIN]` in the same change whenever paths, contracts, defaults, behavior or project decisions change.
+Before investigation, changes or review, read [CODEBASE.md](CODEBASE.md#start) through its task index. Limit the first guide read to `Get-Content CODEBASE.md -First 48` or `head -n 48 CODEBASE.md`. A full read can truncate the output. Open the relevant sections by ID, then verify the affected code and tests. Use the inventory before broad searches. Follow the maintenance checklist in `[MAINTAIN]` in the same change whenever paths, contracts, defaults, behavior or project decisions change.
 
 Always consult [docs/ARCHITECTURE_SPEC.md](docs/ARCHITECTURE_SPEC.md) for system design and the active phase plan under `docs/superpowers/plans/` before starting implementation work.
 
