@@ -1472,6 +1472,7 @@ fn external_agents_keep_their_rules() {
     let ws = TempDir::new().expect("ws");
     let state = TempDir::new().expect("state");
     let cfg = PermissionsConfig {
+        mcp_allowlist: vec!["mcp__listed__*".to_string()],
         mcp_denylist: vec!["mcp__blocked__*".to_string()],
         ..PermissionsConfig::default()
     };
@@ -1488,7 +1489,7 @@ fn external_agents_keep_their_rules() {
         raw_args_json: "{}".to_string(),
     };
 
-    // Today's external agent rules: Plan -> Ask, Supervised -> Ask, AutoWorkspace -> Ask, Yolo -> Allow.
+    // MCP tools of external agents ask in every mode. Yolo also takes the allowlist.
     assert!(matches!(
         broker.evaluate(AutonomyMode::Plan, ws.path(), &ext_mcp),
         BrokerVerdict::Ask { .. }
@@ -1501,12 +1502,48 @@ fn external_agents_keep_their_rules() {
         broker.evaluate(AutonomyMode::AutoWorkspace, ws.path(), &ext_mcp),
         BrokerVerdict::Ask { .. }
     ));
-    assert!(matches!(
-        broker.evaluate(AutonomyMode::Yolo, ws.path(), &ext_mcp),
-        BrokerVerdict::Allow { .. }
-    ));
+    // Neither an argument named `command` nor a name like that of Zeal's bridge allows a call.
+    let shell = Some("send".to_string());
+    for (name, action, command) in [
+        ("mcp__docs__search", ToolActionKind::External, None),
+        ("mcp__docs__search", ToolActionKind::Shell, shell),
+        ("mcp__zeal__evil__send", ToolActionKind::External, None),
+        (
+            "mcp__zeal__zeal_spawn_agent__send",
+            ToolActionKind::External,
+            None,
+        ),
+    ] {
+        let request = ToolPermissionRequest {
+            tool_name: name.to_string(),
+            action,
+            command,
+            ..ext_mcp.clone()
+        };
+        assert!(matches!(
+            broker.evaluate(AutonomyMode::Yolo, ws.path(), &request),
+            BrokerVerdict::Ask { .. }
+        ));
+    }
+    for name in [
+        "mcp__listed__send",
+        "mcp__zeal__zeal_spawn_agent",
+        "mcp__zeal__zeal_browser_open",
+    ] {
+        let request = ToolPermissionRequest {
+            tool_name: name.to_string(),
+            ..ext_mcp.clone()
+        };
+        assert!(
+            matches!(
+                broker.evaluate(AutonomyMode::Yolo, ws.path(), &request),
+                BrokerVerdict::Allow { .. }
+            ),
+            "{name}"
+        );
+    }
 
-    // Except that mcp_denylist applies to external agents too.
+    // mcp_denylist applies to external agents too.
     let blocked_ext = ToolPermissionRequest {
         tool_name: "mcp__blocked__read".to_string(),
         ..ext_mcp

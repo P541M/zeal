@@ -299,6 +299,7 @@ impl SandboxRunner {
     /// `cmd.env_clear()` was called, this method merges `std::env::vars()` with
     /// explicit `cmd.env(...)` / `cmd.env_remove(...)` overrides. Callers that
     /// must withhold specific ambient variables should use `cmd.env_remove(...)`.
+    /// On Windows it also replaces the creation flags of `cmd`.
     ///
     /// Fails closed (returns `Err`) whenever `policy.mode != SandboxMode::Off`
     /// and validation or OS sandbox setup fails.

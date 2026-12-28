@@ -247,12 +247,6 @@ pub(crate) async fn run_hook_in(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        // The daemon has no console, so every console program would open a window.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
     let mut child =
         match SandboxRunner::spawn_with_env_os(&mut cmd, std::env::vars_os().collect(), sandbox) {
             Ok(child) => child,

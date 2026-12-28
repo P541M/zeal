@@ -273,19 +273,32 @@ impl Harness {
         .await
     }
 
-    /// Live user messages and assistant text.
+    /// Live user messages and answers. An answer can be stored in several events.
     async fn conversation(&self) -> Vec<String> {
-        self.engine
+        let mut messages: Vec<String> = Vec::new();
+        let mut in_answer = false;
+        for env in self
+            .engine
             .events_since(&self.session_id, 0)
             .await
             .expect("events")
-            .into_iter()
-            .filter_map(|env| match env.event {
-                ServerEvent::UserMessage { content } => Some(content),
-                ServerEvent::TokenDelta { text } => Some(text),
-                _ => None,
-            })
-            .collect()
+        {
+            match env.event {
+                ServerEvent::UserMessage { content } => {
+                    messages.push(content);
+                    in_answer = false;
+                }
+                ServerEvent::TokenDelta { text } => match messages.last_mut() {
+                    Some(answer) if in_answer => answer.push_str(&text),
+                    _ => {
+                        messages.push(text);
+                        in_answer = true;
+                    }
+                },
+                _ => {}
+            }
+        }
+        messages
     }
 
     async fn trust(&self) {
@@ -1360,6 +1373,33 @@ async fn on_stop_relaunch_restricts_cli_when_agent_creates_codex_config() {
         [true, false],
         "second attempt must launch restricted after .codex/config.toml appeared"
     );
+}
+
+#[tokio::test]
+async fn a_key_split_over_two_answer_events_is_not_in_the_database() {
+    let turns = vec![vec![
+        Step::Text("The key is sk-ant-api03-"),
+        Step::Text("splitkeymarker0001 in .env"),
+    ]];
+    let mut h = Harness::new(BackendKind::Claude, AutonomyMode::Supervised, turns).await;
+    h.turn("go").await;
+
+    assert_eq!(
+        h.conversation().await,
+        ["go", "The key is [REDACTED] in .env"]
+    );
+    let mut files = 0;
+    for entry in fs::read_dir(h.dir.path().join("state")).expect("state") {
+        let path = entry.expect("entry").path();
+        // Also the write-ahead log. The shared memory file is locked and holds no text.
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if name.as_ref() == "zeal.db" || name.as_ref() == "zeal.db-wal" {
+            files += 1;
+            let bytes = fs::read(&path).expect("read database");
+            assert!(!String::from_utf8_lossy(&bytes).contains("splitkeymarker"));
+        }
+    }
+    assert!(files > 0, "no database file was searched");
 }
 
 #[tokio::test]
