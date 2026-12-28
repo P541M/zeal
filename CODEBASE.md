@@ -42,7 +42,7 @@ foreach ($line in [IO.File]::ReadLines((Join-Path $PWD 'CODEBASE.md'))) {
 | Pins, context budget, memory, side answer, usage | [DATA](#data), [SQL](#sql) | `core/context`, `core/store`, `core/tests/engine_turns/main` |
 | Checkpoint, diff, worktree, restore | FLOW-WORKSPACE | `core/checkpoints`, `workspace/shadow`, `workspace/tests/hunk_diff` |
 | Delegate, route, queue, review | FLOW-ORCHESTRATION | `core/orchestrator`, `core/queue`, `core/tests/agents/cross_agent_review` |
-| Rendering, keyboard, terminal, settings controls | [UI](#ui), CLIENTS | `gui/views/mod`, `tui/app`, `gui/tests/ui/gui_state` |
+| UI design, rendering, keyboard, terminal, settings controls | [UI style guide](docs/UI_STYLE.md), [UI](#ui), CLIENTS | `gui/views/mod`, `tui/app`, `gui/tests/ui/gui_state` |
 | Build, package, update, troubleshoot CI | [VERIFY](#verify), RELEASE | [Performance](docs/PERFORMANCE.md), [Releasing](docs/RELEASING.md) |
 | Understand a design constraint or refresh this guide | DECISIONS, [MAINTAIN](#maintain) | `AGENTS.md`, `.github/scripts/codebase.py` |
 
@@ -167,6 +167,8 @@ This diagram follows traffic. For compile-time dependencies use DEPS. In particu
 
 <a id="ui"></a>
 ## [UI] Desktop ownership and action routes
+
+For visual hierarchy, component choices, motion and terminal equivalents, follow the [UI style guide](docs/UI_STYLE.md). Check desktop values against `gui/theme` and `gui/anim`.
 
 `GuiBridge::connect_daemon`, `connect_daemon_existing` and `connect_in_process` select transport. `spawn_with` creates a dedicated thread and Tokio runtime. Its select loop sends commands, forwards envelopes and signals disconnects. `wake_handle` coordinates UI wakeups. Follow `gui/views/mod::drain_bridge_events` → `apply_envelope` → `gui/state::apply_event` → GPUI render. A disconnected bridge, stale session selection and an event dropped by a reducer are separate failure modes. Reproduce reducer behavior without a GPU first, then check `gui/tests/ui/daemon_bridge` for transport.
 
@@ -1913,6 +1915,7 @@ Paths are exact. Rust source rows list visible declarations and candidate consum
 | `docs/LAUNCH_ROADMAP.md` | Zeal launch readiness and roadmap | — | — |
 | `docs/PERFORMANCE.md` | Performance | — | — |
 | `docs/RELEASING.md` | Releasing Zeal | — | — |
+| `docs/UI_STYLE.md` | Zeal UI style guide | — | — |
 | `docs/superpowers/plans/2026-12-23-phase-0-workspace-and-daemon-ipc.md` | Phase 0 — Workspace Skeleton & Daemon IPC Implementation Plan | — | — |
 | `docs/superpowers/plans/2026-12-23-phase-1a-tui-broker-claude.md` | Phase 1A — Daily-Driver TUI, Permission Broker & Claude Code Adapter Implementation Plan | — | — |
 | `docs/superpowers/plans/2026-12-23-phase-1b-native-agent-and-codex.md` | Phase 1B — Native Rust Agent & Codex CLI Adapter Implementation Plan | — | — |
