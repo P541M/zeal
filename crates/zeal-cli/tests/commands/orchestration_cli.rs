@@ -3,8 +3,7 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
 
-#[path = "../../zeal-workspace/tests/support/git.rs"]
-mod git_support;
+use super::git_support;
 use git_support::run_git;
 
 fn zeal_bin() -> &'static str {

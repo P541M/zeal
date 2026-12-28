@@ -1,4 +1,4 @@
-#[path = "../../zeal-workspace/tests/support/git.rs"]
+#[path = "../../../zeal-workspace/tests/support/git.rs"]
 mod git;
 
 use rusqlite::Connection;

@@ -1,7 +1,7 @@
 //! The managed browser behind the permission broker, for the native agent and over the
 //! Internal MCP Bridge. A fake browser answers; nothing needs to be installed.
 
-#[path = "../../zeal-browser/tests/support/fake_cdp.rs"]
+#[path = "../../../zeal-browser/tests/support/fake_cdp.rs"]
 mod fake_cdp;
 
 use fake_cdp::FakeLauncher;
