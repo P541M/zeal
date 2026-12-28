@@ -52,8 +52,8 @@ use windows_sys::Win32::System::Console::{
     STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::Pipes::{
-    CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
-    PIPE_UNLIMITED_INSTANCES,
+    CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES, SetNamedPipeHandleState,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateMutexW, CreateProcessW, DETACHED_PROCESS,
@@ -1384,8 +1384,17 @@ pub(crate) async fn connect_pipe(path: &Path) -> io::Result<NamedPipeClient> {
             )
         };
         match owned(handle, "cannot open the pipe of the proxy") {
-            // SAFETY: a client handle that was opened for overlapped use, and is given away.
             Ok(handle) => {
+                // Byte reads can consume the proxy's empty EOF message with preceding data.
+                let mode = PIPE_READMODE_MESSAGE;
+                // SAFETY: the handle and mode are valid for the duration of this call.
+                let configured = unsafe {
+                    SetNamedPipeHandleState(handle.as_raw_handle(), &mode, null(), null())
+                };
+                if configured == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: a client handle that was opened for overlapped use, and is given away.
                 return unsafe { NamedPipeClient::from_raw_handle(handle.into_raw_handle()) };
             }
             Err(err) => {
@@ -1403,6 +1412,38 @@ pub(crate) async fn connect_pipe(path: &Path) -> io::Result<NamedPipeClient> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn proxy_pipe_preserves_eof_queued_behind_response_data() {
+        use std::pin::Pin;
+        use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+        use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
+
+        let name = format!(r"\\.\pipe\zeal-eof-{}", uuid::Uuid::new_v4());
+        let mut server = ServerOptions::new()
+            .pipe_mode(PipeMode::Message)
+            .out_buffer_size(64 * 1024)
+            .create(&name)
+            .expect("create proxy pipe");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut client = connect_pipe(Path::new(&name)).await.expect("connect");
+            server.connect().await.expect("accept");
+            let body = vec![b'x'; 16 * 1024];
+            server.write_all(&body).await.expect("send response");
+            std::future::poll_fn(|cx| Pin::new(&mut server).poll_write(cx, &[]))
+                .await
+                .expect("send EOF marker");
+
+            let mut received = Vec::new();
+            client
+                .read_to_end(&mut received)
+                .await
+                .expect("read to EOF");
+            assert_eq!(received, body);
+        })
+        .await
+        .expect("client should see EOF while the server pipe is still open");
+    }
 
     struct Delete(String);
 

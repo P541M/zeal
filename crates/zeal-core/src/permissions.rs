@@ -253,6 +253,14 @@ const fn autonomy_rank(mode: AutonomyMode) -> u8 {
     }
 }
 
+pub(crate) fn cap_autonomy_for_caller(mode: AutonomyMode, allow_privileged: bool) -> AutonomyMode {
+    if !allow_privileged && autonomy_rank(mode) > autonomy_rank(AutonomyMode::Supervised) {
+        AutonomyMode::Supervised
+    } else {
+        mode
+    }
+}
+
 /// Immutable control paths inside a workspace that may never be auto-written.
 const CONTROL_DIR_NAMES: &[&str] = &[
     ".git",
@@ -1047,11 +1055,7 @@ impl PermissionBroker {
 
         if let Some(name) = canonical_target.file_name().and_then(|n| n.to_str()) {
             let lower = normalize_windows_filename(name);
-            if lower == ".env"
-                || lower.starts_with(".env.")
-                || lower.ends_with(".pem")
-                || lower.ends_with(".key")
-            {
+            if lower.starts_with(".env") || lower.ends_with(".pem") || lower.ends_with(".key") {
                 return true;
             }
         }

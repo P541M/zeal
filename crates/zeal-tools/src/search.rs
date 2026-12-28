@@ -2,12 +2,13 @@
 
 use crate::ToolError;
 use crate::fs_tools::resolve_path;
+use crate::symbols::PathFilter;
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::SearcherBuilder;
 use grep_searcher::sinks::UTF8;
 use ignore::{DirEntry, WalkBuilder};
 use serde::{Deserialize, Serialize};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 const DEFAULT_MAX_SEARCH_RESULTS: usize = 200;
 const DEFAULT_MAX_LIST_RESULTS: usize = 500;
@@ -45,22 +46,24 @@ pub fn search_files(
     workspace_root: &Path,
     args: &SearchFilesArgs,
 ) -> Result<Vec<SearchMatch>, ToolError> {
+    search_files_excluding(workspace_root, args, &|_| false)
+}
+
+/// Searches workspace files, applying the caller's path policy before reading.
+pub fn search_files_excluding(
+    workspace_root: &Path,
+    args: &SearchFilesArgs,
+    exclude: PathFilter<'_>,
+) -> Result<Vec<SearchMatch>, ToolError> {
     if args.query.is_empty() {
         return Err(ToolError::InvalidArgs(
             "search query must not be empty".to_string(),
         ));
     }
 
-    let search_root = args
-        .path
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(|p| resolve_path(workspace_root, p))
-        .unwrap_or_else(|| workspace_root.to_path_buf());
-
-    if is_hard_excluded_relative(workspace_root, &search_root) {
+    let Some(files) = discover_files(workspace_root, args.path.as_deref(), exclude) else {
         return Ok(Vec::new());
-    }
+    };
 
     let pattern = if args.regex {
         args.query.clone()
@@ -77,25 +80,13 @@ pub fn search_files(
     let mut results = Vec::new();
     let mut searcher = SearcherBuilder::new().build();
 
-    for entry in build_safe_walker(workspace_root, &search_root).build() {
+    for (rel, file_path) in files {
         if results.len() >= cap {
             break;
         }
-        let Ok(entry) = entry else {
-            continue;
-        };
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-        let file_path = entry.path();
-        if is_hard_excluded_relative(workspace_root, file_path) {
-            continue;
-        }
-        let rel = format_relative_posix(workspace_root, file_path);
-
         let _ = searcher.search_path(
             &matcher,
-            file_path,
+            &file_path,
             UTF8(|line_num, line_text| {
                 if results.len() >= cap {
                     return Ok(false);
@@ -116,39 +107,73 @@ pub fn search_files(
 /// Lists workspace files respecting `.gitignore`, `.zealignore`, and hard secret
 /// exclusions (`.git`, `.zeal`, `.env*`, `*.pem`, `*.key`).
 pub fn list_files(workspace_root: &Path, args: &ListFilesArgs) -> Result<Vec<String>, ToolError> {
-    let search_root = args
-        .path
-        .as_deref()
+    list_files_excluding(workspace_root, args, &|_| false)
+}
+
+/// Lists workspace files, applying the caller's path policy before returning names.
+pub fn list_files_excluding(
+    workspace_root: &Path,
+    args: &ListFilesArgs,
+    exclude: PathFilter<'_>,
+) -> Result<Vec<String>, ToolError> {
+    let Some(entries) = discover_files(workspace_root, args.path.as_deref(), exclude) else {
+        return Ok(Vec::new());
+    };
+
+    let cap = args.max_results.unwrap_or(DEFAULT_MAX_LIST_RESULTS);
+    let mut files: Vec<_> = entries.take(cap).map(|(rel, _)| rel).collect();
+    files.sort();
+    Ok(files)
+}
+
+fn discover_files<'a>(
+    workspace_root: &'a Path,
+    requested_path: Option<&str>,
+    exclude: PathFilter<'a>,
+) -> Option<impl Iterator<Item = (String, PathBuf)> + 'a> {
+    let search_root = requested_path
         .filter(|s| !s.trim().is_empty())
         .map(|p| resolve_path(workspace_root, p))
         .unwrap_or_else(|| workspace_root.to_path_buf());
+    let canonical_workspace = workspace_root.canonicalize().ok()?;
+    let (_, canonical_root) =
+        checked_discovery_path(workspace_root, &canonical_workspace, &search_root, exclude)?;
+    let walk = build_safe_walker(workspace_root, &search_root).build();
 
-    if is_hard_excluded_relative(workspace_root, &search_root) {
-        return Ok(Vec::new());
-    }
-
-    let cap = args.max_results.unwrap_or(DEFAULT_MAX_LIST_RESULTS);
-    let mut files = Vec::new();
-
-    for entry in build_safe_walker(workspace_root, &search_root).build() {
-        if files.len() >= cap {
-            break;
-        }
-        let Ok(entry) = entry else {
-            continue;
-        };
+    Some(walk.filter_map(move |entry| {
+        let entry = entry.ok()?;
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
+            return None;
         }
-        let file_path = entry.path();
-        if is_hard_excluded_relative(workspace_root, file_path) {
-            continue;
-        }
-        files.push(format_relative_posix(workspace_root, file_path));
+        let (rel, canonical) =
+            checked_discovery_path(workspace_root, &canonical_workspace, entry.path(), exclude)?;
+        canonical
+            .starts_with(&canonical_root)
+            .then_some((rel, canonical))
+    }))
+}
+
+fn checked_discovery_path(
+    workspace_root: &Path,
+    canonical_workspace: &Path,
+    path: &Path,
+    exclude: PathFilter<'_>,
+) -> Option<(String, PathBuf)> {
+    let rel = format_relative_posix(workspace_root, path);
+    if is_hard_excluded_relative(workspace_root, path) || exclude(&rel) {
+        return None;
     }
 
-    files.sort();
-    Ok(files)
+    // Check the target as well as the spelling supplied by the caller.
+    let canonical = path.canonicalize().ok()?;
+    let canonical_rel = format_relative_posix(canonical_workspace, &canonical);
+    let canonical_rel = canonical_rel.as_str();
+    #[cfg(windows)]
+    let canonical_rel = canonical_rel.strip_prefix("//?/").unwrap_or(canonical_rel);
+    if is_hard_excluded_relative(canonical_workspace, &canonical) || exclude(canonical_rel) {
+        return None;
+    }
+    Some((rel, canonical))
 }
 
 pub(crate) fn build_safe_walker(workspace_root: &Path, root: &Path) -> WalkBuilder {
@@ -192,8 +217,7 @@ fn is_excluded_name(name: &str) -> bool {
 
     lower == ".git"
         || lower == ".zeal"
-        || lower == ".env"
-        || lower.starts_with(".env.")
+        || lower.starts_with(".env")
         || lower.ends_with(".pem")
         || lower.ends_with(".key")
 }

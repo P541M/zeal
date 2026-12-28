@@ -37,11 +37,12 @@ use zeal_protocol::{
     ActivityKind, BackendKind, EventEnvelope, LlmProviderKind, MemoryEntry, MemoryProvenance,
     MemoryScope, ServerEvent,
 };
+use zeal_tools::search::{list_files_excluding, search_files_excluding};
 use zeal_tools::symbols::Symbol;
 use zeal_tools::{
     AstOutlineArgs, EditFileArgs, ListFilesArgs, ReadFileArgs, RunShellArgs, SearchFilesArgs,
-    SymbolSearchArgs, WriteFileArgs, ast_outline, edit_file, list_files, read_file,
-    run_shell_sandboxed, search_files, write_file,
+    SymbolSearchArgs, WriteFileArgs, ast_outline, edit_file, read_file, run_shell_sandboxed,
+    write_file,
 };
 
 /// Most symbols in the result of `ast_outline`.
@@ -1311,28 +1312,34 @@ async fn run_tool_dispatch(
             .await
         }
         "search_files" => {
+            let globs = protected_globs.to_vec();
             spawn_tool_blocking(move || {
                 match serde_json::from_value::<SearchFilesArgs>(input_owned) {
-                    Ok(args) => match search_files(&ws, &args) {
-                        Ok(out) => serde_json::to_string_pretty(&out)
-                            .map(|s| (s, false))
-                            .unwrap_or_else(|e| (e.to_string(), true)),
-                        Err(e) => (e.to_string(), true),
-                    },
+                    Ok(args) => {
+                        match search_files_excluding(&ws, &args, &|rel| is_excluded(rel, &globs)) {
+                            Ok(out) => serde_json::to_string_pretty(&out)
+                                .map(|s| (s, false))
+                                .unwrap_or_else(|e| (e.to_string(), true)),
+                            Err(e) => (e.to_string(), true),
+                        }
+                    }
                     Err(e) => (format!("invalid search_files arguments: {e}"), true),
                 }
             })
             .await
         }
         "list_files" => {
+            let globs = protected_globs.to_vec();
             spawn_tool_blocking(move || {
                 match serde_json::from_value::<ListFilesArgs>(input_owned) {
-                    Ok(args) => match list_files(&ws, &args) {
-                        Ok(out) => serde_json::to_string_pretty(&out)
-                            .map(|s| (s, false))
-                            .unwrap_or_else(|e| (e.to_string(), true)),
-                        Err(e) => (e.to_string(), true),
-                    },
+                    Ok(args) => {
+                        match list_files_excluding(&ws, &args, &|rel| is_excluded(rel, &globs)) {
+                            Ok(out) => serde_json::to_string_pretty(&out)
+                                .map(|s| (s, false))
+                                .unwrap_or_else(|e| (e.to_string(), true)),
+                            Err(e) => (e.to_string(), true),
+                        }
+                    }
                     Err(e) => (format!("invalid list_files arguments: {e}"), true),
                 }
             })

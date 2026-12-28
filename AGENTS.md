@@ -68,3 +68,6 @@ Windows is the primary development and test target; macOS and Linux are supporte
   ```
 - **External CLI Adapters (Phase 1A+):** Must include recorded-transcript contract tests in `tests/fixtures/` so CI verifies parsing and permission routing deterministically without requiring live API keys or subscriptions.
 - **No flaky timing tests:** Prefer event/channel synchronization over `sleep` in async tests.
+- **Test at the layer that owns the behavior.** Use unit tests for local logic and integration tests for behavior across public boundaries, such as daemon attach, protocol handling, and frontend updates from daemon events.
+- **Reuse integration-test executables.** Add related regression cases to an existing suite. Group related files under one `tests/<suite>/main.rs` when they can share a process. Keep suites with incompatible process-wide state in separate executables. For example, run `cargo test -p zeal-core --test engine_turns` for the grouped turn suites.
+- **Windows CI.** Formatting and Clippy run alongside workspace tests. The test job builds once, runs up to four test executables concurrently, and runs Cargo doctests. Use isolated state across suites as well as across cases. PRs that only change `README.md`, `AGENTS.md`, or Markdown under `docs/` use a docs-only check. Every push to `main` runs all three checks.
