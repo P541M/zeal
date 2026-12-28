@@ -120,7 +120,7 @@ fn build_env_scrubs_zeal_vars_and_isolates_temp_dir() {
 
     // A value that is not Unicode, which every platform allows in its own way.
     #[cfg(unix)]
-    let not_unicode = std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]);
+    let not_unicode: OsString = std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]);
     #[cfg(windows)]
     let not_unicode: OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
 
