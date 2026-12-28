@@ -19,6 +19,20 @@ use zeal_protocol::{
     write_frame,
 };
 
+fn idle_expired(
+    since: &mut Option<Instant>,
+    limit: Option<Duration>,
+    clients: bool,
+    activity: EngineActivity,
+    queued: bool,
+) -> bool {
+    if clients || queued || activity != EngineActivity::default() {
+        *since = None;
+        return false;
+    }
+    limit.is_some_and(|duration| since.get_or_insert_with(Instant::now).elapsed() >= duration)
+}
+
 /// Capacity of the per-connection decoded command channel.
 const CONNECTION_CMD_CAPACITY: usize = 256;
 
@@ -164,6 +178,14 @@ impl DaemonServer {
         } = self;
         debug!(endpoint = %paths.ipc_endpoint, "zeal-daemon IPC server listening");
 
+        engine.start_task_queue().await;
+        let idle_limit = engine
+            .config()
+            .daemon
+            .idle_shutdown_secs
+            .filter(|secs| *secs != 0)
+            .map(Duration::from_secs);
+        let mut idle_since = None;
         let stopping = Arc::new(Stopping::default());
         let mut connections = JoinSet::new();
         let update_checks = AbortOnDrop(tokio::spawn({
@@ -172,7 +194,26 @@ impl DaemonServer {
         }));
 
         loop {
+            if idle_limit.is_some() {
+                let connected = !connections.is_empty();
+                let queued = !connected && engine.has_queued_tasks().await.unwrap_or(true);
+                let activity = if connected || queued {
+                    EngineActivity::default()
+                } else {
+                    engine.activity().await
+                };
+                if idle_expired(&mut idle_since, idle_limit, connected, activity, queued) {
+                    break;
+                }
+            }
+            // Recheck detached work once a second until the idle countdown can begin.
+            let delay = idle_since
+                .zip(idle_limit)
+                .map_or(Duration::from_secs(1), |(start, limit)| {
+                    limit.saturating_sub(start.elapsed())
+                });
             tokio::select! {
+                () = tokio::time::sleep(delay), if idle_limit.is_some() && connections.is_empty() => {}
                 () = shutdown.cancelled() => break,
                 () = stopping.requested.cancelled() => break,
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
@@ -692,4 +733,32 @@ async fn handle_connection(
     reader_task.0.abort();
     let _ = (&mut reader_task.0).await;
     let _ = writer.shutdown().await;
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_requires_an_uninterrupted_timeout() {
+        let mut since = None;
+        let timeout = Some(Duration::from_secs(10));
+        let idle = EngineActivity::default();
+        for (clients, activity, queued) in [
+            (true, idle, false),
+            (false, EngineActivity { turns: 1, ..idle }, false),
+            (false, EngineActivity { tasks: 1, ..idle }, false),
+            (false, idle, true),
+        ] {
+            assert!(!idle_expired(&mut since, timeout, false, idle, false));
+            tokio::time::advance(Duration::from_secs(10)).await;
+            assert!(!idle_expired(
+                &mut since, timeout, clients, activity, queued
+            ));
+        }
+        assert!(!idle_expired(&mut since, timeout, false, idle, false));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(idle_expired(&mut since, timeout, false, idle, false));
+        assert!(!idle_expired(&mut since, None, false, idle, false));
+    }
 }

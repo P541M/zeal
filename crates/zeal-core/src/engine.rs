@@ -1529,6 +1529,19 @@ impl CoreEngine {
         self
     }
 
+    /// Recover interrupted tasks and dispatch persisted work once the daemon owns IPC.
+    pub async fn start_task_queue(&self) {
+        self.queue.start().await;
+    }
+
+    /// Check persistent work before checking running slots so a claim cannot slip between them.
+    pub async fn has_queued_tasks(&self) -> Result<bool, CoreError> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || store.has_queued_tasks())
+            .await
+            .map_err(|err| CoreError::Internal(format!("check queued tasks failed: {err}")))?
+    }
+
     /// Lists all tasks in the persistent background task queue.
     pub async fn list_tasks(&self) -> Result<Vec<zeal_protocol::TaskSummary>, CoreError> {
         self.queue.list().await

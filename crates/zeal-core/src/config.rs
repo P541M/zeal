@@ -14,10 +14,9 @@ pub const DEFAULT_IDLE_SHUTDOWN_SECS: u64 = 300;
 
 /// Daemon lifecycle configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct DaemonConfig {
     /// Seconds of inactivity with no attached clients before the daemon shuts
-    /// down automatically. `None` disables idle shutdown. Defaults to
+    /// down automatically. `None` or zero disables idle shutdown. Defaults to
     /// `Some(300)` (5 minutes).
     pub idle_shutdown_secs: Option<u64>,
 }

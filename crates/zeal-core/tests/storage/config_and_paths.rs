@@ -32,6 +32,14 @@ level = "debug"
     let cfg = ZealConfig::load_or_default(&config_path).expect("parse valid config");
     assert_eq!(cfg.daemon.idle_shutdown_secs, Some(60));
     assert_eq!(cfg.logging.level, "debug");
+    fs::write(&config_path, "[daemon]").unwrap();
+    assert_eq!(
+        ZealConfig::load_or_default(&config_path)
+            .unwrap()
+            .daemon
+            .idle_shutdown_secs,
+        None
+    );
 }
 
 #[test]
