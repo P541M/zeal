@@ -501,7 +501,19 @@ impl ZealGuiApp {
                 ..
             }
         ) && !self.state.settings.memory_filter.trim().is_empty();
+        let previous_root = matches!(envelope.event, ServerEvent::SessionList { .. })
+            .then(|| self.state.workspace_root.clone());
         self.state.apply_event(envelope);
+        if previous_root.is_some_and(|root| root != self.state.workspace_root) {
+            self.send(ClientCommand::GetWorkspaceInfo {
+                workspace_root: self.state.workspace_root.clone(),
+            });
+            self.send(ClientCommand::GetWorkspaceTrust {
+                workspace: WorkspaceRef::Path {
+                    workspace_root: self.state.workspace_root.clone(),
+                },
+            });
+        }
 
         let active = self.state.active_session_id.clone();
         if filtered_memory_saved && let Some(session_id) = active.clone() {
@@ -858,31 +870,10 @@ impl ZealGuiApp {
         if trimmed.is_empty() {
             return;
         }
-        if let Some(session) = self
-            .state
-            .sessions
-            .iter_mut()
-            .find(|s| s.session_id == session_id)
-        {
-            session.workspace_root = trimmed.clone();
-        }
-        if self.state.active_session_id.as_deref() == Some(session_id.as_str()) {
-            self.state.workspace_root = trimmed.clone();
-            self.send(ClientCommand::GetWorkspaceInfo {
-                workspace_root: trimmed.clone(),
-            });
-            self.send(ClientCommand::GetWorkspaceTrust {
-                workspace: WorkspaceRef::Path {
-                    workspace_root: trimmed.clone(),
-                },
-            });
-        }
-        let proj_name = self.state.left_pane.project_display_name(&trimmed);
         self.send(ClientCommand::MoveSessionWorkspace {
             session_id,
             workspace_root: trimmed,
         });
-        self.state.status_message = Some(format!("Added chat to {proj_name}"));
         cx.notify();
     }
 
