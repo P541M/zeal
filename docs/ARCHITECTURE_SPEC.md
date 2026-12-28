@@ -181,6 +181,11 @@ zeal/
 - This guarantees **exact state parity** when both the GPUI Desktop App and the TUI are attached to the same workspace/session at the same time.
 
 ### 4.3 Core Protocol Primitives
+
+Unprivileged callers can create sessions and send messages with an autonomy ceiling of
+`Supervised`. The ceiling applies to both requested and default modes at session creation,
+and to the effective autonomy of each message when its turn starts.
+
 - **`ClientCommand`:** `CreateSession`, `ListSessions`, `RenameSession` *(privileged)*, `PinSession` *(privileged)*, `ArchiveSession` *(privileged)*, `MoveSessionWorkspace` *(privileged)*, `DeleteSession` *(privileged)*, `SubscribeSession`, `ResyncSession`, `SearchSessions`, `SendMessage`, `SendPrompt` *(privileged; the only command whose `@` mentions are resolved)*, `SendSideChatMessage` *(privileged)*, `CancelSideChat`, `PromoteSideChatToMain` *(privileged)*, `ListExtensions`, `RestartMcpServer` *(privileged)*, `CancelTurn`, `ApprovePermission` *(privileged)*, `DenyPermission` *(privileged)*, `TrustWorkspace` *(privileged)*, `RevokeWorkspaceTrust` *(privileged)*, `SetAutonomyMode` *(privileged)*, `SetSessionBackend` *(privileged)*, `PinContext` *(privileged)*, `UnpinContext` *(privileged)*, `ListPins`, `CompactSession` *(privileged)*, `SaveMemory` *(privileged)*, `ApproveMemory` *(privileged)*, `DeleteMemory` *(privileged)*, `ListMemories`, `GetUsage`, `GetProfileStats`, `RestoreCheckpoint` *(privileged)*, `SpawnAgent` *(privileged)*, `EnqueueTask` *(privileged)*, `CancelTask` *(privileged)*, `SwitchBackend` *(privileged)*, `CheckProviderHealth`, `RequestCrossReview` *(privileged)*, `AddressReviewFindings` *(privileged)*, `ApplyWorktreeHunks` *(privileged)*, `RemoveWorktree` *(privileged)*, `ListWorkspaceFiles`, `ReadWorkspaceFile`, `StartTerminal` *(privileged)*, `RunTerminalInput` *(privileged)*, `ResizeTerminal` *(privileged)*, `CloseTerminal` *(privileged)*, `BrowserNavigate` / `BrowserUserInput` / `BrowserTakeover` / `WatchBrowser` / `CloseBrowser` / `ClearBrowserProfile` / `GetBrowserInfo` *(all privileged)*, `ToggleSkill` *(privileged)*, `SaveSkill` *(privileged)*, `SetProviderApiKey` *(privileged)*, `DeleteProviderApiKey` *(privileged)*, `GetAuditLog` *(privileged)*, `CleanupOrphanWorktrees` *(privileged)*, `ResolveMentionQuery`, `GetSettings` *(privileged)*, `UpdateSettings` *(privileged)*, `CheckForUpdate` *(privileged)*, `ShutdownDaemon` *(privileged)*.
 - **`ServerEvent`:** `SessionUpdated`, `AgentStateChanged`, `TokenDelta`, `ThinkingDelta`, `SideChatQuestion`, `SideChatAnswer`, `SideChatPromoted`, `ContextAttached`, `ExtensionNotice`, `ExtensionList`, `ToolCallStarted`, `ToolCallOutput`, `ToolCallCompleted`, `PermissionRequested`, `CheckpointCreated`, `DiffUpdated`, `WorktreeStatusChanged`, `TaskQueueUpdated`, `HandoffCreated`, `CrossReviewCompleted`, `RateLimitHit`, `BrowserStatus` / `BrowserFrame` / `BrowserConsoleEvent` / `BrowserInfo` *(privileged, live only: never stored, `seq` 0, not replayed)*, `MentionSuggestions`, `PluginStatusChanged`, `ProviderHealthUpdated`, `UsageUpdated`, `ContextCompacted`, `ContextCompactionFailed`, `ContextTainted`, `PinnedContext`, `MemoryList`, `MemoryChanged`, `UsageReport`, `SettingsReloaded`, `UpdateStatus`.
 - **Protocol Versioning & Auth Handshake:** Every connection opens with `Hello { protocol_version, client_kind, control_token }`; the daemon verifies the UI control token (and peer PID non-descendant status) and rejects incompatible or unauthenticated clients before accepting commands.
@@ -613,7 +618,12 @@ Lives as the top **Profile** section inside Settings (100% locally computed from
 
 ## 12. Phased Implementation Roadmap
 
-> Every phase must leave the TUI usable as a daily driver (D2). Windows CI runs from Phase 0; macOS/Linux CI from Phase 1.
+> Every phase must leave the TUI usable as a daily driver (D2). The current CI workflow runs on Windows. macOS and Linux coverage remains a design goal.
+
+CI runs formatting and Clippy alongside the full workspace test suite. The
+combined check requires both jobs for code PRs and all pushes to `main`.
+Markdown-only PRs in the documented paths use the docs-only check. See the
+[testing guidelines](../AGENTS.md#6-testing--verification) for test placement.
 
 ### Phase 0 — Workspace Skeleton & Daemon IPC
 - Set up the Cargo workspace (`zeal-protocol`, `zeal-core` stub, `zeal-daemon`, `zeal-cli`, `zeal-tui` stub).

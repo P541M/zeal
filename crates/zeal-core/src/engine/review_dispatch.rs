@@ -467,7 +467,8 @@ impl CoreEngine {
             }
         };
         let prompt = build_address_findings_prompt(&record.to_summary());
-        self.enqueue_user_turn(session_id, prompt, false, worktree)
+        // The command gate requires privilege for review follow-ups.
+        self.enqueue_user_turn(session_id, prompt, false, true, worktree)
             .await
     }
 }

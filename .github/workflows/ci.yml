@@ -8,15 +8,37 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Keep panic locations without generating full Windows debug symbols.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
-  check:
-    name: Build, Lint & Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest]
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      docs-only: ${{ steps.paths.outputs.docs-only }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+
+      - name: Detect docs-only pull requests
+        if: github.event_name == 'pull_request'
+        id: paths
+        # Check both paths of renames by treating them as deletions and additions.
+        run: |
+          if git diff --quiet --no-renames HEAD^1 HEAD -- . \
+            ':(exclude,top)README.md' ':(exclude,top)AGENTS.md' \
+            ':(exclude,top,glob)docs/**/*.md'; then
+            echo 'docs-only=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  lint:
+    name: Format & Lint (windows-latest)
+    needs: changes
+    if: needs.changes.outputs.docs-only != 'true'
+    runs-on: windows-latest
 
     steps:
       - name: Checkout repository
@@ -29,6 +51,9 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          # PRs can reuse the main cache without repacking a PR-only archive.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -36,5 +61,44 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+  # Keep the original job ID so the test job can reuse its Cargo cache.
+  check:
+    name: Test (windows-latest)
+    needs: changes
+    if: needs.changes.outputs.docs-only != 'true'
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       - name: Run tests
         run: cargo test --workspace
+
+  summary:
+    name: Build, Lint & Test (windows-latest)
+    needs: [changes, lint, check]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check CI results
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs-only }}
+          LINT: ${{ needs.lint.result }}
+          TEST: ${{ needs.check.result }}
+        run: |
+          [[ "$CHANGES" == success ]] || exit 1
+          if [[ "$DOCS_ONLY" == true ]]; then
+            [[ "$LINT" == skipped && "$TEST" == skipped ]]
+          else
+            [[ "$LINT" == success && "$TEST" == success ]]
+          fi

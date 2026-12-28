@@ -253,6 +253,14 @@ const fn autonomy_rank(mode: AutonomyMode) -> u8 {
     }
 }
 
+pub(crate) fn cap_autonomy_for_caller(mode: AutonomyMode, allow_privileged: bool) -> AutonomyMode {
+    if !allow_privileged && autonomy_rank(mode) > autonomy_rank(AutonomyMode::Supervised) {
+        AutonomyMode::Supervised
+    } else {
+        mode
+    }
+}
+
 /// Immutable control paths inside a workspace that may never be auto-written.
 const CONTROL_DIR_NAMES: &[&str] = &[
     ".git",

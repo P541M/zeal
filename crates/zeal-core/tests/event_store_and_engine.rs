@@ -316,6 +316,61 @@ async fn subscribe_while_appending_has_no_gaps_or_duplicates() {
 }
 
 #[tokio::test]
+async fn unprivileged_session_creation_caps_the_persisted_autonomy_mode() {
+    use AutonomyMode::{AutoWorkspace, Plan, Supervised, Yolo};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let store = EventStore::open(&tmp.path().join("zeal.db")).expect("event store");
+    let mut config = ZealConfig::default();
+    config.permissions.default_mode = Yolo;
+    let engine = CoreEngine::new(store, config);
+
+    for (privileged, requested, expected) in [
+        (false, Some(Yolo), Supervised),
+        (false, Some(AutoWorkspace), Supervised),
+        (false, None, Supervised),
+        (false, Some(Plan), Plan),
+        (false, Some(Supervised), Supervised),
+        (true, Some(Yolo), Yolo),
+        (true, Some(AutoWorkspace), AutoWorkspace),
+        (true, None, Yolo),
+    ] {
+        let outcome = engine
+            .handle_command(
+                ClientCommand::CreateSession {
+                    workspace_root: tmp.path().to_string_lossy().into_owned(),
+                    title: None,
+                    backend: None,
+                    model: None,
+                    autonomy_mode: requested,
+                    acp_agent: None,
+                    reasoning_effort: None,
+                },
+                privileged,
+            )
+            .await
+            .expect("create session");
+        let CommandOutcome::Accepted {
+            session_id: Some(id),
+        } = outcome
+        else {
+            panic!("expected session creation to succeed: {outcome:?}");
+        };
+        let session = engine
+            .list_sessions()
+            .await
+            .expect("list sessions")
+            .into_iter()
+            .find(|session| session.id == id)
+            .expect("persisted session");
+        assert_eq!(
+            session.autonomy_mode, expected,
+            "privileged={privileged}, requested={requested:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn unprivileged_caller_rejected_on_privileged_command() {
     let tmp = TempDir::new().expect("create temp dir");
     let db_path = tmp.path().join("zeal.db");
