@@ -104,6 +104,14 @@ pub(crate) fn is_link(meta: &std::fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
+/// Whether nothing is at a path. Unix reports `NotADirectory` when a parent is a file.
+pub(crate) fn is_absent(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
 pub(crate) fn check_no_symlink_inside(root: &Path, rel: &str) -> Result<(), WorkspaceError> {
     let real_root = std::fs::canonicalize(root).map_err(|err| WorkspaceError::io(root, err))?;
     let mut cur = root.to_path_buf();
@@ -124,7 +132,7 @@ pub(crate) fn check_no_symlink_inside(root: &Path, rel: &str) -> Result<(), Work
                     )));
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) if is_absent(&err) => break,
             Err(err) => return Err(WorkspaceError::io(&cur, err)),
         }
     }
@@ -154,7 +162,7 @@ pub fn compute_worktree_diff(
             Ok(bytes) => Some(bytes),
             // There is no file any more if a directory took its place.
             Err(_) if wt_path.is_dir() => None,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) if is_absent(&err) => None,
             Err(err) => return Err(WorkspaceError::io(&wt_path, err)),
         };
 
