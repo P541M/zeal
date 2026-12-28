@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use zeal_agents::{
@@ -599,20 +599,30 @@ async fn fake_llm_server() -> (String, mpsc::UnboundedReceiver<String>) {
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
-            let mut request = Vec::new();
-            let mut chunk = [0; 4096];
-            while !request.windows(4).any(|end| end == b"\r\n\r\n") {
-                match stream.read(&mut chunk).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => request.extend_from_slice(&chunk[..read]),
+            let mut reader = BufReader::new(&mut stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                if reader.read_line(&mut headers).await.expect("read header") == 0 {
+                    break;
                 }
             }
-            let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
-            let key = request
-                .lines()
-                .find_map(|line| line.strip_prefix("x-api-key: "))
-                .unwrap_or_default();
-            let _ = tx.send(key.to_string());
+            let headers = headers.to_ascii_lowercase();
+            let request_header =
+                |name: &str| headers.lines().find_map(|line| line.strip_prefix(name));
+            let length = request_header("content-length: ")
+                .expect("length")
+                .parse::<usize>()
+                .expect("numeric length");
+            // Closing with unread POST data can trigger a transport retry on Windows.
+            reader
+                .read_exact(&mut vec![0; length])
+                .await
+                .expect("request body");
+            let _ = tx.send(
+                request_header("x-api-key: ")
+                    .unwrap_or_default()
+                    .to_string(),
+            );
             let _ = stream
                 .write_all(
                     b"HTTP/1.1 400 Bad Request\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
@@ -687,6 +697,11 @@ async fn an_api_key_change_applies_to_the_next_native_request() {
         );
         hub.prompt(&session, "hello").await;
         assert_eq!(within("a request", keys.recv()).await.as_deref(), Some(key));
+        event_where(
+            &mut rx,
+            |event| matches!(event, ServerEvent::Error { message } if message.contains("HTTP 400")),
+        )
+        .await;
     }
     for bad in ["", "  ", "two words", "line\nbreak"] {
         let reason = hub.reject(set(bad)).await;

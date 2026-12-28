@@ -1432,9 +1432,20 @@ async fn shutdown_ends_the_daemon_and_tells_clients() {
     .await;
     ended(daemon.server).await;
 
-    // The endpoint is free again, although the old client is still around.
-    let next = DaemonServer::bind(daemon.paths.clone(), new_test_engine(&daemon.paths))
-        .expect("bind the same endpoint");
+    // Windows may still be completing cancelled pipe I/O after the server task exits.
+    let engine = new_test_engine(&daemon.paths);
+    let next = timeout(Duration::from_secs(2), async {
+        loop {
+            match DaemonServer::bind(daemon.paths.clone(), Arc::clone(&engine)) {
+                Err(DaemonError::PipeAlreadyBound(_)) if cfg!(windows) => {
+                    tokio::task::yield_now().await;
+                }
+                result => break result.expect("bind the same endpoint"),
+            }
+        }
+    })
+    .await
+    .expect("release the endpoint with the old client still open");
     drop(next);
     assert_eq!(
         DaemonClient::stop_daemon(&daemon.paths, false, HANG_GUARD)

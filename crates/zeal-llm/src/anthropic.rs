@@ -3,9 +3,8 @@
 use crate::secrets::SecretString;
 use crate::{
     ContentBlock, LlmError, LlmMessage, LlmProvider, LlmRequest, LlmStreamEvent, MessageRole,
-    TokenUsage, estimate_anthropic_cost_micros, handle_error_response, next_sse_event,
+    TokenUsage, estimate_with_writes, next_sse_event, start_stream,
 };
-use eventsource_stream::Eventsource;
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -57,22 +56,15 @@ impl LlmProvider for AnthropicProvider {
             let url = format!("{}/v1/messages", self.base_url);
             let body = build_request_body(&req);
 
-            let resp = tokio::select! {
-                () = cancel.cancelled() => return Err(LlmError::Cancelled),
-                res = self.client
-                    .post(&url)
-                    .header("x-api-key", self.api_key.expose_secret())
-                    .header("anthropic-version", ANTHROPIC_VERSION)
-                    .header("content-type", "application/json")
-                    .json(&body)
-                    .send() => res?,
-            };
-
-            if !resp.status().is_success() {
-                return Err(handle_error_response(resp, &tx).await);
-            }
-
-            let mut sse_stream = resp.bytes_stream().eventsource();
+            let request = self
+                .client
+                .post(&url)
+                .header("x-api-key", self.api_key.expose_secret())
+                .header("anthropic-version", ANTHROPIC_VERSION)
+                .header("content-type", "application/json")
+                .json(&body);
+            let mut sse_stream = start_stream(request, &tx, &cancel).await?;
+            let mut incomplete = None;
             let mut raw_input_tokens: Option<u64> = None;
             let mut cached_tokens: Option<u64> = None;
             let mut cache_creation_tokens: Option<u64> = None;
@@ -203,6 +195,12 @@ impl LlmProvider for AnthropicProvider {
                         }
                     }
                     "message_delta" => {
+                        if let Some(reason) =
+                            val.pointer("/delta/stop_reason").and_then(Value::as_str)
+                            && !matches!(reason, "end_turn" | "tool_use" | "stop_sequence")
+                        {
+                            incomplete = Some(reason.to_owned());
+                        }
                         if let Some(out) =
                             val.pointer("/usage/output_tokens").and_then(Value::as_u64)
                         {
@@ -237,10 +235,11 @@ impl LlmProvider for AnthropicProvider {
             });
             if input_tokens.is_some() || cached_tokens.is_some() || output_tokens.is_some() {
                 let cost_micros = match (raw_input_tokens, output_tokens) {
-                    (Some(raw_in), Some(out)) => estimate_anthropic_cost_micros(
+                    (Some(raw_in), Some(out)) => estimate_with_writes(
                         &req.model,
-                        raw_in.saturating_add(cache_creation_tokens.unwrap_or(0)),
+                        raw_in,
                         cached_tokens.unwrap_or(0),
+                        cache_creation_tokens.unwrap_or(0),
                         out,
                     ),
                     _ => None,
@@ -253,6 +252,9 @@ impl LlmProvider for AnthropicProvider {
                         cost_micros,
                     }))
                     .await;
+            }
+            if let Some(reason) = incomplete {
+                return Err(LlmError::Incomplete(reason));
             }
             let _ = tx.send(LlmStreamEvent::Done).await;
             Ok(())
