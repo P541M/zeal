@@ -330,6 +330,10 @@ impl EventStore {
                 PRIMARY KEY (session_id, seq)
             );
 
+            CREATE INDEX IF NOT EXISTS idx_events_visible_activity
+                ON events(session_id, created_at)
+                WHERE superseded_by_checkpoint_id IS NULL;
+
             CREATE TABLE IF NOT EXISTS permission_audit (
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL REFERENCES sessions(id),
@@ -838,14 +842,17 @@ impl EventStore {
                 "workspace root cannot be empty".to_string(),
             ));
         }
-        let conn = self.lock_conn()?;
-        let updated = conn.execute(
-            "UPDATE sessions SET workspace_root = ?1 WHERE id = ?2",
-            params![trimmed, session_id],
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let workspace_id = Self::ensure_workspace_in(&tx, trimmed)?;
+        let updated = tx.execute(
+            "UPDATE sessions SET workspace_id = ?1 WHERE id = ?2",
+            params![workspace_id, session_id],
         )?;
         if updated == 0 {
             return Err(CoreError::SessionNotFound(session_id.to_string()));
         }
+        tx.commit()?;
         drop(conn);
         self.get_session(session_id)
     }
@@ -2068,6 +2075,15 @@ impl EventStore {
     pub fn ensure_workspace(&self, workspace_root: &str) -> Result<String, CoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = Self::ensure_workspace_in(&tx, workspace_root)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    fn ensure_workspace_in(
+        tx: &Transaction<'_>,
+        workspace_root: &str,
+    ) -> Result<String, CoreError> {
         let existing: Option<String> = tx
             .query_row(
                 "SELECT id FROM workspaces WHERE root_path = ?1",
@@ -2088,7 +2104,6 @@ impl EventStore {
                 id
             }
         };
-        tx.commit()?;
         Ok(id)
     }
 

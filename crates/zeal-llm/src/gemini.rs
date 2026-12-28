@@ -3,9 +3,8 @@
 use crate::secrets::SecretString;
 use crate::{
     ContentBlock, GeminiToolUse, LlmError, LlmProvider, LlmRequest, LlmStreamEvent, MessageRole,
-    TokenUsage, estimate_cost_micros, handle_error_response, next_sse_event,
+    TokenUsage, estimate_cost_micros, next_sse_event, start_stream,
 };
-use eventsource_stream::Eventsource;
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -59,21 +58,14 @@ impl LlmProvider for GeminiProvider {
             );
             let body = build_request_body(&req);
 
-            let resp = tokio::select! {
-                () = cancel.cancelled() => return Err(LlmError::Cancelled),
-                res = self.client
-                    .post(&url)
-                    .header("x-goog-api-key", self.api_key.expose_secret())
-                    .header("content-type", "application/json")
-                    .json(&body)
-                    .send() => res?,
-            };
-
-            if !resp.status().is_success() {
-                return Err(handle_error_response(resp, &tx).await);
-            }
-
-            let mut sse_stream = resp.bytes_stream().eventsource();
+            let request = self
+                .client
+                .post(&url)
+                .header("x-goog-api-key", self.api_key.expose_secret())
+                .header("content-type", "application/json")
+                .json(&body);
+            let mut sse_stream = start_stream(request, &tx, &cancel).await?;
+            let mut incomplete = None;
             let mut usage: Option<TokenUsage> = None;
             let mut saw_any_event = false;
             let mut saw_finish_reason = false;
@@ -116,6 +108,15 @@ impl LlmProvider for GeminiProvider {
                     && !finish.is_empty()
                 {
                     saw_finish_reason = true;
+                    if finish != "STOP" {
+                        incomplete = Some(finish.to_owned());
+                    }
+                }
+                if let Some(reason) = val
+                    .pointer("/promptFeedback/blockReason")
+                    .and_then(Value::as_str)
+                {
+                    incomplete = Some(reason.to_owned());
                 }
 
                 if let Some(parts) = val
@@ -179,7 +180,7 @@ impl LlmProvider for GeminiProvider {
                 }
             }
 
-            if !saw_any_event || !saw_finish_reason {
+            if !saw_any_event || (!saw_finish_reason && incomplete.is_none()) {
                 return Err(LlmError::StreamParse(
                     "Gemini SSE stream ended before finishReason".to_string(),
                 ));
@@ -187,6 +188,9 @@ impl LlmProvider for GeminiProvider {
 
             if let Some(u) = usage {
                 let _ = tx.send(LlmStreamEvent::Usage(u)).await;
+            }
+            if let Some(reason) = incomplete {
+                return Err(LlmError::Incomplete(reason));
             }
             let _ = tx.send(LlmStreamEvent::Done).await;
             Ok(())

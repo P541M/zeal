@@ -13,13 +13,13 @@ pub use secrets::{
     InMemorySecretStore, KeyringSecretStore, SecretStore, SecretString, provider_env_var,
 };
 
-use eventsource_stream::{Event as SseEvent, EventStreamError};
+use eventsource_stream::{Event as SseEvent, EventStreamError, Eventsource};
 use futures_util::{Stream, StreamExt};
 use reqwest::{Client, Response, StatusCode};
 use std::fmt::Display;
 use std::future::Future;
 use std::pin::Pin;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -50,6 +50,12 @@ pub enum LlmError {
         retry_after_secs: Option<u64>,
         message: String,
     },
+
+    #[error("provider response incomplete ({0})")]
+    Incomplete(String),
+
+    #[error("provider stream timed out waiting for an event")]
+    IdleTimeout,
 
     /// Malformed or truncated SSE stream payload.
     #[error("SSE stream parse error: {0}")]
@@ -240,40 +246,48 @@ pub fn estimate_anthropic_cost_micros(
     cached_read_tokens: u64,
     output_tokens: u64,
 ) -> Option<u64> {
-    let lower = model.to_ascii_lowercase();
-    // (input $/MTok, cached $/MTok, output $/MTok)
-    let (in_rate, cache_rate, out_rate): (f64, f64, f64) = if lower.contains("claude-opus") {
-        (15.0, 1.5, 75.0)
-    } else if lower.contains("claude-sonnet") {
-        (3.0, 0.3, 15.0)
-    } else if lower.contains("claude-haiku") {
-        (0.8, 0.08, 4.0)
-    } else if lower.contains("gpt-5") {
-        (2.5, 0.25, 10.0)
-    } else if lower.contains("o4-mini") {
-        (1.1, 0.275, 4.4)
-    } else if lower.contains("gpt-4o-mini") {
-        (0.15, 0.075, 0.6)
-    } else if lower.contains("gpt-4o") {
-        (2.5, 1.25, 10.0)
-    } else if lower.contains("gemini-3") || lower.contains("gemini-2.5-pro") {
-        (1.25, 0.3125, 10.0)
-    } else if lower.contains("gemini-2.5-flash") {
-        (0.15, 0.0375, 0.6)
-    } else {
-        return None;
-    };
+    estimate_with_writes(
+        model,
+        uncached_input_tokens,
+        cached_read_tokens,
+        0,
+        output_tokens,
+    )
+}
 
-    let usd = ((uncached_input_tokens as f64) * in_rate
-        + (cached_read_tokens as f64) * cache_rate
-        + (output_tokens as f64) * out_rate)
-        / 1_000_000.0;
-    let micros = (usd * 1_000_000.0).round();
-    if micros.is_finite() && micros >= 0.0 {
-        Some(micros as u64)
-    } else {
-        None
-    }
+fn estimate_with_writes(
+    model: &str,
+    input: u64,
+    cached: u64,
+    writes: u64,
+    output: u64,
+) -> Option<u64> {
+    let (_, model) = parse_provider_and_model(model);
+    let prompt = input.saturating_add(cached);
+    // Standard USD per million tokens (uncached input, cache read, output).
+    let (base, read, out) = match model.to_ascii_lowercase().as_str() {
+        "claude-opus-4-6" => (5.0, 0.5, 25.0),
+        "claude-sonnet-4-6" | "claude-sonnet-4-20250514" => (3.0, 0.3, 15.0),
+        "claude-haiku-4-5" => (1.0, 0.1, 5.0),
+        "gpt-5.4" if prompt > 272_000 => (5.0, 0.5, 22.5),
+        "gpt-5.4" => (2.5, 0.25, 15.0),
+        "gpt-5.3-codex" => (1.75, 0.175, 14.0),
+        "gpt-5" => (1.25, 0.125, 10.0),
+        "o4-mini" => (1.1, 0.275, 4.4),
+        "gpt-4o-mini" => (0.15, 0.075, 0.6),
+        "gpt-4o" => (2.5, 1.25, 10.0),
+        "gemini-3.1-pro-preview" if prompt > 200_000 => (4.0, 0.4, 18.0),
+        "gemini-3.1-pro-preview" => (2.0, 0.2, 12.0),
+        "gemini-2.5-pro" if prompt > 200_000 => (2.5, 0.25, 15.0),
+        "gemini-2.5-pro" => (1.25, 0.125, 10.0),
+        "gemini-2.5-flash" => (0.3, 0.03, 2.5),
+        _ => return None,
+    };
+    // Anthropic ephemeral cache writes use the default five-minute TTL.
+    Some(
+        ((input as f64 + 1.25 * writes as f64) * base + cached as f64 * read + output as f64 * out)
+            .round() as u64,
+    )
 }
 
 /// Returns `true` only when `base_url` parses as an exact loopback authority
@@ -309,26 +323,93 @@ pub fn is_loopback_url(base_url: &str) -> bool {
 }
 
 pub(crate) fn build_http_client(base_url: &str) -> Client {
+    let mut builder = Client::builder().connect_timeout(Duration::from_secs(10));
     if is_loopback_url(base_url) {
-        Client::builder()
-            .no_proxy()
-            .build()
-            .unwrap_or_else(|_| Client::new())
-    } else {
-        Client::new()
+        builder = builder.no_proxy();
+    }
+    builder.build().unwrap_or_else(|_| Client::new())
+}
+
+const IDLE: Duration = Duration::from_secs(90);
+
+fn retry_after(resp: &Response) -> Option<Duration> {
+    let value = resp.headers().get("retry-after")?.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date =
+        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822).ok()?;
+    Some(
+        (date - time::OffsetDateTime::now_utc())
+            .try_into()
+            .unwrap_or_default(),
+    )
+}
+
+async fn start_stream(
+    request: reqwest::RequestBuilder,
+    tx: &mpsc::Sender<LlmStreamEvent>,
+    cancel: &CancellationToken,
+) -> Result<impl Stream<Item = Result<SseEvent, EventStreamError<reqwest::Error>>> + Unpin, LlmError>
+{
+    let (client, request) = request.build_split();
+    let request = request?;
+    let mut retries = 0;
+    loop {
+        let mut delay = Duration::from_millis(250 << retries);
+        let attempt = async {
+            let req = request
+                .try_clone()
+                .ok_or_else(|| LlmError::StreamParse("cannot replay provider request".into()))?;
+            let resp = tokio::time::timeout(IDLE, client.execute(req))
+                .await
+                .map_err(|_| LlmError::IdleTimeout)??;
+            if !resp.status().is_success() {
+                if matches!(resp.status().as_u16(), 408 | 500 | 502 | 503 | 504 | 529)
+                    && retries < 2
+                {
+                    delay = retry_after(&resp).unwrap_or_default().max(delay);
+                    if delay <= IDLE {
+                        return Ok(None);
+                    }
+                }
+                return Err(tokio::time::timeout(IDLE, handle_error_response(resp, tx))
+                    .await
+                    .map_err(|_| LlmError::IdleTimeout)?);
+            }
+            let mut events = resp.bytes_stream().eventsource();
+            // Commit to this response as soon as one event arrives.
+            let first = tokio::time::timeout(IDLE, events.next())
+                .await
+                .map_err(|_| LlmError::IdleTimeout)?;
+            if matches!(first, Some(Err(EventStreamError::Transport(_)))) && retries < 2 {
+                return Ok(None);
+            }
+            Ok(Some(futures_util::stream::iter(first).chain(events)))
+        };
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(LlmError::Cancelled),
+            result = attempt => result,
+        };
+        match result {
+            Ok(Some(events)) => return Ok(events),
+            Ok(None) => (),
+            Err(LlmError::Http(e))
+                if retries < 2 && (e.is_connect() || e.is_timeout() || e.is_request()) => {}
+            Err(err) => return Err(err),
+        }
+        retries += 1;
+        tokio::select! {
+            () = cancel.cancelled() => return Err(LlmError::Cancelled),
+            () = tokio::time::sleep(delay) => (),
+        }
     }
 }
 
-pub(crate) async fn handle_error_response(
-    resp: Response,
-    tx: &mpsc::Sender<LlmStreamEvent>,
-) -> LlmError {
+async fn handle_error_response(resp: Response, tx: &mpsc::Sender<LlmStreamEvent>) -> LlmError {
     let status = resp.status();
-    let retry_after_secs = resp
-        .headers()
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok());
+    let retry_after_secs = retry_after(&resp).map(|d| d.as_secs());
     let raw_body = resp.text().await.unwrap_or_default();
     let body = sanitize_error_body(&raw_body);
 
@@ -391,7 +472,7 @@ where
 {
     let item = tokio::select! {
         () = cancel.cancelled() => return Err(LlmError::Cancelled),
-        next = stream.next() => next,
+        next = tokio::time::timeout(IDLE, stream.next()) => next.map_err(|_| LlmError::IdleTimeout)?,
     };
     match item {
         Some(Ok(ev)) => Ok(Some(ev)),

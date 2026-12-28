@@ -3,9 +3,8 @@
 use crate::secrets::SecretString;
 use crate::{
     ContentBlock, LlmError, LlmProvider, LlmRequest, LlmStreamEvent, MessageRole, TokenUsage,
-    estimate_cost_micros, handle_error_response, next_sse_event,
+    estimate_cost_micros, next_sse_event, start_stream,
 };
-use eventsource_stream::Eventsource;
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -56,21 +55,14 @@ impl LlmProvider for OpenAiProvider {
             let url = format!("{}/v1/chat/completions", self.base_url);
             let body = build_request_body(&req);
 
-            let resp = tokio::select! {
-                () = cancel.cancelled() => return Err(LlmError::Cancelled),
-                res = self.client
-                    .post(&url)
-                    .bearer_auth(self.api_key.expose_secret())
-                    .header("content-type", "application/json")
-                    .json(&body)
-                    .send() => res?,
-            };
-
-            if !resp.status().is_success() {
-                return Err(handle_error_response(resp, &tx).await);
-            }
-
-            let mut sse_stream = resp.bytes_stream().eventsource();
+            let request = self
+                .client
+                .post(&url)
+                .bearer_auth(self.api_key.expose_secret())
+                .header("content-type", "application/json")
+                .json(&body);
+            let mut sse_stream = start_stream(request, &tx, &cancel).await?;
+            let mut incomplete = None;
             let mut tool_calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
             let mut usage: Option<TokenUsage> = None;
             let mut saw_done = false;
@@ -111,6 +103,18 @@ impl LlmProvider for OpenAiProvider {
 
                 if let Some(choices) = val.get("choices").and_then(Value::as_array) {
                     for choice in choices {
+                        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str)
+                            && !matches!(reason, "stop" | "tool_calls" | "function_call")
+                        {
+                            incomplete = Some(reason.to_owned());
+                        }
+                        if choice
+                            .pointer("/delta/refusal")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
+                        {
+                            incomplete = Some("refusal".to_owned());
+                        }
                         if let Some(delta) = choice.get("delta") {
                             if let Some(reasoning) =
                                 delta.get("reasoning_content").and_then(Value::as_str)
@@ -171,6 +175,12 @@ impl LlmProvider for OpenAiProvider {
                 ));
             }
 
+            if let Some(u) = usage {
+                let _ = tx.send(LlmStreamEvent::Usage(u)).await;
+            }
+            if let Some(reason) = incomplete {
+                return Err(LlmError::Incomplete(reason));
+            }
             for (_idx, (id, name, args_buf)) in tool_calls {
                 let input = if args_buf.trim().is_empty() {
                     json!({})
@@ -195,9 +205,6 @@ impl LlmProvider for OpenAiProvider {
                 }
             }
 
-            if let Some(u) = usage {
-                let _ = tx.send(LlmStreamEvent::Usage(u)).await;
-            }
             let _ = tx.send(LlmStreamEvent::Done).await;
             Ok(())
         })

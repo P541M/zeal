@@ -590,8 +590,6 @@ fn loopback_check_rejects_spoofed_hosts_and_anthropic_cost_does_not_double_subtr
 
 #[tokio::test]
 async fn anthropic_input_includes_cache_reads_and_writes() {
-    use zeal_llm::estimate_anthropic_cost_micros;
-
     let sse = concat!(
         "event: message_start\n",
         "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":40,\"cache_creation_input_tokens\":10}}}\n\n",
@@ -639,10 +637,7 @@ async fn anthropic_input_includes_cache_reads_and_writes() {
     assert_eq!(usage.input_tokens, Some(150));
     assert_eq!(usage.cached_tokens, Some(40));
     assert_eq!(usage.output_tokens, Some(25));
-    assert_eq!(
-        usage.cost_micros,
-        estimate_anthropic_cost_micros("claude-sonnet-4-20250514", 110, 40, 25)
-    );
+    assert_eq!(usage.cost_micros, Some(725));
 }
 
 #[tokio::test]
@@ -960,4 +955,145 @@ async fn gemini_an_image_follows_the_tool_results() {
             { "inlineData": { "mimeType": "image/jpeg", "data": "QUJD" } }
         ] })
     );
+}
+
+#[test]
+fn catalog_prices_are_model_specific() {
+    use zeal_llm::estimate_cost_micros as cost;
+    for (model, total) in [
+        ("claude-opus-4-6", 30_000_000),
+        ("claude-haiku-4-5", 6_000_000),
+        ("anthropic/claude-sonnet-4-6", 18_000_000),
+        ("gpt-5.3-codex", 15_750_000),
+        ("gpt-4o", 12_500_000),
+        ("gemini-2.5-flash", 2_800_000),
+    ] {
+        assert_eq!(cost(model, 1_000_000, 0, 1_000_000), Some(total), "{model}");
+    }
+    assert_eq!(cost("gpt-5.4", 1000, 100, 1000), Some(17_275));
+    assert_eq!(
+        cost("gemini-3.1-pro-preview", 1000, 100, 1000),
+        Some(13_820)
+    );
+    assert_eq!(cost("gemini-2.5-pro", 200_001, 0, 1000), Some(515_003));
+    assert_eq!(cost("gpt-5.4-unknown", 1, 0, 1), None);
+}
+
+#[tokio::test]
+async fn incomplete_answers_fail_without_done() {
+    for (model, body, reason) in [
+        (
+            "claude",
+            "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\nevent: message_stop\ndata: {}\n\n",
+            "max_tokens",
+        ),
+        (
+            "gpt",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+            "length",
+        ),
+        (
+            "gemini",
+            "data: {\"candidates\":[{\"finishReason\":\"MAX_TOKENS\"}]}\n\n",
+            "MAX_TOKENS",
+        ),
+        (
+            "gemini",
+            "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n",
+            "SAFETY",
+        ),
+        (
+            "gpt",
+            "data: {\"choices\":[{\"delta\":{\"refusal\":\"sorry\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            "refusal",
+        ),
+    ] {
+        let (url, _, server) = spawn_mock_server(MockResponse {
+            status: "200 OK".into(),
+            headers: vec![],
+            body: body.into(),
+        })
+        .await;
+        let key = SecretString::new("k".into());
+        let provider: Box<dyn LlmProvider> = match model {
+            "claude" => Box::new(AnthropicProvider::new(key, Some(url))),
+            "gpt" => Box::new(OpenAiProvider::new(key, Some(url))),
+            _ => Box::new(GeminiProvider::new(key, Some(url))),
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        let err = provider
+            .stream(sample_request(model, false), tx, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        while let Some(event) = rx.recv().await {
+            assert!(!matches!(event, LlmStreamEvent::Done));
+        }
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn retries_overload_then_times_out_after_partial_output() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        for response in [
+            "HTTP/1.1 529 Overloaded\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.read_exact(&mut [0; 4]).await.unwrap();
+            socket.write_all(response.as_bytes()).await.unwrap();
+            if response.contains("529") {
+                socket.shutdown().await.unwrap();
+            }
+            let _ = socket.read_to_end(&mut Vec::new()).await;
+        }
+    });
+    let (tx, mut rx) = mpsc::channel(8);
+    let task = tokio::spawn(async move {
+        OpenAiProvider::new(SecretString::new("k".into()), Some(url))
+            .stream(
+                sample_request("gpt-4o", false),
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+    });
+    assert!(matches!(
+        rx.recv().await,
+        Some(LlmStreamEvent::TextDelta(_))
+    ));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(121)).await;
+    assert!(matches!(task.await.unwrap(), Err(LlmError::IdleTimeout)));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_interrupts_retry_after() {
+    let (url, _, server) = spawn_mock_server(MockResponse {
+        status: "503 Service Unavailable".into(),
+        headers: vec![("Retry-After".into(), "60".into())],
+        body: String::new(),
+    })
+    .await;
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let (tx, _rx) = mpsc::channel(8);
+    let task = tokio::spawn(async move {
+        OpenAiProvider::new(SecretString::new("k".into()), Some(url))
+            .stream(sample_request("gpt-4o", false), tx, token)
+            .await
+    });
+    server.await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, Err(LlmError::Cancelled)));
 }
