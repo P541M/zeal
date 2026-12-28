@@ -361,12 +361,13 @@ fn build_shell_command(
         drop(file);
 
         let guard = TempScriptGuard(script_path.clone());
-        let mut args: Vec<String> = [
-            "/D", "/Q", "/C", "chcp", "65001", ">nul", "&&", "cmd.exe", "/D", "/Q", "/K", "echo",
-            "off", "<",
-        ]
-        .map(str::to_string)
-        .into();
+        let mut args = vec!["/D", "/Q", "/C", "chcp", "65001"];
+        // Some Windows AppContainers deny access to NUL before chcp can run.
+        if !policy.app_container {
+            args.push(">nul");
+        }
+        args.extend(["&&", "cmd.exe", "/D", "/Q", "/K", "echo", "off", "<"]);
+        let mut args: Vec<String> = args.into_iter().map(str::to_owned).collect();
         args.push(script_path.to_string_lossy().into_owned());
         // The process is attached to its job only after it started. A container has to be
         // there from the start, so what starts is its launcher.
