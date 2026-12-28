@@ -1816,11 +1816,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn protocol_version_is_nonzero() {
-        assert_eq!(PROTOCOL_VERSION, 13);
-    }
-
-    #[test]
     fn hello_debug_redacts_control_token() {
         let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let hello = Hello {

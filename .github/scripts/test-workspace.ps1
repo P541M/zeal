@@ -17,7 +17,10 @@ foreach ($package in $members) {
 $frontend = 'zeal-gui', 'zeal-tui', 'zeal-cli'
 $backend = 'zeal-core', 'zeal-daemon', 'zeal-protocol'
 # Slow zeal-core suites run in the engine job. New suites run in backend by default.
-$engineSuites = 'agents', 'engine_turns', 'extensions_engine', 'orchestration', 'safety_net'
+$engineSuites = @(
+    'agents', 'customization', 'engine_turns', 'extensions_engine'
+    'orchestration', 'policy', 'safety_net', 'workspace'
+)
 # Include future workspace members in platform by default.
 [string[]]$selection = switch ($Group) {
     'frontend' { foreach ($name in $frontend) { '-p', $name } }
@@ -52,7 +55,8 @@ $messages | Where-Object reason -eq 'compiler-message' | ForEach-Object {
 if ($buildExit -ne 0) { throw 'Building workspace tests failed.' }
 $tests = @($messages |
     Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable } |
-    Sort-Object -Property executable -Unique)
+    # Start long suites first so shorter ones can fill the remaining slots.
+    Sort-Object -Property { $_.target.name -notin 'daemon_ipc', 'engine_turns', 'safety_net', 'shadow_repo', 'manager' }, executable -Unique)
 if ($tests.Count -eq 0) { throw 'Cargo reported no test executables.' }
 
 # Schedule whole executables so custom harnesses retain their normal arguments.
@@ -62,7 +66,11 @@ $results = @($tests | ForEach-Object -ThrottleLimit 4 -Parallel {
     $directories = $using:packages
     $binary = $_.executable
     Set-Location -LiteralPath $directories[$_.package_id] -ErrorAction Stop
-    $output = & $binary 2>&1
+    $testArgs = @()
+    if ($_.target.name -in 'safety_net', 'shadow_repo', 'manager') {
+        $testArgs = @('--test-threads=2')
+    }
+    $output = & $binary @testArgs 2>&1
     $exitCode = $LASTEXITCODE
     [pscustomobject]@{ Binary = $binary; ExitCode = $exitCode; Output = $output }
 })
