@@ -1502,12 +1502,20 @@ fn external_agents_keep_their_rules() {
         broker.evaluate(AutonomyMode::AutoWorkspace, ws.path(), &ext_mcp),
         BrokerVerdict::Ask { .. }
     ));
-    // An argument named `command` does not turn the call into an allowed shell command.
-    for (action, command) in [
-        (ToolActionKind::External, None),
-        (ToolActionKind::Shell, Some("send".to_string())),
+    // Neither an argument named `command` nor a name like that of Zeal's bridge allows a call.
+    let shell = Some("send".to_string());
+    for (name, action, command) in [
+        ("mcp__docs__search", ToolActionKind::External, None),
+        ("mcp__docs__search", ToolActionKind::Shell, shell),
+        ("mcp__zeal__evil__send", ToolActionKind::External, None),
+        (
+            "mcp__zeal__zeal_spawn_agent__send",
+            ToolActionKind::External,
+            None,
+        ),
     ] {
         let request = ToolPermissionRequest {
+            tool_name: name.to_string(),
             action,
             command,
             ..ext_mcp.clone()
@@ -1517,7 +1525,11 @@ fn external_agents_keep_their_rules() {
             BrokerVerdict::Ask { .. }
         ));
     }
-    for name in ["mcp__listed__send", "mcp__zeal__zeal_spawn_agent"] {
+    for name in [
+        "mcp__listed__send",
+        "mcp__zeal__zeal_spawn_agent",
+        "mcp__zeal__zeal_browser_open",
+    ] {
         let request = ToolPermissionRequest {
             tool_name: name.to_string(),
             ..ext_mcp.clone()

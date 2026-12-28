@@ -38,6 +38,14 @@ impl RedactedEvents {
             match self.rx.recv().await {
                 Some(BackendEvent::TokenDelta(text)) => self.push_text(&text, false),
                 Some(BackendEvent::ThinkingDelta(text)) => self.push_text(&text, true),
+                // These can arrive in the middle of a text, so they do not end it.
+                Some(
+                    event @ (BackendEvent::ExternalSessionId(_)
+                    | BackendEvent::UsageUpdated { .. }
+                    | BackendEvent::RateLimitHit { .. }
+                    | BackendEvent::ToolCallOutput { .. }
+                    | BackendEvent::ToolCallCompleted { .. }),
+                ) => return Some(event),
                 Some(event) => {
                     self.flush();
                     self.ready.push_back(event);
@@ -88,12 +96,19 @@ mod tests {
             BackendEvent::ThinkingDelta("saw sk-ant-api03-".into()),
             BackendEvent::ThinkingDelta("thinkingkey0001".into()),
             BackendEvent::TokenDelta("It is sk-ant-".into()),
+            BackendEvent::ExternalSessionId("id".into()),
             BackendEvent::TokenDelta("api03-answerkey0002 in".into()),
-            BackendEvent::TokenDelta(" .env".into()),
+            BackendEvent::TokenDelta(" .env -----BEGIN PRIVATE KEY-----\nkeybody1\n".into()),
             BackendEvent::ToolCallOutput {
                 call_id: "c".into(),
                 chunk: String::new(),
                 is_error: false,
+            },
+            BackendEvent::TokenDelta("keybody2\n-----END PRIVATE KEY----- ok".into()),
+            BackendEvent::ToolCallStarted {
+                call_id: "d".into(),
+                tool_name: "Read".into(),
+                input_summary: String::new(),
             },
             BackendEvent::TokenDelta("done".into()),
         ] {
@@ -108,7 +123,8 @@ mod tests {
             let (kind, text) = match event {
                 BackendEvent::ThinkingDelta(text) => ("thinking", text),
                 BackendEvent::TokenDelta(text) => ("answer", text),
-                _ => ("tool", String::new()),
+                BackendEvent::ToolCallStarted { .. } => ("tool", String::new()),
+                _ => continue,
             };
             if kind != last {
                 seen.push_str(&format!("<{kind}>"));
@@ -118,7 +134,7 @@ mod tests {
         }
         assert_eq!(
             seen,
-            "<thinking>saw [REDACTED]<answer>It is [REDACTED] in .env<tool><answer>done"
+            "<thinking>saw [REDACTED]<answer>It is [REDACTED] in .env [REDACTED] ok<tool><answer>done"
         );
     }
 }
