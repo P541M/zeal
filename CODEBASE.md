@@ -105,6 +105,8 @@ For source changes, repository policy calls for `cargo fmt --all -- --check`, `c
 
 ## [PRODUCT-ROADMAP] Implementation status and remaining work
 
+Git and Session Activity covers local review, linked pull requests and the desktop overview. See the [design](docs/superpowers/specs/2026-12-29-git-and-session-activity-design.md) and [implementation plan](docs/superpowers/plans/2026-12-29-git-and-session-activity.md) for issues #96, #95 and #94.
+
 See the [V1 launch checklist and V2 backlog](docs/LAUNCH_ROADMAP.md) for the delivery order, acceptance criteria and links to the milestone issues.
 
 The [roadmap in the architecture](docs/ARCHITECTURE_SPEC.md#12-phased-implementation-roadmap) and README mark phases complete. The phase plans are design history, and the production paths above establish which parts have wiring. Phase 0 supplies local IPC, replay and an in-process alternative. Phases 1A and 1B add the TUI, broker, headless execution, Claude and Codex adapters, native providers and tools. Phase 2 adds trust, checkpoints, hooks, code intelligence, context, memory, usage and extension discovery. Phase 3 adds ACP, worktrees, sandboxing, handoff, queue and review. Phase 4 adds GPUI and settings. Phase 5 adds browser control, network policy and release machinery. Each milestone depends on the TUI remaining usable.
@@ -1933,6 +1935,7 @@ Paths are exact. Rust source rows list visible declarations and candidate consum
 | `docs/superpowers/plans/2026-12-26-phase-5a-browser.md` | Phase 5A — Browser Tools, Live View and Take Control Implementation Plan | — | — |
 | `docs/superpowers/plans/2026-12-26-phase-5b-network-policies.md` | Phase 5B — Network Allowlist, System Call Filter and AppContainer Implementation Plan | — | — |
 | `docs/superpowers/plans/2026-12-26-phase-5c-release.md` | Phase 5C — Packaging, Signed Updates, Performance, Keybindings and Themes Implementation Plan | — | — |
+| `docs/superpowers/plans/2026-12-29-git-and-session-activity.md` | Git and Session Activity Implementation Plan | — | — |
 | `docs/superpowers/specs/2026-12-23-phase-1a-design.md` | Phase 1A Design — Daily-Driver TUI, Permission Broker & Claude Code Adapter | — | — |
 | `docs/superpowers/specs/2026-12-23-phase-1b-design.md` | Phase 1B Design — Native Rust Agent & Codex CLI Adapter | — | — |
 | `docs/superpowers/specs/2026-12-23-phase-2a-design.md` | Phase 2A Design — Safety Net (Workspace Trust, Checkpoints & Rewind, Hooks) | — | — |
@@ -1949,6 +1952,7 @@ Paths are exact. Rust source rows list visible declarations and candidate consum
 | `docs/superpowers/specs/2026-12-26-phase-5a-design.md` | Phase 5A Design — Browser Tools, Isolated Profile, Live View and Take Control | — | — |
 | `docs/superpowers/specs/2026-12-26-phase-5b-design.md` | Phase 5B Design — Network Allowlist, System Call Filter and AppContainer | — | — |
 | `docs/superpowers/specs/2026-12-26-phase-5c-design.md` | Phase 5C Design — Packaging, Signed Updates, Performance, Keybindings and Themes | — | — |
+| `docs/superpowers/specs/2026-12-29-git-and-session-activity-design.md` | Git and Session Activity | — | — |
 
 ### packaging
 
