@@ -261,18 +261,28 @@ pub struct ManagedChild {
 impl ManagedChild {
     /// Spawns `cmd` inside a dedicated Windows Job Object (with
     /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) on Windows or a dedicated process
-    /// group on Unix.
+    /// group on Unix. Replaces the creation flags of `cmd` on Windows.
     pub fn spawn(cmd: &mut Command) -> io::Result<Self> {
         #[cfg(unix)]
         {
             cmd.process_group(0);
+        }
+        // Suspended, so that it starts nothing before it is in its job. Without a window,
+        // because the daemon has no console that the process could use.
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
         }
 
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut child = cmd.spawn()?;
 
         #[cfg(windows)]
-        let job = match attach_kill_on_close_job(&child) {
+        let job = match attach_kill_on_close_job(&child).and_then(|guard| {
+            resume_process(child.id().unwrap_or_default())?;
+            Ok(guard)
+        }) {
             Ok(guard) => Some(guard),
             Err(err) => {
                 let _ = child.start_kill();
@@ -414,6 +424,52 @@ fn attach_kill_on_close_job(child: &Child) -> io::Result<JobObjectGuard> {
     }
 
     Ok(guard)
+}
+
+/// Lets the suspended process `pid` run. The standard library does not give out the handle of
+/// its first thread, so the thread is looked up.
+#[cfg(windows)]
+fn resume_process(pid: u32) -> io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    // SAFETY: takes no pointers.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: an open handle that nothing else closes.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot.cast()) };
+    // SAFETY: plain data; the size is set below.
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+    let mut resumed = false;
+    // SAFETY: an open snapshot and an entry with its size set.
+    let mut more = unsafe { Thread32First(snapshot.as_raw_handle().cast(), &mut entry) } != 0;
+    while more {
+        if entry.th32OwnerProcessID == pid {
+            // SAFETY: takes no pointers.
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+            if !thread.is_null() {
+                // SAFETY: an open handle that nothing else closes.
+                let thread = unsafe { OwnedHandle::from_raw_handle(thread.cast()) };
+                // SAFETY: an open thread handle. Returns how often the thread was suspended.
+                let count = unsafe { ResumeThread(thread.as_raw_handle().cast()) };
+                resumed |= count != 0 && count != u32::MAX;
+            }
+        }
+        // SAFETY: as above.
+        more = unsafe { Thread32Next(snapshot.as_raw_handle().cast(), &mut entry) } != 0;
+    }
+    if resumed {
+        Ok(())
+    } else {
+        Err(io::Error::other("the new process could not be resumed"))
+    }
 }
 
 #[cfg(test)]
