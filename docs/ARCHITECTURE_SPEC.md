@@ -620,10 +620,9 @@ Lives as the top **Profile** section inside Settings (100% locally computed from
 
 > Every phase must leave the TUI usable as a daily driver (D2). The current CI workflow runs on Windows. macOS and Linux coverage remains a design goal.
 
-CI runs formatting and Clippy alongside the full workspace test suite. The
-test job builds once, runs up to four executables at a time, and runs doctests
-through Cargo. The combined check requires both jobs for code PRs and all
-pushes to `main`.
+CI runs formatting and Clippy alongside the full workspace test suite.
+Three parallel jobs build and test the frontend, backend and remaining crates.
+Each runs up to four executables at once and checks doctests with Cargo.
 Markdown-only PRs in the documented paths use the docs-only check. See the
 [testing guidelines](../AGENTS.md#6-testing--verification) for test placement.
 
