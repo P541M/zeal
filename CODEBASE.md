@@ -793,8 +793,8 @@ For a task, open its issue, check linked merges with `git merge-base --is-ancest
 
 | Issue | State / severity | Report or request | Inspect | Verification and consequences |
 |---|---|---|---|---|
-| [#64](https://github.com/P541M/zeal/issues/64) | Open / medium | Platform CI coverage | `.github/workflows/ci.yml, sandbox/unix` | Windows executes Rust checks. Ubuntu metadata jobs do not validate sockets, Seatbelt or Linux confinement. Identify platform-only paths before declaring parity. |
-| [#65](https://github.com/P541M/zeal/issues/65) | Open / medium | Defender flags test helper | `sandbox/tests/appcontainer_windows/mod, .github/scripts/test-workspace.ps1` | Separate missing or quarantined fixture from containment failure. Retain diagnostics and use legitimate isolated test binaries without disabling protections. |
+| [#64](https://github.com/P541M/zeal/issues/64) | Open / medium | Platform CI coverage | `.github/workflows/ci.yml, sandbox/unix` | The Unix matrix runs Clippy and workspace tests on Ubuntu and macOS alongside the Windows jobs. |
+| [#65](https://github.com/P541M/zeal/issues/65) | Open / medium | Defender flags test helper | `sandbox/tests/appcontainer_windows/mod, .github/scripts/test-workspace.ps1` | See README for isolated testing after quarantine and docs/RELEASING.md for required final Defender scans. |
 | [#66](https://github.com/P541M/zeal/issues/66) | Open / medium | Specification coverage gaps | `docs/ARCHITECTURE_SPEC.md, core/queue, core/engine` | Check alerts, caps, shell promotion, side-chat conversion, notifications and provider monitoring individually. See DECISIONS. |
 | [#67](https://github.com/P541M/zeal/issues/67) | Open / medium | Unused or duplicated code | `sandbox/windows, workspace/worktree, core/store, core/queue` | Check actual callers of create_restricted_token, prune_orphans, session wrappers and short-ID helpers. Test-only use does not prove runtime enforcement. |
 | [#68](https://github.com/P541M/zeal/issues/68) | Open / medium | Plans and manifest drift | `AGENTS.md, crates/zeal-cli/Cargo.toml, docs/superpowers/plans` | Compare DEPS with the current manifest and verify old checkboxes against tests. Separate descriptive updates from policy changes. |
@@ -823,7 +823,7 @@ These issue reports were open when the guide was assembled. Recheck their status
 
 - [#68 Documentation drift](https://github.com/P541M/zeal/issues/68) describes differences between the contributor guide, CLI dependencies and plan checkboxes. DEPS reports actual manifests. For example, the CLI also links the adapter, LLM, browser, sandbox and update crates. Treat that as wiring evidence, not permission to move core behavior into the CLI.
 - [#66 Spec coverage](https://github.com/P541M/zeal/issues/66) calls out notification coverage, spend alerts and caps, background shell promotion, side-chat task creation and periodic provider checks. Inspect `core/queue` for task notifications and `CheckProviderHealth` in `core/engine` for rate-limit reporting. A healthy rate-limit state does not establish a working login.
-- [#64 Platform coverage](https://github.com/P541M/zeal/issues/64) tracks the difference between supported platforms and the Windows Rust CI matrix. The Ubuntu changes and summary jobs do not exercise Unix runtime paths.
+- [#64 Platform coverage](https://github.com/P541M/zeal/issues/64) adds Ubuntu and macOS jobs to the required summary. Docs-only PRs skip all three platforms.
 - [PR #71](https://github.com/P541M/zeal/pull/71) was merged for native provider compatibility. Inspect the current streaming fixtures and history conversion before changing reasoning or replay.
 
 ### Phase lookup
