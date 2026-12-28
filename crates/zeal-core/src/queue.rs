@@ -399,15 +399,26 @@ impl TaskQueueScheduler {
             if self.shutdown.is_cancelled() {
                 break;
             }
-            self.dispatch_ready().await;
+            let reset = self.dispatch_ready().await;
+            let retry = async {
+                if let Some(at) = reset {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    tokio::time::sleep(Duration::from_secs(at as u64).saturating_sub(now)).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
             tokio::select! {
                 () = self.shutdown.cancelled() => break,
                 () = self.wake.notified() => {}
+                () = retry => {}
             }
         }
     }
 
-    async fn dispatch_ready(self: &Arc<Self>) {
+    async fn dispatch_ready(self: &Arc<Self>) -> Option<i64> {
         let limits = self.deps.config.current().queue.clone();
         let max_concurrent = limits.max_concurrent.max(1);
         let max_per_backend = limits.max_per_backend.max(1);
@@ -415,9 +426,10 @@ impl TaskQueueScheduler {
 
         let store = Arc::clone(&self.deps.store);
         let Ok(Ok(tasks)) = tokio::task::spawn_blocking(move || store.list_tasks()).await else {
-            return;
+            return None;
         };
 
+        let mut retry_at: Option<i64> = None;
         let mut launched = false;
         for task in tasks {
             if task.status != TaskStatus::Queued {
@@ -426,16 +438,21 @@ impl TaskQueueScheduler {
             let chosen_backend = {
                 let now = now_unix_secs();
                 match task.backend {
-                    Some(b) => Some(b),
-                    None => self
-                        .deps
-                        .rate_limits
-                        .resolve_available(Some(self.deps.default_backend), &available, now)
-                        .ok(),
+                    Some(b) => Ok(b),
+                    None => self.deps.rate_limits.resolve_available(
+                        Some(self.deps.default_backend),
+                        &available,
+                        now,
+                    ),
                 }
             };
-            let Some(backend_kind) = chosen_backend else {
-                continue;
+            let backend_kind = match chosen_backend {
+                Ok(kind) => kind,
+                Err(Some(at)) => {
+                    retry_at = Some(retry_at.map_or(at, |old| old.min(at)));
+                    continue;
+                }
+                Err(None) => continue,
             };
 
             let can_start = {
@@ -494,6 +511,7 @@ impl TaskQueueScheduler {
         if launched {
             self.emit_queue_updated().await;
         }
+        retry_at
     }
 
     async fn execute_task(self: Arc<Self>, task: TaskRecord, initial_backend: BackendKind) {

@@ -252,6 +252,61 @@ impl AgentBackend for SlowCancellableBackend {
     }
 }
 
+#[tokio::test]
+async fn restart_recovers_interrupted_tasks_and_retries_after_cooldown() {
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("queue.db");
+    let store = EventStore::open(&db).unwrap();
+    let root = tmp.path().to_string_lossy().into_owned();
+    let workspace_id = store.ensure_workspace(&root).unwrap();
+    for status in [TaskStatus::Queued, TaskStatus::Running, TaskStatus::Parked] {
+        store
+            .insert_task(&zeal_core::TaskRecord {
+                id: status.as_str().into(),
+                workspace_id: workspace_id.clone(),
+                workspace_root: root.clone(),
+                prompt: "resume".into(),
+                backend: None,
+                model: None,
+                acp_agent: None,
+                isolation: TaskIsolation::Local,
+                autonomy_mode: AutonomyMode::AutoWorkspace,
+                verification_gate: None,
+                status,
+                session_id: None,
+                worktree_id: None,
+                error: None,
+                created_at: 1,
+                finished_at: None,
+            })
+            .unwrap();
+    }
+    drop(store);
+    let engine = CoreEngine::with_backends(
+        EventStore::open(&db).unwrap(),
+        ZealConfig::default(),
+        tmp.path().join("state"),
+        BackendRegistry::echo_only(),
+        BackendKind::Echo,
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    engine
+        .rate_limits()
+        .record_rate_limit(BackendKind::Echo, Some(now + 2), now);
+    engine.start_task_queue().await;
+    let tasks = engine.list_tasks().await.unwrap();
+    assert_eq!(tasks[0].status, TaskStatus::Queued);
+    for task in &tasks[1..] {
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert_eq!(task.error.as_deref(), Some("interrupted by daemon restart"));
+    }
+    wait_for_tasks(&engine, |tasks| tasks[0].status == TaskStatus::Done).await;
+    engine.shutdown().await;
+}
+
 async fn wait_for_tasks(
     engine: &CoreEngine,
     pred: impl Fn(&[TaskSummary]) -> bool,

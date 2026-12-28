@@ -30,22 +30,14 @@ pub(super) fn render_general_section(
         );
     }
 
-    let idle_presets: [(&str, Option<u64>); 4] = [
-        ("Off", None),
-        ("5m", Some(300)),
-        ("15m", Some(900)),
-        ("30m", Some(1800)),
-    ];
+    let idle_presets = [("Off", 0), ("5m", 300), ("15m", 900), ("30m", 1800)];
     let mut idle_row = segmented_group(tokens);
-    for (idx, (label, secs)) in idle_presets.iter().copied().enumerate() {
-        let active = cfg.daemon.idle_shutdown_secs == secs;
+    for (idx, (label, secs)) in idle_presets.into_iter().enumerate() {
+        let active = cfg.daemon.idle_shutdown_secs.unwrap_or_default() == secs;
         idle_row = idle_row.child(
             segment_pill(("daemon-idle", idx), label, active, tokens).on_click(cx.listener(
-                move |app, _ev, _w, cx| match secs {
-                    Some(v) => {
-                        app.set_config_value("daemon", "idle_shutdown_secs", &v.to_string(), cx)
-                    }
-                    None => app.remove_config_key("daemon", "idle_shutdown_secs", cx),
+                move |app, _ev, _w, cx| {
+                    app.set_config_value("daemon", "idle_shutdown_secs", &secs.to_string(), cx)
                 },
             )),
         );

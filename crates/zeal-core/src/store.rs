@@ -2170,6 +2170,14 @@ impl EventStore {
         task_record_from_row(row)
     }
 
+    pub(crate) fn has_queued_tasks(&self) -> Result<bool, CoreError> {
+        Ok(self.lock_conn()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE status = 'queued')",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn list_tasks(&self) -> Result<Vec<TaskRecord>, CoreError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
