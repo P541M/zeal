@@ -1397,6 +1397,7 @@ fn select_session_and_new_session_sync_reasoning_effort_and_context_window() {
     use zeal_gui::models::ReasoningLevel;
 
     let mut state = session_state();
+    state.workspace_root = "old".to_string();
     state.apply_event(global_env(ServerEvent::SessionList {
         sessions: vec![
             SessionSummary {
@@ -1429,6 +1430,7 @@ fn select_session_and_new_session_sync_reasoning_effort_and_context_window() {
             },
         ],
     }));
+    assert_eq!(state.workspace_root, "E:\\repo");
     assert_eq!(state.active_reasoning_level(), Some(ReasoningLevel::High));
     assert_eq!(state.context_gauge.window_tokens, 1_000_000);
 

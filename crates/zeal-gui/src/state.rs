@@ -1497,6 +1497,11 @@ impl GuiState {
                 if let Some(active) = self.active_session_id.as_deref()
                     && let Some(s) = sessions.iter().find(|s| s.session_id == active)
                 {
+                    if self.workspace_root != s.workspace_root {
+                        self.workspace_root.clone_from(&s.workspace_root);
+                        self.workspace_info = None;
+                        self.trust_banner = None;
+                    }
                     self.session_title = s.title.clone();
                     self.active_backend = s.active_backend;
                     self.model = s.model.clone();

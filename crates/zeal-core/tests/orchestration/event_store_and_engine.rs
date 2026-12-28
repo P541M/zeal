@@ -58,6 +58,10 @@ fn events_append_with_monotonic_seq_and_replay_since() {
         assert_eq!(replay[1].seq, 3);
         assert_eq!(replay[1].event, ServerEvent::TurnCompleted);
 
+        let moved = store
+            .move_session_workspace(&session.id, "/workspace/new")
+            .unwrap();
+        assert_eq!(moved.workspace_root, "/workspace/new");
         session.id
     };
 
@@ -66,6 +70,7 @@ fn events_append_with_monotonic_seq_and_replay_since() {
     let sessions = reopened.list_sessions().expect("list sessions");
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].id, session_id);
+    assert_eq!(sessions[0].workspace_root, "/workspace/new");
     assert_eq!(sessions[0].title, "Demo Session");
 
     let all_events = reopened
