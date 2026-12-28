@@ -68,7 +68,10 @@ fn computes_two_separate_hunks_and_applies_only_selected_hunk() {
 #[test]
 fn excludes_secret_files_and_supports_added_and_deleted_files() {
     let dir = TempDir::new().expect("tempdir");
-    init_repo(dir.path(), &[("old.rs", "fn old() {}\n")]);
+    init_repo(
+        dir.path(),
+        &[("old.rs", "fn old() {}\n"), ("part/a.rs", "fn a() {}\n")],
+    );
 
     let git = find_git(None, dir.path()).expect("find git");
     let mgr = WorktreeManager::new(git.clone(), dir.path().to_path_buf()).expect("mgr");
@@ -77,6 +80,8 @@ fn excludes_secret_files_and_supports_added_and_deleted_files() {
     std::fs::write(wt.path.join(".env.local"), "SECRET=super\n").expect("write env");
     std::fs::write(wt.path.join("new.rs"), "fn brand_new() {}\n").expect("write new");
     std::fs::remove_file(wt.path.join("old.rs")).expect("delete old");
+    std::fs::remove_dir_all(wt.path.join("part")).expect("delete folder");
+    std::fs::write(wt.path.join("part"), "now a file\n").expect("write part");
 
     let diffs = compute_worktree_diff(&git, &wt.path, &wt.base_oid).expect("diff");
     assert!(
@@ -87,6 +92,9 @@ fn excludes_secret_files_and_supports_added_and_deleted_files() {
     assert_eq!(added.status, WorkspaceFileDiffStatus::Added);
     let deleted = diffs.iter().find(|d| d.path == "old.rs").expect("old.rs");
     assert_eq!(deleted.status, WorkspaceFileDiffStatus::Deleted);
+    let inside = diffs.iter().find(|d| d.path == "part/a.rs");
+    let inside = inside.expect("a file whose folder became a file");
+    assert_eq!(inside.status, WorkspaceFileDiffStatus::Deleted);
 
     let mut selected = HashSet::new();
     selected.insert(added.hunks[0].id.clone());

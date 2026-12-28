@@ -124,11 +124,17 @@ fn serve() {
         .unwrap_or_default();
     let args: Vec<String> = std::env::args().collect();
 
+    #[cfg(unix)]
+    let parent_pid = Some(std::os::unix::process::parent_id());
+    #[cfg(not(unix))]
+    let parent_pid: Option<u32> = None;
+
     append_log(
         &log_path,
         &json!({
             "event": "start",
             "pid": std::process::id(),
+            "parent_pid": parent_pid,
             "scenario": scenario,
             "cwd": cwd,
             "env_names": env_names,

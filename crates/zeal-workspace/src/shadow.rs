@@ -1,6 +1,7 @@
 //! Snapshot and restore of a workspace through a shadow Git repository.
 
 use crate::WorkspaceError;
+use crate::diff::is_absent;
 use crate::filter::{is_builtin_secret, matches_protected_glob};
 use crate::git::{GitBinary, ShadowGit};
 use std::collections::{HashMap, HashSet};
@@ -442,7 +443,7 @@ impl ShadowRepo {
                 // on disk (e.g. undoing a rewind), never overwritten.
                 let absent_on_disk = matches!(
                     fs::symlink_metadata(self.root.join(&change.path)),
-                    Err(err) if err.kind() == ErrorKind::NotFound
+                    Err(err) if is_absent(&err)
                 );
                 change.in_safety
                     || !absent_on_disk
@@ -767,7 +768,7 @@ impl ShadowRepo {
             }
         }
         match fs::symlink_metadata(self.root.join(&change.path)) {
-            Err(err) => err.kind() == ErrorKind::NotFound,
+            Err(err) => is_absent(&err),
             Ok(meta) if meta.is_dir() => {
                 !change.in_safety
                     && !is_link(&meta)
@@ -817,7 +818,7 @@ impl ShadowRepo {
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
             // Deleted files are recorded as deletions by `update-index --remove`.
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+            Err(err) if is_absent(&err) => return Ok(0),
             Err(_) => return Err(SkipReason::Unreadable),
         };
         if is_link(&meta) {
@@ -1088,7 +1089,7 @@ fn remove_file(path: &Path) -> std::io::Result<()> {
     loop {
         match fs::remove_file(path) {
             Ok(()) => return Ok(()),
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) if is_absent(&err) => return Ok(()),
             Err(_) if cfg!(windows) && attempt < 5 => {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(20));

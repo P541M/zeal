@@ -16,15 +16,15 @@ use zeal_protocol::{
 };
 
 fn test_paths(dir: &TempDir) -> ZealPaths {
-    let id = Uuid::new_v4();
-    #[cfg(windows)]
-    let endpoint = format!(r"\\.\pipe\zeal-test-{id}");
-    #[cfg(not(windows))]
-    let endpoint = dir
-        .path()
-        .join(format!("daemon-{id}.sock"))
-        .to_string_lossy()
-        .into_owned();
+    let endpoint = if cfg!(windows) {
+        format!(r"\\.\pipe\zeal-test-{}", Uuid::new_v4())
+    } else {
+        // Short, because macOS allows only 104 bytes for the path of a socket.
+        dir.path()
+            .join("daemon.sock")
+            .to_string_lossy()
+            .into_owned()
+    };
 
     ZealPaths::from_dirs(
         dir.path().join("config"),

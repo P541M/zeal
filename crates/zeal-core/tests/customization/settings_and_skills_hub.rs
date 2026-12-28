@@ -6,7 +6,6 @@ use serde_json::json;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -215,7 +214,7 @@ async fn event_where(
 fn link_dir(link: &Path, target: &Path) {
     #[cfg(windows)]
     {
-        let output = Command::new("cmd")
+        let output = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(link)
             .arg(target)

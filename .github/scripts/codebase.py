@@ -77,7 +77,7 @@ def reference(paths):
     rust = {p: Path(p).read_text("utf8") for p in paths if p.endswith(".rs")}
     src = {p: s.split("\n#[cfg(test)]\nmod tests")[0] for p, s in rust.items() if "/src/" in p}
     manifests = {p.split("/")[1]: tomllib.loads(Path(p).read_text("utf8"))
-                 for p in paths if p.endswith("/Cargo.toml")}
+                 for p in paths if p.startswith("crates/") and p.endswith("/Cargo.toml")}
     members = tomllib.loads(Path("Cargo.toml").read_text("utf8"))["workspace"]["members"]
     if sorted(members) != sorted("crates/" + k for k in manifests):
         raise SystemExit("Check Cargo workspace membership against the atlas")
@@ -260,7 +260,7 @@ def inventory(out, paths, rust, src):
                     if any(p in uses[n] and len(n) >= 5 and len(uses[n]) <= 24 for n in symbols[owner]):
                         related.add(owner)
         elif p.endswith("/Cargo.toml"):
-            role = f"Package and target declarations for {group}"
+            role = f"Package and target declarations for {file.parent.name}"
             related.add("Cargo.toml")
         elif p.startswith("docs/"):
             role = file.read_text("utf8").splitlines()[0].lstrip("# ")

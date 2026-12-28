@@ -68,6 +68,7 @@ fn a_release_is_only_a_draft() {
     assert!(!creates.is_empty());
     for create in creates {
         assert!(create.contains(" --draft "), "{create}");
+        assert!(create.contains("Microsoft Defender"), "{create}");
         assert!(create.contains(" --verify-tag "), "{create}");
     }
     assert!(!text.contains("gh release edit"));

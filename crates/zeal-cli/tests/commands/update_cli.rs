@@ -19,15 +19,16 @@ struct Home {
 impl Home {
     fn new() -> Self {
         let state = TempDir::new().expect("state directory");
-        let id = Uuid::new_v4();
-        #[cfg(windows)]
-        let endpoint = format!(r"\\.\pipe\zeal-update-test-{id}");
-        #[cfg(not(windows))]
-        let endpoint = state
-            .path()
-            .join(format!("daemon-{id}.sock"))
-            .to_string_lossy()
-            .into_owned();
+        let endpoint = if cfg!(windows) {
+            format!(r"\\.\pipe\zeal-update-test-{}", Uuid::new_v4())
+        } else {
+            // Short, because macOS allows only 104 bytes for the path of a socket.
+            state
+                .path()
+                .join("daemon.sock")
+                .to_string_lossy()
+                .into_owned()
+        };
         Self {
             state,
             config: TempDir::new().expect("config directory"),
