@@ -182,7 +182,12 @@ impl LlmProvider for OpenAiProvider {
                     })?
                 };
                 if tx
-                    .send(LlmStreamEvent::ToolUseComplete { id, name, input })
+                    .send(LlmStreamEvent::ToolUseComplete {
+                        id,
+                        name,
+                        input,
+                        gemini: None,
+                    })
                     .await
                     .is_err()
                 {
@@ -259,7 +264,9 @@ fn build_request_body(req: &LlmRequest) -> Value {
                 for block in &msg.content {
                     match block {
                         ContentBlock::Text { text } => text_parts.push(text.clone()),
-                        ContentBlock::ToolUse { id, name, input } => {
+                        ContentBlock::ToolUse {
+                            id, name, input, ..
+                        } => {
                             calls.push(json!({
                                 "id": id,
                                 "type": "function",
@@ -296,7 +303,9 @@ fn build_request_body(req: &LlmRequest) -> Value {
         "messages": messages,
     });
 
-    if let Some(effort) = req
+    if !req.tools.is_empty() && chat_completions_tools_require_no_reasoning(&req.model) {
+        body["reasoning_effort"] = json!("none");
+    } else if let Some(effort) = req
         .reasoning_effort
         .as_deref()
         .map(str::trim)
@@ -326,6 +335,20 @@ fn build_request_body(req: &LlmRequest) -> Value {
     body
 }
 
+fn chat_completions_tools_require_no_reasoning(model: &str) -> bool {
+    let Some(version) = model
+        .strip_prefix("gpt-")
+        .and_then(|id| id.split('-').next())
+    else {
+        return false;
+    };
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    matches!(
+        (major.parse::<u8>(), minor.parse::<u8>()),
+        (Ok(5), Ok(4..)) | (Ok(6..), Ok(_))
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,6 +368,27 @@ mod tests {
             max_tokens: 8192,
             reasoning_effort: reasoning_effort.map(str::to_string),
             prompt_caching: false,
+        }
+    }
+
+    #[test]
+    fn chat_completions_uses_none_for_tool_requests_on_newer_gpt_models() {
+        for (model, effort, expected) in [
+            ("gpt-5.3-codex", Some("high"), "high"),
+            ("gpt-5.4", Some("high"), "none"),
+            ("gpt-5.4-2026-03-05", Some("xhigh"), "none"),
+            ("gpt-5.6-terra", None, "none"),
+        ] {
+            let mut request = sample_req(effort);
+            request.model = model.to_string();
+            request.tools.push(crate::ToolDefinition {
+                name: "read_file".to_string(),
+                description: "Read a file".to_string(),
+                input_schema: json!({"type": "object"}),
+            });
+            let body = build_request_body(&request);
+            assert_eq!(body["tools"][0]["function"]["name"], "read_file");
+            assert_eq!(body["reasoning_effort"], expected, "{model}");
         }
     }
 

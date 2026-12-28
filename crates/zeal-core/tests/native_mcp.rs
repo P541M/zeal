@@ -217,6 +217,7 @@ async fn run(
 fn call(id: &str, name: &str, input: Value) -> Vec<LlmStreamEvent> {
     vec![
         LlmStreamEvent::ToolUseComplete {
+            gemini: None,
             id: id.to_string(),
             name: name.to_string(),
             input,

@@ -2,8 +2,8 @@
 
 use crate::secrets::SecretString;
 use crate::{
-    ContentBlock, LlmError, LlmProvider, LlmRequest, LlmStreamEvent, MessageRole, TokenUsage,
-    estimate_cost_micros, handle_error_response, next_sse_event,
+    ContentBlock, GeminiToolUse, LlmError, LlmProvider, LlmRequest, LlmStreamEvent, MessageRole,
+    TokenUsage, estimate_cost_micros, handle_error_response, next_sse_event,
 };
 use eventsource_stream::Eventsource;
 use reqwest::Client;
@@ -75,7 +75,6 @@ impl LlmProvider for GeminiProvider {
 
             let mut sse_stream = resp.bytes_stream().eventsource();
             let mut usage: Option<TokenUsage> = None;
-            let mut call_counter: usize = 0;
             let mut saw_any_event = false;
             let mut saw_finish_reason = false;
 
@@ -148,16 +147,28 @@ impl LlmProvider for GeminiProvider {
                                 .unwrap_or_default()
                                 .to_string();
                             let input = fc.get("args").cloned().unwrap_or_else(|| json!({}));
-                            let id = fc
+                            let provider_call_id = fc
                                 .get("id")
                                 .and_then(Value::as_str)
-                                .map(str::to_string)
-                                .unwrap_or_else(|| {
-                                    call_counter += 1;
-                                    format!("gemini_call_{call_counter}")
-                                });
+                                .filter(|id| !id.is_empty())
+                                .map(str::to_string);
+                            let id = provider_call_id
+                                .clone()
+                                .unwrap_or_else(|| format!("gemini_call_{}", uuid::Uuid::new_v4()));
+                            let thought_signature = part
+                                .get("thoughtSignature")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
                             if tx
-                                .send(LlmStreamEvent::ToolUseComplete { id, name, input })
+                                .send(LlmStreamEvent::ToolUseComplete {
+                                    id,
+                                    name,
+                                    input,
+                                    gemini: Some(GeminiToolUse {
+                                        thought_signature,
+                                        provider_call_id,
+                                    }),
+                                })
                                 .await
                                 .is_err()
                             {
@@ -184,11 +195,17 @@ impl LlmProvider for GeminiProvider {
 }
 
 fn build_request_body(req: &LlmRequest) -> Value {
-    let mut tool_names_by_id: HashMap<String, String> = HashMap::new();
+    let mut tool_calls_by_id = HashMap::new();
     for msg in &req.messages {
         for block in &msg.content {
-            if let ContentBlock::ToolUse { id, name, .. } = block {
-                tool_names_by_id.insert(id.clone(), name.clone());
+            if let ContentBlock::ToolUse {
+                id, name, gemini, ..
+            } = block
+            {
+                let provider_call_id = gemini
+                    .as_ref()
+                    .and_then(|tool| tool.provider_call_id.as_deref());
+                tool_calls_by_id.insert(id.as_str(), (name.as_str(), provider_call_id));
             }
         }
     }
@@ -209,12 +226,25 @@ fn build_request_body(req: &LlmRequest) -> Value {
                     ContentBlock::Thinking { text, .. } => {
                         json!({ "thought": true, "text": text })
                     }
-                    ContentBlock::ToolUse { name, input, .. } => json!({
-                        "functionCall": {
-                            "name": name,
-                            "args": input,
+                    ContentBlock::ToolUse {
+                        name,
+                        input,
+                        gemini,
+                        ..
+                    } => {
+                        let mut part = json!({
+                            "functionCall": { "name": name, "args": input }
+                        });
+                        if let Some(tool) = gemini {
+                            if let Some(id) = &tool.provider_call_id {
+                                part["functionCall"]["id"] = json!(id);
+                            }
+                            if let Some(signature) = &tool.thought_signature {
+                                part["thoughtSignature"] = json!(signature);
+                            }
                         }
-                    }),
+                        part
+                    }
                     ContentBlock::Image {
                         media_type,
                         data_base64,
@@ -226,21 +256,20 @@ fn build_request_body(req: &LlmRequest) -> Value {
                         content,
                         is_error,
                     } => {
-                        let name = tool_names_by_id
-                            .get(tool_use_id)
-                            .map(String::as_str)
-                            .unwrap_or("tool");
+                        let (name, provider_call_id) = tool_calls_by_id
+                            .get(tool_use_id.as_str())
+                            .copied()
+                            .unwrap_or(("tool", None));
                         let response = if *is_error {
                             json!({ "error": content })
                         } else {
                             json!({ "result": content })
                         };
-                        json!({
-                            "functionResponse": {
-                                "name": name,
-                                "response": response,
-                            }
-                        })
+                        let mut function_response = json!({ "name": name, "response": response });
+                        if let Some(id) = provider_call_id {
+                            function_response["id"] = json!(id);
+                        }
+                        json!({ "functionResponse": function_response })
                     }
                 })
                 .collect();

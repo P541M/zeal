@@ -1004,6 +1004,7 @@ impl LlmProvider for SkillLoader {
                 LlmStreamEvent::TextDelta("done".into())
             } else {
                 LlmStreamEvent::ToolUseComplete {
+                    gemini: None,
                     id: "skill".into(),
                     name: "load_skill".into(),
                     input: json!({ "name": "review" }),

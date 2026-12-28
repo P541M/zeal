@@ -575,7 +575,7 @@ impl AgentBackend for NativeAgentBackend {
                 let mut text_buf = String::new();
                 let mut thinking_buf = String::new();
                 let mut thinking_sig = String::new();
-                let mut tool_calls: Vec<(String, String, Value)> = Vec::new();
+                let mut tool_calls = Vec::new();
 
                 while let Some(ev) = stream_rx.recv().await {
                     match ev {
@@ -602,8 +602,13 @@ impl AgentBackend for NativeAgentBackend {
                                 return Err(AgentError::Cancelled);
                             }
                         }
-                        LlmStreamEvent::ToolUseComplete { id, name, input } => {
-                            tool_calls.push((id, name, input));
+                        LlmStreamEvent::ToolUseComplete {
+                            id,
+                            name,
+                            input,
+                            gemini,
+                        } => {
+                            tool_calls.push((id, name, input, gemini));
                         }
                         LlmStreamEvent::Usage(u) => {
                             if let Some(input) = u.input_tokens {
@@ -644,7 +649,7 @@ impl AgentBackend for NativeAgentBackend {
                     });
                 }
 
-                if !thinking_buf.is_empty() {
+                if !thinking_buf.is_empty() || !thinking_sig.is_empty() {
                     let signature = if thinking_sig.is_empty() {
                         None
                     } else {
@@ -658,11 +663,12 @@ impl AgentBackend for NativeAgentBackend {
                 if !text_buf.is_empty() {
                     assistant_blocks.push(ContentBlock::Text { text: text_buf });
                 }
-                for (id, name, input) in &tool_calls {
+                for (id, name, input, gemini) in &tool_calls {
                     assistant_blocks.push(ContentBlock::ToolUse {
                         id: id.clone(),
                         name: name.clone(),
                         input: input.clone(),
+                        gemini: gemini.clone(),
                     });
                 }
                 if !assistant_blocks.is_empty() {
@@ -684,9 +690,9 @@ impl AgentBackend for NativeAgentBackend {
                 // sequential execution whenever any mutating, memory-write, or shell tool is present.
                 let all_read_only = tool_calls
                     .iter()
-                    .all(|(_, name, _)| is_read_only_tool(name));
+                    .all(|(_, name, _, _)| is_read_only_tool(name));
                 let result_blocks = if all_read_only {
-                    let futs = tool_calls.into_iter().map(|(id, name, input)| {
+                    let futs = tool_calls.into_iter().map(|(id, name, input, _)| {
                         execute_single_tool(
                             id,
                             name,
@@ -723,7 +729,7 @@ impl AgentBackend for NativeAgentBackend {
                 } else {
                     let mut out = Vec::with_capacity(tool_calls.len());
                     let mut images = Vec::new();
-                    for (id, name, input) in tool_calls {
+                    for (id, name, input, _) in tool_calls {
                         if cancel.is_cancelled() {
                             return Err(AgentError::Cancelled);
                         }

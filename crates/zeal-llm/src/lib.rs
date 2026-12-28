@@ -67,6 +67,13 @@ pub enum MessageRole {
     Assistant,
 }
 
+/// Gemini metadata that must be replayed on its original function-call part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeminiToolUse {
+    pub thought_signature: Option<String>,
+    pub provider_call_id: Option<String>,
+}
+
 /// Structured content block inside an [`LlmMessage`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContentBlock {
@@ -81,6 +88,7 @@ pub enum ContentBlock {
         id: String,
         name: String,
         input: serde_json::Value,
+        gemini: Option<GeminiToolUse>,
     },
     ToolResult {
         tool_use_id: String,
@@ -145,6 +153,7 @@ pub enum LlmStreamEvent {
         id: String,
         name: String,
         input: serde_json::Value,
+        gemini: Option<GeminiToolUse>,
     },
     Usage(TokenUsage),
     RateLimited {

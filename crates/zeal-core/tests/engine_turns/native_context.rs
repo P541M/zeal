@@ -121,6 +121,7 @@ fn reply_with_usage(text: &str, input: u64, output: u64) -> StepBehavior {
 fn tool_call(id: &str, name: &str, input: serde_json::Value) -> StepBehavior {
     StepBehavior::Events(vec![
         LlmStreamEvent::ToolUseComplete {
+            gemini: None,
             id: id.to_string(),
             name: name.to_string(),
             input,

@@ -103,6 +103,7 @@ fn say(text: &str) -> Step {
 fn tool_call(name: &str, input: Value) -> Step {
     vec![
         LlmStreamEvent::ToolUseComplete {
+            gemini: None,
             id: "call-1".to_string(),
             name: name.to_string(),
             input,
