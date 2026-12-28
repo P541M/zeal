@@ -15,6 +15,8 @@ env:
   # Keep panic locations without generating full Windows debug symbols.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  # Comes with the toolchain and links test executables faster than link.exe.
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
 
 jobs:
   changes:
@@ -50,6 +52,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Use the fast disk for tools and temporary files
+        shell: bash
+        run: |
+          for name in CARGO_HOME RUSTUP_HOME TEMP TMP; do
+            folder="$RUNNER_TEMP\\${name,,}"
+            mkdir -p "$folder"
+            echo "$name=$folder" >> "$GITHUB_ENV"
+          done
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -72,7 +83,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [frontend, backend, platform]
+        group: [frontend, engine, backend, platform]
     needs: changes
     if: needs.changes.outputs.docs-only != 'true'
     runs-on: windows-latest
@@ -80,6 +91,15 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Use the fast disk for tools and temporary files
+        shell: bash
+        run: |
+          for name in CARGO_HOME RUSTUP_HOME TEMP TMP; do
+            folder="$RUNNER_TEMP\\${name,,}"
+            mkdir -p "$folder"
+            echo "$name=$folder" >> "$GITHUB_ENV"
+          done
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

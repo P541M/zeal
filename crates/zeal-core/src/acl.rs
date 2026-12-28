@@ -40,7 +40,7 @@ pub fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), CoreError>
 ///
 /// Readers see the old content or the new one, never a part. On an error the old file is
 /// unchanged.
-pub(crate) fn replace_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+pub fn replace_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     let name = path
         .file_name()
         .ok_or_else(|| CoreError::InvalidData("the path names no file".to_string()))?;

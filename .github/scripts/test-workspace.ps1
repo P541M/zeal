@@ -1,6 +1,6 @@
 # Run from the workspace root with PowerShell 7.
 param(
-    [ValidateSet('all', 'frontend', 'backend', 'platform')]
+    [ValidateSet('all', 'frontend', 'engine', 'backend', 'platform')]
     [string]$Group = 'all'
 )
 
@@ -9,15 +9,19 @@ $ErrorActionPreference = 'Stop'
 $metadata = cargo metadata --format-version 1 --no-deps
 if ($LASTEXITCODE -ne 0) { throw 'Cargo metadata failed.' }
 $packages = @{}
-foreach ($package in ($metadata | ConvertFrom-Json).packages) {
+$members = ($metadata | ConvertFrom-Json).packages
+foreach ($package in $members) {
     $packages[$package.id] = Split-Path -Parent $package.manifest_path
 }
 
 $frontend = 'zeal-gui', 'zeal-tui', 'zeal-cli'
 $backend = 'zeal-core', 'zeal-daemon', 'zeal-protocol'
+# Slow zeal-core suites run in the engine job. New suites run in backend by default.
+$engineSuites = 'agents', 'engine_turns', 'extensions_engine', 'orchestration', 'safety_net'
 # Include future workspace members in platform by default.
 [string[]]$selection = switch ($Group) {
     'frontend' { foreach ($name in $frontend) { '-p', $name } }
+    'engine'   { '-p', 'zeal-core' }
     'backend'  { foreach ($name in $backend) { '-p', $name } }
     'platform' {
         '--workspace'
@@ -26,7 +30,20 @@ $backend = 'zeal-core', 'zeal-daemon', 'zeal-protocol'
     'all' { '--workspace' }
 }
 
-$build = cargo test @selection --timings --no-run --message-format=json
+[string[]]$targets = switch ($Group) {
+    'engine'  { foreach ($name in $engineSuites) { '--test', $name } }
+    'backend' {
+        '--lib'
+        foreach ($target in ($members | Where-Object name -in $backend).targets) {
+            if ($target.kind -contains 'test' -and $target.name -notin $engineSuites) {
+                '--test', $target.name
+            }
+        }
+    }
+    default { @() }
+}
+
+$build = cargo test @selection @targets --timings --no-run --message-format=json
 $buildExit = $LASTEXITCODE
 $messages = $build | ForEach-Object { ConvertFrom-Json -InputObject $_ }
 $messages | Where-Object reason -eq 'compiler-message' | ForEach-Object {
@@ -58,5 +75,8 @@ if ($results.Count -ne $tests.Count -or @($results | Where-Object ExitCode -ne 0
     throw 'One or more workspace test executables failed.'
 }
 
-cargo test @selection --doc
-if ($LASTEXITCODE -ne 0) { throw 'Workspace doctests failed.' }
+# The backend job runs the zeal-core doctests.
+if ($Group -ne 'engine') {
+    cargo test @selection --doc
+    if ($LASTEXITCODE -ne 0) { throw 'Workspace doctests failed.' }
+}

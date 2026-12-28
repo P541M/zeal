@@ -13,7 +13,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use zeal_core::terminal::TerminalFollower;
-use zeal_core::{CommandOutcome, CoreEngine, EngineActivity, ZealPaths, write_owner_only_file};
+use zeal_core::{CommandOutcome, CoreEngine, EngineActivity, ZealPaths, replace_owner_only_file};
 use zeal_protocol::{
     ClientCommand, EventEnvelope, Hello, HelloResponse, PROTOCOL_VERSION, ServerEvent, read_frame,
     write_frame,
@@ -111,7 +111,8 @@ impl DaemonServer {
         paths.ensure_dirs()?;
         let listener = IpcListener::bind(&paths.ipc_endpoint)?;
         let control_token = ControlToken::generate();
-        write_owner_only_file(&paths.control_token_file, control_token.as_str().as_bytes())?;
+        // A client can read this file while the daemon starts, and must not see it empty.
+        replace_owner_only_file(&paths.control_token_file, control_token.as_str().as_bytes())?;
 
         let child_registry = Arc::new(ChildPidRegistry::new());
         let hook_registry = Arc::clone(&child_registry);
