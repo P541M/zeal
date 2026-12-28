@@ -226,6 +226,10 @@ async fn cross_review_runs_on_different_provider_in_strict_plan_mode_and_parses_
     };
 
     assert_eq!(review.author_backend, BackendKind::Claude);
+    let rows = store.list_permission_audit(&session_id).unwrap();
+    assert!(rows.iter().any(|row| row.agent_id.is_some()
+        && row.tool_name == "write_file"
+        && row.decision == zeal_protocol::PermissionDecision::Deny));
     assert_eq!(review.reviewer_backend, BackendKind::Codex);
     assert!(
         *write_denied.lock().expect("denied"),

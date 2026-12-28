@@ -59,12 +59,18 @@ impl AgentBackend for RecordingChildBackend {
         &'a self,
         req: BackendTurnRequest,
         event_tx: mpsc::Sender<BackendEvent>,
-        _on_permission: PermissionCallback,
+        on_permission: PermissionCallback,
         _on_spawn: Option<ChildPidCallback>,
         _cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
         let write_name = self.write_file_name.clone();
         Box::pin(async move {
+            on_permission(zeal_agents::BackendPermissionQuery {
+                request_id: "child-read".into(),
+                tool_name: "read_file".into(),
+                input: serde_json::json!({"path":"README.md"}),
+            })
+            .await;
             self.seen_roots
                 .lock()
                 .expect("roots")
@@ -186,7 +192,11 @@ async fn read_only_child_shares_workspace_while_writing_child_gets_isolated_work
         config.sandbox.clone(),
         config.checkpoints.git_binary.clone(),
         tx_ro,
-    );
+    )
+    .with_broker(Arc::new(zeal_core::PermissionBroker::new(
+        config.permissions.clone(),
+        tmp.path().join("state"),
+    )));
     let ro_result = ro_orch
         .spawn_child(
             DelegationRequest {
@@ -204,6 +214,12 @@ async fn read_only_child_shares_workspace_while_writing_child_gets_isolated_work
         )
         .await
         .expect("read-only child");
+    let rows = store.list_permission_audit(&session_id).unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row.agent_id.as_ref() == Some(&ro_result.agent_id)
+                && row.decision == zeal_protocol::PermissionDecision::AllowOnce)
+    );
     assert!(ro_result.worktree_id.is_none());
     assert_eq!(ro_result.summary, "child summary ok");
     assert_eq!(ro_backend.seen_roots.lock().expect("roots")[0], repo);
@@ -459,6 +475,14 @@ impl AgentBackend for SessionTrackingChildBackend {
             let _ = event_tx
                 .send(BackendEvent::TokenDelta(format!("echo: {}", req.prompt)))
                 .await;
+            let _ = event_tx
+                .send(BackendEvent::UsageUpdated {
+                    input_tokens: Some(100),
+                    cached_tokens: None,
+                    output_tokens: Some(10),
+                    cost_micros: Some(5),
+                })
+                .await;
             let _ = event_tx.send(BackendEvent::TurnCompleted).await;
             Ok(())
         })
@@ -517,7 +541,7 @@ async fn message_child_reuses_worktree_and_external_session_and_rejects_cross_se
                 parent_agent_id: Some("parent-root".to_string()),
                 prompt: "step 1".to_string(),
                 backend: BackendKind::Echo,
-                model: None,
+                model: Some("small".to_string()),
                 acp_agent: None,
                 read_only: false,
             },
@@ -556,6 +580,14 @@ async fn message_child_reuses_worktree_and_external_session_and_rejects_cross_se
         assert_eq!(roots[0], roots[1]);
     }
 
+    // Both turns are in the ledger, under the model that was chosen at the start.
+    let usage = store.usage_totals(Some(&session_id), 0).expect("usage");
+    assert_eq!(usage.len(), 1, "{usage:?}");
+    assert_eq!(usage[0].model.as_deref(), Some("small"));
+    assert_eq!((usage[0].turns, usage[0].incomplete_turns), (2, 0));
+    assert_eq!(usage[0].input_tokens, Some(200));
+    assert_eq!(usage[0].cost_micros, Some(10));
+
     // Cross-session caller must be rejected.
     let other_cap = AgentCapability {
         session_id: other_session.id,
@@ -591,6 +623,86 @@ async fn message_child_reuses_worktree_and_external_session_and_rejects_cross_se
         .is_err(),
         "Plan caller must not message a writing child"
     );
+}
+
+#[tokio::test]
+async fn a_follow_up_goes_to_the_acp_agent_that_was_spawned() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (store, session_id, repo) = setup_store(&tmp);
+    // Neither program exists, so the error tells which agent was to be started.
+    let config = |default_agent: &str| {
+        let mut config = ZealConfig::default();
+        config.acp.default_agent = default_agent.to_string();
+        for name in ["first", "second"] {
+            let entry = zeal_core::config::AcpAgentEntry {
+                command: format!("zeal-missing-{name}"),
+                args: Vec::new(),
+                env: Default::default(),
+            };
+            config.acp.agents.insert(name.to_string(), entry);
+        }
+        config
+    };
+    let orchestrator = |config: ZealConfig| {
+        Orchestrator::new(
+            Arc::clone(&store),
+            Arc::new(BackendRegistry::new()),
+            Arc::new(CapabilityRegistry::new()),
+            tmp.path().join("state"),
+            config.sandbox.clone(),
+            None,
+            tokio::sync::broadcast::channel(64).0,
+        )
+        .with_live_config(config.into())
+    };
+    let parent_cap = AgentCapability {
+        agent_id: "parent-root".to_string(),
+        session_id: session_id.clone(),
+        workspace_root: repo,
+        worktree_path: None,
+        autonomy_mode: AutonomyMode::AutoWorkspace,
+        depth: 0,
+        max_depth: 3,
+        enabled_plugins: HashSet::new(),
+    };
+
+    // One agent is named, and one is the default at the time.
+    let before = orchestrator(config("first"));
+    for acp_agent in [Some("second".to_string()), None] {
+        let request = DelegationRequest {
+            parent_session_id: session_id.clone(),
+            parent_agent_id: None,
+            prompt: "start".to_string(),
+            backend: BackendKind::Acp,
+            model: None,
+            acp_agent,
+            read_only: true,
+        };
+        before
+            .spawn_child(request, &parent_cap, None, &CancellationToken::new())
+            .await
+            .expect_err("no such program");
+    }
+    let agents = store.list_agents_for_session(&session_id).expect("agents");
+    let mut names: Vec<_> = agents.iter().filter_map(|a| a.acp_agent.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["first", "second"]);
+
+    let after = orchestrator(config("second"));
+    for agent in agents {
+        let error = after
+            .message_child(
+                &agent.id,
+                "go on",
+                &parent_cap,
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err("no such program")
+            .to_string();
+        assert!(error.contains(&agent.acp_agent.expect("name")), "{error}");
+    }
 }
 
 #[tokio::test]

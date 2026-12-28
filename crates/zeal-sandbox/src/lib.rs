@@ -42,10 +42,10 @@ pub use relay::{relay, serve_relay};
 pub use seccomp::apply_to_current_thread;
 pub use seccomp::{BpfInstruction, FilterArch, FilterRules, filter_program, native_arch};
 #[cfg(windows)]
-pub use windows::{JobObjectGuard, attach_pid_to_sandbox_job, create_restricted_token};
+pub use windows::{JobObjectGuard, attach_pid_to_sandbox_job};
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::process::ExitStatus;
 use thiserror::Error;
@@ -196,8 +196,8 @@ impl SandboxRunner {
     #[must_use]
     pub fn build_env(
         policy: &SandboxPolicy,
-        base_env: Vec<(String, String)>,
-    ) -> Vec<(String, String)> {
+        base_env: Vec<(OsString, OsString)>,
+    ) -> Vec<(OsString, OsString)> {
         policy::build_env(policy, base_env)
     }
 
@@ -296,7 +296,7 @@ impl SandboxRunner {
     /// env vars, and spawns `cmd` inside the platform process-tree sandbox.
     ///
     /// Note: Because `std::process::Command::get_envs()` does not reveal whether
-    /// `cmd.env_clear()` was called, this method merges `std::env::vars()` with
+    /// `cmd.env_clear()` was called, this method merges `std::env::vars_os()` with
     /// explicit `cmd.env(...)` / `cmd.env_remove(...)` overrides. Callers that
     /// must withhold specific ambient variables should use `cmd.env_remove(...)`.
     /// On Windows it also replaces the creation flags of `cmd`.
@@ -342,7 +342,7 @@ impl SandboxRunner {
     }
 
     /// Like [`Self::spawn`], but uses the caller's exact `OsString` environment
-    /// instead of inheriting ambient `std::env::vars()`. Preserves non-UTF-8
+    /// instead of inheriting ambient `std::env::vars_os()`. Preserves non-UTF-8
     /// values and caller-scrubbed environments while still stripping `ZEAL_*`
     /// and isolating `TEMP`/`TMP`/`TMPDIR` when `policy.mode != SandboxMode::Off`.
     pub fn spawn_with_env_os(
@@ -384,29 +384,27 @@ impl SandboxRunner {
     }
 }
 
-fn merge_command_env(cmd: &Command) -> Vec<(String, String)> {
+fn merge_command_env(cmd: &Command) -> Vec<(OsString, OsString)> {
     // Key by uppercase on Windows so explicit cmd.env overrides replace inherited vars cleanly.
-    let mut map: BTreeMap<String, (String, String)> = BTreeMap::new();
-    let key_of = |k: &str| {
+    let mut map: BTreeMap<OsString, (OsString, OsString)> = BTreeMap::new();
+    let key_of = |k: &OsStr| {
         if cfg!(windows) {
             k.to_ascii_uppercase()
         } else {
-            k.to_string()
+            k.to_os_string()
         }
     };
 
-    for (k, v) in std::env::vars() {
+    for (k, v) in std::env::vars_os() {
         map.insert(key_of(&k), (k, v));
     }
     for (k, v) in cmd.as_std().get_envs() {
-        let key_str = k.to_string_lossy().into_owned();
-        let norm = key_of(&key_str);
         match v {
             Some(val) => {
-                map.insert(norm, (key_str, val.to_string_lossy().into_owned()));
+                map.insert(key_of(k), (k.to_os_string(), val.to_os_string()));
             }
             None => {
-                map.remove(&norm);
+                map.remove(&key_of(k));
             }
         }
     }

@@ -398,7 +398,7 @@ fn build_shell_command(
 
     cmd.cwd(cwd);
     cmd.env_clear();
-    for (k, v) in SandboxRunner::build_env(policy, std::env::vars().collect()) {
+    for (k, v) in SandboxRunner::build_env(policy, std::env::vars_os().collect()) {
         cmd.env(k, v);
     }
     #[cfg(windows)]

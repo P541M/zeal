@@ -6,21 +6,23 @@ use crate::CoreError;
 use crate::activity;
 use crate::bridge::{AgentCapability, CapabilityRegistry, DEFAULT_MAX_DELEGATION_DEPTH};
 use crate::config::{LiveConfig, NotificationConfig};
-use crate::engine::{BackendRegistry, PendingPermission, resolve_acp_agent_config};
+use crate::engine::background::{Ledger, Permissions, Role, add_usage, client_event};
+use crate::engine::{
+    BackendRegistry, PendingPermission, persist_and_broadcast, resolve_acp_agent_config,
+    short_ident,
+};
 use crate::handoff::{HandoffRecord, build_handoff_bundle};
 use crate::hooks::{Hook, HookContext, HookSource, run_hook_in};
 use crate::orchestrator::Orchestrator;
-use crate::permissions::{
-    BrokerVerdict, PermissionBroker, PolicyOverlay, ToolPermissionRequest, live_detail,
-    redact_secrets,
-};
-use crate::questions::{self, LiveQuestions, Question};
+use crate::permissions::{PermissionBroker, redact_secrets};
+use crate::questions::LiveQuestions;
 use crate::routing::RateLimitTracker;
 use crate::sandbox::{SandboxNetwork, build_queue_sandbox_policy, gate_sandbox_policy};
 use crate::storage::WorktreeUses;
 use crate::store::{EventStore, TaskRecord, WorktreeRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
 use crate::turn_text::RedactedEvents;
+use crate::usage::TurnUsage;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,15 +30,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify, broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, warn};
 use uuid::Uuid;
 use zeal_agents::{
-    AcpBackend, AgentBackend, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
-    BackendTurnRequest, BridgeEndpointConfig, PermissionCallback,
+    AcpBackend, AgentBackend, BackendEvent, BackendTurnRequest, BridgeEndpointConfig,
 };
 use zeal_protocol::{
-    ActivityKind, AutonomyMode, BackendKind, EventEnvelope, HookStage, PermissionDecision,
-    ServerEvent, TaskIsolation, TaskStatus, TaskSummary, WorkspaceTrustState, WorktreeStatus,
+    ActivityKind, AutonomyMode, BackendKind, EventEnvelope, HookStage, ServerEvent, TaskIsolation,
+    TaskStatus, TaskSummary, WorkspaceTrustState, WorktreeStatus,
 };
 use zeal_workspace::{WorktreeManager, find_git};
 
@@ -141,7 +142,7 @@ pub(crate) struct QueueDeps {
 
 /// SQLite-backed background task queue scheduler.
 pub struct TaskQueueScheduler {
-    deps: QueueDeps,
+    pub(crate) deps: QueueDeps,
     notifier: std::sync::RwLock<Arc<dyn Notifier>>,
     state: Arc<Mutex<SchedulerState>>,
     wake: Arc<Notify>,
@@ -181,6 +182,11 @@ impl TaskQueueScheduler {
         if let Ok(sink) = self.notifier.read() {
             sink.notify(title, body);
         }
+    }
+
+    /// Tells the user that an agent in a chat waits for an answer.
+    pub(crate) fn notify_approval(&self, summary: &str) {
+        self.notify(|on| on.approval_required, "Zeal Approval Required", summary);
     }
 
     /// Ensures the background dispatch loop is running.
@@ -318,6 +324,12 @@ impl TaskQueueScheduler {
             self.wake.notify_one();
         }
         Ok(updated)
+    }
+
+    /// Whether a task that has not ended yet works in `session_id`.
+    pub(crate) async fn runs_session(&self, session_id: &str) -> bool {
+        let st = self.state.lock().await;
+        st.session_to_task.contains_key(session_id)
     }
 
     /// Cancels the queued/running/parked task owning `session_id`, if any.
@@ -600,15 +612,17 @@ impl TaskQueueScheduler {
         let store = Arc::clone(&self.deps.store);
         let ws_root = task.workspace_root.clone();
         let title = format!("Queue: {}", one_line_short(&task.prompt));
+        let model = task.model.clone();
         let acp_agent = task.acp_agent.clone();
         let mode = task.autonomy_mode;
         let session = tokio::task::spawn_blocking(move || {
-            store.create_session_with_acp_agent(
+            store.create_session_full(
                 &ws_root,
                 Some(&title),
                 initial_backend,
-                None,
+                model.as_deref(),
                 acp_agent.as_deref(),
+                None,
                 mode,
             )
         })
@@ -637,7 +651,7 @@ impl TaskQueueScheduler {
             TaskIsolation::Worktree => {
                 let root = PathBuf::from(&task.workspace_root);
                 let git_bin = config.checkpoints.git_binary.clone();
-                let s_short = short_id(&session_id);
+                let s_short = short_ident(&session_id, "q");
                 let wt_id = format!("q-{}", &Uuid::new_v4().simple().to_string()[..8]);
                 // Held until the task ends.
                 _worktree_use = self.deps.worktree_uses.acquire(&wt_id);
@@ -822,14 +836,19 @@ impl TaskQueueScheduler {
                 bridge_endpoint,
             };
 
-            let on_permission = self.build_permission_callback(
-                session_id.clone(),
-                current_backend,
-                effective_mode,
-                trust.policy.overlay.clone(),
-                work_dir.clone(),
-                cancel.clone(),
-            );
+            let on_permission = Permissions {
+                store: self.deps.store.clone(),
+                broker: Some(self.deps.broker.clone()),
+                mode: effective_mode,
+                policy: trust.policy.clone(),
+                session_id: session_id.clone(),
+                backend: current_backend,
+                role: Role::Queue(self.clone()),
+                root: work_dir.clone(),
+                cancel: cancel.clone(),
+                on_spawn: Some(on_spawn.clone()),
+            }
+            .callback();
 
             let (ev_tx, ev_rx) = mpsc::channel::<BackendEvent>(128);
             let mut ev_rx = RedactedEvents::new(ev_rx);
@@ -842,9 +861,20 @@ impl TaskQueueScheduler {
             let tx_ev = self.deps.tx.clone();
             let sid_ev = session_id.clone();
 
+            let (completed_tx, completed_rx) = oneshot::channel();
+            let ledger = Ledger {
+                store: Arc::clone(&self.deps.store),
+                session_id: session_id.clone(),
+                backend: current_backend,
+                model: task.model.clone(),
+                default_model: config.llm.default_model.clone(),
+            };
+
             let forward = tokio::spawn(async move {
+                let mut usage = TurnUsage::default();
                 while let Some(ev) = ev_rx.recv().await {
                     activity::record_event(&store_ev, &sid_ev, rl_backend, &ev).await;
+                    add_usage(&mut usage, &ev);
                     match ev {
                         BackendEvent::RateLimitHit {
                             reset_at_unix,
@@ -869,19 +899,22 @@ impl TaskQueueScheduler {
                             )
                             .await;
                         }
-                        BackendEvent::TokenDelta(text) => {
-                            emit_session_event(
-                                &store_ev,
-                                &write_lock,
-                                &tx_ev,
-                                &sid_ev,
-                                ServerEvent::TokenDelta { text },
-                            )
+                        BackendEvent::ExternalSessionId(id) if !id.is_empty() => {
+                            let (store, sid) = (Arc::clone(&store_ev), sid_ev.clone());
+                            let _ = tokio::task::spawn_blocking(move || {
+                                store.update_external_session_id(&sid, Some(&id))
+                            })
                             .await;
                         }
-                        _ => {}
+                        other => {
+                            if let Some(event) = client_event(other) {
+                                emit_session_event(&store_ev, &write_lock, &tx_ev, &sid_ev, event)
+                                    .await;
+                            }
+                        }
                     }
                 }
+                ledger.record(usage, completed_rx).await;
             });
 
             let run_res = backend
@@ -905,6 +938,7 @@ impl TaskQueueScheduler {
                     exit_cb(pid);
                 }
             }
+            let _ = completed_tx.send(run_res.is_ok());
             let _ = forward.await;
 
             if cancel.is_cancelled() || matches!(run_res, Err(zeal_agents::AgentError::Cancelled)) {
@@ -1076,145 +1110,6 @@ impl TaskQueueScheduler {
             return Ok(());
         }
     }
-
-    fn build_permission_callback(
-        self: &Arc<Self>,
-        session_id: String,
-        backend_kind: BackendKind,
-        autonomy_mode: AutonomyMode,
-        overlay: PolicyOverlay,
-        work_dir: PathBuf,
-        cancel: CancellationToken,
-    ) -> PermissionCallback {
-        let scheduler = Arc::clone(self);
-        let backend_name = backend_kind.as_str().to_string();
-        Arc::new(move |query: BackendPermissionQuery| {
-            let scheduler = Arc::clone(&scheduler);
-            let overlay = overlay.clone();
-            let session_id = session_id.clone();
-            let backend_name = backend_name.clone();
-            let work_dir = work_dir.clone();
-            let cancel = cancel.clone();
-            Box::pin(async move {
-                let (action, target_paths, command) = if backend_kind == BackendKind::Native {
-                    PermissionBroker::classify_native_tool(
-                        &query.tool_name,
-                        &query.input,
-                        &work_dir,
-                    )
-                } else {
-                    PermissionBroker::classify_tool(&query.tool_name, &query.input, &work_dir)
-                };
-                let req = ToolPermissionRequest {
-                    session_id: session_id.clone(),
-                    agent_id: None,
-                    backend: backend_name,
-                    tool_name: query.tool_name.clone(),
-                    action,
-                    target_paths,
-                    command,
-                    raw_args_json: query.input.to_string(),
-                };
-                match scheduler.deps.broker.evaluate_with_overlay(
-                    autonomy_mode,
-                    &work_dir,
-                    &req,
-                    &overlay,
-                ) {
-                    BrokerVerdict::Allow { .. } => BackendPermissionReply::Allow {
-                        updated_input: Some(query.input),
-                    },
-                    BrokerVerdict::Deny { reason, .. } => {
-                        BackendPermissionReply::Deny { message: reason }
-                    }
-                    BrokerVerdict::Ask {
-                        summary, detail, ..
-                    } => {
-                        let live = live_detail(&req.backend, &query.tool_name, &query.input);
-                        // The user must see what would run, also what is never stored.
-                        let (detail, stored_detail) = match live {
-                            Some(live) => (live, Some(detail)),
-                            None => (detail, None),
-                        };
-                        let request_id = Uuid::new_v4().to_string();
-                        let (resp_tx, resp_rx) = oneshot::channel();
-                        {
-                            let mut map = scheduler.deps.pending_permissions.lock().await;
-                            map.insert(
-                                request_id.clone(),
-                                PendingPermission {
-                                    session_id: session_id.clone(),
-                                    tool_name: query.tool_name.clone(),
-                                    action,
-                                    responder: resp_tx,
-                                },
-                            );
-                        }
-                        let open = questions::ask(
-                            &scheduler.deps.store,
-                            &scheduler.deps.write_lock,
-                            &scheduler.deps.tx,
-                            &scheduler.deps.live_questions,
-                            Question {
-                                session_id: session_id.clone(),
-                                request_id: request_id.clone(),
-                                tool_name: query.tool_name,
-                                summary: summary.clone(),
-                                detail,
-                                stored_detail,
-                            },
-                        )
-                        .await;
-
-                        // Park task and release its concurrency slot so other queued tasks run!
-                        scheduler
-                            .on_permission_requested(&session_id, &summary)
-                            .await;
-
-                        let (decision, reason, decided_by) = tokio::select! {
-                            () = cancel.cancelled() => {
-                                scheduler.deps.pending_permissions.lock().await.remove(&request_id);
-                                (PermissionDecision::Deny, Some("task cancelled".to_string()), "cancelled")
-                            }
-                            res = resp_rx => match res {
-                                Ok((d, r, who)) => (d, r, who),
-                                Err(_) => (PermissionDecision::Deny, Some("permission channel closed".to_string()), "cancelled"),
-                            }
-                        };
-                        drop(open);
-
-                        emit_session_event(
-                            &scheduler.deps.store,
-                            &scheduler.deps.write_lock,
-                            &scheduler.deps.tx,
-                            &session_id,
-                            ServerEvent::PermissionResolved {
-                                request_id,
-                                decision,
-                                decided_by: decided_by.to_string(),
-                            },
-                        )
-                        .await;
-
-                        if !cancel.is_cancelled() {
-                            scheduler.on_permission_resolved(&session_id).await;
-                        }
-
-                        match decision {
-                            PermissionDecision::AllowOnce | PermissionDecision::AllowSession => {
-                                BackendPermissionReply::Allow {
-                                    updated_input: Some(query.input),
-                                }
-                            }
-                            PermissionDecision::Deny => BackendPermissionReply::Deny {
-                                message: reason.unwrap_or_else(|| "denied by user".to_string()),
-                            },
-                        }
-                    }
-                }
-            })
-        })
-    }
 }
 
 enum TaskOutcomeError {
@@ -1229,26 +1124,8 @@ async fn emit_session_event(
     session_id: &str,
     event: ServerEvent,
 ) {
-    let _guard = write_lock.lock().await;
-    let store_c = Arc::clone(store);
-    let sid = session_id.to_string();
-    if let Ok(Ok(env)) =
-        tokio::task::spawn_blocking(move || store_c.append_event(&sid, None, &event)).await
-    {
-        let _ = tx.send(env);
-    }
-}
-
-fn short_id(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .take(12)
-        .collect();
-    if cleaned.is_empty() {
-        "q".to_string()
-    } else {
-        cleaned
+    if let Err(err) = persist_and_broadcast(store, write_lock, tx, session_id, event).await {
+        warn!(session_id, error = %err, "failed to persist event");
     }
 }
 

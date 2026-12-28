@@ -3,7 +3,6 @@
 use crate::WorkspaceError;
 use crate::diff::is_link;
 use crate::git::GitBinary;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -366,42 +365,6 @@ impl WorktreeManager {
             ["merge-base", "--is-ancestor", oid, "HEAD"],
         )?;
         Ok(found.is_some())
-    }
-
-    /// Prunes orphaned Git worktree metadata and removes stale empty directories
-    /// under `.zeal/worktrees/`. Returns the number of pruned entries.
-    pub fn prune_orphans(&self) -> Result<usize, WorkspaceError> {
-        let out = self
-            .git
-            .run_in_repo(&self.repo_root, ["worktree", "list", "--porcelain"])?;
-        let text = String::from_utf8_lossy(&out);
-        let entries = parse_porcelain(&text);
-        let mut pruned = entries.iter().filter(|e| e.prunable).count();
-
-        self.git
-            .run_in_repo(&self.repo_root, ["worktree", "prune"])?;
-
-        let wt_dir = self.worktrees_dir();
-        if wt_dir.is_dir() {
-            let active: HashSet<String> = self
-                .list()?
-                .into_iter()
-                .map(|w| normalize_compare_key(&w.path))
-                .collect();
-            if let Ok(read_dir) = std::fs::read_dir(&wt_dir) {
-                for entry in read_dir.flatten() {
-                    let path = entry.path();
-                    if path.is_dir()
-                        && !active.contains(&normalize_compare_key(&normalize_path(&path)))
-                        && std::fs::remove_dir(&path).is_ok()
-                    {
-                        pruned += 1;
-                    }
-                }
-            }
-        }
-
-        Ok(pruned)
     }
 }
 

@@ -1,13 +1,12 @@
 //! Cross-agent review and `pre_merge` hook gate wiring on [`CoreEngine`].
 
+use super::background::{Ledger, add_usage};
 use super::{CommandOutcome, CoreEngine, blocking};
 use crate::CoreError;
 use crate::activity;
 use crate::bridge::{AgentCapability, DEFAULT_MAX_DELEGATION_DEPTH};
 use crate::hooks::{HookContext, HookSet, run_hook};
-use crate::permissions::{
-    BrokerVerdict, PermissionBroker, ToolActionKind, ToolPermissionRequest, redact_secrets,
-};
+use crate::permissions::redact_secrets;
 use crate::review::{
     MAX_REVIEW_DIFF_BYTES, build_address_findings_prompt, build_review_prompt,
     parse_review_findings, render_unified_diff_for_review, select_reviewer_backend,
@@ -15,17 +14,15 @@ use crate::review::{
 use crate::sandbox::build_review_sandbox_policy;
 use crate::store::{CrossReviewRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
+use crate::usage::TurnUsage;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
-use zeal_agents::{
-    BackendEvent, BackendPermissionQuery, BackendPermissionReply, BackendTurnRequest,
-    BridgeEndpointConfig, ChildPidCallback, PermissionCallback,
-};
+use zeal_agents::{BackendEvent, BackendTurnRequest, BridgeEndpointConfig, ChildPidCallback};
 use zeal_protocol::{
     AutonomyMode, BackendKind, HookStage, ReviewSeverity, ServerEvent, WorktreeStatus,
 };
@@ -309,7 +306,7 @@ impl CoreEngine {
             workspace_root: wt_path.clone(),
             prompt,
             external_session_id: None,
-            model: reviewer_model,
+            model: reviewer_model.clone(),
             effort: None,
             project_config_trusted: false,
             after_tool: None,
@@ -322,77 +319,53 @@ impl CoreEngine {
             bridge_endpoint,
         };
 
-        // Strict Plan-mode permission broker callback using canonical classifier & overlay.
-        let broker = Arc::clone(&self.broker);
-        let overlay = trust.policy.overlay.clone();
-        let perm_sid = session_id.clone();
-        let perm_aid = reviewer_agent_id.clone();
-        let perm_backend = chosen_kind.as_str().to_string();
-        let on_permission: PermissionCallback = Arc::new(move |query: BackendPermissionQuery| {
-            let broker = Arc::clone(&broker);
-            let overlay = overlay.clone();
-            let perm_sid = perm_sid.clone();
-            let perm_aid = perm_aid.clone();
-            let perm_backend = perm_backend.clone();
-            let wt_path = wt_path.clone();
-            Box::pin(async move {
-                let (action, target_paths, command) = if chosen_kind == BackendKind::Native {
-                    PermissionBroker::classify_native_tool(&query.tool_name, &query.input, &wt_path)
-                } else {
-                    PermissionBroker::classify_tool(&query.tool_name, &query.input, &wt_path)
-                };
-                if !matches!(action, ToolActionKind::Read | ToolActionKind::Search) {
-                    return BackendPermissionReply::Deny {
-                        message: "cross-agent reviewer runs in strict read-only Plan mode"
-                            .to_string(),
-                    };
-                }
-                let req = ToolPermissionRequest {
-                    session_id: perm_sid,
-                    agent_id: Some(perm_aid),
-                    backend: perm_backend,
-                    tool_name: query.tool_name,
-                    action,
-                    target_paths,
-                    command,
-                    raw_args_json: query.input.to_string(),
-                };
-                match broker.evaluate_with_overlay(AutonomyMode::Plan, &wt_path, &req, &overlay) {
-                    BrokerVerdict::Allow { .. } => BackendPermissionReply::Allow {
-                        updated_input: Some(query.input),
-                    },
-                    BrokerVerdict::Deny { reason, .. } => {
-                        BackendPermissionReply::Deny { message: reason }
-                    }
-                    BrokerVerdict::Ask { .. } => BackendPermissionReply::Deny {
-                        message: "cross-agent reviewer runs in strict read-only Plan mode"
-                            .to_string(),
-                    },
-                }
-            })
-        });
+        let cancel = self.bridge_cancel.child_token();
+        let on_permission = super::background::Permissions {
+            store: self.store.clone(),
+            broker: Some(self.broker.clone()),
+            mode: AutonomyMode::Plan,
+            policy: trust.policy.clone(),
+            session_id: session_id.clone(),
+            backend: chosen_kind,
+            role: super::background::Role::Reviewer(reviewer_agent_id.clone()),
+            root: wt_path,
+            cancel: cancel.clone(),
+            on_spawn: Some(on_spawn.clone()),
+        }
+        .callback();
 
         let (ev_tx, mut ev_rx) = mpsc::channel::<BackendEvent>(128);
         let activity_store = Arc::clone(&self.store);
         let activity_sid = session_id.clone();
+        let (completed_tx, completed_rx) = oneshot::channel();
+        let ledger = Ledger {
+            store: Arc::clone(&self.store),
+            session_id: session_id.clone(),
+            backend: chosen_kind,
+            model: reviewer_model,
+            default_model: config.llm.default_model.clone(),
+        };
         let collect = tokio::spawn(async move {
             let mut out = String::new();
+            let mut usage = TurnUsage::default();
             while let Some(ev) = ev_rx.recv().await {
                 activity::record_event(&activity_store, &activity_sid, chosen_kind, &ev).await;
+                add_usage(&mut usage, &ev);
                 if let BackendEvent::TokenDelta(delta) = ev {
                     out.push_str(&delta);
                 }
             }
+            ledger.record(usage, completed_rx).await;
             out
         });
 
-        let cancel = self.bridge_cancel.child_token();
         let run_res = tokio::time::timeout(
             CROSS_REVIEW_TIMEOUT,
             backend.run_turn(turn_req, ev_tx, on_permission, Some(on_spawn), cancel),
         )
         .await;
         self.unregister_pids(&spawned_pids);
+        let _ = completed_tx.send(matches!(run_res, Ok(Ok(()))));
         let raw_output = collect.await.unwrap_or_default();
         match run_res {
             Err(_) => {

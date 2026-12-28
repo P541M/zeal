@@ -1,5 +1,7 @@
 # Model Selector Popup & Adaptive Reasoning Slider Implementation Plan
 
+> **Status:** Done. The work is on `main`. The checkboxes below were not updated during the work and are kept as they were.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Replace the static composer backend/model badge in `zeal-gui` with an animated, provider-grouped model selector popup featuring crisp vector provider logos and an interactive, model-adaptive thermal reasoning drag bar wired end-to-end through `zeal-protocol`, `zeal-core`, `zeal-llm`, and `zeal-agents`.

@@ -550,7 +550,7 @@ fn v6_database_migrates_to_v7_and_keeps_all_data() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("user_version");
-    assert_eq!(ver, 10);
+    assert_eq!(ver, 11);
 
     for table in ["activity_events", "skills_state"] {
         let exists: i64 = conn
@@ -760,6 +760,8 @@ fn fill_other_tables(store: &EventStore, ws: &str, session_id: &str) {
             session_id: session_id.to_string(),
             parent_agent_id: None,
             backend: BackendKind::Codex,
+            model: None,
+            acp_agent: None,
             external_session_id: None,
             worktree_id: Some("wt-1".to_string()),
             worktree_path: Some(worktree.path),

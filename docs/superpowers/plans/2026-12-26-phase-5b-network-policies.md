@@ -1,5 +1,7 @@
 # Phase 5B — Network Allowlist, System Call Filter and AppContainer Implementation Plan
 
+> **Status:** Done, except for the manual list in Task 6, for which no result is recorded.
+
 Steps use checkboxes (`- [ ]`). Work task by task; each task ends with a commit that leaves the workspace green and the TUI usable.
 
 **Goal:** Sandboxed processes reach only listed hosts, enforced by the operating system or refused, and get tighter limits where these really hold.
@@ -246,14 +248,14 @@ impl SandboxNetwork { pub(crate) fn new(state_dir: PathBuf) -> Arc<Self>;
 
 **Files:** Modify `crates/zeal-cli/src/main.rs` (`run_health`), `crates/zeal-cli/tests/safety_net_cli.rs`, `crates/zeal-gui/src/views/settings/permissions.rs`, `crates/zeal-gui/tests/settings_and_profile.rs`, `AGENTS.md`, `README.md`, `docs/ARCHITECTURE_SPEC.md` (§8.3, §12 status of 5A to 5C).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
   - `health_json_lists_network_and_filter_capabilities`: keys `network_block`, `network_allowlist`, `syscall_filter`, `app_container`, `nul_device` (only Windows), each `true` or `false`.
   - `health_says_when_a_configured_limit_is_not_enforceable`: list set on default Windows → text contains `network_allowlist` and `cannot be enforced`; exit code as for other problems today.
   - GUI: `host_entries_are_checked_before_saving`; `the_section_shows_what_is_enforced`: a pure function `network_note(caps, settings) -> &'static str` with one text per column of the table in §3.
-- [ ] **Step 2:** Run → fail. **Step 3: Implement.** GUI rows: list of hosts (add, remove), system call filter (automatic, on, off; only shown on Linux), AppContainer with warning "Git and Git Bash do not work in it on Windows 10".
-- [ ] **Step 4: Documents.** README "Sandbox": the table of §3, an example with the hosts of the agent in use, "Not covered" (domain fronting, hooks, language servers, requests of Zeal itself), `zeal sandbox revoke`. Architecture §8.3: replace the known limits that no longer hold. `AGENTS.md` §2 line of `zeal-sandbox`: "… network rules, forward proxy, system call filter, AppContainer".
+- [x] **Step 2:** Run → fail. **Step 3: Implement.** GUI rows: list of hosts (add, remove), system call filter (automatic, on, off; only shown on Linux), AppContainer with warning "Git and Git Bash do not work in it on Windows 10".
+- [x] **Step 4: Documents.** README "Sandbox": the table of §3, an example with the hosts of the agent in use, "Not covered" (domain fronting, hooks, language servers, requests of Zeal itself), `zeal sandbox revoke`. Architecture §8.3: replace the known limits that no longer hold. `AGENTS.md` §2 line of `zeal-sandbox`: "… network rules, forward proxy, system call filter, AppContainer".
 - [ ] **Step 5:** Checks. Then the manual list, results in the report, "not run" where the system is missing: Linux `bwrap` and macOS: `curl https://listed`, `curl https://other`, `curl --noproxy '*' https://listed`; Windows 11: `zeal health` value of `nul_device`.
-- [ ] **Step 6:** `git commit -m "docs(sandbox): show and explain what is enforced"`
+- [x] **Step 6:** `git commit -m "docs(sandbox): show and explain what is enforced"`
 
 ---
 

@@ -1,5 +1,6 @@
 //! Subprocess environment scrubbing and process-tree lifetime management.
 
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use tokio::process::{Child, Command};
@@ -7,9 +8,12 @@ use tokio::process::{Child, Command};
 /// Removes every `ZEAL_*` control environment variable (case-insensitively) so
 /// external CLI subprocesses cannot discover daemon tokens or override state paths.
 #[must_use]
-pub fn scrubbed_child_env(vars: Vec<(String, String)>) -> Vec<(String, String)> {
+pub fn scrubbed_child_env<K: AsRef<OsStr>, V>(vars: Vec<(K, V)>) -> Vec<(K, V)> {
     vars.into_iter()
-        .filter(|(k, _)| !k.to_ascii_uppercase().starts_with("ZEAL_"))
+        .filter(|(k, _)| {
+            let name = k.as_ref().to_string_lossy().to_ascii_uppercase();
+            !name.starts_with("ZEAL_")
+        })
         .collect()
 }
 
@@ -20,10 +24,10 @@ pub fn scrubbed_child_env(vars: Vec<(String, String)>) -> Vec<(String, String)> 
 /// Without it, `cmd.exe` looks up the programs such a file calls, like `node` in
 /// npm's files, in the current directory first, which is the user's repository.
 pub fn apply_scrubbed_env(cmd: &mut Command) {
-    apply_env(cmd, std::env::vars().collect());
+    apply_env(cmd, std::env::vars_os().collect());
 }
 
-fn apply_env(cmd: &mut Command, vars: Vec<(String, String)>) {
+fn apply_env(cmd: &mut Command, vars: Vec<(OsString, OsString)>) {
     cmd.env_clear();
     cmd.envs(scrubbed_child_env(vars));
     let is_batch_file = std::path::Path::new(cmd.as_std().get_program())
@@ -613,7 +617,7 @@ mod resolve_tests {
         let mut cmd = tokio::process::Command::new(&shim);
         cmd.current_dir(dirs.base.join("ws"));
         // The variable may already be set where the tests run.
-        let vars = std::env::vars()
+        let vars = std::env::vars_os()
             .filter(|(name, _)| !name.eq_ignore_ascii_case("NoDefaultCurrentDirectoryInExePath"))
             .collect();
         super::apply_env(&mut cmd, vars);

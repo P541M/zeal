@@ -615,7 +615,7 @@ impl AppearanceConfig {
     }
 }
 
-/// Which background task events show a desktop notification (`[notifications]`, global
+/// Which events show a desktop notification (`[notifications]`, global
 /// config only). `[queue] notifications_enabled = false` turns all of them off.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

@@ -33,7 +33,7 @@ Respect strict one-way dependencies across the workspace:
 - `zeal-daemon` — Local IPC server/client, auto-spawn lifecycle, control-token auth, peer-PID ancestry checks, event fan-out. Depends on `zeal-protocol` and `zeal-core`.
 - `zeal-tui` — `ratatui` thin client speaking only `zeal-protocol` (via daemon IPC or `--no-daemon` in-process transport).
 - `zeal-gui` — `gpui` thin client speaking only `zeal-protocol` (via daemon IPC or `--no-daemon` in-process transport), with headless state/reducer/parser unit tests for GPU-less CI.
-- `zeal-cli` — Thin binary entrypoint (`zeal`) wiring CLI flags (`clap`) to `zeal-daemon`, `zeal-tui`, `zeal-gui` (running GPUI directly on the main OS thread), `zeal-browser`, `zeal-update`, and `zeal-core` (`--no-daemon`).
+- `zeal-cli` — Thin binary entrypoint (`zeal`) wiring CLI flags (`clap`) to `zeal-daemon`, `zeal-tui`, `zeal-gui` (running GPUI directly on the main OS thread), `zeal-browser`, `zeal-update`, and `zeal-core` (`--no-daemon`). It also depends on `zeal-agents`, `zeal-llm`, `zeal-sandbox`, and `zeal-protocol` to set up backends, API keys, and sandbox commands. Behavior still belongs in those crates.
 
 ## 3. Rust Coding Standards
 

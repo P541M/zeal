@@ -325,6 +325,7 @@ pub struct PermissionBroker {
     config: LiveConfig,
     state_dir: PathBuf,
     home_dir: Option<PathBuf>,
+    pub(crate) hooks_dir: std::sync::RwLock<Option<PathBuf>>,
     session_grants: Mutex<HashSet<(String, String, ToolActionKind)>>,
 }
 
@@ -346,6 +347,7 @@ impl PermissionBroker {
             config,
             state_dir,
             home_dir: dirs::home_dir(),
+            hooks_dir: Default::default(),
             session_grants: Mutex::new(HashSet::new()),
         }
     }
@@ -576,7 +578,7 @@ impl PermissionBroker {
             );
         }
 
-        // External backends keep their existing rules, except mcp_denylist applies too.
+        // Apply the MCP denylist before session grants and Yolo allowlisting.
         if is_mcp_tool(&req.tool_name)
             && let Some(pattern) = match_mcp_denylist(&config, &req.tool_name, overlay)
         {

@@ -1,3 +1,4 @@
+pub(crate) mod background;
 mod bridge_dispatch;
 mod browser;
 mod review_dispatch;
@@ -37,7 +38,7 @@ use crate::sandbox::{
     remove_old_sandbox_temp_dirs, sandbox_temp_root,
 };
 use crate::side_chat::promoted_blocks;
-use crate::storage::{RootUse, WorktreeUse, WorktreeUses};
+use crate::storage::{RootUse, WorktreeUse, WorktreeUses, clean_up};
 use crate::store::{
     CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord,
     WorktreeRecord, now_unix_secs,
@@ -81,6 +82,10 @@ use zeal_workspace::{
     WorkspaceFileDiffStatus, WorktreeManager, apply_selected_hunks, compute_worktree_diff,
     diff_stat, find_git, workspace_git_info,
 };
+
+/// How long deleting a session waits for its work to stop, and how often it looks.
+const DELETE_WAIT: Duration = Duration::from_secs(10);
+const DELETE_POLL: Duration = Duration::from_millis(20);
 
 /// Default capacity of the live event broadcast channel.
 const BROADCAST_CAPACITY: usize = 1024;
@@ -275,6 +280,7 @@ struct EngineShared {
     /// Running turns of external agents by the agent id of their bridge token.
     browser_turns: BrowserTurns,
     live_questions: LiveQuestions,
+    queue: Arc<TaskQueueScheduler>,
 }
 
 /// See `EngineShared::browser_turns`.
@@ -299,6 +305,7 @@ impl EngineShared {
 
     /// See [`questions::ask`]. The question is open until the result is dropped.
     async fn ask_permission(&self, question: Question) -> Option<LiveQuestion> {
+        self.queue.notify_approval(&question.summary);
         questions::ask(
             &self.store,
             &self.write_lock,
@@ -919,7 +926,10 @@ struct CheckpointRequest {
 /// Fixed facts about the running turn that permission decisions depend on.
 struct TurnScope {
     session_id: String,
+    /// Where the turn works, which can be a worktree.
     workspace_root: PathBuf,
+    /// Workspace of the session, which trust and the servers of the project belong to.
+    session_root: PathBuf,
     backend: BackendKind,
     backend_name: String,
     autonomy_mode: AutonomyMode,
@@ -928,6 +938,9 @@ struct TurnScope {
     /// Bundle hash evaluated at turn start, used to detect mid-turn config changes
     /// before relaunching a CLI in the `on_stop` gate (§4.7).
     initial_bundle_sha256: Option<String>,
+    /// The same for the configuration in the worktree of the turn, if it has one. A CLI
+    /// loads that one, and an agent can write to it.
+    initial_worktree_sha256: Option<String>,
     /// Sequence number of the user message that started the turn.
     turn_seq: u64,
     /// User and project globs that must not enter a checkpoint.
@@ -1036,12 +1049,13 @@ enum QueuedWork {
 struct WorkGuard {
     /// Keeps the workspace from being rewound.
     _workspace: Option<TurnGuard>,
-    /// Keeps the session from being handed to another backend.
-    _busy: Arc<()>,
     /// Keeps the worktree of the turn, if it has one of its own.
     _worktree: Option<WorktreeUse>,
     /// Keeps the workspace, which can be a worktree itself.
     _root: RootUse,
+    /// Keeps the session from being handed to another backend. Dropped last, so whoever
+    /// waits for the session finds everything above released.
+    _busy: Arc<()>,
 }
 
 struct SessionTurnState {
@@ -1271,6 +1285,7 @@ impl CoreEngine {
                 tx.clone(),
             )
             .with_live_config(config.clone())
+            .with_write_lock(Arc::clone(&write_lock))
             .with_worktree_uses(Arc::clone(&worktree_uses))
             .with_sandbox_network(Arc::clone(&sandbox_network))
             .with_broker(Arc::clone(&broker))
@@ -1433,6 +1448,11 @@ impl CoreEngine {
     /// the user's own.
     #[must_use]
     pub fn with_global_hooks(mut self, config_dir: PathBuf) -> Self {
+        *self
+            .broker
+            .hooks_dir
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(config_dir.clone());
         self.hooks_dir = Some(config_dir);
         self
     }
@@ -1977,33 +1997,7 @@ impl CoreEngine {
                 Ok(CommandOutcome::Sessions(summaries))
             }
 
-            ClientCommand::DeleteSession { session_id } => {
-                let maybe_cancel = {
-                    let turns = self.session_turns.lock().await;
-                    turns.get(&session_id).and_then(|s| s.active_cancel.clone())
-                };
-                if let Some(cancel) = maybe_cancel {
-                    cancel.cancel();
-                }
-                self.orchestrator.cancel_children(&session_id);
-                self.queue.cancel_by_session(&session_id).await;
-                let store = Arc::clone(&self.store);
-                let sid = session_id.clone();
-                let summaries = tokio::task::spawn_blocking(move || {
-                    store.delete_session(&sid)?;
-                    store.list_session_summaries()
-                })
-                .await
-                .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))??;
-                let _ = self.tx.send(EventEnvelope {
-                    session_id: String::new(),
-                    seq: 0,
-                    event: ServerEvent::SessionList {
-                        sessions: summaries.clone(),
-                    },
-                });
-                Ok(CommandOutcome::Sessions(summaries))
-            }
+            ClientCommand::DeleteSession { session_id } => self.delete_session(session_id).await,
 
             ClientCommand::SubscribeSession {
                 session_id,
@@ -2234,11 +2228,11 @@ impl CoreEngine {
                             });
                         }
                     };
-                    let session_short = short_ident(&session_id);
+                    let session_short = short_ident(&session_id, "item");
                     let id = match label.as_deref() {
                         Some(l) if !l.trim().is_empty() => format!(
                             "{}-{}",
-                            short_ident(l),
+                            short_ident(l, "item"),
                             &Uuid::new_v4().simple().to_string()[..6]
                         ),
                         _ => format!("wt-{}", &Uuid::new_v4().simple().to_string()[..8]),
@@ -2396,7 +2390,6 @@ impl CoreEngine {
                             reason: format!("worktree {worktree_id} was already merged or removed"),
                         });
                     }
-                    let target_root = Path::new(&session.workspace_root);
                     let wt_path = Path::new(&rec.path);
                     let git = match find_git(git_bin.as_deref(), wt_path) {
                         Ok(g) => g,
@@ -2406,6 +2399,18 @@ impl CoreEngine {
                             });
                         }
                     };
+                    // The paths of the diff start at the top of the repository, and the
+                    // workspace can be a folder below it.
+                    let root = PathBuf::from(&session.workspace_root);
+                    let manager = match WorktreeManager::new(git.clone(), root) {
+                        Ok(m) => m,
+                        Err(err) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: err.to_string(),
+                            });
+                        }
+                    };
+                    let target_root = manager.repo_root();
                     let diffs = match compute_worktree_diff(&git, wt_path, &rec.base_oid) {
                         Ok(d) => d,
                         Err(err) => {
@@ -2447,6 +2452,7 @@ impl CoreEngine {
 
             ClientCommand::RemoveWorktree { worktree_id, force } => {
                 let store = Arc::clone(&self.store);
+                let uses = Arc::clone(&self.worktree_uses);
                 let git_bin = self.config().checkpoints.git_binary.clone();
                 blocking(move || {
                     let rec = match store.get_worktree(&worktree_id) {
@@ -2457,8 +2463,21 @@ impl CoreEngine {
                             });
                         }
                     };
-                    let session = store.get_session(&rec.session_id)?;
-                    let root = PathBuf::from(&session.workspace_root);
+                    // Held until the store has recorded the removal.
+                    let _claim = match uses.claim(&rec.id, Path::new(&rec.path)) {
+                        Ok(claim) => claim,
+                        Err(reason) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: format!("the worktree cannot be removed: {reason}"),
+                            });
+                        }
+                    };
+                    if let Some(reason) = store.worktree_active_use_reason(&rec.id, &rec.path)? {
+                        return Ok(CommandOutcome::Rejected {
+                            reason: format!("the worktree cannot be removed: {reason}"),
+                        });
+                    }
+                    let root = PathBuf::from(store.worktree_workspace_root(&rec.id)?);
                     let git = match find_git(git_bin.as_deref(), &root) {
                         Ok(g) => g,
                         Err(err) => {
@@ -3555,7 +3574,108 @@ impl CoreEngine {
             browser: self.browser.clone(),
             browser_turns: Arc::clone(&self.browser_turns),
             live_questions: self.live_questions.clone(),
+            queue: Arc::clone(&self.queue),
         }
+    }
+
+    /// Stops the work of a session, deletes its conversation, and removes its worktrees
+    /// that hold no work of their own. The others keep their record.
+    async fn delete_session(&self, session_id: String) -> Result<CommandOutcome, CoreError> {
+        let store = Arc::clone(&self.store);
+        let sid = session_id.clone();
+        let session = blocking(move || store.get_session(&sid)).await?;
+
+        // Held to the end, so that no new turn can start.
+        let deadline = tokio::time::Instant::now() + DELETE_WAIT;
+        let _enqueue_guard = loop {
+            self.stop_session_work(&session_id).await;
+            let guard = self.enqueue_lock.lock().await;
+            if !self.session_works(&session_id).await {
+                break guard;
+            }
+            drop(guard);
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(CommandOutcome::Rejected {
+                    reason: "the session is still stopping; try again".to_string(),
+                });
+            }
+            tokio::time::sleep(DELETE_POLL).await;
+        };
+        self.session_turns.lock().await.remove(&session_id);
+
+        let store = Arc::clone(&self.store);
+        let uses = Arc::clone(&self.worktree_uses);
+        let git_binary = self.config().checkpoints.git_binary.clone();
+        let (summaries, removed) = {
+            blocking(move || {
+                let worktrees = store.list_worktrees(&session_id)?;
+                store.delete_session(&session_id)?;
+                let mut removed = Vec::new();
+                let cleaned = clean_up(
+                    &store,
+                    &uses,
+                    git_binary.as_deref(),
+                    &session.workspace_root,
+                    worktrees,
+                    |_| false,
+                    |worktree| removed.push(worktree.to_summary(0)),
+                );
+                match cleaned {
+                    Ok((_, kept)) => {
+                        for worktree in kept {
+                            warn!(
+                                worktree_id = %worktree.worktree_id,
+                                reason = %worktree.reason,
+                                "kept a worktree of a deleted session"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "kept the worktrees of a deleted session");
+                    }
+                }
+                Ok((store.list_session_summaries()?, removed))
+            })
+            .await?
+        };
+        let updates = removed
+            .into_iter()
+            .map(|worktree| ServerEvent::WorktreeStatusChanged { worktree })
+            .chain([ServerEvent::SessionList {
+                sessions: summaries.clone(),
+            }]);
+        for event in updates {
+            let _ = self.tx.send(EventEnvelope {
+                session_id: String::new(),
+                seq: 0,
+                event,
+            });
+        }
+        Ok(CommandOutcome::Sessions(summaries))
+    }
+
+    /// Cancels the running turn, subagents, and background task of a session.
+    async fn stop_session_work(&self, session_id: &str) {
+        let running = {
+            let turns = self.session_turns.lock().await;
+            turns.get(session_id).and_then(|s| s.active_cancel.clone())
+        };
+        if let Some(cancel) = running {
+            cancel.cancel();
+        }
+        self.orchestrator.cancel_children(session_id);
+        self.queue.cancel_by_session(session_id).await;
+    }
+
+    /// Whether a turn or background task of a session is queued, running, or stopping.
+    async fn session_works(&self, session_id: &str) -> bool {
+        let has_turn = self
+            .session_turns
+            .lock()
+            .await
+            .get(session_id)
+            .is_some_and(|state| Arc::strong_count(&state.busy) > 1);
+        has_turn || self.queue.runs_session(session_id).await
     }
 
     /// Returns the queue of the session, and the marker that a [`WorkGuard`] holds.
@@ -4026,6 +4146,15 @@ async fn run_single_turn(
     let workspace_root = queued
         .work_dir_override
         .unwrap_or_else(|| session_workspace_root.clone());
+    let initial_worktree_sha256 = if has_work_dir_override {
+        let store = Arc::clone(&shared.store);
+        let root = workspace_root.to_string_lossy().into_owned();
+        blocking(move || Ok(WorkspaceTrust::evaluate(&store, &root).bundle_sha256))
+            .await
+            .unwrap_or_default()
+    } else {
+        None
+    };
     let session_model = latest.model.clone();
     let protected_globs = workspace_globs(&shared.broker, &trust, latest_globs);
 
@@ -4051,12 +4180,14 @@ async fn run_single_turn(
     let scope = Arc::new(TurnScope {
         session_id: sid_task.to_string(),
         workspace_root: workspace_root.clone(),
+        session_root: session_workspace_root.clone(),
         backend: backend_kind,
         backend_name: backend_kind.as_str().to_string(),
         autonomy_mode: cap_autonomy_for_caller(latest.autonomy_mode, queued.allow_privileged),
         protected_globs,
         policy: trust.policy.clone(),
         initial_bundle_sha256: trust.bundle_sha256.clone(),
+        initial_worktree_sha256,
         hooks,
         post_edit_failures: Mutex::new(BTreeMap::new()),
         on_spawn,
@@ -4537,22 +4668,31 @@ async fn refresh_request_after_gate(
     };
     let store = Arc::clone(&shared.store);
     let session_id = scope.session_id.clone();
-    let workspace_root = scope.workspace_root.to_string_lossy().into_owned();
-    let (ext_id, current_trust) = blocking(move || {
+    let session_root = scope.session_root.to_string_lossy().into_owned();
+    let worktree = (scope.workspace_root != scope.session_root)
+        .then(|| scope.workspace_root.to_string_lossy().into_owned());
+    let (ext_id, current_trust, worktree_trust) = blocking(move || {
         let session = store.get_session(&session_id)?;
-        let trust = WorkspaceTrust::evaluate(&store, &workspace_root);
-        Ok((session.external_session_id, trust))
+        let trust = WorkspaceTrust::evaluate(&store, &session_root);
+        let worktree_trust = worktree.map(|root| WorkspaceTrust::evaluate(&store, &root));
+        Ok((session.external_session_id, trust, worktree_trust))
     })
     .await
     .map_err(|err| err.to_string())?;
     request.external_session_id = ext_id;
+    // The worktree itself is never trusted, so only a change of its files counts.
+    let worktree_changed = worktree_trust.is_some_and(|trust| {
+        trust.state == WorkspaceTrustState::Invalid
+            || trust.bundle_sha256 != scope.initial_worktree_sha256
+    });
     if current_trust.state.is_restricted()
         || current_trust.bundle_sha256 != scope.initial_bundle_sha256
+        || worktree_changed
     {
         request.project_config_trusted = false;
         request.external_tools = None;
         if let Some(extensions) = &shared.extensions {
-            extensions.withdraw_project(&scope.workspace_root).await;
+            extensions.withdraw_project(&scope.session_root).await;
         }
     }
     Ok(())
@@ -4577,6 +4717,11 @@ async fn run_backend(
         let mut edits: HashMap<String, (String, String)> = HashMap::new();
         while let Some(ev) = ev_rx.recv().await {
             activity::record_event(&forward.store, &forward_sid, forward_backend, &ev).await;
+            let emit = async |ev| {
+                if let Some(event) = background::client_event(ev) {
+                    forward.emit(&forward_sid, event).await;
+                }
+            };
             match ev {
                 BackendEvent::ExternalSessionId(ext_id) => {
                     let s = Arc::clone(&forward.store);
@@ -4585,16 +4730,6 @@ async fn run_backend(
                         s.update_external_session_id(&sid_c, Some(&ext_id))
                     })
                     .await;
-                }
-                BackendEvent::ThinkingDelta(text) => {
-                    forward
-                        .emit(&forward_sid, ServerEvent::ThinkingDelta { text })
-                        .await;
-                }
-                BackendEvent::TokenDelta(text) => {
-                    forward
-                        .emit(&forward_sid, ServerEvent::TokenDelta { text })
-                        .await;
                 }
                 BackendEvent::ToolCallStarted {
                     call_id,
@@ -4619,38 +4754,12 @@ async fn run_backend(
                                 .await;
                         }
                     }
-                    // An external agent summarizes its input, typed text and all.
-                    let input_summary = if browser::bridge_tool(&tool_name).is_some() {
-                        String::new()
-                    } else {
-                        redact_secrets(&input_summary)
-                    };
-                    forward
-                        .emit(
-                            &forward_sid,
-                            ServerEvent::ToolCallStarted {
-                                call_id,
-                                tool_name,
-                                input_summary,
-                            },
-                        )
-                        .await;
-                }
-                BackendEvent::ToolCallOutput {
-                    call_id,
-                    chunk,
-                    is_error,
-                } => {
-                    forward
-                        .emit(
-                            &forward_sid,
-                            ServerEvent::ToolCallOutput {
-                                call_id,
-                                chunk: redact_secrets(&chunk),
-                                is_error,
-                            },
-                        )
-                        .await;
+                    emit(BackendEvent::ToolCallStarted {
+                        call_id,
+                        tool_name,
+                        input_summary,
+                    })
+                    .await;
                 }
                 BackendEvent::ToolCallCompleted {
                     call_id,
@@ -4658,16 +4767,12 @@ async fn run_backend(
                     summary,
                 } => {
                     let finished_edit = edits.remove(&call_id);
-                    forward
-                        .emit(
-                            &forward_sid,
-                            ServerEvent::ToolCallCompleted {
-                                call_id,
-                                is_error,
-                                summary: redact_secrets(&summary),
-                            },
-                        )
-                        .await;
+                    emit(BackendEvent::ToolCallCompleted {
+                        call_id,
+                        is_error,
+                        summary,
+                    })
+                    .await;
                     if let Some((tool_name, input_summary)) = finished_edit
                         && !is_error
                     {
@@ -4688,22 +4793,7 @@ async fn run_backend(
                     if let Ok(mut usage) = forward_scope.usage.lock() {
                         usage.add(input_tokens, cached_tokens, output_tokens, cost_micros);
                     }
-                    let has_values = [input_tokens, cached_tokens, output_tokens, cost_micros]
-                        .iter()
-                        .any(Option::is_some);
-                    if has_values {
-                        forward
-                            .emit(
-                                &forward_sid,
-                                ServerEvent::UsageUpdated {
-                                    input_tokens,
-                                    cached_tokens,
-                                    output_tokens,
-                                    cost_micros,
-                                },
-                            )
-                            .await;
-                    }
+                    emit(ev).await;
                 }
                 BackendEvent::RateLimitHit {
                     reset_at_unix,
@@ -4713,48 +4803,9 @@ async fn run_backend(
                         .report_rate_limit(&forward_sid, forward_backend, reset_at_unix, &message)
                         .await;
                 }
-                BackendEvent::ContextCompacted {
-                    summary,
-                    through_seq,
-                    tokens_before,
-                    tokens_after,
-                    automatic,
-                } => {
-                    forward
-                        .emit(
-                            &forward_sid,
-                            ServerEvent::ContextCompacted {
-                                summary: redact_secrets(&summary),
-                                through_seq,
-                                tokens_before,
-                                tokens_after,
-                                automatic,
-                            },
-                        )
-                        .await;
-                }
-                BackendEvent::ContextCompactionFailed { reason } => {
-                    forward
-                        .emit(
-                            &forward_sid,
-                            ServerEvent::ContextCompactionFailed {
-                                reason: redact_secrets(&reason),
-                            },
-                        )
-                        .await;
-                }
-                BackendEvent::ContextTainted { source } => {
-                    forward
-                        .emit(
-                            &forward_sid,
-                            ServerEvent::ContextTainted {
-                                source: redact_secrets(&source),
-                            },
-                        )
-                        .await;
-                }
-                // Reported by the engine once the verification gate has passed.
-                BackendEvent::TurnCompleted => {}
+                // `TurnCompleted` is reported by the engine once the verification gate has
+                // passed.
+                other => emit(other).await,
             }
         }
     });
@@ -4773,7 +4824,7 @@ async fn run_backend(
     result
 }
 
-async fn persist_and_broadcast(
+pub(crate) async fn persist_and_broadcast(
     store: &Arc<EventStore>,
     write_lock: &Mutex<()>,
     tx: &broadcast::Sender<EventEnvelope>,
@@ -4887,14 +4938,6 @@ async fn evaluate_and_await_permission(
     query: BackendPermissionQuery,
     cancel: CancellationToken,
 ) -> BackendPermissionReply {
-    let EngineShared {
-        store,
-        write_lock,
-        tx,
-        broker,
-        pending_permissions,
-        ..
-    } = shared.clone();
     let session_id = scope.session_id.clone();
     let backend_name = scope.backend_name.clone();
     let (action, target_paths, command) = scope.classify(&query.tool_name, &query.input);
@@ -4909,22 +4952,20 @@ async fn evaluate_and_await_permission(
     // An agent over ACP names a browser tool only by the form of its arguments, which other
     // tools can have too. So hooks and the person who is asked get the input as it is.
     let known = crate::permissions::is_browser_call(&backend_name, &query.tool_name);
-    let live_detail =
-        crate::permissions::live_detail(&backend_name, &query.tool_name, &query.input);
     let safe_input = safe_input.filter(|_: &serde_json::Value| known);
     let raw_args_json = storable.into_owned();
     let perm_req = ToolPermissionRequest {
-        session_id: session_id.clone(),
+        session_id,
         agent_id: None,
-        backend: backend_name.clone(),
+        backend: backend_name,
         tool_name: query.tool_name.clone(),
         action,
         target_paths,
         command,
-        raw_args_json: raw_args_json.clone(),
+        raw_args_json,
     };
 
-    let mut verdict = broker.evaluate_with_overlay(
+    let mut verdict = shared.broker.evaluate_with_overlay(
         scope.autonomy_mode,
         &scope.workspace_root,
         &perm_req,
@@ -4953,22 +4994,74 @@ async fn evaluate_and_await_permission(
         }
     }
 
+    resolve_permission(
+        &shared.store,
+        perm_req,
+        query,
+        verdict,
+        &cancel,
+        PermissionTarget::Turn {
+            shared: &shared,
+            scope: &scope,
+            shell_command,
+            cleanup_tasks,
+        },
+    )
+    .await
+}
+
+enum PermissionTarget<'a> {
+    Turn {
+        shared: &'a EngineShared,
+        scope: &'a TurnScope,
+        shell_command: Option<String>,
+        cleanup_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    },
+    Task(&'a TaskQueueScheduler),
+    Unattended,
+}
+
+async fn audit_decision(
+    store: &Arc<EventStore>,
+    req: &ToolPermissionRequest,
+    decision: PermissionDecision,
+    rule_matched: String,
+    who: &str,
+) {
+    record_audit(
+        store,
+        PermissionAuditRecord {
+            id: Uuid::new_v4().to_string(),
+            session_id: req.session_id.clone(),
+            agent_id: req.agent_id.clone(),
+            backend: req.backend.clone(),
+            tool_name: req.tool_name.clone(),
+            args_json: req.raw_args_json.clone(),
+            decision,
+            rule_matched,
+            decided_by: who.into(),
+            created_at: now_unix_secs(),
+        },
+    )
+    .await;
+}
+
+async fn resolve_permission(
+    store: &Arc<EventStore>,
+    req: ToolPermissionRequest,
+    query: BackendPermissionQuery,
+    verdict: BrokerVerdict,
+    cancel: &CancellationToken,
+    target: PermissionTarget<'_>,
+) -> BackendPermissionReply {
     match verdict {
         BrokerVerdict::Allow { rule_matched } => {
-            record_audit(
-                &store,
-                PermissionAuditRecord {
-                    id: Uuid::new_v4().to_string(),
-                    session_id,
-                    agent_id: None,
-                    backend: backend_name,
-                    tool_name: query.tool_name,
-                    args_json: raw_args_json,
-                    decision: PermissionDecision::AllowOnce,
-                    rule_matched,
-                    decided_by: "broker:auto".to_string(),
-                    created_at: now_unix_secs(),
-                },
+            audit_decision(
+                store,
+                &req,
+                PermissionDecision::AllowOnce,
+                rule_matched,
+                "broker:auto",
             )
             .await;
             BackendPermissionReply::Allow {
@@ -4979,20 +5072,12 @@ async fn evaluate_and_await_permission(
             reason,
             rule_matched,
         } => {
-            record_audit(
-                &store,
-                PermissionAuditRecord {
-                    id: Uuid::new_v4().to_string(),
-                    session_id,
-                    agent_id: None,
-                    backend: backend_name,
-                    tool_name: query.tool_name,
-                    args_json: raw_args_json,
-                    decision: PermissionDecision::Deny,
-                    rule_matched,
-                    decided_by: "broker:policy".to_string(),
-                    created_at: now_unix_secs(),
-                },
+            audit_decision(
+                store,
+                &req,
+                PermissionDecision::Deny,
+                rule_matched,
+                "broker:policy",
             )
             .await;
             BackendPermissionReply::Deny { message: reason }
@@ -5002,6 +5087,43 @@ async fn evaluate_and_await_permission(
             detail,
             rule_matched,
         } => {
+            let (pending_permissions, write_lock, tx, live_questions, cleanup_tasks) = match &target
+            {
+                PermissionTarget::Turn {
+                    shared,
+                    cleanup_tasks,
+                    ..
+                } => (
+                    &shared.pending_permissions,
+                    &shared.write_lock,
+                    &shared.tx,
+                    &shared.live_questions,
+                    cleanup_tasks.clone(),
+                ),
+                PermissionTarget::Task(queue) => (
+                    &queue.deps.pending_permissions,
+                    &queue.deps.write_lock,
+                    &queue.deps.tx,
+                    &queue.deps.live_questions,
+                    Default::default(),
+                ),
+                PermissionTarget::Unattended => {
+                    audit_decision(
+                        store,
+                        &req,
+                        PermissionDecision::Deny,
+                        rule_matched,
+                        "unattended",
+                    )
+                    .await;
+                    return BackendPermissionReply::Deny {
+                        message: format!("unattended agent requires approval: {summary}"),
+                    };
+                }
+            };
+            let session_id = &req.session_id;
+            let live_detail =
+                crate::permissions::live_detail(&req.backend, &req.tool_name, &query.input);
             let request_id = Uuid::new_v4().to_string();
             let (resp_tx, resp_rx) = oneshot::channel();
             {
@@ -5011,23 +5133,23 @@ async fn evaluate_and_await_permission(
                     PendingPermission {
                         session_id: session_id.clone(),
                         tool_name: query.tool_name.clone(),
-                        action,
+                        action: req.action,
                         responder: resp_tx,
                     },
                 );
             }
 
             let mut guard = PendingPermissionGuard {
-                pending_permissions: Arc::clone(&pending_permissions),
+                pending_permissions: Arc::clone(pending_permissions),
                 cleanup_tasks,
-                store: Arc::clone(&store),
-                write_lock: Arc::clone(&write_lock),
+                store: Arc::clone(store),
+                write_lock: Arc::clone(write_lock),
                 tx: tx.clone(),
                 request_id: request_id.clone(),
                 session_id: session_id.clone(),
-                backend_name: backend_name.clone(),
+                backend_name: req.backend.clone(),
                 tool_name: query.tool_name.clone(),
-                raw_args_json: raw_args_json.clone(),
+                raw_args_json: req.raw_args_json.clone(),
                 rule_matched: rule_matched.clone(),
                 completed: false,
             };
@@ -5037,17 +5159,29 @@ async fn evaluate_and_await_permission(
                 Some(live) => (live, Some(detail)),
                 None => (detail, None),
             };
-            let open = shared
-                .ask_permission(Question {
+            let open = questions::ask(
+                store,
+                write_lock,
+                tx,
+                live_questions,
+                Question {
                     session_id: session_id.clone(),
                     request_id: request_id.clone(),
                     tool_name: query.tool_name.clone(),
-                    summary,
+                    summary: summary.clone(),
                     detail,
                     stored_detail,
-                })
-                .await;
+                },
+            )
+            .await;
 
+            match &target {
+                PermissionTarget::Task(queue) => {
+                    queue.on_permission_requested(session_id, &summary).await;
+                }
+                PermissionTarget::Turn { shared, .. } => shared.queue.notify_approval(&summary),
+                PermissionTarget::Unattended => {}
+            }
             let (decision, deny_reason, decided_by) = tokio::select! {
                 () = cancel.cancelled() => {
                     let mut map = pending_permissions.lock().await;
@@ -5065,33 +5199,22 @@ async fn evaluate_and_await_permission(
 
             // Files may have changed while the prompt was open.
             if decision != PermissionDecision::Deny
-                && let Some(command) = &shell_command
+                && let PermissionTarget::Turn {
+                    shared,
+                    scope,
+                    shell_command: Some(command),
+                    ..
+                } = &target
             {
-                shared.checkpoint_before_shell(&scope, command).await;
+                shared.checkpoint_before_shell(scope, command).await;
             }
 
-            record_audit(
-                &store,
-                PermissionAuditRecord {
-                    id: Uuid::new_v4().to_string(),
-                    session_id: session_id.clone(),
-                    agent_id: None,
-                    backend: backend_name,
-                    tool_name: query.tool_name,
-                    args_json: raw_args_json,
-                    decision,
-                    rule_matched,
-                    decided_by: decided_by.to_string(),
-                    created_at: now_unix_secs(),
-                },
-            )
-            .await;
-
+            audit_decision(store, &req, decision, rule_matched, decided_by).await;
             let _ = persist_and_broadcast(
-                &store,
-                &write_lock,
-                &tx,
-                &session_id,
+                store,
+                write_lock,
+                tx,
+                session_id,
                 ServerEvent::PermissionResolved {
                     request_id,
                     decision,
@@ -5100,6 +5223,11 @@ async fn evaluate_and_await_permission(
             )
             .await;
 
+            if let PermissionTarget::Task(queue) = target
+                && !cancel.is_cancelled()
+            {
+                queue.on_permission_resolved(session_id).await;
+            }
             match decision {
                 PermissionDecision::AllowOnce | PermissionDecision::AllowSession => {
                     BackendPermissionReply::Allow {
@@ -5168,7 +5296,8 @@ fn acp_entry_to_config(name: &str, entry: &crate::config::AcpAgentEntry) -> AcpA
     }
 }
 
-fn short_ident(raw: &str) -> String {
+/// The first characters of `raw` that can be part of a branch name, or `fallback`.
+pub(crate) fn short_ident(raw: &str, fallback: &str) -> String {
     let cleaned: String = raw
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
@@ -5176,10 +5305,11 @@ fn short_ident(raw: &str) -> String {
         .collect();
     let trimmed = cleaned.trim_start_matches('-');
     if trimmed.is_empty() {
-        "item".to_string()
+        fallback
     } else {
-        trimmed.to_string()
+        trimmed
     }
+    .to_string()
 }
 
 fn to_protocol_file_diff(file: WorkspaceFileDiff) -> FileDiff {

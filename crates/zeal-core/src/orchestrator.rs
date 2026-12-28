@@ -5,22 +5,25 @@ use crate::CoreError;
 use crate::activity;
 use crate::bridge::{AgentCapability, CapabilityRegistry};
 use crate::config::{CheckpointConfig, LiveConfig, SandboxSettings, ZealConfig};
-use crate::engine::{BackendRegistry, resolve_acp_agent_config};
-use crate::permissions::{BrokerVerdict, PermissionBroker, ToolPermissionRequest, redact_secrets};
+use crate::engine::background::{Ledger, Permissions, Role, add_usage};
+use crate::engine::{
+    BackendRegistry, persist_and_broadcast, resolve_acp_agent_config, short_ident,
+};
+use crate::permissions::{PermissionBroker, redact_secrets};
 use crate::sandbox::{SandboxNetwork, build_child_sandbox_policy};
 use crate::storage::{RootUse, WorktreeUse, WorktreeUses};
 use crate::store::{AgentRecord, EventStore, WorktreeRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
+use crate::usage::TurnUsage;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
 use zeal_agents::{
-    AcpBackend, AgentBackend, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
-    BackendTurnRequest, BridgeEndpointConfig, PermissionCallback,
+    AcpBackend, AgentBackend, BackendEvent, BackendTurnRequest, BridgeEndpointConfig,
 };
 use zeal_protocol::{
     ActivityKind, AutonomyMode, BackendKind, EventEnvelope, ServerEvent, SubagentSummary,
@@ -87,6 +90,7 @@ pub struct Orchestrator {
     config: LiveConfig,
     worktree_uses: Arc<WorktreeUses>,
     sandbox_network: Arc<SandboxNetwork>,
+    write_lock: Arc<tokio::sync::Mutex<()>>,
     tx: broadcast::Sender<EventEnvelope>,
     active_children: Arc<Mutex<ActiveChildrenMap>>,
 }
@@ -122,6 +126,7 @@ impl Orchestrator {
             state_dir,
             config: config.into(),
             worktree_uses: Arc::default(),
+            write_lock: Arc::default(),
             tx,
             active_children: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -131,6 +136,13 @@ impl Orchestrator {
     #[must_use]
     pub fn with_live_config(mut self, config: LiveConfig) -> Self {
         self.config = config;
+        self
+    }
+
+    /// Shares the lock that keeps stored events and what clients get in the same order.
+    #[must_use]
+    pub(crate) fn with_write_lock(mut self, write_lock: Arc<tokio::sync::Mutex<()>>) -> Self {
+        self.write_lock = write_lock;
         self
     }
 
@@ -249,7 +261,15 @@ impl Orchestrator {
         .await
         .map_err(|err| CoreError::Internal(format!("trust eval failed: {err}")))?;
 
-        let backend = self.resolve_backend(req.backend, req.acp_agent.as_deref(), &trust)?;
+        // Stored with the agent, so that a follow-up reaches the same one also if the
+        // default changes.
+        let acp_agent = (req.backend == BackendKind::Acp).then(|| {
+            req.acp_agent
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| self.config.current().acp.default_agent.clone())
+        });
+        let backend = self.resolve_backend(req.backend, acp_agent.as_deref(), &trust)?;
 
         // Writers get an isolated worktree under `.zeal/worktrees/`; readers share the workspace.
         let mut worktree_use = None;
@@ -258,7 +278,7 @@ impl Orchestrator {
         } else {
             let root = parent_cap.workspace_root.clone();
             let git_bin = self.config.current().checkpoints.git_binary.clone();
-            let session_short = short_id(&req.parent_session_id);
+            let session_short = short_ident(&req.parent_session_id, "sub");
             let wt_id = format!("sub-{}", &Uuid::new_v4().simple().to_string()[..8]);
             worktree_use = self.worktree_uses.acquire(&wt_id);
             let info = tokio::task::spawn_blocking(move || {
@@ -300,6 +320,8 @@ impl Orchestrator {
             session_id: req.parent_session_id.clone(),
             parent_agent_id: req.parent_agent_id.clone(),
             backend: req.backend,
+            model: req.model,
+            acp_agent,
             external_session_id: None,
             worktree_id: worktree_id.clone(),
             worktree_path: worktree_id
@@ -332,8 +354,6 @@ impl Orchestrator {
             backend,
             work_dir,
             req.prompt,
-            req.model,
-            None,
             req.read_only,
             base_oid.is_some(),
             trust,
@@ -398,11 +418,10 @@ impl Orchestrator {
         })
         .await
         .map_err(|err| CoreError::Internal(format!("trust eval failed: {err}")))?;
-        let backend = self.resolve_backend(agent.backend, None, &trust)?;
+        let backend = self.resolve_backend(agent.backend, agent.acp_agent.as_deref(), &trust)?;
         let work_dir = worktree_path.unwrap_or_else(|| parent_cap.workspace_root.clone());
         let read_only = agent.autonomy_mode == AutonomyMode::Plan;
         let has_worktree = agent.worktree_id.is_some();
-        let ext_id = agent.external_session_id.clone();
 
         self.run_child_turn(
             agent,
@@ -410,8 +429,6 @@ impl Orchestrator {
             backend,
             work_dir,
             message.to_string(),
-            None,
-            ext_id,
             read_only,
             has_worktree,
             trust,
@@ -460,8 +477,6 @@ impl Orchestrator {
         backend: Arc<dyn AgentBackend>,
         work_dir: PathBuf,
         prompt: String,
-        model: Option<String>,
-        external_session_id: Option<String>,
         read_only: bool,
         compute_diff_stat: bool,
         trust: WorkspaceTrust,
@@ -542,8 +557,8 @@ impl Orchestrator {
             session_id: session_id.clone(),
             workspace_root: work_dir.clone(),
             prompt,
-            external_session_id,
-            model,
+            external_session_id: agent_record.external_session_id.clone(),
+            model: agent_record.model.clone(),
             effort: None,
             project_config_trusted: false,
             after_tool: None,
@@ -556,24 +571,38 @@ impl Orchestrator {
             bridge_endpoint,
         };
 
-        let on_permission = build_child_permission_callback(
-            self.broker.clone(),
-            effective_mode,
-            trust.policy.overlay.clone(),
-            session_id.clone(),
-            child_agent_id.clone(),
-            backend_kind,
-            work_dir.clone(),
-        );
+        let on_permission = Permissions {
+            store: self.store.clone(),
+            broker: self.broker.clone(),
+            mode: effective_mode,
+            policy: trust.policy.clone(),
+            session_id: session_id.clone(),
+            backend: backend_kind,
+            role: Role::Child(child_agent_id.clone()),
+            root: work_dir.clone(),
+            cancel: child_cancel.clone(),
+            on_spawn: on_spawn.clone(),
+        }
+        .callback();
 
         let (ev_tx, mut ev_rx) = mpsc::channel::<BackendEvent>(128);
         let store_ext = Arc::clone(&self.store);
         let aid_ext = child_agent_id.clone();
         let sid_act = session_id.clone();
+        let (completed_tx, completed_rx) = oneshot::channel();
+        let ledger = Ledger {
+            store: Arc::clone(&self.store),
+            session_id: session_id.clone(),
+            backend: backend_kind,
+            model: agent_record.model.clone(),
+            default_model: config.llm.default_model.clone(),
+        };
         let collect = tokio::spawn(async move {
             let mut text = String::new();
+            let mut usage = TurnUsage::default();
             while let Some(ev) = ev_rx.recv().await {
                 activity::record_event(&store_ext, &sid_act, backend_kind, &ev).await;
+                add_usage(&mut usage, &ev);
                 match ev {
                     BackendEvent::TokenDelta(delta) => text.push_str(&delta),
                     BackendEvent::ExternalSessionId(ext_id) if !ext_id.is_empty() => {
@@ -587,6 +616,7 @@ impl Orchestrator {
                     _ => {}
                 }
             }
+            ledger.record(usage, completed_rx).await;
             text
         });
 
@@ -607,6 +637,7 @@ impl Orchestrator {
                 exit_cb(pid);
             }
         }
+        let _ = completed_tx.send(run_res.is_ok());
         let summary_raw = collect.await.unwrap_or_default();
         let summary = redact_secrets(summary_raw.trim());
 
@@ -674,79 +705,78 @@ impl Orchestrator {
                 status: status.to_string(),
             },
         };
-        let store = Arc::clone(&self.store);
-        let sid = rec.session_id.clone();
-        if let Ok(Ok(env)) =
-            tokio::task::spawn_blocking(move || store.append_event(&sid, None, &event)).await
-        {
-            let _ = self.tx.send(env);
+        let sent = persist_and_broadcast(
+            &self.store,
+            &self.write_lock,
+            &self.tx,
+            &rec.session_id,
+            event,
+        )
+        .await;
+        if let Err(err) = sent {
+            warn!(agent_id = %rec.id, error = %err, "failed to persist a subagent update");
         }
     }
 }
 
-fn short_id(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .take(12)
-        .collect();
-    if cleaned.is_empty() {
-        "sub".to_string()
-    } else {
-        cleaned
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn build_child_permission_callback(
-    broker: Option<Arc<PermissionBroker>>,
-    autonomy_mode: AutonomyMode,
-    overlay: crate::permissions::PolicyOverlay,
-    session_id: String,
-    agent_id: String,
-    backend_kind: BackendKind,
-    work_dir: PathBuf,
-) -> PermissionCallback {
-    let backend_name = backend_kind.as_str().to_string();
-    Arc::new(move |query: BackendPermissionQuery| {
-        let broker = broker.clone();
-        let overlay = overlay.clone();
-        let session_id = session_id.clone();
-        let agent_id = agent_id.clone();
-        let backend_name = backend_name.clone();
-        let work_dir = work_dir.clone();
-        Box::pin(async move {
-            let Some(broker) = broker else {
-                // Fail closed when no broker is wired.
-                return BackendPermissionReply::Deny {
-                    message: "no permission broker configured for delegated child".to_string(),
-                };
-            };
-            let (action, target_paths, command) = if backend_kind == BackendKind::Native {
-                PermissionBroker::classify_native_tool(&query.tool_name, &query.input, &work_dir)
-            } else {
-                PermissionBroker::classify_tool(&query.tool_name, &query.input, &work_dir)
-            };
-            let req = ToolPermissionRequest {
-                session_id,
-                agent_id: Some(agent_id),
-                backend: backend_name,
-                tool_name: query.tool_name,
-                action,
-                target_paths,
-                command,
-                raw_args_json: query.input.to_string(),
-            };
-            match broker.evaluate_with_overlay(autonomy_mode, &work_dir, &req, &overlay) {
-                BrokerVerdict::Allow { .. } => BackendPermissionReply::Allow {
-                    updated_input: Some(query.input),
-                },
-                BrokerVerdict::Deny { reason, .. } => {
-                    BackendPermissionReply::Deny { message: reason }
-                }
-                BrokerVerdict::Ask { summary, .. } => BackendPermissionReply::Deny {
-                    message: format!("unattended child requires approval: {summary}"),
-                },
-            }
-        })
-    })
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn subagent_updates_are_sent_in_the_order_of_their_sequence_numbers() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = Arc::new(EventStore::open(&dir.path().join("zeal.db")).expect("store"));
+        let session_id = store.create_session("repo", None).expect("session").id;
+        let (tx, mut rx) = broadcast::channel(256);
+        let write_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let orchestrator = Arc::new(
+            Orchestrator::new(
+                Arc::clone(&store),
+                Arc::new(BackendRegistry::new()),
+                Arc::new(CapabilityRegistry::new()),
+                dir.path().to_path_buf(),
+                SandboxSettings::default(),
+                None,
+                tx.clone(),
+            )
+            .with_write_lock(Arc::clone(&write_lock)),
+        );
+        let agent = AgentRecord {
+            id: "ag-1".to_string(),
+            session_id: session_id.clone(),
+            parent_agent_id: None,
+            backend: BackendKind::Echo,
+            model: None,
+            acp_agent: None,
+            external_session_id: None,
+            worktree_id: None,
+            worktree_path: None,
+            branch_name: None,
+            autonomy_mode: AutonomyMode::Plan,
+            status: "running".to_string(),
+            rate_limited_until: None,
+            created_at: 1,
+        };
+
+        let mut writers = tokio::task::JoinSet::new();
+        for _ in 0..50 {
+            let (orchestrator, agent) = (Arc::clone(&orchestrator), agent.clone());
+            writers.spawn(async move { orchestrator.emit_subagent(&agent, "running").await });
+            let (store, lock, tx) = (Arc::clone(&store), Arc::clone(&write_lock), tx.clone());
+            let sid = session_id.clone();
+            writers.spawn(async move {
+                persist_and_broadcast(&store, &lock, &tx, &sid, ServerEvent::TurnCompleted)
+                    .await
+                    .expect("persist");
+            });
+        }
+        while let Some(done) = writers.join_next().await {
+            done.expect("writer");
+        }
+        let sent: Vec<u64> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|envelope| envelope.seq)
+            .collect();
+        assert_eq!(sent, (1..=100).collect::<Vec<u64>>());
+    }
 }

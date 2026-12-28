@@ -112,30 +112,6 @@ fn create_rejects_invalid_id_traversal() {
 }
 
 #[test]
-fn prune_orphans_cleans_manually_deleted_worktree() {
-    let dir = TempDir::new().expect("tempdir");
-    init_repo_with_commit(dir.path());
-    let git = find_git(None, dir.path()).expect("find git");
-    let mgr = WorktreeManager::new(git, dir.path().to_path_buf()).expect("WorktreeManager");
-
-    let info = mgr.create("sess2", "wt-orphan").expect("create");
-    assert!(info.path.exists());
-    std::fs::remove_dir_all(&info.path).expect("manually delete worktree dir");
-
-    let pruned = mgr.prune_orphans().expect("prune");
-    assert!(
-        pruned >= 1,
-        "expected at least 1 pruned orphan, got {pruned}"
-    );
-
-    let stdout = run_git(dir.path(), &["worktree", "list", "--porcelain"]);
-    assert!(
-        !stdout.contains("wt-orphan"),
-        "orphan still listed:\n{stdout}"
-    );
-}
-
-#[test]
 fn create_does_not_execute_repo_post_checkout_hook() {
     let dir = TempDir::new().expect("tempdir");
     init_repo_with_commit(dir.path());

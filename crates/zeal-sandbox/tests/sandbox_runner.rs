@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -117,31 +118,40 @@ fn build_env_scrubs_zeal_vars_and_isolates_temp_dir() {
         sbx_tmp.clone(),
     );
 
-    let base = vec![
-        ("PATH".to_string(), "/usr/bin".to_string()),
-        ("ZEAL_CONTROL_TOKEN".to_string(), "super-secret".to_string()),
-        (
-            "zeal_state_dir".to_string(),
-            "/home/u/.local/state/zeal".to_string(),
-        ),
-        ("TEMP".to_string(), "/orig/tmp".to_string()),
-        ("TMP".to_string(), "/orig/tmp".to_string()),
-        ("TMPDIR".to_string(), "/orig/tmp".to_string()),
-        ("KEEP_ME".to_string(), "yes".to_string()),
-    ];
+    // A value that is not Unicode, which every platform allows in its own way.
+    #[cfg(unix)]
+    let not_unicode = std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]);
+    #[cfg(windows)]
+    let not_unicode: OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
+
+    let mut base: Vec<(OsString, OsString)> = [
+        ("PATH", "/usr/bin"),
+        ("ZEAL_CONTROL_TOKEN", "super-secret"),
+        ("zeal_state_dir", "/home/u/.local/state/zeal"),
+        ("TEMP", "/orig/tmp"),
+        ("TMP", "/orig/tmp"),
+        ("TMPDIR", "/orig/tmp"),
+        ("KEEP_ME", "yes"),
+    ]
+    .map(|(name, value)| (name.into(), value.into()))
+    .into();
+    base.push(("BAD".into(), not_unicode.clone()));
 
     let env = SandboxRunner::build_env(&policy, base);
+    assert!(env.contains(&("BAD".into(), not_unicode)));
     let get = |name: &str| {
         env.iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+            .and_then(|(_, v)| v.to_str())
     };
 
     assert_eq!(get("KEEP_ME"), Some("yes"));
     assert_eq!(get("PATH"), Some("/usr/bin"));
     assert!(
-        env.iter()
-            .all(|(k, _)| !k.to_ascii_uppercase().starts_with("ZEAL_")),
+        env.iter().all(|(k, _)| !k
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("ZEAL_")),
         "ZEAL_* leaked in env: {env:?}"
     );
     let expected_tmp = sbx_tmp.to_string_lossy();

@@ -21,8 +21,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use zeal_protocol::BackendKind;
 
-/// Default timeout waiting for a user/broker permission reply before declining.
-pub const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);
+/// Wait for an answer or cancellation unless the caller sets a finite timeout.
+pub const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::MAX;
 
 /// Configuration for [`CodexBackend`].
 #[derive(Debug, Clone)]
@@ -401,7 +401,7 @@ where
                     }
                     return Err(AgentError::Cancelled);
                 }
-                timed = tokio::time::timeout(permission_timeout, reply_fut) => {
+                timed = crate::wait_for_permission(permission_timeout, reply_fut) => {
                     match timed {
                         Ok(reply) => reply,
                         Err(_) => {

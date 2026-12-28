@@ -1,12 +1,23 @@
 use rusqlite::Connection;
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::TempDir;
+use tokio::sync::{Notify, mpsc};
+use tokio_util::sync::CancellationToken;
+use zeal_agents::{
+    AgentBackend, AgentError, BackendEvent, BackendTurnRequest, ChildPidCallback,
+    PermissionCallback,
+};
+use zeal_core::store::{CrossReviewRecord, PermissionAuditRecord};
 use zeal_core::{
     BackendRegistry, CommandOutcome, CoreEngine, EventStore, WorkspaceTrust, ZealConfig,
 };
 use zeal_protocol::{
-    AutonomyMode, BackendKind, ClientCommand, ServerEvent, WorkspaceRef, WorkspaceTrustState,
-    WorktreeStatus,
+    AutonomyMode, BackendKind, ClientCommand, PermissionDecision, ServerEvent, WorkspaceRef,
+    WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
 };
 
 use super::git_support;
@@ -405,6 +416,228 @@ async fn core_engine_worktree_create_diff_selective_apply_and_remove() {
     assert!(!Path::new(&wt.path).exists());
 }
 
+async fn new_session(engine: &CoreEngine, workspace: &Path) -> String {
+    let command = ClientCommand::CreateSession {
+        workspace_root: workspace.to_string_lossy().into_owned(),
+        title: None,
+        backend: Some(BackendKind::Echo),
+        model: None,
+        autonomy_mode: Some(AutonomyMode::Supervised),
+        acp_agent: None,
+        reasoning_effort: None,
+    };
+    match engine.handle_command(command, true).await.expect("session") {
+        CommandOutcome::Accepted {
+            session_id: Some(id),
+        } => id,
+        other => panic!("expected a session, got {other:?}"),
+    }
+}
+
+async fn new_worktree(engine: &CoreEngine, session_id: &str) -> WorktreeSummary {
+    let command = ClientCommand::CreateWorktree {
+        session_id: session_id.to_string(),
+        label: None,
+    };
+    match engine.handle_command(command, true).await.expect("create") {
+        CommandOutcome::Direct(ServerEvent::WorktreeStatusChanged { worktree }) => worktree,
+        other => panic!("expected a worktree, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_worktree_of_a_subfolder_workspace_merges_into_the_same_files() {
+    let state = TempDir::new().expect("state");
+    let repo = TempDir::new().expect("repo");
+    let app = repo.path().join("app");
+    std::fs::create_dir(&app).expect("app");
+    std::fs::write(app.join("a.txt"), "old\n").expect("write");
+    init_repo(repo.path());
+
+    let engine = make_engine(&state);
+    let session_id = new_session(&engine, &app).await;
+    let worktree = new_worktree(&engine, &session_id).await;
+    let inside = Path::new(&worktree.path).join("app");
+    std::fs::write(inside.join("a.txt"), "new\n").expect("edit");
+    std::fs::write(inside.join("new.txt"), "added\n").expect("add");
+
+    let diff = engine
+        .handle_command(
+            ClientCommand::GetWorktreeDiff {
+                worktree_id: worktree.id.clone(),
+            },
+            true,
+        )
+        .await
+        .expect("diff");
+    let CommandOutcome::Direct(ServerEvent::DiffUpdated { files, .. }) = diff else {
+        panic!("expected a diff, got {diff:?}");
+    };
+    let hunks = files.iter().flat_map(|file| &file.hunks);
+    let merged = engine
+        .handle_command(
+            ClientCommand::ApplyWorktreeHunks {
+                worktree_id: worktree.id,
+                selected_hunk_ids: hunks.map(|hunk| hunk.id.clone()).collect(),
+            },
+            true,
+        )
+        .await
+        .expect("merge");
+    assert!(
+        matches!(
+            merged,
+            CommandOutcome::Direct(ServerEvent::WorktreeMerged {
+                applied_hunks: 2,
+                ..
+            })
+        ),
+        "{merged:?}"
+    );
+    let read = |name: &str| std::fs::read_to_string(app.join(name)).expect("read");
+    assert_eq!(
+        (read("a.txt"), read("new.txt")),
+        ("new\n".into(), "added\n".into())
+    );
+    assert!(!app.join("app").exists());
+}
+
+/// Runs until it is cancelled, and then takes a moment to stop.
+struct SlowToStop {
+    started: Arc<Notify>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl AgentBackend for SlowToStop {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Echo
+    }
+
+    fn run_turn<'a>(
+        &'a self,
+        _req: BackendTurnRequest,
+        _event_tx: mpsc::Sender<BackendEvent>,
+        _on_permission: PermissionCallback,
+        _on_spawn: Option<ChildPidCallback>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.started.notify_one();
+            cancel.cancelled().await;
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            self.stopped.store(true, Ordering::SeqCst);
+            Err(AgentError::Cancelled)
+        })
+    }
+}
+
+#[tokio::test]
+async fn deleting_a_chat_waits_for_its_turn_and_keeps_unmerged_worktrees() {
+    let state = TempDir::new().expect("state");
+    let repo = TempDir::new().expect("repo");
+    init_repo(repo.path());
+    let store = Arc::new(EventStore::open(&state.path().join("zeal.db")).expect("db"));
+    let started = Arc::new(Notify::new());
+    let stopped = Arc::new(AtomicBool::new(false));
+    let mut backends = BackendRegistry::new();
+    backends.register(Arc::new(SlowToStop {
+        started: Arc::clone(&started),
+        stopped: Arc::clone(&stopped),
+    }));
+    let engine = CoreEngine::with_shared_store(
+        Arc::clone(&store),
+        ZealConfig::default(),
+        state.path().to_path_buf(),
+        backends,
+        BackendKind::Echo,
+    );
+    let session_id = new_session(&engine, repo.path()).await;
+    let clean = new_worktree(&engine, &session_id).await;
+    let dirty = new_worktree(&engine, &session_id).await;
+    std::fs::write(Path::new(&dirty.path).join("work.txt"), "unmerged").expect("write");
+    store
+        .record_permission_audit(&PermissionAuditRecord {
+            id: "audit-1".to_string(),
+            session_id: session_id.clone(),
+            agent_id: None,
+            backend: "echo".to_string(),
+            tool_name: "Bash".to_string(),
+            args_json: "{}".to_string(),
+            decision: PermissionDecision::AllowOnce,
+            rule_matched: "rule".to_string(),
+            decided_by: "user".to_string(),
+            created_at: 1,
+        })
+        .expect("audit");
+    store
+        .insert_cross_review(&CrossReviewRecord {
+            id: "rev-1".to_string(),
+            session_id: session_id.clone(),
+            worktree_id: dirty.id.clone(),
+            author_agent_id: None,
+            author_backend: BackendKind::Echo,
+            reviewer_backend: BackendKind::Echo,
+            diff_ref: String::new(),
+            findings: Vec::new(),
+            status: "completed".to_string(),
+            created_at: 1,
+        })
+        .expect("review");
+    let run = async |command| engine.handle_command(command, true).await.expect("command");
+    let remove = || ClientCommand::RemoveWorktree {
+        worktree_id: dirty.id.clone(),
+        force: true,
+    };
+
+    // The turn works in the second worktree, which therefore cannot be removed.
+    run(ClientCommand::AddressReviewFindings {
+        session_id: session_id.clone(),
+        review_id: "rev-1".to_string(),
+    })
+    .await;
+    started.notified().await;
+    let refused = run(remove()).await;
+    assert!(
+        matches!(&refused, CommandOutcome::Rejected { reason } if reason.contains("is using it")),
+        "{refused:?}"
+    );
+    assert!(Path::new(&dirty.path).exists());
+
+    let deleted = run(ClientCommand::DeleteSession {
+        session_id: session_id.clone(),
+    })
+    .await;
+    assert!(stopped.load(Ordering::SeqCst), "the turn was still running");
+    assert!(
+        matches!(&deleted, CommandOutcome::Sessions(sessions) if sessions.is_empty()),
+        "{deleted:?}"
+    );
+    assert!(!Path::new(&clean.path).exists());
+    assert!(Path::new(&dirty.path).join("work.txt").exists());
+    let audit = store.list_permission_audit(&session_id).expect("audit");
+    assert_eq!(audit.len(), 1);
+    let usage = store.usage_totals(None, 0).expect("usage");
+    assert_eq!(usage.iter().map(|row| row.turns).sum::<u64>(), 1);
+
+    // The app still knows the worktree with work, and can remove it.
+    let cleaned = run(ClientCommand::CleanupOrphanWorktrees {
+        workspace_root: repo.path().to_string_lossy().into_owned(),
+    })
+    .await;
+    assert!(
+        matches!(
+            &cleaned,
+            CommandOutcome::Direct(ServerEvent::OrphanWorktreesCleaned { removed: 0, kept })
+                if kept.len() == 1 && kept[0].worktree_id == dirty.id
+        ),
+        "{cleaned:?}"
+    );
+    run(remove()).await;
+    assert!(!Path::new(&dirty.path).exists());
+}
+
 #[tokio::test]
 async fn unprivileged_caller_rejected_on_apply_worktree_hunks_and_remove_worktree() {
     let state = TempDir::new().expect("state");
@@ -465,7 +698,7 @@ fn sqlite_migrates_v1_database_to_v3_adding_worktrees_and_acp_agent() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("version");
-    assert_eq!(ver, 10);
+    assert_eq!(ver, 11);
 
     let wt_table: i64 = conn
         .query_row(
