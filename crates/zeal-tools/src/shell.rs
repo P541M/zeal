@@ -226,7 +226,7 @@ pub async fn run_shell_sandboxed(
         let _ = exit_tx.send(code);
     });
 
-    let mut output = String::new();
+    let mut output = ShellCapture::default();
     let mut timed_out = false;
     let mut cancelled = false;
     let mut reader_open = true;
@@ -254,7 +254,7 @@ pub async fn run_shell_sandboxed(
                         if let Some(ref cb) = on_output {
                             cb(chunk.clone());
                         }
-                        append_bounded(&mut output, &chunk, MAX_SHELL_OUTPUT_BYTES);
+                        output.push(&chunk);
                     }
                     None => {
                         reader_open = false;
@@ -294,14 +294,14 @@ pub async fn run_shell_sandboxed(
             if let Some(ref cb) = on_output {
                 cb(chunk.clone());
             }
-            append_bounded(&mut output, &chunk, MAX_SHELL_OUTPUT_BYTES);
+            output.push(&chunk);
         }
         let _ = reader_handle.join();
     }
 
     Ok(ShellOutput {
         exit_code,
-        output,
+        output: output.finish(),
         timed_out,
     })
 }
@@ -339,11 +339,14 @@ fn build_shell_command(
         } else {
             std::env::temp_dir()
         };
+        // A space forces Windows argv quoting even when the temp directory contains &.
         let script_path = script_dir.join(format!(
-            "zeal-shell-{}-{nanos}-{id}.cmd",
+            "zeal shell-{}-{nanos}-{id}.txt",
             std::process::id()
         ));
-        let script_body = format!("@echo off\r\n{command}\r\n");
+        // Redirect command lines into cmd so batch programs return and % uses prompt syntax.
+        let lines = command.lines().collect::<Vec<_>>().join("\r\n");
+        let script_body = format!("{lines}\r\nexit %errorlevel%\r\n");
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -358,11 +361,13 @@ fn build_shell_command(
         drop(file);
 
         let guard = TempScriptGuard(script_path.clone());
-        let switches = ["/D", "/Q", "/C"];
-        let mut args: Vec<String> = switches.map(str::to_string).into();
-        // In a container, `cmd.exe` is denied access to a script that it is given by its
-        // path alone, but runs one that it calls.
-        args.push("call".to_string());
+        let mut args = vec!["/D", "/Q", "/C", "chcp", "65001"];
+        // Some Windows AppContainers deny access to NUL before chcp can run.
+        if !policy.app_container {
+            args.push(">nul");
+        }
+        args.extend(["&&", "cmd.exe", "/D", "/Q", "/K", "echo", "off", "<"]);
+        let mut args: Vec<String> = args.into_iter().map(str::to_owned).collect();
         args.push(script_path.to_string_lossy().into_owned());
         // The process is attached to its job only after it started. A container has to be
         // there from the start, so what starts is its launcher.
@@ -374,8 +379,7 @@ fn build_shell_command(
             c
         } else {
             let mut c = CommandBuilder::new("cmd.exe");
-            c.args(switches);
-            c.arg(&script_path);
+            c.args(args);
             c
         };
         (c, guard)
@@ -405,18 +409,58 @@ fn build_shell_command(
     Ok((cmd, guard))
 }
 
-fn append_bounded(buf: &mut String, chunk: &str, max_bytes: usize) {
-    if buf.len() >= max_bytes {
-        return;
-    }
-    let remaining = max_bytes - buf.len();
-    if chunk.len() <= remaining {
-        buf.push_str(chunk);
-    } else {
-        let mut end = remaining;
-        while end > 0 && !chunk.is_char_boundary(end) {
-            end -= 1;
+#[derive(Default)]
+struct ShellCapture {
+    text: String,
+    omitted: u64,
+    head_len: usize,
+}
+
+impl ShellCapture {
+    fn push(&mut self, chunk: &str) {
+        self.text.push_str(chunk);
+        if self.omitted == 0 {
+            if self.text.len() <= MAX_SHELL_OUTPUT_BYTES {
+                return;
+            }
+            self.head_len = MAX_SHELL_OUTPUT_BYTES / 2;
+            while !self.text.is_char_boundary(self.head_len) {
+                self.head_len -= 1;
+            }
         }
-        buf.push_str(&chunk[..end]);
+        // Reserve space for the marker including a 20-digit byte count.
+        let mut end = self.text.len() - MAX_SHELL_OUTPUT_BYTES / 2 + 48;
+        if end <= self.head_len {
+            return;
+        }
+        while !self.text.is_char_boundary(end) {
+            end += 1;
+        }
+        self.text.drain(self.head_len..end);
+        self.omitted += (end - self.head_len) as u64;
     }
+
+    fn finish(mut self) -> String {
+        if self.omitted > 0 {
+            self.text.insert_str(
+                self.head_len,
+                &format!("\n[{} bytes omitted]\n", self.omitted),
+            );
+        }
+        self.text
+    }
+}
+
+#[test]
+fn long_output_keeps_both_ends_and_counts_missing_bytes() {
+    let mut output = ShellCapture::default();
+    for chunk in ["START", &"界".repeat(150_000), "error: THE_END"] {
+        output.push(chunk);
+    }
+    let output = output.finish();
+    assert!(output.starts_with("START"));
+    assert!(output.ends_with("error: THE_END"));
+    assert!(output.len() <= MAX_SHELL_OUTPUT_BYTES);
+    let omitted = 450_000 - output.matches('界').count() * 3;
+    assert!(output.contains(&format!("[{omitted} bytes omitted]")));
 }

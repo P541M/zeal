@@ -453,3 +453,36 @@ async fn run_shell_respects_sandbox_policy_temp_dir_and_quotas() {
         "expected fail-closed error for invalid policy"
     );
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_shell_runs_command_lines() {
+    let dir = TempDir::new().unwrap();
+    for file in ["npm.cmd", "first.bat", "first.cmd"] {
+        std::fs::write(dir.path().join(file), "@echo version\r\n").unwrap();
+    }
+    for (command, code, expected) in [
+        (".\\npm.cmd --version\necho SECOND", 0, "SECOND"),
+        (".\\first.cmd\nexit 7", 7, "version"),
+        (".\\first.bat\r\ncmd /d /c exit 9", 9, "version"),
+        ("echo café 你好", 0, "café 你好"),
+        ("echo 100%done%", 0, "100%done%"),
+        ("for %i in (a b) do @echo item-%i", 0, "item-b"),
+    ] {
+        let out = run_shell(
+            dir.path(),
+            &RunShellArgs {
+                command: command.into(),
+                cwd: None,
+                timeout_secs: Some(10),
+            },
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exit_code, Some(code), "{out:?}");
+        assert!(out.output.contains(expected), "{out:?}");
+    }
+}
