@@ -313,7 +313,7 @@ mod platform {
 #[cfg(unix)]
 mod platform {
     use super::*;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use tokio::net::{UnixListener, UnixStream};
 
@@ -327,12 +327,7 @@ mod platform {
             let path = PathBuf::from(endpoint);
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
-                // `/tmp` belongs to the system and stays as it is. Its sticky bit keeps other
-                // users from replacing the socket. Any other folder must become private.
-                let folder = std::fs::metadata(parent)?;
-                if folder.uid() != 0 || folder.mode() & 0o1000 == 0 {
-                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-                }
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
             }
 
             if path.exists() {
