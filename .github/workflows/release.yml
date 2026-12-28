@@ -211,4 +211,4 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          gh release create "$TAG" --draft --verify-tag --title "Zeal $VERSION" --notes "Draft. Check the files as described in docs/RELEASING.md before publishing." "zeal-$VERSION-x86_64-pc-windows-msvc.exe" "zeal-$VERSION-setup.exe" SHA256SUMS release.json release.json.sig
+          gh release create "$TAG" --draft --verify-tag --title "Zeal $VERSION" --notes "Draft. Scan both final executables with Microsoft Defender and record the results per docs/RELEASING.md before publishing." "zeal-$VERSION-x86_64-pc-windows-msvc.exe" "zeal-$VERSION-setup.exe" SHA256SUMS release.json release.json.sig

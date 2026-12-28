@@ -3,11 +3,13 @@
 #[path = "support/fake_mcp.rs"]
 mod fake_mcp;
 
+#[cfg(windows)]
 use serde_json::json;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
+#[cfg(windows)]
 use tokio_util::sync::CancellationToken;
 use zeal_mcp::{Limits, ManagerHooks, McpManager, McpServerConfig, Origin, Resolver, ServerSpec};
 use zeal_protocol::McpServerState;

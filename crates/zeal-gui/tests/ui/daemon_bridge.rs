@@ -16,12 +16,12 @@ use zeal_protocol::{
 const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn test_paths(dir: &TempDir) -> ZealPaths {
-    let id = Uuid::new_v4();
     let ipc_endpoint = if cfg!(windows) {
-        format!(r"\\.\pipe\zeal-gui-bridge-test-{id}")
+        format!(r"\\.\pipe\zeal-gui-bridge-test-{}", Uuid::new_v4())
     } else {
+        // Short, because macOS allows only 104 bytes for the path of a socket.
         dir.path()
-            .join(format!("daemon-{id}.sock"))
+            .join("daemon.sock")
             .to_string_lossy()
             .into_owned()
     };

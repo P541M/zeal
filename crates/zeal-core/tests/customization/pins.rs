@@ -175,7 +175,7 @@ fn protected_and_outside_files_are_refused() {
 
     let globs = vec!["*.secret".to_string()];
 
-    let mut refused = vec![
+    let refused = [
         ".env".to_string(),
         ".git/config".to_string(),
         ".zeal/config.toml".to_string(),
@@ -185,9 +185,9 @@ fn protected_and_outside_files_are_refused() {
         outside.to_string_lossy().into_owned(),
         "sub".to_string(),
         "binary.bin".to_string(),
+        #[cfg(windows)]
+        ".ENV".to_string(),
     ];
-    #[cfg(windows)]
-    refused.push(".ENV".to_string());
 
     for path in refused {
         assert!(

@@ -56,6 +56,12 @@ Download the files of the draft (only people with write access see it), best ont
 Windows user account or virtual machine without Zeal.
 
 1. Compare `Get-FileHash` of both programs with `SHA256SUMS`.
+   Before running either file, update Microsoft Defender security intelligence and
+   [scan both final downloads](https://support.microsoft.com/en-us/windows/experience/scan-an-item-with-windows-security)
+   with Microsoft Defender, including the standalone Zeal executable and the installer.
+   Record the hashes, scan date, intelligence version and results in the draft.
+   Keep the release unpublished if either scan is missing, fails or detects a threat.
+   Repeat after any rebuild or signing change.
 2. Check the signature:
    `cargo run -p zeal-update --example release_tool -- verify release.json release.json.sig <public key>`
 3. Run the installer. No administrator prompt may appear. Open Zeal from the Start menu:

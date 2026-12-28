@@ -481,10 +481,12 @@ mod resolve_tests {
     #[cfg(windows)]
     use super::resolve_cli_in;
     use super::resolve_outside_workspace_in;
+    #[cfg(windows)]
     use std::ffi::OsString;
     use std::fs;
     use std::io;
     use std::path::{Path, PathBuf};
+    #[cfg(windows)]
     use std::process::Command;
 
     struct Dirs {

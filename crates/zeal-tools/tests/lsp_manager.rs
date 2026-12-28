@@ -897,8 +897,11 @@ async fn a_cancelled_pause_ends() {
     let (mgr, _) = started("normal", &log_dir.path().join("l"), &root);
     assert_eq!(edit(&mgr, &root, &lib).await, LspStatus::Confirmed);
 
-    let cancelled = tokio::time::timeout(Duration::ZERO, mgr.pause(&root)).await;
-    assert!(cancelled.is_err());
+    tokio::select! {
+        biased;
+        _ = mgr.pause(&root) => panic!("the pause did not wait for the server"),
+        () = std::future::ready(()) => {}
+    }
     assert_eq!(edit(&mgr, &root, &lib).await, LspStatus::Confirmed);
 }
 

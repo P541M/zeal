@@ -162,7 +162,7 @@ async fn protected_and_outside_files_are_refused() {
     let ctx = LocalContext::new(ws.clone(), vec!["*.secret".to_string()], None);
     let cancel = CancellationToken::new();
 
-    let mut cases = vec![
+    let cases = [
         ".env".to_string(),
         ".git/config".to_string(),
         ".zeal/config.toml".to_string(),
@@ -170,13 +170,13 @@ async fn protected_and_outside_files_are_refused() {
         parent.path().join("x.txt").to_string_lossy().into_owned(),
         "escape/leak.txt".to_string(),
         "custom.secret".to_string(),
+        #[cfg(windows)]
+        ".ENV".to_string(),
+        #[cfg(windows)]
+        ".env.".to_string(),
+        #[cfg(windows)]
+        "a.txt::$DATA".to_string(),
     ];
-    #[cfg(windows)]
-    {
-        cases.push(".ENV".to_string());
-        cases.push(".env.".to_string());
-        cases.push("a.txt::$DATA".to_string());
-    }
 
     for path in cases {
         let res = attach_local(

@@ -96,7 +96,7 @@ impl ChildPidRegistry {
     /// Also `true` if the peer cannot be inspected or no longer exists: it can have passed
     /// its connection on to any other process.
     ///
-    /// On Linux, a process whose parent ended is only recognized while it stays in the
+    /// On Linux and macOS, a process whose parent ended is only recognized while it stays in the
     /// process group or session of a registered child.
     #[must_use]
     pub fn is_descendant(&self, peer_pid: u32) -> bool {
@@ -351,10 +351,60 @@ impl ProcessTable {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
 struct ProcessTable;
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+impl ProcessTable {
+    fn load() -> Option<Self> {
+        Some(Self)
+    }
+
+    fn get(&self, pid: u32) -> Option<ProcessInfo> {
+        let pid = libc::pid_t::try_from(pid).ok()?;
+        // SAFETY: the call takes no pointers.
+        let session = u32::try_from(unsafe { libc::getsid(pid) }).ok()?;
+        // SAFETY: the flavor fills this plain C struct.
+        let full = unsafe { process_record::<libc::proc_bsdinfo>(pid, libc::PROC_PIDTBSDINFO) };
+        if let Some(info) = full {
+            return Some(ProcessInfo {
+                parent: info.pbi_ppid,
+                groups: [info.pbi_pgid, session],
+                started: Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec),
+            });
+        }
+        // Processes of other users, such as `login` in a terminal, only show this much.
+        // SAFETY: as above.
+        let short = unsafe {
+            process_record::<libc::proc_bsdshortinfo>(pid, libc::PROC_PIDT_SHORTBSDINFO)
+        }?;
+        Some(ProcessInfo {
+            parent: short.pbsi_ppid,
+            groups: [short.pbsi_pgid, session],
+            started: None,
+        })
+    }
+}
+
+/// Reads one record about a process, or nothing if the system does not fill all of it.
+///
+/// # Safety
+///
+/// `T` must be the plain C struct that belongs to `flavor`.
+#[cfg(target_os = "macos")]
+unsafe fn process_record<T>(pid: libc::pid_t, flavor: libc::c_int) -> Option<T> {
+    let mut record = std::mem::MaybeUninit::<T>::zeroed();
+    let size = libc::c_int::try_from(std::mem::size_of::<T>()).ok()?;
+    // SAFETY: `record` is writable for `size` bytes.
+    let written = unsafe { libc::proc_pidinfo(pid, flavor, 0, record.as_mut_ptr().cast(), size) };
+    // SAFETY: a plain C struct, which the system has filled completely.
+    (written == size).then(|| unsafe { record.assume_init() })
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+struct ProcessTable;
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 impl ProcessTable {
     /// The process table is not read on this system yet, so every peer is unprivileged while
     /// a child runs (D18).
@@ -443,6 +493,55 @@ mod tests {
             descends_from(1000, &registered, chain),
             "more ancestors than are checked"
         );
+    }
+
+    /// Shell that waits for a process it started, and the ID of that process.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn shell_with_child(own_group: bool) -> (std::process::Child, u32) {
+        use std::io::BufRead;
+        use std::os::unix::process::CommandExt;
+
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "sleep 60 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped());
+        if own_group {
+            command.process_group(0);
+        }
+        let mut shell = command.spawn().expect("spawn");
+        let mut line = String::new();
+        std::io::BufReader::new(shell.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read");
+        (shell, line.trim().parse().expect("process ID"))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn only_processes_of_a_registered_shell_are_recognized() {
+        // The first process is known by its parent alone, the second by its group once its
+        // parent ended.
+        let (mut shell, child) = shell_with_child(false);
+        let (mut ended, orphan) = shell_with_child(true);
+        let reg = ChildPidRegistry::new();
+        reg.register_child(shell.id());
+        let child_recognized = reg.is_descendant(child);
+        let client_recognized = reg.is_descendant(std::process::id());
+        let other_recognized = reg.is_descendant(orphan);
+        reg.register_child(ended.id());
+        ended.kill().expect("kill");
+        ended.wait().expect("wait");
+        let orphan_recognized = reg.is_descendant(orphan);
+
+        let _ = shell.kill();
+        let _ = shell.wait();
+        let _ = std::process::Command::new("kill")
+            .args([child.to_string(), orphan.to_string()])
+            .status();
+        assert!(child_recognized);
+        assert!(!client_recognized, "a client while an agent runs");
+        assert!(!other_recognized);
+        assert!(orphan_recognized);
     }
 
     /// Process that stays until its stdin closes.

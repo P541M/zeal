@@ -163,7 +163,7 @@ Both network settings apply to every program that Zeal starts in the sandbox, wi
 
 - **Linux:** while the network is limited, programs cannot open Unix sockets, because a service behind one (D-Bus, Docker, `tmux`) could connect for them. Docker, `ssh-agent`, and databases that are reached through a socket file therefore do not work. This holds with `syscall_filter = false` too. On processors other than x86_64 and aarch64 a limited network is refused.
 - **macOS:** a program can still ask other programs and system services to connect for it. The common ways (`open`, Apple events, `launchctl`) are blocked, but not all of them.
-- These limits have not been tried on a real Linux or macOS system yet: the automated tests run on Windows and check only the rules that Zeal generates.
+- CI runs the platform test suites on Ubuntu with `bwrap` installed and on macOS.
 
 Linux without `bwrap` behaves like "Windows, default". `mode = "off"` together with a list, `app_container = true`, or `syscall_filter = true` is a configuration error.
 
@@ -362,7 +362,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Windows CI runs formatting and Clippy alongside the full workspace test suite.
+CI runs Clippy and workspace tests on Windows, Ubuntu and macOS.
+Windows also checks formatting.
 Four parallel jobs build and test the frontend, the slow engine suites, the rest
 of the backend and the remaining crates.
 Each runs up to four executables at once and checks doctests with Cargo.
@@ -373,6 +374,19 @@ the full checks.
 For a quick local check, use `cargo test -p <crate>` or select an integration
 suite with `cargo test -p zeal-core --test engine_turns`. See the
 [testing guidelines](AGENTS.md#6-testing--verification) for where to add cases.
+
+### Defender alerts during AppContainer tests
+
+The Windows suite copies its test executable to a temporary `launcher.exe` to
+exercise AppContainer permissions. Defender can quarantine it with a
+`Trojan:Win32/Bearfoos.A!ml` alert, causing OS error 225. Check Windows Security
+protection history and verify the path and time. Leave the file quarantined and
+keep protection enabled. Do not add an exclusion.
+
+Use the **Test platform (windows-latest)** CI job for the same commit, or run
+`cargo test -p zeal-sandbox --test appcontainer` from a clean checkout in a
+disposable Windows VM with updated Defender. If the detection recurs, stop and
+report the commit, detection and intelligence version in [#65](https://github.com/P541M/zeal/issues/65).
 
 ## License
 

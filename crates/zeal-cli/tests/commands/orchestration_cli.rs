@@ -16,15 +16,12 @@ fn configure_isolated_env(cmd: &mut Command, state: &Path, config: &Path, pipe: 
         .env("ZEAL_IPC_ENDPOINT", pipe);
 }
 
-fn unique_pipe(label: &str) -> String {
-    let id = uuid::Uuid::new_v4().simple();
-    #[cfg(windows)]
-    {
-        format!(r"\\.\pipe\zeal-test-{label}-{id}")
-    }
-    #[cfg(not(windows))]
-    {
-        format!("/tmp/zeal-test-{label}-{id}.sock")
+fn unique_pipe(state: &std::path::Path) -> String {
+    if cfg!(windows) {
+        format!(r"\\.\pipe\zeal-test-queue-{}", uuid::Uuid::new_v4())
+    } else {
+        // Short, because macOS allows only 104 bytes for the path of a socket.
+        state.join("daemon.sock").to_string_lossy().into_owned()
     }
 }
 
@@ -62,7 +59,7 @@ fn cli_queue_add_ls_and_cancel_roundtrip_against_daemon() {
     let state = TempDir::new().expect("state");
     let config = TempDir::new().expect("config");
     let repo = TempDir::new().expect("repo");
-    let pipe = unique_pipe("queue");
+    let pipe = unique_pipe(state.path());
 
     run_git(repo.path(), &["init", "-b", "main"]);
     run_git(repo.path(), &["config", "user.email", "test@zeal.local"]);
