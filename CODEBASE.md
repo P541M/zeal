@@ -105,6 +105,8 @@ For source changes, repository policy calls for `cargo fmt --all -- --check`, `c
 
 ## [PRODUCT-ROADMAP] Implementation status and remaining work
 
+See the [V1 launch checklist and V2 backlog](docs/LAUNCH_ROADMAP.md) for the delivery order, acceptance criteria and links to the milestone issues.
+
 The [roadmap in the architecture](docs/ARCHITECTURE_SPEC.md#12-phased-implementation-roadmap) and README mark phases complete. The phase plans are design history, and the production paths above establish which parts have wiring. Phase 0 supplies local IPC, replay and an in-process alternative. Phases 1A and 1B add the TUI, broker, headless execution, Claude and Codex adapters, native providers and tools. Phase 2 adds trust, checkpoints, hooks, code intelligence, context, memory, usage and extension discovery. Phase 3 adds ACP, worktrees, sandboxing, handoff, queue and review. Phase 4 adds GPUI and settings. Phase 5 adds browser control, network policy and release machinery. Each milestone depends on the TUI remaining usable.
 
 The most recent [5A](docs/superpowers/plans/2026-12-26-phase-5a-browser.md), [5B](docs/superpowers/plans/2026-12-26-phase-5b-network-policies.md), and [5C](docs/superpowers/plans/2026-12-26-phase-5c-release.md) plans cover browser interaction, platform controls, and distribution. Browser commands and events are present in `ClientCommand` and `ServerEvent`; the core browser manager handles them. The release plan separates verification in the update crate from installation in the CLI. README says no release is published yet. Publication and signing require a real release process and cannot be inferred from workflow files.
@@ -1908,6 +1910,7 @@ Paths are exact. Rust source rows list visible declarations and candidate consum
 | Path | Responsibility | Symbols / cases | Related files |
 |---|---|---|---|
 | `docs/ARCHITECTURE_SPEC.md` | Zeal — Architecture & Feature Specification | — | — |
+| `docs/LAUNCH_ROADMAP.md` | Zeal launch readiness and roadmap | — | — |
 | `docs/PERFORMANCE.md` | Performance | — | — |
 | `docs/RELEASING.md` | Releasing Zeal | — | — |
 | `docs/superpowers/plans/2026-12-23-phase-0-workspace-and-daemon-ipc.md` | Phase 0 — Workspace Skeleton & Daemon IPC Implementation Plan | — | — |
