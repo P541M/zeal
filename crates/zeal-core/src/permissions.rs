@@ -220,6 +220,17 @@ pub fn is_mcp_tool(name: &str) -> bool {
     name.starts_with("mcp__")
 }
 
+/// Whether an external agent names a tool that Zeal's bridge always offers. Compared by its
+/// full name, because the name of another server can also start with `zeal__`.
+fn is_builtin_bridge_tool(tool_name: &str) -> bool {
+    bridge_browser_tool(tool_name).is_some()
+        || tool_name.strip_prefix("mcp__zeal__").is_some_and(|name| {
+            crate::bridge::builtin_bridge_tools()
+                .iter()
+                .any(|tool| tool["name"].as_str() == Some(name))
+        })
+}
+
 fn is_project_mcp_tool(tool_name: &str) -> bool {
     tool_name.to_ascii_lowercase().starts_with("mcp__project-")
 }
@@ -758,6 +769,22 @@ impl PermissionBroker {
                     rule_matched: "auto_workspace:external".to_string(),
                 },
             },
+            // MCP tools of external agents, whatever their arguments look like. Zeal's own
+            // bridge checks its tools itself.
+            AutonomyMode::Yolo
+                if is_mcp_tool(&req.tool_name) && !is_builtin_bridge_tool(&req.tool_name) =>
+            {
+                match match_mcp_allowlist(&config, &req.tool_name) {
+                    Some(pattern) => BrokerVerdict::Allow {
+                        rule_matched: format!("mcp_allowlist:{pattern}"),
+                    },
+                    None => BrokerVerdict::Ask {
+                        summary: self.default_summary(req),
+                        detail: redact_secrets(&req.raw_args_json),
+                        rule_matched: "yolo:mcp".to_string(),
+                    },
+                }
+            }
             AutonomyMode::Yolo => BrokerVerdict::Allow {
                 rule_matched: "yolo:allow".to_string(),
             },

@@ -1481,7 +1481,7 @@ async fn a_summary_request_without_a_report_leaves_a_gap_in_the_usage() {
     };
     let (h, _) = TestHarness::with_native(
         vec![
-            reply_with_usage(&"a".repeat(9_000), 10, 0, 5, 1),
+            reply_with_usage(&"x".repeat(9_000), 10, 0, 5, 1),
             StepBehavior::Error("provider 500".to_string()),
             reply_with_usage("two", 10, 0, 5, 1),
         ],

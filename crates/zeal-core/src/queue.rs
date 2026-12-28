@@ -20,6 +20,7 @@ use crate::sandbox::{SandboxNetwork, build_queue_sandbox_policy, gate_sandbox_po
 use crate::storage::WorktreeUses;
 use crate::store::{EventStore, TaskRecord, WorktreeRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
+use crate::turn_text::RedactedEvents;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -830,7 +831,8 @@ impl TaskQueueScheduler {
                 cancel.clone(),
             );
 
-            let (ev_tx, mut ev_rx) = mpsc::channel::<BackendEvent>(128);
+            let (ev_tx, ev_rx) = mpsc::channel::<BackendEvent>(128);
+            let mut ev_rx = RedactedEvents::new(ev_rx);
             let rate_limited = Arc::new(AtomicBool::new(false));
             let rl_flag = Arc::clone(&rate_limited);
             let rl_tracker = Arc::clone(&self.deps.rate_limits);

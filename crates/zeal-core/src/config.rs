@@ -64,7 +64,7 @@ pub struct PermissionsConfig {
     /// that must never be auto-approved.
     pub extra_protected_globs: Vec<String>,
     /// MCP tool patterns auto-allowed in `AutoWorkspace` and `Yolo` modes (never applies
-    /// to `project-` servers).
+    /// to `project-` servers). For external agents it applies in `Yolo` mode only.
     pub mcp_allowlist: Vec<String>,
     /// MCP tool patterns always denied across all modes and mentions.
     pub mcp_denylist: Vec<String>,
