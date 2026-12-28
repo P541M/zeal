@@ -362,9 +362,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Windows CI runs formatting and Clippy in parallel with the full workspace test
-suite. Pull requests that only touch `README.md`, `AGENTS.md`, or Markdown under
-`docs/` take the docs-only fast path. Every push to `main` runs the full checks.
+Windows CI runs formatting and Clippy alongside the full workspace test suite.
+The test job builds once, runs up to four test executables at a time, and runs
+doctests through Cargo. Pull requests that only touch `README.md`, `AGENTS.md`,
+or Markdown under `docs/` take the docs-only fast path. Every push to `main` runs
+the full checks.
 
 For a quick local check, use `cargo test -p <crate>` or select an integration
 suite with `cargo test -p zeal-core --test engine_turns`. See the

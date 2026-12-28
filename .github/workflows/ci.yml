@@ -81,7 +81,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run tests
-        run: cargo test --workspace
+        shell: pwsh
+        run: ./.github/scripts/test-workspace.ps1
 
   summary:
     name: Build, Lint & Test (windows-latest)
