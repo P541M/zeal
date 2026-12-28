@@ -159,7 +159,7 @@ async fn acp_client_streams_recorded_turn_and_ignores_unknown_updates() {
     assert_eq!(events.last(), Some(&BackendEvent::TurnCompleted));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn acp_client_routes_request_permission_allow_and_deny_and_fails_closed_on_timeout_or_cancel()
 {
     // 1. Allow + Deny routing against recorded fixture.
@@ -213,6 +213,7 @@ async fn acp_client_routes_request_permission_allow_and_deny_and_fails_closed_on
         q_clone.lock().expect("lock").push(q.clone());
         Box::pin(async move {
             if q.tool_name == "Bash" {
+                tokio::time::sleep(Duration::from_secs(360)).await;
                 BackendPermissionReply::Allow {
                     updated_input: None,
                 }
@@ -230,7 +231,7 @@ async fn acp_client_routes_request_permission_allow_and_deny_and_fails_closed_on
         sample_req(PathBuf::from("C:\\repo"), None),
         ev_tx,
         on_perm,
-        Duration::from_secs(5),
+        zeal_agents::acp::DEFAULT_ACP_PERMISSION_TIMEOUT,
         CancellationToken::new(),
     )
     .await

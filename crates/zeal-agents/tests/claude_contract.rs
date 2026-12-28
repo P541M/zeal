@@ -99,7 +99,7 @@ async fn parses_recorded_streaming_turn_and_ignores_unknown_events() {
     assert_eq!(events.len(), 8);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn routes_can_use_tool_control_request_and_writes_allow_or_deny_response() {
     for allow in [true, false] {
         let (child_stdin_read, app_stdin_write) = tokio::io::duplex(8192);
@@ -142,6 +142,7 @@ async fn routes_can_use_tool_control_request_and_writes_allow_or_deny_response()
                 assert_eq!(q.request_id, "req-bash-1");
                 assert_eq!(q.tool_name, "Bash");
                 if allow {
+                    tokio::time::sleep(Duration::from_secs(360)).await;
                     BackendPermissionReply::Allow {
                         updated_input: Some(input),
                     }
@@ -162,7 +163,7 @@ async fn routes_can_use_tool_control_request_and_writes_allow_or_deny_response()
             "run tests".to_string(),
             tx,
             on_perm,
-            Duration::from_secs(5),
+            zeal_agents::claude::DEFAULT_PERMISSION_TIMEOUT,
             CancellationToken::new(),
         )
         .await

@@ -503,7 +503,8 @@ impl EventStore {
         self.with_conn(|conn| {
             let raw: Option<Option<String>> = conn
                 .query_row(
-                    "SELECT pinned_context_json FROM sessions WHERE id = ?1",
+                    "SELECT pinned_context_json FROM sessions
+                     WHERE id = ?1 AND deleted_at IS NULL",
                     params![session_id],
                     |row| row.get(0),
                 )
@@ -525,7 +526,8 @@ impl EventStore {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let raw: Option<Option<String>> = tx
                 .query_row(
-                    "SELECT pinned_context_json FROM sessions WHERE id = ?1",
+                    "SELECT pinned_context_json FROM sessions
+                     WHERE id = ?1 AND deleted_at IS NULL",
                     params![session_id],
                     |row| row.get(0),
                 )
@@ -592,7 +594,8 @@ impl EventStore {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let raw: Option<Option<String>> = tx
                 .query_row(
-                    "SELECT pinned_context_json FROM sessions WHERE id = ?1",
+                    "SELECT pinned_context_json FROM sessions
+                     WHERE id = ?1 AND deleted_at IS NULL",
                     params![session_id],
                     |row| row.get(0),
                 )

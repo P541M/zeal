@@ -20,7 +20,8 @@ use zeal_protocol::{
 /// Phase 3A reports version 2; Phase 2B-2 reports version 3;
 /// Phase 3B reports version 4; Phase 3C reports version 5;
 /// Phase 4A reports version 6; Phase 4C reports version 7.
-const SCHEMA_VERSION: i64 = 10;
+/// Version 11 keeps deleted sessions as empty rows and the model of subagents.
+const SCHEMA_VERSION: i64 = 11;
 
 /// Persisted metadata for a Zeal session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +76,10 @@ pub struct AgentRecord {
     pub session_id: String,
     pub parent_agent_id: Option<String>,
     pub backend: BackendKind,
+    /// The model that was chosen for this agent, if any.
+    pub model: Option<String>,
+    /// Name of the ACP agent, for [`BackendKind::Acp`].
+    pub acp_agent: Option<String>,
     pub external_session_id: Option<String>,
     pub worktree_id: Option<String>,
     pub worktree_path: Option<String>,
@@ -544,6 +549,9 @@ impl EventStore {
         ensure_column(&tx, "sessions", "handoff_seed_md", "TEXT")?;
         ensure_column(&tx, "sessions", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&tx, "sessions", "archived", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&tx, "sessions", "deleted_at", "INTEGER")?;
+        ensure_column(&tx, "agents", "model", "TEXT")?;
+        ensure_column(&tx, "agents", "acp_agent", "TEXT")?;
         ensure_column(&tx, "workspaces", "canonical_key", "TEXT")?;
         ensure_column(
             &tx,
@@ -617,33 +625,12 @@ impl EventStore {
         model: Option<&str>,
         autonomy_mode: AutonomyMode,
     ) -> Result<SessionRecord, CoreError> {
-        self.create_session_with_acp_agent(
-            workspace_root,
-            title,
-            active_backend,
-            model,
-            None,
-            autonomy_mode,
-        )
-    }
-
-    /// Creates a new session with explicit backend, model, optional ACP agent name,
-    /// and autonomy mode.
-    pub fn create_session_with_acp_agent(
-        &self,
-        workspace_root: &str,
-        title: Option<&str>,
-        active_backend: BackendKind,
-        model: Option<&str>,
-        acp_agent: Option<&str>,
-        autonomy_mode: AutonomyMode,
-    ) -> Result<SessionRecord, CoreError> {
         self.create_session_full(
             workspace_root,
             title,
             active_backend,
             model,
-            acp_agent,
+            None,
             None,
             autonomy_mode,
         )
@@ -762,7 +749,7 @@ impl EventStore {
                         )
                  FROM sessions s
                  JOIN workspaces w ON w.id = s.workspace_id
-                 WHERE s.id = ?1",
+                 WHERE s.id = ?1 AND s.deleted_at IS NULL",
                 params![session_id],
                 read_session_row,
             )
@@ -796,7 +783,7 @@ impl EventStore {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let updated = tx.execute(
-            "UPDATE sessions SET title = ?1 WHERE id = ?2",
+            "UPDATE sessions SET title = ?1 WHERE id = ?2 AND deleted_at IS NULL",
             params![trimmed, session_id],
         )?;
         if updated == 0 {
@@ -820,7 +807,7 @@ impl EventStore {
     pub fn pin_session(&self, session_id: &str, pinned: bool) -> Result<SessionRecord, CoreError> {
         let conn = self.lock_conn()?;
         let updated = conn.execute(
-            "UPDATE sessions SET pinned = ?1 WHERE id = ?2",
+            "UPDATE sessions SET pinned = ?1 WHERE id = ?2 AND deleted_at IS NULL",
             params![i64::from(pinned), session_id],
         )?;
         if updated == 0 {
@@ -846,7 +833,7 @@ impl EventStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let workspace_id = Self::ensure_workspace_in(&tx, trimmed)?;
         let updated = tx.execute(
-            "UPDATE sessions SET workspace_id = ?1 WHERE id = ?2",
+            "UPDATE sessions SET workspace_id = ?1 WHERE id = ?2 AND deleted_at IS NULL",
             params![workspace_id, session_id],
         )?;
         if updated == 0 {
@@ -866,12 +853,12 @@ impl EventStore {
         let conn = self.lock_conn()?;
         let updated = if archived {
             conn.execute(
-                "UPDATE sessions SET archived = 1, pinned = 0 WHERE id = ?1",
+                "UPDATE sessions SET archived = 1, pinned = 0 WHERE id = ?1 AND deleted_at IS NULL",
                 params![session_id],
             )?
         } else {
             conn.execute(
-                "UPDATE sessions SET archived = 0 WHERE id = ?1",
+                "UPDATE sessions SET archived = 0 WHERE id = ?1 AND deleted_at IS NULL",
                 params![session_id],
             )?
         };
@@ -882,14 +869,18 @@ impl EventStore {
         self.get_session(session_id)
     }
 
-    /// Permanently deletes a session and its dependent records inside a transaction.
+    /// Deletes a session with its conversation inside a transaction.
+    ///
+    /// The audit log, usage, and activity counters stay, and so do its worktrees until they
+    /// are removed. They refer to the session, so an empty row without title remains, which
+    /// no list shows and no command finds.
     pub fn delete_session(&self, session_id: &str) -> Result<(), CoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let exists: Option<String> = tx
             .query_row(
-                "SELECT id FROM sessions WHERE id = ?1",
+                "SELECT id FROM sessions WHERE id = ?1 AND deleted_at IS NULL",
                 params![session_id],
                 |row| row.get(0),
             )
@@ -907,10 +898,6 @@ impl EventStore {
             params![session_id],
         )?;
         tx.execute(
-            "DELETE FROM permission_audit WHERE session_id = ?1",
-            params![session_id],
-        )?;
-        tx.execute(
             "DELETE FROM checkpoints WHERE session_id = ?1",
             params![session_id],
         )?;
@@ -919,19 +906,7 @@ impl EventStore {
             params![session_id],
         )?;
         tx.execute(
-            "DELETE FROM worktrees WHERE session_id = ?1",
-            params![session_id],
-        )?;
-        tx.execute(
             "DELETE FROM handoffs WHERE session_id = ?1",
-            params![session_id],
-        )?;
-        tx.execute(
-            "DELETE FROM usage_ledger WHERE session_id = ?1",
-            params![session_id],
-        )?;
-        tx.execute(
-            "DELETE FROM activity_events WHERE session_id = ?1",
             params![session_id],
         )?;
         tx.execute(
@@ -946,7 +921,14 @@ impl EventStore {
             "UPDATE memories SET source_session_id = NULL WHERE source_session_id = ?1",
             params![session_id],
         )?;
-        tx.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        tx.execute(
+            "UPDATE sessions
+             SET deleted_at = ?2, title = '', external_session_id = NULL,
+                 pinned_context_json = NULL, handoff_seed_md = NULL,
+                 rewind_seed_pending = 0, pinned = 0
+             WHERE id = ?1",
+            params![session_id, now_unix_secs()],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -1040,6 +1022,7 @@ impl EventStore {
                     )
              FROM sessions s
              JOIN workspaces w ON w.id = s.workspace_id
+             WHERE s.deleted_at IS NULL
              ORDER BY s.created_at ASC, s.id ASC",
         )?;
 
@@ -1078,6 +1061,7 @@ impl EventStore {
                 "SELECT s.id, s.title, w.root_path, s.created_at
                  FROM sessions s
                  JOIN workspaces w ON w.id = s.workspace_id
+                 WHERE s.deleted_at IS NULL
                  ORDER BY s.created_at DESC, s.id DESC
                  LIMIT ?1",
             )?;
@@ -1155,7 +1139,7 @@ impl EventStore {
         {
             let conn = self.lock_conn()?;
             let updated = conn.execute(
-                "UPDATE sessions SET autonomy_mode = ?1 WHERE id = ?2",
+                "UPDATE sessions SET autonomy_mode = ?1 WHERE id = ?2 AND deleted_at IS NULL",
                 params![autonomy_mode_to_str(mode), session_id],
             )?;
             if updated == 0 {
@@ -1297,6 +1281,22 @@ impl EventStore {
             results.push(worktree_record_from_row(row?)?);
         }
         Ok(results)
+    }
+
+    /// Workspace of the session that made `worktree_id`, also if that session was deleted.
+    pub fn worktree_workspace_root(&self, worktree_id: &str) -> Result<String, CoreError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT ws.root_path
+             FROM worktrees w
+             JOIN sessions s ON s.id = w.session_id
+             JOIN workspaces ws ON ws.id = s.workspace_id
+             WHERE w.id = ?1",
+            params![worktree_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| CoreError::InvalidData(format!("worktree not found: {worktree_id}")))
     }
 
     /// Updates the persisted lifecycle status of a managed worktree.
@@ -1995,8 +1995,8 @@ impl EventStore {
             "INSERT INTO agents (
                 id, session_id, parent_agent_id, backend_type, external_session_id,
                 worktree_id, worktree_path, branch_name, autonomy_mode, status,
-                rate_limited_until, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                rate_limited_until, created_at, model, acp_agent
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 record.id,
                 record.session_id,
@@ -2010,6 +2010,8 @@ impl EventStore {
                 record.status,
                 record.rate_limited_until,
                 record.created_at,
+                record.model,
+                record.acp_agent,
             ],
         )?;
         Ok(())
@@ -2043,7 +2045,7 @@ impl EventStore {
             .query_row(
                 "SELECT id, session_id, parent_agent_id, backend_type, external_session_id,
                         worktree_id, worktree_path, branch_name, autonomy_mode, status,
-                        rate_limited_until, created_at
+                        rate_limited_until, created_at, model, acp_agent
                  FROM agents
                  WHERE id = ?1",
                 params![agent_id],
@@ -2059,7 +2061,7 @@ impl EventStore {
         let mut stmt = conn.prepare(
             "SELECT id, session_id, parent_agent_id, backend_type, external_session_id,
                     worktree_id, worktree_path, branch_name, autonomy_mode, status,
-                    rate_limited_until, created_at
+                    rate_limited_until, created_at, model, acp_agent
              FROM agents
              WHERE session_id = ?1
              ORDER BY created_at ASC",
@@ -2579,7 +2581,7 @@ fn insert_event(
     }
     let session_exists: Option<i64> = tx
         .query_row(
-            "SELECT 1 FROM sessions WHERE id = ?1",
+            "SELECT 1 FROM sessions WHERE id = ?1 AND deleted_at IS NULL",
             params![session_id],
             |row| row.get(0),
         )
@@ -2949,6 +2951,8 @@ type RawAgentRow = (
     String,
     Option<i64>,
     i64,
+    Option<String>,
+    Option<String>,
 );
 
 fn read_agent_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawAgentRow> {
@@ -2965,6 +2969,8 @@ fn read_agent_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawAgentRow> {
         row.get(9)?,
         row.get(10)?,
         row.get(11)?,
+        row.get(12)?,
+        row.get(13)?,
     ))
 }
 
@@ -2982,12 +2988,16 @@ fn agent_record_from_row(row: RawAgentRow) -> Result<AgentRecord, CoreError> {
         status,
         rate_limited_until,
         created_at,
+        model,
+        acp_agent,
     ) = row;
     Ok(AgentRecord {
         id,
         session_id,
         parent_agent_id,
         backend: backend_kind_from_str(&backend_str)?,
+        model,
+        acp_agent,
         external_session_id,
         worktree_id,
         worktree_path,
@@ -3488,5 +3498,17 @@ mod session_manage_tests {
             .expect("append event");
         store.delete_session(&rec.id).expect("delete session");
         assert!(store.list_sessions().expect("list").is_empty());
+        assert!(store.search_sessions("", 0).expect("search").is_empty());
+        let gone = |result: Result<(), CoreError>| {
+            assert!(matches!(result, Err(CoreError::SessionNotFound(_))));
+        };
+        gone(store.get_session(&rec.id).map(|_| ()));
+        gone(store.pin_session(&rec.id, true).map(|_| ()));
+        gone(store.delete_session(&rec.id));
+        gone(
+            store
+                .append_event(&rec.id, None, &ServerEvent::TurnCompleted)
+                .map(|_| ()),
+        );
     }
 }

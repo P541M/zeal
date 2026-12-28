@@ -22,8 +22,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use zeal_protocol::BackendKind;
 
-/// Default timeout for waiting on a permission decision before failing closed.
-pub const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);
+/// Wait for an answer or cancellation unless the caller sets a finite timeout.
+pub const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::MAX;
 
 /// Configuration for [`ClaudeCodeBackend`].
 #[derive(Debug, Clone)]
@@ -672,7 +672,7 @@ where
                         .await;
                         return Err(AgentError::Cancelled);
                     }
-                    timed = tokio::time::timeout(permission_timeout, reply_fut) => {
+                    timed = crate::wait_for_permission(permission_timeout, reply_fut) => {
                         match timed {
                             Ok(reply) => reply,
                             Err(_) => {

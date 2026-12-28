@@ -227,7 +227,8 @@ Each provider reports normalized token usage (input, cached input, output, reaso
    - In-process `ripgrep` (`ignore` + `grep-searcher`) respecting `.gitignore` and `.zealignore`.
    - Line-ranged file reading with byte/line caps to protect the context window.
 5. **Interactive PTY Shell:**
-   - Runs commands inside a real PTY (`portable-pty`) with live streaming output, timeout controls, background task promotion, and clean process-tree teardown.
+   - Runs commands inside a real PTY (`portable-pty`) with live streaming output, timeout controls, and clean process-tree teardown.
+   - *Postponed:* moving a long command to the background. For now, a command finishes, times out, or is cancelled.
 
 ### 5.4 Context, Memory & Extensibility
 - **Project & Skill Conventions:**
@@ -248,7 +249,7 @@ Each provider reports normalized token usage (input, cached input, output, reaso
 Inspired by Antigravity's side-chat workflow, **Side Chat** lets you ask quick questions, explore ideas, or clarify code/diffs **without polluting the main agent's context window or interrupting an active multi-agent run**:
 - **Context-Aware, Read-Only by Default:** Can optionally attach a snapshot of the main thread summary, currently highlighted code lines, a specific diff hunk, terminal error output, or the active Browser tab's DOM/console errors.
 - **Fast Model Routing:** Configurable to use a low-latency model (e.g., Haiku / Flash / Mini) independently of the heavy reasoning model driving the main thread.
-- **Promote or Discard:** Keep side chats ephemeral, save them as a linked Q&A thread attached to the session, or click **"Send to Main Thread"** / **"Turn into Task"** to hand an insight directly to the primary agent.
+- **Promote or Discard:** Keep side chats ephemeral, save them as a linked Q&A thread attached to the session, or click **"Send to Main Thread"** / **"Turn into Task"** to hand an insight directly to the primary agent. *"Turn into Task" is postponed;* `EnqueueTask` starts a background task by hand.
 - **First version (Phase 2B-3, TUI):** `/side <question>` sends one request without tools, with recent main conversation and local mentions as context. The answer arrives whole. `/side add` attaches it to the next main message once. Streaming, plugin mentions, and "Turn into Task" follow later.
 - **Available Everywhere:** Dedicated **Side Chat** tab in the GPUI Right Pane (and a quick toggleable split/modal in the TUI).
 
@@ -325,6 +326,7 @@ Every agent—native or external—conforms to the same internal Rust trait (`st
 - **Generic Custom ACP Registry:** Users can register any future ACP-compliant binary in `config.toml` (`command`, `args`, `env`, `capabilities`).
 - **Subscription & Provider Health Monitor:**
   - Periodically checks (and tracks on-demand) whether each CLI is installed, authenticated, active, or currently rate-limited—surfaced cleanly in the GPUI sidebar and TUI status bar so you know which subscriptions are ready to dispatch.
+  - **Status:** Only rate limits are tracked, as the backends report them. *Postponed:* the periodic check of whether each CLI is installed and signed in. Until then, a signed-out CLI is noticed when a turn fails.
 
 ### 7.2 Collaboration Topologies
 1. **Hierarchical Delegation (Parent → Child):**
@@ -386,7 +388,8 @@ All tool calls—whether from the Native Rust agent, an MCP server, or an extern
   - Opening a new or modified repository starts in **Untrusted Workspace** state (`Plan` / safe inspection only): repo-local executable configs (`<repo>/.zeal/config.toml` LSP binary overrides, project MCP servers over `stdio` or HTTP, custom ACP binaries, `.zeal/hooks.toml` commands, `.zeal/skills/**/SKILL.md`, and external CLI configs under `.claude/settings*.json`, `.claude/commands/**/*.md`, `.claude/skills/**/SKILL.md`, `.codex/config.toml`, `.codex/hooks.json`, `.codex/rules/**`, `.mcp.json`, `opencode.json(c)`, `bunfig.toml`, and the settings, hooks, policies, commands, skills, and plugins under `.agent/`, `.agents/`, `.gemini/`, and `.opencode/`) are **inert** until the user explicitly grants Workspace Trust, pinning the SHA-256 hash of those config files (any later modification re-prompts). ACP has no option that keeps an agent from loading these files, so ACP agents do not start in a restricted workspace, or if a `.env` file of the workspace or a directory above it sets variables that choose programs or servers (the review does not show `.env`).
   - **Monotonic Policy Merge:** Project-level `.zeal/config.toml` can *tighten* permissions (add denylists, add protected globs, lower default autonomy), never *loosen* global security policy (cannot silently elevate to `Auto-Workspace`/`YOLO` or inject auto-approved shell allowlists without explicit user confirmation).
 - **Authoritative for External Agents (D6):** Claude Code, Codex, and ACP agents are launched in their own "ask" permission modes, and every prompt is routed to the broker (Claude Code via `--permission-prompt-tool` → Internal MCP Bridge; Codex via `app-server` approval requests; ACP via `session/request_permission`). The broker applies the same mode table and lists, then either auto-answers or surfaces a unified approval card. Backends are never launched in their own bypass/YOLO modes by default.
-- **Audit Log (with Secret Redaction):** Every decision (auto or manual) is recorded with backend, tool, redacted arguments, and rule matched.
+- **Audit Log (with Secret Redaction):** Every decision (auto or manual) is recorded with backend, tool, redacted arguments, and rule matched. This includes queued tasks, subagents, and reviewers. `pre_tool` hooks run for them too. A subagent or reviewer that would need an answer is denied, because nobody watches it. A queued task waits for its answer without a time limit.
+- **Deleted Sessions:** Deleting a session first stops its turn, subagents, and task. It removes the conversation, checkpoints, reviews, and handoffs. The audit log, usage, and activity counters stay. Its worktrees are removed if they hold no work of their own; the others stay on disk and in the list that worktree cleanup shows. An empty row in `sessions` with `deleted_at` keeps these references valid.
 
 ### 8.2 Deterministic Lifecycle Hooks
 Configured in `.zeal/hooks.toml` (active only in **Trusted Workspaces** with hash-pinned approval) or `~/.config/zeal/hooks.toml`:
@@ -496,7 +499,7 @@ Settings are accessible via `Ctrl/Cmd+,` (GPUI full settings view or TUI setting
 | **1. Profile & Activity** | Personal developer activity dashboard: **GitHub-style 90-day daily token heatmap**, total token breakdown per agent backend & per model, and lifetime/90-day counters for **Skill calls**, **Subagent calls**, and **MCP calls** (detailed in §10.4 below). |
 | **2. General** | Startup behavior (auto-spawn daemon, restore last workspace, idle shutdown timeout), default shell, default new-session workspace behavior, diff style (split vs. unified), auto-update channel, diagnostics/log level. |
 | **3. Appearance & Themes** | **Mode:** Light / Dark / System. **Theme Presets:** Built-in Light & Dark palettes (Default, Catppuccin Mocha/Latte, Everforest Dark/Light, Gruvbox Material Dark/Light, One Dark Pro / One Light, Tokyo Night / Day, Nord, Rosé Pine / Dawn, Solarized) via a compact floating preset dropdown. **Window Surface:** Solid (default) vs. **Frosted Glass** (real Windows 11 DWM Acrylic / OS vibrancy blur via `WindowBackgroundAppearance::Blurred`) + interactive **Window Opacity** slider (`35%–100%`). Plus circular accent color swatches, UI & monospace font sizes, UI density (Compact / Comfortable), and reduced-motion toggle. |
-| **4. Notifications & Sounds** | Native OS notifications (`notify-rust`) per trigger: agent finished, permission requested, queued task finished/parked, cross-review completed, verification gate failed, rate-limit hit; optional subtle audio chimes; focus-aware suppression (mute when window is active); Do Not Disturb schedule. |
+| **4. Notifications & Sounds** | Native OS notifications (`notify-rust`) per trigger: agent finished, permission requested, queued task finished/parked, cross-review completed, verification gate failed, rate-limit hit; optional subtle audio chimes; focus-aware suppression (mute when window is active); Do Not Disturb schedule. *(Built: finished and failed background tasks, and permission requests of tasks and chats. The other triggers, sounds, focus-aware suppression, and the schedule are postponed.)* |
 | **5. Models & Providers** | API key management backed by **OS Keychain** (`keyring` crate—never written in plaintext to `config.toml`), default model per role (**Main Agent**, **Side Chat / Quick Ask**, **Compaction / Summarizer**, **Commit Messages**), reasoning effort defaults, prompt caching toggle, custom base URLs / proxy settings. |
 | **6. Agents & Subscriptions** | Enable/disable backends (Claude Code & Codex via Rust adapters with binary path + verified-version check; Gemini CLI, OpenCode & custom via ACP), rate-limit fallback order, default cross-review provider, task queue concurrency, register custom ACP binaries (`command`, `args`, `env`), live auth & health check button, subscription rate-limit status, default isolation mode (Shared vs. Worktree), default delegation preferences. |
 | **7. Skills Hub (Manager)** | Full visual manager for installed skills (detailed in §10.2 below). |
@@ -506,7 +509,7 @@ Settings are accessible via `Ctrl/Cmd+,` (GPUI full settings view or TUI setting
 | **11. Hooks & Verification Gates** | Visual editor for `pre_tool`, `post_edit`, `pre_merge`, and `on_stop` hooks—enable/disable switches, timeout settings, "Test Hook" button, and live stdout/stderr history from recent runs. |
 | **12. Context, Memory & LSP** | Auto-compaction trigger threshold (e.g., 80% context window), default auto-pinned files/rules, `AGENTS.md`/`CLAUDE.md` discovery toggle, **Memory Browser** (search, edit, delete persistent global & workspace facts), LSP language server paths & diagnostic wait timeout. |
 | **13. Browser & Preview** *(Phase 5)* | Detected Chromium/Chrome/Edge/Brave binary selector, default viewport preset (Desktop/Mobile), headless vs. interactive mode, allowed/blocked origin rules, auto-attach console errors toggle, clear ephemeral browser profile cache. |
-| **14. Usage, Quotas & Billing** | Cost & budget controls: soft spend alerts & daily/monthly caps, prompt-cache hit rate & dollars saved, per-workspace cost export (CSV/JSON), and external ACP CLI rate-limit activity log. |
+| **14. Usage, Quotas & Billing** | Cost & budget controls: soft spend alerts & daily/monthly caps, prompt-cache hit rate & dollars saved, per-workspace cost export (CSV/JSON), and external ACP CLI rate-limit activity log. *(Spend alerts and daily or monthly caps are postponed: no setting and no check exist.)* |
 | **15. Keybindings & Shortcuts** | Preset selector (Standard, Vim-first, Emacs-friendly), searchable shortcut table covering both GPUI and TUI (pane toggles, Side Chat, Command Palette, approvals, checkpoint rewind), custom binding overrides with conflict detection. *(Phase 5C: preset from `config.toml`, the shortcuts and movement keys of the active preset, and conflicts are shown; search and TUI bindings are not.)* |
 | **16. Data, Storage & Backup** | Disk usage breakdown (SQLite DB, shadow Git repos, active worktrees, browser cache), shadow checkpoint retention policy (max days / max GB), one-click orphan worktree cleanup, export/import settings & session transcripts (JSON/Markdown). |
 
@@ -599,11 +602,11 @@ Lives as the top **Profile** section inside Settings (100% locally computed from
 
 ### 11.2 SQLite Schema Overview (`zeal.db`)
 - `workspaces` (`id`, `root_path`, `shadow_repo_path`, `trusted`, `trusted_config_sha256`, `trusted_at`, `created_at`)
-- `sessions` (`id`, `workspace_id`, `title`, `autonomy_mode`, `active_backend`, `pinned_context_json`, `created_at`)
+- `sessions` (`id`, `workspace_id`, `title`, `autonomy_mode`, `active_backend`, `pinned_context_json`, `created_at`, `deleted_at` *(set for a deleted session, whose row is empty)*)
 - `events` (`session_id`, `seq`, `agent_id`, `event_type`, `payload_json`, `superseded_by_checkpoint_id`, `created_at`)
 - Side Chat has no table of its own: questions, answers, and promotions are rows in `events`, so rewind covers them.
 - `checkpoints` (`id`, `session_id`, `turn_seq`, `shadow_commit_oid`, `summary`, `created_at`)
-- `agents` (`id`, `session_id`, `parent_agent_id`, `backend_type`, `external_session_id`, `cli_version`, `worktree_path`, `branch_name`, `status`, `rate_limited_until`)
+- `agents` (`id`, `session_id`, `parent_agent_id`, `backend_type`, `model`, `acp_agent`, `external_session_id`, `cli_version`, `worktree_path`, `branch_name`, `status`, `rate_limited_until`)
 - `tasks` (`id`, `workspace_id`, `prompt`, `backend`, `isolation`, `autonomy_mode`, `verification_gate`, `status` [`queued` | `running` | `parked` | `done` | `failed` | `cancelled`], `session_id`, `created_at`, `finished_at`)
 - `handoffs` (`id`, `session_id`, `from_agent_id`, `to_agent_id`, `reason`, `summary_md`, `created_at`)
 - `cross_reviews` (`id`, `session_id`, `author_agent_id`, `reviewer_backend`, `diff_ref`, `findings_json`, `status`, `created_at`)

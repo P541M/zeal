@@ -50,7 +50,7 @@ pub(crate) struct RootUse {
 }
 
 /// Keeps a worktree from being used while it is removed.
-struct WorktreeRemoval<'a> {
+pub(crate) struct WorktreeRemoval<'a> {
     uses: &'a WorktreeUses,
     id: &'a str,
 }
@@ -93,7 +93,11 @@ impl WorktreeUses {
     }
 
     /// Claims worktree `id` in `path` for removal, or returns why it is in use.
-    fn claim<'a>(&'a self, id: &'a str, path: &Path) -> Result<WorktreeRemoval<'a>, &'static str> {
+    pub fn claim<'a>(
+        &'a self,
+        id: &'a str,
+        path: &Path,
+    ) -> Result<WorktreeRemoval<'a>, &'static str> {
         let path = canonicalize_with_ancestors(path);
         let mut uses = self.lock();
         if uses.worktrees.contains_key(id) {
@@ -193,10 +197,31 @@ pub(crate) fn clean_up_worktrees(
     git_binary: Option<&Path>,
     workspace_root: &str,
     session_works: impl Fn(&str) -> bool,
+    gone: impl FnMut(&WorktreeRecord),
+) -> Result<(u32, Vec<KeptWorktree>), CoreError> {
+    let worktrees = store.list_worktrees_for_workspace(workspace_root)?;
+    clean_up(
+        store,
+        uses,
+        git_binary,
+        workspace_root,
+        worktrees,
+        session_works,
+        gone,
+    )
+}
+
+/// Like [`clean_up_worktrees`], for only the given `worktrees` of `workspace_root`.
+pub(crate) fn clean_up(
+    store: &EventStore,
+    uses: &WorktreeUses,
+    git_binary: Option<&Path>,
+    workspace_root: &str,
+    worktrees: Vec<WorktreeRecord>,
+    session_works: impl Fn(&str) -> bool,
     mut gone: impl FnMut(&WorktreeRecord),
 ) -> Result<(u32, Vec<KeptWorktree>), CoreError> {
-    let worktrees: Vec<_> = store
-        .list_worktrees_for_workspace(workspace_root)?
+    let worktrees: Vec<_> = worktrees
         .into_iter()
         .filter(|worktree| worktree.status != WorktreeStatus::Discarded)
         .collect();

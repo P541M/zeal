@@ -1,5 +1,7 @@
 # Phase 3B — Baseline OS `SandboxRunner`, Mid-Session Handoff & Reactive Rate-Limit Fallback Implementation Plan
 
+> **Status:** Done. The work is on `main`. The checkboxes below were not updated during the work and are kept as they were. The restricted token helper was later removed, because no process ran with it.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Implement cross-platform baseline process-tree sandboxing (`zeal-sandbox`) wrapping native PTY shells and external CLIs (D20), deterministic zero-LLM mid-session backend handoff (`SwitchBackend`), and reactive rate-limit cooldown tracking with automatic fallback routing (D13, D14).

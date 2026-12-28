@@ -268,7 +268,7 @@ async fn resumes_existing_codex_thread_when_external_session_id_set() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn routes_command_and_file_approvals_and_writes_jsonrpc_decisions() {
     let fixture = read_fixture("codex_approval_turn.ndjson");
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -328,6 +328,7 @@ async fn routes_command_and_file_approvals_and_writes_jsonrpc_decisions() {
         q_clone.lock().expect("lock").push(q.clone());
         Box::pin(async move {
             if q.tool_name == "Bash" {
+                tokio::time::sleep(Duration::from_secs(360)).await;
                 BackendPermissionReply::Allow {
                     updated_input: None,
                 }
@@ -346,7 +347,7 @@ async fn routes_command_and_file_approvals_and_writes_jsonrpc_decisions() {
         sample_req(None),
         ev_tx,
         on_perm,
-        Duration::from_secs(5),
+        zeal_agents::codex::DEFAULT_PERMISSION_TIMEOUT,
         CancellationToken::new(),
     )
     .await

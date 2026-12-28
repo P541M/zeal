@@ -15,6 +15,7 @@ use zeal_agents::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
     BackendTurnRequest, ChildPidCallback, PermissionCallback,
 };
+use zeal_core::store::CrossReviewRecord;
 use zeal_core::{BackendRegistry, CommandOutcome, CoreEngine, EventStore, ZealConfig};
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, ClientCommand, EventEnvelope,
@@ -1373,6 +1374,89 @@ async fn on_stop_relaunch_restricts_cli_when_agent_creates_codex_config() {
         [true, false],
         "second attempt must launch restricted after .codex/config.toml appeared"
     );
+}
+
+#[tokio::test]
+async fn a_failed_gate_in_a_worktree_keeps_trust_unless_settings_changed() {
+    for (changed, expected) in [
+        (None, [true, true]),
+        (Some("worktree"), [true, false]),
+        (Some("workspace"), [true, false]),
+    ] {
+        let (dir, ws) = workspace();
+        run_git(&ws, &["init"]);
+        fs::write(ws.join("a.txt"), "user").expect("write");
+        run_git(&ws, &["add", "-A"]);
+        run_git(&ws, &["commit", "-m", "initial"]);
+        // The folder of the worktree is known only once the session exists.
+        let worktree_path = Arc::new(Mutex::new(PathBuf::new()));
+        let (path, root) = (Arc::clone(&worktree_path), ws.clone());
+        let work = move || {
+            let worktree = path.lock().expect("lock").clone();
+            fs::write(worktree.join("a.txt"), "agent").expect("agent write");
+            let settings = match changed {
+                Some("worktree") => worktree.join(".codex/config.toml"),
+                Some(_) => root.join(".zeal/config.toml"),
+                None => return,
+            };
+            fs::create_dir_all(settings.parent().expect("parent")).expect("mkdir");
+            fs::write(settings, "# changed\n").expect("settings");
+        };
+        let path = Arc::clone(&worktree_path);
+        let fix = move || {
+            let worktree = path.lock().expect("lock").clone();
+            fs::write(worktree.join("fixed.txt"), "ok").expect("agent write");
+        };
+        let shell = |effect: Effect| Step::Tool("Bash", json!({ "command": "work" }), effect);
+        let mut h = Harness::in_dir(
+            dir,
+            ws,
+            ZealConfig::default(),
+            BackendKind::Codex,
+            AutonomyMode::Yolo,
+            vec![vec![shell(Box::new(work))], vec![shell(Box::new(fix))]],
+        )
+        .await;
+        h.write(".zeal/config.toml", "[permissions]\n");
+        h.trust().await;
+        h.write_global_hooks(&needs_fixed_txt(""));
+        let created = h
+            .command(ClientCommand::CreateWorktree {
+                session_id: h.session_id.clone(),
+                label: None,
+            })
+            .await;
+        let CommandOutcome::Direct(ServerEvent::WorktreeStatusChanged { worktree }) = created
+        else {
+            panic!("expected a worktree, got {created:?}");
+        };
+        *worktree_path.lock().expect("lock") = PathBuf::from(&worktree.path);
+        EventStore::open(&h.dir.path().join("state/zeal.db"))
+            .expect("store")
+            .insert_cross_review(&CrossReviewRecord {
+                id: "rev-1".to_string(),
+                session_id: h.session_id.clone(),
+                worktree_id: worktree.id,
+                author_agent_id: None,
+                author_backend: BackendKind::Codex,
+                reviewer_backend: BackendKind::Codex,
+                diff_ref: String::new(),
+                findings: Vec::new(),
+                status: "completed".to_string(),
+                created_at: 1,
+            })
+            .expect("review");
+
+        h.command(ClientCommand::AddressReviewFindings {
+            session_id: h.session_id.clone(),
+            review_id: "rev-1".to_string(),
+        })
+        .await;
+        h.until(|e| matches!(e, ServerEvent::AgentStateChanged { state } if state == "idle"))
+            .await;
+        let flags = h.trusted_flags.lock().expect("lock").clone();
+        assert_eq!(flags, expected, "changed settings: {changed:?}");
+    }
 }
 
 #[tokio::test]

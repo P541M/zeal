@@ -329,41 +329,31 @@ pub fn clean_temp_path(path: &Path) -> String {
 /// Scrubs all `ZEAL_*` control environment variables (case-insensitively) and
 /// redirects `TEMP`/`TMP`/`TMPDIR` to `policy.temp_dir` when non-empty.
 #[must_use]
-pub fn build_env(policy: &SandboxPolicy, base_env: Vec<(String, String)>) -> Vec<(String, String)> {
-    let isolate_tmp = !policy.temp_dir.as_os_str().is_empty();
-    let mut env: Vec<(String, String)> = base_env
-        .into_iter()
-        .filter(|(k, _)| {
-            let upper = k.to_ascii_uppercase();
-            if upper.starts_with("ZEAL_") {
-                return false;
-            }
-            if isolate_tmp && matches!(upper.as_str(), "TEMP" | "TMP" | "TMPDIR") {
-                return false;
-            }
-            true
-        })
-        .collect();
-
-    if isolate_tmp {
-        let tmp = clean_temp_path(&policy.temp_dir);
-        env.push(("TEMP".to_string(), tmp.clone()));
-        env.push(("TMP".to_string(), tmp.clone()));
-        env.push(("TMPDIR".to_string(), tmp));
-    }
-
-    env
+pub fn build_env(
+    policy: &SandboxPolicy,
+    base_env: Vec<(OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    scrub_env(policy, base_env, !policy.temp_dir.as_os_str().is_empty())
 }
 
-/// Scrubs all `ZEAL_*` control environment variables (case-insensitively) from
-/// `OsString` pairs without losing non-UTF-8 values, and redirects
-/// `TEMP`/`TMP`/`TMPDIR` to `policy.temp_dir` when sandboxing is enabled.
+/// Like [`build_env`], but leaves `TEMP`/`TMP`/`TMPDIR` alone when sandboxing is off.
 #[must_use]
 pub fn build_env_os(
     policy: &SandboxPolicy,
     base_env: Vec<(OsString, OsString)>,
 ) -> Vec<(OsString, OsString)> {
-    let isolate_tmp = policy.mode != SandboxMode::Off && !policy.temp_dir.as_os_str().is_empty();
+    scrub_env(
+        policy,
+        base_env,
+        policy.mode != SandboxMode::Off && !policy.temp_dir.as_os_str().is_empty(),
+    )
+}
+
+fn scrub_env(
+    policy: &SandboxPolicy,
+    base_env: Vec<(OsString, OsString)>,
+    isolate_tmp: bool,
+) -> Vec<(OsString, OsString)> {
     let mut env: Vec<(OsString, OsString)> = base_env
         .into_iter()
         .filter(|(k, _)| {
@@ -371,10 +361,7 @@ pub fn build_env_os(
             if upper.starts_with("ZEAL_") {
                 return false;
             }
-            if isolate_tmp && matches!(upper.as_str(), "TEMP" | "TMP" | "TMPDIR") {
-                return false;
-            }
-            true
+            !(isolate_tmp && matches!(upper.as_str(), "TEMP" | "TMP" | "TMPDIR"))
         })
         .collect();
 

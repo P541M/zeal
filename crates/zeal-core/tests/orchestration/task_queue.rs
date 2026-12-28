@@ -144,13 +144,39 @@ impl AgentBackend for ParkFirstThenRunSecondBackend {
                 if matches!(reply, BackendPermissionReply::Deny { .. }) {
                     return Err(AgentError::Cancelled);
                 }
+                let reply = on_permission(BackendPermissionQuery {
+                    request_id: "perm-2".into(),
+                    tool_name: "read_file".into(),
+                    input: json!({"path":"a.txt"}),
+                })
+                .await;
+                assert!(matches!(reply, BackendPermissionReply::Deny { .. }));
                 let _ = event_tx
                     .send(BackendEvent::TokenDelta("task one resumed".to_string()))
                     .await;
             } else {
-                let _ = event_tx
-                    .send(BackendEvent::TokenDelta("task two done".to_string()))
-                    .await;
+                for event in [
+                    BackendEvent::ExternalSessionId("cli-two".to_string()),
+                    BackendEvent::ToolCallStarted {
+                        call_id: "call-1".to_string(),
+                        tool_name: "Bash".to_string(),
+                        input_summary: "cargo check".to_string(),
+                    },
+                    BackendEvent::ToolCallCompleted {
+                        call_id: "call-1".to_string(),
+                        is_error: false,
+                        summary: "ok".to_string(),
+                    },
+                    BackendEvent::UsageUpdated {
+                        input_tokens: Some(200_000),
+                        cached_tokens: None,
+                        output_tokens: Some(50),
+                        cost_micros: Some(7),
+                    },
+                    BackendEvent::TokenDelta("task two done".to_string()),
+                ] {
+                    let _ = event_tx.send(event).await;
+                }
                 second_done.notify_one();
             }
             let _ = event_tx.send(BackendEvent::TurnCompleted).await;
@@ -431,11 +457,27 @@ async fn parked_task_releases_slot_for_next_task_and_resumes_on_approval() {
         calls,
     }));
 
+    std::fs::write(
+        tmp.path().join("hooks.toml"),
+        r#"[[pre_tool]]
+name = "guard"
+command = ["zeal-missing-test-hook"]
+tools = ["read_file"]
+"#,
+    )
+    .unwrap();
     let notifier = Arc::new(RecordingNotifier::new());
     let store = Arc::new(EventStore::open(&tmp.path().join("zeal.db")).expect("db"));
     let engine = Arc::new(
-        CoreEngine::with_shared_store(store, cfg, tmp.path().join("state"), reg, BackendKind::Echo)
-            .with_notifier(notifier.clone()),
+        CoreEngine::with_shared_store(
+            store.clone(),
+            cfg,
+            tmp.path().join("state"),
+            reg,
+            BackendKind::Echo,
+        )
+        .with_global_hooks(tmp.path().to_owned())
+        .with_notifier(notifier.clone()),
     );
 
     let mut rx = engine.subscribe_broadcast();
@@ -460,12 +502,12 @@ async fn parked_task_releases_slot_for_next_task_and_resumes_on_approval() {
     first_started.notified().await;
 
     // Wait for task 1 to park and emit PermissionRequested.
-    let perm_req_id = tokio::time::timeout(Duration::from_secs(5), async {
+    let (perm_req_id, sid) = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Ok(env) = rx.recv().await
                 && let ServerEvent::PermissionRequested { request_id, .. } = env.event
             {
-                return request_id;
+                return (request_id, env.session_id);
             }
         }
     })
@@ -485,7 +527,7 @@ async fn parked_task_releases_slot_for_next_task_and_resumes_on_approval() {
                 workspace_root: repo.to_string_lossy().into_owned(),
                 prompt: "TASK_TWO no permission".to_string(),
                 backend: Some(BackendKind::Echo),
-                model: None,
+                model: Some("large".to_string()),
                 acp_agent: None,
                 isolation: TaskIsolation::Local,
                 autonomy_mode: AutonomyMode::Supervised,
@@ -499,11 +541,39 @@ async fn parked_task_releases_slot_for_next_task_and_resumes_on_approval() {
     tokio::time::timeout(Duration::from_secs(5), second_done.notified())
         .await
         .expect("task 2 must run while task 1 is parked");
-    wait_for_tasks(&engine, |ts| {
+    let tasks = wait_for_tasks(&engine, |ts| {
         ts.iter()
             .any(|t| t.prompt.contains("TASK_TWO") && t.status == TaskStatus::Done)
     })
     .await;
+
+    // The chat of the task shows its tool calls, can be continued, and is in the ledger.
+    let second = tasks
+        .iter()
+        .find(|t| t.prompt.contains("TASK_TWO"))
+        .and_then(|t| t.session_id.clone())
+        .expect("session of task 2");
+    let calls = store
+        .events_since(&second, 0)
+        .expect("events")
+        .into_iter()
+        .filter(|env| {
+            matches!(
+                &env.event,
+                ServerEvent::ToolCallStarted { call_id, .. }
+                | ServerEvent::ToolCallCompleted { call_id, .. } if call_id == "call-1"
+            )
+        })
+        .count();
+    assert_eq!(calls, 2);
+    let session = store.get_session(&second).expect("session");
+    assert_eq!(session.external_session_id.as_deref(), Some("cli-two"));
+    assert_eq!(session.model.as_deref(), Some("large"));
+    let usage = store.usage_totals(Some(&second), 0).expect("usage");
+    assert_eq!(usage.len(), 1, "{usage:?}");
+    assert_eq!(usage[0].model.as_deref(), Some("large"));
+    assert_eq!((usage[0].turns, usage[0].incomplete_turns), (1, 0));
+    assert_eq!(usage[0].input_tokens, Some(200_000));
 
     // Now approve task 1's permission -> resumes and finishes Done!
     engine
@@ -522,6 +592,15 @@ async fn parked_task_releases_slot_for_next_task_and_resumes_on_approval() {
     })
     .await;
 
+    let rows = store.list_permission_audit(&sid).unwrap();
+    assert!(rows.iter().any(|r| r.tool_name == "write_file"
+        && r.decision == zeal_protocol::PermissionDecision::AllowOnce
+        && r.decided_by != "broker:auto"));
+    assert!(
+        rows.iter()
+            .any(|r| r.decision == zeal_protocol::PermissionDecision::Deny
+                && r.rule_matched == "hook:guard")
+    );
     assert!(
         notifier
             .events
@@ -531,6 +610,66 @@ async fn parked_task_releases_slot_for_next_task_and_resumes_on_approval() {
             .any(|(t, _)| t.to_lowercase().contains("parked")
                 || t.to_lowercase().contains("approval")),
         "expected parked notification"
+    );
+
+    // An agent in a chat that waits for an answer notifies too.
+    let chat = store
+        .create_session_with_options(
+            &repo.to_string_lossy(),
+            None,
+            BackendKind::Echo,
+            None,
+            AutonomyMode::Supervised,
+        )
+        .expect("chat")
+        .id;
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: chat.clone(),
+                content: "TASK_ONE in a chat".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let env = rx.recv().await.expect("event");
+            match env.event {
+                ServerEvent::PermissionRequested { request_id, .. } if env.session_id == chat => {
+                    engine
+                        .handle_command(
+                            ClientCommand::DenyPermission {
+                                request_id,
+                                reason: None,
+                            },
+                            true,
+                        )
+                        .await
+                        .expect("deny");
+                }
+                ServerEvent::PermissionResolved { .. } if env.session_id == chat => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the chat asks");
+    let titles: Vec<String> = notifier
+        .events
+        .lock()
+        .expect("notifier")
+        .iter()
+        .map(|(title, _)| title.clone())
+        .collect();
+    assert_eq!(
+        titles
+            .iter()
+            .filter(|title| *title == "Zeal Approval Required")
+            .count(),
+        1,
+        "{titles:?}"
     );
     engine.shutdown().await;
 }

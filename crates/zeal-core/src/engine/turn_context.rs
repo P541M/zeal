@@ -55,7 +55,7 @@ impl EngineShared {
     ) -> Option<ExternalToolSet> {
         let extensions = self.extensions.as_ref()?;
         if trust.state != WorkspaceTrustState::Trusted {
-            extensions.withdraw_project(&scope.workspace_root).await;
+            extensions.withdraw_project(&scope.session_root).await;
         }
         if !scope.is_native()
             || scope.policy.overlay.clamp(scope.autonomy_mode) == AutonomyMode::Plan

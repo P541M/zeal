@@ -315,4 +315,4 @@ git commit -m "feat(tui,gui): add TUI Settings modal, ASCII 90-day heatmap, and 
 - [x] SQLite `activity_events` + `usage_ledger` power the local 90-day token contribution heatmap (including tokenless ACP turn fallback), streak counter, and Skill/Subagent/MCP invocation counters.
 - [x] GPUI Settings (`Ctrl/Cmd+,`) covers all sections including Profile & Activity, Solid/Frosted Appearance, OS Keychain API keys, Skills Hub (`SKILL.md` editor + New Skill wizard), Audit Log, Memory Browser, and Data & Storage cleanup.
 - [x] TUI `/settings` & `/profile` modal renders the ASCII 90-day heatmap (`░ ▒ ▓ █`), counters, and hot-reloads in lockstep with GPUI.
-- [ ] All workspace checks (`fmt`, `clippy -D warnings`, `test`) pass cleanly on Windows CI.
+- [x] All workspace checks (`fmt`, `clippy -D warnings`, `test`) pass cleanly on Windows CI.

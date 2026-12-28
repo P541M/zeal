@@ -1,5 +1,5 @@
-//! Windows baseline sandbox: Job Object kill-on-close + memory/process quotas
-//! and a verified Restricted Token helper (D20).
+//! Windows baseline sandbox: Job Object kill-on-close and memory/process quotas
+//! (D20).
 
 use crate::appcontainer::{OwnedProfile, launch_argv};
 use crate::policy::{SandboxCapabilities, SandboxPolicy};
@@ -8,13 +8,10 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::mem::size_of;
 use std::process::Stdio;
-use std::ptr::{null, null_mut};
+use std::ptr::null;
 use tokio::process::{Child, Command};
 use windows_sys::Win32::Foundation::{
     CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
-};
-use windows_sys::Win32::Security::{
-    CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, TOKEN_DUPLICATE, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -27,10 +24,9 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, GetProcessTimes, OpenProcess,
-    OpenProcessToken, OpenThread, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, ResumeThread, THREAD_SUSPEND_RESUME,
-    WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, GetProcessTimes, OpenProcess, OpenThread,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    ResumeThread, THREAD_SUSPEND_RESUME, WaitForSingleObject,
 };
 use zeal_protocol::SandboxMode;
 
@@ -91,51 +87,6 @@ pub fn capabilities_without_container() -> SandboxCapabilities {
         syscall_filter: false,
         app_container: false,
     }
-}
-
-/// Verifies creation of a least-privilege Windows Restricted Token using
-/// `OpenProcessToken` + `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)`.
-pub fn create_restricted_token() -> Result<(), SandboxError> {
-    let mut process_token: HANDLE = null_mut();
-    // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `process_token` is a valid out-pointer.
-    let open_ok = unsafe {
-        OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_DUPLICATE | TOKEN_QUERY,
-            &mut process_token,
-        )
-    };
-    if open_ok == 0 || process_token.is_null() {
-        return Err(SandboxError::SetupFailed(format!(
-            "OpenProcessToken failed: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    let _process_token_guard = OwnedHandle(process_token);
-
-    let mut restricted_token: HANDLE = null_mut();
-    // SAFETY: `process_token` is an open valid token handle; all optional arrays are null with zero lengths.
-    let restrict_ok = unsafe {
-        CreateRestrictedToken(
-            process_token,
-            DISABLE_MAX_PRIVILEGE,
-            0,
-            null(),
-            0,
-            null(),
-            0,
-            null(),
-            &mut restricted_token,
-        )
-    };
-    if restrict_ok == 0 || restricted_token.is_null() {
-        return Err(SandboxError::SetupFailed(format!(
-            "CreateRestrictedToken failed: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    let _restricted_guard = OwnedHandle(restricted_token);
-    Ok(())
 }
 
 /// Creates a Job Object configured with `policy` limits and assigns `pid` to it, with the
@@ -509,10 +460,5 @@ mod tests {
         let _ = shell.kill();
         let _ = shell.wait();
         assert!(ended, "the program outlived the job");
-    }
-
-    #[test]
-    fn restricted_token_creation_succeeds_on_windows() {
-        create_restricted_token().expect("CreateRestrictedToken should succeed");
     }
 }

@@ -9,6 +9,7 @@
 
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -367,7 +368,7 @@ impl TerminalManager {
             })
             .map_err(|err| format!("failed to open PTY: {err}"))?;
 
-        let cmd = build_interactive_shell_command(cwd, policy, std::env::vars().collect());
+        let cmd = build_interactive_shell_command(cwd, policy, std::env::vars_os().collect());
         let mut child = pair
             .slave
             .spawn_command(cmd)
@@ -698,7 +699,7 @@ impl Drop for TerminalManager {
 fn build_interactive_shell_command(
     cwd: &Path,
     policy: &SandboxPolicy,
-    vars: Vec<(String, String)>,
+    vars: Vec<(OsString, OsString)>,
 ) -> CommandBuilder {
     #[cfg(windows)]
     let mut cmd = {
@@ -961,9 +962,9 @@ mod tests {
     #[test]
     fn the_shell_gets_no_control_variables() {
         let vars = vec![
-            ("ZEAL_CONTROL_TOKEN".to_string(), "secret".to_string()),
-            ("KEPT".to_string(), "yes".to_string()),
-            ("TERM".to_string(), "dumb".to_string()),
+            ("ZEAL_CONTROL_TOKEN".into(), "secret".into()),
+            ("KEPT".into(), "yes".into()),
+            ("TERM".into(), "dumb".into()),
         ];
         let cmd = build_interactive_shell_command(Path::new("."), &SandboxPolicy::off(), vars);
         assert!(cmd.get_env("ZEAL_CONTROL_TOKEN").is_none());

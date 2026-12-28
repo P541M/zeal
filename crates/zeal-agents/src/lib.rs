@@ -381,6 +381,17 @@ pub trait AgentBackend: Send + Sync {
     }
 }
 
+async fn wait_for_permission<F: std::future::Future>(
+    limit: std::time::Duration,
+    reply: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    if limit == std::time::Duration::MAX {
+        Ok(reply.await)
+    } else {
+        tokio::time::timeout(limit, reply).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
