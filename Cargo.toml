@@ -94,3 +94,7 @@ all = "warn"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# zed-async-tar requires xattr 0.2, which uses Linux ENOATTR removed in libc 0.2.190.
+[patch.crates-io]
+xattr = { path = "compat/xattr" }

@@ -793,7 +793,7 @@ For a task, open its issue, check linked merges with `git merge-base --is-ancest
 
 | Issue | State / severity | Report or request | Inspect | Verification and consequences |
 |---|---|---|---|---|
-| [#64](https://github.com/P541M/zeal/issues/64) | Open / medium | Platform CI coverage | `.github/workflows/ci.yml, sandbox/unix` | The Unix matrix runs Clippy and workspace tests on Ubuntu and macOS alongside the Windows jobs. |
+| [#64](https://github.com/P541M/zeal/issues/64) | Open / medium | Platform CI coverage | `.github/workflows/ci.yml, sandbox/unix` | The Unix matrix runs Clippy and workspace tests. Remove compat/xattr when GPUI no longer pulls xattr 0.2 via zed-async-tar. |
 | [#65](https://github.com/P541M/zeal/issues/65) | Open / medium | Defender flags test helper | `sandbox/tests/appcontainer_windows/mod, .github/scripts/test-workspace.ps1` | See README for isolated testing after quarantine and docs/RELEASING.md for required final Defender scans. |
 | [#66](https://github.com/P541M/zeal/issues/66) | Open / medium | Specification coverage gaps | `docs/ARCHITECTURE_SPEC.md, core/queue, core/engine` | Check alerts, caps, shell promotion, side-chat conversion, notifications and provider monitoring individually. See DECISIONS. |
 | [#67](https://github.com/P541M/zeal/issues/67) | Open / medium | Unused or duplicated code | `sandbox/windows, workspace/worktree, core/store, core/queue` | Check actual callers of create_restricted_token, prune_orphans, session wrappers and short-ID helpers. Test-only use does not prove runtime enforcement. |
@@ -1493,6 +1493,8 @@ Paths are exact. Rust source rows list visible declarations and candidate consum
 | `LICENSE-APACHE` | Apache 2.0 terms | — | — |
 | `LICENSE-MIT` | MIT terms | — | — |
 | `README.md` | User introduction and setup | — | — |
+| `compat/xattr/Cargo.toml` | Package and target declarations for xattr | — | `Cargo.toml` |
+| `compat/xattr/src/lib.rs` | Forward zed-async-tar's only xattr operation until it supports xattr 1 | — | — |
 
 ### zeal-agents
 
