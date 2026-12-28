@@ -1500,6 +1500,7 @@ Paths are exact. Rust source rows list visible declarations and candidate consum
 | `LICENSE-APACHE` | Apache 2.0 terms | — | — |
 | `LICENSE-MIT` | MIT terms | — | — |
 | `README.md` | User introduction and setup | — | — |
+| `SECURITY.md` | SECURITY | — | — |
 | `compat/xattr/Cargo.toml` | Package and target declarations for xattr | — | `Cargo.toml` |
 | `compat/xattr/src/lib.rs` | Forward zed-async-tar's only xattr operation until it supports xattr 1 | — | — |
 

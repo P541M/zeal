@@ -38,7 +38,7 @@ jobs:
         run: |
           if git diff --quiet --no-renames HEAD^1 HEAD -- . \
             ':(exclude,top)README.md' ':(exclude,top)AGENTS.md' ':(exclude,top)CODEBASE.md' \
-            ':(exclude,top,glob)docs/**/*.md'; then
+            ':(exclude,top)SECURITY.md' ':(exclude,top,glob)docs/**/*.md'; then
             echo 'docs-only=true' >> "$GITHUB_OUTPUT"
           fi
 
