@@ -486,3 +486,103 @@ async fn windows_shell_runs_command_lines() {
         assert!(out.output.contains(expected), "{out:?}");
     }
 }
+
+#[test]
+fn mixed_endings_and_insertions_keep_exact_positions() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("mixed");
+    std::fs::write(&file, "a\r\nb\nc\n").unwrap();
+    let mut args = EditFileArgs {
+        path: "mixed".into(),
+        old_text: Some("c".into()),
+        new_text: Some("C".into()),
+        patch: None,
+        replace_all: false,
+        expected_sha256: None,
+    };
+    edit_file(dir.path(), &args).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\r\nb\nC\n");
+    args.patch = Some("@@ -1,3 +1,3 @@\n a\n-b\n+B\n C\n".into());
+    edit_file(dir.path(), &args).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\r\nB\nC\n");
+}
+
+#[test]
+fn insertion_only_hunks_use_the_preceding_line() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("lines");
+    std::fs::write(&file, "a\nb\nc\n").unwrap();
+    edit_file(
+        dir.path(),
+        &EditFileArgs {
+            path: "lines".into(),
+            old_text: None,
+            new_text: None,
+            patch: Some(
+                "@@ -0,0 +1 @@\n+start\n@@ -2,0 +4 @@\n+middle\n@@ -3,0 +6 @@\n+end\n".into(),
+            ),
+            replace_all: false,
+            expected_sha256: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(file).unwrap(),
+        "start\na\nb\nmiddle\nc\nend\n"
+    );
+}
+
+#[test]
+fn read_rejects_large_sparse_file_before_slicing() {
+    let dir = TempDir::new().unwrap();
+    std::fs::File::create(dir.path().join("large"))
+        .unwrap()
+        .set_len(32 * 1024 * 1024)
+        .unwrap();
+    let err = read_file(
+        dir.path(),
+        &ReadFileArgs {
+            path: "large".into(),
+            start_line: None,
+            end_line: Some(1),
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("16 MiB"));
+}
+
+#[test]
+fn atomic_write_preserves_original_inode_and_permissions() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("file");
+    let link = dir.path().join("original");
+    std::fs::write(&path, "old").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
+    }
+    let permissions = path.metadata().unwrap().permissions();
+    std::fs::hard_link(&path, &link).unwrap();
+    let args = WriteFileArgs {
+        path: "file".into(),
+        content: "new".into(),
+        expected_sha256: None,
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&path)
+            .unwrap();
+        assert!(write_file(dir.path(), &args).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+    write_file(dir.path(), &args).unwrap();
+    assert_eq!(std::fs::read(link).unwrap(), b"old");
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    assert_eq!(path.metadata().unwrap().permissions(), permissions);
+}

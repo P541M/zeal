@@ -29,7 +29,7 @@ fn init_repo(dir: &Path, files: &[(&str, &str)]) {
 fn computes_two_separate_hunks_and_applies_only_selected_hunk() {
     let dir = TempDir::new().expect("tempdir");
     let orig_lines: Vec<String> = (1..=30).map(|i| format!("line {i}")).collect();
-    let orig_crlf = format!("{}\r\n", orig_lines.join("\r\n"));
+    let orig_crlf = format!("{}\r\n", orig_lines.join("\r\n")).replace("line 3\r\n", "line 3\n");
     init_repo(dir.path(), &[("notes.txt", &orig_crlf)]);
 
     let git = find_git(None, dir.path()).expect("find git");
@@ -39,7 +39,7 @@ fn computes_two_separate_hunks_and_applies_only_selected_hunk() {
     let mut mod_lines = orig_lines.clone();
     mod_lines[1] = "line 2 MODIFIED".to_string();
     mod_lines[24] = "line 25 MODIFIED".to_string();
-    let mod_crlf = format!("{}\r\n", mod_lines.join("\r\n"));
+    let mod_crlf = format!("{}\r\n", mod_lines.join("\r\n")).replace("line 3\r\n", "line 3\n");
     std::fs::write(wt.path.join("notes.txt"), &mod_crlf).expect("write wt");
 
     let diffs = compute_worktree_diff(&git, &wt.path, &wt.base_oid).expect("diff");
@@ -56,7 +56,10 @@ fn computes_two_separate_hunks_and_applies_only_selected_hunk() {
     assert_eq!(report.applied_hunks, 1);
 
     let result = std::fs::read_to_string(dir.path().join("notes.txt")).expect("read target");
-    assert!(result.contains("\r\n"), "CRLF must be preserved");
+    assert_eq!(
+        result,
+        orig_crlf.replace("line 2\r\n", "line 2 MODIFIED\r\n")
+    );
     assert!(result.contains("line 2 MODIFIED\r\n"));
     assert!(result.contains("line 25\r\n"));
     assert!(!result.contains("line 25 MODIFIED"));

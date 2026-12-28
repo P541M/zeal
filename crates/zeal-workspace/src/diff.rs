@@ -315,9 +315,12 @@ pub fn apply_selected_hunks(
                         diff.path
                     ))
                 })?;
-                let uses_crlf = orig_text.contains("\r\n");
+                let mut endings: Vec<_> = orig_text
+                    .split_inclusive('\n')
+                    .map(|line| if line.ends_with("\r\n") { "\r\n" } else { "\n" })
+                    .collect();
                 let orig_norm = orig_text.replace("\r\n", "\n");
-                let (mut lines, mut trailing_nl) = split_lines_preserving_trailing(&orig_norm);
+                let (mut lines, trailing_nl) = split_lines_preserving_trailing(&orig_norm);
                 let mut line_offset: isize = 0;
 
                 for hunk in &diff.hunks {
@@ -392,23 +395,32 @@ pub fn apply_selected_hunks(
                             hunk.id, diff.path
                         )));
                     }
-                    lines.splice(start_idx..end_idx, replacement_new.iter().cloned());
-                    if !replacement_new.is_empty() && was_at_end && orig_norm.ends_with('\n') {
-                        trailing_nl = true;
+                    // Context lines retain their exact terminators, even across insertions.
+                    let mut old = start_idx;
+                    let mut added = Vec::with_capacity(replacement_new.len());
+                    for line in &hunk.lines {
+                        match line.kind {
+                            WorkspaceDiffLineKind::Context => {
+                                added.push(endings[old]);
+                                old += 1;
+                            }
+                            WorkspaceDiffLineKind::Remove => old += 1,
+                            WorkspaceDiffLineKind::Add => added
+                                .push(endings.get(old.saturating_sub(1)).copied().unwrap_or("\n")),
+                        }
                     }
+                    endings.splice(start_idx..end_idx, added);
+                    lines.splice(start_idx..end_idx, replacement_new.iter().cloned());
                     line_offset += (replacement_new.len() as isize) - (expected_old.len() as isize);
                 }
 
-                let joined = if lines.is_empty() {
-                    String::new()
-                } else {
-                    let sep = if uses_crlf { "\r\n" } else { "\n" };
-                    let mut s = lines.join(sep);
-                    if trailing_nl {
-                        s.push_str(sep);
+                let mut joined = String::new();
+                for (idx, line) in lines.iter().enumerate() {
+                    joined.push_str(line);
+                    if trailing_nl || idx + 1 < lines.len() {
+                        joined.push_str(endings[idx]);
                     }
-                    s
-                };
+                }
                 planned.push(PlannedOp::Write {
                     path: target_path,
                     rel: diff.path.clone(),
