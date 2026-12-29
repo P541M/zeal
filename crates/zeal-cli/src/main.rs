@@ -438,6 +438,7 @@ fn build_engine(paths: &ZealPaths, config: ZealConfig) -> Result<Arc<CoreEngine>
     .with_global_hooks(paths.config_dir.clone())
     .with_updates(Arc::new(ReleaseCheck::github()))
     .with_extensions(paths.config_dir.clone(), engine_secrets)
+    .with_cli_sign_in(paths.config_dir.clone())
     .with_browser(
         std::env::current_exe().context("failed to determine current zeal executable path")?,
     );

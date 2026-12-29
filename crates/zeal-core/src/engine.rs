@@ -6,6 +6,7 @@ pub mod pull_requests;
 mod review_dispatch;
 mod settings;
 mod side;
+mod sign_in;
 mod turn_context;
 
 use self::bridge_dispatch::{SpawnAgentToolSet, root_capability_for_turn};
@@ -13,8 +14,9 @@ pub use self::browser::BrowserWatcher;
 use self::browser::{BrowserService, BrowserToolSet};
 pub use self::changes::CreateWorktreeHook;
 use self::changes::WorktreeCreationState;
-use self::settings::SettingsSource;
+use self::settings::{SettingsChange, SettingsSource};
 use self::side::{SideChats, SideTasks};
+use self::sign_in::SignInService;
 use self::turn_context::{MentionPlace, MentionUse, prompt_with_blocks, without_mentions};
 use crate::CoreError;
 use crate::activity;
@@ -290,6 +292,8 @@ struct EngineShared {
     sandbox_network: Arc<SandboxNetwork>,
     bridge_url: Arc<tokio::sync::OnceCell<String>>,
     browser: Option<Arc<BrowserService>>,
+    sign_in: Option<Arc<SignInService>>,
+    settings_change: Option<SettingsChange>,
     /// Running turns of external agents by the agent id of their bridge token.
     browser_turns: BrowserTurns,
     live_questions: LiveQuestions,
@@ -356,7 +360,10 @@ impl EngineShared {
         let now = now_unix_secs();
         self.rate_limits
             .record_rate_limit(backend, reset_at_unix, now);
-        let providers = self.rate_limits.snapshot(TRACKED_PROVIDERS, now);
+        let mut providers = self.rate_limits.snapshot(TRACKED_PROVIDERS, now);
+        if let Some(sign_in) = &self.sign_in {
+            sign_in.apply_cached_sign_in(&mut providers);
+        }
         self.emit(session_id, ServerEvent::ProviderHealthUpdated { providers })
             .await;
     }
@@ -1337,6 +1344,7 @@ pub struct CoreEngine {
     turns_stop: CancellationToken,
     updates: Option<Arc<Updates>>,
     browser: Option<Arc<BrowserService>>,
+    sign_in: Option<Arc<SignInService>>,
     /// Live page events. Bounded and never stored.
     browser_tx: broadcast::Sender<EventEnvelope>,
     browser_turns: BrowserTurns,
@@ -1556,6 +1564,7 @@ impl CoreEngine {
             turns_stop: CancellationToken::new(),
             updates: None,
             browser: None,
+            sign_in: None,
             browser_tx: broadcast::channel(browser::EVENT_CAPACITY).0,
             browser_turns: BrowserTurns::default(),
             live_questions,
@@ -1897,6 +1906,9 @@ impl CoreEngine {
         self.orchestrator.cancel_all();
         if let Some(browser) = &self.browser {
             browser.shutdown().await;
+        }
+        if let Some(sign_in) = &self.sign_in {
+            sign_in.shutdown().await;
         }
         self.queue.shutdown().await;
         self.bridge_cancel.cancel();
@@ -3329,7 +3341,7 @@ impl CoreEngine {
                 let secrets = self.settings.as_ref().map(SettingsSource::secrets);
                 let rate_limits = Arc::clone(&self.rate_limits);
                 let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                let providers = blocking(move || {
+                let mut providers = blocking(move || {
                     Ok(evaluate_provider_health(
                         &config,
                         default_backend,
@@ -3340,6 +3352,12 @@ impl CoreEngine {
                     ))
                 })
                 .await?;
+                if let Some(sign_in) = &self.sign_in {
+                    sign_in.apply_cached_sign_in(&mut providers);
+                    if allow_privileged {
+                        sign_in.spawn_probes(self.settings_change());
+                    }
+                }
                 Ok(CommandOutcome::Direct(ServerEvent::ProviderHealthUpdated {
                     providers,
                 }))
@@ -4169,12 +4187,109 @@ impl CoreEngine {
                 reason: "There is no daemon to stop.".to_string(),
             }),
 
-            ClientCommand::StartProviderLogin { .. }
-            | ClientCommand::GetProviderLoginPrompt { .. }
-            | ClientCommand::CancelProviderLogin { .. }
-            | ClientCommand::SignOutProvider { .. } => Ok(CommandOutcome::Rejected {
-                reason: "Provider sign-in is not enabled.".to_string(),
-            }),
+            ClientCommand::StartProviderLogin {
+                backend,
+                method,
+                session_id,
+            } => {
+                let Some(sign_in) = &self.sign_in else {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: "Provider sign-in is not enabled.".to_string(),
+                    });
+                };
+                let lookup_root = if let Some(sid) = session_id {
+                    let store = Arc::clone(&self.store);
+                    match blocking(move || store.get_session(&sid)).await {
+                        Ok(session) => Some(PathBuf::from(session.workspace_root)),
+                        Err(CoreError::SessionNotFound(_)) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: "Unknown session.".to_string(),
+                            });
+                        }
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    None
+                };
+                match sign_in.start_login(
+                    backend,
+                    method,
+                    lookup_root,
+                    caller_id,
+                    self.settings_change(),
+                ) {
+                    Ok(status) => Ok(CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated {
+                        status,
+                    })),
+                    Err(reason) => Ok(CommandOutcome::Rejected { reason }),
+                }
+            }
+
+            ClientCommand::GetProviderLoginPrompt { login_id } => {
+                let Some(sign_in) = &self.sign_in else {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: "Provider sign-in is not enabled.".to_string(),
+                    });
+                };
+                match sign_in.get_prompt(&login_id, caller_id) {
+                    Ok(prompt) => Ok(CommandOutcome::Direct(ServerEvent::ProviderLoginPrompt {
+                        login_id,
+                        url: prompt.url,
+                        user_code: prompt.user_code,
+                    })),
+                    Err(reason) => Ok(CommandOutcome::Rejected { reason }),
+                }
+            }
+
+            ClientCommand::CancelProviderLogin { login_id } => {
+                let Some(sign_in) = &self.sign_in else {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: "Provider sign-in is not enabled.".to_string(),
+                    });
+                };
+                match sign_in.cancel_login(&login_id) {
+                    Ok(status) => Ok(CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated {
+                        status,
+                    })),
+                    Err(reason) => Ok(CommandOutcome::Rejected { reason }),
+                }
+            }
+
+            ClientCommand::SignOutProvider {
+                backend,
+                session_id,
+            } => {
+                let Some(sign_in) = &self.sign_in else {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: "Provider sign-in is not enabled.".to_string(),
+                    });
+                };
+                let lookup_root = if let Some(sid) = session_id {
+                    let store = Arc::clone(&self.store);
+                    match blocking(move || store.get_session(&sid)).await {
+                        Ok(session) => Some(PathBuf::from(session.workspace_root)),
+                        Err(CoreError::SessionNotFound(_)) => {
+                            return Ok(CommandOutcome::Rejected {
+                                reason: "Unknown session.".to_string(),
+                            });
+                        }
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    None
+                };
+                match sign_in.start_sign_out(
+                    backend,
+                    lookup_root,
+                    caller_id,
+                    self.settings_change(),
+                ) {
+                    Ok(status) => Ok(CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated {
+                        status,
+                    })),
+                    Err(reason) => Ok(CommandOutcome::Rejected { reason }),
+                }
+            }
 
             command @ (ClientCommand::BrowserNavigate { .. }
             | ClientCommand::BrowserUserInput { .. }
@@ -4426,6 +4541,8 @@ impl CoreEngine {
             sandbox_network: Arc::clone(&self.sandbox_network),
             bridge_url: Arc::clone(&self.bridge_url),
             browser: self.browser.clone(),
+            sign_in: self.sign_in.clone(),
+            settings_change: self.settings_change(),
             browser_turns: Arc::clone(&self.browser_turns),
             live_questions: self.live_questions.clone(),
             queue: Arc::clone(&self.queue),
@@ -5749,12 +5866,14 @@ async fn run_single_turn(
         }
         TurnEnd::Failed(message) => {
             let rate_limit = scope.rate_limit.lock().map(|limit| *limit).unwrap_or(None);
-            Some(classify_turn_failure(
-                backend_kind,
-                message,
-                rate_limit,
-                has_partial_output,
-            ))
+            let classified =
+                classify_turn_failure(backend_kind, message, rate_limit, has_partial_output);
+            if classified.kind == zeal_protocol::TurnFailureKind::Auth
+                && let Some(sign_in) = &shared.sign_in
+            {
+                sign_in.record_auth_failure(backend_kind, shared.settings_change.clone());
+            }
+            Some(classified)
         }
     }
     .map(|failure| failure.into_event(scope.turn_seq, has_partial_output, effects));
@@ -5775,6 +5894,9 @@ async fn run_single_turn(
 
     match end {
         TurnEnd::Completed => {
+            if let Some(sign_in) = &shared.sign_in {
+                sign_in.record_turn_completed(backend_kind, shared.settings_change.clone());
+            }
             if used_handoff_seed {
                 let store = Arc::clone(&shared.store);
                 let sid = sid_task.to_string();
