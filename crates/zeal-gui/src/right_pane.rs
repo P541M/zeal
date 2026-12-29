@@ -112,6 +112,10 @@ pub struct SideChatPanelState {
     pub quote: Option<String>,
     /// Main chat message sequence this side chat was opened from.
     pub source_seq: Option<u64>,
+    /// Originating session ID for `source_seq`, so switching conversations never jumps to an unrelated message.
+    pub source_session_id: Option<String>,
+    /// Calm inline explanation shown when "Back to source" cannot reveal the quoted message.
+    pub source_notice: Option<String>,
     /// True between emitting a send command and receiving its question event.
     pub pending_send: bool,
     /// Preserved scroll position for this tab's transcript.
@@ -141,6 +145,8 @@ impl SideChatPanelState {
         self.attachments.clear();
         self.quote = None;
         self.source_seq = None;
+        self.source_session_id = None;
+        self.source_notice = None;
         self.pending_send = false;
         self.scroll_offset = 0;
         if self.thread_id.is_some() {
