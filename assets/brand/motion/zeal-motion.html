@@ -1,0 +1,71 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Zeal · Motion study</title>
+<style>
+*{box-sizing:border-box}body{--bg:#101011;--fg:#f4f3f6;--dim:#aaa9b1;--line:#ffffff16;--panel:#19191c;--accent:#b69afc;--hover:#ffffff0d;margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 'Segoe UI',sans-serif}body.light{--bg:#fafafa;--fg:#19191c;--line:#0002;--panel:white;--dim:#61616a;--accent:#7746c6;--hover:#0001}
+header,footer,nav,button,.opts,.think,.signature{display:flex;align-items:center;gap:8px}header,footer{justify-content:space-between;padding:12px 3vw;flex-wrap:wrap}header{border-bottom:1px solid var(--line)}footer{border-top:1px solid var(--line)}.signature{font-weight:600;font-size:16px}.signature small{font-weight:400;margin-left:6px}small,footer,.sub,.think{color:var(--dim)}small{font-size:13px}
+button{cursor:pointer;font:inherit;background:transparent;color:var(--dim);border:0;border-radius:7px;padding:7px 12px;justify-content:center}button:hover,button[aria-pressed=true]{background:var(--hover);color:var(--fg)}button:focus-visible{outline:2px solid var(--accent)}nav{gap:2px;padding:3px;border-radius:10px;border:1px solid var(--line);font-size:13px}
+main{min-height:calc(100dvh - 145px);display:grid;place-items:center;padding:36px 16px}section{width:min(100%,390px);text-align:center}section[hidden]{display:none}h1{font-size:29px;letter-spacing:-1px;line-height:1.2;margin:22px 0 8px;font-weight:600}p{margin:0 0 26px}.opts{border:1px solid var(--line);background:var(--panel);border-radius:14px;padding:15px 17px;text-align:left;gap:14px}.opts+.opts{margin-top:10px}.opts small{display:block;margin-top:2px}.opts b{font-weight:600}.opts strong{margin-left:auto;font-weight:400;color:var(--dim)}.badge{display:grid;place-items:center;width:34px;height:34px;border-radius:10px;background:var(--hover);color:var(--accent);font-size:20px}.note{font-size:12px;color:var(--dim);margin:20px 0 0}
+svg{width:100%;height:100%;display:block;overflow:visible;fill:currentColor}.mark{display:inline-block;width:62px;height:62px;vertical-align:middle}.think .mark,.signature .mark{width:21px;height:21px}.signature .mark{width:23px;height:23px}#chat{width:min(100%,610px);text-align:left}.prompt{width:fit-content;margin:0 0 42px auto;background:var(--hover);padding:11px 17px;border-radius:18px}.think{gap:10px}.think small{font-variant-numeric:tabular-nums}.reply{margin:20px 0 0;font-size:16px;line-height:1.65}#loading .mark{width:74px;height:74px}#loading p{margin-top:18px}.opts,header,footer{font-size:13px}.opts b{font-size:14px}
+.live path{transform-box:fill-box;transform-origin:center;animation:weave 1.85s ease-in-out infinite;animation-delay:calc(var(--i)*.16s)}
+@keyframes weave{0%,65%,100%{fill:currentColor;transform:translateY(0)}25%{fill:var(--accent);transform:translateY(-9px)}}
+[data-motion=breath] .live path{animation:none}[data-motion=breath] .live svg{animation:breath 2.5s ease-in-out infinite}
+@keyframes breath{0%,100%{opacity:.58;transform:scale(.92)}48%{opacity:1;transform:scale(1)}}
+[data-motion=relay] .live path{animation:relay 1.5s ease-in-out infinite;animation-delay:calc(var(--i)*.24s)}
+@keyframes relay{0%,68%,100%{opacity:.44}30%{opacity:1}}
+#welcome .mark{position:relative;display:block;margin:auto}
+body.intro{overflow:hidden}body.intro :is(header,footer){visibility:hidden}
+body:not(.intro) :is(header,footer){transition:opacity .35s}
+body.intro :is(header,footer){opacity:0}
+.paused *{animation-play-state:paused!important}@media(prefers-reduced-motion:reduce){*{animation:none!important}}@media(max-width:700px){header,footer{justify-content:center}main{min-height:65dvh}.signature{width:100%;justify-content:center}button{padding:6px 9px}}
+</style>
+<body data-motion="weave"><header><div class="signature"><span class="mark"><svg viewBox="0 0 256 256" aria-hidden="true"><path style="--i:0" d="M16.00 123.36 L54.44 84.92 A104.03 104.03 0 0 0 77.00 102.03 A169.64 169.64 0 0 0 78.40 161.79 A158.39 158.39 0 0 1 16.00 123.36Z"/><path style="--i:1" d="M132.64 240.00 A158.39 158.39 0 0 1 132.64 16.00 L171.08 54.44 A104.03 104.03 0 0 0 171.08 201.56Z"/><path style="--i:2" d="M153.19 112.30 A104.03 104.03 0 0 0 201.56 84.92 L240.00 123.36 A158.39 158.39 0 0 1 160.19 166.45 A92.79 92.79 0 0 1 153.19 112.30Z"/></svg></span>Zeal <small>Motion study</small></div><nav id="scenes" aria-label="Scene"><button data-id="welcome">First launch</button><button data-id="chat">Thinking</button><button data-id="loading">Loading</button></nav><button id="theme">Light mode</button></header>
+<main>
+<section id="welcome"><span class="mark"><svg viewBox="0 0 256 256" aria-hidden="true"><path style="--i:0" d="M16.00 123.36 L54.44 84.92 A104.03 104.03 0 0 0 77.00 102.03 A169.64 169.64 0 0 0 78.40 161.79 A158.39 158.39 0 0 1 16.00 123.36Z"/><path style="--i:1" d="M132.64 240.00 A158.39 158.39 0 0 1 132.64 16.00 L171.08 54.44 A104.03 104.03 0 0 0 171.08 201.56Z"/><path style="--i:2" d="M153.19 112.30 A104.03 104.03 0 0 0 201.56 84.92 L240.00 123.36 A158.39 158.39 0 0 1 160.19 166.45 A92.79 92.79 0 0 1 153.19 112.30Z"/></svg></span><div class="content"><h1>Welcome to Zeal</h1><p class="sub">Choose how you’d like to connect.</p>
+<div class="opts"><span class="badge">›_</span><div><b>Connect a coding agent</b><small>Use Codex, Claude Code or another CLI.</small></div><strong>›</strong></div>
+<div class="opts"><span class="badge">⌁</span><div><b>Use an API key</b><small>Connect directly with your provider.</small></div><strong>›</strong></div>
+<p class="note">You can change this later in Settings → Providers.</p></div></section>
+<section id="chat" hidden><div class="prompt">Why does the composer jump on the first message?</div><div class="think"><span class="mark live"><svg viewBox="0 0 256 256" aria-hidden="true"><path style="--i:0" d="M16.00 123.36 L54.44 84.92 A104.03 104.03 0 0 0 77.00 102.03 A169.64 169.64 0 0 0 78.40 161.79 A158.39 158.39 0 0 1 16.00 123.36Z"/><path style="--i:1" d="M132.64 240.00 A158.39 158.39 0 0 1 132.64 16.00 L171.08 54.44 A104.03 104.03 0 0 0 171.08 201.56Z"/><path style="--i:2" d="M153.19 112.30 A104.03 104.03 0 0 0 201.56 84.92 L240.00 123.36 A158.39 158.39 0 0 1 160.19 166.45 A92.79 92.79 0 0 1 153.19 112.30Z"/></svg></span><span id="status">Thinking…</span><small id="timer"></small></div><div class="reply" hidden>The footer changes height when the composer docks. Reserving its full height keeps the input and the transcript steady.</div></section>
+<section id="loading" hidden><span class="mark live"><svg viewBox="0 0 256 256" aria-hidden="true"><path style="--i:0" d="M16.00 123.36 L54.44 84.92 A104.03 104.03 0 0 0 77.00 102.03 A169.64 169.64 0 0 0 78.40 161.79 A158.39 158.39 0 0 1 16.00 123.36Z"/><path style="--i:1" d="M132.64 240.00 A158.39 158.39 0 0 1 132.64 16.00 L171.08 54.44 A104.03 104.03 0 0 0 171.08 201.56Z"/><path style="--i:2" d="M153.19 112.30 A104.03 104.03 0 0 0 201.56 84.92 L240.00 123.36 A158.39 158.39 0 0 1 160.19 166.45 A92.79 92.79 0 0 1 153.19 112.30Z"/></svg></span><p class="sub">Connecting to Zeal…</p></section></main>
+<footer><div class="signature"><small>Loop</small><nav id="motions" aria-label="Loop style"><button data-id="weave">Weave</button><button data-id="relay">Relay</button><button data-id="breath">Breathe</button></nav></div><div class="opts" style="padding:2px;gap:0;background:none;border:none"><button id="pause">Pause</button><button id="finish">Show answer</button><button id="replay">Replay launch ↻</button></div></footer>
+<script>
+const $=s=>document.querySelector(s),body=document.body;let intro=[],start=Date.now(),done=false;
+function select(group,id){document.querySelectorAll(group+' button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.id===id))}
+function scene(id){
+endIntro();select('#scenes',id);document.querySelectorAll('section').forEach(s=>{s.hidden=s.id!==id;s.classList.remove('enter')});
+if(id==='welcome')launch()
+$('#finish').style.display=id==='chat'?'flex':'none';$('#finish').textContent='Show answer';$('#status').textContent='Thinking…';$('#chat .mark').classList.add('live');$('.reply').hidden=true;$('#timer').textContent='';start=Date.now();done=false;
+}
+function loop(id){body.dataset.motion=id;select('#motions',id);if(!$('#welcome').hidden)scene('loading')}
+$('#scenes').onclick=e=>{if(e.target.dataset.id)scene(e.target.dataset.id)};$('#motions').onclick=e=>{if(e.target.dataset.id)loop(e.target.dataset.id)};
+$('#theme').onclick=e=>e.target.textContent=body.classList.toggle('light')?'Dark mode':'Light mode';
+$('#pause').onclick=e=>e.target.textContent=body.classList.toggle('paused')?'Resume':'Pause';
+$('#replay').onclick=()=>scene('welcome');
+function endIntro(){
+  intro.forEach(a=>a.cancel());intro=[];
+  body.classList.remove('intro','paused');$('#pause').textContent='Pause';
+}
+function launch(){
+  if(matchMedia('(prefers-reduced-motion: reduce)').matches)return;
+  body.classList.add('intro');
+  const mark=$('#welcome .mark'),r=mark.getBoundingClientRect();
+  const scale=Math.min(innerWidth*.47,innerHeight*.32,260)/r.width;
+  const center='translate('+(innerWidth/2-r.left-r.width/2)+'px,'+(innerHeight/2-r.top-r.height/2)+'px) scale('+scale+')';
+  function play(el,frames,delay,duration,extra={}){
+    const a=el.animate(frames,{delay,duration,fill:'both',easing:'cubic-bezier(.2,.75,.22,1)',...extra});
+    intro.push(a);return a
+  }
+  play(mark,[{transform:center},{transform:'none'}],1090,560,{easing:'cubic-bezier(.68,0,.17,1)'});
+  play(mark.querySelector('svg'),[{transform:'scale(.75)',opacity:0},{transform:'scale(1.035)',opacity:1,offset:.65},{transform:'scale(1)',opacity:1}],230,540,{easing:'cubic-bezier(.2,.78,.26,1)'});
+  mark.querySelectorAll('path').forEach((p,i)=>{
+    p.style.transformOrigin='128px 128px';
+    play(p,[{transform:['translate(-48px,12px) rotate(-12deg)','translate(0,-32px) rotate(12deg)','translate(48px,12px) rotate(12deg)'][i],opacity:0},{transform:'none',opacity:1}],230+i*110,620);
+  });
+  const children=[...document.querySelectorAll('#welcome .content > *')];
+  children.forEach((el,i)=>play(el,[{opacity:0,transform:'translateY(10px)'},{opacity:1,transform:'none'}],1650+i*95,485));
+  intro.at(-1).onfinish=endIntro;
+}
+addEventListener('keydown',e=>{if(e.key==='Escape')endIntro()});
+addEventListener('resize',()=>{if(intro.length)endIntro()});
+$('#finish').onclick=()=>{if(done)return scene('chat');done=true;$('#chat .mark').classList.remove('live');$('#status').textContent='Zeal';$('#timer').textContent='';$('.reply').hidden=false;$('#finish').textContent='Think again'};
+setInterval(()=>{if(!done&&!$('#chat').hidden&&!body.classList.contains('paused'))$('#timer').textContent=Math.floor((Date.now()-start)/1000)+'s'},500);
+select('#motions','relay');scene('welcome');
+</script></body></html>

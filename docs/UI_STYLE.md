@@ -98,6 +98,10 @@ Reuse [theme tokens](../crates/zeal-gui/src/theme.rs), [font presets](../crates/
 - **Interaction.** Distinguish hover, keyboard focus, selection and disabled states. Give icon buttons accessible names and tooltips. Keep hit areas generous even for small glyphs. Escape should dismiss a transient surface and return focus to its trigger.
 - **Motion.** Use the existing 160 ms popup entrance, 180 ms model popup and 200 ms pane slide. Let users reverse a transition immediately. Honor reduced motion. Typing and streaming should never wait for animation. Preserve the reader’s scroll position when they move up the transcript.
 
+## Zeal mark
+
+Use [the approved motion reference](../assets/brand/motion/README.md) for the desktop mark. Relay identifies active thinking, Breathe indicates loading and the monochrome v2 entrance belongs to first launch. Use the static mark with reduced motion.
+
 ## Terminal
 
 Carry the hierarchy into [the TUI](../crates/zeal-tui/src/app.rs) with aligned columns, short labels, whitespace and restrained emphasis. Keep the transcript and prompt usable as space shrinks. Drop redundant hints before truncating a decision. Use explicit words for focus, failures and permissions so the interface still works without color or a mouse.
