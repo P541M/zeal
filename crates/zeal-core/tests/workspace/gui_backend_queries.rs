@@ -1,6 +1,4 @@
-#[path = "../../../zeal-workspace/tests/support/git.rs"]
-mod git;
-
+use crate::git;
 use rusqlite::Connection;
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -348,7 +346,7 @@ fn migration_from_v5_backfills_session_messages_fts() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("version");
-    assert_eq!(ver, 12);
+    assert_eq!(ver, 13);
 
     assert_eq!(
         store.search_sessions("orbital", 10).expect("search user")[0].session_id,
@@ -1093,4 +1091,343 @@ async fn pending_checkout_never_falls_back() {
         )
         .expect("count baseline");
     assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn links_survive_reopen() {
+    use zeal_protocol::{PullKey, PullSource};
+
+    let state_dir = TempDir::new().expect("state dir");
+    let ws_a = TempDir::new().expect("ws a");
+    let ws_b = TempDir::new().expect("ws b");
+    let (engine, store) = echo_engine(&state_dir);
+
+    let s1 = store
+        .create_session(&ws_a.path().to_string_lossy(), Some("PR tracking 1"))
+        .expect("create s1");
+    let s2 = store
+        .create_session(&ws_a.path().to_string_lossy(), Some("PR tracking 2"))
+        .expect("create s2");
+
+    // Append an event so first_seq advances deterministically.
+    let e1 = store
+        .append_event(
+            &s1.id,
+            None,
+            &ServerEvent::UserMessage {
+                content: "Track PRs".to_string(),
+            },
+        )
+        .expect("append event");
+    let original_seq = e1.seq;
+
+    // Two broadcast subscribers stay in sync via SessionPullsUpdated without persisting it.
+    let mut sub1 = engine.subscribe_broadcast();
+    let mut sub2 = engine.subscribe_broadcast();
+
+    // Unprivileged callers must be denied for all PR commands.
+    for cmd in [
+        ClientCommand::SetSessionPull {
+            session_id: s1.id.clone(),
+            key: PullKey {
+                owner: "A".to_string(),
+                repo: "R".to_string(),
+                number: 7,
+            },
+            linked: true,
+            source: Some(PullSource::Manual),
+        },
+        ClientCommand::GetSessionPulls {
+            session_id: s1.id.clone(),
+            generation: 1,
+            refresh: false,
+        },
+        ClientCommand::SetPullDiscovery {
+            session_id: s1.id.clone(),
+            enabled: true,
+        },
+    ] {
+        assert!(cmd.is_privileged());
+        let outcome = engine
+            .handle_command(cmd, false)
+            .await
+            .expect("unprivileged handled");
+        assert!(matches!(outcome, CommandOutcome::Rejected { .. }));
+    }
+
+    // Malformed identities must be rejected.
+    for bad in [
+        PullKey {
+            owner: "A".to_string(),
+            repo: "R".to_string(),
+            number: 0,
+        },
+        PullKey {
+            owner: "..".to_string(),
+            repo: "R".to_string(),
+            number: 1,
+        },
+        PullKey {
+            owner: "A/B".to_string(),
+            repo: "R".to_string(),
+            number: 1,
+        },
+        PullKey {
+            owner: "user@github.com".to_string(),
+            repo: "R".to_string(),
+            number: 1,
+        },
+    ] {
+        let outcome = engine
+            .handle_command(
+                ClientCommand::SetSessionPull {
+                    session_id: s1.id.clone(),
+                    key: bad,
+                    linked: true,
+                    source: Some(PullSource::Manual),
+                },
+                true,
+            )
+            .await
+            .expect("bad key handled");
+        assert!(matches!(outcome, CommandOutcome::Rejected { .. }));
+    }
+
+    // Link A/R#7 twice with different casing and A/S#7 once.
+    for key in [
+        PullKey {
+            owner: "A".to_string(),
+            repo: "R".to_string(),
+            number: 7,
+        },
+        PullKey {
+            owner: "a".to_string(),
+            repo: "r".to_string(),
+            number: 7,
+        },
+        PullKey {
+            owner: "A".to_string(),
+            repo: "S".to_string(),
+            number: 7,
+        },
+    ] {
+        // Advance sequence between links to verify first_seq is preserved on duplicate.
+        if key.owner == "a" {
+            store
+                .append_event(
+                    &s1.id,
+                    None,
+                    &ServerEvent::UserMessage {
+                        content: "Later turn".to_string(),
+                    },
+                )
+                .expect("append later");
+        }
+        let outcome = engine
+            .handle_command(
+                ClientCommand::SetSessionPull {
+                    session_id: s1.id.clone(),
+                    key,
+                    linked: true,
+                    source: Some(PullSource::Manual),
+                },
+                true,
+            )
+            .await
+            .expect("set pull");
+        assert!(matches!(outcome, CommandOutcome::Accepted { .. }));
+    }
+
+    // Both subscribers receive global non-persisted SessionPullsUpdated events.
+    let recv1 = sub1.try_recv().expect("sub1 event");
+    let recv2 = sub2.try_recv().expect("sub2 event");
+    assert!(recv1.session_id.is_empty() && recv1.seq == 0);
+    assert!(recv2.session_id.is_empty() && recv2.seq == 0);
+    assert!(matches!(
+        recv1.event,
+        ServerEvent::SessionPullsUpdated { .. }
+    ));
+    assert!(recv1.event.is_privileged());
+
+    // Opt into discovery on s1, keep s2 independent.
+    let outcome = engine
+        .handle_command(
+            ClientCommand::SetPullDiscovery {
+                session_id: s1.id.clone(),
+                enabled: true,
+            },
+            true,
+        )
+        .await
+        .expect("enable discovery");
+    assert!(matches!(outcome, CommandOutcome::Accepted { .. }));
+
+    // Reopen SQLite and verify durability and deduplication.
+    let reopened = EventStore::open(&state_dir.path().join("zeal.db")).expect("reopen");
+    let reopened_engine = CoreEngine::with_shared_store(
+        Arc::new(reopened),
+        ZealConfig::default(),
+        state_dir.path().to_path_buf(),
+        BackendRegistry::echo_only(),
+        BackendKind::Echo,
+    );
+
+    let CommandOutcome::Direct(ServerEvent::SessionPulls {
+        session_id,
+        generation,
+        discovery_enabled,
+        pulls,
+        ..
+    }) = reopened_engine
+        .handle_command(
+            ClientCommand::GetSessionPulls {
+                session_id: s1.id.clone(),
+                generation: 42,
+                refresh: false,
+            },
+            true,
+        )
+        .await
+        .expect("get pulls s1")
+    else {
+        panic!("expected SessionPulls");
+    };
+    assert_eq!(session_id, s1.id);
+    assert_eq!(generation, 42);
+    assert!(discovery_enabled);
+    assert_eq!(pulls.len(), 2);
+    assert_eq!(pulls[0].link.first_seq, original_seq);
+    assert_eq!(pulls[0].link.key.owner, "A");
+    assert_eq!(pulls[0].link.key.repo, "R");
+    assert_eq!(pulls[0].link.key.number, 7);
+    assert_eq!(pulls[0].url, "https://github.com/A/R/pull/7");
+    assert_eq!(pulls[1].link.key.owner, "A");
+    assert_eq!(pulls[1].link.key.repo, "S");
+    assert_eq!(pulls[1].link.key.number, 7);
+
+    // Session s2 is completely independent.
+    let CommandOutcome::Direct(ServerEvent::SessionPulls {
+        discovery_enabled: s2_disc,
+        pulls: s2_pulls,
+        ..
+    }) = reopened_engine
+        .handle_command(
+            ClientCommand::GetSessionPulls {
+                session_id: s2.id.clone(),
+                generation: 1,
+                refresh: false,
+            },
+            true,
+        )
+        .await
+        .expect("get pulls s2")
+    else {
+        panic!("expected SessionPulls for s2");
+    };
+    assert!(!s2_disc);
+    assert!(s2_pulls.is_empty());
+
+    // Moving workspace retains historical links and clears discovery consent.
+    reopened_engine
+        .handle_command(
+            ClientCommand::MoveSessionWorkspace {
+                session_id: s1.id.clone(),
+                workspace_root: ws_b.path().to_string_lossy().into_owned(),
+            },
+            true,
+        )
+        .await
+        .expect("move workspace");
+    let CommandOutcome::Direct(ServerEvent::SessionPulls {
+        discovery_enabled: after_move_disc,
+        pulls: after_move_pulls,
+        ..
+    }) = reopened_engine
+        .handle_command(
+            ClientCommand::GetSessionPulls {
+                session_id: s1.id.clone(),
+                generation: 43,
+                refresh: false,
+            },
+            true,
+        )
+        .await
+        .expect("get pulls after move")
+    else {
+        panic!("expected SessionPulls after move");
+    };
+    assert!(!after_move_disc);
+    assert_eq!(after_move_pulls.len(), 2);
+
+    // Unlink A/S#7.
+    reopened_engine
+        .handle_command(
+            ClientCommand::SetSessionPull {
+                session_id: s1.id.clone(),
+                key: PullKey {
+                    owner: "a".to_string(),
+                    repo: "s".to_string(),
+                    number: 7,
+                },
+                linked: false,
+                source: None,
+            },
+            true,
+        )
+        .await
+        .expect("unlink");
+    let CommandOutcome::Direct(ServerEvent::SessionPulls { pulls, .. }) = reopened_engine
+        .handle_command(
+            ClientCommand::GetSessionPulls {
+                session_id: s1.id.clone(),
+                generation: 44,
+                refresh: false,
+            },
+            true,
+        )
+        .await
+        .expect("get pulls after unlink")
+    else {
+        panic!("expected SessionPulls after unlink");
+    };
+    assert_eq!(pulls.len(), 1);
+    assert_eq!(pulls[0].link.key.repo, "R");
+
+    // Verify neither SessionPulls nor SessionPullsUpdated was persisted in events table.
+    let conn = Connection::open(state_dir.path().join("zeal.db")).expect("raw sqlite");
+    let persisted: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE event_type LIKE '%pull%'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count pull events");
+    assert_eq!(persisted, 0);
+
+    // Deleting session clears both tables.
+    reopened_engine
+        .handle_command(
+            ClientCommand::DeleteSession {
+                session_id: s1.id.clone(),
+            },
+            true,
+        )
+        .await
+        .expect("delete session");
+    let link_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM session_pull_links WHERE session_id = ?1",
+            rusqlite::params![s1.id],
+            |r| r.get(0),
+        )
+        .expect("count links");
+    let disc_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM session_pull_discovery WHERE session_id = ?1",
+            rusqlite::params![s1.id],
+            |r| r.get(0),
+        )
+        .expect("count disc");
+    assert_eq!(link_count, 0);
+    assert_eq!(disc_count, 0);
 }

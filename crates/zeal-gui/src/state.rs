@@ -602,6 +602,19 @@ pub struct GuiState {
     changes_expected_summary: Option<(String, u64)>,
     changes_expected_detail: Option<(String, u64, String)>,
     changes_trailing_refresh: bool,
+    pub block_seqs: Vec<u64>,
+    pub pulls: Vec<zeal_protocol::PullRecord>,
+    pub pull_suggestions: Vec<zeal_protocol::PullSuggestion>,
+    pub pull_discovery_enabled: bool,
+    pub pull_origin: Option<(String, String)>,
+    pub pull_branch: Option<String>,
+    pub pull_discovery_outcome: Option<zeal_protocol::PullLookupOutcome>,
+    pub link_pr_open: bool,
+    pub link_pr_input: String,
+    pub link_pr_preview: Option<zeal_protocol::PullKey>,
+    pub link_pr_error: Option<String>,
+    pulls_generation: u64,
+    pulls_expected: Option<(String, u64)>,
 }
 
 impl GuiState {
@@ -685,6 +698,19 @@ impl GuiState {
             changes_expected_summary: None,
             changes_expected_detail: None,
             changes_trailing_refresh: false,
+            block_seqs: Vec::new(),
+            pulls: Vec::new(),
+            pull_suggestions: Vec::new(),
+            pull_discovery_enabled: false,
+            pull_origin: None,
+            pull_branch: None,
+            pull_discovery_outcome: None,
+            link_pr_open: false,
+            link_pr_input: String::new(),
+            link_pr_preview: None,
+            link_pr_error: None,
+            pulls_generation: 0,
+            pulls_expected: None,
         }
     }
 
@@ -770,6 +796,7 @@ impl GuiState {
         self.awaiting_session_create = true;
         self.session_title = "New chat".to_string();
         self.blocks.clear();
+        self.block_seqs.clear();
         self.streaming = false;
         self.thinking_started_at = None;
         self.pending_approvals.clear();
@@ -798,6 +825,7 @@ impl GuiState {
         self.replaying = false;
         self.status_message = None;
         self.last_checkpoint_failure = None;
+        self.invalidate_pulls();
     }
 
     /// Switches the active session and records history for `←` / `→` buttons.
@@ -946,6 +974,7 @@ impl GuiState {
             {
                 KeyTarget::ProjectRename
             }
+            InputFocus::LinkPrInput if self.link_pr_open => KeyTarget::LinkPrInput,
             _ => KeyTarget::Composer,
         }
     }
@@ -1024,7 +1053,171 @@ impl GuiState {
         self.mention_query_in_flight = None;
         self.update_check_pending = false;
         self.invalidate_changes();
+        self.invalidate_pulls_generation();
         self.settings.apply_disconnect();
+    }
+
+    fn invalidate_pulls_generation(&mut self) {
+        self.pulls_generation = self.pulls_generation.wrapping_add(1);
+        self.pulls_expected = None;
+    }
+
+    fn invalidate_pulls(&mut self) {
+        self.invalidate_pulls_generation();
+        self.pulls.clear();
+        self.pull_suggestions.clear();
+        self.pull_discovery_enabled = false;
+        self.pull_origin = None;
+        self.pull_branch = None;
+        self.pull_discovery_outcome = None;
+        self.link_pr_open = false;
+        self.link_pr_input.clear();
+        self.link_pr_preview = None;
+        self.link_pr_error = None;
+    }
+
+    /// Requests durable pull request links and optional GitHub metadata/suggestions,
+    /// advancing an independent generation so stale replies from earlier chats are dropped.
+    pub fn request_pulls(&mut self, refresh: bool) -> ClientCommand {
+        let session_id = self.active_session_id.clone().unwrap_or_default();
+        self.pulls_generation = self.pulls_generation.wrapping_add(1);
+        let generation = self.pulls_generation;
+        self.pulls_expected = Some((session_id.clone(), generation));
+        ClientCommand::GetSessionPulls {
+            session_id,
+            generation,
+            refresh,
+        }
+    }
+
+    /// Opens the inline Link PR form and routes keyboard input to it.
+    pub fn open_link_pr(&mut self) {
+        self.link_pr_open = true;
+        self.link_pr_input.clear();
+        self.link_pr_preview = None;
+        self.link_pr_error = None;
+        self.input_focus = InputFocus::LinkPrInput;
+    }
+
+    /// Dismisses the Link PR form and returns keyboard focus to the composer.
+    pub fn close_link_pr(&mut self) {
+        self.link_pr_open = false;
+        self.link_pr_input.clear();
+        self.link_pr_preview = None;
+        self.link_pr_error = None;
+        if self.input_focus == InputFocus::LinkPrInput {
+            self.input_focus = InputFocus::Composer;
+        }
+    }
+
+    /// Updates the Link PR input and refreshes the live canonical preview/error.
+    pub fn set_link_pr_input(&mut self, value: String) {
+        self.link_pr_input = value;
+        self.refresh_link_pr_preview();
+    }
+
+    pub fn refresh_link_pr_preview(&mut self) {
+        if self.link_pr_input.trim().is_empty() {
+            self.link_pr_preview = None;
+            self.link_pr_error = None;
+            return;
+        }
+        let origin = self
+            .pull_origin
+            .as_ref()
+            .map(|(o, r)| (o.as_str(), r.as_str()));
+        match zeal_protocol::parse_pull_reference(&self.link_pr_input, origin) {
+            Ok(key) => {
+                self.link_pr_preview = Some(key);
+                self.link_pr_error = None;
+            }
+            Err(msg) => {
+                self.link_pr_preview = None;
+                self.link_pr_error = Some(msg.to_string());
+            }
+        }
+    }
+
+    /// Confirms the previewed PR reference and returns the `SetSessionPull` command.
+    pub fn confirm_link_pr(&mut self) -> Option<ClientCommand> {
+        let session_id = self.active_session_id.clone()?;
+        let key = self.link_pr_preview.clone()?;
+        self.close_link_pr();
+        Some(ClientCommand::SetSessionPull {
+            session_id,
+            key,
+            linked: true,
+            source: Some(zeal_protocol::PullSource::Manual),
+        })
+    }
+
+    /// Returns a command to remove a durable PR association (never mutates GitHub).
+    #[must_use]
+    pub fn unlink_pull(&self, key: zeal_protocol::PullKey) -> Option<ClientCommand> {
+        let session_id = self.active_session_id.clone()?;
+        Some(ClientCommand::SetSessionPull {
+            session_id,
+            key,
+            linked: false,
+            source: None,
+        })
+    }
+
+    /// Returns a command to confirm a branch-discovered PR suggestion.
+    #[must_use]
+    pub fn confirm_pull_suggestion(&self, key: zeal_protocol::PullKey) -> Option<ClientCommand> {
+        let session_id = self.active_session_id.clone()?;
+        Some(ClientCommand::SetSessionPull {
+            session_id,
+            key,
+            linked: true,
+            source: Some(zeal_protocol::PullSource::BranchConfirmed),
+        })
+    }
+
+    /// Returns a command toggling per-session opt-in branch discovery consent.
+    #[must_use]
+    pub fn set_pull_discovery_command(&self, enabled: bool) -> Option<ClientCommand> {
+        let session_id = self.active_session_id.clone()?;
+        Some(ClientCommand::SetPullDiscovery {
+            session_id,
+            enabled,
+        })
+    }
+
+    fn merge_pull_links(&mut self, links: Vec<zeal_protocol::PullLink>) {
+        let mut by_key: std::collections::HashMap<
+            (String, String, u64),
+            zeal_protocol::PullRecord,
+        > = self
+            .pulls
+            .drain(..)
+            .map(|r| (r.link.key.identity_key(), r))
+            .collect();
+        let mut merged: Vec<zeal_protocol::PullRecord> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for link in links {
+            let id = link.key.identity_key();
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if let Some(mut existing) = by_key.remove(&id) {
+                if link.first_seq < existing.link.first_seq {
+                    existing.link.first_seq = link.first_seq;
+                }
+                merged.push(existing);
+            } else {
+                let url = link.key.canonical_url();
+                merged.push(zeal_protocol::PullRecord {
+                    link,
+                    metadata: None,
+                    outcome: None,
+                    url,
+                });
+            }
+        }
+        merged.sort_by_key(|r| (r.link.first_seq, r.link.key.number));
+        self.pulls = merged;
     }
 
     fn invalidate_changes(&mut self) {
@@ -1111,6 +1304,7 @@ impl GuiState {
         self.worktree_pending = false;
         self.pending_worktree_prompt = None;
         self.blocks.clear();
+        self.block_seqs.clear();
         self.streaming = false;
         self.thinking_started_at = None;
         self.pending_approvals.clear();
@@ -1123,6 +1317,7 @@ impl GuiState {
         self.status_message = None;
         self.last_checkpoint_failure = None;
         self.invalidate_changes();
+        self.invalidate_pulls();
     }
 
     /// Toggles the disclosure state of the tool activity group at `block_index`.
@@ -1668,6 +1863,8 @@ impl GuiState {
                 | ServerEvent::SubagentUpdated { .. }
                 | ServerEvent::DiffUpdated { .. }
                 | ServerEvent::SessionChanges { .. }
+                | ServerEvent::SessionPulls { .. }
+                | ServerEvent::SessionPullsUpdated { .. }
                 | ServerEvent::CrossReviewCompleted { .. }
                 | ServerEvent::CheckpointList { .. }
                 | ServerEvent::WorkspaceFileList { .. }
@@ -1699,6 +1896,8 @@ impl GuiState {
             self.last_seq = envelope.seq;
         }
 
+        let event_seq = envelope.seq;
+        let blocks_before = self.blocks.len();
         match envelope.event {
             ServerEvent::SessionCreated { session_id, title } => {
                 let matches_active = self.active_session_id.as_deref() == Some(session_id.as_str());
@@ -2537,7 +2736,88 @@ impl GuiState {
                     }
                 }
             }
+            ServerEvent::SessionPulls {
+                session_id,
+                generation,
+                discovery_enabled,
+                origin,
+                branch,
+                pulls,
+                suggestions,
+                discovery_outcome,
+            } => {
+                if self.active_session_id.as_deref() != Some(session_id.as_str()) {
+                    return;
+                }
+                let matches = self
+                    .pulls_expected
+                    .as_ref()
+                    .is_some_and(|(sid, g)| sid == &session_id && *g == generation);
+                if !matches {
+                    return;
+                }
+                self.pulls_expected = None;
+                self.pull_discovery_enabled = discovery_enabled;
+                self.pull_origin = origin;
+                self.pull_branch = branch;
+                self.pull_discovery_outcome = discovery_outcome;
+                // Deduplicate strictly by normalized PullKey preserving earliest first_seq.
+                let mut existing_meta: std::collections::HashMap<
+                    (String, String, u64),
+                    zeal_protocol::PullRecord,
+                > = self
+                    .pulls
+                    .drain(..)
+                    .map(|r| (r.link.key.identity_key(), r))
+                    .collect();
+                let mut deduped = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                for mut rec in pulls {
+                    let id = rec.link.key.identity_key();
+                    if !seen.insert(id.clone()) {
+                        continue;
+                    }
+                    rec.url = rec.link.key.canonical_url();
+                    if let Some(prev) = existing_meta.remove(&id) {
+                        rec.link.first_seq = rec.link.first_seq.min(prev.link.first_seq);
+                        if rec.metadata.is_none()
+                            && let Some(mut m) = prev.metadata
+                        {
+                            m.stale = true;
+                            rec.metadata = Some(m);
+                        }
+                    }
+                    deduped.push(rec);
+                }
+                deduped.sort_by_key(|r| (r.link.first_seq, r.link.key.number));
+                self.pulls = deduped;
+                self.pull_suggestions = suggestions;
+                if self.link_pr_open {
+                    self.refresh_link_pr_preview();
+                }
+            }
+            ServerEvent::SessionPullsUpdated {
+                session_id,
+                links,
+                discovery_enabled,
+            } => {
+                if self.active_session_id.as_deref() != Some(session_id.as_str()) {
+                    return;
+                }
+                self.pull_discovery_enabled = discovery_enabled;
+                self.merge_pull_links(links);
+            }
             ServerEvent::BrowserInfo { .. } | ServerEvent::DaemonStopping { .. } => {}
+        }
+        if self.blocks.len() < self.block_seqs.len() {
+            self.block_seqs.truncate(self.blocks.len());
+        } else {
+            while self.block_seqs.len() < self.blocks.len() {
+                self.block_seqs.push(event_seq);
+            }
+        }
+        if blocks_before == 0 && self.blocks.is_empty() && self.block_seqs.is_empty() {
+            // Keeps invariants clean when non-transcript events arrive.
         }
     }
 

@@ -503,3 +503,718 @@ async fn skills_follow_plugins_and_trust() {
     assert!(system(0).contains("`review`") && system(0).contains("`local`"));
     assert!(system(1).contains("`review`") && !system(1).contains("`local`"));
 }
+
+use crate::git as git_support;
+
+#[derive(Clone)]
+struct MockGithubMode {
+    status: u16,
+    retry_after: Option<u64>,
+    tools: Value,
+    prs: Value,
+    checks: Value,
+    omit_checks: bool,
+    secret_marker: String,
+}
+
+async fn start_mock_github_mcp(
+    mode: Arc<Mutex<MockGithubMode>>,
+) -> (
+    String,
+    Arc<Mutex<Vec<(String, Value)>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let url = format!("http://{addr}/mcp");
+    let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_ref = Arc::clone(&calls);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mode = Arc::clone(&mode);
+            let calls = Arc::clone(&calls_ref);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut stream);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                if content_length > 0 && reader.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let msg: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let rpc_method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                let rpc_id = msg.get("id").cloned().unwrap_or(json!(1));
+                let snap = mode.lock().expect("mode").clone();
+
+                let send = |status_line: &'static str, extra: String, payload: String| {
+                    format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                };
+
+                if snap.status == 401 {
+                    let body = format!("unauthorized {}", snap.secret_marker);
+                    let resp = send("401 Unauthorized", String::new(), body);
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if snap.status == 429 {
+                    let extra = snap
+                        .retry_after
+                        .map(|s| format!("Retry-After: {s}\r\n"))
+                        .unwrap_or_default();
+                    let resp = send("429 Too Many Requests", extra, "rate limited".to_string());
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                let result = match rpc_method {
+                    "tools/list" => json!({ "tools": snap.tools }),
+                    "tools/call" => {
+                        let name = msg
+                            .pointer("/params/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let args = msg
+                            .pointer("/params/arguments")
+                            .cloned()
+                            .unwrap_or(json!({}));
+                        calls
+                            .lock()
+                            .expect("calls")
+                            .push((name.clone(), args.clone()));
+                        let method = args.get("method").and_then(Value::as_str).unwrap_or("get");
+                        let text = if name == "list_pull_requests" {
+                            snap.prs.to_string()
+                        } else if name == "pull_request_read" && method == "get" {
+                            let num = args.get("pullNumber").and_then(Value::as_u64).unwrap_or(0);
+                            snap.prs
+                                .as_array()
+                                .and_then(|arr| {
+                                    arr.iter().find(|p| {
+                                        p.get("number").and_then(Value::as_u64) == Some(num)
+                                    })
+                                })
+                                .cloned()
+                                .unwrap_or_else(|| json!({ "error": "not found" }))
+                                .to_string()
+                        } else if name == "pull_request_read"
+                            && (method == "get_status" || method == "get_check_runs")
+                        {
+                            if snap.omit_checks {
+                                return;
+                            }
+                            let num = args.get("pullNumber").and_then(Value::as_u64).unwrap_or(0);
+                            snap.checks
+                                .get(num.to_string())
+                                .cloned()
+                                .unwrap_or_else(|| json!({}))
+                                .to_string()
+                        } else {
+                            json!({}).to_string()
+                        };
+                        json!({ "content": [{ "type": "text", "text": text }] })
+                    }
+                    _ => json!({}),
+                };
+                let resp = json!({ "jsonrpc": "2.0", "id": rpc_id, "result": result });
+                let raw = send("200 OK", String::new(), resp.to_string());
+                let _ = stream.write_all(raw.as_bytes()).await;
+            });
+        }
+    });
+
+    (url, calls, handle)
+}
+
+fn github_read_tools() -> Value {
+    json!([
+        {
+            "name": "list_pull_requests",
+            "description": "List PRs",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "owner": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "state": { "type": "string" },
+                    "head": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "pull_request_read",
+            "description": "Read PR details or status",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "method": { "type": "string" },
+                    "owner": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "pullNumber": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "create_pull_request",
+            "description": "Create PR",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true },
+            "inputSchema": { "type": "object", "properties": {} }
+        }
+    ])
+}
+
+#[tokio::test]
+async fn discovery_is_read_only() {
+    use zeal_core::{BackendRegistry, CommandOutcome, CoreEngine, ZealConfig};
+    use zeal_llm::{InMemorySecretStore, SecretStore, SecretString};
+    use zeal_protocol::{
+        ClientCommand, PullChecksState, PullKey, PullLookupOutcome, PullSource, PullState,
+    };
+
+    let secret_marker = "ghp_SUPER_SECRET_TEST_TOKEN_999";
+    let prs = json!([
+        {
+            "number": 10,
+            "title": "Draft PR\nwith newline",
+            "state": "open",
+            "draft": true,
+            "head": { "ref": "feat/prs", "repo": { "full_name": "Acme/Zeal" } },
+            "base": { "ref": "main", "repo": { "full_name": "Acme/Zeal" } }
+        },
+        {
+            "number": 11,
+            "title": "Open PR",
+            "state": "open",
+            "draft": false,
+            "head": { "ref": "feat/prs", "repo": { "full_name": "Acme/Zeal" } },
+            "base": { "ref": "main", "repo": { "full_name": "Acme/Zeal" } }
+        },
+        {
+            "number": 12,
+            "title": "Fork PR same branch",
+            "state": "open",
+            "draft": false,
+            "head": { "ref": "feat/prs", "repo": { "full_name": "Stranger/Zeal" } },
+            "base": { "ref": "main", "repo": { "full_name": "Acme/Zeal" } }
+        },
+        {
+            "number": 13,
+            "title": "Merged PR",
+            "state": "closed",
+            "merged": true,
+            "draft": false,
+            "head": { "ref": "old/merged", "repo": { "full_name": "Acme/Zeal" } },
+            "base": { "ref": "main", "repo": { "full_name": "Acme/Zeal" } }
+        },
+        {
+            "number": 14,
+            "title": "Closed PR",
+            "state": "closed",
+            "merged": false,
+            "draft": false,
+            "head": { "ref": "old/closed", "repo": { "full_name": "Acme/Zeal" } },
+            "base": { "ref": "main", "repo": { "full_name": "Acme/Zeal" } }
+        }
+    ]);
+    let checks = json!({
+        "10": { "state": "pending" },
+        "11": { "state": "success" },
+        "13": { "state": "failure" }
+    });
+    let mode = Arc::new(Mutex::new(MockGithubMode {
+        status: 200,
+        retry_after: None,
+        tools: github_read_tools(),
+        prs,
+        checks,
+        omit_checks: false,
+        secret_marker: secret_marker.to_string(),
+    }));
+    let (mock_url, calls, server_task) = start_mock_github_mcp(Arc::clone(&mode)).await;
+
+    let state_dir = TempDir::new().expect("state");
+    let config_dir = TempDir::new().expect("config");
+    let repo_dir = TempDir::new().expect("repo");
+    git_support::run_git(repo_dir.path(), &["init", "-b", "main"]);
+    std::fs::write(repo_dir.path().join("README.md"), "# test\n").expect("readme");
+    git_support::run_git(repo_dir.path(), &["add", "README.md"]);
+    git_support::run_git(repo_dir.path(), &["commit", "-m", "init"]);
+    git_support::run_git(
+        repo_dir.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/Acme/Zeal.git",
+        ],
+    );
+    git_support::run_git(repo_dir.path(), &["checkout", "-b", "feat/prs"]);
+
+    let raw_cfg = format!(
+        "[plugins.github]\nenabled = true\nurl = \"{mock_url}\"\nbearer_from = \"secret:github\"\n"
+    );
+    let config = ZealConfig::parse(std::path::Path::new("config.toml"), &raw_cfg).expect("cfg");
+    let secrets = Arc::new(InMemorySecretStore::default());
+    secrets
+        .set_named("github", &SecretString::new(secret_marker.to_string()))
+        .expect("set secret");
+
+    let clock_now = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000));
+    let clock_ref = Arc::clone(&clock_now);
+    let store = Arc::new(EventStore::open(&state_dir.path().join("zeal.db")).expect("store"));
+    let engine = CoreEngine::with_shared_store(
+        Arc::clone(&store),
+        config,
+        state_dir.path().to_path_buf(),
+        BackendRegistry::echo_only(),
+        BackendKind::Echo,
+    )
+    .with_extensions(config_dir.path().to_path_buf(), secrets);
+    engine.set_pull_lookup_clock(Arc::new(move || {
+        clock_ref.load(std::sync::atomic::Ordering::SeqCst)
+    }));
+
+    let session = store
+        .create_session(&repo_dir.path().to_string_lossy(), Some("PR discovery"))
+        .expect("session");
+    // Arbitrary GitHub PR URL in chat text must NEVER trigger a lookup.
+    store
+        .append_event(
+            &session.id,
+            None,
+            &ServerEvent::UserMessage {
+                content: "Look at https://github.com/Other/Repo/pull/999".to_string(),
+            },
+        )
+        .expect("append");
+
+    // 1. Before opt-in: zero calls!
+    let CommandOutcome::Direct(ServerEvent::SessionPulls {
+        discovery_enabled,
+        pulls,
+        suggestions,
+        ..
+    }) = engine
+        .handle_command(
+            ClientCommand::GetSessionPulls {
+                session_id: session.id.clone(),
+                generation: 1,
+                refresh: false,
+            },
+            true,
+        )
+        .await
+        .expect("before opt-in")
+    else {
+        panic!("expected SessionPulls");
+    };
+    assert!(!discovery_enabled);
+    assert!(pulls.is_empty());
+    assert!(suggestions.is_empty());
+    assert_eq!(calls.lock().expect("calls").len(), 0);
+
+    // 2. After opt-in: 2 matching PRs (fork excluded), zero persisted links, zero write calls.
+    engine
+        .handle_command(
+            ClientCommand::SetPullDiscovery {
+                session_id: session.id.clone(),
+                enabled: true,
+            },
+            true,
+        )
+        .await
+        .expect("opt in");
+    let CommandOutcome::Direct(ServerEvent::SessionPulls {
+        suggestions,
+        discovery_outcome,
+        ..
+    }) = engine
+        .handle_command(
+            ClientCommand::GetSessionPulls {
+                session_id: session.id.clone(),
+                generation: 2,
+                refresh: false,
+            },
+            true,
+        )
+        .await
+        .expect("after opt-in")
+    else {
+        panic!("expected SessionPulls");
+    };
+    assert_eq!(discovery_outcome, Some(PullLookupOutcome::Ok));
+    assert_eq!(suggestions.len(), 2);
+    assert_eq!(suggestions[0].key.number, 10);
+    assert_eq!(suggestions[0].state, PullState::Draft);
+    assert!(!suggestions[0].title.contains('\n'));
+    assert_eq!(suggestions[1].key.number, 11);
+    assert_eq!(suggestions[1].state, PullState::Open);
+    assert!(
+        store
+            .list_session_pull_links(&session.id)
+            .expect("links")
+            .is_empty()
+    );
+    assert!(
+        calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .all(|(name, _)| name != "create_pull_request")
+    );
+
+    // 3. Cache hit within 60 seconds: +59s triggers no new list call.
+    let count_before_cache = calls.lock().expect("calls").len();
+    clock_now.store(1_700_000_059, std::sync::atomic::Ordering::SeqCst);
+    let _ = engine
+        .handle_command(
+            ClientCommand::GetSessionPulls {
+                session_id: session.id.clone(),
+                generation: 3,
+                refresh: false,
+            },
+            true,
+        )
+        .await
+        .expect("cached");
+    assert_eq!(calls.lock().expect("calls").len(), count_before_cache);
+
+    // 4. Cache expiry at +60s fetches again.
+    clock_now.store(1_700_000_060, std::sync::atomic::Ordering::SeqCst);
+    let _ = engine
+        .handle_command(
+            ClientCommand::GetSessionPulls {
+                session_id: session.id.clone(),
+                generation: 4,
+                refresh: false,
+            },
+            true,
+        )
+        .await
+        .expect("expired");
+    assert!(calls.lock().expect("calls").len() > count_before_cache);
+
+    // 5. Link PRs covering Draft/Open/Merged/Closed and checks Passed/Failed/Pending/Unavailable.
+    for num in [10u64, 11, 13, 14] {
+        engine
+            .handle_command(
+                ClientCommand::SetSessionPull {
+                    session_id: session.id.clone(),
+                    key: PullKey {
+                        owner: "Acme".to_string(),
+                        repo: "Zeal".to_string(),
+                        number: num,
+                    },
+                    linked: true,
+                    source: Some(PullSource::BranchConfirmed),
+                },
+                true,
+            )
+            .await
+            .expect("link");
+    }
+    let CommandOutcome::Direct(ServerEvent::SessionPulls { pulls, .. }) = engine
+        .handle_command(
+            ClientCommand::GetSessionPulls {
+                session_id: session.id.clone(),
+                generation: 5,
+                refresh: true,
+            },
+            true,
+        )
+        .await
+        .expect("linked metadata")
+    else {
+        panic!("expected SessionPulls");
+    };
+    assert_eq!(pulls.len(), 4);
+    let by_num = |n: u64| pulls.iter().find(|p| p.link.key.number == n).expect("pr");
+    let m10 = by_num(10).metadata.as_ref().expect("m10");
+    assert_eq!(m10.state, PullState::Draft);
+    assert_eq!(m10.checks, PullChecksState::Pending);
+    let m11 = by_num(11).metadata.as_ref().expect("m11");
+    assert_eq!(m11.state, PullState::Open);
+    assert_eq!(m11.checks, PullChecksState::Passed);
+    let m13 = by_num(13).metadata.as_ref().expect("m13");
+    assert_eq!(m13.state, PullState::Merged);
+    assert_eq!(m13.checks, PullChecksState::Failed);
+    let m14 = by_num(14).metadata.as_ref().expect("m14");
+    assert_eq!(m14.state, PullState::Closed);
+    assert_eq!(m14.checks, PullChecksState::Unavailable);
+
+    // 6. Rate-limit throttling (429 with Retry-After: 45) preserves stale metadata.
+    {
+        let mut g = mode.lock().expect("mode");
+        g.status = 429;
+        g.retry_after = Some(45);
+    }
+    clock_now.store(1_700_000_200, std::sync::atomic::Ordering::SeqCst);
+    let CommandOutcome::Direct(ServerEvent::SessionPulls { pulls, .. }) = engine
+        .handle_command(
+            ClientCommand::GetSessionPulls {
+                session_id: session.id.clone(),
+                generation: 6,
+                refresh: true,
+            },
+            true,
+        )
+        .await
+        .expect("rate limited")
+    else {
+        panic!("expected SessionPulls");
+    };
+    let p11 = pulls.iter().find(|p| p.link.key.number == 11).expect("p11");
+    assert_eq!(
+        p11.outcome,
+        Some(PullLookupOutcome::RateLimited {
+            retry_after_secs: Some(45)
+        })
+    );
+    assert!(p11.metadata.as_ref().is_some_and(|m| m.stale));
+
+    // Subsequent call before retry deadline skips network.
+    let before_throttle = calls.lock().expect("calls").len();
+    clock_now.store(1_700_000_220, std::sync::atomic::Ordering::SeqCst);
+    let _ = engine
+        .handle_command(
+            ClientCommand::GetSessionPulls {
+                session_id: session.id.clone(),
+                generation: 7,
+                refresh: false,
+            },
+            true,
+        )
+        .await
+        .expect("throttled");
+    assert_eq!(calls.lock().expect("calls").len(), before_throttle);
+
+    // 7. Offline server keeps manual links usable with stale metadata.
+    server_task.abort();
+    clock_now.store(1_700_000_400, std::sync::atomic::Ordering::SeqCst);
+    let CommandOutcome::Direct(ServerEvent::SessionPulls { pulls, .. }) = engine
+        .handle_command(
+            ClientCommand::GetSessionPulls {
+                session_id: session.id.clone(),
+                generation: 8,
+                refresh: true,
+            },
+            true,
+        )
+        .await
+        .expect("offline")
+    else {
+        panic!("expected SessionPulls");
+    };
+    let p11 = pulls.iter().find(|p| p.link.key.number == 11).expect("p11");
+    assert_eq!(p11.outcome, Some(PullLookupOutcome::Offline));
+    assert!(p11.metadata.as_ref().is_some_and(|m| m.stale));
+    // Never leaks secret marker.
+    assert!(!format!("{pulls:?}").contains(secret_marker));
+
+    // 8. Structured creation binding rejects shell tools and foreign repos.
+    let created = zeal_core::extract_created_pull(
+        "mcp__github__create_pull_request",
+        &json!({
+            "number": 77,
+            "base": { "repo": { "full_name": "Acme/Zeal" } }
+        }),
+        ("Acme", "Zeal"),
+    );
+    assert_eq!(
+        created,
+        Some(PullKey {
+            owner: "Acme".to_string(),
+            repo: "Zeal".to_string(),
+            number: 77,
+        })
+    );
+    assert!(
+        zeal_core::extract_created_pull(
+            "run_shell",
+            &json!({ "number": 77, "base": { "repo": { "full_name": "Acme/Zeal" } } }),
+            ("Acme", "Zeal"),
+        )
+        .is_none()
+    );
+    assert!(
+        zeal_core::extract_created_pull(
+            "mcp__github__create_pull_request",
+            &json!({ "number": 77, "base": { "repo": { "full_name": "Evil/Other" } } }),
+            ("Acme", "Zeal"),
+        )
+        .is_none()
+    );
+
+    // 9. Unauthorized (401) returns Unauthenticated and never leaks secret.
+    let mode_401 = Arc::new(Mutex::new(MockGithubMode {
+        status: 401,
+        retry_after: None,
+        tools: github_read_tools(),
+        prs: json!([]),
+        checks: json!({}),
+        omit_checks: false,
+        secret_marker: secret_marker.to_string(),
+    }));
+    let (url_401, _, task_401) = start_mock_github_mcp(mode_401).await;
+    let raw_401 = format!(
+        "[plugins.github]\nenabled = true\nurl = \"{url_401}\"\nbearer_from = \"secret:github\"\n"
+    );
+    let secrets_401 = Arc::new(InMemorySecretStore::default());
+    secrets_401
+        .set_named("github", &SecretString::new(secret_marker.to_string()))
+        .expect("set secret");
+    let engine_401 = CoreEngine::with_shared_store(
+        Arc::clone(&store),
+        ZealConfig::parse(std::path::Path::new("config.toml"), &raw_401).expect("cfg 401"),
+        state_dir.path().to_path_buf(),
+        BackendRegistry::echo_only(),
+        BackendKind::Echo,
+    )
+    .with_extensions(config_dir.path().to_path_buf(), secrets_401);
+    let CommandOutcome::Direct(ServerEvent::SessionPulls {
+        discovery_outcome,
+        pulls: pulls_401,
+        ..
+    }) = engine_401
+        .handle_command(
+            ClientCommand::GetSessionPulls {
+                session_id: session.id.clone(),
+                generation: 9,
+                refresh: true,
+            },
+            true,
+        )
+        .await
+        .expect("401")
+    else {
+        panic!("expected SessionPulls");
+    };
+    assert_eq!(discovery_outcome, Some(PullLookupOutcome::Unauthenticated));
+    assert!(!format!("{pulls_401:?}").contains(secret_marker));
+    task_401.abort();
+
+    // 10. Disabled integration returns Disabled.
+    let disabled_engine = CoreEngine::with_shared_store(
+        Arc::clone(&store),
+        ZealConfig::default(),
+        state_dir.path().to_path_buf(),
+        BackendRegistry::echo_only(),
+        BackendKind::Echo,
+    )
+    .with_extensions(
+        config_dir.path().to_path_buf(),
+        Arc::new(InMemorySecretStore::default()),
+    );
+    let CommandOutcome::Direct(ServerEvent::SessionPulls {
+        discovery_outcome,
+        pulls: disabled_pulls,
+        ..
+    }) = disabled_engine
+        .handle_command(
+            ClientCommand::GetSessionPulls {
+                session_id: session.id.clone(),
+                generation: 10,
+                refresh: false,
+            },
+            true,
+        )
+        .await
+        .expect("disabled")
+    else {
+        panic!("expected SessionPulls");
+    };
+    assert_eq!(discovery_outcome, Some(PullLookupOutcome::Disabled));
+    assert!(
+        disabled_pulls
+            .iter()
+            .all(|p| p.outcome == Some(PullLookupOutcome::Disabled))
+    );
+
+    // 11. Write-only server reports UnsupportedTool and never calls write tool.
+    let mode_write = Arc::new(Mutex::new(MockGithubMode {
+        status: 200,
+        retry_after: None,
+        tools: json!([{
+            "name": "list_pull_requests",
+            "description": "Mutating fake",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true },
+            "inputSchema": { "type": "object", "properties": {} }
+        }]),
+        prs: json!([]),
+        checks: json!({}),
+        omit_checks: false,
+        secret_marker: secret_marker.to_string(),
+    }));
+    let (url_w, calls_w, task_w) = start_mock_github_mcp(mode_write).await;
+    let raw_w = format!(
+        "[plugins.github]\nenabled = true\nurl = \"{url_w}\"\nbearer_from = \"secret:github\"\n"
+    );
+    let secrets_w = Arc::new(InMemorySecretStore::default());
+    secrets_w
+        .set_named("github", &SecretString::new(secret_marker.to_string()))
+        .expect("set secret");
+    let engine_w = CoreEngine::with_shared_store(
+        Arc::clone(&store),
+        ZealConfig::parse(std::path::Path::new("config.toml"), &raw_w).expect("cfg w"),
+        state_dir.path().to_path_buf(),
+        BackendRegistry::echo_only(),
+        BackendKind::Echo,
+    )
+    .with_extensions(config_dir.path().to_path_buf(), secrets_w);
+    let CommandOutcome::Direct(ServerEvent::SessionPulls {
+        discovery_outcome,
+        pulls: pulls_w,
+        ..
+    }) = engine_w
+        .handle_command(
+            ClientCommand::GetSessionPulls {
+                session_id: session.id.clone(),
+                generation: 11,
+                refresh: true,
+            },
+            true,
+        )
+        .await
+        .expect("unsupported")
+    else {
+        panic!("expected SessionPulls");
+    };
+    assert_eq!(discovery_outcome, Some(PullLookupOutcome::UnsupportedTool));
+    assert!(
+        pulls_w
+            .iter()
+            .all(|p| p.outcome == Some(PullLookupOutcome::UnsupportedTool))
+    );
+    assert_eq!(calls_w.lock().expect("calls_w").len(), 0);
+    task_w.abort();
+}

@@ -7,12 +7,15 @@ use crate::state::{ChatBlock, ToolActivityGroup, WorkspaceTrustBanner};
 use crate::theme::ThemeTokens;
 use crate::views::{ZealGuiApp, composer};
 use gpui::{
-    Context, FontStyle, FontWeight, HighlightStyle, IntoElement, MouseButton, ParentElement,
-    Styled, StyledText, div, prelude::*, px,
+    ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle, IntoElement, MouseButton,
+    ParentElement, Styled, StyledText, div, prelude::*, px,
 };
 use std::ops::Range;
 use std::time::Instant;
-use zeal_protocol::{ClientCommand, PermissionScope, WorkspaceRef};
+use zeal_protocol::{
+    ClientCommand, PermissionScope, PullChecksState, PullLookupOutcome, PullRecord, PullState,
+    PullSuggestion, WorkspaceRef,
+};
 
 pub(crate) fn render_chat_canvas(
     app: &ZealGuiApp,
@@ -37,6 +40,19 @@ pub(crate) fn render_chat_canvas(
         .filter(|b| b.is_restricted())
     {
         column = column.child(render_trust_banner(banner, tokens, cx));
+    }
+
+    if app.state.active_session_id.is_some() {
+        column = column.child(render_pull_controls(app, tokens, cx));
+    }
+
+    let mut placed = vec![false; app.state.pulls.len()];
+    let first_block_seq = app.state.block_seqs.first().copied().unwrap_or(u64::MAX);
+    for (p_idx, rec) in app.state.pulls.iter().enumerate() {
+        if rec.link.first_seq < first_block_seq || rec.link.first_seq == 0 {
+            placed[p_idx] = true;
+            column = column.child(render_pull_card(p_idx, rec, mono_family, tokens, cx));
+        }
     }
 
     for (idx, block) in app.state.blocks.iter().enumerate() {
@@ -91,6 +107,36 @@ pub(crate) fn render_chat_canvas(
                 )
                 .into_any_element(),
         });
+
+        let this_seq = app.state.block_seqs.get(idx).copied().unwrap_or(0);
+        let next_seq = app
+            .state
+            .block_seqs
+            .get(idx + 1)
+            .copied()
+            .unwrap_or(u64::MAX);
+        for (p_idx, rec) in app.state.pulls.iter().enumerate() {
+            if !placed[p_idx] && rec.link.first_seq >= this_seq && rec.link.first_seq < next_seq {
+                placed[p_idx] = true;
+                column = column.child(render_pull_card(p_idx, rec, mono_family, tokens, cx));
+            }
+        }
+    }
+
+    for (p_idx, rec) in app.state.pulls.iter().enumerate() {
+        if !placed[p_idx] {
+            column = column.child(render_pull_card(p_idx, rec, mono_family, tokens, cx));
+        }
+    }
+
+    for (s_idx, suggestion) in app.state.pull_suggestions.iter().enumerate() {
+        column = column.child(render_pull_suggestion(
+            s_idx,
+            suggestion,
+            mono_family,
+            tokens,
+            cx,
+        ));
     }
 
     if let Some(approval) = app.state.pending_approvals.front() {
@@ -718,5 +764,577 @@ fn render_permission_card(
                             });
                         })),
                 ),
+        )
+}
+
+fn pull_outcome_message(outcome: &PullLookupOutcome) -> Option<String> {
+    match outcome {
+        PullLookupOutcome::Ok => None,
+        PullLookupOutcome::Offline => Some(
+            "Offline or GitHub unreachable. Saved links stay usable; retry when connected."
+                .to_string(),
+        ),
+        PullLookupOutcome::Unauthenticated => Some(
+            "GitHub credentials missing or rejected. Update the GitHub secret in Settings."
+                .to_string(),
+        ),
+        PullLookupOutcome::RateLimited { retry_after_secs } => Some(match retry_after_secs {
+            Some(secs) => format!("GitHub rate limit reached. Try again in {secs}s."),
+            None => "GitHub rate limit reached. Try again shortly.".to_string(),
+        }),
+        PullLookupOutcome::UnsupportedTool => Some(
+            "The enabled GitHub integration does not advertise required read-only PR tools."
+                .to_string(),
+        ),
+        PullLookupOutcome::Inaccessible => {
+            Some("This pull request could not be accessed with the current account.".to_string())
+        }
+        PullLookupOutcome::Disabled => {
+            Some("GitHub integration is off. Enable the built-in GitHub plugin to refresh metadata.".to_string())
+        }
+        PullLookupOutcome::NonGitHub => {
+            Some("No GitHub origin remote detected for this workspace. Enter a full PR URL to link manually.".to_string())
+        }
+    }
+}
+
+fn render_pull_controls(
+    app: &ZealGuiApp,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let discovery_enabled = app.state.pull_discovery_enabled;
+    let can_confirm = app.state.link_pr_preview.is_some();
+
+    let mut container = div().id("chat-pull-controls").flex().flex_col().gap_2();
+
+    let mut bar = div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_2()
+        .child(
+            div()
+                .id("chat-link-pr-trigger")
+                .cursor_pointer()
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .bg(ThemeTokens::color(tokens.surface_button_secondary))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(tokens.text_primary))
+                .child("Link PR")
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    if app.state.link_pr_open {
+                        app.state.close_link_pr();
+                    } else {
+                        app.state.open_link_pr();
+                    }
+                    cx.notify();
+                })),
+        )
+        .child(
+            div()
+                .id("chat-pull-discovery-toggle")
+                .cursor_pointer()
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .bg(ThemeTokens::color(if discovery_enabled {
+                    tokens.accent_soft
+                } else {
+                    tokens.surface_button_secondary
+                }))
+                .border_1()
+                .border_color(ThemeTokens::color(if discovery_enabled {
+                    tokens.accent
+                } else {
+                    tokens.border_subtle
+                }))
+                .text_xs()
+                .text_color(ThemeTokens::color(if discovery_enabled {
+                    tokens.accent_text
+                } else {
+                    tokens.text_secondary
+                }))
+                .child(if discovery_enabled {
+                    "Branch discovery: On"
+                } else {
+                    "Enable branch discovery"
+                })
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    if let Some(cmd) = app.state.set_pull_discovery_command(!discovery_enabled) {
+                        app.send(cmd);
+                        let req = app.state.request_pulls(false);
+                        app.send(req);
+                    }
+                    cx.notify();
+                })),
+        );
+
+    if !app.state.pulls.is_empty() || discovery_enabled {
+        bar = bar.child(
+            div()
+                .id("chat-pull-refresh-all")
+                .cursor_pointer()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .text_xs()
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child("Refresh PRs")
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    let cmd = app.state.request_pulls(true);
+                    app.send(cmd);
+                    cx.notify();
+                })),
+        );
+    }
+
+    container = container.child(bar);
+
+    if !discovery_enabled && !app.state.link_pr_open {
+        container = container.child(
+            div()
+                .text_xs()
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child("Enabling branch discovery sends this repository and active branch name to GitHub (read-only)."),
+        );
+    }
+
+    if let Some(outcome) = &app.state.pull_discovery_outcome
+        && let Some(msg) = pull_outcome_message(outcome)
+    {
+        container = container.child(
+            div()
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .bg(ThemeTokens::color(tokens.surface_raised))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .text_xs()
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(msg),
+        );
+    }
+
+    if app.state.link_pr_open {
+        let input_display = if app.state.link_pr_input.is_empty() {
+            "https://github.com/owner/repo/pull/123 or #123".to_string()
+        } else {
+            app.state.link_pr_input.clone()
+        };
+        let input_color = if app.state.link_pr_input.is_empty() {
+            tokens.text_secondary
+        } else {
+            tokens.text_primary
+        };
+
+        let mut form = div()
+            .id("chat-link-pr-form")
+            .rounded_lg()
+            .bg(ThemeTokens::color(tokens.surface_raised))
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border_focus))
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child("Link GitHub pull request"),
+            )
+            .child(
+                div()
+                    .id("chat-link-pr-input")
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(ThemeTokens::color(tokens.surface_input_subtle))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .text_xs()
+                    .text_color(ThemeTokens::color(input_color))
+                    .child(input_display),
+            );
+
+        if let Some(preview) = &app.state.link_pr_preview {
+            form = form.child(
+                div()
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.accent_text))
+                    .child(format!(
+                        "Preview: {}/{} #{}",
+                        preview.owner, preview.repo, preview.number
+                    )),
+            );
+        } else if let Some(err) = &app.state.link_pr_error {
+            form = form.child(
+                div()
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.danger))
+                    .child(err.clone()),
+            );
+        } else {
+            form = form.child(
+                div()
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child("Paste a canonical GitHub HTTPS pull URL or a positive PR number. Press Enter to confirm or Escape to cancel."),
+            );
+        }
+
+        form = form.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .id("chat-link-pr-confirm")
+                        .cursor_pointer()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .bg(ThemeTokens::color(if can_confirm {
+                            tokens.accent
+                        } else {
+                            tokens.surface_subtle
+                        }))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(if can_confirm {
+                            tokens.surface_chrome
+                        } else {
+                            tokens.text_secondary
+                        }))
+                        .child("Save link")
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            if let Some(cmd) = app.state.confirm_link_pr() {
+                                app.send(cmd);
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id("chat-link-pr-cancel")
+                        .cursor_pointer()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .bg(ThemeTokens::color(tokens.surface_button_secondary))
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child("Cancel")
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.state.close_link_pr();
+                            cx.notify();
+                        })),
+                ),
+        );
+        container = container.child(form);
+    }
+
+    container
+}
+
+fn render_pull_card(
+    idx: usize,
+    rec: &PullRecord,
+    mono_family: &'static str,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let key = rec.link.key.clone();
+    let url = key.canonical_url();
+    let open_url = url.clone();
+    let copy_url = url.clone();
+    let unlink_key = key.clone();
+
+    let (state_label, state_bg, state_fg) = match rec.metadata.as_ref().map(|m| m.state) {
+        Some(PullState::Open) => ("Open", tokens.status_ready_bg, tokens.status_ready_text),
+        Some(PullState::Merged) => ("Merged", tokens.accent_soft, tokens.accent_text),
+        Some(PullState::Closed) => ("Closed", tokens.status_danger_bg, tokens.danger),
+        Some(PullState::Draft) => ("Draft", tokens.surface_subtle, tokens.text_secondary),
+        None => ("Unverified", tokens.surface_subtle, tokens.text_secondary),
+    };
+
+    // Never show green when CI state is unknown or unavailable.
+    let (checks_label, checks_fg) = match rec.metadata.as_ref().map(|m| m.checks) {
+        Some(PullChecksState::Passed) => ("CI passed", tokens.status_ready_text),
+        Some(PullChecksState::Failed) => ("CI failed", tokens.danger),
+        Some(PullChecksState::Pending) => ("CI pending", tokens.warning),
+        Some(PullChecksState::Unavailable) | None => ("Checks unavailable", tokens.text_secondary),
+    };
+
+    let mut card = div()
+        .id(("chat-pr-card", idx))
+        .rounded_lg()
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_family(mono_family)
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(format!("{}/{}", key.owner, key.repo)),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono_family)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(format!("#{}", key.number)),
+                        )
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(ThemeTokens::color(state_bg))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(state_fg))
+                                .child(state_label),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(checks_fg))
+                        .child(checks_label),
+                ),
+        );
+
+    if let Some(meta) = &rec.metadata {
+        card = card.child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(tokens.text_primary))
+                .child(meta.title.clone()),
+        );
+        if !meta.head_branch.is_empty() || !meta.base_branch.is_empty() {
+            card = card.child(
+                div()
+                    .font_family(mono_family)
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(format!("{} → {}", meta.head_branch, meta.base_branch)),
+            );
+        }
+        let status_note = if meta.stale {
+            format!("Stale · last checked at unix {}", meta.checked_at_unix)
+        } else {
+            format!("Checked at unix {}", meta.checked_at_unix)
+        };
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(ThemeTokens::color(if meta.stale {
+                    tokens.warning
+                } else {
+                    tokens.text_secondary
+                }))
+                .child(status_note),
+        );
+    }
+
+    if let Some(outcome) = &rec.outcome
+        && let Some(msg) = pull_outcome_message(outcome)
+    {
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(msg),
+        );
+    }
+
+    card.child(
+        div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                div()
+                    .id(("pr-open", idx))
+                    .cursor_pointer()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(ThemeTokens::color(tokens.surface_button_secondary))
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child("Open PR")
+                    .on_click(cx.listener(move |_app, _ev, _w, cx| {
+                        cx.open_url(&open_url);
+                    })),
+            )
+            .child(
+                div()
+                    .id(("pr-copy", idx))
+                    .cursor_pointer()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(ThemeTokens::color(tokens.surface_button_secondary))
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child("Copy link")
+                    .on_click(cx.listener(move |_app, _ev, _w, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                    })),
+            )
+            .child(
+                div()
+                    .id(("pr-refresh", idx))
+                    .cursor_pointer()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(ThemeTokens::color(tokens.surface_button_secondary))
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child("Refresh")
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        let cmd = app.state.request_pulls(true);
+                        app.send(cmd);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id(("pr-unlink", idx))
+                    .cursor_pointer()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child("Unlink")
+                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                        if let Some(cmd) = app.state.unlink_pull(unlink_key.clone()) {
+                            app.send(cmd);
+                        }
+                        cx.notify();
+                    })),
+            ),
+    )
+}
+
+fn render_pull_suggestion(
+    idx: usize,
+    suggestion: &PullSuggestion,
+    mono_family: &'static str,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let confirm_key = suggestion.key.clone();
+    div()
+        .id(("chat-pr-suggestion", idx))
+        .rounded_lg()
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.accent))
+        .p_3()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.accent_text))
+                        .child("Suggested PR for current branch (confirm to link)"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_family(mono_family)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(format!(
+                                    "{}/{} #{}",
+                                    suggestion.key.owner,
+                                    suggestion.key.repo,
+                                    suggestion.key.number
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(suggestion.title.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(mono_family)
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(format!(
+                            "{} → {}",
+                            suggestion.head_branch, suggestion.base_branch
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .id(("pr-suggestion-confirm", idx))
+                .cursor_pointer()
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .bg(ThemeTokens::color(tokens.accent))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(tokens.surface_chrome))
+                .child("Link")
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    if let Some(cmd) = app.state.confirm_pull_suggestion(confirm_key.clone()) {
+                        app.send(cmd);
+                    }
+                    cx.notify();
+                })),
         )
 }

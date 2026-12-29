@@ -62,7 +62,46 @@ impl EngineShared {
         {
             return None;
         }
-        let (tools, notices) = extensions.turn_tools(trust, &scope.cancel).await;
+        let hook = {
+            let store_for_origin = Arc::clone(&self.store);
+            let ws_root = scope.session_root.clone();
+            let git_bin = self.config.checkpoints.git_binary.clone();
+            let origin = blocking(move || {
+                let Ok(git) = find_git(git_bin.as_deref(), &ws_root) else {
+                    return Ok(None);
+                };
+                Ok(github_origin(&git, &ws_root).ok().flatten())
+            })
+            .await
+            .ok()
+            .flatten();
+            origin.map(|(owner, repo)| {
+                let tx = self.tx.clone();
+                let session_id = scope.session_id.clone();
+                let cb: crate::extensions::CreatedPullCallback = Arc::new(move |key| {
+                    if let Ok((links, discovery_enabled)) = store_for_origin.set_session_pull_link(
+                        &session_id,
+                        &key,
+                        true,
+                        zeal_protocol::PullSource::Created,
+                    ) {
+                        let _ = tx.send(zeal_protocol::EventEnvelope {
+                            session_id: String::new(),
+                            seq: 0,
+                            event: ServerEvent::SessionPullsUpdated {
+                                session_id: session_id.clone(),
+                                links,
+                                discovery_enabled,
+                            },
+                        });
+                    }
+                });
+                (owner, repo, cb)
+            })
+        };
+        let (tools, notices) = extensions
+            .turn_tools_with_hook(trust, &scope.cancel, hook)
+            .await;
         for (server, message) in notices {
             self.emit(
                 &scope.session_id,

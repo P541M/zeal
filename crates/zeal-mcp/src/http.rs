@@ -655,15 +655,30 @@ impl HttpClient {
         }
 
         if !status.is_success() {
+            let retry_after = (status == StatusCode::TOO_MANY_REQUESTS)
+                .then(|| {
+                    resp.headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                })
+                .flatten();
             let raw_bytes = read_capped_bytes(resp, MAX_ERROR_BODY_BYTES).await;
             if let Ok(val) = serde_json::from_slice::<Value>(&raw_bytes)
                 && let Some(error) = parse_jsonrpc_error(&val)
             {
                 return Ok(PostOutcome::RpcErr { status, error });
             }
-            let cleaned_body = self
+            let mut cleaned_body = self
                 .cleaner
                 .clean_detail(&String::from_utf8_lossy(&raw_bytes));
+            if let Some(secs) = retry_after {
+                cleaned_body = if cleaned_body.is_empty() {
+                    format!("retry-after: {secs}")
+                } else {
+                    format!("retry-after: {secs}; {cleaned_body}")
+                };
+            }
             return Ok(PostOutcome::HttpStatus {
                 status,
                 cleaned_body,

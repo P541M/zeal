@@ -9,7 +9,7 @@ pub use redact::{StreamRedactor, redact_secrets};
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 
 /// Kind of client connecting to `zeal-daemon`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -537,6 +537,221 @@ pub enum SessionChangesStatus {
         index_only: bool,
         attribution: ChangeAttribution,
     },
+}
+
+/// Canonical identifier for a GitHub pull request (`owner/repo#number`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PullKey {
+    pub owner: String,
+    pub repo: String,
+    pub number: u64,
+}
+
+impl PullKey {
+    /// Returns `true` when `segment` is a valid GitHub owner or repository name
+    /// (`[A-Za-z0-9._-]`, non-empty, <= 100 chars, not `.` or `..`).
+    #[must_use]
+    pub fn is_valid_segment(segment: &str) -> bool {
+        !segment.is_empty()
+            && segment.len() <= 100
+            && segment != "."
+            && segment != ".."
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    }
+
+    /// Validates this key and returns it normalized (rejecting zero PR numbers
+    /// or invalid owner/repo segments).
+    #[must_use]
+    pub fn validated(&self) -> Option<Self> {
+        if self.number == 0
+            || !Self::is_valid_segment(&self.owner)
+            || !Self::is_valid_segment(&self.repo)
+        {
+            return None;
+        }
+        Some(Self {
+            owner: self.owner.clone(),
+            repo: self.repo.clone(),
+            number: self.number,
+        })
+    }
+
+    /// Builds the canonical GitHub HTTPS pull request URL from validated parts.
+    #[must_use]
+    pub fn canonical_url(&self) -> String {
+        format!(
+            "https://github.com/{}/{}/pull/{}",
+            self.owner, self.repo, self.number
+        )
+    }
+
+    /// Returns the case-insensitive identity key `(owner_lower, repo_lower, number)`.
+    #[must_use]
+    pub fn identity_key(&self) -> (String, String, u64) {
+        (
+            self.owner.to_ascii_lowercase(),
+            self.repo.to_ascii_lowercase(),
+            self.number,
+        )
+    }
+}
+
+/// Parses a user-entered pull request reference: either a canonical
+/// `https://github.com/<owner>/<repo>/pull/<number>` URL or a positive bare
+/// number (`#123` / `123`) when an unambiguous GitHub `origin` is known.
+pub fn parse_pull_reference(
+    raw: &str,
+    origin: Option<(&str, &str)>,
+) -> Result<PullKey, &'static str> {
+    let input = raw.trim();
+    if input.is_empty() {
+        return Err("Enter a GitHub pull request URL or PR number.");
+    }
+    if let Some(rest) = input.strip_prefix("https://github.com/") {
+        if rest.contains(['?', '#', '@', '\\']) || rest.chars().any(char::is_whitespace) {
+            return Err("Use a canonical https://github.com/<owner>/<repo>/pull/<number> URL.");
+        }
+        let mut parts = rest.split('/');
+        let (Some(owner), Some(repo), Some("pull"), Some(num_str), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Err("Use a canonical https://github.com/<owner>/<repo>/pull/<number> URL.");
+        };
+        if !PullKey::is_valid_segment(owner) || !PullKey::is_valid_segment(repo) {
+            return Err("Invalid GitHub repository owner or name.");
+        }
+        if !num_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Pull request number must be a positive integer.");
+        }
+        let number = num_str
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n >= 1)
+            .ok_or("Pull request number must be a positive integer.")?;
+        return Ok(PullKey {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            number,
+        });
+    }
+    if input.contains("://") || input.contains('@') || input.contains('/') {
+        return Err(
+            "Only canonical https://github.com/<owner>/<repo>/pull/<number> URLs are accepted.",
+        );
+    }
+    let digits = input.strip_prefix('#').unwrap_or(input);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Enter a canonical GitHub PR URL or a positive PR number (for example #42).");
+    }
+    let number = digits
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n >= 1)
+        .ok_or("Pull request number must be a positive integer.")?;
+    let (owner, repo) =
+        origin.ok_or("No GitHub origin remote found for this workspace; enter the full PR URL.")?;
+    if !PullKey::is_valid_segment(owner) || !PullKey::is_valid_segment(repo) {
+        return Err("Workspace GitHub origin is not valid; enter the full PR URL.");
+    }
+    Ok(PullKey {
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+        number,
+    })
+}
+
+/// How a pull request became durably linked to a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullSource {
+    Created,
+    BranchConfirmed,
+    Manual,
+}
+
+/// Durable association between a session and a GitHub pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullLink {
+    pub key: PullKey,
+    pub first_seq: u64,
+    pub source: PullSource,
+}
+
+/// Pull request lifecycle state reported by GitHub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullState {
+    Draft,
+    Open,
+    Merged,
+    Closed,
+}
+
+/// Aggregate CI check state for a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullChecksState {
+    Passed,
+    Failed,
+    Pending,
+    Unavailable,
+}
+
+/// Sanitized remote metadata cached briefly for a linked pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullMetadata {
+    pub title: String,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub state: PullState,
+    pub checks: PullChecksState,
+    pub checked_at_unix: i64,
+    #[serde(default)]
+    pub stale: bool,
+}
+
+/// Typed outcome for a GitHub PR metadata lookup or branch discovery attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PullLookupOutcome {
+    Ok,
+    Offline,
+    Unauthenticated,
+    RateLimited {
+        #[serde(default)]
+        retry_after_secs: Option<u64>,
+    },
+    UnsupportedTool,
+    Inaccessible,
+    Disabled,
+    NonGitHub,
+}
+
+/// Unlinked branch-matched pull request awaiting explicit user confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullSuggestion {
+    pub key: PullKey,
+    pub title: String,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub state: PullState,
+}
+
+/// One linked pull request returned in [`ServerEvent::SessionPulls`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRecord {
+    pub link: PullLink,
+    #[serde(default)]
+    pub metadata: Option<PullMetadata>,
+    #[serde(default)]
+    pub outcome: Option<PullLookupOutcome>,
+    pub url: String,
 }
 
 /// OS-level process sandboxing mode for shells and external CLIs (D20).
@@ -1104,6 +1319,26 @@ pub enum ClientCommand {
         #[serde(default)]
         path: Option<String>,
     },
+    /// Links or unlinks a validated GitHub pull request on a session.
+    SetSessionPull {
+        session_id: String,
+        key: PullKey,
+        linked: bool,
+        #[serde(default)]
+        source: Option<PullSource>,
+    },
+    /// Queries durable PR links and optional cached/discovered GitHub metadata.
+    GetSessionPulls {
+        session_id: String,
+        generation: u64,
+        #[serde(default)]
+        refresh: bool,
+    },
+    /// Sets per-session opt-in consent for read-only GitHub branch discovery.
+    SetPullDiscovery {
+        session_id: String,
+        enabled: bool,
+    },
     ApplyWorktreeHunks {
         worktree_id: String,
         selected_hunk_ids: Vec<String>,
@@ -1436,6 +1671,9 @@ impl ClientCommand {
                 | Self::ApplyWorktreeHunks { .. }
                 | Self::RemoveWorktree { .. }
                 | Self::GetSessionChanges { .. }
+                | Self::SetSessionPull { .. }
+                | Self::GetSessionPulls { .. }
+                | Self::SetPullDiscovery { .. }
                 | Self::GetSettings
                 | Self::UpdateSettings { .. }
                 | Self::ToggleSkill { .. }
@@ -1628,6 +1866,27 @@ pub enum ServerEvent {
         generation: u64,
         checkout: SessionCheckoutIdentity,
         status: SessionChangesStatus,
+    },
+    /// Direct reply to [`ClientCommand::GetSessionPulls`] (never persisted).
+    SessionPulls {
+        session_id: String,
+        generation: u64,
+        discovery_enabled: bool,
+        #[serde(default)]
+        origin: Option<(String, String)>,
+        #[serde(default)]
+        branch: Option<String>,
+        pulls: Vec<PullRecord>,
+        #[serde(default)]
+        suggestions: Vec<PullSuggestion>,
+        #[serde(default)]
+        discovery_outcome: Option<PullLookupOutcome>,
+    },
+    /// Non-persisted broadcast emitted when durable PR links or discovery consent change.
+    SessionPullsUpdated {
+        session_id: String,
+        links: Vec<PullLink>,
+        discovery_enabled: bool,
     },
     WorktreeMerged {
         worktree_id: String,
@@ -1875,7 +2134,9 @@ impl ServerEvent {
             | Self::BrowserConsoleEvent { .. }
             | Self::BrowserInfo { .. }
             | Self::UpdateStatus { .. }
-            | Self::SessionChanges { .. } => true,
+            | Self::SessionChanges { .. }
+            | Self::SessionPulls { .. }
+            | Self::SessionPullsUpdated { .. } => true,
 
             Self::SessionCreated { .. }
             | Self::SessionUpdated { .. }

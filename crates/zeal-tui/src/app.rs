@@ -1937,6 +1937,8 @@ impl TuiApp {
             | ServerEvent::BrowserConsoleEvent { .. }
             | ServerEvent::BrowserInfo { .. }
             | ServerEvent::SessionChanges { .. }
+            | ServerEvent::SessionPulls { .. }
+            | ServerEvent::SessionPullsUpdated { .. }
             | ServerEvent::DaemonStopping { .. } => {}
         }
     }

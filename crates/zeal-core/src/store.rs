@@ -21,7 +21,9 @@ use zeal_protocol::{
 /// Phase 3B reports version 4; Phase 3C reports version 5;
 /// Phase 4A reports version 6; Phase 4C reports version 7.
 /// Version 11 keeps deleted sessions as empty rows and the model of subagents.
-const SCHEMA_VERSION: i64 = 12;
+/// Version 12 adds checkout baselines.
+/// Version 13 adds session pull request links and discovery consent.
+const SCHEMA_VERSION: i64 = 13;
 
 /// Persisted metadata for a Zeal session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -571,6 +573,25 @@ impl EventStore {
                 dirty_paths_json TEXT NOT NULL DEFAULT '[]',
                 captured_at INTEGER NOT NULL,
                 PRIMARY KEY (session_id, checkout_key)
+            );
+
+            CREATE TABLE IF NOT EXISTS session_pull_links (
+                session_id TEXT NOT NULL REFERENCES sessions(id),
+                owner_lower TEXT NOT NULL,
+                repo_lower TEXT NOT NULL,
+                owner TEXT NOT NULL,
+                repo TEXT NOT NULL,
+                number INTEGER NOT NULL CHECK (number > 0),
+                first_seq INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (session_id, owner_lower, repo_lower, number)
+            );
+
+            CREATE TABLE IF NOT EXISTS session_pull_discovery (
+                session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+                enabled INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
             );",
         )?;
 
@@ -877,6 +898,11 @@ impl EventStore {
         if updated == 0 {
             return Err(CoreError::SessionNotFound(session_id.to_string()));
         }
+        // Moving to another repository clears discovery consent while retaining historical links.
+        tx.execute(
+            "DELETE FROM session_pull_discovery WHERE session_id = ?1",
+            params![session_id],
+        )?;
         tx.commit()?;
         drop(conn);
         self.get_session(session_id)
@@ -941,6 +967,14 @@ impl EventStore {
         )?;
         tx.execute(
             "DELETE FROM session_checkout_baselines WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        tx.execute(
+            "DELETE FROM session_pull_links WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        tx.execute(
+            "DELETE FROM session_pull_discovery WHERE session_id = ?1",
             params![session_id],
         )?;
         tx.execute(
@@ -1682,6 +1716,145 @@ impl EventStore {
             ],
         )?;
         Ok(rows > 0)
+    }
+
+    /// Transactionally inserts a validated pull request link (preserving `first_seq`
+    /// and existing owner/repo casing on duplicate) or removes it when `linked` is false.
+    /// Returns the authoritative link list and current discovery consent.
+    pub fn set_session_pull_link(
+        &self,
+        session_id: &str,
+        key: &zeal_protocol::PullKey,
+        linked: bool,
+        source: zeal_protocol::PullSource,
+    ) -> Result<(Vec<zeal_protocol::PullLink>, bool), CoreError> {
+        let valid = key
+            .validated()
+            .ok_or_else(|| CoreError::InvalidData("invalid pull request identity".to_string()))?;
+        let (owner_lower, repo_lower, number) = valid.identity_key();
+        let number_i64 = i64::try_from(number)
+            .map_err(|_| CoreError::InvalidData("pull request number out of range".to_string()))?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM sessions WHERE id = ?1 AND deleted_at IS NULL",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(CoreError::SessionNotFound(session_id.to_string()));
+        }
+        if linked {
+            let first_seq: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )?;
+            let source_str = match source {
+                zeal_protocol::PullSource::Created => "created",
+                zeal_protocol::PullSource::BranchConfirmed => "branch_confirmed",
+                zeal_protocol::PullSource::Manual => "manual",
+            };
+            tx.execute(
+                "INSERT OR IGNORE INTO session_pull_links
+                     (session_id, owner_lower, repo_lower, owner, repo, number,
+                      first_seq, source, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    session_id,
+                    owner_lower,
+                    repo_lower,
+                    valid.owner,
+                    valid.repo,
+                    number_i64,
+                    first_seq,
+                    source_str,
+                    now_unix_secs(),
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM session_pull_links
+                 WHERE session_id = ?1 AND owner_lower = ?2 AND repo_lower = ?3 AND number = ?4",
+                params![session_id, owner_lower, repo_lower, number_i64],
+            )?;
+        }
+        let links = list_session_pull_links_in(&tx, session_id)?;
+        let discovery_enabled = get_session_pull_discovery_in(&tx, session_id)?;
+        tx.commit()?;
+        Ok((links, discovery_enabled))
+    }
+
+    /// Reads the authoritative list of durable pull request links for `session_id`.
+    pub fn list_session_pull_links(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<zeal_protocol::PullLink>, CoreError> {
+        let conn = self.lock_conn()?;
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT id FROM sessions WHERE id = ?1 AND deleted_at IS NULL",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(CoreError::SessionNotFound(session_id.to_string()));
+        }
+        let mut stmt = conn.prepare(
+            "SELECT owner, repo, number, first_seq, source
+             FROM session_pull_links
+             WHERE session_id = ?1
+             ORDER BY first_seq ASC, created_at ASC, owner_lower ASC, repo_lower ASC, number ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], map_pull_link_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Updates per-session opt-in consent for read-only GitHub PR branch discovery.
+    pub fn set_session_pull_discovery(
+        &self,
+        session_id: &str,
+        enabled: bool,
+    ) -> Result<(Vec<zeal_protocol::PullLink>, bool), CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM sessions WHERE id = ?1 AND deleted_at IS NULL",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(CoreError::SessionNotFound(session_id.to_string()));
+        }
+        tx.execute(
+            "INSERT INTO session_pull_discovery (session_id, enabled, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_id) DO UPDATE SET
+                 enabled = excluded.enabled,
+                 updated_at = excluded.updated_at",
+            params![session_id, i64::from(enabled), now_unix_secs()],
+        )?;
+        let links = list_session_pull_links_in(&tx, session_id)?;
+        tx.commit()?;
+        Ok((links, enabled))
+    }
+
+    /// Reads whether opt-in GitHub PR branch discovery is enabled for `session_id`.
+    pub fn get_session_pull_discovery(&self, session_id: &str) -> Result<bool, CoreError> {
+        let conn = self.lock_conn()?;
+        let row: Option<i64> = conn
+            .query_row(
+                "SELECT enabled FROM session_pull_discovery WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(row.unwrap_or(0) != 0)
     }
 
     /// Reads the persisted checkout baseline for `(session_id, checkout_key)`, if any.
@@ -2696,6 +2869,8 @@ fn insert_event(
             | ServerEvent::BrowserInfo { .. }
             | ServerEvent::UpdateStatus { .. }
             | ServerEvent::SessionChanges { .. }
+            | ServerEvent::SessionPulls { .. }
+            | ServerEvent::SessionPullsUpdated { .. }
             | ServerEvent::DaemonStopping { .. }
     ) {
         return Err(CoreError::InvalidData(format!(
@@ -3503,6 +3678,56 @@ fn permission_decision_from_str(s: &str) -> Result<PermissionDecision, CoreError
     }
 }
 
+fn map_pull_link_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<zeal_protocol::PullLink> {
+    let owner: String = row.get(0)?;
+    let repo: String = row.get(1)?;
+    let number: i64 = row.get(2)?;
+    let first_seq: i64 = row.get(3)?;
+    let source_str: String = row.get(4)?;
+    let source = match source_str.as_str() {
+        "created" => zeal_protocol::PullSource::Created,
+        "branch_confirmed" => zeal_protocol::PullSource::BranchConfirmed,
+        _ => zeal_protocol::PullSource::Manual,
+    };
+    Ok(zeal_protocol::PullLink {
+        key: zeal_protocol::PullKey {
+            owner,
+            repo,
+            number: u64::try_from(number.max(0)).unwrap_or(0),
+        },
+        first_seq: u64::try_from(first_seq.max(0)).unwrap_or(0),
+        source,
+    })
+}
+
+fn list_session_pull_links_in(
+    tx: &Transaction<'_>,
+    session_id: &str,
+) -> Result<Vec<zeal_protocol::PullLink>, CoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT owner, repo, number, first_seq, source
+         FROM session_pull_links
+         WHERE session_id = ?1
+         ORDER BY first_seq ASC, created_at ASC, owner_lower ASC, repo_lower ASC, number ASC",
+    )?;
+    let rows = stmt.query_map(params![session_id], map_pull_link_row)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+fn get_session_pull_discovery_in(
+    tx: &Transaction<'_>,
+    session_id: &str,
+) -> Result<bool, CoreError> {
+    let row: Option<i64> = tx
+        .query_row(
+            "SELECT enabled FROM session_pull_discovery WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(row.unwrap_or(0) != 0)
+}
+
 fn server_event_type(event: &ServerEvent) -> &'static str {
     match event {
         ServerEvent::SessionCreated { .. } => "session_created",
@@ -3534,6 +3759,8 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::WorktreeList { .. } => "worktree_list",
         ServerEvent::DiffUpdated { .. } => "diff_updated",
         ServerEvent::SessionChanges { .. } => "session_changes",
+        ServerEvent::SessionPulls { .. } => "session_pulls",
+        ServerEvent::SessionPullsUpdated { .. } => "session_pulls_updated",
         ServerEvent::WorktreeMerged { .. } => "worktree_merged",
         ServerEvent::HandoffCreated { .. } => "handoff_created",
         ServerEvent::ProviderHealthUpdated { .. } => "provider_health_updated",
