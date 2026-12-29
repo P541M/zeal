@@ -310,8 +310,20 @@ Agents can open, read and operate web pages in an installed Chrome, Edge, Brave 
 
 In the desktop app, the **Browser** tab of the Right Pane shows the page live, with its console and failed requests and a URL bar. **Take control** gives you the page, for example to sign in: your pointer and keys go to it, agents cannot act until you give it back, and pressing `Escape` twice gives it back. Frames and typed text are never stored by Zeal.
 
+Browsing preferences are under **Settings → Browser → Browsing**, in `[browser]`:
+
+| Setting | Key | Default |
+|---|---|---|
+| Open web links in the system browser or in Zeal's (`"system"`, `"embedded"`) | `open_links` | `"system"` |
+| Search engine (`"google"`, `"duckduckgo"`, `"bing"`, `"brave"`) | `search_provider` | `"google"` |
+| Page of a new Browser tab (`http`, `https` or `about:blank`) | `new_tab_url` | `"https://www.google.com/"` |
+| Zoom of every page, 50 to 200 percent | `zoom_percent` | `100` |
+
+In the URL bar, Enter opens an address and searches everything else. Local paths, local addresses and text that looks like it holds a password are never searched. A new Browser tab loads its page only when the chat has no page yet. Zeal's browser has its own profile, so a link opened there may ask you to sign in. Zoom applies at once, to the pages that agents use too. Above 100 percent the live picture is softer; agent screenshots stay sharp.
+
 Known limits:
 
+- While one chat shows a public page, other chats of the same project cannot open local pages. This includes the start page: opening the Browser tab in one chat keeps `localhost` closed to agents in the others until that page is closed or leaves. Set the new tab page to Blank or to a local address to avoid this.
 - A frame or script of a public site inside a **local** page can reach local servers, because the check looks at the top-level page. Browsers without local network checks behave the same. Use `blocked_origins` or a network allowlist to keep such content out.
 - Subresources of an approved page can go to any public host, unless a network allowlist is set.
 - An agent connected over ACP writes its own tool titles. They are stored as sent and may contain text that it typed into a page.
