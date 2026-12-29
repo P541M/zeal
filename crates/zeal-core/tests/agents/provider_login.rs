@@ -251,6 +251,22 @@ async fn login_success_phases_health_settings_and_no_secret_leaks() {
     assert!(claude_phases.contains(&ProviderLoginPhase::Checking));
     assert_eq!(claude_phases.last(), Some(&ProviderLoginPhase::Succeeded));
 
+    let outcome = engine
+        .handle_command_from_caller(
+            ClientCommand::SignOutProvider {
+                backend: BackendKind::Codex,
+                session_id: None,
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("start codex sign-out");
+    let CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated { status }) = outcome else {
+        panic!("expected ProviderLoginUpdated, got {outcome:?}");
+    };
+    assert_eq!(status.terminal_command, "codex logout");
+
     // 3) Verify no URL, device code, or fake email leaked into any broadcast or SQLite DB.
     let all_broadcasts = observed_broadcasts.join("\n");
     for secret in [
@@ -406,16 +422,6 @@ async fn login_prompt_owner_only_dedup_cancel_and_disconnect() {
         })
     ));
 
-    recv_until(&mut rx, |env| {
-        matches!(
-            &env.event,
-            ServerEvent::ProviderLoginUpdated { status }
-                if status.login_id == first.login_id
-                    && status.phase == ProviderLoginPhase::Cancelled
-        )
-    })
-    .await;
-
     // Second login starts fresh; dropping its owner disconnects and cancels it.
     let owner2 = engine.register_caller();
     let CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated { status: third }) = engine
@@ -433,7 +439,32 @@ async fn login_prompt_owner_only_dedup_cancel_and_disconnect() {
     else {
         panic!("expected ProviderLoginUpdated");
     };
+    // The cancelled login is still ending, and must not come back.
     assert_ne!(third.login_id, first.login_id);
+
+    // Late requests about it report its end instead of a rejection.
+    for command in [
+        ClientCommand::GetProviderLoginPrompt {
+            login_id: first.login_id.clone(),
+        },
+        ClientCommand::CancelProviderLogin {
+            login_id: first.login_id.clone(),
+        },
+    ] {
+        let outcome = engine
+            .handle_command_from_caller(command, true, owner.id())
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                &outcome,
+                CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated { status })
+                    if status.login_id == first.login_id
+                        && status.phase == ProviderLoginPhase::Cancelled
+            ),
+            "{outcome:?}"
+        );
+    }
 
     recv_until(&mut rx, |env| {
         matches!(
@@ -505,8 +536,10 @@ async fn failed_login_redacts_output_and_untrusted_program_is_refused() {
     engine.shutdown().await;
 
     // 2) Relative program path and program inside workspace are never started.
+    // A runnable copy, so that the log would show it if it ever started.
     let in_ws = ws.join("fake_codex.exe");
-    std::fs::write(&in_ws, b"not-executed").unwrap();
+    std::fs::copy(std::env::current_exe().unwrap(), &in_ws).unwrap();
+    let repo_log = dir.path().join("repo.jsonl");
     let engine2 = build_test_engine(
         &dir,
         CliProgram {
@@ -515,7 +548,7 @@ async fn failed_login_redacts_output_and_untrusted_program_is_refused() {
         },
         CliProgram {
             binary: in_ws,
-            extra_args: Vec::new(),
+            ..codex_program("codex_browser_ok", &repo_log, &[])
         },
         BackendRegistry::new(),
     );
@@ -568,6 +601,27 @@ async fn failed_login_redacts_output_and_untrusted_program_is_refused() {
         })
         .await;
     }
+    // Without a session, the known workspaces are still excluded.
+    let _ = engine2
+        .handle_command(
+            ClientCommand::StartProviderLogin {
+                backend: BackendKind::Codex,
+                method: ProviderLoginMethod::Browser,
+                session_id: None,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    recv_until(&mut rx2, |env| {
+        matches!(
+            &env.event,
+            ServerEvent::ProviderLoginUpdated { status }
+                if matches!(status.phase, ProviderLoginPhase::Failed { .. })
+        )
+    })
+    .await;
+    assert!(!repo_log.exists(), "the repository's program was started");
     engine2.shutdown().await;
 }
 

@@ -3,7 +3,7 @@ mod fake_login;
 
 use serde_json::json;
 use std::time::Duration;
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeal_agents::login::{
@@ -117,6 +117,9 @@ fn login_url_validation_and_host_extraction() {
         Some("auth.example.test".to_string())
     );
     assert!(validate_login_url("http://auth.example.test/oauth").is_none());
+    // A multi-byte character across the scheme boundary must not panic.
+    assert!(validate_login_url("https:/é.test").is_none());
+    assert_eq!(url_host("https:/é.test"), None);
     assert!(validate_login_url("https://user:pass@auth.example.test/oauth").is_none());
     assert!(validate_login_url("https://auth.example.test/\nfoo").is_none());
     assert!(validate_login_url("https://auth.example.test/with space").is_none());
@@ -144,6 +147,16 @@ fn terminal_command_formatting() {
     );
     assert!(custom.contains(r"C:\Program Files\Codex\codex.exe"));
     assert!(custom.ends_with(" login"));
+    // `$` must reach the shell unexpanded.
+    #[cfg(windows)]
+    assert_eq!(
+        terminal_command(
+            BackendKind::Codex,
+            ProviderLoginMethod::Browser,
+            Some(r"C:\$x\it's\codex.exe"),
+        ),
+        r"& 'C:\$x\it''s\codex.exe' login"
+    );
 }
 
 #[tokio::test]
@@ -281,7 +294,7 @@ async fn fake_cli_claude_exit_1_with_and_without_json_and_sign_out() {
     let state = dir.path().join("state.txt");
 
     let ctx = LoginContext {
-        lookup_workspace_root: ws,
+        excluded_roots: vec![ws],
         working_dir: dir.path().to_path_buf(),
         on_spawn: None,
         on_exit: None,
@@ -343,5 +356,110 @@ async fn fake_cli_claude_exit_1_with_and_without_json_and_sign_out() {
     assert_eq!(
         sign_out(BackendKind::Claude, &ok_prog, &ctx).await,
         LoginOutcome::Succeeded(CliSignIn::SignedOut)
+    );
+}
+
+#[tokio::test]
+async fn claude_cancel_returns_while_a_surviving_child_holds_the_output() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let ready = dir.path().join("ready");
+    // The holder keeps the pipes until this file is gone.
+    let release = dir.path().join("release");
+    std::fs::write(&release, "").expect("holder file");
+    let ctx = LoginContext {
+        excluded_roots: Vec::new(),
+        working_dir: dir.path().to_path_buf(),
+        on_spawn: None,
+        on_exit: None,
+    };
+    let prog = fake_login::claude_program(
+        "claude_holds_output",
+        &dir.path().join("log.jsonl"),
+        &[
+            ("release", release.display().to_string()),
+            ("ready", ready.display().to_string()),
+            ("gate", dir.path().join("never").display().to_string()),
+        ],
+    );
+    let (tx, _rx) = mpsc::channel(4);
+    let cancel = CancellationToken::new();
+    let login = sign_in(
+        BackendKind::Claude,
+        ProviderLoginMethod::Browser,
+        &prog,
+        &ctx,
+        tx,
+        cancel.clone(),
+    );
+    let cancel_once_held = async {
+        while !ready.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        cancel.cancel();
+    };
+    // Well under the 30 s for which the holder keeps the pipes.
+    let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(login, cancel_once_held).0
+    })
+    .await;
+    // Lets the holder exit, so that the runtime can end its pipe reads.
+    std::fs::remove_file(&release).expect("release holder");
+    assert_eq!(
+        outcome.expect("cancel must not wait"),
+        LoginOutcome::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn codex_completion_that_races_a_cancel_is_honored() {
+    let (client, server) = tokio::io::duplex(4096);
+    let (client_read, client_write) = tokio::io::split(client);
+    let (server_read, mut server_write) = tokio::io::split(server);
+    let (tx, mut rx) = mpsc::channel(4);
+    let cancel = CancellationToken::new();
+
+    let fake = async {
+        let mut lines = BufReader::new(server_read).lines();
+        let mut reply = async |line: serde_json::Value| {
+            let line = format!("{line}\n");
+            server_write
+                .write_all(line.as_bytes())
+                .await
+                .expect("write");
+        };
+        lines.next_line().await.expect("initialize");
+        reply(json!({ "id": 1, "result": {} })).await;
+        lines.next_line().await.expect("initialized");
+        lines.next_line().await.expect("login start");
+        reply(json!({
+            "id": 2,
+            "result": { "loginId": "l1", "authUrl": "https://auth.example.test/a" }
+        }))
+        .await;
+        rx.recv().await.expect("waiting");
+        cancel.cancel();
+        lines.next_line().await.expect("login cancel");
+        reply(json!({ "id": 3, "result": { "status": "notFound" } })).await;
+        reply(json!({
+            "method": "account/login/completed",
+            "params": { "loginId": "l1", "success": true }
+        }))
+        .await;
+    };
+    let login = run_codex_login_protocol(
+        BufReader::new(client_read),
+        client_write,
+        ProviderLoginMethod::Browser,
+        tx,
+        cancel.clone(),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
+    let (outcome, ()) = tokio::join!(login, fake);
+    assert_eq!(
+        outcome,
+        LoginOutcome::Succeeded(CliSignIn::SignedIn {
+            method: CliAuthMethod::Subscription
+        })
     );
 }

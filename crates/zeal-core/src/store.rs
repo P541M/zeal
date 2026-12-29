@@ -1206,6 +1206,15 @@ impl EventStore {
         Ok(exists != 0)
     }
 
+    /// Returns every workspace and worktree directory that any session has used.
+    pub fn workspace_and_worktree_paths(&self) -> Result<Vec<String>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt =
+            conn.prepare("SELECT root_path FROM workspaces UNION SELECT path FROM worktrees")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
     /// Lists all persisted sessions ordered by creation time.
     pub fn list_sessions(&self) -> Result<Vec<SessionRecord>, CoreError> {
         let conn = self.lock_conn()?;

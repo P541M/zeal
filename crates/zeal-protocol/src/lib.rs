@@ -14,7 +14,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 24;
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

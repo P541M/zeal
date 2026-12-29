@@ -16,7 +16,7 @@ pub use self::changes::CreateWorktreeHook;
 use self::changes::WorktreeCreationState;
 use self::settings::{SettingsChange, SettingsSource};
 use self::side::{SideChats, SideTasks};
-use self::sign_in::SignInService;
+use self::sign_in::{PromptReply, SignInService};
 use self::turn_context::{MentionPlace, MentionUse, prompt_with_blocks, without_mentions};
 use crate::CoreError;
 use crate::activity;
@@ -4232,11 +4232,18 @@ impl CoreEngine {
                     });
                 };
                 match sign_in.get_prompt(&login_id, caller_id) {
-                    Ok(prompt) => Ok(CommandOutcome::Direct(ServerEvent::ProviderLoginPrompt {
-                        login_id,
-                        url: prompt.url,
-                        user_code: prompt.user_code,
-                    })),
+                    Ok(PromptReply::Prompt(prompt)) => {
+                        Ok(CommandOutcome::Direct(ServerEvent::ProviderLoginPrompt {
+                            login_id,
+                            url: prompt.url,
+                            user_code: prompt.user_code,
+                        }))
+                    }
+                    Ok(PromptReply::Over(status)) => {
+                        Ok(CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated {
+                            status,
+                        }))
+                    }
                     Err(reason) => Ok(CommandOutcome::Rejected { reason }),
                 }
             }

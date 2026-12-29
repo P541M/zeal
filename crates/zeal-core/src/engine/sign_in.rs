@@ -4,6 +4,7 @@ use super::{CallerId, CoreEngine, SettingsChange, blocking, now_unix_secs};
 use crate::config::LiveConfig;
 use crate::health::evaluate_provider_health;
 use crate::routing::RateLimitTracker;
+use crate::store::EventStore;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,12 +15,13 @@ use tracing::warn;
 use uuid::Uuid;
 use zeal_agents::ChildPidCallback;
 use zeal_agents::login::{
-    CliProgram, LoginContext, LoginOutcome, LoginProgress, LoginPrompt, probe_sign_in, sign_in,
-    sign_out, terminal_command,
+    CliProgram, LoginContext, LoginOutcome, LoginProgress, LoginPrompt, logout_terminal_command,
+    probe_sign_in, sign_in, sign_out, terminal_command,
 };
 use zeal_protocol::{
     BackendKind, CliSignIn, EventEnvelope, ProviderHealthEntry, ProviderLoginAction,
-    ProviderLoginMethod, ProviderLoginPhase, ProviderLoginStatus, ServerEvent,
+    ProviderLoginFailure, ProviderLoginMethod, ProviderLoginPhase, ProviderLoginStatus,
+    ServerEvent,
 };
 
 struct ActiveLogin {
@@ -27,6 +29,14 @@ struct ActiveLogin {
     owner: CallerId,
     prompt: Option<LoginPrompt>,
     cancel: CancellationToken,
+    /// Cancelled when the task has ended its CLI process.
+    done: CancellationToken,
+}
+
+/// The sign-in link, or the status that replaced it because the login is over.
+pub(super) enum PromptReply {
+    Prompt(LoginPrompt),
+    Over(ProviderLoginStatus),
 }
 
 #[derive(Default)]
@@ -35,6 +45,60 @@ struct SignInState {
     active: HashMap<BackendKind, ActiveLogin>,
     last_final: HashMap<BackendKind, ProviderLoginStatus>,
     in_flight_probes: HashSet<BackendKind>,
+    /// Bumped by every change that makes a running probe's answer stale.
+    generation: HashMap<BackendKind, u64>,
+}
+
+impl SignInState {
+    fn generation(&self, backend: BackendKind) -> u64 {
+        self.generation.get(&backend).copied().unwrap_or(0)
+    }
+
+    fn bump(&mut self, backend: BackendKind) {
+        *self.generation.entry(backend).or_default() += 1;
+    }
+
+    /// Frees the slot of `backend` for a new flow. Returns `Err` with the status
+    /// of a flow that is still running, or `Ok` with the token to await before
+    /// starting when a cancelled flow is still ending.
+    fn claim(
+        &mut self,
+        backend: BackendKind,
+    ) -> Result<Option<CancellationToken>, ProviderLoginStatus> {
+        let Some(existing) = self.active.get(&backend) else {
+            return Ok(None);
+        };
+        if !existing.cancel.is_cancelled() {
+            return Err(existing.status.clone());
+        }
+        let mut status = existing.status.clone();
+        status.phase = ProviderLoginPhase::Cancelled;
+        let done = existing.done.clone();
+        self.last_final.insert(backend, status);
+        self.active.remove(&backend);
+        Ok(Some(done))
+    }
+
+    fn finished(&self, login_id: &str) -> Option<ProviderLoginStatus> {
+        self.last_final
+            .values()
+            .find(|status| status.login_id == login_id)
+            .cloned()
+    }
+
+    fn apply_probe(&mut self, backend: BackendKind, generation: u64, probed: CliSignIn) -> bool {
+        if self.generation(backend) != generation {
+            return false;
+        }
+        match (self.cache.get(&backend), probed) {
+            // A `SignedIn` probe must not clear `Expired`, since the CLI may only
+            // be reading a cached token that the server already rejected.
+            (Some(CliSignIn::Expired), CliSignIn::SignedIn { .. }) => false,
+            // `Unknown` says nothing new.
+            (Some(known), CliSignIn::Unknown) if *known != CliSignIn::Unknown => false,
+            _ => self.cache.insert(backend, probed) != Some(probed),
+        }
+    }
 }
 
 /// Manages external CLI sign-in flows, sign-out, and cached sign-in status.
@@ -43,6 +107,7 @@ pub(super) struct SignInService {
     tasks: Mutex<Vec<JoinHandle<()>>>,
     shutdown: CancellationToken,
     config_dir: PathBuf,
+    store: Arc<EventStore>,
     live_config: LiveConfig,
     rate_limits: Arc<RateLimitTracker>,
     default_backend: BackendKind,
@@ -56,6 +121,7 @@ impl SignInService {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         config_dir: PathBuf,
+        store: Arc<EventStore>,
         live_config: LiveConfig,
         rate_limits: Arc<RateLimitTracker>,
         default_backend: BackendKind,
@@ -69,6 +135,7 @@ impl SignInService {
             tasks: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
             config_dir,
+            store,
             live_config,
             rate_limits,
             default_backend,
@@ -183,13 +250,23 @@ impl SignInService {
             .map(str::to_string)
     }
 
-    fn context(&self, lookup_workspace_root: PathBuf) -> LoginContext {
-        LoginContext {
-            lookup_workspace_root,
+    /// Builds the run context. It excludes every known workspace and the
+    /// client's, so that no repository can supply the CLI. `None` if the known
+    /// workspaces cannot be read, which must stop the run.
+    async fn context(&self, client_root: Option<PathBuf>) -> Option<LoginContext> {
+        let store = Arc::clone(&self.store);
+        let known = blocking(move || store.workspace_and_worktree_paths())
+            .await
+            .inspect_err(|err| warn!(error = %err, "cannot list workspaces for CLI lookup"))
+            .ok()?;
+        let mut excluded_roots: Vec<PathBuf> = known.into_iter().map(PathBuf::from).collect();
+        excluded_roots.extend(client_root);
+        Some(LoginContext {
+            excluded_roots,
             working_dir: self.config_dir.clone(),
             on_spawn: Some(Arc::clone(&self.on_spawn)),
             on_exit: Some(Arc::clone(&self.on_exit)),
-        }
+        })
     }
 
     /// Records a real turn auth failure for `backend`, marking it `Expired`.
@@ -203,6 +280,7 @@ impl SignInService {
         }
         let changed = {
             let mut guard = self.lock_state();
+            guard.bump(backend);
             let prev = guard.cache.insert(backend, CliSignIn::Expired);
             prev != Some(CliSignIn::Expired)
         };
@@ -223,6 +301,7 @@ impl SignInService {
         let was_expired = {
             let mut guard = self.lock_state();
             if guard.cache.get(&backend) == Some(&CliSignIn::Expired) {
+                guard.bump(backend);
                 guard.cache.remove(&backend);
                 true
             } else {
@@ -240,20 +319,20 @@ impl SignInService {
             return;
         }
         for backend in [BackendKind::Claude, BackendKind::Codex] {
-            let should_run = {
+            let generation = {
                 let mut guard = self.lock_state();
-                guard.in_flight_probes.insert(backend)
+                // A running login reports the state itself.
+                if guard.active.contains_key(&backend) || !guard.in_flight_probes.insert(backend) {
+                    continue;
+                }
+                guard.generation(backend)
             };
-            if !should_run {
-                continue;
-            }
             let Some(program) = self.program_for(backend) else {
                 let mut guard = self.lock_state();
                 guard.in_flight_probes.remove(&backend);
                 continue;
             };
             let service = Arc::clone(self);
-            let ctx = self.context(self.config_dir.clone());
             let sc = settings_change.clone();
             let handle = tokio::spawn(async move {
                 let probed = tokio::select! {
@@ -262,21 +341,17 @@ impl SignInService {
                         guard.in_flight_probes.remove(&backend);
                         return;
                     }
-                    res = probe_sign_in(backend, &program, &ctx) => res,
+                    res = async {
+                        match service.context(None).await {
+                            Some(ctx) => probe_sign_in(backend, &program, &ctx).await,
+                            None => CliSignIn::Unknown,
+                        }
+                    } => res,
                 };
                 let changed = {
                     let mut guard = service.lock_state();
                     guard.in_flight_probes.remove(&backend);
-                    // A `SignedIn` probe must not clear `Expired`, since the CLI may only
-                    // be reading a cached token that the server already rejected.
-                    let existing = guard.cache.get(&backend).copied();
-                    if existing == Some(CliSignIn::Expired)
-                        && matches!(probed, CliSignIn::SignedIn { .. })
-                    {
-                        false
-                    } else {
-                        guard.cache.insert(backend, probed) != Some(probed)
-                    }
+                    guard.apply_probe(backend, generation, probed)
                 };
                 if changed {
                     service.broadcast_sign_in_changed(sc).await;
@@ -306,11 +381,13 @@ impl SignInService {
             .flatten();
         let fallback_cmd = terminal_command(backend, method, custom_codex.as_deref());
 
-        let (status, cancel) = {
+        let (status, cancel, previous, done) = {
             let mut guard = self.lock_state();
-            if let Some(existing) = guard.active.get(&backend) {
-                return Ok(existing.status.clone());
-            }
+            let previous = match guard.claim(backend) {
+                Ok(previous) => previous,
+                Err(running) => return Ok(running),
+            };
+            guard.bump(backend);
             let status = ProviderLoginStatus {
                 login_id: Uuid::new_v4().to_string(),
                 backend,
@@ -320,6 +397,7 @@ impl SignInService {
                 terminal_command: fallback_cmd,
             };
             let cancel = self.shutdown.child_token();
+            let done = CancellationToken::new();
             guard.active.insert(
                 backend,
                 ActiveLogin {
@@ -327,17 +405,22 @@ impl SignInService {
                     owner: caller_id,
                     prompt: None,
                     cancel: cancel.clone(),
+                    done: done.clone(),
                 },
             );
-            (status, cancel)
+            (status, cancel, previous, done)
         };
 
         let _ = self.tx.send(global_login_event(status.clone()));
 
         let service = Arc::clone(self);
-        let ctx = self.context(lookup_workspace_root.unwrap_or_else(|| self.config_dir.clone()));
         let login_id = status.login_id.clone();
         let handle = tokio::spawn(async move {
+            let _done = done.drop_guard();
+            // Two CLI logins at once would fight over the callback port.
+            if let Some(previous) = previous {
+                previous.cancelled().await;
+            }
             let (prog_tx, mut prog_rx) = mpsc::channel::<LoginProgress>(8);
             let svc_prog = Arc::clone(&service);
             let lid_prog = login_id.clone();
@@ -347,6 +430,7 @@ impl SignInService {
                         let mut guard = svc_prog.lock_state();
                         if let Some(active) = guard.active.get_mut(&backend)
                             && active.status.login_id == lid_prog
+                            && !active.cancel.is_cancelled()
                         {
                             match progress {
                                 LoginProgress::Waiting(prompt) => {
@@ -379,12 +463,23 @@ impl SignInService {
                 }
             });
 
-            let outcome = sign_in(backend, method, &program, &ctx, prog_tx, cancel).await;
+            let outcome = match service.context(lookup_workspace_root).await {
+                _ if cancel.is_cancelled() => {
+                    drop(prog_tx);
+                    LoginOutcome::Cancelled
+                }
+                Some(ctx) => sign_in(backend, method, &program, &ctx, prog_tx, cancel).await,
+                None => {
+                    drop(prog_tx);
+                    LoginOutcome::Failed(ProviderLoginFailure::CliFailed)
+                }
+            };
             let _ = progress_task.await;
 
             let (final_status, notify_change) = {
                 let mut guard = service.lock_state();
                 let mut notify_change = false;
+                guard.bump(backend);
                 let final_phase = match outcome {
                     LoginOutcome::Succeeded(state) => {
                         guard.cache.insert(backend, state);
@@ -439,17 +534,15 @@ impl SignInService {
         let custom_codex = (backend == BackendKind::Codex)
             .then(|| self.custom_codex_binary())
             .flatten();
-        let fallback_cmd = terminal_command(
-            backend,
-            ProviderLoginMethod::Browser,
-            custom_codex.as_deref(),
-        );
+        let fallback_cmd = logout_terminal_command(backend, custom_codex.as_deref());
 
-        let status = {
+        let (status, previous, done) = {
             let mut guard = self.lock_state();
-            if let Some(existing) = guard.active.get(&backend) {
-                return Ok(existing.status.clone());
-            }
+            let previous = match guard.claim(backend) {
+                Ok(previous) => previous,
+                Err(running) => return Ok(running),
+            };
+            guard.bump(backend);
             let status = ProviderLoginStatus {
                 login_id: Uuid::new_v4().to_string(),
                 backend,
@@ -458,6 +551,7 @@ impl SignInService {
                 phase: ProviderLoginPhase::Starting,
                 terminal_command: fallback_cmd,
             };
+            let done = CancellationToken::new();
             guard.active.insert(
                 backend,
                 ActiveLogin {
@@ -465,21 +559,29 @@ impl SignInService {
                     owner: caller_id,
                     prompt: None,
                     cancel: self.shutdown.child_token(),
+                    done: done.clone(),
                 },
             );
-            status
+            (status, previous, done)
         };
 
         let _ = self.tx.send(global_login_event(status.clone()));
 
         let service = Arc::clone(self);
-        let ctx = self.context(lookup_workspace_root.unwrap_or_else(|| self.config_dir.clone()));
         let login_id = status.login_id.clone();
         let handle = tokio::spawn(async move {
-            let outcome = sign_out(backend, &program, &ctx).await;
+            let _done = done.drop_guard();
+            if let Some(previous) = previous {
+                previous.cancelled().await;
+            }
+            let outcome = match service.context(lookup_workspace_root).await {
+                Some(ctx) => sign_out(backend, &program, &ctx).await,
+                None => LoginOutcome::Failed(ProviderLoginFailure::CliFailed),
+            };
             let (final_status, notify_change) = {
                 let mut guard = service.lock_state();
                 let mut notify_change = false;
+                guard.bump(backend);
                 let final_phase = match outcome {
                     LoginOutcome::Succeeded(state) => {
                         guard.cache.insert(backend, state);
@@ -522,32 +624,47 @@ impl SignInService {
         &self,
         login_id: &str,
         caller_id: CallerId,
-    ) -> Result<LoginPrompt, String> {
+    ) -> Result<PromptReply, String> {
         let guard = self.lock_state();
-        let active = guard
+        let Some(active) = guard
             .active
             .values()
             .find(|a| a.status.login_id == login_id)
-            .ok_or_else(|| "No active sign-in matches that ID.".to_string())?;
+        else {
+            // Not a rejection, which clients treat as a failure of their own work.
+            return guard
+                .finished(login_id)
+                .map(PromptReply::Over)
+                .ok_or_else(|| "No active sign-in matches that ID.".to_string());
+        };
         if active.owner != caller_id {
             return Err(
                 "Only the client that started this sign-in can request its link.".to_string(),
             );
         }
-        active
-            .prompt
-            .clone()
-            .ok_or_else(|| "The sign-in link is not ready yet.".to_string())
+        if let Some(prompt) = &active.prompt {
+            return Ok(PromptReply::Prompt(prompt.clone()));
+        }
+        let mut status = active.status.clone();
+        if active.cancel.is_cancelled() {
+            status.phase = ProviderLoginPhase::Cancelled;
+        }
+        Ok(PromptReply::Over(status))
     }
 
     /// Cancels an active sign-in by `login_id`. Any privileged caller may cancel.
     pub(super) fn cancel_login(&self, login_id: &str) -> Result<ProviderLoginStatus, String> {
         let mut guard = self.lock_state();
-        let active = guard
+        let Some(active) = guard
             .active
             .values_mut()
             .find(|a| a.status.login_id == login_id)
-            .ok_or_else(|| "No active sign-in matches that ID.".to_string())?;
+        else {
+            // Cancelling a login that already ended is not an error.
+            return guard
+                .finished(login_id)
+                .ok_or_else(|| "No active sign-in matches that ID.".to_string());
+        };
         active.prompt = None;
         active.cancel.cancel();
         let mut status = active.status.clone();
@@ -646,6 +763,7 @@ impl CoreEngine {
         let (on_spawn, on_exit) = self.process_callbacks();
         let service = Arc::new(SignInService::new(
             config_dir,
+            Arc::clone(&self.store),
             self.config.clone(),
             Arc::clone(&self.rate_limits),
             self.default_backend,
@@ -667,5 +785,29 @@ impl CoreEngine {
         self.sign_in
             .as_ref()
             .map_or_else(Vec::new, |svc| svc.status_envelopes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeal_protocol::CliAuthMethod;
+
+    #[test]
+    fn late_and_unknown_probes_do_not_overwrite_newer_state() {
+        let mut state = SignInState::default();
+        let backend = BackendKind::Codex;
+        let signed_in = CliSignIn::SignedIn {
+            method: CliAuthMethod::Subscription,
+        };
+        let started = state.generation(backend);
+        // A login finishes while the probe runs.
+        state.bump(backend);
+        state.cache.insert(backend, signed_in);
+        assert!(!state.apply_probe(backend, started, CliSignIn::SignedOut));
+        let current = state.generation(backend);
+        assert!(!state.apply_probe(backend, current, CliSignIn::Unknown));
+        assert_eq!(state.cache.get(&backend), Some(&signed_in));
+        assert!(state.apply_probe(backend, current, CliSignIn::SignedOut));
     }
 }

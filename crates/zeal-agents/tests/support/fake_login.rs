@@ -110,6 +110,15 @@ fn serve() {
     let Some(scenario) = scenario else {
         return;
     };
+    // Stands in for a browser that keeps the CLI's output pipes open.
+    if scenario == "hold_output" {
+        let release = gate_path.expect("release file");
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(30) && Path::new(&release).exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::process::exit(0);
+    }
     let log_path = log_path.unwrap_or_default();
 
     let is_codex = args.iter().any(|a| a == "app-server");
@@ -234,6 +243,20 @@ fn run_fake_claude_login(
     eprintln!("stderr secret: {FAKE_CLAUDE_AUTH_URL}");
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
+
+    if scenario == "claude_holds_output" {
+        let release = std::env::args()
+            .find_map(|a| a.strip_prefix("release=").map(str::to_string))
+            .expect("release file");
+        // It outlives this process on purpose.
+        #[allow(clippy::zombie_processes)]
+        let _holder =
+            std::process::Command::new(std::env::current_exe().expect("current test executable"))
+                .args(["--exact", "fake_login::serve", "--nocapture"])
+                .args(["scenario=hold_output", &format!("gate={release}")])
+                .spawn()
+                .expect("start output holder");
+    }
 
     if let Some(rp) = ready_path {
         let _ = std::fs::write(rp, std::process::id().to_string());

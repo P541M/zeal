@@ -234,8 +234,41 @@ fn resolve_outside_workspace_in(
     path_var: Option<&std::ffi::OsStr>,
 ) -> io::Result<PathBuf> {
     let workspace = std::fs::canonicalize(workspace_root)?;
+    resolve_outside_canonical(binary, &[workspace], path_var)
+}
+
+/// Like [`resolve_outside_workspace`], but skips every one of `workspace_roots`.
+/// A root that no longer exists holds no programs and is ignored.
+pub fn resolve_outside_workspaces(
+    binary: &Path,
+    workspace_roots: &[PathBuf],
+) -> io::Result<PathBuf> {
+    resolve_outside_workspaces_in(binary, workspace_roots, std::env::var_os("PATH").as_deref())
+}
+
+fn resolve_outside_workspaces_in(
+    binary: &Path,
+    workspace_roots: &[PathBuf],
+    path_var: Option<&std::ffi::OsStr>,
+) -> io::Result<PathBuf> {
+    let mut workspaces = Vec::with_capacity(workspace_roots.len());
+    for root in workspace_roots {
+        match std::fs::canonicalize(root) {
+            Ok(real) => workspaces.push(real),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    resolve_outside_canonical(binary, &workspaces, path_var)
+}
+
+fn resolve_outside_canonical(
+    binary: &Path,
+    workspaces: &[PathBuf],
+    path_var: Option<&std::ffi::OsStr>,
+) -> io::Result<PathBuf> {
     if is_bare_name(binary) {
-        return search_path_outside_workspace(binary, Some(&workspace), path_var);
+        return search_path_outside_workspace(binary, workspaces, path_var);
     }
     if binary.is_absolute() {
         if !binary.is_file() {
@@ -244,7 +277,7 @@ fn resolve_outside_workspace_in(
                 "program path is not a file",
             ));
         }
-        if resolves_into(binary, &workspace) {
+        if workspaces.iter().any(|ws| resolves_into(binary, ws)) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "program resolves inside the workspace",
@@ -267,8 +300,8 @@ fn resolve_cli_in(
     if binary.components().count() != 1 {
         return Ok(binary.to_path_buf());
     }
-    let workspace = std::fs::canonicalize(workspace_root).ok();
-    search_path_outside_workspace(binary, workspace.as_deref(), path_var)
+    let workspace: Vec<_> = std::fs::canonicalize(workspace_root).into_iter().collect();
+    search_path_outside_workspace(binary, &workspace, path_var)
 }
 
 /// Whether the real location of `file` is below the canonical `workspace`.
@@ -288,7 +321,7 @@ fn is_bare_name(path: &Path) -> bool {
 
 fn search_path_outside_workspace(
     binary: &Path,
-    workspace: Option<&Path>,
+    workspaces: &[PathBuf],
     path_var: Option<&std::ffi::OsStr>,
 ) -> io::Result<PathBuf> {
     #[cfg(windows)]
@@ -309,7 +342,7 @@ fn search_path_outside_workspace(
         let Ok(real_dir) = std::fs::canonicalize(&dir) else {
             continue;
         };
-        if workspace.is_some_and(|ws| real_dir.starts_with(ws)) {
+        if workspaces.iter().any(|ws| real_dir.starts_with(ws)) {
             continue;
         }
         for name in &names {
@@ -317,7 +350,7 @@ fn search_path_outside_workspace(
             if !candidate.is_file() {
                 continue;
             }
-            if workspace.is_some_and(|ws| resolves_into(&candidate, ws)) {
+            if workspaces.iter().any(|ws| resolves_into(&candidate, ws)) {
                 continue;
             }
             return Ok(candidate);
@@ -732,6 +765,7 @@ mod resolve_tests {
     #[cfg(windows)]
     use super::resolve_cli_in;
     use super::resolve_outside_workspace_in;
+    use super::resolve_outside_workspaces_in;
     #[cfg(windows)]
     use std::ffi::OsString;
     use std::fs;
@@ -795,6 +829,20 @@ mod resolve_tests {
         let err = resolve_outside_workspace_in(Path::new("tool"), &ws, Some(&only_rel_and_ws))
             .expect_err("must not resolve from relative or workspace PATH entries");
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn every_listed_workspace_is_skipped_and_missing_ones_are_ignored() {
+        let dirs = Dirs::new("outside-many");
+        dirs.file(&format!("one/{TOOL_EXT}"), "");
+        dirs.file(&format!("two/{TOOL_EXT}"), "");
+        let expected = dirs.file(&format!("tools/{TOOL_EXT}"), "");
+        let path_var =
+            std::env::join_paths(["one", "two", "tools"].map(|d| dirs.base.join(d))).expect("PATH");
+        let roots = ["one", "deleted", "two"].map(|d| dirs.base.join(d));
+        let found = resolve_outside_workspaces_in(Path::new("tool"), &roots, Some(&path_var))
+            .expect("found in tools/");
+        assert_eq!(found, expected);
     }
 
     #[test]

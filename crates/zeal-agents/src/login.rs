@@ -15,7 +15,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
-use zeal_process::{ManagedChild, resolve_outside_workspace, set_windows_batch_cwd_guard};
+use zeal_process::{ManagedChild, resolve_outside_workspaces, set_windows_batch_cwd_guard};
 use zeal_protocol::{
     BackendKind, CliAuthMethod, CliSignIn, ProviderLoginFailure, ProviderLoginMethod, SecretText,
 };
@@ -36,6 +36,9 @@ pub const DEVICE_LOGIN_TIMEOUT: Duration = Duration::from_secs(16 * 60);
 pub const SIGN_OUT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Grace period to wait for `account/login/cancel` before terminating the Codex tree.
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
+/// How long to drain output after the CLI ends. A program it opened, such as a
+/// browser, can keep the pipes open.
+const DRAIN_GRACE: Duration = Duration::from_millis(500);
 /// Maximum length of a single output line read from a CLI subprocess.
 const MAX_OUTPUT_LINE_BYTES: usize = 64 * 1024;
 /// Maximum byte length of a sign-in URL accepted from a CLI.
@@ -87,7 +90,8 @@ pub enum LoginOutcome {
 /// Environment and lifecycle hooks for running a provider CLI login or probe.
 #[derive(Clone)]
 pub struct LoginContext {
-    pub lookup_workspace_root: PathBuf,
+    /// Workspaces whose files must never be run as the provider CLI.
+    pub excluded_roots: Vec<PathBuf>,
     pub working_dir: PathBuf,
     pub on_spawn: Option<ChildPidCallback>,
     pub on_exit: Option<ChildPidCallback>,
@@ -96,7 +100,7 @@ pub struct LoginContext {
 impl std::fmt::Debug for LoginContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LoginContext")
-            .field("lookup_workspace_root", &self.lookup_workspace_root)
+            .field("excluded_roots", &self.excluded_roots)
             .field("working_dir", &self.working_dir)
             .finish()
     }
@@ -131,13 +135,32 @@ pub fn terminal_command(
 fn quote_program_for_shell(program: &str) -> String {
     #[cfg(windows)]
     {
-        let escaped = program.replace('"', "`\"");
-        format!("& \"{escaped}\"")
+        // Single quotes stop PowerShell from expanding `$` in the path.
+        let escaped = program.replace('\'', "''");
+        format!("& '{escaped}'")
     }
     #[cfg(not(windows))]
     {
         let escaped = program.replace('\'', "'\\''");
         format!("'{escaped}'")
+    }
+}
+
+/// Formats the manual terminal fallback command for signing out.
+#[must_use]
+pub fn logout_terminal_command(backend: BackendKind, custom_codex_binary: Option<&str>) -> String {
+    match backend {
+        BackendKind::Claude => "claude auth logout".to_string(),
+        BackendKind::Codex => {
+            let custom = custom_codex_binary
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("codex"));
+            match custom {
+                Some(bin) => format!("{} logout", quote_program_for_shell(bin)),
+                None => "codex logout".to_string(),
+            }
+        }
+        _ => String::new(),
     }
 }
 
@@ -175,10 +198,8 @@ pub fn url_host(raw: &str) -> Option<String> {
 }
 
 fn strip_https_prefix(raw: &str) -> Option<&str> {
-    if raw.len() < 8 {
-        return None;
-    }
-    let (prefix, rest) = raw.split_at(8);
+    // `get` rejects an index inside a character instead of panicking.
+    let (prefix, rest) = (raw.get(..8)?, raw.get(8..)?);
     prefix.eq_ignore_ascii_case("https://").then_some(rest)
 }
 
@@ -361,11 +382,11 @@ fn resolve_trusted_program(
     program: &CliProgram,
     ctx: &LoginContext,
 ) -> Result<PathBuf, ProviderLoginFailure> {
-    resolve_outside_workspace(&program.binary, &ctx.lookup_workspace_root).map_err(|err| match err
-        .kind()
-    {
-        io::ErrorKind::NotFound => ProviderLoginFailure::NotInstalled,
-        _ => ProviderLoginFailure::CliFailed,
+    resolve_outside_workspaces(&program.binary, &ctx.excluded_roots).map_err(|err| {
+        match err.kind() {
+            io::ErrorKind::NotFound => ProviderLoginFailure::NotInstalled,
+            _ => ProviderLoginFailure::CliFailed,
+        }
     })
 }
 
@@ -634,11 +655,10 @@ async fn sign_in_claude(
 
     // Always use `stop_cli_only` so any browser opened by Claude stays alive.
     child.stop_cli_only(CLAUDE_CLI_IMAGE_NAMES);
-    if let Some(t) = stdout_drain {
-        let _ = t.await;
-    }
-    if let Some(t) = stderr_drain {
-        let _ = t.await;
+    for mut drain in [stdout_drain, stderr_drain].into_iter().flatten() {
+        if tokio::time::timeout(DRAIN_GRACE, &mut drain).await.is_err() {
+            drain.abort();
+        }
     }
 
     match wait_res {
@@ -1031,15 +1051,29 @@ where
                     "params": { "loginId": cli_login_id }
                 });
                 let _ = write_jsonrpc(&mut writer, &cancel_req).await;
-                let _ = tokio::time::timeout(CANCEL_GRACE, async {
+                // The sign-in can complete before the cancel arrives. That
+                // result stands.
+                let completed = tokio::time::timeout(CANCEL_GRACE, async {
                     while let Ok(Some(msg)) = read_next_json(&mut reader).await {
-                        if msg.get("id").and_then(Value::as_i64) == Some(3) {
+                        if let Some(success) = login_completed(&msg, &cli_login_id) {
+                            return success;
+                        }
+                        if msg.get("id").and_then(Value::as_i64) == Some(3)
+                            && msg.pointer("/result/status").and_then(Value::as_str)
+                                != Some("notFound")
+                        {
                             break;
                         }
                     }
+                    false
                 })
-                .await;
-                return LoginOutcome::Cancelled;
+                .await
+                .unwrap_or(false);
+                return if completed {
+                    codex_succeeded()
+                } else {
+                    LoginOutcome::Cancelled
+                };
             }
             res = tokio::time::timeout_at(deadline, read_next_json(&mut reader)) => match res {
                 Ok(Ok(Some(msg))) => msg,
@@ -1050,17 +1084,28 @@ where
             }
         };
 
-        if next.get("method").and_then(Value::as_str) == Some("account/login/completed")
-            && let Some(params) = next.get("params")
-            && params.get("loginId").and_then(Value::as_str) == Some(cli_login_id.as_str())
-        {
-            return if params.get("success").and_then(Value::as_bool) == Some(true) {
-                LoginOutcome::Succeeded(CliSignIn::SignedIn {
-                    method: CliAuthMethod::Subscription,
-                })
+        if let Some(success) = login_completed(&next, &cli_login_id) {
+            return if success {
+                codex_succeeded()
             } else {
                 LoginOutcome::Failed(ProviderLoginFailure::CliFailed)
             };
         }
     }
+}
+
+/// Reads the success flag of an `account/login/completed` notification for `login_id`.
+fn login_completed(msg: &Value, login_id: &str) -> Option<bool> {
+    if msg.get("method").and_then(Value::as_str) != Some("account/login/completed") {
+        return None;
+    }
+    let params = msg.get("params")?;
+    (params.get("loginId").and_then(Value::as_str) == Some(login_id))
+        .then(|| params.get("success").and_then(Value::as_bool) == Some(true))
+}
+
+const fn codex_succeeded() -> LoginOutcome {
+    LoginOutcome::Succeeded(CliSignIn::SignedIn {
+        method: CliAuthMethod::Subscription,
+    })
 }
