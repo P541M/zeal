@@ -297,6 +297,7 @@ fn permission_card_and_trust_banner_lifecycle() {
             tool_name: "Bash".to_string(),
             summary: "Run cargo test".to_string(),
             detail: "{\"command\":\"cargo test\"}".to_string(),
+            details: None,
         },
     ));
     assert_eq!(
@@ -416,6 +417,7 @@ fn review_fixes_autofold_once_concurrent_approvals_stale_search_and_tool_kinds()
             tool_name: "Bash".to_string(),
             summary: "cmd 1".to_string(),
             detail: String::new(),
+            details: None,
         },
     ));
     state.apply_event(env(
@@ -427,6 +429,7 @@ fn review_fixes_autofold_once_concurrent_approvals_stale_search_and_tool_kinds()
             tool_name: "Bash".to_string(),
             summary: "cmd 2".to_string(),
             detail: String::new(),
+            details: None,
         },
     ));
     assert_eq!(state.pending_approvals.len(), 2);
@@ -1693,4 +1696,150 @@ fn tool_activity_clustering_inspector_paging_and_scroll_stability() {
         panic!("expected ToolGroup");
     };
     assert!(!group.items[rej_idx].loading_more);
+}
+
+#[test]
+fn permission_reviewability_gating_modal_scroll_resize_and_composer_isolation() {
+    use zeal_gui::actions::KeyTarget;
+    use zeal_protocol::{ClientCommand, PermissionRequestDetails, PermissionScope};
+
+    let mut state = GuiState::new("/repo".to_string());
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::SessionCreated {
+            session_id: "s1".to_string(),
+            title: "Review".to_string(),
+        },
+    ));
+    assert!(state.is_launchpad());
+    assert_eq!(state.key_target(), KeyTarget::Composer);
+
+    // 1. Long shell command arrives: never steals composer focus, hides launchpad, blocks approval until reviewed.
+    let long_cmd = format!("cargo test --workspace && echo {}", "z".repeat(480));
+    state.apply_event(env(
+        "s1",
+        2,
+        ServerEvent::PermissionRequested {
+            request_id: "req-long".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "run_command".to_string(),
+            summary: "Run long command".to_string(),
+            detail: serde_json::json!({"command": long_cmd, "cwd": "/repo"}).to_string(),
+            details: Some(PermissionRequestDetails {
+                command: Some(long_cmd.clone()),
+                paths: vec!["/repo".to_string()],
+                allow_session: true,
+                session_scope: Some("All non-protected run_command calls".to_string()),
+                rule: Some("supervised:shell".to_string()),
+            }),
+        },
+    ));
+    assert!(!state.is_launchpad());
+    assert_eq!(state.key_target(), KeyTarget::Composer);
+    assert!(
+        state
+            .approve_pending_command("req-long", PermissionScope::Once)
+            .is_none()
+    );
+    assert!(
+        state
+            .approve_pending_command("req-long", PermissionScope::Session)
+            .is_none()
+    );
+    assert!(matches!(
+        state.deny_pending_command("req-long"),
+        Some(ClientCommand::DenyPermission { .. })
+    ));
+
+    // Inline viewport too small for 480-char command: still blocked for Once and Session, Deny still works.
+    state.sync_permission_inline_viewport(60, 8, (900, 700));
+    assert!(!state.can_approve_pending("req-long", PermissionScope::Once));
+    assert!(!state.can_approve_pending("req-long", PermissionScope::Session));
+    assert!(state.deny_pending_command("req-long").is_some());
+
+    // Open review modal: KeyTarget becomes PermissionReview; unlaid-out first frame (height 0) stays blocked.
+    state.open_permission_review();
+    assert_eq!(state.key_target(), KeyTarget::PermissionReview);
+    state.mark_permission_modal_viewport(60, 0.0, 0.0, 200.0);
+    assert!(!state.can_approve_pending("req-long", PermissionScope::Once));
+
+    // Mid-scroll stays blocked.
+    state.mark_permission_modal_viewport(60, 300.0, -50.0, 200.0);
+    assert!(!state.can_approve_pending("req-long", PermissionScope::Once));
+
+    // Scrolled to bottom unlocks both Once and Session.
+    state.mark_permission_modal_viewport(60, 300.0, -200.0, 200.0);
+    assert!(state.can_approve_pending("req-long", PermissionScope::Once));
+    assert!(state.can_approve_pending("req-long", PermissionScope::Session));
+    assert!(matches!(
+        state.approve_pending_command("req-long", PermissionScope::Session),
+        Some(ClientCommand::ApprovePermission {
+            scope: PermissionScope::Session,
+            ..
+        })
+    ));
+
+    // Window resize invalidates review state immediately.
+    state.sync_permission_inline_viewport(40, 4, (640, 480));
+    assert!(!state.can_approve_pending("req-long", PermissionScope::Once));
+    assert!(!state.can_approve_pending("req-long", PermissionScope::Session));
+    assert!(state.deny_pending_command("req-long").is_some());
+
+    // Re-unlock in modal, then updated PermissionRequested with same ID re-locks.
+    state.mark_permission_modal_viewport(40, 240.0, -300.0, 300.0);
+    assert!(state.can_approve_pending("req-long", PermissionScope::Once));
+    state.apply_event(env(
+        "s1",
+        3,
+        ServerEvent::PermissionRequested {
+            request_id: "req-long".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "run_command".to_string(),
+            summary: "Run long command".to_string(),
+            detail: serde_json::json!({"command": format!("{long_cmd} && rm -rf /tmp/x")})
+                .to_string(),
+            details: None,
+        },
+    ));
+    assert!(!state.can_approve_pending("req-long", PermissionScope::Once));
+
+    // 2. Short save_memory request fits inline, unlocks Once, but NEVER unlocks Session.
+    state.apply_event(env(
+        "s1",
+        4,
+        ServerEvent::PermissionResolved {
+            request_id: "req-long".to_string(),
+            decision: PermissionDecision::Deny,
+            decided_by: "user".to_string(),
+        },
+    ));
+    assert!(!state.permission_review_open);
+
+    state.apply_event(env(
+        "s1",
+        5,
+        ServerEvent::PermissionRequested {
+            request_id: "req-mem".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "save_memory".to_string(),
+            summary: "Save memory".to_string(),
+            detail: "Use tabs in Makefiles.".to_string(),
+            details: Some(PermissionRequestDetails {
+                command: None,
+                paths: vec![],
+                allow_session: false,
+                session_scope: None,
+                rule: Some("memory_save".to_string()),
+            }),
+        },
+    ));
+    state.sync_permission_inline_viewport(60, 8, (900, 700));
+    assert!(state.can_approve_pending("req-mem", PermissionScope::Once));
+    assert!(!state.can_approve_pending("req-mem", PermissionScope::Session));
+    assert!(
+        state
+            .approve_pending_command("req-mem", PermissionScope::Session)
+            .is_none()
+    );
 }

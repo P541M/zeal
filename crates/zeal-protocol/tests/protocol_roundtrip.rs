@@ -158,6 +158,13 @@ async fn roundtrip_phase_1a_commands_and_events() {
             tool_name: "Bash".to_string(),
             summary: "Run cargo test".to_string(),
             detail: "{\"command\":\"cargo test\"}".to_string(),
+            details: Some(zeal_protocol::PermissionRequestDetails {
+                command: Some("cargo test".to_string()),
+                paths: vec!["/repo".to_string()],
+                allow_session: true,
+                session_scope: Some("All non-protected Bash (shell) calls in this session".into()),
+                rule: Some("supervised:shell".to_string()),
+            }),
         },
         ServerEvent::PermissionResolved {
             request_id: "req-1".to_string(),
@@ -185,6 +192,21 @@ async fn roundtrip_phase_1a_commands_and_events() {
         let decoded: Option<EventEnvelope> = read_frame(&mut client).await.unwrap();
         assert_eq!(decoded, Some(env));
     }
+
+    // Legacy PermissionRequested rows persisted without `details` still deserialize cleanly.
+    let legacy = r#"{"type":"permission_requested","request_id":"r-old","session_id":"s1","tool_name":"Bash","summary":"Run","detail":"ls"}"#;
+    let decoded: ServerEvent = serde_json::from_str(legacy).unwrap();
+    assert_eq!(
+        decoded,
+        ServerEvent::PermissionRequested {
+            request_id: "r-old".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "Bash".to_string(),
+            summary: "Run".to_string(),
+            detail: "ls".to_string(),
+            details: None,
+        }
+    );
 }
 
 #[tokio::test]

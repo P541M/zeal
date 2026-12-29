@@ -1,10 +1,12 @@
 //! Shared IPC wire protocol types and framing for Zeal.
 
 pub mod frame;
+pub mod permission;
 pub mod redact;
 pub mod sanitize;
 
 pub use frame::{MAX_FRAME_BYTES, ProtocolError, read_frame, write_frame};
+pub use permission::PermissionRequestDetails;
 pub use redact::{StreamRedactor, redact_secrets};
 pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_terminal_text};
 
@@ -1854,6 +1856,8 @@ pub enum ServerEvent {
         tool_name: String,
         summary: String,
         detail: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<PermissionRequestDetails>,
     },
     PermissionResolved {
         request_id: String,

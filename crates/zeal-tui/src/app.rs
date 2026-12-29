@@ -1,5 +1,6 @@
 //! Pure state reducer and ratatui renderer for the Zeal TUI.
 
+use crate::approval_view;
 use crate::composer;
 use crate::diff_view::DiffReviewState;
 use crate::keys::{Movement, Preset, TuiShortcutAction, TuiShortcuts, movement_for};
@@ -25,9 +26,9 @@ use zeal_protocol::{
     ApiKeySource, AttachedItem, AutonomyMode, BackendAvailability, BackendKind, CheckpointKind,
     CheckpointSummary, ClientCommand, EventEnvelope, ExtensionScope, LlmProviderKind,
     McpServerInfo, McpServerState, MemoryChange, MemoryEntry, MemoryProvenance, MemoryScope,
-    PinSource, PinnedItem, PluginInfo, ProviderHealthEntry, ProviderHealthStatus,
-    ProviderKeyStatus, SecretText, ServerEvent, SessionSummary, SkillInfo, SkillState, UsageRow,
-    WorkspaceRef, WorkspaceTrustState,
+    PermissionRequestDetails, PinSource, PinnedItem, PluginInfo, ProviderHealthEntry,
+    ProviderHealthStatus, ProviderKeyStatus, SecretText, ServerEvent, SessionSummary, SkillInfo,
+    SkillState, UsageRow, WorkspaceRef, WorkspaceTrustState,
 };
 
 /// Minimum supported terminal width (columns) for the full TUI layout.
@@ -66,6 +67,10 @@ pub enum ActiveModal {
         selected: usize,
     },
     Trust {
+        scroll: usize,
+    },
+    /// Full-screen scrollable permission request review (`Ctrl+E`).
+    PermissionReview {
         scroll: usize,
     },
     Rewind {
@@ -219,6 +224,7 @@ pub struct PendingApproval {
     pub tool_name: String,
     pub summary: String,
     pub detail: String,
+    pub details: Option<PermissionRequestDetails>,
 }
 
 impl PendingApproval {
@@ -228,15 +234,16 @@ impl PendingApproval {
         self.tool_name == "save_memory"
     }
 
+    /// Returns `true` when session-wide approval (`PermissionScope::Session`) is allowed.
+    #[must_use]
+    pub fn allows_session(&self) -> bool {
+        zeal_protocol::permission::allows_session_approval(&self.tool_name, self.details.as_ref())
+    }
+
     /// Returns `(server_name, is_project_server)` when this approval is for an MCP tool.
     #[must_use]
     pub fn mcp_server(&self) -> Option<(&str, bool)> {
-        let rest = self.tool_name.strip_prefix("mcp__")?;
-        let (server, _tool) = rest.split_once("__")?;
-        if server.is_empty() {
-            return None;
-        }
-        Some((server, server.starts_with("project-")))
+        zeal_protocol::permission::mcp_server_info(&self.tool_name)
     }
 }
 
@@ -550,8 +557,12 @@ pub struct TuiApp {
     trust_max_scroll: Cell<usize>,
     /// Largest useful scroll offset of the help overlay. Set while rendering.
     help_max_scroll: Cell<usize>,
-    /// All text of the active `save_memory` approval card fit on screen. Set while rendering.
+    /// All text of the active permission request has been fully visible on screen. Set while rendering.
     approval_fully_shown: Cell<bool>,
+    /// Largest useful scroll offset of the permission review modal. Set while rendering.
+    approval_max_scroll: Cell<usize>,
+    /// Last rendered terminal size, used to invalidate approval visibility on resize.
+    approval_last_area: Cell<Option<(u16, u16)>>,
     side_chat: SideChatView,
     pending_extension_section: Option<ExtensionSection>,
     input: String,
@@ -630,6 +641,8 @@ impl TuiApp {
             trust_max_scroll: Cell::new(0),
             help_max_scroll: Cell::new(0),
             approval_fully_shown: Cell::new(false),
+            approval_max_scroll: Cell::new(0),
+            approval_last_area: Cell::new(None),
             side_chat: SideChatView::default(),
             pending_extension_section: None,
             input: String::new(),
@@ -740,11 +753,44 @@ impl TuiApp {
         (!self.pending_approvals.is_empty()).then_some(self.selected_approval)
     }
 
+    /// Resets permission review visibility and scroll offset (fail-closed).
+    fn reset_approval_review(&mut self) {
+        self.approval_fully_shown.set(false);
+        self.approval_max_scroll.set(0);
+        if let ActiveModal::PermissionReview { scroll } = &mut self.active_modal {
+            *scroll = 0;
+        }
+    }
+
+    /// Invalidates permission review visibility when the terminal is resized.
+    pub fn on_terminal_resize(&mut self) {
+        self.reset_approval_review();
+        self.approval_last_area.set(None);
+    }
+
+    /// Opens the full-screen scrollable permission review modal for the active request.
+    pub fn open_permission_review_modal(&mut self) {
+        if self.pending_approval().is_some() {
+            self.approval_fully_shown.set(false);
+            self.approval_max_scroll.set(0);
+            self.active_modal = ActiveModal::PermissionReview { scroll: 0 };
+        }
+    }
+
+    /// Closes the permission review modal without deciding, requiring inline visibility to be re-verified.
+    pub fn close_permission_review_modal(&mut self) {
+        if matches!(self.active_modal, ActiveModal::PermissionReview { .. }) {
+            self.approval_fully_shown.set(false);
+            self.approval_max_scroll.set(0);
+            self.active_modal = ActiveModal::None;
+        }
+    }
+
     /// Advances selection to the next pending permission approval, wrapping around.
     pub fn select_next_approval(&mut self) {
         if self.pending_approvals.len() > 1 {
             self.selected_approval = (self.selected_approval + 1) % self.pending_approvals.len();
-            self.approval_fully_shown.set(false);
+            self.reset_approval_review();
         }
     }
 
@@ -753,21 +799,26 @@ impl TuiApp {
         if self.pending_approvals.len() > 1 {
             self.selected_approval = (self.selected_approval + self.pending_approvals.len() - 1)
                 % self.pending_approvals.len();
-            self.approval_fully_shown.set(false);
+            self.reset_approval_review();
         }
     }
 
-    /// Returns `true` when the active pending approval may be accepted.
+    /// Returns `true` when the active pending approval may be accepted (`Once`).
     ///
-    /// For `save_memory`, every character of the memory text must have been rendered
-    /// on screen in the latest frame.
+    /// Every character of the active permission request must have been visible on screen
+    /// (either fitting completely inline or scrolled to the end in `PermissionReview`).
     #[must_use]
     pub fn can_approve_pending(&self) -> bool {
-        match self.pending_approval() {
-            Some(pending) if pending.is_memory_save() => self.approval_fully_shown.get(),
-            Some(_) => true,
-            None => false,
-        }
+        self.pending_approval().is_some() && self.approval_fully_shown.get()
+    }
+
+    /// Returns `true` when the active pending approval may be accepted for the whole session.
+    #[must_use]
+    pub fn can_approve_session(&self) -> bool {
+        self.can_approve_pending()
+            && self
+                .pending_approval()
+                .is_some_and(PendingApproval::allows_session)
     }
 
     /// Returns the current composer input buffer without clearing it.
@@ -1489,6 +1540,10 @@ impl TuiApp {
 
     /// Closes any active overlay modal.
     pub fn close_modal(&mut self) {
+        if matches!(self.active_modal, ActiveModal::PermissionReview { .. }) {
+            self.approval_fully_shown.set(false);
+            self.approval_max_scroll.set(0);
+        }
         self.settings.close();
         self.active_modal = ActiveModal::None;
     }
@@ -1613,7 +1668,11 @@ impl TuiApp {
         /// More rows than any list has.
         const ALL_ROWS: usize = 10_000;
 
-        if self.active_modal == ActiveModal::None || !self.pending_approvals.is_empty() {
+        let in_permission_review =
+            matches!(self.active_modal, ActiveModal::PermissionReview { .. });
+        if self.active_modal == ActiveModal::None
+            || (!self.pending_approvals.is_empty() && !in_permission_review)
+        {
             return false;
         }
         let Some(movement) = movement_for(self.preset, &key) else {
@@ -1717,7 +1776,9 @@ impl TuiApp {
             | ActiveModal::Handoff { selected } => {
                 *selected = selected.saturating_sub(1);
             }
-            ActiveModal::Trust { scroll } | ActiveModal::Help { scroll } => {
+            ActiveModal::Trust { scroll }
+            | ActiveModal::PermissionReview { scroll }
+            | ActiveModal::Help { scroll } => {
                 *scroll = scroll.saturating_sub(1);
             }
             ActiveModal::ToolInspector {
@@ -1760,6 +1821,9 @@ impl TuiApp {
             ActiveModal::Trust { scroll } => {
                 *scroll = (*scroll + 1).min(self.trust_max_scroll.get());
             }
+            ActiveModal::PermissionReview { scroll } => {
+                *scroll = (*scroll + 1).min(self.approval_max_scroll.get());
+            }
             ActiveModal::Help { scroll } => {
                 *scroll = (*scroll + 1).min(self.help_max_scroll.get());
             }
@@ -1786,6 +1850,26 @@ impl TuiApp {
             ActiveModal::DiffReview => self.diff_review.move_down(),
             ActiveModal::Queue => self.queue_drawer.move_down(),
             ActiveModal::Settings => {}
+        }
+    }
+
+    /// Jumps scrollable modals (`PermissionReview`, `Trust`, `Help`) to the top.
+    pub fn modal_move_first(&mut self) {
+        match &mut self.active_modal {
+            ActiveModal::Trust { scroll }
+            | ActiveModal::PermissionReview { scroll }
+            | ActiveModal::Help { scroll } => *scroll = 0,
+            _ => {}
+        }
+    }
+
+    /// Jumps scrollable modals (`PermissionReview`, `Trust`, `Help`) to the bottom.
+    pub fn modal_move_last(&mut self) {
+        match &mut self.active_modal {
+            ActiveModal::Trust { scroll } => *scroll = self.trust_max_scroll.get(),
+            ActiveModal::PermissionReview { scroll } => *scroll = self.approval_max_scroll.get(),
+            ActiveModal::Help { scroll } => *scroll = self.help_max_scroll.get(),
+            _ => {}
         }
     }
 
@@ -2038,6 +2122,7 @@ impl TuiApp {
                 tool_name,
                 summary,
                 detail,
+                details,
                 ..
             } => {
                 if let Some(idx) = self
@@ -2048,12 +2133,14 @@ impl TuiApp {
                     let existing = &mut self.pending_approvals[idx];
                     let changed = existing.tool_name != tool_name
                         || existing.summary != summary
-                        || existing.detail != detail;
+                        || existing.detail != detail
+                        || existing.details != details;
                     existing.tool_name = tool_name;
                     existing.summary = summary;
                     existing.detail = detail;
+                    existing.details = details;
                     if idx == self.selected_approval && changed {
-                        self.approval_fully_shown.set(false);
+                        self.reset_approval_review();
                     }
                 } else {
                     let was_empty = self.pending_approvals.is_empty();
@@ -2062,10 +2149,11 @@ impl TuiApp {
                         tool_name,
                         summary,
                         detail,
+                        details,
                     });
                     if was_empty {
                         self.selected_approval = 0;
-                        self.approval_fully_shown.set(false);
+                        self.reset_approval_review();
                     }
                 }
             }
@@ -2079,10 +2167,15 @@ impl TuiApp {
                     if pos < self.selected_approval {
                         self.selected_approval -= 1;
                     } else if pos == self.selected_approval {
-                        self.approval_fully_shown.set(false);
                         self.selected_approval = self
                             .selected_approval
                             .min(self.pending_approvals.len().saturating_sub(1));
+                        self.reset_approval_review();
+                    }
+                    if self.pending_approvals.is_empty()
+                        && matches!(self.active_modal, ActiveModal::PermissionReview { .. })
+                    {
+                        self.active_modal = ActiveModal::None;
                     }
                 }
             }
@@ -2634,6 +2727,11 @@ impl TuiApp {
     /// Renders the Option A single-column TUI layout into `frame`.
     pub fn render(&self, frame: &mut Frame) {
         let area = frame.area();
+        let size = (area.width, area.height);
+        if self.approval_last_area.get() != Some(size) {
+            self.approval_last_area.set(Some(size));
+            self.approval_fully_shown.set(false);
+        }
         if area.width < MIN_TERMINAL_WIDTH || area.height < MIN_TERMINAL_HEIGHT {
             self.render_small_terminal_fallback(frame, area);
             return;
@@ -2652,13 +2750,13 @@ impl TuiApp {
             .saturating_sub(footer_height.saturating_add(1))
             .clamp(1, 6);
         let composer_height = desired_composer_height.min(max_composer_height);
-        let approval_height = match self.pending_approval() {
-            None => 0,
-            Some(pending) if pending.is_memory_save() => {
-                let inner_width = usize::from(area.width.saturating_sub(2));
-                let detail_lines = wrap_words(&escape_untrusted(&pending.detail), inner_width);
-                let desired =
-                    u16::try_from(detail_lines.len().saturating_add(4)).unwrap_or(u16::MAX);
+        let inline_approval_lines = self.pending_approval().map(|pending| {
+            let inner_width = usize::from(area.width.saturating_sub(2));
+            approval_view::approval_lines(pending, inner_width, self.theme)
+        });
+        let approval_height = match (self.pending_approval(), &inline_approval_lines) {
+            (Some(pending), Some(lines)) => {
+                let desired = u16::try_from(lines.len().saturating_add(3)).unwrap_or(u16::MAX);
                 let max_with_transcript = area.height.saturating_sub(
                     composer_height
                         .saturating_add(footer_height)
@@ -2669,30 +2767,14 @@ impl TuiApp {
                         .saturating_add(footer_height)
                         .saturating_add(1),
                 );
-                desired
-                    .min(max_with_transcript.max(3))
-                    .min(max_without_transcript)
+                let cap = if pending.is_memory_save() {
+                    max_with_transcript.max(3)
+                } else {
+                    max_with_transcript.clamp(5, 12)
+                };
+                desired.min(cap).min(max_without_transcript)
             }
-            Some(pending) if pending.mcp_server().is_some() => {
-                let inner_width = usize::from(area.width.saturating_sub(2));
-                let detail_lines = wrap_words(&escape_untrusted(&pending.detail), inner_width);
-                let desired =
-                    u16::try_from(detail_lines.len().clamp(1, 6).saturating_add(4)).unwrap_or(10);
-                let max_with_transcript = area.height.saturating_sub(
-                    composer_height
-                        .saturating_add(footer_height)
-                        .saturating_add(4),
-                );
-                let max_without_transcript = area.height.saturating_sub(
-                    composer_height
-                        .saturating_add(footer_height)
-                        .saturating_add(1),
-                );
-                desired
-                    .min(max_with_transcript.max(5))
-                    .min(max_without_transcript)
-            }
-            Some(_) => 5,
+            _ => 0,
         };
         let transcript_min = if !self.pending_approvals.is_empty()
             && area.height
@@ -2811,161 +2893,77 @@ impl TuiApp {
         }
 
         // 3. Conditional inline permission approval card
-        if let Some(pending) = self.pending_approval() {
+        if let (Some(pending), Some(all_lines)) = (self.pending_approval(), inline_approval_lines) {
             let approval_count = self.pending_approvals.len();
             let inner_width = usize::from(chunks[2].width.saturating_sub(2));
             let inner_height = usize::from(chunks[2].height.saturating_sub(2));
-            let approval_lines = if pending.is_memory_save() {
-                let escaped_detail = escape_untrusted(&pending.detail);
-                let detail_lines = wrap_words(&escaped_detail, inner_width);
-                let all_fit_width = inner_width > 0
-                    && detail_lines
-                        .iter()
-                        .all(|line| Span::raw(line.as_str()).width() <= inner_width);
-                let fully_shown =
-                    all_fit_width && inner_height >= detail_lines.len().saturating_add(2);
-                self.approval_fully_shown.set(fully_shown);
+            let content_rows = inner_height.saturating_sub(1);
+            let fits_inline = approval_view::all_lines_fit_width(&all_lines, inner_width)
+                && content_rows >= all_lines.len();
+            if !matches!(self.active_modal, ActiveModal::PermissionReview { .. }) {
+                self.approval_fully_shown.set(fits_inline);
+            }
 
-                let mut card_lines = Vec::new();
-                if fully_shown {
-                    card_lines.push(Line::from(vec![
-                        Span::styled(format!("{} ", pending.tool_name), self.theme.warning_bold()),
-                        Span::raw(truncate_single_line(
-                            &escape_untrusted(&pending.summary),
-                            chunks[2].width.saturating_sub(
-                                u16::try_from(pending.tool_name.len() + 3).unwrap_or(u16::MAX),
-                            ),
-                        )),
-                    ]));
-                    for line in detail_lines {
-                        card_lines.push(Line::from(Span::styled(line, self.theme.detail())));
+            let mut card_lines = Vec::new();
+            if inner_height == 0 {
+                // Too short for any inner row; approval_fully_shown remains false.
+            } else if fits_inline {
+                card_lines.extend(all_lines);
+                let base = if pending.allows_session() {
+                    if inner_width >= 76 && (approval_count <= 1 || inner_width >= 88) {
+                        "[Ctrl+Y] Allow once  [Ctrl+A] Allow session  [Ctrl+X] Deny  [Ctrl+E] Inspect"
+                    } else if inner_width >= 60 {
+                        "[Ctrl+Y] Once  [Ctrl+A] Session  [Ctrl+X] Deny  [Ctrl+E] View"
+                    } else {
+                        "^Y:Once ^A:Session ^X:Deny ^E:View"
                     }
-                    card_lines.push(Line::from(Span::styled(
-                        approval_action_line(
-                            "[y] Allow once  [n] Deny",
-                            approval_count,
-                            inner_width,
-                        ),
-                        self.theme.success_bold(),
-                    )));
-                } else if inner_height >= 2 {
-                    card_lines.push(Line::from(vec![
-                        Span::styled(format!("{} ", pending.tool_name), self.theme.warning_bold()),
-                        Span::raw(truncate_single_line(
-                            &escape_untrusted(&pending.summary),
-                            chunks[2].width.saturating_sub(
-                                u16::try_from(pending.tool_name.len() + 3).unwrap_or(u16::MAX),
-                            ),
-                        )),
-                    ]));
-                    for line in detail_lines
-                        .into_iter()
-                        .take(inner_height.saturating_sub(2))
-                    {
-                        card_lines.push(Line::from(Span::styled(line, self.theme.detail())));
-                    }
-                    card_lines.push(Line::from(Span::styled(
-                        approval_action_line(
-                            "! enlarge the window to approve  [n] Deny",
-                            approval_count,
-                            inner_width,
-                        ),
-                        self.theme.warning_bold(),
-                    )));
-                } else if inner_height == 1 {
-                    card_lines.push(Line::from(Span::styled(
-                        approval_action_line(
-                            "! enlarge the window to approve  [n] Deny",
-                            approval_count,
-                            inner_width,
-                        ),
-                        self.theme.warning_bold(),
-                    )));
-                }
-                card_lines
-            } else if let Some((server, is_project)) = pending.mcp_server() {
-                let escaped_tool = escape_untrusted(&pending.tool_name);
-                let escaped_server = escape_untrusted(server);
-                let escaped_summary = escape_untrusted(&pending.summary);
-                let escaped_detail = escape_untrusted(&pending.detail);
-                let server_badge = if is_project {
-                    format!("[server: {escaped_server}, project server]")
+                } else if inner_width >= 52 && (approval_count <= 1 || inner_width >= 64) {
+                    "[Ctrl+Y] Allow once  [Ctrl+X] Deny  [Ctrl+E] Inspect"
                 } else {
-                    format!("[server: {escaped_server}]")
+                    "^Y:Once ^X:Deny ^E:View"
                 };
-
-                let mut card_lines = Vec::new();
-                let header_prefix_len =
-                    escaped_tool.chars().count() + 1 + server_badge.chars().count() + 1;
-                // The server chooses the name of the tool, so it must not push the label away.
-                let mut header_spans = vec![
-                    Span::styled(format!("{server_badge} "), self.theme.accent_bold()),
-                    Span::styled(escaped_tool, self.theme.warning_bold()),
-                ];
-                if inner_width > header_prefix_len + 4 && !escaped_summary.is_empty() {
-                    let rem = u16::try_from(inner_width.saturating_sub(header_prefix_len))
-                        .unwrap_or(u16::MAX);
-                    header_spans.push(Span::raw(format!(
-                        " {}",
-                        truncate_single_line(&escaped_summary, rem)
-                    )));
-                }
-                card_lines.push(Line::from(header_spans));
-
-                let detail_lines = wrap_words(&escaped_detail, inner_width);
-                let detail_rows = inner_height.saturating_sub(2);
-                if detail_lines.len() <= detail_rows {
-                    for line in detail_lines {
-                        card_lines.push(Line::from(Span::styled(line, self.theme.detail())));
-                    }
-                } else if detail_rows > 0 {
-                    let shown_rows = detail_rows.saturating_sub(1);
-                    for line in detail_lines.iter().take(shown_rows) {
-                        card_lines
-                            .push(Line::from(Span::styled(line.clone(), self.theme.detail())));
-                    }
-                    let hidden_chars = detail_lines[shown_rows..].join(" ").chars().count().max(1);
-                    card_lines.push(Line::from(Span::styled(
-                        format!("... ({hidden_chars} more chars hidden)"),
-                        self.theme.warning(),
-                    )));
-                }
-
+                card_lines.push(Line::from(Span::styled(
+                    approval_action_line(base, approval_count, inner_width),
+                    self.theme.success_bold(),
+                )));
+            } else if inner_height == 1 {
                 card_lines.push(Line::from(Span::styled(
                     approval_action_line(
-                        "[y] Allow once  [a] Allow session  [n] Deny",
+                        "! Ctrl+E: inspect  [Ctrl+X] Deny",
                         approval_count,
                         inner_width,
                     ),
-                    self.theme.success_bold(),
+                    self.theme.warning_bold(),
                 )));
-                card_lines
             } else {
-                vec![
-                    Line::from(vec![
-                        Span::styled(
-                            format!("{} ", escape_untrusted(&pending.tool_name)),
-                            self.theme.warning_bold(),
+                let shown_rows = content_rows.saturating_sub(1);
+                card_lines.extend(all_lines.iter().take(shown_rows).cloned());
+                let hidden = &all_lines[shown_rows..];
+                let hidden_lines = hidden.len();
+                let hidden_chars: usize = hidden
+                    .iter()
+                    .map(|l| l.to_string().chars().count())
+                    .sum::<usize>()
+                    .max(1);
+                card_lines.push(Line::from(Span::styled(
+                    truncate_single_line(
+                        &format!(
+                            "... ({hidden_lines} lines, {hidden_chars} more chars hidden — Ctrl+E to review)"
                         ),
-                        Span::raw(escape_untrusted(&pending.summary)),
-                    ]),
-                    Line::from(Span::styled(
-                        truncate_single_line(
-                            &escape_untrusted(&pending.detail),
-                            chunks[2].width.saturating_sub(4),
-                        ),
-                        self.theme.detail(),
-                    )),
-                    Line::from(Span::styled(
-                        approval_action_line(
-                            "[y] Allow once  [a] Allow session  [n] Deny",
-                            approval_count,
-                            inner_width,
-                        ),
-                        self.theme.success_bold(),
-                    )),
-                ]
-            };
+                        chunks[2].width.saturating_sub(2),
+                    ),
+                    self.theme.warning(),
+                )));
+                card_lines.push(Line::from(Span::styled(
+                    approval_action_line(
+                        "! Ctrl+E: inspect full request to approve  [Ctrl+X] Deny",
+                        approval_count,
+                        inner_width,
+                    ),
+                    self.theme.warning_bold(),
+                )));
+            }
+
             let title = if approval_count > 1 {
                 format!(
                     "[APPROVAL] Permission Required ({} of {})",
@@ -2975,7 +2973,7 @@ impl TuiApp {
             } else {
                 "[APPROVAL] Permission Required".to_string()
             };
-            let card = Paragraph::new(approval_lines).block(
+            let card = Paragraph::new(card_lines).block(
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(self.theme.border_warning())
@@ -3058,6 +3056,9 @@ impl TuiApp {
                 self.render_model_mode_modal(frame, modal_bounds, selected);
             }
             ActiveModal::Trust { scroll } => self.render_trust_modal(frame, modal_bounds, scroll),
+            ActiveModal::PermissionReview { scroll } => {
+                self.render_permission_review_modal(frame, modal_bounds, scroll);
+            }
             ActiveModal::Rewind { selected, confirm } => {
                 self.render_rewind_modal(frame, modal_bounds, selected, confirm);
             }
@@ -3107,37 +3108,62 @@ impl TuiApp {
             return;
         }
 
-        let mut lines = vec![
-            Line::from(Span::styled(
-                format!("Terminal too small ({}x{})", area.width, area.height),
-                self.theme.warning_bold(),
-            )),
-            Line::from(Span::styled(
-                format!("Min size: {MIN_TERMINAL_WIDTH}x{MIN_TERMINAL_HEIGHT}"),
-                self.theme.detail(),
-            )),
-        ];
-
-        if !self.pending_approvals.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "enlarge the window to approve",
-                self.theme.warning_bold(),
-            )));
-            lines.push(Line::from(Span::styled(
-                "[n] Deny | Ctrl+C: detach",
-                self.theme.success_bold(),
-            )));
-        } else if area.width >= 32 {
-            lines.push(Line::from(Span::styled(
-                "Resize or press Ctrl+C to detach",
-                self.theme.muted(),
-            )));
+        let mut lines = if !self.pending_approvals.is_empty() && area.height <= 7 {
+            let deny_hint = if area.width < 24 {
+                "^X:Deny ^C:Quit"
+            } else {
+                "[Ctrl+X] Deny | Ctrl+C: detach"
+            };
+            vec![
+                Line::from(Span::styled(
+                    format!("Too small ({}x{})", area.width, area.height),
+                    self.theme.warning_bold(),
+                )),
+                Line::from(Span::styled(deny_hint, self.theme.success_bold())),
+                Line::from(Span::styled(
+                    "enlarge to approve",
+                    self.theme.warning_bold(),
+                )),
+            ]
         } else {
-            lines.push(Line::from(Span::styled(
-                "Ctrl+C: detach",
-                self.theme.muted(),
-            )));
-        }
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    format!("Terminal too small ({}x{})", area.width, area.height),
+                    self.theme.warning_bold(),
+                )),
+                Line::from(Span::styled(
+                    format!("Min size: {MIN_TERMINAL_WIDTH}x{MIN_TERMINAL_HEIGHT}"),
+                    self.theme.detail(),
+                )),
+            ];
+
+            if !self.pending_approvals.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "enlarge the window to approve",
+                    self.theme.warning_bold(),
+                )));
+                let deny_hint = if area.width < 24 {
+                    "^X:Deny ^C:Quit"
+                } else {
+                    "[Ctrl+X] Deny | Ctrl+C: detach"
+                };
+                lines.push(Line::from(Span::styled(
+                    deny_hint,
+                    self.theme.success_bold(),
+                )));
+            } else if area.width >= 32 {
+                lines.push(Line::from(Span::styled(
+                    "Resize or press Ctrl+C to detach",
+                    self.theme.muted(),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "Ctrl+C: detach",
+                    self.theme.muted(),
+                )));
+            }
+            lines
+        };
 
         if !self.input.is_empty() || self.active_modal != ActiveModal::None {
             lines.push(Line::from(Span::styled(
@@ -3172,22 +3198,24 @@ impl TuiApp {
         let settings_key = self.shortcuts.label(TuiShortcutAction::Settings);
         let text: String = match self.active_modal {
             ActiveModal::None => match self.pending_approval() {
-                Some(pending) if pending.is_memory_save() => {
-                    if width >= 54 {
-                        format!("y: allow once | n: deny | {help_key} /help | Ctrl+C: detach")
+                Some(pending) if !pending.allows_session() => {
+                    if width >= 72 {
+                        format!(
+                            "Ctrl+E: inspect | Ctrl+Y: allow once | Ctrl+X: deny | {help_key} /help | Ctrl+C: detach"
+                        )
                     } else {
-                        "y:allow n:deny | /help | ^C:detach".to_string()
+                        "^E:inspect ^Y:allow ^X:deny ^C:detach".to_string()
                     }
                 }
                 Some(_) => {
-                    if width >= 72 {
+                    if width >= 92 {
                         format!(
-                            "y: allow once | a: allow session | n: deny | {help_key} /help | Ctrl+C: detach"
+                            "Ctrl+E: inspect | Ctrl+Y: allow once | Ctrl+A: session | Ctrl+X: deny | {help_key} /help | Ctrl+C: detach"
                         )
-                    } else if width >= 58 {
-                        "y: allow | a: session | n: deny | /help | Ctrl+C: detach".to_string()
+                    } else if width >= 62 {
+                        "^E: inspect | ^Y: once | ^A: session | ^X: deny | ^C: detach".to_string()
                     } else {
-                        "y/a/n: decide | /help | ^C:detach".to_string()
+                        "^E:inspect ^Y/^A/^X:decide ^C:detach".to_string()
                     }
                 }
                 None => {
@@ -3260,6 +3288,16 @@ impl TuiApp {
                     "Up/Down: scroll | Ctrl+Y: trust | Esc: close | Ctrl+C: detach".to_string()
                 } else {
                     "Ctrl+Y:trust | Esc:close | ^C:detach".to_string()
+                }
+            }
+            ActiveModal::PermissionReview { .. } => {
+                if width >= 88 {
+                    "Up/Down/PgUp/PgDn/End: scroll | Ctrl+Y: once | Ctrl+A: session | Ctrl+X: deny | Esc: close"
+                        .to_string()
+                } else if width >= 56 {
+                    "Scroll to end | ^Y:once ^A:session ^X:deny | Esc:close".to_string()
+                } else {
+                    "Scroll | ^Y/^A/^X | Esc:close".to_string()
                 }
             }
             ActiveModal::DiffReview => {
@@ -3585,6 +3623,84 @@ impl TuiApp {
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(border_style)
+                .title(title),
+        );
+        frame.render_widget(modal, area);
+    }
+
+    fn render_permission_review_modal(&self, frame: &mut Frame, bounds: Rect, scroll: usize) {
+        let Some(pending) = self.pending_approval() else {
+            return;
+        };
+        let area = if bounds.width < 64 || bounds.height < 18 {
+            bounds
+        } else {
+            modal_rect(92, 86, bounds)
+        };
+        frame.render_widget(Clear, area);
+
+        let inner_width = usize::from(area.width.saturating_sub(2));
+        let inner_height = usize::from(area.height.saturating_sub(2));
+        let body_height = inner_height.saturating_sub(1);
+        let lines = approval_view::approval_lines(pending, inner_width, self.theme);
+        let total_lines = lines.len();
+        let max_scroll = total_lines.saturating_sub(body_height);
+        self.approval_max_scroll.set(max_scroll);
+
+        let scroll = scroll.min(max_scroll);
+        let fits_width = approval_view::all_lines_fit_width(&lines, inner_width);
+        if body_height > 0 && fits_width && scroll >= max_scroll {
+            self.approval_fully_shown.set(true);
+        }
+
+        let mut visible: Vec<Line<'_>> = lines.into_iter().skip(scroll).take(body_height).collect();
+        while visible.len() < body_height {
+            visible.push(Line::from(""));
+        }
+
+        let approval_count = self.pending_approvals.len();
+        if inner_height > 0 {
+            let (footer_text, footer_style) = if self.approval_fully_shown.get() {
+                let base = if pending.allows_session() {
+                    "[Ctrl+Y] Allow once  [Ctrl+A] Allow session  [Ctrl+X] Deny  [Esc] Close"
+                } else {
+                    "[Ctrl+Y] Allow once  [Ctrl+X] Deny  [Esc] Close"
+                };
+                (
+                    approval_action_line(base, approval_count, inner_width),
+                    self.theme.success_bold(),
+                )
+            } else {
+                (
+                    approval_action_line(
+                        "Scroll to end (Down/PgDn/End) to approve  [Ctrl+X] Deny  [Esc] Close",
+                        approval_count,
+                        inner_width,
+                    ),
+                    self.theme.warning_bold(),
+                )
+            };
+            visible.push(Line::from(Span::styled(
+                truncate_single_line(&footer_text, area.width.saturating_sub(2)),
+                footer_style,
+            )));
+        }
+
+        let first_shown = if total_lines == 0 { 0 } else { scroll + 1 };
+        let last_shown = scroll.saturating_add(body_height).min(total_lines);
+        let title = if approval_count > 1 {
+            format!(
+                "[APPROVAL] Permission Review ({} of {}) — Lines {first_shown}-{last_shown}/{total_lines}",
+                self.selected_approval + 1,
+                approval_count
+            )
+        } else {
+            format!("[APPROVAL] Permission Review — Lines {first_shown}-{last_shown}/{total_lines}")
+        };
+        let modal = Paragraph::new(visible).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(self.theme.border_warning())
                 .title(title),
         );
         frame.render_widget(modal, area);
@@ -3974,8 +4090,20 @@ impl TuiApp {
             Line::from(""),
             heading("Permission Prompts"),
             entry(
-                "y / a / n".to_string(),
-                "Allow once / session / deny".to_string(),
+                "Ctrl+E".to_string(),
+                "Inspect full permission request".to_string(),
+            ),
+            entry(
+                "Ctrl+Y / Ctrl+A".to_string(),
+                "Allow once / allow for session".to_string(),
+            ),
+            entry(
+                "Ctrl+X".to_string(),
+                "Deny request (always available)".to_string(),
+            ),
+            entry(
+                "Tab / Shift+Tab".to_string(),
+                "Switch queued requests".to_string(),
             ),
             Line::from(""),
             heading("Slash Commands"),
@@ -4573,62 +4701,6 @@ fn format_usage_report(days: u32, rows: &[UsageRow]) -> String {
     lines.join("\n")
 }
 
-fn wrap_words(text: &str, width: usize) -> Vec<String> {
-    if width == 0 {
-        return vec![text.to_string()];
-    }
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    let mut current_width: usize = 0;
-
-    for word in text.split_whitespace() {
-        let word_width = Span::raw(word).width();
-        if current.is_empty() {
-            if word_width <= width {
-                current.push_str(word);
-                current_width = word_width;
-            } else {
-                push_hard_wrapped(&mut lines, &mut current, &mut current_width, word, width);
-            }
-        } else if current_width + 1 + word_width <= width {
-            current.push(' ');
-            current.push_str(word);
-            current_width += 1 + word_width;
-        } else {
-            lines.push(std::mem::take(&mut current));
-            current_width = 0;
-            if word_width <= width {
-                current.push_str(word);
-                current_width = word_width;
-            } else {
-                push_hard_wrapped(&mut lines, &mut current, &mut current_width, word, width);
-            }
-        }
-    }
-    if !current.is_empty() || lines.is_empty() {
-        lines.push(current);
-    }
-    lines
-}
-
-fn push_hard_wrapped(
-    lines: &mut Vec<String>,
-    current: &mut String,
-    current_width: &mut usize,
-    word: &str,
-    width: usize,
-) {
-    for c in word.chars() {
-        let cw = Span::raw(c.to_string()).width();
-        if *current_width + cw > width && !current.is_empty() {
-            lines.push(std::mem::take(current));
-            *current_width = 0;
-        }
-        current.push(c);
-        *current_width += cw;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4842,6 +4914,7 @@ mod tests {
                 tool_name: "Bash".to_string(),
                 summary: "Run cargo test".to_string(),
                 detail: "{\"command\":\"cargo test\"}".to_string(),
+                details: None,
             },
         });
 
@@ -4850,9 +4923,9 @@ mod tests {
         assert!(with_card.contains("Bash"), "{with_card}");
         assert!(with_card.contains("Run cargo test"), "{with_card}");
         assert!(
-            with_card.contains("[y] Allow once")
-                && with_card.contains("[a] Allow session")
-                && with_card.contains("[n] Deny"),
+            with_card.contains("[Ctrl+Y] Allow once")
+                && with_card.contains("[Ctrl+A] Allow session")
+                && with_card.contains("[Ctrl+X] Deny"),
             "missing approval hints:\n{with_card}"
         );
 
@@ -4991,6 +5064,7 @@ mod tests {
                 tool_name: "Bash".to_string(),
                 summary: "EVIL_A".to_string(),
                 detail: "{}".to_string(),
+                details: None,
             },
         });
 
@@ -5657,6 +5731,7 @@ mod tests {
             tool_name: "Bash".to_string(),
             summary: "Run cargo test".to_string(),
             detail: "{}".to_string(),
+            details: None,
         }));
         for c in "draft_msg".chars() {
             app.handle_input_char(c);
@@ -5665,7 +5740,7 @@ mod tests {
         let tall = render_to_string(&app, 80, 24);
         assert!(tall.contains("MAIN_TRANSCRIPT_LINE"), "{tall}");
         assert!(tall.contains("SIDE_A"), "{tall}");
-        assert!(tall.contains("[y] Allow once"), "{tall}");
+        assert!(tall.contains("[Ctrl+Y] Allow once"), "{tall}");
         assert!(tall.contains("> draft_msg"), "{tall}");
 
         let short = render_to_string(&app, 80, 16);
@@ -5674,7 +5749,7 @@ mod tests {
             "below 24 rows, open side panel replaces transcript:\n{short}"
         );
         assert!(short.contains("SIDE_A"), "{short}");
-        assert!(short.contains("[y] Allow once"), "{short}");
+        assert!(short.contains("[Ctrl+Y] Allow once"), "{short}");
         assert!(short.contains("> draft_msg"), "{short}");
     }
 
@@ -5805,6 +5880,7 @@ mod tests {
             tool_name: "mcp__project-docs__search".to_string(),
             summary: "Search docs".to_string(),
             detail: long_args,
+            details: None,
         }));
 
         let rendered = render_to_string(&app, 80, 24);
@@ -5830,6 +5906,7 @@ mod tests {
             tool_name: "mcp__github__pull_request_read".to_string(),
             summary: "Read PR".to_string(),
             detail: "{\"pullNumber\":123}".to_string(),
+            details: None,
         }));
         let global_rendered = render_to_string(&app, 80, 24);
         assert!(global_rendered.contains("github"), "{global_rendered}");
@@ -5848,6 +5925,7 @@ mod tests {
             tool_name: format!("mcp__project-docs__{}", "x".repeat(45)),
             summary: "Search docs".to_string(),
             detail: "{}".to_string(),
+            details: None,
         }));
         let rendered = render_to_string(&app, 80, 24);
         assert!(
@@ -5885,6 +5963,7 @@ mod tests {
             tool_name: "mcp__srv__tool".to_string(),
             summary: nasty.to_string(),
             detail: nasty.to_string(),
+            details: None,
         }));
         app.apply_event(EventEnvelope {
             session_id: "s1".to_string(),
@@ -6185,6 +6264,7 @@ mod tests {
                 tool_name: "Bash".to_string(),
                 summary: "Run deploy".to_string(),
                 detail: "{\"command\":\"deploy\"}".to_string(),
+                details: None,
             },
         ));
         app.apply_event(direct(ServerEvent::WorkspaceTrustStatus {
@@ -6727,6 +6807,7 @@ mod tests {
             tool_name: "Bash".to_string(),
             summary: "Run cargo test".to_string(),
             detail: "cargo test --workspace".to_string(),
+            details: None,
         }));
         app.apply_event(live(ServerEvent::PermissionRequested {
             request_id: "req-2".to_string(),
@@ -6734,6 +6815,7 @@ mod tests {
             tool_name: "Write".to_string(),
             summary: "Write src/lib.rs".to_string(),
             detail: "src/lib.rs".to_string(),
+            details: None,
         }));
 
         assert_eq!(app.pending_approval_count(), 2);
@@ -6752,7 +6834,10 @@ mod tests {
         // Narrow viewport drops the [Tab] Next hint rather than truncating decisions.
         let narrow = render_to_string(&app, 44, 24);
         assert!(narrow.contains("Permission Required (1 of 2)"), "{narrow}");
-        assert!(narrow.contains("[y] Allow once"), "{narrow}");
+        assert!(
+            narrow.contains("^Y:Once") && narrow.contains("^X:Deny"),
+            "{narrow}"
+        );
         assert!(!narrow.contains("[Tab] Next"), "{narrow}");
 
         // Duplicate request_id updates in place without duplicating the entry.
@@ -6762,6 +6847,7 @@ mod tests {
             tool_name: "Bash".to_string(),
             summary: "Run cargo test (updated)".to_string(),
             detail: "cargo test -p zeal-tui".to_string(),
+            details: None,
         }));
         assert_eq!(app.pending_approval_count(), 2);
         assert_eq!(app.selected_approval_index(), Some(0));
@@ -6834,6 +6920,7 @@ mod tests {
                 tool_name: "Bash".to_string(),
                 summary: summary.to_string(),
                 detail: id.to_string(),
+                details: None,
             }));
         }
 
@@ -6878,6 +6965,7 @@ mod tests {
             tool_name: "Bash".to_string(),
             summary: "Fourth".to_string(),
             detail: "req-4".to_string(),
+            details: None,
         }));
         app.select_next_approval();
         assert_eq!(app.selected_approval_index(), Some(1));
@@ -6931,6 +7019,7 @@ mod tests {
             tool_name: "save_memory".to_string(),
             summary: "Save memory".to_string(),
             detail: "remember project convention".to_string(),
+            details: None,
         }));
         app.apply_event(live(ServerEvent::PermissionRequested {
             request_id: "req-bash".to_string(),
@@ -6938,18 +7027,21 @@ mod tests {
             tool_name: "Bash".to_string(),
             summary: "Run command".to_string(),
             detail: "echo hi".to_string(),
+            details: None,
         }));
 
         assert!(!app.can_approve_pending());
         let _ = render_to_string(&app, 80, 24);
         assert!(app.can_approve_pending());
 
-        // Switching away and back must require a fresh full render.
+        // Switching away and back must require a fresh full render for every tool.
         app.select_next_approval();
         assert_eq!(
             app.pending_approval().map(|p| p.request_id.as_str()),
             Some("req-bash")
         );
+        assert!(!app.can_approve_pending());
+        let _ = render_to_string(&app, 80, 24);
         assert!(app.can_approve_pending());
 
         app.select_prev_approval();
@@ -6971,6 +7063,7 @@ mod tests {
             tool_name: "save_memory".to_string(),
             summary: "Save memory".to_string(),
             detail: "remember project convention".to_string(),
+            details: None,
         }));
         assert!(app.can_approve_pending());
 
@@ -6980,6 +7073,7 @@ mod tests {
             tool_name: "save_memory".to_string(),
             summary: "Save memory".to_string(),
             detail: "updated memory content".to_string(),
+            details: None,
         }));
         assert!(!app.can_approve_pending());
         let _ = render_to_string(&app, 80, 24);
@@ -6994,6 +7088,7 @@ mod tests {
             tool_name: "Bash".to_string(),
             summary: "Run command".to_string(),
             detail: "echo hi".to_string(),
+            details: None,
         }));
         app2.apply_event(live(ServerEvent::PermissionRequested {
             request_id: "req-mem".to_string(),
@@ -7001,6 +7096,7 @@ mod tests {
             tool_name: "save_memory".to_string(),
             summary: "Save memory".to_string(),
             detail: "remember project convention".to_string(),
+            details: None,
         }));
         let _ = render_to_string(&app2, 80, 24);
         app2.apply_event(live(ServerEvent::PermissionResolved {
@@ -7046,6 +7142,7 @@ mod tests {
                     tool_name: "Bash".to_string(),
                     summary: format!("Run {id}"),
                     detail: id.to_string(),
+                    details: None,
                 },
             ));
         }
@@ -7091,6 +7188,7 @@ mod tests {
                     tool_name: "Bash".to_string(),
                     summary: format!("Run {id}"),
                     detail: id.to_string(),
+                    details: None,
                 },
             ));
         }
@@ -7161,15 +7259,18 @@ mod tests {
                     tool_name: "Bash".to_string(),
                     summary: "run test".to_string(),
                     detail: "cargo test".to_string(),
+                    details: None,
                 },
             });
             let approval_screen = render_to_string(&app, 80, 24);
             assert!(
-                approval_screen.contains("y: allow once"),
+                approval_screen.contains("^Y: once")
+                    || approval_screen.contains("Ctrl+Y: allow once"),
                 "{approval_screen}"
             );
             assert!(
-                approval_screen.contains("Ctrl+C: detach"),
+                approval_screen.contains("^C: detach")
+                    || approval_screen.contains("Ctrl+C: detach"),
                 "{approval_screen}"
             );
 
@@ -7256,6 +7357,7 @@ mod tests {
                 tool_name: "Bash".to_string(),
                 summary: "run build".to_string(),
                 detail: "cargo check".to_string(),
+                details: None,
             },
         });
         app.apply_event(EventEnvelope {

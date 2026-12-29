@@ -1108,6 +1108,35 @@ const MAX_NAMED_PATH_LEN: usize = 4_096;
 
 /// Every text in `args_json` that could be a path, also in lists and as a key. `None` if there
 /// is too much to check.
+/// Collects all target paths (including MCP-named argument paths) for client reviewability,
+/// redacted and deduplicated without truncation.
+#[must_use]
+pub(crate) fn collect_request_paths(
+    req: &ToolPermissionRequest,
+    workspace_root: Option<&Path>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |p: &Path| {
+        let s = redact_secrets(&p.display().to_string());
+        if !s.is_empty() && seen.insert(s.clone()) {
+            out.push(s);
+        }
+    };
+    for p in &req.target_paths {
+        push(p);
+    }
+    if is_mcp_tool(&req.tool_name)
+        && let Some(root) = workspace_root
+        && let Some(named) = named_paths(&req.raw_args_json, root)
+    {
+        for p in &named {
+            push(p);
+        }
+    }
+    out
+}
+
 fn named_paths(args_json: &str, workspace_root: &Path) -> Option<Vec<PathBuf>> {
     fn collect(value: &serde_json::Value, root: &Path, paths: &mut Vec<PathBuf>) -> bool {
         match value {

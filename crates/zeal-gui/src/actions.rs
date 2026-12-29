@@ -61,6 +61,7 @@ pub enum KeyTarget {
     Onboarding,
     NewProjectModal,
     Settings,
+    PermissionReview,
     Palette,
     ModelSearch,
     Terminal,

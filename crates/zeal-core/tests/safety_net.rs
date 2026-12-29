@@ -612,12 +612,27 @@ async fn without_git_turns_continue_but_auto_approved_shell_asks() {
     let Some(ServerEvent::PermissionRequested {
         request_id,
         summary,
+        detail,
+        details,
         ..
     }) = events.last()
     else {
         panic!("expected a prompt");
     };
     assert!(summary.contains("no checkpoint"), "{summary}");
+    assert!(detail.contains("cargo test"), "{detail}");
+    let details = details
+        .as_ref()
+        .expect("checkpoint fallback prompt must carry PermissionRequestDetails");
+    assert_eq!(details.command.as_deref(), Some("cargo test"));
+    assert!(details.allow_session);
+    assert!(
+        details
+            .rule
+            .as_deref()
+            .is_some_and(|r| r.starts_with("checkpoint_failed:"))
+    );
+    assert!(details.session_scope.is_some());
     h.command(ClientCommand::DenyPermission {
         request_id: request_id.clone(),
         reason: None,

@@ -369,6 +369,7 @@ fn gui_bridge_resync_restores_history_on_same_connection_and_mid_turn_attach() {
                 tool_name: "Bash".to_string(),
                 summary: "run tests".to_string(),
                 detail: "cargo test".to_string(),
+                details: None,
             },
         )
         .expect("s1 perm");

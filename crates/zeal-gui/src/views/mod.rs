@@ -8,6 +8,7 @@ mod launchpad;
 mod left_pane;
 mod onboarding;
 mod palette_modal;
+mod permission_modal;
 mod profile;
 mod right_pane;
 mod settings;
@@ -192,6 +193,7 @@ pub struct ZealGuiApp {
     pub(crate) editor_scroll: ScrollHandle,
     pub(crate) chat_scroll: ScrollHandle,
     pub(crate) settings_scroll: ScrollHandle,
+    pub(crate) permission_scroll: ScrollHandle,
     last_applied_surface: SurfaceStyle,
     last_applied_theme_mode: ThemeMode,
     last_applied_window_opacity: u8,
@@ -350,6 +352,7 @@ impl ZealGuiApp {
             editor_scroll: ScrollHandle::new(),
             chat_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
+            permission_scroll: ScrollHandle::new(),
             last_applied_surface,
             last_applied_theme_mode,
             last_applied_window_opacity,
@@ -699,6 +702,37 @@ impl ZealGuiApp {
             self.state.status_message = Some(format!("Rejected: could not send ({reason})"));
         }
         result.is_ok()
+    }
+
+    pub(crate) fn open_permission_review(&mut self, cx: &mut Context<Self>) {
+        self.state.open_permission_review();
+        self.permission_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        cx.notify();
+    }
+
+    pub(crate) fn close_permission_review(&mut self, cx: &mut Context<Self>) {
+        self.state.close_permission_review();
+        cx.notify();
+    }
+
+    pub(crate) fn approve_pending_permission(
+        &mut self,
+        request_id: &str,
+        scope: zeal_protocol::PermissionScope,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cmd) = self.state.approve_pending_command(request_id, scope) {
+            self.send(cmd);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn deny_pending_permission(&mut self, request_id: &str, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.deny_pending_command(request_id) {
+            self.send(cmd);
+            cx.notify();
+        }
     }
 
     pub(crate) fn reconnect_daemon(&mut self, cx: &mut Context<Self>) {
@@ -2576,6 +2610,7 @@ impl ZealGuiApp {
             KeyTarget::Confirmation
             | KeyTarget::Onboarding
             | KeyTarget::NewProjectModal
+            | KeyTarget::PermissionReview
             | KeyTarget::Terminal
             | KeyTarget::BrowserAddress
             | KeyTarget::BrowserPage
@@ -2840,6 +2875,65 @@ impl ZealGuiApp {
         // Keys typed in Settings never reach the terminal, side chat, or composer.
         if target == KeyTarget::Settings {
             self.handle_settings_key(event, cx);
+            return;
+        }
+        // Keys inside the Permission Review modal never reach the composer or other panes.
+        if target == KeyTarget::PermissionReview {
+            if key == "escape" {
+                self.close_permission_review(cx);
+                return;
+            }
+            if key == "tab" && self.state.pending_approvals.len() > 1 {
+                if shift {
+                    self.state.select_prev_approval();
+                } else {
+                    self.state.select_next_approval();
+                }
+                self.permission_scroll
+                    .set_offset(gpui::point(px(0.0), px(0.0)));
+                cx.notify();
+                return;
+            }
+            if primary_mod && !ks.modifiers.alt {
+                if let Some(req_id) = self
+                    .state
+                    .active_pending_approval()
+                    .map(|a| a.request_id.clone())
+                {
+                    if key.eq_ignore_ascii_case("y") {
+                        let scope = if shift {
+                            zeal_protocol::PermissionScope::Session
+                        } else {
+                            zeal_protocol::PermissionScope::Once
+                        };
+                        self.approve_pending_permission(&req_id, scope, cx);
+                        return;
+                    }
+                    if key.eq_ignore_ascii_case("x") {
+                        self.deny_pending_permission(&req_id, cx);
+                        return;
+                    }
+                }
+            }
+            let movement = match key {
+                "up" => Some(Movement::Up),
+                "down" => Some(Movement::Down),
+                "pageup" => Some(Movement::PageUp),
+                "pagedown" => Some(Movement::PageDown),
+                "home" => Some(Movement::First),
+                "end" => Some(Movement::Last),
+                _ if !ks.modifiers.platform => self.state.movement(
+                    key,
+                    ks.modifiers.control,
+                    ks.modifiers.alt,
+                    ks.modifiers.shift,
+                ),
+                _ => None,
+            };
+            if let Some(movement) = movement {
+                scroll_by(&self.permission_scroll, movement);
+                cx.notify();
+            }
             return;
         }
         // A page under the user's control gets every key but the one that hides it.
@@ -3468,6 +3562,43 @@ impl Render for ZealGuiApp {
             self.code_cell_width = f32::from(width).max(1.0);
         }
 
+        let vp = window.viewport_size();
+        let vp_w = f32::from(vp.width);
+        let vp_h = f32::from(vp.height);
+        let center_w = (vp_w - rendered_left_w - rendered_right_w).max(0.0);
+        let card_inner_w = (center_w.min(720.0) - 80.0).max(0.0);
+        let inline_cols = if card_inner_w >= 48.0 {
+            (card_inner_w / self.code_cell_width).floor() as usize
+        } else {
+            0
+        };
+        let max_inline_lines = if vp_h < 360.0 {
+            0
+        } else if vp_h < 520.0 {
+            4
+        } else {
+            8
+        };
+        self.state.sync_permission_inline_viewport(
+            inline_cols,
+            max_inline_lines,
+            (vp_w.round().max(0.0) as u32, vp_h.round().max(0.0) as u32),
+        );
+        if self.state.permission_review_open {
+            let modal_inner_w = (vp_w.min(720.0) - 80.0).max(0.0);
+            let modal_cols = if modal_inner_w >= 48.0 {
+                (modal_inner_w / self.code_cell_width).floor() as usize
+            } else {
+                0
+            };
+            self.state.mark_permission_modal_viewport(
+                modal_cols,
+                f32::from(self.permission_scroll.bounds().size.height),
+                f32::from(self.permission_scroll.offset().y),
+                f32::from(self.permission_scroll.max_offset().height),
+            );
+        }
+
         let ui_font_family = self.state.appearance.ui_font_family();
         if self.state.setup.open || self.state.setup.resolving {
             return div()
@@ -4019,6 +4150,10 @@ impl Render for ZealGuiApp {
             })
             .when_some(
                 palette_modal::render_new_project_modal(self, &tokens, cx),
+                |el, modal| el.child(modal),
+            )
+            .when_some(
+                permission_modal::render_permission_modal(self, &tokens, cx),
                 |el, modal| el.child(modal),
             )
             .when_some(

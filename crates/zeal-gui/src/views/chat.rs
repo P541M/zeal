@@ -3,8 +3,8 @@
 
 use crate::icons::{Icon, lucide_icon};
 use crate::markdown::{InlineSpan, MarkdownBlock, parse_streaming_markdown};
-use crate::state::{ChatBlock, ToolActivityGroup, WorkspaceTrustBanner};
-use crate::theme::ThemeTokens;
+use crate::state::{ChatBlock, ToolActivityGroup, WorkspaceTrustBanner, wrapped_permission_lines};
+use crate::theme::{ThemeTokens, radius};
 use crate::views::{ZealGuiApp, composer};
 use gpui::{
     ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle, IntoElement, MouseButton,
@@ -12,6 +12,7 @@ use gpui::{
 };
 use std::ops::Range;
 use std::time::Instant;
+use zeal_protocol::permission::build_permission_view;
 use zeal_protocol::{
     ClientCommand, PermissionScope, PullChecksState, PullLookupOutcome, PullRecord, PullState,
     PullSuggestion, WorkspaceRef,
@@ -250,15 +251,7 @@ pub(crate) fn render_chat_canvas(
         ));
     }
 
-    if let Some(approval) = app.state.pending_approvals.front() {
-        column = column.child(render_permission_card(
-            approval,
-            app.state.pending_approvals.len(),
-            mono_family,
-            tokens,
-            cx,
-        ));
-    }
+    let active_approval = app.state.active_pending_approval();
 
     div()
         .size_full()
@@ -326,6 +319,27 @@ pub(crate) fn render_chat_canvas(
                     )
                 }),
         )
+        // Pinned permission card slot between chat transcript and composer so decisions
+        // and Deny remain visible regardless of transcript scroll position or window height.
+        .when_some(active_approval, |el, approval| {
+            el.child(
+                div().w_full().flex().justify_center().px_6().pt_2().child(
+                    div()
+                        .w_full()
+                        .max_w(px(720.0))
+                        .min_w_0()
+                        .child(render_permission_card(
+                            app,
+                            approval,
+                            app.state.pending_approvals.len(),
+                            app.state.selected_approval,
+                            mono_family,
+                            tokens,
+                            cx,
+                        )),
+                ),
+            )
+        })
         .child(
             div()
                 .w_full()
@@ -1223,108 +1237,287 @@ fn render_trust_banner(
 }
 
 fn render_permission_card(
+    app: &ZealGuiApp,
     approval: &crate::state::PendingApproval,
     queue_len: usize,
+    selected_idx: usize,
     mono_family: &'static str,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
+    let view = build_permission_view(
+        &approval.tool_name,
+        &approval.summary,
+        &approval.detail,
+        approval.details.as_ref(),
+    );
+    let cols = app.state.last_permission_inline_cols.max(24);
+    let max_inline = app.state.last_permission_max_inline_lines;
+    let wrapped = wrapped_permission_lines(approval, cols);
+    let hidden_count = wrapped.len().saturating_sub(max_inline);
+    let visible_lines: Vec<String> = wrapped.into_iter().take(max_inline).collect();
+
+    let can_once = app
+        .state
+        .can_approve_pending(&approval.request_id, PermissionScope::Once);
+    let allows_session = approval.allows_session();
+    let can_session = app
+        .state
+        .can_approve_pending(&approval.request_id, PermissionScope::Session);
+
     let req_once = approval.request_id.clone();
     let req_session = approval.request_id.clone();
     let req_deny = approval.request_id.clone();
 
     div()
         .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap_2()
         .p_3()
-        .rounded_lg()
+        .rounded(px(radius::PANE))
         .border_1()
         .border_color(ThemeTokens::color(tokens.accent))
-        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+        .bg(ThemeTokens::color(tokens.surface_raised))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .text_xs()
                 .child(
                     div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ThemeTokens::color(tokens.accent_text))
-                        .child(format!("Permission required: {}", approval.tool_name)),
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w_0()
+                        .child(lucide_icon(Icon::Shield, 14.0, tokens.accent_text))
+                        .when_some(view.mcp_badge.clone(), |el, badge| {
+                            el.child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ThemeTokens::color(tokens.accent_text))
+                                    .child(badge),
+                            )
+                        })
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.accent_text))
+                                .truncate()
+                                .child(format!("Permission required: {}", view.tool_label)),
+                        ),
                 )
                 .when(queue_len > 1, |el| {
                     el.child(
                         div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(ThemeTokens::color(tokens.bg_pill))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child(format!("1 of {queue_len}")),
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("perm-card-prev")
+                                    .cursor_pointer()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                                    .text_color(ThemeTokens::color(tokens.text_primary))
+                                    .child("<")
+                                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                                        app.state.select_prev_approval();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(ThemeTokens::color(tokens.bg_pill))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(format!("{} of {queue_len}", selected_idx + 1)),
+                            )
+                            .child(
+                                div()
+                                    .id("perm-card-next")
+                                    .cursor_pointer()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                                    .text_color(ThemeTokens::color(tokens.text_primary))
+                                    .child(">")
+                                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                                        app.state.select_next_approval();
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                 }),
         )
+        .children(
+            view.summary_lines
+                .iter()
+                .filter(|l| !l.is_empty())
+                .map(|line| {
+                    div()
+                        .text_sm()
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child(line.clone())
+                }),
+        )
+        .when_some(view.warning.clone(), |el, warning| {
+            el.child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ThemeTokens::color(tokens.danger))
+                    .child(warning),
+            )
+        })
         .child(
             div()
-                .text_sm()
-                .text_color(ThemeTokens::color(tokens.text_primary))
-                .child(approval.summary.clone()),
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .children(view.scope_lines.iter().map(|line| {
+                    div()
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(line.clone())
+                })),
         )
-        .when(!approval.detail.is_empty(), |el| {
+        .when(!visible_lines.is_empty(), |el| {
             el.child(
                 div()
                     .p_2()
-                    .rounded_md()
+                    .rounded(px(radius::CONTROL))
                     .bg(ThemeTokens::color(tokens.bg_code))
                     .font_family(mono_family)
                     .text_xs()
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(approval.detail.clone()),
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .children(visible_lines.into_iter().map(|line| {
+                        div().min_w_0().child(if line.is_empty() {
+                            " ".to_string()
+                        } else {
+                            line
+                        })
+                    })),
+            )
+        })
+        .when(hidden_count > 0 || max_inline == 0, |el| {
+            let msg = if max_inline == 0 {
+                "Window too short to preview inline — Review full request to approve".to_string()
+            } else {
+                format!("{hidden_count} more lines hidden — Review full request to approve")
+            };
+            el.child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.accent_text))
+                    .child(msg),
             )
         })
         .child(
             div()
                 .flex()
                 .items_center()
+                .justify_between()
                 .gap_2()
                 .child(
                     div()
-                        .id("perm-allow-once")
-                        .cursor_pointer()
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .bg(ThemeTokens::color(tokens.accent))
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.bg_canvas))
-                        .child("Allow once")
-                        .on_click(cx.listener(move |app, _ev, _w, _cx| {
-                            app.send(ClientCommand::ApprovePermission {
-                                request_id: req_once.clone(),
-                                scope: PermissionScope::Once,
-                            });
-                        })),
-                )
-                .child(
-                    div()
-                        .id("perm-allow-session")
-                        .cursor_pointer()
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .bg(ThemeTokens::color(tokens.bg_pill))
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child("Allow session")
-                        .on_click(cx.listener(move |app, _ev, _w, _cx| {
-                            app.send(ClientCommand::ApprovePermission {
-                                request_id: req_session.clone(),
-                                scope: PermissionScope::Session,
-                            });
-                        })),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("perm-inspect")
+                                .cursor_pointer()
+                                .px_3()
+                                .py_1()
+                                .rounded(px(radius::CONTROL))
+                                .bg(ThemeTokens::color(if !can_once {
+                                    tokens.accent
+                                } else {
+                                    tokens.surface_button_secondary
+                                }))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(if !can_once {
+                                    tokens.bg_canvas
+                                } else {
+                                    tokens.text_primary
+                                }))
+                                .child(if !can_once {
+                                    "Review full request"
+                                } else {
+                                    "Inspect"
+                                })
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                    app.open_permission_review(cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("perm-allow-once")
+                                .px_3()
+                                .py_1()
+                                .rounded(px(radius::CONTROL))
+                                .text_xs()
+                                .when(can_once, |btn| {
+                                    btn.cursor_pointer()
+                                        .bg(ThemeTokens::color(tokens.accent))
+                                        .text_color(ThemeTokens::color(tokens.bg_canvas))
+                                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                            app.approve_pending_permission(
+                                                &req_once,
+                                                PermissionScope::Once,
+                                                cx,
+                                            );
+                                        }))
+                                })
+                                .when(!can_once, |btn| {
+                                    btn.bg(ThemeTokens::color(tokens.surface_subtle))
+                                        .text_color(ThemeTokens::color(tokens.text_muted))
+                                })
+                                .child("Allow once"),
+                        )
+                        .when(allows_session, |row| {
+                            row.child(
+                                div()
+                                    .id("perm-allow-session")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(radius::CONTROL))
+                                    .text_xs()
+                                    .when(can_session, |btn| {
+                                        btn.cursor_pointer()
+                                            .bg(ThemeTokens::color(tokens.surface_button_secondary))
+                                            .text_color(ThemeTokens::color(tokens.text_primary))
+                                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                                app.approve_pending_permission(
+                                                    &req_session,
+                                                    PermissionScope::Session,
+                                                    cx,
+                                                );
+                                            }))
+                                    })
+                                    .when(!can_session, |btn| {
+                                        btn.bg(ThemeTokens::color(tokens.surface_subtle))
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
+                                    })
+                                    .child("Allow session"),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -1332,16 +1525,14 @@ fn render_permission_card(
                         .cursor_pointer()
                         .px_3()
                         .py_1()
-                        .rounded_md()
+                        .rounded(px(radius::CONTROL))
                         .bg(ThemeTokens::color(tokens.danger))
                         .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.bg_canvas))
                         .child("Deny")
-                        .on_click(cx.listener(move |app, _ev, _w, _cx| {
-                            app.send(ClientCommand::DenyPermission {
-                                request_id: req_deny.clone(),
-                                reason: Some("denied in zeal-gui".to_string()),
-                            });
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            app.deny_pending_permission(&req_deny, cx);
                         })),
                 ),
         )

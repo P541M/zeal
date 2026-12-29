@@ -88,32 +88,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 /// Makes every character of repository-controlled text visible: control, invisible,
 /// and text-direction characters appear as `\u{…}`, so a file cannot look different
 /// from what it does.
-#[must_use]
-pub fn escape_untrusted(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        let hidden = matches!(
-            c,
-            '\u{ad}'
-                | '\u{61c}'
-                | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{fe00}'..='\u{fe0f}'
-                | '\u{feff}'
-                | '\u{e0000}'..='\u{e0fff}'
-        );
-        if c == '\t' {
-            out.push_str("    ");
-        } else if hidden || c.is_control() {
-            out.extend(c.escape_unicode());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
+pub use zeal_protocol::permission::escape_untrusted;
 
 #[cfg(test)]
 mod tests {

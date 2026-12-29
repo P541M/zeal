@@ -1,6 +1,7 @@
 //! Interactive ratatui terminal frontend for Zeal.
 
 pub mod app;
+mod approval_view;
 mod composer;
 pub mod diff_view;
 mod keys;
@@ -300,13 +301,36 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
             UiAction::None
         }
 
+        Event::Resize(_, _) => {
+            app.on_terminal_resize();
+            UiAction::None
+        }
+
         Event::Mouse(mouse) => match mouse.kind {
             MouseEventKind::ScrollUp => {
-                app.scroll_up_by(MOUSE_WHEEL_LINES);
+                if matches!(
+                    app.active_modal(),
+                    ActiveModal::PermissionReview { .. }
+                        | ActiveModal::Trust { .. }
+                        | ActiveModal::Help { .. }
+                ) {
+                    (0..MOUSE_WHEEL_LINES).for_each(|_| app.modal_move_up());
+                } else {
+                    app.scroll_up_by(MOUSE_WHEEL_LINES);
+                }
                 UiAction::None
             }
             MouseEventKind::ScrollDown => {
-                app.scroll_down_by(MOUSE_WHEEL_LINES);
+                if matches!(
+                    app.active_modal(),
+                    ActiveModal::PermissionReview { .. }
+                        | ActiveModal::Trust { .. }
+                        | ActiveModal::Help { .. }
+                ) {
+                    (0..MOUSE_WHEEL_LINES).for_each(|_| app.modal_move_down());
+                } else {
+                    app.scroll_down_by(MOUSE_WHEEL_LINES);
+                }
                 UiAction::None
             }
             _ => UiAction::None,
@@ -541,6 +565,63 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                     }
                     return UiAction::None;
                 }
+                ActiveModal::PermissionReview { .. } => {
+                    if let Some(pending) = app.pending_approval() {
+                        let request_id = pending.request_id.clone();
+                        match key.code {
+                            KeyCode::Esc => app.close_permission_review_modal(),
+                            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                app.close_permission_review_modal();
+                            }
+                            KeyCode::Up => app.modal_move_up(),
+                            KeyCode::Down => app.modal_move_down(),
+                            KeyCode::PageUp => {
+                                (0..PAGE_SCROLL_LINES).for_each(|_| app.modal_move_up());
+                            }
+                            KeyCode::PageDown => {
+                                (0..PAGE_SCROLL_LINES).for_each(|_| app.modal_move_down());
+                            }
+                            KeyCode::Home => app.modal_move_first(),
+                            KeyCode::End => app.modal_move_last(),
+                            KeyCode::Tab if app.pending_approval_count() > 1 => {
+                                app.select_next_approval();
+                            }
+                            KeyCode::BackTab if app.pending_approval_count() > 1 => {
+                                app.select_prev_approval();
+                            }
+                            KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                if app.can_approve_pending() {
+                                    return UiAction::SendCommand(
+                                        ClientCommand::ApprovePermission {
+                                            request_id,
+                                            scope: PermissionScope::Once,
+                                        },
+                                    );
+                                }
+                            }
+                            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                if app.can_approve_session() {
+                                    return UiAction::SendCommand(
+                                        ClientCommand::ApprovePermission {
+                                            request_id,
+                                            scope: PermissionScope::Session,
+                                        },
+                                    );
+                                }
+                            }
+                            KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                return UiAction::SendCommand(ClientCommand::DenyPermission {
+                                    request_id,
+                                    reason: Some("denied in TUI".to_string()),
+                                });
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        app.close_permission_review_modal();
+                    }
+                    return UiAction::None;
+                }
                 ActiveModal::DiffReview => {
                     match key.code {
                         KeyCode::Esc => app.close_modal(),
@@ -684,47 +765,54 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                 return UiAction::None;
             }
 
-            // Inline permission approval hotkeys (y / a / n / Tab / arrows) when a card is active.
-            if let Some(pending) = app.pending_approval()
-                && !key.modifiers.contains(KeyModifiers::CONTROL)
-                && !key.modifiers.contains(KeyModifiers::ALT)
-            {
+            // Permission approval controls require Ctrl (or Tab/BackTab for cycling),
+            // so typing or pasting into the composer can never approve or deny a request.
+            if let Some(pending) = app.pending_approval() {
                 let request_id = pending.request_id.clone();
-                let is_memory = pending.is_memory_save();
-                match key.code {
-                    KeyCode::Tab | KeyCode::Right if app.pending_approval_count() > 1 => {
-                        app.select_next_approval();
-                        return UiAction::None;
-                    }
-                    KeyCode::BackTab | KeyCode::Left if app.pending_approval_count() > 1 => {
-                        app.select_prev_approval();
-                        return UiAction::None;
-                    }
-                    KeyCode::Char('y') | KeyCode::Char('Y') => {
-                        if app.can_approve_pending() {
-                            return UiAction::SendCommand(ClientCommand::ApprovePermission {
-                                request_id,
-                                scope: PermissionScope::Once,
-                            });
-                        }
-                        return UiAction::None;
-                    }
-                    KeyCode::Char('a') | KeyCode::Char('A') => {
-                        if is_memory {
+                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                    match key.code {
+                        KeyCode::Char('e') => {
+                            app.open_permission_review_modal();
                             return UiAction::None;
                         }
-                        return UiAction::SendCommand(ClientCommand::ApprovePermission {
-                            request_id,
-                            scope: PermissionScope::Session,
-                        });
+                        KeyCode::Char('y') => {
+                            if app.can_approve_pending() {
+                                return UiAction::SendCommand(ClientCommand::ApprovePermission {
+                                    request_id,
+                                    scope: PermissionScope::Once,
+                                });
+                            }
+                            return UiAction::None;
+                        }
+                        KeyCode::Char('a') => {
+                            if app.can_approve_session() {
+                                return UiAction::SendCommand(ClientCommand::ApprovePermission {
+                                    request_id,
+                                    scope: PermissionScope::Session,
+                                });
+                            }
+                            return UiAction::None;
+                        }
+                        KeyCode::Char('x') => {
+                            return UiAction::SendCommand(ClientCommand::DenyPermission {
+                                request_id,
+                                reason: Some("denied in TUI".to_string()),
+                            });
+                        }
+                        _ => {}
                     }
-                    KeyCode::Char('n') | KeyCode::Char('N') => {
-                        return UiAction::SendCommand(ClientCommand::DenyPermission {
-                            request_id,
-                            reason: Some("denied in TUI".to_string()),
-                        });
+                } else if !key.modifiers.contains(KeyModifiers::ALT) {
+                    match key.code {
+                        KeyCode::Tab if app.pending_approval_count() > 1 => {
+                            app.select_next_approval();
+                            return UiAction::None;
+                        }
+                        KeyCode::BackTab if app.pending_approval_count() > 1 => {
+                            app.select_prev_approval();
+                            return UiAction::None;
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
 
@@ -1129,7 +1217,8 @@ mod tests {
         );
         assert_eq!(app.take_input(), "y");
 
-        // With pending approval, y/a/n emit privileged permission commands.
+        // With pending approval, plain typing/pasting stays in the composer and never
+        // approves or denies; Ctrl+Y / Ctrl+A / Ctrl+X emit privileged commands.
         app.apply_event(EventEnvelope {
             session_id: "s1".to_string(),
             seq: 1,
@@ -1139,28 +1228,54 @@ mod tests {
                 tool_name: "Bash".to_string(),
                 summary: "Run cargo test".to_string(),
                 detail: "{}".to_string(),
+                details: None,
             },
         });
 
+        // Typing plain y/a/n and pasting go to the composer and never decide the request.
+        for ch in ['y', 'a', 'n'] {
+            assert_eq!(
+                handle_terminal_event(&mut app, press(KeyCode::Char(ch), KeyModifiers::NONE)),
+                UiAction::None
+            );
+        }
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, Event::Paste("y\na\n".to_string())),
+            UiAction::None
+        );
+        assert_eq!(app.take_input(), "yany\na\n");
+
+        // Before rendering, Ctrl+Y and Ctrl+A are blocked; Ctrl+X always denies.
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            UiAction::None
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            UiAction::None
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('x'), KeyModifiers::CONTROL)),
+            UiAction::SendCommand(ClientCommand::DenyPermission {
+                request_id: "req-42".to_string(),
+                reason: Some("denied in TUI".to_string()),
+            })
+        );
+
+        // Once fully rendered inline, Ctrl+Y and Ctrl+A are enabled.
+        let _ = draw_app(&app, 80, 24);
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
             UiAction::SendCommand(ClientCommand::ApprovePermission {
                 request_id: "req-42".to_string(),
                 scope: PermissionScope::Once,
             })
         );
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::CONTROL)),
             UiAction::SendCommand(ClientCommand::ApprovePermission {
                 request_id: "req-42".to_string(),
                 scope: PermissionScope::Session,
-            })
-        );
-        assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('n'), KeyModifiers::NONE)),
-            UiAction::SendCommand(ClientCommand::DenyPermission {
-                request_id: "req-42".to_string(),
-                reason: Some("denied in TUI".to_string()),
             })
         );
     }
@@ -1827,34 +1942,39 @@ mod tests {
                 tool_name: "save_memory".to_string(),
                 summary: "Save global memory".to_string(),
                 detail: detail.clone(),
+                details: None,
             },
         });
 
-        // Before the card is rendered, y and a must do nothing.
+        // Before the card is rendered, Ctrl+Y and Ctrl+A must do nothing.
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
             UiAction::None
         );
 
         let rendered = draw_app(&app, 80, 24);
+        let unwrapped: String = rendered
+            .lines()
+            .map(|l| l.trim_matches(|c| c == '│' || c == ' '))
+            .collect();
         for word in &words {
             assert!(
-                rendered.contains(word.as_str()),
+                unwrapped.contains(word.as_str()),
                 "word {word} missing from 80x24 approval card:\n{rendered}"
             );
         }
-        assert!(rendered.contains("[y] Allow once"), "{rendered}");
-        assert!(!rendered.contains("[a]"), "{rendered}");
+        assert!(rendered.contains("[Ctrl+Y] Allow once"), "{rendered}");
+        assert!(!rendered.contains("[Ctrl+A]"), "{rendered}");
 
-        // `a` must do nothing for save_memory even when fully shown.
+        // `Ctrl+A` must do nothing for save_memory even when fully shown.
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::CONTROL)),
             UiAction::None
         );
 
-        // `y` emits ApprovePermission { scope: Once }.
+        // `Ctrl+Y` emits ApprovePermission { scope: Once }.
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
             UiAction::SendCommand(ClientCommand::ApprovePermission {
                 request_id: "req-mem-1".to_string(),
                 scope: PermissionScope::Once,
@@ -1867,7 +1987,7 @@ mod tests {
         let words: Vec<String> = (1..=30).map(|i| format!("token{i:02}xy")).collect();
         let detail = words.join(" ");
 
-        for (width, height) in [(40, 12), (80, 8), (35, 16), (25, 16), (30, 10)] {
+        for (width, height) in [(40, 12), (80, 8), (35, 16), (25, 16), (30, 10), (20, 6)] {
             let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
             app.apply_event(EventEnvelope {
                 session_id: "s1".to_string(),
@@ -1878,38 +1998,39 @@ mod tests {
                     tool_name: "save_memory".to_string(),
                     summary: "Save global memory".to_string(),
                     detail: detail.clone(),
+                    details: None,
                 },
             });
 
             let rendered = draw_app(&app, width, height);
-            if width >= 31 {
+            if width < MIN_TERMINAL_WIDTH || height < MIN_TERMINAL_HEIGHT {
                 assert!(
-                    rendered.contains("enlarge the window to approve"),
-                    "expected enlarge notice at {width}x{height}:\n{rendered}"
+                    rendered.contains("Deny"),
+                    "expected Deny hint in small fallback at {width}x{height}:\n{rendered}"
                 );
             } else {
                 assert!(
-                    rendered.contains("enlarge the window"),
-                    "expected enlarge notice at {width}x{height}:\n{rendered}"
+                    rendered.contains("Ctrl+E"),
+                    "expected inspect hint at {width}x{height}:\n{rendered}"
                 );
             }
             assert_eq!(
-                handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+                handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
                 UiAction::None,
-                "y must do nothing at {width}x{height}"
+                "Ctrl+Y must do nothing at {width}x{height}"
             );
             assert_eq!(
-                handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::NONE)),
+                handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::CONTROL)),
                 UiAction::None,
-                "a must do nothing at {width}x{height}"
+                "Ctrl+A must do nothing at {width}x{height}"
             );
             assert_eq!(
-                handle_terminal_event(&mut app, press(KeyCode::Char('n'), KeyModifiers::NONE)),
+                handle_terminal_event(&mut app, press(KeyCode::Char('x'), KeyModifiers::CONTROL)),
                 UiAction::SendCommand(ClientCommand::DenyPermission {
                     request_id: "req-mem-small".to_string(),
                     reason: Some("denied in TUI".to_string()),
                 }),
-                "n must always deny at {width}x{height}"
+                "Ctrl+X must always deny at {width}x{height}"
             );
         }
 
@@ -1924,6 +2045,7 @@ mod tests {
                 tool_name: "save_memory".to_string(),
                 summary: "Save global memory".to_string(),
                 detail,
+                details: None,
             },
         });
         let _ = draw_app(&app, 80, 24);
@@ -1931,7 +2053,153 @@ mod tests {
         let _ = draw_app(&app, 40, 12);
         assert!(!app.can_approve_pending());
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            UiAction::None
+        );
+    }
+
+    #[test]
+    fn permission_review_long_multiline_mcp_resize_and_skill_scope() {
+        // 1. Long 300-char shell command + 25-line multiline edit clips inline, blocks Ctrl+Y/Ctrl+A,
+        //    opens scrollable PermissionReview via Ctrl+E, unlocks at bottom, re-locks on Esc/Resize.
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        let multiline_new = (1..=25)
+            .map(|i| format!("let line_{i:02} = \"value_{i:02}\";"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let detail = serde_json::json!({
+            "file_path": "src/main.rs",
+            "old_str": "fn main() {}",
+            "new_str": multiline_new,
+        })
+        .to_string();
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::PermissionRequested {
+                request_id: "req-edit".to_string(),
+                session_id: "s1".to_string(),
+                tool_name: "edit_file".to_string(),
+                summary: "Edit src/main.rs".to_string(),
+                detail,
+                details: None,
+            },
+        });
+
+        let inline = draw_app(&app, 80, 24);
+        assert!(inline.contains("Ctrl+E"), "{inline}");
+        assert!(!app.can_approve_pending());
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            UiAction::None
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            UiAction::None
+        );
+
+        // Open PermissionReview modal via Ctrl+E.
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('e'), KeyModifiers::CONTROL)),
+            UiAction::None
+        );
+        assert!(matches!(
+            app.active_modal(),
+            ActiveModal::PermissionReview { scroll: 0 }
+        ));
+        let top = draw_app(&app, 80, 24);
+        assert!(top.contains("let line_01"), "{top}");
+        assert!(
+            !app.can_approve_pending(),
+            "must stay blocked before scrolling to end"
+        );
+
+        // Scroll to the end with End key, then render: unlocks Once and Session.
+        handle_terminal_event(&mut app, press(KeyCode::End, KeyModifiers::NONE));
+        let bottom = draw_app(&app, 80, 24);
+        assert!(bottom.contains("let line_25"), "{bottom}");
+        assert!(app.can_approve_pending());
+        assert!(app.can_approve_session());
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            UiAction::SendCommand(ClientCommand::ApprovePermission {
+                request_id: "req-edit".to_string(),
+                scope: PermissionScope::Session,
+            })
+        );
+
+        // Event::Resize immediately re-locks approval while Ctrl+X still denies.
+        handle_terminal_event(&mut app, Event::Resize(45, 12));
+        assert!(!app.can_approve_pending());
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            UiAction::None
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('x'), KeyModifiers::CONTROL)),
+            UiAction::SendCommand(ClientCommand::DenyPermission {
+                request_id: "req-edit".to_string(),
+                reason: Some("denied in TUI".to_string()),
+            })
+        );
+
+        // Esc closes modal back to clipped inline card, keeping approval blocked.
+        handle_terminal_event(&mut app, press(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.active_modal(), &ActiveModal::None);
+        let _ = draw_app(&app, 80, 24);
+        assert!(!app.can_approve_pending());
+
+        // 2. MCP project server request: badge appears before tool name, long args block inline.
+        let mut mcp_app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        let long_mcp_args = serde_json::json!({
+            "query": "x".repeat(420),
+            "path": "/outside/secret.txt"
+        })
+        .to_string();
+        mcp_app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::PermissionRequested {
+                request_id: "req-mcp".to_string(),
+                session_id: "s1".to_string(),
+                tool_name: "mcp__project-docs__very_long_tool_name".to_string(),
+                summary: "Run MCP tool".to_string(),
+                detail: long_mcp_args,
+                details: None,
+            },
+        });
+        let mcp_inline = draw_app(&mcp_app, 80, 24);
+        let badge_pos = mcp_inline
+            .find("[server: project-docs, project server]")
+            .expect("project server badge must be rendered");
+        let tool_pos = mcp_inline
+            .find("mcp__project-docs__very_long_tool_name")
+            .expect("tool name must be rendered");
+        assert!(badge_pos < tool_pos, "badge must appear before tool name");
+        assert!(!mcp_app.can_approve_pending());
+
+        // 3. `skill` tool never permits Ctrl+A even when fully visible.
+        let mut skill_app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        skill_app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::PermissionRequested {
+                request_id: "req-skill".to_string(),
+                session_id: "s1".to_string(),
+                tool_name: "skill".to_string(),
+                summary: "Run deploy skill".to_string(),
+                detail: "{\"name\":\"deploy\"}".to_string(),
+                details: None,
+            },
+        });
+        let _ = draw_app(&skill_app, 80, 24);
+        assert!(skill_app.can_approve_pending());
+        assert!(!skill_app.can_approve_session());
+        assert_eq!(
+            handle_terminal_event(
+                &mut skill_app,
+                press(KeyCode::Char('a'), KeyModifiers::CONTROL)
+            ),
             UiAction::None
         );
     }
@@ -2120,6 +2388,7 @@ mod tests {
                     tool_name: tool.to_string(),
                     summary: format!("Summary {id}"),
                     detail: format!("Detail {id}"),
+                    details: None,
                 },
             });
         }
@@ -2129,7 +2398,7 @@ mod tests {
             Some("req-1")
         );
 
-        // Tab and Right cycle forward; BackTab and Left cycle backward with wrap-around.
+        // Tab cycles forward; BackTab cycles backward with wrap-around.
         assert_eq!(
             handle_terminal_event(&mut app, press(KeyCode::Tab, KeyModifiers::NONE)),
             UiAction::None
@@ -2139,25 +2408,25 @@ mod tests {
             Some("req-2")
         );
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Right, KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Tab, KeyModifiers::NONE)),
             UiAction::None
         );
         assert_eq!(
             app.pending_approval().map(|p| p.request_id.as_str()),
             Some("req-3")
         );
-        // save_memory requires a full render before y is accepted, and never accepts a.
+        // save_memory requires a full render before Ctrl+Y is accepted, and never accepts Ctrl+A.
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
             UiAction::None
         );
         let _ = draw_app(&app, 80, 24);
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::CONTROL)),
             UiAction::None
         );
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
             UiAction::SendCommand(ClientCommand::ApprovePermission {
                 request_id: "req-3".to_string(),
                 scope: PermissionScope::Once,
@@ -2182,7 +2451,7 @@ mod tests {
             Some("req-3")
         );
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Left, KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::BackTab, KeyModifiers::NONE)),
             UiAction::None
         );
         assert_eq!(
@@ -2190,23 +2459,28 @@ mod tests {
             Some("req-2")
         );
 
-        // y / a / n target only req-2.
+        // Switching reset review state; render req-2 before Ctrl+Y / Ctrl+A.
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            UiAction::None
+        );
+        let _ = draw_app(&app, 80, 24);
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
             UiAction::SendCommand(ClientCommand::ApprovePermission {
                 request_id: "req-2".to_string(),
                 scope: PermissionScope::Once,
             })
         );
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::CONTROL)),
             UiAction::SendCommand(ClientCommand::ApprovePermission {
                 request_id: "req-2".to_string(),
                 scope: PermissionScope::Session,
             })
         );
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('n'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('x'), KeyModifiers::CONTROL)),
             UiAction::SendCommand(ClientCommand::DenyPermission {
                 request_id: "req-2".to_string(),
                 reason: Some("denied in TUI".to_string()),
@@ -2408,7 +2682,7 @@ mod tests {
             app2.pending_approval().map(|p| p.request_id.as_str()),
             Some(second_id.as_str())
         );
-        match handle_terminal_event(&mut app2, press(KeyCode::Char('n'), KeyModifiers::NONE)) {
+        match handle_terminal_event(&mut app2, press(KeyCode::Char('x'), KeyModifiers::CONTROL)) {
             UiAction::SendCommand(cmd) => {
                 client2.send_command(cmd).await.expect("send deny");
             }
@@ -2424,8 +2698,9 @@ mod tests {
             Some(first_id.as_str())
         );
 
-        // Approve the remaining first request with 'y'.
-        match handle_terminal_event(&mut app2, press(KeyCode::Char('y'), KeyModifiers::NONE)) {
+        // Render so the full request is visible, then approve with Ctrl+Y.
+        let _ = draw_app(&app2, 80, 24);
+        match handle_terminal_event(&mut app2, press(KeyCode::Char('y'), KeyModifiers::CONTROL)) {
             UiAction::SendCommand(cmd) => {
                 client2.send_command(cmd).await.expect("send approve");
             }
