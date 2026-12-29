@@ -1,5 +1,6 @@
 //! Pure state reducer and ratatui renderer for the Zeal TUI.
 
+use crate::composer;
 use crate::diff_view::DiffReviewState;
 use crate::keys::{Movement, Preset, movement_for};
 use crate::markdown::render_markdown_lines_with_theme;
@@ -272,6 +273,11 @@ pub struct TuiApp {
     side_chat: SideChatView,
     pending_extension_section: Option<ExtensionSection>,
     input: String,
+    /// Byte offset of the active editing cursor inside `input`, always on a grapheme boundary.
+    input_cursor: usize,
+    /// First visible wrapped visual row of the composer. Stored in a [`Cell`] so
+    /// `render(&self, frame)` keeps the cursor row inside the viewport.
+    composer_scroll: Cell<usize>,
     /// Distance in wrapped display lines from the bottom of the transcript.
     /// Stored in a [`Cell`] so `render(&self, frame)` clamps it cleanly against
     /// the rendered wrapped line count.
@@ -329,6 +335,8 @@ impl TuiApp {
             side_chat: SideChatView::default(),
             pending_extension_section: None,
             input: String::new(),
+            input_cursor: 0,
+            composer_scroll: Cell::new(0),
             scroll_from_bottom: Cell::new(0),
             theme,
         }
@@ -421,6 +429,12 @@ impl TuiApp {
     #[must_use]
     pub fn input(&self) -> &str {
         &self.input
+    }
+
+    /// Returns the current composer cursor byte offset within [`Self::input`].
+    #[must_use]
+    pub const fn input_cursor(&self) -> usize {
+        self.input_cursor
     }
 
     /// Appends a local system notice to the transcript.
@@ -1430,23 +1444,81 @@ impl TuiApp {
         None
     }
 
-    /// Appends a character to the prompt input buffer.
+    /// Inserts a character at the active composer cursor position.
     pub fn handle_input_char(&mut self, c: char) {
-        self.input.push(c);
+        match c {
+            '\n' | '\r' => self.insert_newline(),
+            '\t' => {
+                self.input.insert_str(self.input_cursor, "  ");
+                self.input_cursor += 2;
+            }
+            c if c.is_control() => {}
+            c => {
+                self.input.insert(self.input_cursor, c);
+                self.input_cursor += c.len_utf8();
+            }
+        }
     }
 
-    /// Inserts a newline into the multi-line prompt composer.
+    /// Inserts a newline at the active composer cursor position.
     pub fn insert_newline(&mut self) {
-        self.input.push('\n');
+        self.input.insert(self.input_cursor, '\n');
+        self.input_cursor += 1;
     }
 
-    /// Removes the last character from the prompt input buffer.
+    /// Normalizes and inserts pasted text at the active cursor without submitting.
+    pub fn handle_paste(&mut self, text: &str) {
+        let cleaned = composer::sanitize_paste(text);
+        if cleaned.is_empty() {
+            return;
+        }
+        self.input.insert_str(self.input_cursor, &cleaned);
+        self.input_cursor += cleaned.len();
+    }
+
+    /// Removes the grapheme cluster immediately before the cursor.
     pub fn handle_backspace(&mut self) {
-        self.input.pop();
+        if self.input_cursor == 0 {
+            return;
+        }
+        let prev = composer::prev_grapheme_boundary(&self.input, self.input_cursor);
+        self.input.drain(prev..self.input_cursor);
+        self.input_cursor = prev;
     }
 
-    /// Takes and clears the current prompt input buffer.
+    /// Removes the grapheme cluster immediately after the cursor.
+    pub fn handle_delete(&mut self) {
+        if self.input_cursor >= self.input.len() {
+            return;
+        }
+        let next = composer::next_grapheme_boundary(&self.input, self.input_cursor);
+        self.input.drain(self.input_cursor..next);
+    }
+
+    /// Moves the composer cursor left by one grapheme cluster.
+    pub fn move_cursor_left(&mut self) {
+        self.input_cursor = composer::prev_grapheme_boundary(&self.input, self.input_cursor);
+    }
+
+    /// Moves the composer cursor right by one grapheme cluster.
+    pub fn move_cursor_right(&mut self) {
+        self.input_cursor = composer::next_grapheme_boundary(&self.input, self.input_cursor);
+    }
+
+    /// Moves the composer cursor to the start of the current logical line.
+    pub fn move_cursor_home(&mut self) {
+        self.input_cursor = composer::line_start(&self.input, self.input_cursor);
+    }
+
+    /// Moves the composer cursor to the end of the current logical line.
+    pub fn move_cursor_end(&mut self) {
+        self.input_cursor = composer::line_end(&self.input, self.input_cursor);
+    }
+
+    /// Takes and clears the current prompt input buffer, resetting cursor and scroll.
     pub fn take_input(&mut self) -> String {
+        self.input_cursor = 0;
+        self.composer_scroll.set(0);
         std::mem::take(&mut self.input)
     }
 
@@ -1481,10 +1553,18 @@ impl TuiApp {
         }
 
         let footer_height: u16 = 1;
-        let input_lines = self.input.split('\n').count().clamp(1, 4);
-        let composer_height = u16::try_from(input_lines.saturating_add(2))
+        let composer_inner_width = usize::from(area.width.saturating_sub(2));
+        let composer_layout =
+            composer::layout_composer(&self.input, self.input_cursor, composer_inner_width);
+        let desired_lines = composer_layout.rows.len().clamp(1, 4);
+        let desired_composer_height = u16::try_from(desired_lines.saturating_add(2))
             .unwrap_or(6)
             .clamp(3, 6);
+        let max_composer_height = area
+            .height
+            .saturating_sub(footer_height.saturating_add(1))
+            .clamp(1, 6);
+        let composer_height = desired_composer_height.min(max_composer_height);
         let approval_height = match self.pending_approval() {
             None => 0,
             Some(pending) if pending.is_memory_save() => {
@@ -1802,59 +1882,61 @@ impl TuiApp {
         }
 
         // 4. Multi-line bottom composer
-        let mut composer_text = String::new();
-        for (idx, line) in self.input.split('\n').enumerate() {
-            if idx > 0 {
-                composer_text.push('\n');
-            }
-            if idx == 0 {
-                composer_text.push_str("> ");
-            } else {
-                composer_text.push_str("  ");
-            }
-            composer_text.push_str(line);
-        }
+        let viewport_rows = usize::from(chunks[3].height.saturating_sub(2));
+        let scroll_top = composer::compute_scroll_top(
+            self.composer_scroll.get(),
+            composer_layout.cursor_row,
+            composer_layout.rows.len(),
+            viewport_rows,
+        );
+        self.composer_scroll.set(scroll_top);
+
+        let visible_lines: Vec<Line<'_>> = composer_layout
+            .rows
+            .iter()
+            .skip(scroll_top)
+            .take(viewport_rows)
+            .map(|row| Line::from(row.as_str()))
+            .collect();
         let composer_border = if self.active_modal == ActiveModal::None {
             self.theme.border_focus()
         } else {
             self.theme.text()
         };
-        let input_widget = Paragraph::new(composer_text).block(
+        let composer_title = composer::format_title(
+            composer_inner_width,
+            composer_layout.cursor_row,
+            composer_layout.rows.len(),
+            viewport_rows,
+        );
+        let input_widget = Paragraph::new(visible_lines).block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(composer_border)
-                .title("Prompt"),
+                .title(composer_title),
         );
         frame.render_widget(input_widget, chunks[3]);
 
         // 5. Context-sensitive bottom controls bar (1 line)
         self.render_controls_bar(frame, chunks[4]);
 
-        // Place cursor at the end of the last composer line when no modal is open.
-        if self.active_modal == ActiveModal::None {
-            let all_lines: Vec<&str> = self.input.split('\n').collect();
-            let last_idx = all_lines.len().saturating_sub(1);
-            let last_len = all_lines.last().map_or(0, |s| s.chars().count());
-            let cursor_offset = u16::try_from(last_len).unwrap_or(u16::MAX);
-            let cursor_x = chunks[3]
-                .x
-                .saturating_add(3)
-                .saturating_add(cursor_offset)
-                .min(
-                    chunks[3]
-                        .x
-                        .saturating_add(chunks[3].width.saturating_sub(2)),
-                );
-            let cursor_y = chunks[3]
-                .y
-                .saturating_add(1)
-                .saturating_add(u16::try_from(last_idx).unwrap_or(0))
-                .min(
-                    chunks[3]
-                        .y
-                        .saturating_add(chunks[3].height.saturating_sub(2)),
-                );
-            frame.set_cursor_position((cursor_x, cursor_y));
+        // Place cursor at the active editing position when no modal is open.
+        if self.active_modal == ActiveModal::None && composer_inner_width > 0 && viewport_rows > 0 {
+            let visible_row = composer_layout.cursor_row.saturating_sub(scroll_top);
+            if visible_row < viewport_rows {
+                let cursor_col = composer_layout
+                    .cursor_col
+                    .min(composer_inner_width.saturating_sub(1));
+                let cursor_x = chunks[3]
+                    .x
+                    .saturating_add(1)
+                    .saturating_add(u16::try_from(cursor_col).unwrap_or(0));
+                let cursor_y = chunks[3]
+                    .y
+                    .saturating_add(1)
+                    .saturating_add(u16::try_from(visible_row).unwrap_or(0));
+                frame.set_cursor_position((cursor_x, cursor_y));
+            }
         }
 
         // 6. Centered modal overlay (rendered above the bottom controls bar)
@@ -5648,5 +5730,162 @@ mod tests {
                 "selected session lost at {w}x{h}"
             );
         }
+    }
+
+    fn render_with_cursor(
+        app: &TuiApp,
+        width: u16,
+        height: u16,
+    ) -> (String, ratatui::layout::Position) {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("create test terminal");
+        terminal
+            .draw(|frame| app.render(frame))
+            .expect("draw frame");
+        let cursor = terminal.get_cursor_position().expect("cursor position");
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..height {
+            for x in 0..width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        (out, cursor)
+    }
+
+    #[test]
+    fn composer_long_line_wraps_and_scrolls_on_narrow_terminal() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        let prompt = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu TAIL_MARKER";
+        for c in prompt.chars() {
+            app.handle_input_char(c);
+        }
+
+        // Minimum normal terminal size (40x14): footer occupies y=13, composer y=7..13, inner y=8..12.
+        let (rendered, cursor) = render_with_cursor(&app, 40, 14);
+        assert!(
+            rendered.contains("TAIL_MARKER"),
+            "narrow composer must keep tail text visible:\n{rendered}"
+        );
+        assert!(
+            cursor.x >= 1 && cursor.x < 39,
+            "cursor x out of inner bounds: {cursor:?}\n{rendered}"
+        );
+        assert!(
+            cursor.y >= 8 && cursor.y < 12,
+            "cursor y out of composer viewport: {cursor:?}\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Prompt ["),
+            "scrolled composer should display row indicator:\n{rendered}"
+        );
+
+        // Moving home jumps back to the start and scrolls the viewport to reveal line 1.
+        app.move_cursor_home();
+        let (top_rendered, top_cursor) = render_with_cursor(&app, 40, 14);
+        assert!(
+            top_rendered.contains("> alpha"),
+            "moving home should scroll start of draft into view:\n{top_rendered}"
+        );
+        assert_eq!(top_cursor.x, 3, "cursor should sit right after '> '");
+        assert_eq!(top_cursor.y, 8, "cursor should be on first inner row");
+
+        // Layout also wraps cleanly at sub-minimum width (inner_width = 22).
+        let narrow_layout = composer::layout_composer(prompt, prompt.len(), 22);
+        assert!(narrow_layout.rows.len() > 4);
+        assert!(narrow_layout.cursor_col < 22);
+        assert_eq!(narrow_layout.cursor_row, narrow_layout.rows.len() - 1);
+    }
+
+    #[test]
+    fn composer_multiline_prompt_keeps_active_line_and_cursor_visible() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        for i in 1..=8 {
+            if i > 1 {
+                app.insert_newline();
+            }
+            for c in format!("line-{i}").chars() {
+                app.handle_input_char(c);
+            }
+        }
+
+        // Footer occupies y=15, composer occupies y=9..15, last inner row is y=13.
+        let (rendered, cursor) = render_with_cursor(&app, 40, 16);
+        assert!(rendered.contains("line-8"), "{rendered}");
+        assert!(rendered.contains("line-5"), "{rendered}");
+        assert!(!rendered.contains("line-1"), "{rendered}");
+        assert!(rendered.contains("Prompt [8/8]"), "{rendered}");
+        // "  line-8" is 8 cols -> x = 1 + 8.
+        assert_eq!(cursor.x, 9, "cursor x mismatch: {cursor:?}\n{rendered}");
+        assert_eq!(cursor.y, 13, "cursor y mismatch: {cursor:?}\n{rendered}");
+    }
+
+    #[test]
+    fn composer_unicode_display_widths_and_grapheme_editing() {
+        let layout_cjk = composer::layout_composer("中文テスト", "中文テスト".len(), 40);
+        // "> " (2) + 5 full-width chars (10) = 12.
+        assert_eq!(layout_cjk.cursor_row, 0);
+        assert_eq!(layout_cjk.cursor_col, 12);
+
+        let emoji_input = "a🚀b";
+        let layout_emoji = composer::layout_composer(emoji_input, emoji_input.len(), 40);
+        // "> " (2) + "a" (1) + "🚀" (2) + "b" (1) = 6.
+        assert_eq!(layout_emoji.cursor_row, 0);
+        assert_eq!(layout_emoji.cursor_col, 6);
+
+        let combining = "e\u{0301}x";
+        let layout_comb = composer::layout_composer(combining, combining.len(), 40);
+        // "> " (2) + "é" (width 1) + "x" (1) = 4.
+        assert_eq!(layout_comb.cursor_row, 0);
+        assert_eq!(layout_comb.cursor_col, 4);
+
+        // Grapheme-aware cursor motion and deletion.
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        app.handle_paste("e\u{0301}🚀中");
+        app.move_cursor_left();
+        app.handle_backspace();
+        assert_eq!(app.input(), "e\u{0301}中");
+        app.move_cursor_home();
+        app.handle_delete();
+        assert_eq!(app.input(), "中");
+
+        // Wide grapheme inside a 1-column inner width must never loop or exceed bounds.
+        let one_col = composer::layout_composer("中文", "中文".len(), 1);
+        assert!(one_col.cursor_col < 1);
+        assert!(one_col.cursor_row < one_col.rows.len());
+
+        // Tiny terminal dimensions render cleanly via small-terminal fallback without panicking.
+        for (w, h) in [(1, 1), (3, 3), (4, 4), (20, 3)] {
+            let _ = render_to_string(&app, w, h);
+        }
+    }
+
+    #[test]
+    fn composer_preserves_draft_across_resizes_and_sanitizes_paste() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        app.handle_paste("first\r\nsecond\t\x1bthird\rline4_END");
+        assert_eq!(app.input(), "first\nsecond  third\nline4_END");
+
+        let (wide, wide_cursor) = render_with_cursor(&app, 80, 24);
+        assert!(wide.contains("line4_END"), "{wide}");
+        assert!(wide_cursor.x >= 1 && wide_cursor.x < 79);
+        assert!(wide_cursor.y >= 1 && wide_cursor.y < 22);
+
+        let (narrow, narrow_cursor) = render_with_cursor(&app, 40, 12);
+        assert_eq!(app.input(), "first\nsecond  third\nline4_END");
+        assert!(narrow.contains("line4_END"), "{narrow}");
+        assert!(narrow_cursor.x >= 1 && narrow_cursor.x < 39);
+        assert!(narrow_cursor.y >= 1 && narrow_cursor.y < 10);
+
+        // Sub-minimum fallback preserves draft intact.
+        let _ = render_with_cursor(&app, 30, 12);
+        assert_eq!(app.input(), "first\nsecond  third\nline4_END");
+
+        let (restored, restored_cursor) = render_with_cursor(&app, 100, 30);
+        assert_eq!(app.input(), "first\nsecond  third\nline4_END");
+        assert!(restored.contains("line4_END"), "{restored}");
+        assert!(restored_cursor.x >= 1 && restored_cursor.x < 99);
+        assert!(restored_cursor.y >= 1 && restored_cursor.y < 28);
     }
 }
