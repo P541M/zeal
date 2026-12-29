@@ -147,7 +147,7 @@ fn secret_string_redacts_debug_and_display() {
 async fn anthropic_streams_thinking_text_tool_use_and_usage() {
     let sse = concat!(
         "event: message_start\n",
-        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":40}}}\n\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-20250514\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":40}}}\n\n",
         "event: content_block_start\n",
         "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
         "event: content_block_delta\n",
@@ -215,6 +215,16 @@ async fn anthropic_streams_thinking_text_tool_use_and_usage() {
     while let Some(ev) = rx.recv().await {
         events.push(ev);
     }
+    assert!(events.contains(&LlmStreamEvent::ModelReported(
+        "claude-sonnet-4-20250514".into()
+    )));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|ev| matches!(ev, LlmStreamEvent::ModelReported(_)))
+            .count(),
+        1
+    );
     assert!(events.contains(&LlmStreamEvent::ThinkingDelta("Need to inspect".into())));
     assert!(events.contains(&LlmStreamEvent::ThinkingSignature("sig_abc".into())));
     assert!(events.contains(&LlmStreamEvent::TextDelta("Let me read it.".into())));
@@ -234,8 +244,8 @@ async fn anthropic_streams_thinking_text_tool_use_and_usage() {
 #[tokio::test]
 async fn openai_streams_text_tool_calls_and_usage() {
     let sse = concat!(
-        "data: {\"choices\":[{\"delta\":{\"content\":\"Checking...\"},\"finish_reason\":null}]}\n\n",
-        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"model\":\"gpt-5-2025-08-07\",\"choices\":[{\"delta\":{\"content\":\"Checking...\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"model\":\"gpt-5-2025-08-07\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]},\"finish_reason\":null}]}\n\n",
         "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Cargo.toml\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
         "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":80,\"prompt_tokens_details\":{\"cached_tokens\":16},\"completion_tokens\":20}}\n\n",
         "data: [DONE]\n\n"
@@ -273,6 +283,16 @@ async fn openai_streams_text_tool_calls_and_usage() {
     while let Some(ev) = rx.recv().await {
         events.push(ev);
     }
+    assert!(events.contains(&LlmStreamEvent::ModelReported(
+        "gpt-5-2025-08-07".into()
+    )));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|ev| matches!(ev, LlmStreamEvent::ModelReported(_)))
+            .count(),
+        1
+    );
     assert!(events.contains(&LlmStreamEvent::TextDelta("Checking...".into())));
     assert!(events.contains(&LlmStreamEvent::ToolUseComplete {
         gemini: None,
@@ -289,7 +309,7 @@ async fn openai_streams_text_tool_calls_and_usage() {
 
 #[tokio::test]
 async fn gemini_streams_thought_text_function_call_and_usage() {
-    let sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"Thinking first\"},{\"text\":\"Reading now.\"},{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"path\":\"Cargo.toml\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":60,\"cachedContentTokenCount\":12,\"candidatesTokenCount\":18}}\n\n";
+    let sse = "data: {\"modelVersion\":\"gemini-2.5-pro-001\",\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"Thinking first\"},{\"text\":\"Reading now.\"},{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"path\":\"Cargo.toml\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":60,\"cachedContentTokenCount\":12,\"candidatesTokenCount\":18}}\n\n";
 
     let (base_url, captured, handle) = spawn_mock_server(MockResponse {
         status: "200 OK".to_string(),
@@ -327,6 +347,16 @@ async fn gemini_streams_thought_text_function_call_and_usage() {
     while let Some(ev) = rx.recv().await {
         events.push(ev);
     }
+    assert!(events.contains(&LlmStreamEvent::ModelReported(
+        "gemini-2.5-pro-001".into()
+    )));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|ev| matches!(ev, LlmStreamEvent::ModelReported(_)))
+            .count(),
+        1
+    );
     assert!(events.contains(&LlmStreamEvent::ThinkingDelta("Thinking first".into())));
     assert!(events.contains(&LlmStreamEvent::TextDelta("Reading now.".into())));
     assert!(events.iter().any(|ev| matches!(
