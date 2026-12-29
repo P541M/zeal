@@ -630,7 +630,10 @@ pub fn commands_for_right_tab(
                 cmds.push(cmd);
             }
             if let Some(wt) = state.active_worktree_id.clone() {
-                state.right_pane.active_diffs_mut().expect_worktree(Some(wt.clone()));
+                state
+                    .right_pane
+                    .active_diffs_mut()
+                    .expect_worktree(Some(wt.clone()));
                 cmds.push(ClientCommand::GetWorktreeDiff { worktree_id: wt });
             }
             cmds
@@ -894,7 +897,10 @@ pub fn apply_palette_action(
             state.right_pane.open_tab(RightPaneTab::Files);
             if let Some(session_id) = state.active_session_id.clone() {
                 let tab_id = state.right_pane.active_files_tab_id();
-                let command = state.right_pane.active_files_mut().read_page(&session_id, path, 1);
+                let command = state
+                    .right_pane
+                    .active_files_mut()
+                    .read_page(&session_id, path, 1);
                 let command = state.track_file_command(tab_id, command);
                 dispatch.commands.push(command);
             }

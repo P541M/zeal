@@ -2175,12 +2175,13 @@ impl ZealGuiApp {
             cx.notify();
             return;
         }
-        let Some((raw, attachments, quote)) = self
-            .state
-            .right_pane
-            .side(tab_id)
-            .map(|s| (s.draft.trim().to_string(), s.attachments.clone(), s.quote.clone()))
-        else {
+        let Some((raw, attachments, quote)) = self.state.right_pane.side(tab_id).map(|s| {
+            (
+                s.draft.trim().to_string(),
+                s.attachments.clone(),
+                s.quote.clone(),
+            )
+        }) else {
             return;
         };
         if raw.is_empty() && attachments.is_empty() {

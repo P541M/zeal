@@ -440,8 +440,8 @@ pub(crate) fn render_right_pane(
             }));
 
         let split_menu = if split_menu_open {
-            let active_entry = active_tab_id
-                .and_then(|id| tab_entries.iter().copied().find(|e| e.id == id));
+            let active_entry =
+                active_tab_id.and_then(|id| tab_entries.iter().copied().find(|e| e.id == id));
             let mut menu = div()
                 .id("right-pane-split-menu")
                 .absolute()
@@ -638,7 +638,10 @@ pub(crate) fn render_right_pane(
                 .iter()
                 .find(|e| e.id == right_id)
                 .map_or(RightPaneTab::Diffs, |e| e.kind);
-            let frac = app.state.right_pane.pair_divider_fraction(left_id, right_id);
+            let frac = app
+                .state
+                .right_pane
+                .pair_divider_fraction(left_id, right_id);
             let (left_w, right_w) = split_cell_widths(left_kind, right_kind, width, frac);
             let resizing_split = app.resizing_pane == Some(PaneResizeSide::RightSplit);
             let left_el = render_tool_cell(app, left_id, left_w, tokens, cx);
@@ -1954,12 +1957,9 @@ fn render_diffs_tab(
                                 .tooltip(text_tooltip(full_tip, tokens))
                                 .when(can_expand, |el| {
                                     el.on_click(cx.listener(move |app, _ev, _w, cx| {
-                                        if app
-                                            .state
-                                            .right_pane
-                                            .diffs_mut(tab_id)
-                                            .is_some_and(|d| d.toggle_change_expand(&path_for_click))
-                                        {
+                                        if app.state.right_pane.diffs_mut(tab_id).is_some_and(|d| {
+                                            d.toggle_change_expand(&path_for_click)
+                                        }) {
                                             let cmd = app
                                                 .state
                                                 .request_changes(Some(path_for_click.clone()));
@@ -2303,11 +2303,15 @@ fn render_files_tab(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let Some((explorer_open, compact_show_code, wrap_lines, has_open_file)) = app
-        .state
-        .right_pane
-        .files(tab_id)
-        .map(|f| (f.explorer_open, f.compact_show_code, f.wrap_lines, f.open_path.is_some()))
+    let Some((explorer_open, compact_show_code, wrap_lines, has_open_file)) =
+        app.state.right_pane.files(tab_id).map(|f| {
+            (
+                f.explorer_open,
+                f.compact_show_code,
+                f.wrap_lines,
+                f.open_path.is_some(),
+            )
+        })
     else {
         return div().flex_1().into_any_element();
     };
@@ -2323,7 +2327,8 @@ fn render_files_tab(
     } else {
         true
     };
-    let max_explorer_w = (pane_width - FILES_MIN_VIEWER_PX - FILES_DIVIDER_PX).max(FILES_MIN_TREE_PX);
+    let max_explorer_w =
+        (pane_width - FILES_MIN_VIEWER_PX - FILES_DIVIDER_PX).max(FILES_MIN_TREE_PX);
     let default_explorer_w = (pane_width * 0.36).clamp(FILES_MIN_TREE_PX, 240.0);
     let explorer_w = if split_side_by_side {
         app.file_explorer_width_override
@@ -2517,18 +2522,14 @@ fn render_files_tab(
                                                 );
                                                 app.send(cmd);
                                             }
-                                        } else if let Some(command) = app
-                                            .state
-                                            .right_pane
-                                            .files_mut(tab_id)
-                                            .map(|f| {
+                                        } else if let Some(command) =
+                                            app.state.right_pane.files_mut(tab_id).map(|f| {
                                                 f.compact_show_code = true;
                                                 f.read_page(&sid, path.clone(), 1)
                                             })
                                         {
-                                            let command = app
-                                                .state
-                                                .track_file_command(Some(tab_id), command);
+                                            let command =
+                                                app.state.track_file_command(Some(tab_id), command);
                                             app.send(command);
                                         }
                                         cx.notify();
@@ -2915,7 +2916,10 @@ fn render_files_tab(
                                     .id(("attach-mention-side-target", tab_id * 1000 + target_id))
                                     .cursor_pointer()
                                     .tooltip(text_tooltip(
-                                        format!("Attach selected lines to {}", label.trim_start_matches('@')),
+                                        format!(
+                                            "Attach selected lines to {}",
+                                            label.trim_start_matches('@')
+                                        ),
                                         tokens,
                                     ))
                                     .px_1p5()
@@ -2929,8 +2933,10 @@ fn render_files_tab(
                                     .child(label.clone())
                                     .on_click(cx.listener(move |app, _ev, _w, cx| {
                                         app.state.right_pane.activate_tab_id(target_id);
-                                        if let Some(side) = app.state.right_pane.side_mut(target_id) {
-                                            if !side.draft.is_empty() && !side.draft.ends_with(' ') {
+                                        if let Some(side) = app.state.right_pane.side_mut(target_id)
+                                        {
+                                            if !side.draft.is_empty() && !side.draft.ends_with(' ')
+                                            {
                                                 side.draft.push(' ');
                                             }
                                             side.draft.push_str(&m_side);
@@ -3457,22 +3463,24 @@ fn render_terminal_tab(
             app.state.input_focus = InputFocus::Terminal;
             cx.notify();
         }))
-        .on_scroll_wheel(cx.listener(move |app, ev: &gpui::ScrollWheelEvent, _w, cx| {
-            let delta_lines = match ev.delta {
-                ScrollDelta::Lines(pt) => pt.y.round() as i32,
-                ScrollDelta::Pixels(pt) => (f32::from(pt.y) / 16.0).round() as i32,
-            };
-            if let Some(key) = scroll_key.as_deref()
-                && let Some(screen) = app.state.right_pane.terminal_for_session_mut(key)
-            {
-                if delta_lines > 0 {
-                    screen.scroll_up(delta_lines as usize);
-                } else if delta_lines < 0 {
-                    screen.scroll_down(delta_lines.unsigned_abs() as usize);
+        .on_scroll_wheel(
+            cx.listener(move |app, ev: &gpui::ScrollWheelEvent, _w, cx| {
+                let delta_lines = match ev.delta {
+                    ScrollDelta::Lines(pt) => pt.y.round() as i32,
+                    ScrollDelta::Pixels(pt) => (f32::from(pt.y) / 16.0).round() as i32,
+                };
+                if let Some(key) = scroll_key.as_deref()
+                    && let Some(screen) = app.state.right_pane.terminal_for_session_mut(key)
+                {
+                    if delta_lines > 0 {
+                        screen.scroll_up(delta_lines as usize);
+                    } else if delta_lines < 0 {
+                        screen.scroll_down(delta_lines.unsigned_abs() as usize);
+                    }
+                    cx.notify();
                 }
-                cx.notify();
-            }
-        }));
+            }),
+        );
 
     let entity = cx.entity();
     grid_el = grid_el.child(

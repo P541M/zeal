@@ -1771,10 +1771,7 @@ pub fn tab_strip_offset(width: f32, active: std::ops::Range<f32>, offset: f32) -
 /// Computes the shortest distinguishing suffix for each open file path when
 /// multiple `Files` tabs share the same basename.
 fn shortest_unique_filename(path: &str, all_paths: &[&str]) -> String {
-    let parts: Vec<&str> = path
-        .split(['/', '\\'])
-        .filter(|s| !s.is_empty())
-        .collect();
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
     let Some(&base) = parts.last() else {
         return path.to_string();
     };
@@ -1794,9 +1791,9 @@ fn shortest_unique_filename(path: &str, all_paths: &[&str]) -> String {
     }
     for take in 2..=parts.len() {
         let candidate = &parts[parts.len() - take..];
-        let collides = same_base.iter().any(|other| {
-            other.len() >= take && &other[other.len() - take..] == candidate
-        });
+        let collides = same_base
+            .iter()
+            .any(|other| other.len() >= take && &other[other.len() - take..] == candidate);
         if !collides {
             return candidate.join("/");
         }
@@ -2337,8 +2334,6 @@ impl RightPaneState {
                     // Already visible partner: just move focus, keep order stable.
                 } else if prev == Some(l) {
                     self.split_pair = Some((id, r));
-                } else if prev == Some(r) {
-                    self.split_pair = Some((l, id));
                 } else {
                     self.split_pair = Some((l, id));
                 }

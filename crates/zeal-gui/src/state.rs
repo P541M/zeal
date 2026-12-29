@@ -1,6 +1,5 @@
 //! Headless-testable UI state reducer for `zeal-gui`.
 
-use std::collections::HashMap;
 use crate::actions::{InputFocus, KeyTarget, PendingConfirmation};
 use crate::browser_model::{complete_url, key_to_input};
 use crate::models::{
@@ -15,6 +14,7 @@ use crate::terminal_model::TerminalScreen;
 use crate::theme::{
     GuiAppearance, SurfaceStyle, ThemeMode, ThemePreference, ThemePreset, ThemeTokens, UiDensity,
 };
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::time::Instant;
 use zeal_core::AppearanceConfig;
@@ -2310,17 +2310,14 @@ impl GuiState {
 
     /// Stamps `request_id` on a `ListWorkspaceFiles` or `ReadWorkspaceFile` command
     /// and tracks its initiating session, tab, and generation so concurrent tabs never collide.
-    pub fn track_file_command(
-        &mut self,
-        tab_id: Option<u64>,
-        cmd: ClientCommand,
-    ) -> ClientCommand {
+    pub fn track_file_command(&mut self, tab_id: Option<u64>, cmd: ClientCommand) -> ClientCommand {
         let Some(session_id) = self.active_session_id.clone() else {
             return cmd;
         };
-        let generation = tab_id
-            .and_then(|id| self.right_pane.files(id))
-            .map_or_else(|| self.right_pane.active_files().generation, |f| f.generation);
+        let generation = tab_id.and_then(|id| self.right_pane.files(id)).map_or_else(
+            || self.right_pane.active_files().generation,
+            |f| f.generation,
+        );
         let req_id = self.next_file_request_id;
         self.next_file_request_id = self.next_file_request_id.wrapping_add(1).max(1);
         match cmd {

@@ -97,7 +97,10 @@ fn diff_panel_maps_inline_review_findings_and_builds_selective_apply() {
     state.apply_event(diff(files.clone()));
     assert_eq!(state.right_pane.active_diffs().build_apply_command(), None);
     let request = Some("wt-1".to_string());
-    state.right_pane.active_diffs_mut().expect_worktree(request.clone());
+    state
+        .right_pane
+        .active_diffs_mut()
+        .expect_worktree(request.clone());
     state.apply_event(diff(files.clone()));
     state.apply_event(env(
         "s1",
@@ -201,7 +204,10 @@ fn diff_panel_maps_inline_review_findings_and_builds_selective_apply() {
         worktree_id: "wt-1".to_string(),
         files,
     }));
-    assert_ne!(state.right_pane.active_diffs().worktree_id.as_deref(), Some("wt-1"));
+    assert_ne!(
+        state.right_pane.active_diffs().worktree_id.as_deref(),
+        Some("wt-1")
+    );
 }
 
 #[test]
@@ -341,7 +347,10 @@ fn late_checkout_reply() {
             partial: false,
         },
     }));
-    assert_eq!(state.right_pane.active_diffs().net_change_totals(), Some((1, 3, 1)));
+    assert_eq!(
+        state.right_pane.active_diffs().net_change_totals(),
+        Some((1, 3, 1))
+    );
     assert_eq!(state.right_pane.active_diffs().index_only_count(), 1);
 }
 
@@ -432,7 +441,10 @@ fn file_viewer_formats_line_range_mention_for_main_and_side_chat() {
     );
 
     // Late response for a file the user already left is ignored
-    state.right_pane.active_files_mut().expect_file("src/new.rs".to_string());
+    state
+        .right_pane
+        .active_files_mut()
+        .expect_file("src/new.rs".to_string());
     state.apply_event(global_env(ServerEvent::WorkspaceFileContent {
         session_id: "s1".to_string(),
         path: "src/stale.rs".to_string(),
@@ -1125,7 +1137,10 @@ fn merged_hunks_cannot_be_selected_again() {
         }));
     };
     show(&mut state);
-    state.right_pane.active_diffs_mut().set_hunk_accepted("h2", false);
+    state
+        .right_pane
+        .active_diffs_mut()
+        .set_hunk_accepted("h2", false);
     state.request_confirmation(PendingConfirmation::MergeWorktreeHunks {
         worktree_id: "wt-1".to_string(),
         hunk_ids: vec!["h1".to_string()],
@@ -2388,7 +2403,14 @@ fn drafts_follow_tab_ids() {
             error: None,
         },
     ));
-    assert!(state.right_pane.side(tab_b).expect("tab B").entries.is_empty());
+    assert!(
+        state
+            .right_pane
+            .side(tab_b)
+            .expect("tab B")
+            .entries
+            .is_empty()
+    );
     assert_eq!(
         state.right_pane.side(tab_a).expect("tab A").entries[0].answer,
         Some(Ok("Answer for A".to_string()))
@@ -2413,7 +2435,11 @@ fn drafts_follow_tab_ids() {
         },
     ));
     assert_eq!(
-        state.right_pane.side(tab_a).expect("tab A").running_question_seq(),
+        state
+            .right_pane
+            .side(tab_a)
+            .expect("tab A")
+            .running_question_seq(),
         Some(22)
     );
     state.right_pane.close_tab_id(tab_a);
@@ -2426,15 +2452,33 @@ fn drafts_follow_tab_ids() {
             error: None,
         },
     ));
-    assert!(state.right_pane.side(tab_b).expect("tab B").entries.is_empty());
-    assert_eq!(state.right_pane.side(tab_b).expect("tab B").draft, "Draft in B");
+    assert!(
+        state
+            .right_pane
+            .side(tab_b)
+            .expect("tab B")
+            .entries
+            .is_empty()
+    );
+    assert_eq!(
+        state.right_pane.side(tab_b).expect("tab B").draft,
+        "Draft in B"
+    );
 
     // Concurrent Files tabs correlate async responses by session + tab + request_id.
     let f1 = state.right_pane.open_new_tab(RightPaneTab::Files);
     let f2 = state.right_pane.open_new_tab(RightPaneTab::Files);
-    let c1 = state.right_pane.files_mut(f1).unwrap().read_page("s1", "a.rs".to_string(), 1);
+    let c1 = state
+        .right_pane
+        .files_mut(f1)
+        .unwrap()
+        .read_page("s1", "a.rs".to_string(), 1);
     let c1 = state.track_file_command(Some(f1), c1);
-    let c2 = state.right_pane.files_mut(f2).unwrap().read_page("s1", "b.rs".to_string(), 1);
+    let c2 = state
+        .right_pane
+        .files_mut(f2)
+        .unwrap()
+        .read_page("s1", "b.rs".to_string(), 1);
     let c2 = state.track_file_command(Some(f2), c2);
     let r1 = match c1 {
         ClientCommand::ReadWorkspaceFile { request_id, .. } => request_id,
@@ -2464,8 +2508,14 @@ fn drafts_follow_tab_ids() {
         content: "fn a() {}".to_string(),
         request_id: r1,
     }));
-    assert_eq!(state.right_pane.files(f1).unwrap().open_path.as_deref(), Some("a.rs"));
-    assert_eq!(state.right_pane.files(f2).unwrap().open_path.as_deref(), Some("b.rs"));
+    assert_eq!(
+        state.right_pane.files(f1).unwrap().open_path.as_deref(),
+        Some("a.rs")
+    );
+    assert_eq!(
+        state.right_pane.files(f2).unwrap().open_path.as_deref(),
+        Some("b.rs")
+    );
 
     // Confirming CloseRunningSideChat emits CancelSideChat with the exact sequence.
     let cancel_cmds = PendingConfirmation::CloseRunningSideChat {
@@ -2514,7 +2564,10 @@ fn active_tab_stays_visible() {
     let third_end = third_start + widths[2];
     let offset = tab_strip_offset(overflow_left, third_start..third_end, 0.0);
     let close_right = third_end - offset;
-    assert!(close_right <= overflow_left, "{close_right} > {overflow_left}");
+    assert!(
+        close_right <= overflow_left,
+        "{close_right} > {overflow_left}"
+    );
     let visible_left = third_start - offset;
     assert!(visible_left >= 0.0);
 
@@ -2591,7 +2644,10 @@ fn terminal_cells_are_independent() {
         state.right_pane.resize_terminal_cell("s1", t1, 20, 60),
         Some(ClientCommand::ResizeTerminal { session_id, cols: 60, rows: 20 }) if session_id == k1
     ));
-    assert_eq!(state.right_pane.resize_terminal_cell("s1", t1, 20, 60), None);
+    assert_eq!(
+        state.right_pane.resize_terminal_cell("s1", t1, 20, 60),
+        None
+    );
     assert!(matches!(
         state.right_pane.resize_terminal_cell("s1", t2, 30, 90),
         Some(ClientCommand::ResizeTerminal { session_id, cols: 90, rows: 30 }) if session_id == k2
@@ -2601,8 +2657,12 @@ fn terminal_cells_are_independent() {
     assert_ne!(left_grid, right_grid);
 
     // Output streams stay isolated.
-    state.right_pane.apply_terminal_output(&k1, 1, 1, "LEFT_OUT");
-    state.right_pane.apply_terminal_output(&k2, 1, 1, "RIGHT_OUT");
+    state
+        .right_pane
+        .apply_terminal_output(&k1, 1, 1, "LEFT_OUT");
+    state
+        .right_pane
+        .apply_terminal_output(&k2, 1, 1, "RIGHT_OUT");
     let text1 = state
         .right_pane
         .terminal_for_session(&k1)
@@ -2621,9 +2681,15 @@ fn terminal_cells_are_independent() {
 
     // Input targets only the focused terminal tab.
     state.right_pane.activate_tab_id(t1);
-    assert_eq!(state.active_terminal_session_key().as_deref(), Some(k1.as_str()));
+    assert_eq!(
+        state.active_terminal_session_key().as_deref(),
+        Some(k1.as_str())
+    );
     state.right_pane.activate_tab_id(t2);
-    assert_eq!(state.active_terminal_session_key().as_deref(), Some(k2.as_str()));
+    assert_eq!(
+        state.active_terminal_session_key().as_deref(),
+        Some(k2.as_str())
+    );
 
     // Closing t2 leaves t1 intact.
     state.right_pane.close_tab_id(t2);

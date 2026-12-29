@@ -57,7 +57,11 @@ pub(crate) fn render_chat_canvas(
 
     for (idx, block) in app.state.blocks.iter().enumerate() {
         let this_seq = app.state.block_seqs.get(idx).copied().unwrap_or(0);
-        let menu_open = app.state.message_menu.as_ref().is_some_and(|(s, _)| *s == this_seq);
+        let menu_open = app
+            .state
+            .message_menu
+            .as_ref()
+            .is_some_and(|(s, _)| *s == this_seq);
         column = column.child(match block {
             ChatBlock::User(text) => {
                 let msg_text = text.clone();
@@ -80,30 +84,26 @@ pub(crate) fn render_chat_canvas(
                     )
                     .child(render_user_bubble(text, tokens))
                     .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .justify_end()
-                            .child(
-                                div()
-                                    .id(("msg-actions-btn", idx))
-                                    .cursor_pointer()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(px(crate::theme::radius::TRIGGER))
-                                    .opacity(if menu_open { 1.0 } else { 0.0 })
-                                    .group_hover(format!("msg-grp-{idx}"), |s| s.opacity(1.0))
-                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("Open in Side Chat")
-                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                        cx.stop_propagation();
-                                        app.state
-                                            .open_side_from_message(this_seq, Some(menu_text.clone()));
-                                        cx.notify();
-                                    })),
-                            ),
+                        div().w_full().flex().justify_end().child(
+                            div()
+                                .id(("msg-actions-btn", idx))
+                                .cursor_pointer()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(crate::theme::radius::TRIGGER))
+                                .opacity(if menu_open { 1.0 } else { 0.0 })
+                                .group_hover(format!("msg-grp-{idx}"), |s| s.opacity(1.0))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child("Open in Side Chat")
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    app.state
+                                        .open_side_from_message(this_seq, Some(menu_text.clone()));
+                                    cx.notify();
+                                })),
+                        ),
                     )
                     .when(menu_open, |el| {
                         el.child(render_message_actions_popover(
@@ -148,31 +148,28 @@ pub(crate) fn render_chat_canvas(
                     ))
                     .when(!*streaming && !markdown.trim().is_empty(), |el| {
                         el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .id(("msg-actions-btn", idx))
-                                        .cursor_pointer()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(px(crate::theme::radius::TRIGGER))
-                                        .opacity(if menu_open { 1.0 } else { 0.0 })
-                                        .group_hover(format!("msg-grp-{idx}"), |s| s.opacity(1.0))
-                                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                                        .text_xs()
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child("Open in Side Chat")
-                                        .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                            cx.stop_propagation();
-                                            app.state.open_side_from_message(
-                                                this_seq,
-                                                Some(menu_text.clone()),
-                                            );
-                                            cx.notify();
-                                        })),
-                                ),
+                            div().flex().items_center().child(
+                                div()
+                                    .id(("msg-actions-btn", idx))
+                                    .cursor_pointer()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(crate::theme::radius::TRIGGER))
+                                    .opacity(if menu_open { 1.0 } else { 0.0 })
+                                    .group_hover(format!("msg-grp-{idx}"), |s| s.opacity(1.0))
+                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                    .text_xs()
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("Open in Side Chat")
+                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        app.state.open_side_from_message(
+                                            this_seq,
+                                            Some(menu_text.clone()),
+                                        );
+                                        cx.notify();
+                                    })),
+                            ),
                         )
                     })
                     .when(menu_open, |el| {

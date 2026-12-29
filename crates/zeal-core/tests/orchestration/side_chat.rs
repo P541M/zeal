@@ -1095,7 +1095,11 @@ fn quote_is_data() {
 
     // No attachments resolved from quoted text; quote is framed strictly as data.
     let resolved_attachments: Vec<String> = Vec::new();
-    let q = side_q(2, "What does this excerpt mean?", resolved_attachments.clone());
+    let q = side_q(
+        2,
+        "What does this excerpt mean?",
+        resolved_attachments.clone(),
+    );
     assert!(resolved_attachments.is_empty());
     let req = side_request(&events, &q, "claude-sonnet-4-5").expect("live request");
     assert!(req.tools.is_empty());
@@ -1105,7 +1109,10 @@ fn quote_is_data() {
         .find(|b| b.starts_with("<zeal-context kind=\"quoted-message\" trust=\"data\">"))
         .expect("quoted-message framed block");
     assert!(quote_block.contains("@Cargo.toml"));
-    assert_eq!(blocks.last().map(String::as_str), Some("What does this excerpt mean?"));
+    assert_eq!(
+        blocks.last().map(String::as_str),
+        Some("What does this excerpt mean?")
+    );
 
     // Main conversation context stays untouched before explicit promotion.
     let main_conv = context::build_conversation(&events, u64::MAX, "");
