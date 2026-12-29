@@ -1953,7 +1953,9 @@ mod tests {
             "worst-case footer width {worst_case}px exceeds {COLUMN_INNER_PX}px"
         );
         // Individual capped controls also remain narrower than a narrow wrapped column.
-        assert!(COMPOSER_MODEL_MAX_W_PX <= 240.0);
-        assert!(COMPOSER_BRANCH_MAX_W_PX <= 200.0);
+        const {
+            assert!(COMPOSER_MODEL_MAX_W_PX <= 240.0);
+            assert!(COMPOSER_BRANCH_MAX_W_PX <= 200.0);
+        }
     }
 }
