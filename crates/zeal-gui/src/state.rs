@@ -605,6 +605,7 @@ pub enum ChatBlock {
     User(String),
     Assistant {
         thinking: String,
+        thinking_expanded: bool,
         markdown: String,
         streaming: bool,
     },
@@ -5583,6 +5584,32 @@ impl GuiState {
         }
     }
 
+    /// Toggles the disclosure state of visible reasoning text for the assistant
+    /// block at `block_index`. No-op when reasoning text is empty or whitespace-only.
+    pub fn toggle_thinking(&mut self, block_index: usize) {
+        if let Some(ChatBlock::Assistant {
+            thinking,
+            thinking_expanded,
+            ..
+        }) = self.blocks.get_mut(block_index)
+            && !thinking.trim().is_empty()
+        {
+            *thinking_expanded = !*thinking_expanded;
+        }
+    }
+
+    /// Toggles the disclosure state of the latest assistant block that contains
+    /// visible reasoning text. Returns `true` if a block was toggled.
+    pub fn toggle_latest_thinking(&mut self) -> bool {
+        let Some(idx) = self.blocks.iter().rposition(
+            |b| matches!(b, ChatBlock::Assistant { thinking, .. } if !thinking.trim().is_empty()),
+        ) else {
+            return false;
+        };
+        self.toggle_thinking(idx);
+        true
+    }
+
     /// Toggles the disclosure state of the turn summary block at `block_index`.
     pub fn toggle_turn_summary(&mut self, block_index: usize) {
         if let Some(ChatBlock::TurnSummary(block)) = self.blocks.get_mut(block_index) {
@@ -6784,6 +6811,7 @@ impl GuiState {
                 } else {
                     self.blocks.push(ChatBlock::Assistant {
                         thinking: text,
+                        thinking_expanded: false,
                         markdown: String::new(),
                         streaming: true,
                     });
@@ -6803,6 +6831,7 @@ impl GuiState {
                 } else {
                     self.blocks.push(ChatBlock::Assistant {
                         thinking: String::new(),
+                        thinking_expanded: false,
                         markdown: text,
                         streaming: true,
                     });
