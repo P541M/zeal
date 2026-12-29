@@ -4170,6 +4170,8 @@ impl CoreEngine {
             }),
 
             command @ (ClientCommand::BrowserNavigate { .. }
+            | ClientCommand::OpenBrowserTab { .. }
+            | ClientCommand::SearchBrowser { .. }
             | ClientCommand::BrowserUserInput { .. }
             | ClientCommand::BrowserTakeover { .. }
             | ClientCommand::WatchBrowser { .. }

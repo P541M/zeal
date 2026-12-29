@@ -259,7 +259,7 @@ Read each row as a route through `core/engine::handle_command`. The right side i
 | `GetSettings`, `UpdateSettings`, `SetProviderApiKey`, `DeleteProviderApiKey` | `engine/settings` and secret store | `SettingsSnapshot`, `SettingsReloaded`. Refresh key status without returning secrets |
 | `ToggleSkill`, `SaveSkill`, `GetSkillContent` | `with_skills`, scope and disabled state | Refresh settings after toggle. `SkillSaved`, `SkillContent` |
 | `GetAuditLog`, `GetDiskUsage`, `CleanupOrphanWorktrees` | `engine/settings` and storage helpers | `AuditLogReport`, `DiskUsageReportEvent`, `OrphanWorktreesCleaned` |
-| `BrowserNavigate`, `BrowserUserInput`, `BrowserTakeover`, `WatchBrowser`, `CloseBrowser`, `ClearBrowserProfile`, `GetBrowserInfo` | `handle_browser_command` and browser manager | `BrowserStatus`, `BrowserFrame`, `BrowserConsoleEvent`, `BrowserInfo` |
+| `BrowserNavigate`, `OpenBrowserTab`, `SearchBrowser`, `BrowserUserInput`, `BrowserTakeover`, `WatchBrowser`, `CloseBrowser`, `ClearBrowserProfile`, `GetBrowserInfo` | `handle_browser_command` and browser manager | `BrowserStatus`, `BrowserFrame`, `BrowserConsoleEvent`, `BrowserInfo` |
 | `CheckForUpdate`, `ShutdownDaemon` | Update checker and daemon lifecycle | `UpdateStatus`, `DaemonStopping` |
 
 Always handle `CommandRejected` and `Error` separately from a successful response. For a new variant, extend this table and the privilege match, review persistence and event visibility, check direct and subscribed consumers, then test serialization, authorization and both transports.
