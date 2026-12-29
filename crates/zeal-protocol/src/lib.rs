@@ -1057,6 +1057,131 @@ pub struct PluginInfo {
     pub error: Option<String>,
 }
 
+/// Source category for a projected plugin or MCP connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionSourceKind {
+    BuiltinPreset,
+    InstalledPlugin,
+    GlobalMcp,
+    ProjectMcp,
+    InvalidPlugin,
+}
+
+/// Stable scoped identifier for a connection entry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ConnectionKey {
+    pub source: ConnectionSourceKind,
+    pub id: String,
+}
+
+/// Saved membership group for a connection entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionMembership {
+    Connected,
+    Available,
+    Workspace,
+    NeedsAttention,
+}
+
+/// Runtime or validation health status for a connection entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionHealth {
+    Ready,
+    Starting,
+    Idle,
+    NeedsSetup,
+    Failed,
+    Restricted,
+    Invalid,
+}
+
+/// Access scope hint derived from server configuration without probing the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionAccessHint {
+    ReadOnly,
+    LocalProcess,
+    RemoteEndpoint,
+}
+
+/// Action eligible on a projected connection entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionAction {
+    Connect,
+    Disconnect,
+    RemoveGlobalServer,
+    Restart,
+    InspectTrust,
+}
+
+/// Kind of external credential or environment reference declared by a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionRequirementKind {
+    Secret,
+    Env,
+}
+
+/// Non-secret setup requirement declared by a plugin or MCP server definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionRequirement {
+    pub kind: ConnectionRequirementKind,
+    pub name: String,
+    pub setup_command: Option<String>,
+}
+
+/// Outcome of checking whether a declared prerequisite is available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionRequirementStatus {
+    Present,
+    Missing,
+    Unavailable,
+}
+
+/// Result of an explicit prerequisite check without exposing secret values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionPrerequisiteCheck {
+    pub requirement: ConnectionRequirement,
+    pub status: ConnectionRequirementStatus,
+    pub detail: Option<String>,
+}
+
+/// Bounded, redacted projection of a plugin or MCP server for hub and Settings views.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionEntry {
+    pub key: ConnectionKey,
+    pub name: String,
+    pub source: ConnectionSourceKind,
+    pub scope: ExtensionScope,
+    pub membership: ConnectionMembership,
+    pub health: ConnectionHealth,
+    pub access: ConnectionAccessHint,
+    pub purpose: Option<String>,
+    pub target: Option<String>,
+    pub mentions: Vec<String>,
+    pub example_mentions: Vec<String>,
+    pub tools: Vec<String>,
+    pub tools_discovered: bool,
+    pub requirements: Vec<ConnectionRequirement>,
+    pub actions: Vec<ConnectionAction>,
+    pub detail: Option<String>,
+    pub server_name: Option<String>,
+}
+
+/// Typed mutation targeting a single global plugin or standalone MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConnectionMutation {
+    EnablePlugin { id: String },
+    DisablePlugin { id: String },
+    RemoveGlobalMcp { name: String },
+}
+
 /// Activation state of a discovered `SKILL.md` entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

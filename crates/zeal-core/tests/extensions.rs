@@ -19,7 +19,11 @@ use zeal_core::{EventStore, WorkspaceTrust, ZealConfig};
 use zeal_llm::{InMemorySecretStore, SecretStore, SecretString};
 use zeal_mcp::{Limits, ManagerHooks, McpServerConfig, ValueRef};
 use zeal_plugins::{Override, PluginCatalog};
-use zeal_protocol::{ExtensionScope, McpServerState, WorkspaceTrustState};
+use zeal_protocol::{
+    ConnectionAccessHint, ConnectionAction, ConnectionHealth, ConnectionKey, ConnectionMembership,
+    ConnectionRequirement, ConnectionRequirementKind, ConnectionSourceKind, ExtensionScope,
+    McpServerState, WorkspaceTrustState,
+};
 
 struct Fixture {
     dir: TempDir,
@@ -629,6 +633,359 @@ async fn plugin_bridge_tools_respect_allowed_set_plan_mode_and_denylist() {
         )
         .await;
     assert!(denied_cap.is_err(), "unlisted plugin must be denied");
+
+    shutdown(&ext).await;
+}
+
+#[tokio::test]
+async fn hub_inventory() {
+    let mut fx = Fixture::new();
+    let config_dir = fx.dir.path().join("config");
+    let plugins_dir = config_dir.join("plugins");
+
+    // 1. Enabled local plugin with a backing fake MCP server and a stored secret.
+    fx.secrets
+        .set_named(
+            "tracker-key",
+            &SecretString::new("tracker-sentinel-value".to_string()),
+        )
+        .expect("set tracker-key");
+    let tracker_dir = plugins_dir.join("tracker");
+    std::fs::create_dir_all(&tracker_dir).expect("mkdir tracker");
+    let tracker_cmd = fake_mcp::command("modern", &fx.log("tracker"));
+    std::fs::write(
+        tracker_dir.join("plugin.toml"),
+        format!(
+            r#"
+id = "tracker"
+name = "Local Tracker"
+description = "Track local work items."
+
+[server]
+command = {cmd}
+
+[server.env_from]
+API_TOKEN = "secret:tracker-key"
+
+[[mentions]]
+pattern = "item/{{id}}"
+tool = "get_item"
+[mentions.args]
+id = "{{id}}"
+"#,
+            cmd = json!(tracker_cmd)
+        ),
+    )
+    .expect("write tracker manifest");
+    fx.plugins.insert(
+        "tracker".to_string(),
+        Override {
+            enabled: true,
+            url: None,
+            bearer_from: None,
+        },
+    );
+
+    // 1b. Disabled local plugin declaring an env requirement (never started, no env mutation).
+    let env_dir = plugins_dir.join("env-helper");
+    std::fs::create_dir_all(&env_dir).expect("mkdir env-helper");
+    std::fs::write(
+        env_dir.join("plugin.toml"),
+        r#"
+id = "env-helper"
+name = "Env Helper"
+
+[server]
+url = "https://env-helper.example.com/mcp?secret=ignored"
+
+[server.env_from]
+WORKSPACE_ID = "env:TRACKER_WS"
+"#,
+    )
+    .expect("write env-helper manifest");
+    fx.plugins.insert(
+        "env-helper".to_string(),
+        Override {
+            enabled: false,
+            url: None,
+            bearer_from: None,
+        },
+    );
+
+    // 2. Broken neighbor manifest (must not leak inline secret or hide valid plugins).
+    let broken_dir = plugins_dir.join("broken-neighbor");
+    std::fs::create_dir_all(&broken_dir).expect("mkdir broken");
+    std::fs::write(
+        broken_dir.join("plugin.toml"),
+        "id = \"broken-neighbor\"\nname = \"Broken\"\n[server]\nenv = \"super-secret-hub-token\"\n",
+    )
+    .expect("write broken manifest");
+
+    // 3. Standalone global MCP and project MCP sharing the same name "docs".
+    fx.global("docs", "modern");
+    fx.write_project_config(&fx.project_server("docs", "project-docs"));
+
+    let load_catalog = |plugins: &BTreeMap<String, Override>, cfg: &ZealConfig| {
+        let names: Vec<&str> = cfg.mcp.servers.keys().map(String::as_str).collect();
+        PluginCatalog::load(&config_dir, plugins, &names)
+    };
+
+    let catalog = load_catalog(&fx.plugins, &fx.config);
+    let ext = Extensions::new(
+        &fx.config,
+        Arc::new(catalog.clone()),
+        &fx.dir.path().join("state"),
+        fx.secrets.clone(),
+        ManagerHooks::default(),
+        Limits {
+            start_timeout: Duration::from_secs(20),
+            ..Limits::default()
+        },
+    );
+
+    // --- Without a session (trust = None): global sources only ---
+    let no_session = ext.project_connections(&catalog, &fx.config.mcp.servers, None);
+    assert!(
+        no_session
+            .iter()
+            .all(|e| e.source != ConnectionSourceKind::ProjectMcp),
+        "no project entries when trust is None: {no_session:?}"
+    );
+    let gh_rows: Vec<_> = no_session.iter().filter(|e| e.key.id == "github").collect();
+    assert_eq!(gh_rows.len(), 1, "github must appear exactly once");
+    let gh = gh_rows[0];
+    assert_eq!(
+        gh.key,
+        ConnectionKey {
+            source: ConnectionSourceKind::BuiltinPreset,
+            id: "github".to_string(),
+        }
+    );
+    assert_eq!(gh.source, ConnectionSourceKind::BuiltinPreset);
+    assert_eq!(gh.scope, ExtensionScope::Plugin);
+    assert_eq!(gh.membership, ConnectionMembership::Available);
+    assert_eq!(gh.health, ConnectionHealth::Idle);
+    assert_eq!(gh.access, ConnectionAccessHint::ReadOnly);
+    assert_eq!(gh.target.as_deref(), Some("api.githubcopilot.com"));
+    assert!(gh.purpose.is_some());
+    assert!(gh.requirements.contains(&ConnectionRequirement {
+        kind: ConnectionRequirementKind::Secret,
+        name: "github".to_string(),
+        setup_command: Some("zeal auth set-secret github".to_string()),
+    }));
+    assert!(gh.example_mentions.contains(&"@github:pr/123".to_string()));
+    assert!(
+        gh.example_mentions
+            .contains(&"@github:issue/42".to_string())
+    );
+    assert_eq!(gh.actions, vec![ConnectionAction::Connect]);
+    assert!(!gh.tools_discovered);
+    assert!(gh.tools.is_empty());
+
+    let tracker_no_session = no_session
+        .iter()
+        .filter(|e| e.key.id == "tracker")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        tracker_no_session.len(),
+        1,
+        "enabled plugin must not be duplicated"
+    );
+    assert_eq!(
+        tracker_no_session[0].membership,
+        ConnectionMembership::Connected
+    );
+    assert_eq!(tracker_no_session[0].health, ConnectionHealth::Idle);
+    assert!(!tracker_no_session[0].tools_discovered);
+    assert_eq!(
+        tracker_no_session[0].actions,
+        vec![ConnectionAction::Disconnect]
+    );
+    assert_eq!(
+        tracker_no_session[0].requirements,
+        vec![ConnectionRequirement {
+            kind: ConnectionRequirementKind::Secret,
+            name: "tracker-key".to_string(),
+            setup_command: Some("zeal auth set-secret tracker-key".to_string()),
+        }]
+    );
+    let env_helper = no_session
+        .iter()
+        .find(|e| e.key.id == "env-helper")
+        .expect("env-helper");
+    assert_eq!(env_helper.target.as_deref(), Some("env-helper.example.com"));
+    assert_eq!(
+        env_helper.requirements,
+        vec![ConnectionRequirement {
+            kind: ConnectionRequirementKind::Env,
+            name: "TRACKER_WS".to_string(),
+            setup_command: None,
+        }]
+    );
+    assert!(
+        !format!("{no_session:?}").contains("tracker-sentinel-value"),
+        "projection must never expose secret values"
+    );
+    assert_eq!(
+        tracker_no_session[0].example_mentions,
+        vec!["@tracker:item/value"]
+    );
+    assert_eq!(
+        tracker_no_session[0].purpose.as_deref(),
+        Some("Track local work items.")
+    );
+    assert!(
+        !tracker_no_session[0]
+            .target
+            .as_deref()
+            .unwrap_or("")
+            .contains("scenario="),
+        "target must never expose command args"
+    );
+
+    // --- With untrusted workspace ---
+    let untrusted = fx.evaluate();
+    let entries = ext.project_connections(&catalog, &fx.config.mcp.servers, Some(&untrusted));
+
+    // Broken neighbor is isolated and non-actionable.
+    let broken = entries
+        .iter()
+        .find(|e| e.key.id == "broken-neighbor")
+        .expect("broken neighbor listed");
+    assert_eq!(broken.source, ConnectionSourceKind::InvalidPlugin);
+    assert_eq!(broken.membership, ConnectionMembership::NeedsAttention);
+    assert_eq!(broken.health, ConnectionHealth::Invalid);
+    assert!(broken.actions.is_empty());
+    let broken_detail = broken.detail.as_deref().unwrap_or("");
+    assert!(!broken_detail.is_empty());
+    assert!(
+        !broken_detail.contains("super-secret-hub-token"),
+        "broken detail leaked secret: {broken_detail}"
+    );
+
+    // Global and project "docs" have separate scoped keys.
+    let global_docs = entries
+        .iter()
+        .find(|e| {
+            e.key
+                == ConnectionKey {
+                    source: ConnectionSourceKind::GlobalMcp,
+                    id: "docs".to_string(),
+                }
+        })
+        .expect("global docs");
+    assert_eq!(global_docs.scope, ExtensionScope::Global);
+    assert_eq!(global_docs.membership, ConnectionMembership::Connected);
+    assert_eq!(global_docs.health, ConnectionHealth::Idle);
+    assert_eq!(
+        global_docs.actions,
+        vec![
+            ConnectionAction::RemoveGlobalServer,
+            ConnectionAction::Restart
+        ]
+    );
+
+    let project_docs = entries
+        .iter()
+        .find(|e| {
+            e.key
+                == ConnectionKey {
+                    source: ConnectionSourceKind::ProjectMcp,
+                    id: "docs".to_string(),
+                }
+        })
+        .expect("project docs");
+    assert_eq!(project_docs.scope, ExtensionScope::Project);
+    assert_eq!(project_docs.membership, ConnectionMembership::Workspace);
+    assert_eq!(project_docs.health, ConnectionHealth::Restricted);
+    assert_eq!(project_docs.actions, vec![ConnectionAction::InspectTrust]);
+    assert!(!project_docs.actions.contains(&ConnectionAction::Connect));
+    assert!(
+        !project_docs
+            .actions
+            .contains(&ConnectionAction::RemoveGlobalServer)
+    );
+
+    // Enabled unstarted plugin shows Idle + Disconnect + Restart.
+    let tracker_idle = entries
+        .iter()
+        .find(|e| e.key.id == "tracker")
+        .expect("tracker");
+    assert_eq!(tracker_idle.health, ConnectionHealth::Idle);
+    assert!(!tracker_idle.tools_discovered);
+    assert_eq!(
+        tracker_idle.actions,
+        vec![ConnectionAction::Disconnect, ConnectionAction::Restart]
+    );
+
+    // Nothing started while browsing.
+    assert!(fx.starts("tracker").is_empty());
+    assert!(fx.starts("docs").is_empty());
+    assert!(fx.starts("project-docs").is_empty());
+
+    // --- After trust and starting servers ---
+    let trusted = fx.trust();
+    let (_, _) = turn(&ext, &trusted).await;
+    let running = ext.project_connections(&catalog, &fx.config.mcp.servers, Some(&trusted));
+
+    let tracker_rows: Vec<_> = running.iter().filter(|e| e.key.id == "tracker").collect();
+    assert_eq!(
+        tracker_rows.len(),
+        1,
+        "running plugin must still appear once"
+    );
+    assert_eq!(tracker_rows[0].health, ConnectionHealth::Ready);
+    assert!(tracker_rows[0].tools_discovered);
+    assert!(
+        tracker_rows[0]
+            .tools
+            .iter()
+            .any(|t| t == "mcp__tracker__echo"),
+        "expected discovered tool, got {:?}",
+        tracker_rows[0].tools
+    );
+    assert_eq!(tracker_rows[0].actions, vec![ConnectionAction::Disconnect]);
+
+    let trusted_project_docs = running
+        .iter()
+        .find(|e| {
+            e.key
+                == ConnectionKey {
+                    source: ConnectionSourceKind::ProjectMcp,
+                    id: "docs".to_string(),
+                }
+        })
+        .expect("trusted project docs");
+    assert_eq!(trusted_project_docs.health, ConnectionHealth::Ready);
+    assert!(trusted_project_docs.actions.is_empty());
+
+    // --- Explicit reload/rescan picks up a newly written manifest without starting it ---
+    let fresh_dir = plugins_dir.join("fresh");
+    std::fs::create_dir_all(&fresh_dir).expect("mkdir fresh");
+    let fresh_cmd = fake_mcp::command("modern", &fx.log("fresh"));
+    std::fs::write(
+        fresh_dir.join("plugin.toml"),
+        format!(
+            "id = \"fresh\"\nname = \"Fresh Plugin\"\n[server]\ncommand = {}\n",
+            json!(fresh_cmd)
+        ),
+    )
+    .expect("write fresh");
+
+    let rescanned = load_catalog(&fx.plugins, &fx.config);
+    let after_rescan = ext.project_connections(&rescanned, &fx.config.mcp.servers, Some(&trusted));
+    let fresh = after_rescan
+        .iter()
+        .find(|e| e.key.id == "fresh")
+        .expect("fresh plugin picked up on rescan");
+    assert_eq!(fresh.source, ConnectionSourceKind::InstalledPlugin);
+    assert_eq!(fresh.membership, ConnectionMembership::Connected);
+    assert_eq!(fresh.health, ConnectionHealth::Idle);
+    assert!(!fresh.tools_discovered);
+    assert!(
+        fx.starts("fresh").is_empty(),
+        "rescan must not start newly discovered plugin server"
+    );
 
     shutdown(&ext).await;
 }

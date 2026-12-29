@@ -18,6 +18,8 @@ fn github_preset_is_valid_and_off_by_default() {
         .expect("github preset must be present");
 
     assert!(!github.enabled);
+    assert!(github.builtin);
+    assert!(github.description.is_some());
     assert_eq!(
         github.server.url.as_deref(),
         Some("https://api.githubcopilot.com/mcp/")
@@ -255,6 +257,7 @@ other = "{does_not_exist}"
         .find(|p| p.id == "linear")
         .expect("valid plugin must still load");
     assert!(linear.enabled);
+    assert!(!linear.builtin);
     assert_eq!(linear.skills_dir, Some(good_dir.join("skills")));
 
     let broken_map: BTreeMap<&str, &str> = catalog
