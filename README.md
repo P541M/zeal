@@ -51,7 +51,7 @@ Zeal is a fast, local-first coding assistant workspace written in pure Rust. It 
    zeal --version
    ```
 
-*(If no release is published yet, use the source build below.)*
+*(If no stable release is published yet, you can try a rolling [nightly prerelease](https://github.com/P541M/zeal/releases/tag/nightly) built from `main` after CI passes, or use the source build below. Nightlies are prereleases, not signed with the stable update key, and ignored by `zeal update`.)*
 
 #### Build from Source (Linux, macOS, or Windows)
 
