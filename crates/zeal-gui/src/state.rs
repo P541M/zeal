@@ -5,6 +5,7 @@ use crate::activity_model::{
     SessionPlanState, SessionTurnOutcome, backend_display_label, first_line_preview,
 };
 use crate::browser_model::{complete_url, key_to_input};
+use crate::connections::ConnectionsHubState;
 use crate::models::{
     ModelSpec, ProviderGroup, ReasoningLevel, effective_reasoning_level, resolve_active_model,
     visible_provider_groups,
@@ -1561,6 +1562,8 @@ pub struct GuiState {
     pub new_project_modal: NewProjectModalState,
     pub setup: SetupState,
     pub settings: SettingsViewState,
+    pub connections: ConnectionsHubState,
+    pending_connection_commands: Vec<ClientCommand>,
     pub theme_preference: ThemePreference,
     pub system_dark: bool,
     pub theme_mode: ThemeMode,
@@ -1683,6 +1686,8 @@ impl GuiState {
                 ..SetupState::default()
             },
             settings: SettingsViewState::default(),
+            connections: ConnectionsHubState::new(),
+            pending_connection_commands: Vec::new(),
             theme_preference: ThemePreference::Dark,
             system_dark: true,
             theme_mode: ThemeMode::Dark,
@@ -2606,6 +2611,7 @@ impl GuiState {
         self.invalidate_changes();
         self.invalidate_pulls_generation();
         self.settings.apply_disconnect();
+        self.connections.apply_disconnect();
     }
 
     fn invalidate_pulls_generation(&mut self) {
@@ -2820,6 +2826,11 @@ impl GuiState {
         None
     }
 
+    /// Pops any queued follow-up connection commands (such as post-save refreshes).
+    pub fn take_connection_commands(&mut self) -> Vec<ClientCommand> {
+        std::mem::take(&mut self.pending_connection_commands)
+    }
+
     fn reset_for_session(&mut self, session_id: String) {
         self.leave_session();
         let prev_workspace = self.workspace_root.clone();
@@ -2871,6 +2882,12 @@ impl GuiState {
         self.sync_context_window_for_active_model();
         self.right_pane.reset_session_views();
         self.settings.reset_for_session(workspace_changed);
+        if let Some(cmd) = self
+            .connections
+            .invalidate_for_scope_change(self.active_session_id.clone())
+        {
+            self.pending_connection_commands.push(cmd);
+        }
         self.last_seq = 0;
         self.replaying = true;
         self.status_message = None;
@@ -4091,8 +4108,13 @@ impl GuiState {
     pub fn select_settings_section(&mut self, section: SettingsSection) -> Vec<ClientCommand> {
         let sid = self.active_session_id.clone();
         let ws = self.workspace_root.clone();
-        self.settings
-            .commands_for_section(section, sid.as_deref(), &ws)
+        let mut cmds = self
+            .settings
+            .commands_for_section(section, sid.as_deref(), &ws);
+        if section == SettingsSection::Plugins {
+            cmds.push(self.connections.request_refresh(sid));
+        }
+        cmds
     }
 
     /// Attempts to close Settings. Cancels an active API key entry first; asks for
@@ -4744,6 +4766,7 @@ impl GuiState {
                 let failed_worktree = std::mem::take(&mut self.worktree_pending);
                 let was_saving_api_key = self.settings.saving_api_key;
                 self.settings.apply_rejection(&reason);
+                self.connections.apply_rejection(&reason);
                 if self.setup.open {
                     if was_saving_api_key {
                         self.setup.api_key_error = Some(reason.clone());
@@ -5297,6 +5320,17 @@ impl GuiState {
                 }
                 self.sync_setup_acks(problem.as_deref());
                 self.sync_context_window_for_active_model();
+                if let Some(cmd) = self.connections.invalidate_for_settings_reload() {
+                    self.pending_connection_commands.push(cmd);
+                } else if self.settings.open
+                    && self.settings.section == SettingsSection::Plugins
+                    && !self.connections.awaiting_post_save_refresh
+                {
+                    let cmd = self
+                        .connections
+                        .request_refresh(self.active_session_id.clone());
+                    self.pending_connection_commands.push(cmd);
+                }
             }
             ServerEvent::ProfileStatsReport { stats } => {
                 self.settings.apply_profile_stats(stats);
@@ -5311,10 +5345,59 @@ impl GuiState {
             } => {
                 self.settings.apply_extension_list(servers, plugins, skills);
             }
-            ServerEvent::ConnectionsSnapshot { .. }
-            | ServerEvent::ConnectionSetupChecked { .. }
-            | ServerEvent::ConnectionUpdated { .. }
-            | ServerEvent::ConnectionActionFailed { .. } => {}
+            ServerEvent::ConnectionsSnapshot {
+                request_id,
+                session_id,
+                revision,
+                workspace_trusted,
+                plugins_dir_hint,
+                entries,
+            } => {
+                self.connections.apply_snapshot(
+                    request_id,
+                    session_id,
+                    revision,
+                    workspace_trusted,
+                    plugins_dir_hint,
+                    entries,
+                );
+            }
+            ServerEvent::ConnectionSetupChecked {
+                request_id,
+                key,
+                revision,
+                prerequisites,
+                ready_to_connect,
+                detail,
+            } => {
+                self.connections.apply_setup_checked(
+                    request_id,
+                    key,
+                    revision,
+                    prerequisites,
+                    ready_to_connect,
+                    detail,
+                );
+            }
+            ServerEvent::ConnectionUpdated {
+                request_id,
+                action,
+                revision,
+                note,
+            } => {
+                if let Some(refresh_cmd) = self.connections.apply_updated(
+                    request_id,
+                    action,
+                    revision,
+                    note,
+                    self.active_session_id.clone(),
+                ) {
+                    self.pending_connection_commands.push(refresh_cmd);
+                }
+            }
+            ServerEvent::ConnectionActionFailed { request_id, reason } => {
+                self.connections.apply_action_failed(request_id, reason);
+            }
             ServerEvent::SkillContent {
                 name,
                 scope,

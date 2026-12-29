@@ -6,6 +6,7 @@ pub mod anim;
 mod backdrop;
 pub mod bridge;
 pub mod browser_model;
+pub mod connections;
 pub mod fonts;
 pub mod icons;
 pub mod markdown;

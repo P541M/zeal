@@ -1539,3 +1539,421 @@ fn clearing_the_profile_needs_a_second_click() {
             .is_some_and(|message| message.contains("close the browser"))
     );
 }
+
+#[test]
+fn hub_projection() {
+    use zeal_gui::connections::{HubConfirmation, HubFocus};
+    use zeal_protocol::{
+        ConnectionAccessHint, ConnectionAction, ConnectionEntry, ConnectionHealth, ConnectionKey,
+        ConnectionMembership, ConnectionMutation, ConnectionSourceKind,
+    };
+
+    fn entry(
+        source: ConnectionSourceKind,
+        id: &str,
+        name: &str,
+        scope: ExtensionScope,
+        membership: ConnectionMembership,
+        health: ConnectionHealth,
+    ) -> ConnectionEntry {
+        ConnectionEntry {
+            key: ConnectionKey {
+                source,
+                id: id.to_string(),
+            },
+            name: name.to_string(),
+            source,
+            scope,
+            membership,
+            health,
+            access: ConnectionAccessHint::ReadOnly,
+            purpose: None,
+            target: None,
+            mentions: Vec::new(),
+            example_mentions: Vec::new(),
+            tools: Vec::new(),
+            tools_discovered: false,
+            requirements: Vec::new(),
+            actions: match membership {
+                ConnectionMembership::Connected => vec![ConnectionAction::Disconnect],
+                ConnectionMembership::Available => vec![ConnectionAction::Connect],
+                ConnectionMembership::Workspace => vec![ConnectionAction::InspectTrust],
+                ConnectionMembership::NeedsAttention => Vec::new(),
+            },
+            detail: None,
+            server_name: None,
+        }
+    }
+
+    let mut enabled_plugin = entry(
+        ConnectionSourceKind::InstalledPlugin,
+        "local-tracker",
+        "Local Tracker",
+        ExtensionScope::Global,
+        ConnectionMembership::Connected,
+        ConnectionHealth::Ready,
+    );
+    enabled_plugin.mentions = vec!["@tracker:".to_string()];
+    enabled_plugin.example_mentions = vec!["@tracker:issue/42".to_string()];
+    let mut disabled_github = entry(
+        ConnectionSourceKind::BuiltinPreset,
+        "github",
+        "GitHub",
+        ExtensionScope::Global,
+        ConnectionMembership::Available,
+        ConnectionHealth::Idle,
+    );
+    disabled_github.mentions = vec!["@github:".to_string()];
+    disabled_github.example_mentions = vec!["@github:pr/123".to_string()];
+    let global_mcp = entry(
+        ConnectionSourceKind::GlobalMcp,
+        "docs-mcp",
+        "Docs",
+        ExtensionScope::Global,
+        ConnectionMembership::Connected,
+        ConnectionHealth::Idle,
+    );
+    let project_mcp = entry(
+        ConnectionSourceKind::ProjectMcp,
+        "design-tools",
+        "Design Tools",
+        ExtensionScope::Project,
+        ConnectionMembership::Workspace,
+        ConnectionHealth::Restricted,
+    );
+    let invalid_manifest = entry(
+        ConnectionSourceKind::InvalidPlugin,
+        "broken-manifest",
+        "Broken Plugin",
+        ExtensionScope::Global,
+        ConnectionMembership::NeedsAttention,
+        ConnectionHealth::Invalid,
+    );
+    let mixed = vec![
+        enabled_plugin.clone(),
+        disabled_github.clone(),
+        global_mcp.clone(),
+        project_mcp.clone(),
+        invalid_manifest.clone(),
+    ];
+
+    // Opening Settings -> Plugins emits GetConnections even when active_session_id is None.
+    let mut state = GuiState::new("E:\\workspace\\zeal".to_string());
+    assert!(state.active_session_id.is_none());
+    let no_session_cmds = state.open_settings(SettingsSection::Plugins);
+    let first_req = no_session_cmds
+        .iter()
+        .find_map(|c| match c {
+            ClientCommand::GetConnections {
+                request_id,
+                session_id,
+            } => Some((*request_id, session_id.clone())),
+            _ => None,
+        })
+        .expect("opening Settings -> Plugins emits GetConnections without a session");
+    assert_eq!(first_req.1, None);
+
+    // Deliver mixed snapshot for global scope.
+    state.apply_event(global_env(ServerEvent::ConnectionsSnapshot {
+        request_id: first_req.0,
+        session_id: None,
+        revision: "rev-1".to_string(),
+        workspace_trusted: None,
+        plugins_dir_hint: "C:\\Users\\dev\\.zeal\\plugins".to_string(),
+        entries: mixed.clone(),
+    }));
+    assert!(state.connections.has_snapshot);
+    assert_eq!(state.connections.revision.as_deref(), Some("rev-1"));
+
+    // Settings linked list contains ONLY linked global items (enabled plugin + global MCP).
+    let linked_ids: Vec<&str> = state
+        .connections
+        .settings_linked_entries()
+        .iter()
+        .map(|e| e.key.id.as_str())
+        .collect();
+    assert_eq!(linked_ids, vec!["local-tracker", "docs-mcp"]);
+
+    // Hub shows every scoped item once in its proper group.
+    let groups = state.connections.filtered_groups();
+    assert_eq!(
+        groups
+            .connected
+            .iter()
+            .map(|e| e.key.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["local-tracker", "docs-mcp"]
+    );
+    assert_eq!(
+        groups
+            .available
+            .iter()
+            .map(|e| e.key.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["github"]
+    );
+    assert_eq!(
+        groups
+            .workspace
+            .iter()
+            .map(|e| e.key.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["design-tools"]
+    );
+    assert_eq!(
+        groups
+            .needs_attention
+            .iter()
+            .map(|e| e.key.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["broken-manifest"]
+    );
+
+    // Search by display name, ID, and mention prefix (case-insensitive).
+    state.connections.set_query("LOCAL TRACKER".to_string());
+    assert_eq!(
+        state
+            .connections
+            .visible_keys()
+            .iter()
+            .map(|k| k.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["local-tracker"]
+    );
+    state.connections.set_query("DOCS-MCP".to_string());
+    assert_eq!(
+        state
+            .connections
+            .visible_keys()
+            .iter()
+            .map(|k| k.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["docs-mcp"]
+    );
+    state.connections.set_query("@GITHUB:".to_string());
+    assert_eq!(
+        state
+            .connections
+            .visible_keys()
+            .iter()
+            .map(|k| k.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["github"]
+    );
+    state.connections.set_query(String::new());
+
+    // Select a row, refresh with row moved -> preserves query & selected_key and announces move.
+    state.connections.open = true;
+    state.connections.selected_key = Some(global_mcp.key.clone());
+    let move_cmd = state.connections.request_refresh(None);
+    let move_req_id = match move_cmd {
+        ClientCommand::GetConnections { request_id, .. } => request_id,
+        other => panic!("expected GetConnections, got {other:?}"),
+    };
+    let moved_entries = vec![
+        global_mcp.clone(),
+        enabled_plugin.clone(),
+        disabled_github.clone(),
+        project_mcp.clone(),
+        invalid_manifest.clone(),
+    ];
+    state.apply_event(global_env(ServerEvent::ConnectionsSnapshot {
+        request_id: move_req_id,
+        session_id: None,
+        revision: "rev-2".to_string(),
+        workspace_trusted: None,
+        plugins_dir_hint: "C:\\Users\\dev\\.zeal\\plugins".to_string(),
+        entries: moved_entries.clone(),
+    }));
+    assert_eq!(
+        state.connections.selected_key.as_ref(),
+        Some(&global_mcp.key)
+    );
+    assert!(
+        state.connections.announcement.is_some(),
+        "expected announcement when selected row moves position"
+    );
+
+    // Switch session (scope change), then deliver stale replies (wrong request_id, old session, old gen).
+    state.select_session("sess-a".to_string());
+    let sess_a_cmds = state.take_connection_commands();
+    let sess_a_req = sess_a_cmds
+        .iter()
+        .find_map(|c| match c {
+            ClientCommand::GetConnections {
+                request_id,
+                session_id,
+            } => Some((*request_id, session_id.clone())),
+            _ => None,
+        })
+        .expect("scope change refreshes open hub");
+    assert_eq!(sess_a_req.1.as_deref(), Some("sess-a"));
+
+    // Stale reply with old session_id is ignored.
+    let stale_applied = state.connections.apply_snapshot(
+        sess_a_req.0,
+        None,
+        "rev-stale".to_string(),
+        None,
+        "old".to_string(),
+        vec![disabled_github.clone()],
+    );
+    assert!(!stale_applied);
+
+    // Stale reply with old request_id is ignored.
+    let stale_req_applied = state.connections.apply_snapshot(
+        move_req_id,
+        Some("sess-a".to_string()),
+        "rev-stale-id".to_string(),
+        Some(true),
+        "old".to_string(),
+        vec![disabled_github.clone()],
+    );
+    assert!(!stale_req_applied);
+
+    // Deliver the valid sess-a snapshot.
+    state.apply_event(global_env(ServerEvent::ConnectionsSnapshot {
+        request_id: sess_a_req.0,
+        session_id: Some("sess-a".to_string()),
+        revision: "rev-3".to_string(),
+        workspace_trusted: Some(true),
+        plugins_dir_hint: "C:\\Users\\dev\\.zeal\\plugins".to_string(),
+        entries: moved_entries.clone(),
+    }));
+    assert_eq!(state.connections.revision.as_deref(), Some("rev-3"));
+    assert_eq!(
+        state.connections.snapshot_session_id.as_deref(),
+        Some("sess-a")
+    );
+    assert_eq!(
+        state.connections.selected_key.as_ref(),
+        Some(&global_mcp.key)
+    );
+
+    // Stale reply from old transport_generation is ignored after disconnect.
+    let pre_disconnect_cmd = state
+        .connections
+        .request_refresh(Some("sess-a".to_string()));
+    let pre_disconnect_id = match pre_disconnect_cmd {
+        ClientCommand::GetConnections { request_id, .. } => request_id,
+        other => panic!("expected GetConnections, got {other:?}"),
+    };
+    state.disconnect("pipe closed".to_string());
+    let post_disconnect_stale = state.connections.apply_snapshot(
+        pre_disconnect_id,
+        Some("sess-a".to_string()),
+        "rev-old-gen".to_string(),
+        Some(false),
+        "old".to_string(),
+        Vec::new(),
+    );
+    assert!(!post_disconnect_stale);
+    assert_eq!(state.connections.revision.as_deref(), Some("rev-3"));
+    assert_eq!(
+        state.connections.selected_key.as_ref(),
+        Some(&global_mcp.key)
+    );
+
+    // Dirty Settings blocks direct mutation and sets DirtySettings confirmation.
+    state.settings.raw_editor_dirty = true;
+    let action = ConnectionMutation::EnablePlugin {
+        id: "github".to_string(),
+    };
+    let blocked =
+        state
+            .connections
+            .request_mutation(disabled_github.key.clone(), action.clone(), true);
+    assert!(blocked.is_none());
+    assert_eq!(
+        state.connections.confirmation,
+        Some(HubConfirmation::DirtySettings {
+            key: disabled_github.key.clone(),
+            action: action.clone(),
+        })
+    );
+    assert_eq!(state.connections.focus, HubFocus::Confirm);
+    assert!(state.settings.raw_editor_dirty);
+    state.settings.raw_editor_dirty = false;
+
+    // Duplicate confirmation clicks while a mutation is in flight are suppressed.
+    let first_mut = state
+        .connections
+        .request_mutation(disabled_github.key.clone(), action.clone(), false)
+        .expect("first mutation emits UpdateConnection");
+    let first_mut_id = match first_mut {
+        ClientCommand::UpdateConnection {
+            request_id,
+            action: a,
+            expected_revision,
+        } => {
+            assert_eq!(a, action);
+            assert_eq!(expected_revision, "rev-3");
+            request_id
+        }
+        other => panic!("expected UpdateConnection, got {other:?}"),
+    };
+    assert!(
+        state
+            .connections
+            .request_mutation(disabled_github.key.clone(), action.clone(), false)
+            .is_none()
+    );
+
+    // Failed save preserves last confirmed entries and sets error.
+    state.apply_event(global_env(ServerEvent::ConnectionActionFailed {
+        request_id: first_mut_id,
+        reason: "revision conflict".to_string(),
+    }));
+    assert!(!state.connections.mutating);
+    assert_eq!(
+        state.connections.error.as_deref(),
+        Some("revision conflict")
+    );
+    assert_eq!(
+        state
+            .connections
+            .settings_linked_entries()
+            .iter()
+            .map(|e| e.key.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["docs-mcp", "local-tracker"]
+    );
+
+    // Successful save triggers read-only refresh; if that refresh fails, saved_refresh_needed == true
+    // and retry_refresh sends GetConnections ONLY (never repeats UpdateConnection).
+    let second_mut = state
+        .connections
+        .request_mutation(disabled_github.key.clone(), action.clone(), false)
+        .expect("retry mutation emits UpdateConnection");
+    let second_mut_id = match second_mut {
+        ClientCommand::UpdateConnection { request_id, .. } => request_id,
+        other => panic!("expected UpdateConnection, got {other:?}"),
+    };
+    state.apply_event(global_env(ServerEvent::ConnectionUpdated {
+        request_id: second_mut_id,
+        action,
+        revision: "rev-4".to_string(),
+        note: Some("Enabled GitHub".to_string()),
+    }));
+    let followups = state.take_connection_commands();
+    assert_eq!(followups.len(), 1);
+    assert!(matches!(
+        &followups[0],
+        ClientCommand::GetConnections { session_id, .. } if session_id.as_deref() == Some("sess-a")
+    ));
+    assert!(state.connections.awaiting_post_save_refresh);
+
+    // Simulate disconnect before post-save refresh arrives.
+    state.disconnect("network blip".to_string());
+    assert!(state.connections.saved_refresh_needed);
+
+    let retry_cmd = state.connections.retry_refresh(Some("sess-a".to_string()));
+    assert!(matches!(
+        retry_cmd,
+        ClientCommand::GetConnections {
+            session_id: Some(ref sid),
+            ..
+        } if sid == "sess-a"
+    ));
+    assert!(!matches!(retry_cmd, ClientCommand::UpdateConnection { .. }));
+}
