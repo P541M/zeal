@@ -860,6 +860,25 @@ pub struct FileTreeRow {
     pub loading: bool,
 }
 
+/// Minimum logical width of the Files tree column when shown beside code.
+pub const FILES_MIN_TREE_PX: f32 = 160.0;
+
+/// Logical width of the divider between tree and code viewer inside Files.
+pub const FILES_DIVIDER_PX: f32 = 8.0;
+
+/// Minimum logical width of the Files code viewer column when shown beside the tree.
+pub const FILES_MIN_VIEWER_PX: f32 = 320.0;
+
+/// Minimum individual Files cell width required to show tree and code together.
+pub const FILES_SPLIT_MIN_WIDTH_PX: f32 =
+    FILES_MIN_TREE_PX + FILES_DIVIDER_PX + FILES_MIN_VIEWER_PX;
+
+/// Returns `true` when tree and code fit side by side inside `cell_width`.
+#[must_use]
+pub fn files_shows_tree_and_code(cell_width: f32, explorer_open: bool) -> bool {
+    explorer_open && cell_width >= FILES_SPLIT_MIN_WIDTH_PX
+}
+
 /// Pure state for the Files explorer + code viewer tab with line-range `@` mention formatting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileViewerState {
@@ -872,8 +891,14 @@ pub struct FileViewerState {
     pub expanded_dirs: HashSet<String>,
     /// Directories with an in-flight `ListWorkspaceFiles` request.
     pub pending_dirs: HashSet<Option<String>>,
-    /// Whether the left-side file explorer column is visible.
+    /// Whether the left-side file explorer column is visible when wide enough.
     pub explorer_open: bool,
+    /// In compact mode (`< 488 px`), whether code view is shown instead of the tree.
+    pub compact_show_code: bool,
+    /// Optional line wrapping toggle (false = fixed gutter + horizontal scroll).
+    pub wrap_lines: bool,
+    /// Preserved tree scroll offset across compact tree/code toggles.
+    pub tree_scroll_offset: u32,
     pub open_path: Option<String>,
     pub requested_file: Option<String>,
     pub start_line: usize,
@@ -896,6 +921,9 @@ impl Default for FileViewerState {
             expanded_dirs: HashSet::new(),
             pending_dirs: HashSet::new(),
             explorer_open: true,
+            compact_show_code: false,
+            wrap_lines: false,
+            tree_scroll_offset: 0,
             open_path: None,
             requested_file: None,
             start_line: 0,
@@ -972,6 +1000,33 @@ impl FileViewerState {
     #[must_use]
     pub fn may_miss_entries(&self) -> bool {
         self.entries.len() >= MAX_LISTED_ENTRIES
+    }
+
+    /// Returns rows for the viewer, preserving exact source line numbers.
+    /// Uses `wrap_columns` when `wrap_lines` is enabled; otherwise emits one
+    /// unwrapped row per source line for horizontal scrolling.
+    pub fn display_rows(&mut self, cols: usize) -> Arc<Vec<FileRow>> {
+        if self.wrap_lines {
+            return self.rows(cols);
+        }
+        let start = self.start_line.max(1);
+        let rows: Vec<FileRow> = self
+            .content
+            .lines()
+            .enumerate()
+            .map(|(idx, line)| FileRow {
+                line: start + idx,
+                continued: false,
+                text: reveal_hidden_characters(line),
+            })
+            .collect();
+        Arc::new(rows)
+    }
+
+    /// Toggles line wrapping and invalidates cached rows.
+    pub fn toggle_wrap(&mut self) {
+        self.wrap_lines = !self.wrap_lines;
+        self.rows = None;
     }
 
     /// The shown lines, in rows of at most `cols` columns.

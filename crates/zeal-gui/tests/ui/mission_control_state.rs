@@ -2635,3 +2635,46 @@ fn terminal_cells_are_independent() {
     let _ = state.right_pane.visible_pair(400.0);
     assert_eq!(state.visible_browser_session(), None);
 }
+
+#[test]
+fn files_follow_cell_width() {
+    use zeal_gui::right_pane::files_shows_tree_and_code;
+
+    let tree_and_code = |w: f32| files_shows_tree_and_code(w, true);
+    assert!(!tree_and_code(487.0));
+    assert!(tree_and_code(488.0));
+    assert!(!files_shows_tree_and_code(640.0, false));
+
+    let mut right = zeal_gui::right_pane::RightPaneState::default();
+    let fid = right.open_new_tab(RightPaneTab::Files);
+    let files = right.files_mut(fid).expect("files tab");
+    files.expanded_dirs.insert("crates".to_string());
+    files.tree_scroll_offset = 180;
+    files.apply_file_content(
+        "Cargo.toml".to_string(),
+        1,
+        3,
+        false,
+        "key_one = \"a_very_long_toml_value_that_should_not_lose_line_numbers\"\nkey_two = \"b\"\nkey_three = \"c\"\n".to_string(),
+    );
+    files.select_lines(2, 3);
+
+    // Compact toggle at 365 px switches to code view and back while preserving
+    // expansion, tree scroll, wider layout preference, and source line mention.
+    files.compact_show_code = true;
+    assert!(!tree_and_code(365.0));
+    assert_eq!(
+        files.format_line_range_mention().as_deref(),
+        Some("@Cargo.toml:2-3")
+    );
+    let rows = files.display_rows(20);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].line, 1);
+    assert_eq!(rows[1].line, 2);
+
+    files.compact_show_code = false;
+    assert!(files.explorer_open);
+    assert!(files.expanded_dirs.contains("crates"));
+    assert_eq!(files.tree_scroll_offset, 180);
+    assert_eq!(files.selected_lines, Some((2, 3)));
+}
