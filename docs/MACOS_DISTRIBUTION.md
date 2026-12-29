@@ -52,7 +52,7 @@ Never clear quarantine on a file whose checksum you have not verified.
 | `zeal-<version>-aarch64-apple-darwin` | Standalone full desktop+CLI Mach-O binary (`zeal-update` target naming; no `.exe` suffix) |
 | `Zeal-<version>-aarch64-apple-darwin.dmg` | Drag-and-drop disk image containing `Zeal.app` and an `/Applications` symlink |
 | `Zeal-<version>-aarch64-apple-darwin.app.zip` | Lossless `ditto` archive of `Zeal.app` preserving executable bits and symlinks |
-| `zeal-<version>-aarch64-apple-darwin-cli.tar.gz` | Optional lightweight `--no-default-features` CLI/TUI archive (`zeal`, `install-cli.sh`, `LICENSE-APACHE`, `LICENSE-MIT`; no `zeal-gui` / `gpui` / AppKit / Metal) |
+| `zeal-<version>-aarch64-apple-darwin-cli.tar.gz` | Optional lightweight `--no-default-features` CLI/TUI archive (`zeal`, `install-cli.sh`, `LICENSE-APACHE`, `LICENSE-MIT`; no `zeal-gui` / `gpui` / Metal; AppKit is linked only for desktop notifications) |
 | `macos-signing-status.txt` | Machine-readable macOS signing & notarization status (`signed=true\|false`, `notarized=true\|false`) |
 | `SHA256SUMS.macos` | Standard `<64-hex>  <filename>` SHA-256 checksums for all emitted artifacts |
 
