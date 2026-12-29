@@ -4,7 +4,7 @@ use crate::actions::{InputFocus, KeyTarget, PendingConfirmation};
 use crate::activity_model::{
     SessionPlanState, SessionTurnOutcome, backend_display_label, first_line_preview,
 };
-use crate::browser_model::{complete_url, key_to_input};
+use crate::browser_model::{DEFAULT_BROWSER_HOME_URL, complete_url, key_to_input};
 use crate::connections::{ConnectionsHubState, HubConfirmation, HubFocus, HubOrigin};
 use crate::models::{
     ModelSpec, ProviderGroup, ReasoningLevel, effective_reasoning_level, resolve_active_model,
@@ -26,11 +26,11 @@ use zeal_core::config::{set_default_backend_toml, set_setup_status_toml};
 use zeal_protocol::TurnFailureKind;
 use zeal_protocol::recovery::{QueuedMessages, continue_prompt};
 use zeal_protocol::{
-    ApiKeySource, AutonomyMode, BackendAvailability, BackendKind, BrowserInput, CheckoutMode,
-    CheckpointKind, ClientCommand, ConnectionKey, EventEnvelope, HookStage, LlmProviderKind,
-    MemoryChange, MentionSuggestion, MentionSuggestionKind, PermissionDecision, ProjectConfigFile,
-    ProviderHealthEntry, ProviderHealthStatus, ServerEvent, SessionSearchMatch, SessionSummary,
-    SetupStatus, TaskStatus, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
+    ApiKeySource, AutonomyMode, BackendAvailability, BackendKind, BrowserInput, BrowserPhase,
+    CheckoutMode, CheckpointKind, ClientCommand, ConnectionKey, EventEnvelope, HookStage,
+    LlmProviderKind, MemoryChange, MentionSuggestion, MentionSuggestionKind, PermissionDecision,
+    ProjectConfigFile, ProviderHealthEntry, ProviderHealthStatus, ServerEvent, SessionSearchMatch,
+    SessionSummary, SetupStatus, TaskStatus, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
 };
 
 /// Duration of the brief subtle highlight on a revealed main-transcript message.
@@ -5931,13 +5931,74 @@ impl GuiState {
         self.input_focus = InputFocus::BrowserAddress;
     }
 
+    /// Navigates a genuinely fresh, user-opened Browser tab to the default home page once.
+    pub fn fresh_browser_open_command(&mut self) -> Option<ClientCommand> {
+        let session_id = self.visible_browser_session()?.to_string();
+        let browser = &mut self.right_pane.browser;
+        let is_fresh = browser.phase == BrowserPhase::Closed
+            && browser.url.is_empty()
+            && !browser.no_browser
+            && browser.address_text().is_empty()
+            && browser.message.is_none()
+            && !browser.home_navigated;
+        if !is_fresh {
+            return None;
+        }
+        browser.home_navigated = true;
+        browser.last_url = Some(DEFAULT_BROWSER_HOME_URL.to_string());
+        Some(ClientCommand::BrowserNavigate {
+            session_id,
+            url: DEFAULT_BROWSER_HOME_URL.into(),
+        })
+    }
+
+    /// Navigates the visible Browser tab to the default home page.
+    pub fn navigate_home_command(&mut self) -> Option<ClientCommand> {
+        let session_id = self.visible_browser_session()?.to_string();
+        let browser = &mut self.right_pane.browser;
+        browser.address_reset();
+        browser.overflow_open = false;
+        browser.home_navigated = true;
+        browser.last_url = Some(DEFAULT_BROWSER_HOME_URL.to_string());
+        self.input_focus = InputFocus::Composer;
+        Some(ClientCommand::BrowserNavigate {
+            session_id,
+            url: DEFAULT_BROWSER_HOME_URL.into(),
+        })
+    }
+
+    /// Retries the last URL (or current URL, or default home page) in the visible Browser tab.
+    pub fn retry_browser_command(&mut self) -> Option<ClientCommand> {
+        let session_id = self.visible_browser_session()?.to_string();
+        let browser = &mut self.right_pane.browser;
+        let target = browser
+            .last_url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .or_else(|| (!browser.url.is_empty()).then_some(browser.url.as_str()))
+            .unwrap_or(DEFAULT_BROWSER_HOME_URL)
+            .to_string();
+        browser.overflow_open = false;
+        browser.home_navigated = true;
+        browser.last_url = Some(target.clone());
+        Some(ClientCommand::BrowserNavigate {
+            session_id,
+            url: target.into(),
+        })
+    }
+
     /// The command that opens what was typed into the URL bar.
     pub fn navigate_command(&mut self) -> Option<ClientCommand> {
         let typed = self.right_pane.browser.take_address();
         self.input_focus = InputFocus::Composer;
         let url = complete_url(typed?.expose());
         let session_id = self.visible_browser_session()?.to_string();
-        (!url.is_empty()).then(|| ClientCommand::BrowserNavigate {
+        if url.is_empty() {
+            return None;
+        }
+        self.right_pane.browser.home_navigated = true;
+        self.right_pane.browser.last_url = Some(url.clone());
+        Some(ClientCommand::BrowserNavigate {
             session_id,
             url: url.into(),
         })

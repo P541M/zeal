@@ -14,6 +14,8 @@ use zeal_protocol::{
     ServerEvent,
 };
 
+/// Default home page opened when a user opens a fresh Browser tab.
+pub const DEFAULT_BROWSER_HOME_URL: &str = "https://www.google.com/";
 /// Console and network entries kept for each list.
 pub const MAX_LOG_ENTRIES: usize = 200;
 /// Largest picture of a page that is decoded.
@@ -38,6 +40,18 @@ pub enum BrowserSubTab {
     Page,
     Console,
     Network,
+}
+
+/// High-level visual state of the Browser page area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserDisplayState {
+    Page,
+    Loading,
+    Blocked,
+    Offline,
+    Failed,
+    NoBrowser,
+    Empty,
 }
 
 /// The newest picture of the page.
@@ -77,6 +91,12 @@ pub struct BrowserView {
     pub sub_tab: BrowserSubTab,
     /// The daemon found no installed browser.
     pub no_browser: bool,
+    /// Whether the browser toolbar overflow popover is open.
+    pub overflow_open: bool,
+    /// Whether this tab has already navigated (user, agent, restored, or default home).
+    pub home_navigated: bool,
+    /// Last non-empty URL navigated to in this tab, kept for Retry / Reload.
+    pub last_url: Option<String>,
     /// This window asked for control, so the page gets the keys once it has it.
     pub takeover_requested: bool,
     /// What the user typed into the URL bar. `None` shows the URL of the page.
@@ -98,6 +118,9 @@ impl Default for BrowserView {
             requests: VecDeque::new(),
             sub_tab: BrowserSubTab::Page,
             no_browser: false,
+            overflow_open: false,
+            home_navigated: false,
+            last_url: None,
             takeover_requested: false,
             address: None,
             last_escape: None,
@@ -148,6 +171,16 @@ impl BrowserView {
                 }
                 self.phase = *phase;
                 self.url = shown_text(url.expose(), MAX_URL_CHARS);
+                if !self.url.is_empty() {
+                    self.home_navigated = true;
+                    self.last_url = Some(self.url.clone());
+                }
+                if matches!(
+                    phase,
+                    BrowserPhase::Starting | BrowserPhase::Loading | BrowserPhase::Ready
+                ) {
+                    self.home_navigated = true;
+                }
                 self.title = shown_text(title.expose(), MAX_TITLE_CHARS);
                 self.taken_over = *taken_over;
                 self.click = *click;
@@ -246,6 +279,30 @@ impl BrowserView {
         self.address.take()
     }
 
+    /// Classifies the current Browser page area into a display state.
+    #[must_use]
+    pub fn display_state(&self) -> BrowserDisplayState {
+        if self.frame.is_some() {
+            return BrowserDisplayState::Page;
+        }
+        if self.phase == BrowserPhase::Closed && self.no_browser {
+            return BrowserDisplayState::NoBrowser;
+        }
+        if let Some(kind) = self.message.as_deref().and_then(classify_browser_message)
+            && !matches!(self.phase, BrowserPhase::Starting | BrowserPhase::Loading)
+        {
+            return kind;
+        }
+        match self.phase {
+            BrowserPhase::Starting | BrowserPhase::Loading | BrowserPhase::Ready => {
+                BrowserDisplayState::Loading
+            }
+            BrowserPhase::Failed => BrowserDisplayState::Failed,
+            BrowserPhase::Closed if self.message.is_some() => BrowserDisplayState::Failed,
+            BrowserPhase::Closed => BrowserDisplayState::Empty,
+        }
+    }
+
     /// Records a press of a key while the user has control. Returns `true` for the second
     /// `Escape` in a row, which gives control back.
     pub fn escape_twice(&mut self, escape: bool, held: bool, now: Instant) -> bool {
@@ -265,6 +322,48 @@ impl BrowserView {
         }
         second
     }
+}
+
+fn classify_browser_message(message: &str) -> Option<BrowserDisplayState> {
+    let lower = message.to_ascii_lowercase();
+    if [
+        "err_internet_disconnected",
+        "err_name_not_resolved",
+        "err_network_changed",
+        "err_connection_refused",
+        "err_connection_reset",
+        "err_connection_closed",
+        "err_connection_timed_out",
+        "err_address_unreachable",
+        "offline",
+        "disconnected",
+        "unreachable",
+        "no internet",
+        "timed out",
+        "network error",
+        "dns",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return Some(BrowserDisplayState::Offline);
+    }
+    if [
+        "is not allowed",
+        "not allowed",
+        "blocked",
+        "policy",
+        "denied",
+        "refused",
+        "forbidden",
+        "permission",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return Some(BrowserDisplayState::Blocked);
+    }
+    None
 }
 
 /// The bytes of a frame, if they can be a JPEG of a size that is safe to decode.
