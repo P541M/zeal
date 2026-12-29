@@ -33,8 +33,7 @@ use crate::bridge::{BridgeEvent, GuiBridge};
 use crate::connections::{HubConfirmation, HubFocus, HubOrigin};
 use crate::icons::{Icon, lucide_icon};
 use crate::models::{
-    ModelSpec, ProviderBrand, ProviderGroup, ReasoningLevel, clamp_reasoning_for_switch,
-    filter_provider_groups,
+    ModelSpec, ProviderBrand, ProviderGroup, ReasoningLevel, filter_provider_groups,
 };
 use crate::palette::{PaletteAction, build_palette_items};
 use crate::right_pane::RightPaneTab;
@@ -1009,37 +1008,15 @@ impl ZealGuiApp {
             self.open_new_project_modal(cx);
             return;
         }
-        // Prefer the user's current active session settings, falling back to CLI launch flags.
-        let backend = Some(self.state.active_backend).or(self.launch_backend);
-        let model = self
-            .state
-            .model
-            .clone()
-            .or_else(|| self.launch_model.clone());
-        let autonomy_mode = Some(self.state.autonomy_mode).or(self.launch_mode);
-        let acp_agent = self
-            .state
-            .acp_agent
-            .clone()
-            .or_else(|| self.launch_acp_agent.clone());
+        let create_cmd = self.state.new_session_command(workspace_root.clone());
 
         self.state.workspace_root = workspace_root.clone();
         self.composer_selecting = false;
         self.pending_mention_query = None;
         self.state.begin_new_session();
         self.initial_list_requested = false;
-        self.send(ClientCommand::GetWorkspaceInfo {
-            workspace_root: workspace_root.clone(),
-        });
-        if !self.send(ClientCommand::CreateSession {
-            workspace_root,
-            title: None,
-            backend,
-            model,
-            autonomy_mode,
-            acp_agent,
-            reasoning_effort: None,
-        }) {
+        self.send(ClientCommand::GetWorkspaceInfo { workspace_root });
+        if !self.send(create_cmd) {
             self.state.awaiting_session_create = false;
             self.state.mark_session_switch_failed();
         }
@@ -1320,8 +1297,14 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn select_model_spec(&mut self, spec: &ModelSpec, cx: &mut Context<Self>) {
-        let current_spec = self.state.active_model_spec();
-        match classify_model_selection(self.state.streaming, &current_spec, spec) {
+        let reselect = crate::models::is_current_selection(
+            spec,
+            self.state.active_backend,
+            self.state.model.as_deref(),
+            self.state.acp_agent.as_deref(),
+            self.state.reasoning_effort.as_deref(),
+        );
+        match classify_model_selection(self.state.streaming, reselect) {
             ModelSelectionOutcome::BlockedStreaming => {
                 self.model_picker_notice = Some(STREAMING_MODEL_SWITCH_NOTICE.to_string());
                 cx.notify();
@@ -1337,7 +1320,8 @@ impl ZealGuiApp {
 
         let prev_backend = self.state.active_backend;
         self.state.snapshot_backend();
-        let clamped = clamp_reasoning_for_switch(spec, self.state.active_reasoning_level());
+        let clamped =
+            crate::models::reasoning_for_selection(spec, self.state.active_reasoning_level());
         let wire_effort = clamped.map(|lvl| lvl.as_wire_str().to_string());
         let wire_model = if spec.id.is_empty() {
             None
@@ -5394,23 +5378,15 @@ pub(crate) fn move_picker_index(current: usize, delta: isize, len: usize) -> usi
     (cur + delta).clamp(0, max) as usize
 }
 
-pub(crate) fn classify_model_selection(
-    streaming: bool,
-    current: &ModelSpec,
-    target: &ModelSpec,
-) -> ModelSelectionOutcome {
+pub(crate) fn classify_model_selection(streaming: bool, reselect: bool) -> ModelSelectionOutcome {
     if streaming {
-        return ModelSelectionOutcome::BlockedStreaming;
+        ModelSelectionOutcome::BlockedStreaming
+    } else if reselect {
+        ModelSelectionOutcome::ReselectCurrent
+    } else {
+        ModelSelectionOutcome::Switch
     }
-    if current.backend == target.backend
-        && current.id == target.id
-        && current.acp_agent == target.acp_agent
-    {
-        return ModelSelectionOutcome::ReselectCurrent;
-    }
-    ModelSelectionOutcome::Switch
 }
-
 #[cfg(test)]
 mod model_picker_tests {
     use super::*;
@@ -5492,28 +5468,18 @@ mod model_picker_tests {
 
     #[test]
     fn classify_model_selection_handles_streaming_reselect_and_switch() {
-        let a = sample_spec(
-            "claude-sonnet-4",
-            "Claude Sonnet 4",
-            BackendKind::Native,
-            ProviderBrand::Anthropic,
-        );
-        let b = sample_spec("gpt-5", "GPT-5", BackendKind::Native, ProviderBrand::OpenAi);
-
+        for reselect in [false, true] {
+            assert_eq!(
+                classify_model_selection(true, reselect),
+                ModelSelectionOutcome::BlockedStreaming
+            );
+        }
         assert_eq!(
-            classify_model_selection(true, &a, &b),
-            ModelSelectionOutcome::BlockedStreaming
-        );
-        assert_eq!(
-            classify_model_selection(true, &a, &a),
-            ModelSelectionOutcome::BlockedStreaming
-        );
-        assert_eq!(
-            classify_model_selection(false, &a, &a),
+            classify_model_selection(false, true),
             ModelSelectionOutcome::ReselectCurrent
         );
         assert_eq!(
-            classify_model_selection(false, &a, &b),
+            classify_model_selection(false, false),
             ModelSelectionOutcome::Switch
         );
     }

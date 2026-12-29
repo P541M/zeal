@@ -2018,10 +2018,22 @@ fn render_tool_call_row(
 }
 
 fn format_turn_usage_segments(
+    models: &[String],
     elapsed_ms: Option<u64>,
     usage: &zeal_protocol::TurnUsageSummary,
 ) -> Vec<String> {
     let mut parts = Vec::new();
+    if !models.is_empty() {
+        let joined = models
+            .iter()
+            .map(|m| sanitize_single_line(m))
+            .filter(|m| !m.is_empty())
+            .collect::<Vec<_>>()
+            .join(" → ");
+        if !joined.is_empty() {
+            parts.push(joined);
+        }
+    }
     if let Some(ms) = elapsed_ms {
         parts.push(crate::state::format_duration_ms(ms));
     }
@@ -2317,7 +2329,8 @@ fn render_turn_summary(
     };
 
     let summary = &block.summary;
-    let meta_parts = format_turn_usage_segments(summary.elapsed_ms, &summary.usage);
+    let meta_parts =
+        format_turn_usage_segments(&summary.models, summary.elapsed_ms, &summary.usage);
     let meta_text = meta_parts.join(" · ");
 
     // Tier 1: Ordinary completed chat reply — quiet borderless single-line muted footer.

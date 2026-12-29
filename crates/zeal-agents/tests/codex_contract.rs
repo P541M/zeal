@@ -155,9 +155,18 @@ async fn parses_recorded_codex_streaming_turn_and_ignores_unknown_notifications(
         events.push(ev);
     }
     assert!(events.contains(&BackendEvent::ExternalSessionId("thr_123".into())));
-    assert!(events.contains(&BackendEvent::ThinkingDelta(
-        "Inspecting repo layout".into()
-    )));
+    let model_pos = events
+        .iter()
+        .position(|e| e == &BackendEvent::ModelReported("gpt-5.4".into()))
+        .expect("expected ModelReported(gpt-5.4)");
+    let thinking_pos = events
+        .iter()
+        .position(|e| e == &BackendEvent::ThinkingDelta("Inspecting repo layout".into()))
+        .expect("expected ThinkingDelta");
+    assert!(
+        model_pos < thinking_pos,
+        "ModelReported must precede the first output delta"
+    );
     assert!(events.iter().any(|e| matches!(e, BackendEvent::ToolCallStarted { call_id, tool_name, .. } if call_id == "cmd_1" && tool_name == "Bash")));
     assert!(events.iter().any(|e| matches!(e, BackendEvent::ToolCallOutput { call_id, chunk, .. } if call_id == "cmd_1" && chunk.contains("running 4 tests"))));
     assert!(events.iter().any(|e| matches!(e, BackendEvent::ToolCallCompleted { call_id, is_error: false, .. } if call_id == "cmd_1")));
@@ -1217,4 +1226,119 @@ async fn codex_parses_turn_plan_updated_notifications() {
     assert_eq!(entries[0].status, PlanEntryStatus::Completed);
     assert_eq!(entries[1].status, PlanEntryStatus::InProgress);
     assert_eq!(entries[2].status, PlanEntryStatus::Pending);
+}
+
+#[tokio::test]
+async fn codex_reports_reroutes_and_never_a_rejected_model() {
+    // Handwritten fixtures based on openai/codex JSON-RPC types (not live-recorded).
+    async fn run_script(lines: &[&str]) -> (Result<(), AgentError>, Vec<BackendEvent>) {
+        let script: Vec<String> = lines.iter().map(|s| (*s).to_string()).collect();
+        let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+        let (client_read, client_write) = tokio::io::split(client_io);
+
+        let mock = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_read);
+            let _ = read_json_line(&mut reader).await; // initialize
+            server_write
+                .write_all(format!("{}\n", script[0]).as_bytes())
+                .await
+                .unwrap();
+            let _ = read_json_line(&mut reader).await; // initialized
+            let _ = read_json_line(&mut reader).await; // thread/start
+            server_write
+                .write_all(format!("{}\n", script[1]).as_bytes())
+                .await
+                .unwrap();
+            let _ = read_json_line(&mut reader).await; // turn/start
+            for line in &script[2..] {
+                server_write
+                    .write_all(format!("{line}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            let _ = server_write.shutdown().await;
+        });
+
+        let (ev_tx, mut ev_rx) = mpsc::channel(64);
+        let on_perm: PermissionCallback = Arc::new(|_| {
+            Box::pin(async {
+                BackendPermissionReply::Deny {
+                    message: "unused".into(),
+                }
+            })
+        });
+        let res = run_jsonrpc_protocol(
+            BufReader::new(client_read),
+            client_write,
+            sample_req(None),
+            ev_tx,
+            on_perm,
+            Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await;
+        mock.await.expect("mock");
+        let mut events = Vec::new();
+        while let Some(ev) = ev_rx.recv().await {
+            events.push(ev);
+        }
+        (res, events)
+    }
+
+    // 1. Mid-stream reroute on active thread reports both models; other thread reroute is ignored.
+    let (res, events) = run_script(&[
+        r#"{"jsonrpc":"2.0","id":1,"result":{"userAgent":"codex-cli/0.40.0"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr_main"},"model":"gpt-5.4"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn_1","status":"inProgress"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"part 1"}}"#,
+        r#"{"jsonrpc":"2.0","method":"model/rerouted","params":{"threadId":"thr_other","turnId":"turn_9","fromModel":"gpt-5.4","toModel":"gpt-5.4-other","reason":"ignored"}}"#,
+        r#"{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":" part 2"}}"#,
+        r#"{"jsonrpc":"2.0","method":"model/rerouted","params":{"threadId":"thr_main","turnId":"turn_1","fromModel":"gpt-5.4","toModel":"gpt-5.4-mini","reason":"capacity"}}"#,
+        r#"{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":" part 3"}}"#,
+        r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"turn_1","status":"completed"}}}"#,
+    ])
+    .await;
+    res.expect("reroute turn ok");
+    let reported: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            BackendEvent::ModelReported(m) => Some(m.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reported, vec!["gpt-5.4", "gpt-5.4-mini"]);
+
+    // 2. Failed turn with no output must NOT report the thread's model.
+    let (res, events) = run_script(&[
+        r#"{"jsonrpc":"2.0","id":1,"result":{"userAgent":"codex-cli/0.40.0"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr_fail"},"model":"bad-model"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn_1","status":"inProgress"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"turn_1","status":"failed","error":{"message":"model is not supported when using codex"}}}}"#,
+    ])
+    .await;
+    assert!(res.is_err());
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, BackendEvent::ModelReported(_))),
+        "failed turn without output must not report a model"
+    );
+
+    // 3. Older Codex thread response without `model` reports nothing.
+    let (res, events) = run_script(&[
+        r#"{"jsonrpc":"2.0","id":1,"result":{"userAgent":"codex-cli/0.39.0"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr_old"}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn_1","status":"inProgress"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"ok"}}"#,
+        r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"turn_1","status":"completed"}}}"#,
+    ])
+    .await;
+    res.expect("old codex ok");
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, BackendEvent::ModelReported(_))),
+        "missing model field must report nothing"
+    );
 }

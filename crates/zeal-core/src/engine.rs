@@ -1013,6 +1013,8 @@ struct TurnScope {
     session_root: PathBuf,
     backend: BackendKind,
     backend_name: String,
+    /// Normalized model requested for this turn (`None` for CLI provider default).
+    requested_model: Option<String>,
     autonomy_mode: AutonomyMode,
     /// Parsed once at turn start, so edits to `.zeal/` never affect a running turn.
     policy: ProjectPolicy,
@@ -2344,7 +2346,7 @@ impl CoreEngine {
                         &workspace_root,
                         title.as_deref(),
                         resolved_backend,
-                        model.as_deref(),
+                        zeal_protocol::explicit_model(model.as_deref()),
                         acp_agent.as_deref(),
                         reasoning_effort.as_deref(),
                         resolved_mode,
@@ -2667,7 +2669,7 @@ impl CoreEngine {
                     let updated = store.update_session_backend_full(
                         &sid,
                         backend,
-                        model.as_deref(),
+                        zeal_protocol::explicit_model(model.as_deref()),
                         acp_agent.as_deref(),
                         reasoning_effort.as_deref(),
                     )?;
@@ -4382,7 +4384,7 @@ impl CoreEngine {
                     summary_md,
                     created_at: now_unix_secs(),
                 },
-                model.as_deref(),
+                zeal_protocol::explicit_model(model.as_deref()),
                 acp_agent.as_deref(),
                 reasoning_effort.as_deref(),
             )
@@ -5114,6 +5116,7 @@ async fn run_single_turn(
                             pre_shell_checkpoint_ids: Vec::new(),
                             checkpoint_failed: None,
                             pull_requests: Vec::new(),
+                            models: Vec::new(),
                         }),
                     },
                 )
@@ -5179,6 +5182,7 @@ async fn run_single_turn(
                             pre_shell_checkpoint_ids: Vec::new(),
                             checkpoint_failed: None,
                             pull_requests: Vec::new(),
+                            models: Vec::new(),
                         }),
                     },
                 )
@@ -5265,12 +5269,24 @@ async fn run_single_turn(
         _ => None,
     };
 
+    let requested_model = zeal_protocol::explicit_model(session_model.as_deref())
+        .map(ToString::to_string)
+        .or_else(|| {
+            (backend_kind == BackendKind::Native)
+                .then(|| {
+                    zeal_protocol::explicit_model(Some(&shared.config.llm.default_model))
+                        .map(ToString::to_string)
+                })
+                .flatten()
+        });
+
     let scope = Arc::new(TurnScope {
         session_id: sid_task.to_string(),
         workspace_root: workspace_root.clone(),
         session_root: session_workspace_root.clone(),
         backend: backend_kind,
         backend_name: backend_kind.as_str().to_string(),
+        requested_model,
         autonomy_mode: cap_autonomy_for_caller(latest.autonomy_mode, queued.allow_privileged),
         protected_globs,
         policy: trust.policy.clone(),
@@ -5620,9 +5636,20 @@ async fn run_single_turn(
         }
     }
 
+    let reported_ledger_model = if backend_kind == BackendKind::Native {
+        None
+    } else {
+        scope
+            .recorder
+            .lock()
+            .ok()
+            .and_then(|rec| rec.last_reported_model())
+    };
     let (ledger_provider, ledger_model) = resolve_ledger_model(
         backend_kind,
-        session_model.as_deref(),
+        reported_ledger_model
+            .as_deref()
+            .or(session_model.as_deref()),
         &shared.config.llm.default_model,
     );
     let turn_usage = scope.usage.lock().map(|u| u.clone()).unwrap_or_default();
@@ -6405,6 +6432,30 @@ async fn run_backend(
                         forward
                             .run_post_edit_hooks(&forward_scope, &tool_name, &input)
                             .await;
+                    }
+                }
+                BackendEvent::ModelReported(raw) => {
+                    if let Some(model) = background::sanitize_reported_model(&raw) {
+                        let changed = forward_scope
+                            .recorder
+                            .lock()
+                            .map(|mut rec| rec.record_model(&model))
+                            .unwrap_or(false);
+                        if changed {
+                            forward
+                                .emit(
+                                    &forward_sid,
+                                    ServerEvent::ModelReported {
+                                        report: zeal_protocol::ModelReport {
+                                            turn_seq: forward_scope.turn_seq,
+                                            backend: forward_backend,
+                                            requested: forward_scope.requested_model.clone(),
+                                            model,
+                                        },
+                                    },
+                                )
+                                .await;
+                        }
                     }
                 }
                 BackendEvent::UsageUpdated {

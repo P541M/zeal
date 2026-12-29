@@ -71,6 +71,7 @@ impl LlmProvider for AnthropicProvider {
             let mut output_tokens: Option<u64> = None;
             let mut active_tools: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
             let mut saw_message_stop = false;
+            let mut model_reported = false;
 
             while let Some(ev) = next_sse_event(&mut sse_stream, &cancel).await? {
                 if ev.data.trim().is_empty() || ev.event == "ping" {
@@ -88,6 +89,22 @@ impl LlmProvider for AnthropicProvider {
 
                 match event_type {
                     "message_start" => {
+                        if !model_reported
+                            && let Some(model) = val
+                                .pointer("/message/model")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        {
+                            if tx
+                                .send(LlmStreamEvent::ModelReported(model.to_string()))
+                                .await
+                                .is_err()
+                            {
+                                return Err(LlmError::Cancelled);
+                            }
+                            model_reported = true;
+                        }
                         if let Some(usage) = val.pointer("/message/usage") {
                             raw_input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
                             cached_tokens =

@@ -485,9 +485,11 @@ pub(crate) fn render_composer(
                         .child({
                             let inline_reasoning =
                                 active_reasoning.filter(|&lvl| lvl != ReasoningLevel::Off);
-                            let model_tooltip = format_model_selector_tooltip(
-                                &active_spec.display_name,
-                                active_reasoning,
+                            let trigger = state.model_trigger();
+                            let model_tooltip = format!(
+                                "{}\n{}",
+                                format_model_selector_tooltip(&trigger.name, active_reasoning),
+                                sanitize_single_line(&trigger.tooltip),
                             );
                             div()
                                 .id("model-selector-btn")
@@ -521,13 +523,36 @@ pub(crate) fn render_composer(
                                     13.0,
                                     tokens.text_secondary,
                                 ))
-                                .child(
+                                .child({
+                                    let trigger = state.model_trigger();
                                     div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
                                         .min_w_0()
-                                        .truncate()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(sanitize_single_line(&active_spec.display_name)),
-                                )
+                                        .max_w(px(220.0))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .max_w(px(160.0))
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(sanitize_single_line(&trigger.name)),
+                                        )
+                                        .when_some(trigger.note, |row, note| {
+                                            row.child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(font_size::TRIGGER))
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_muted,
+                                                    ))
+                                                    .child(sanitize_single_line(&note)),
+                                            )
+                                        })
+                                })
                                 .when_some(inline_reasoning, |btn, lvl| {
                                     btn.child(
                                         div()
@@ -955,12 +980,14 @@ pub(crate) fn render_model_popover_anchored(
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(ThemeTokens::color(tokens.text_muted))
-                                        .child(ctx_label),
-                                )
+                                .when(!ctx_label.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
+                                            .child(ctx_label),
+                                    )
+                                })
                                 .when(selected, |right| {
                                     right.child(lucide_icon(Icon::Check, 12.0, tokens.text_primary))
                                 }),
@@ -1149,14 +1176,22 @@ fn render_thermal_matrix_slider(
     }
 
     let thumb_frac = app.reasoning_thumb_fraction.clamp(0.0, 1.0);
-    let active_lvl = display_level.unwrap_or(stops[0]);
-    let live_color = thermal_color_at_fraction(stops, thumb_frac, theme_mode, tokens);
-    let label_color = if active_lvl == ReasoningLevel::Off {
-        tokens.text_primary
+    let live_color = if display_level.is_some() {
+        thermal_color_at_fraction(stops, thumb_frac, theme_mode, tokens)
     } else {
-        thermal_text_color(active_lvl, theme_mode, tokens)
+        tokens.text_muted
     };
-    let intensity = active_lvl.thermal_intensity();
+    let (header_label, label_color, intensity) = match display_level {
+        Some(active_lvl) => {
+            let color = if active_lvl == ReasoningLevel::Off {
+                tokens.text_primary
+            } else {
+                thermal_text_color(active_lvl, theme_mode, tokens)
+            };
+            (active_lvl.label(), color, active_lvl.thermal_intensity())
+        }
+        None => ("Default", tokens.text_secondary, 0.0),
+    };
     let wave_phase = app.reasoning_wave_phase;
     let hover_stop = if app.reasoning_dragging {
         None
@@ -1183,7 +1218,7 @@ fn render_thermal_matrix_slider(
     // Compact clickable stop labels tucked under the groove
     let mut stop_labels = div().w_full().flex().items_center().justify_between();
     for (idx, &stop) in stops.iter().enumerate() {
-        let is_active = stop == active_lvl;
+        let is_active = display_level == Some(stop);
         let is_hovered = hover_stop == Some(idx);
         let stop_col = if is_active {
             label_color
@@ -1243,7 +1278,7 @@ fn render_thermal_matrix_slider(
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ThemeTokens::color(label_color))
-                        .child(active_lvl.label()),
+                        .child(header_label),
                 ),
         )
         // Compact 20px Recessed OLED Compute-Core Dot-Matrix Groove
