@@ -11,6 +11,7 @@ mod onboarding;
 mod palette_modal;
 mod permission_modal;
 mod profile;
+mod pull_review;
 mod right_pane;
 mod settings;
 mod titlebar;
@@ -2461,6 +2462,370 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    pub(crate) fn open_pull_review(&mut self, key: zeal_protocol::PullKey, cx: &mut Context<Self>) {
+        let cmds = self.state.open_pull_review(key);
+        self.send_commands(cmds);
+        cx.notify();
+    }
+
+    pub(crate) fn open_prepare_pr(&mut self, cx: &mut Context<Self>) {
+        let cmds = self.state.open_prepare_pr();
+        self.send_commands(cmds);
+        cx.notify();
+    }
+
+    pub(crate) fn open_edit_pull_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.open_edit_pull_draft() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn rebuild_pull_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some(Some(cmd)) = self.state.cancel_pull_mutation() {
+            self.send(cmd);
+        }
+        if let Some(cmd) = self.state.rebuild_pull_draft() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_draft_remote(
+        &mut self,
+        owner: String,
+        repo: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Some(cmd)) = self.state.cancel_pull_mutation() {
+            self.send(cmd);
+        }
+        if let Some(cmd) = self.state.select_draft_remote(owner, repo) {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn focus_draft_field(
+        &mut self,
+        field: crate::state::PullDraftField,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.focus_draft_field(field);
+        cx.notify();
+    }
+
+    pub(crate) fn keep_editing_draft(&mut self, cx: &mut Context<Self>) {
+        if self.state.keep_editing_draft() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_discard_draft(&mut self, cx: &mut Context<Self>) {
+        let cmds = self.state.confirm_discard_draft();
+        self.send_commands(cmds);
+        cx.notify();
+    }
+
+    pub(crate) fn close_pull_review(&mut self, cx: &mut Context<Self>) {
+        if let Some(Some(cmd)) = self.state.cancel_pull_mutation() {
+            self.send(cmd);
+        }
+        if let Some(key) = self
+            .state
+            .active_review()
+            .filter(|r| r.draft_mode && !r.draft_dirty)
+            .and_then(|r| r.return_to_review.clone())
+        {
+            self.open_pull_review(key, cx);
+            return;
+        }
+        if self.state.close_pull_review() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn prepare_draft_mutation(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.prepare_draft_mutation() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn prepare_merge_mutation(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.prepare_merge_mutation() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_pull_merge_method(
+        &mut self,
+        method: zeal_protocol::PullMergeMethod,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Some(cmd)) = self.state.cancel_pull_mutation() {
+            self.send(cmd);
+        }
+        self.state.set_pull_merge_method(method);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_pull_mutation(&mut self, cx: &mut Context<Self>) {
+        if let Some(opt_cmd) = self.state.cancel_pull_mutation() {
+            if let Some(cmd) = opt_cmd {
+                self.send(cmd);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_pull_mutation(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.confirm_pull_mutation() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reconcile_pull_mutation(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.reconcile_pull_mutation() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn link_mutation_pull(
+        &mut self,
+        key: zeal_protocol::PullKey,
+        source: zeal_protocol::PullSource,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cmd) = self.state.link_mutation_pull(key, source) {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    fn escape_pull_review(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.state.active_review().is_none() {
+            return false;
+        }
+        if let Some(opt_cmd) = self.state.cancel_pull_mutation() {
+            if let Some(cmd) = opt_cmd {
+                self.send(cmd);
+            }
+            cx.notify();
+            return true;
+        }
+        if let Some(key_back) = self
+            .state
+            .active_review()
+            .filter(|r| {
+                r.draft_mode
+                    && !r.draft_dirty
+                    && !r.draft.discard_confirm
+                    && !r.feedback.open
+                    && !r.mutation.has_active_preview()
+            })
+            .and_then(|r| r.return_to_review.clone())
+        {
+            self.open_pull_review(key_back, cx);
+            return true;
+        }
+        if self.state.handle_pull_review_escape() {
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn handle_pull_review_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+        let shift = ks.modifiers.shift;
+        let primary_mod = ks.modifiers.control || ks.modifiers.platform;
+
+        if key == "escape" {
+            let _ = self.escape_pull_review(cx);
+            return;
+        }
+
+        // Keyboard support for the dedicated mutation confirmation dialog (Cancel focused by default).
+        if let Some(review) = self.state.active_review()
+            && review.mutation.preview.is_some()
+        {
+            match key {
+                "tab" | "left" | "right" => {
+                    self.state.toggle_pull_mutation_focus();
+                    cx.notify();
+                }
+                "enter" | "space" => {
+                    if review.mutation.cancel_focused {
+                        self.cancel_pull_mutation(cx);
+                    } else {
+                        self.confirm_pull_mutation(cx);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let in_draft = self.state.active_review().is_some_and(|r| r.draft_mode);
+        if !in_draft {
+            return;
+        }
+
+        if key == "tab" {
+            self.state.cycle_draft_field(shift);
+            cx.notify();
+            return;
+        }
+
+        if !self.state.is_draft_field_focused() {
+            return;
+        }
+
+        let focused = self
+            .state
+            .active_review()
+            .map(|r| r.draft.focused_field)
+            .unwrap_or_default();
+        let is_body = focused == crate::state::PullDraftField::Body;
+
+        if primary_mod && !ks.modifiers.alt {
+            if key.eq_ignore_ascii_case("v")
+                && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+            {
+                let insert = if is_body {
+                    text
+                } else {
+                    sanitize_single_line(&text)
+                };
+                if self
+                    .state
+                    .edit_draft_at_cursor(|cursor, input| cursor.insert(input, &insert))
+                {
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        let step = match key {
+            "left" => Some(CursorStep::Left),
+            "right" => Some(CursorStep::Right),
+            "up" if is_body => Some(CursorStep::Up),
+            "down" if is_body => Some(CursorStep::Down),
+            "home" => Some(CursorStep::LineStart),
+            "end" => Some(CursorStep::LineEnd),
+            _ => None,
+        };
+        let edited = self
+            .state
+            .edit_draft_at_cursor(|cursor, input| match (key, step) {
+                (_, Some(step)) => cursor.step(input, step),
+                ("backspace", _) => cursor.backspace(input),
+                ("delete", _) => cursor.delete(input),
+                ("enter", _) if is_body => cursor.insert(input, "\n"),
+                ("enter", _) => {}
+                ("space", _) => cursor.insert(input, " "),
+                _ => {
+                    if let Some(ch) = ks.key_char.as_deref()
+                        && !ch.is_empty()
+                        && !ch.chars().all(char::is_control)
+                    {
+                        cursor.insert(input, ch);
+                    }
+                }
+            });
+        if edited {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_review_section(
+        &mut self,
+        section: zeal_protocol::ReviewSection,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cmd) = self.state.set_review_section(section) {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_pull_review(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.refresh_pull_review() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn review_retry(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.review_retry() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn load_more_review_page(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.load_more_review_page() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn request_job_log_excerpt(
+        &mut self,
+        run_id: u64,
+        run_attempt: u32,
+        job_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cmd) = self
+            .state
+            .request_job_log_excerpt(run_id, run_attempt, job_id)
+        {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_feedback_source(
+        &mut self,
+        source: zeal_protocol::FeedbackSourceId,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.toggle_feedback_source(source);
+        cx.notify();
+    }
+
+    pub(crate) fn clear_feedback_selection(&mut self, cx: &mut Context<Self>) {
+        self.state.clear_feedback_selection();
+        cx.notify();
+    }
+
+    pub(crate) fn request_feedback_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.request_feedback_preview() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_feedback_preview(&mut self, cx: &mut Context<Self>) {
+        if self.state.cancel_feedback_preview() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn send_feedback_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.send_feedback_preview() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn dispatch_activity_action(
         &mut self,
         action: ActivityAction,
@@ -2472,6 +2837,14 @@ impl ZealGuiApp {
             }
             _ => None,
         };
+        if let ActivityAction::ReviewPull(key) = action {
+            if !self.state.activity.pinned {
+                self.state.activity.open = false;
+                self.state.activity.collapsed = false;
+            }
+            self.open_pull_review(key, cx);
+            return;
+        }
         let is_refresh = matches!(action, ActivityAction::Refresh);
         let prev_session = self.state.active_session_id.clone();
         if let Some(cmd) = self.state.apply_activity_action(action) {
@@ -2831,6 +3204,7 @@ impl ZealGuiApp {
             | KeyTarget::BrowserPage
             | KeyTarget::ActivityTrigger
             | KeyTarget::ActivityPanel
+            | KeyTarget::PullReview
             | KeyTarget::Conversation => return,
         }
         cx.notify();
@@ -3241,6 +3615,9 @@ impl ZealGuiApp {
             cx.notify();
             return;
         }
+        if key == "escape" && self.escape_pull_review(cx) {
+            return;
+        }
         if target == KeyTarget::ActivityTrigger {
             if matches!(key, "enter" | "space") && !event.is_held {
                 self.toggle_activity(cx);
@@ -3251,6 +3628,10 @@ impl ZealGuiApp {
             return;
         }
         if target == KeyTarget::ActivityPanel {
+            return;
+        }
+        if target == KeyTarget::PullReview {
+            self.handle_pull_review_key(event, cx);
             return;
         }
 

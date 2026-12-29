@@ -30,8 +30,9 @@ use gpui::{
     point, prelude::*, px, relative, rgba,
 };
 use zeal_protocol::{
-    ApiKeySource, BackendKind, ClientCommand, ExtensionScope, LlmProviderKind, McpServerState,
-    MemoryProvenance, MemoryScope, ProviderHealthStatus, SkillState,
+    ApiKeySource, BackendKind, ClientCommand, ExtensionScope, GitHubCredentialRole,
+    GitHubTokenInput, LlmProviderKind, McpServerState, MemoryProvenance, MemoryScope,
+    ProviderHealthStatus, SkillState,
 };
 
 const ACCENT_PRESETS: [(&str, &str, u32); 6] = [
@@ -3275,6 +3276,530 @@ fn render_plugins_section(
         )
         .child(group_label("Linked connections", tokens))
         .child(card)
+        .child(render_github_accounts_section(app, tokens, cx))
+}
+
+fn render_github_accounts_section(
+    app: &ZealGuiApp,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let settings = &app.state.settings;
+    let accounts = &settings.github_accounts;
+    let read_len = settings.github_read_token_draft.as_str().chars().count();
+    let write_len = settings.github_write_token_draft.as_str().chars().count();
+    let repo_draft = settings.github_repo_draft.trim().to_string();
+    let account_id = if settings.github_account_id_draft.trim().is_empty() {
+        "primary".to_string()
+    } else {
+        settings.github_account_id_draft.trim().to_string()
+    };
+    let origin_slug = app
+        .state
+        .pull_origin
+        .as_ref()
+        .map(|(owner, repo)| format!("{owner}/{repo}"));
+
+    let mut list_card = grouped_card(tokens);
+    if accounts.is_empty() {
+        list_card = list_card.child(
+            div()
+                .px_4()
+                .py_3()
+                .text_xs()
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(
+                    "No GitHub review accounts configured. Existing PR cards need no new credentials, and chatting is never blocked by GitHub setup.",
+                ),
+        );
+    } else {
+        for (idx, account) in accounts.iter().enumerate() {
+            if idx > 0 {
+                list_card = list_card.child(row_divider(tokens));
+            }
+            let read_status = if account.read_configured {
+                format!(
+                    "Read: verified as {}",
+                    account.read_login.as_deref().unwrap_or("unknown")
+                )
+            } else if account.disconnected {
+                "Read: signed out".to_string()
+            } else {
+                "Read: not configured".to_string()
+            };
+            let write_status = if account.write_configured && account.identity_matched {
+                format!(
+                    "Write: enabled as {}",
+                    account.write_login.as_deref().unwrap_or("unknown")
+                )
+            } else if account.write_configured {
+                "Write: paused (identity mismatch)".to_string()
+            } else {
+                "Write: disabled".to_string()
+            };
+            let repos_text = if account.write_repos.is_empty() {
+                "No write repositories granted".to_string()
+            } else {
+                format!("Allowed write repos: {}", account.write_repos.join(", "))
+            };
+            let aid_disable = account.account_id.clone();
+            let aid_forget = account.account_id.clone();
+            let aid_grant = account.account_id.clone();
+            let aid_revoke = account.account_id.clone();
+            let existing_repos = account.write_repos.clone();
+            let can_add_repo = !repo_draft.is_empty();
+            let repo_to_add = repo_draft.clone();
+            let origin_for_btn = origin_slug.clone();
+            let repos_for_origin = account.write_repos.clone();
+            let aid_origin = account.account_id.clone();
+
+            list_card = list_card.child(
+                div()
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_size(px(font_size::BASE))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(ThemeTokens::color(tokens.text_primary))
+                                            .child(sanitize_single_line(&account.label)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child(format!("{read_status} · {write_status}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child(sanitize_single_line(&repos_text)),
+                                    )
+                                    .when_some(account.last_error.as_deref(), |col, err| {
+                                        col.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(ThemeTokens::color(tokens.danger))
+                                                .child(sanitize_single_line(err)),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when(account.write_configured, |row| {
+                                        row.child(
+                                            option_pill(
+                                                ("gh-disable-write", idx),
+                                                "Disable Write",
+                                                false,
+                                                tokens,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |app, _ev, _w, cx| {
+                                                    app.state.settings.github_saving = true;
+                                                    app.send(ClientCommand::ForgetGitHubAccount {
+                                                        account_id: aid_disable.clone(),
+                                                        role: Some(GitHubCredentialRole::Write),
+                                                    });
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .child(
+                                        option_pill(
+                                            ("gh-forget-account", idx),
+                                            "Forget Account",
+                                            false,
+                                            tokens,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |app, _ev, _w, cx| {
+                                                app.state.settings.github_saving = true;
+                                                app.send(ClientCommand::ForgetGitHubAccount {
+                                                    account_id: aid_forget.clone(),
+                                                    role: None,
+                                                });
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .when_some(origin_for_btn, |row, slug| {
+                                let lower = slug.to_ascii_lowercase();
+                                let already = repos_for_origin.iter().any(|r| r == &lower);
+                                if already {
+                                    row
+                                } else {
+                                    let mut next = repos_for_origin.clone();
+                                    next.push(lower);
+                                    row.child(
+                                        option_pill(
+                                            ("gh-grant-origin", idx),
+                                            &format!("Allow {slug}"),
+                                            false,
+                                            tokens,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |app, _ev, _w, cx| {
+                                                app.state.settings.github_saving = true;
+                                                app.send(ClientCommand::SetGitHubWriteRepos {
+                                                    account_id: aid_origin.clone(),
+                                                    repos: next.clone(),
+                                                });
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                }
+                            })
+                            .when(can_add_repo, |row| {
+                                let mut next = existing_repos.clone();
+                                next.push(repo_to_add);
+                                row.child(
+                                    option_pill(
+                                        ("gh-grant-draft", idx),
+                                        "Allow Pasted Repo",
+                                        true,
+                                        tokens,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |app, _ev, _w, cx| {
+                                            app.state.settings.github_saving = true;
+                                            app.state.settings.github_repo_draft.clear();
+                                            app.send(ClientCommand::SetGitHubWriteRepos {
+                                                account_id: aid_grant.clone(),
+                                                repos: next.clone(),
+                                            });
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(!account.write_repos.is_empty(), |row| {
+                                row.child(
+                                    option_pill(
+                                        ("gh-revoke-repos", idx),
+                                        "Revoke All Repos",
+                                        false,
+                                        tokens,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |app, _ev, _w, cx| {
+                                            app.state.settings.github_saving = true;
+                                            app.send(ClientCommand::SetGitHubWriteRepos {
+                                                account_id: aid_revoke.clone(),
+                                                repos: Vec::new(),
+                                            });
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            }),
+                    ),
+            );
+        }
+    }
+
+    let aid_read = account_id.clone();
+    let aid_write = account_id.clone();
+    let setup_card = grouped_card(tokens)
+        .child(
+            div()
+                .px(px(14.0))
+                .py(px(12.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_size(px(font_size::BASE))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child("Read-only token (checks, logs, discussion)"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(if read_len == 0 {
+                                    "Grant: Pull requests (read), Checks (read), Actions (read). Stored outside MCP/LLM keys.".to_string()
+                                } else {
+                                    format!("Masked draft ready ({read_len} chars)")
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            option_pill(("gh-paste-read", 0), "Paste Token", false, tokens).on_click(
+                                cx.listener(|app, _ev, _w, cx| {
+                                    if let Some(text) =
+                                        cx.read_from_clipboard().and_then(|item| item.text())
+                                    {
+                                        *app.state.settings.github_read_token_draft.as_mut_string() =
+                                            text.trim().to_string();
+                                        cx.notify();
+                                    }
+                                }),
+                            ),
+                        )
+                        .when(read_len > 0, |row| {
+                            row.child(
+                                option_pill(("gh-clear-read", 0), "Clear", false, tokens).on_click(
+                                    cx.listener(|app, _ev, _w, cx| {
+                                        app.state
+                                            .settings
+                                            .github_read_token_draft
+                                            .as_mut_string()
+                                            .clear();
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                option_pill(("gh-save-read", 0), "Verify Read", true, tokens).on_click(
+                                    cx.listener(move |app, _ev, _w, cx| {
+                                        let raw = std::mem::take(
+                                            app.state
+                                                .settings
+                                                .github_read_token_draft
+                                                .as_mut_string(),
+                                        );
+                                        app.state.settings.github_saving = true;
+                                        app.send(ClientCommand::ConfigureGitHubAccount {
+                                            account_id: aid_read.clone(),
+                                            label: Some(aid_read.clone()),
+                                            role: GitHubCredentialRole::Read,
+                                            token: GitHubTokenInput::new(raw),
+                                        });
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                        }),
+                ),
+        )
+        .child(row_divider(tokens))
+        .child(
+            div()
+                .px(px(14.0))
+                .py(px(12.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_size(px(font_size::BASE))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child("Write token (optional, separate credential)"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(if write_len == 0 {
+                                    "Grant: Pull requests (write) for selected repos only. Must match read identity and use a distinct token.".to_string()
+                                } else {
+                                    format!("Masked draft ready ({write_len} chars)")
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            option_pill(("gh-paste-write", 0), "Paste Token", false, tokens).on_click(
+                                cx.listener(|app, _ev, _w, cx| {
+                                    if let Some(text) =
+                                        cx.read_from_clipboard().and_then(|item| item.text())
+                                    {
+                                        *app.state
+                                            .settings
+                                            .github_write_token_draft
+                                            .as_mut_string() = text.trim().to_string();
+                                        cx.notify();
+                                    }
+                                }),
+                            ),
+                        )
+                        .when(write_len > 0, |row| {
+                            row.child(
+                                option_pill(("gh-clear-write", 0), "Clear", false, tokens).on_click(
+                                    cx.listener(|app, _ev, _w, cx| {
+                                        app.state
+                                            .settings
+                                            .github_write_token_draft
+                                            .as_mut_string()
+                                            .clear();
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                option_pill(("gh-save-write", 0), "Verify Write", true, tokens)
+                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                        let raw = std::mem::take(
+                                            app.state
+                                                .settings
+                                                .github_write_token_draft
+                                                .as_mut_string(),
+                                        );
+                                        app.state.settings.github_saving = true;
+                                        app.send(ClientCommand::ConfigureGitHubAccount {
+                                            account_id: aid_write.clone(),
+                                            label: Some(aid_write.clone()),
+                                            role: GitHubCredentialRole::Write,
+                                            token: GitHubTokenInput::new(raw),
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                ),
+        )
+        .child(row_divider(tokens))
+        .child(
+            div()
+                .px(px(14.0))
+                .py(px(12.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_size(px(font_size::BASE))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child("Repository write allowlist (owner/repo)"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(if repo_draft.is_empty() {
+                                    "Paste owner/repo to grant create, update, or merge on that repository.".to_string()
+                                } else {
+                                    format!("Ready to allow: {}", sanitize_single_line(&repo_draft))
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            option_pill(("gh-paste-repo", 0), "Paste Repo", false, tokens).on_click(
+                                cx.listener(|app, _ev, _w, cx| {
+                                    if let Some(text) =
+                                        cx.read_from_clipboard().and_then(|item| item.text())
+                                    {
+                                        app.state.settings.github_repo_draft =
+                                            text.trim().to_string();
+                                        cx.notify();
+                                    }
+                                }),
+                            ),
+                        )
+                        .when(!repo_draft.is_empty(), |row| {
+                            row.child(
+                                option_pill(("gh-clear-repo", 0), "Clear", false, tokens).on_click(
+                                    cx.listener(|app, _ev, _w, cx| {
+                                        app.state.settings.github_repo_draft.clear();
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                        }),
+                ),
+        );
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .pt_3()
+        .child(group_label("GitHub Review & PR Accounts", tokens))
+        .when_some(settings.github_error.as_deref(), |col, err| {
+            col.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(radius::ROW))
+                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.danger))
+                    .child(sanitize_single_line(err)),
+            )
+        })
+        .child(list_card)
+        .child(setup_card)
+        .child(
+            div()
+                .text_xs()
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(
+                    "Stored only in your OS keychain (separate from MCP and LLM provider keys). Project .zeal/config.toml cannot supply hosts, tokens, or write grants. First chat and #95 PR cards work without configuring these credentials.",
+                ),
+        )
 }
 
 fn render_mcp_section(

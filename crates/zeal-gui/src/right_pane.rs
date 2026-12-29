@@ -57,6 +57,16 @@ pub struct RightPaneTabEntry {
     pub instance: u32,
 }
 
+/// Snapshot of the Right Pane's visible tab/launcher/split selection for clean return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RightPaneViewSnapshot {
+    pub active_tab_id: Option<u64>,
+    pub active_tab: RightPaneTab,
+    pub launcher_open: bool,
+    pub split_pair: Option<(u64, u64)>,
+    pub single_view_preference: bool,
+}
+
 /// One question/answer exchange inside the Side Chat tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SideChatEntry {
@@ -2266,6 +2276,39 @@ impl RightPaneState {
             n += 1;
         }
         n
+    }
+
+    /// Captures the current tab, launcher, and split state so temporary overlays
+    /// (such as GitHub PR Review) can restore it without altering tab state or diffs.
+    #[must_use]
+    pub fn capture_view_snapshot(&self) -> RightPaneViewSnapshot {
+        RightPaneViewSnapshot {
+            active_tab_id: self.active_tab_id,
+            active_tab: self.active_tab,
+            launcher_open: self.launcher_open,
+            split_pair: self.split_pair,
+            single_view_preference: self.single_view_preference,
+        }
+    }
+
+    /// Restores a previously captured [`RightPaneViewSnapshot`], keeping only tab
+    /// IDs that still exist in `tab_entries`.
+    pub fn restore_view_snapshot(&mut self, snapshot: RightPaneViewSnapshot) {
+        self.launcher_open = snapshot.launcher_open;
+        self.single_view_preference = snapshot.single_view_preference;
+        let has_id = |id: u64| self.tab_entries.iter().any(|e| e.id == id);
+        if let Some(id) = snapshot.active_tab_id.filter(|id| has_id(*id)) {
+            self.active_tab_id = Some(id);
+            if let Some(entry) = self.tab_entries.iter().find(|e| e.id == id) {
+                self.active_tab = entry.kind;
+            }
+        } else if snapshot.active_tab_id.is_none() {
+            self.active_tab_id = None;
+            self.active_tab = snapshot.active_tab;
+        }
+        self.split_pair = snapshot
+            .split_pair
+            .filter(|(l, r)| l != r && has_id(*l) && has_id(*r));
     }
 
     /// Opens `tab` in the right pane's tab strip (focusing an existing instance

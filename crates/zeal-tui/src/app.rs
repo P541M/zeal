@@ -2598,6 +2598,15 @@ impl TuiApp {
             | ServerEvent::SessionChanges { .. }
             | ServerEvent::SessionPulls { .. }
             | ServerEvent::SessionPullsUpdated { .. }
+            | ServerEvent::GitHubAccounts { .. }
+            | ServerEvent::PullReviewDetails { .. }
+            | ServerEvent::PullJobLogExcerpt { .. }
+            | ServerEvent::ReviewFeedbackPreview { .. }
+            | ServerEvent::ReviewFeedbackSent { .. }
+            | ServerEvent::PullDraftBuilt { .. }
+            | ServerEvent::PullMutationPrepared { .. }
+            | ServerEvent::PullMutationCancelled { .. }
+            | ServerEvent::PullMutationResult { .. }
             | ServerEvent::DaemonStopping { .. } => {}
         }
     }

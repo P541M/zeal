@@ -1889,6 +1889,397 @@ fn permission_reviewability_gating_modal_scroll_resize_and_composer_isolation() 
 }
 
 #[test]
+fn review_navigation() {
+    use zeal_gui::actions::{InputFocus, KeyTarget};
+    use zeal_gui::right_pane::{FILES_SPLIT_MIN_WIDTH_PX, RightPaneTab, files_shows_tree_and_code};
+    use zeal_gui::state::PullDraftField;
+    use zeal_protocol::{
+        BackendKind, FeedbackPreview, FeedbackSourceId, GitHubAccountSummary, PendingPullPreview,
+        PullDraftEvidence, PullIntent, PullKey, PullMergeMethod, ReviewSection, ReviewTarget,
+    };
+
+    let pull = PullKey {
+        owner: "acme".to_string(),
+        repo: "widget".to_string(),
+        number: 42,
+    };
+
+    // 1. Onboarding into first chat works WITHOUT any GitHub account configured (#22 compatibility).
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.select_session("s1".to_string());
+    assert!(state.settings.github_accounts.is_empty());
+    state.setup.open = false;
+    state.composer_text = "keep this draft untouched".to_string();
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::GitHubAccounts {
+            accounts: Vec::new(),
+            error: None,
+        },
+    ));
+    assert!(state.settings.github_accounts.is_empty());
+    assert_eq!(state.key_target(), KeyTarget::Composer);
+
+    // Configure a read+write GitHub account for full review navigation.
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::GitHubAccounts {
+            accounts: vec![GitHubAccountSummary {
+                account_id: "acct-1".to_string(),
+                label: "Work".to_string(),
+                read_configured: true,
+                read_login: Some("octocat".to_string()),
+                read_verified_at_unix: Some(1_700_000_000),
+                write_configured: true,
+                write_login: Some("octocat".to_string()),
+                write_verified_at_unix: Some(1_700_000_000),
+                write_repos: vec!["acme/widget".to_string()],
+                identity_matched: true,
+                disconnected: false,
+                last_error: None,
+            }],
+            error: None,
+        },
+    ));
+
+    // 2. Establish a prior #24 right-pane state: open Files + Diffs, capture snapshot.
+    state.right_pane_open = true;
+    state.right_pane.open_tab(RightPaneTab::Files);
+    state.right_pane.open_tab(RightPaneTab::Diffs);
+    let diffs_tab_id = state.right_pane.active_tab_id.unwrap();
+    state
+        .right_pane
+        .diffs_mut(diffs_tab_id)
+        .unwrap()
+        .worktree_id = Some("wt-prior".to_string());
+    let prior_snapshot = state.right_pane.capture_view_snapshot();
+    state.input_focus = InputFocus::Composer;
+
+    // 3. Open PR review -> edit draft -> dirty edit -> nested Escape precedence.
+    let open_cmds = state.open_pull_review(pull.clone());
+    assert!(
+        open_cmds
+            .iter()
+            .any(|c| matches!(c, ClientCommand::GetPullReviewDetails { .. }))
+    );
+    assert_eq!(state.input_focus, InputFocus::PullReview);
+    assert_eq!(state.key_target(), KeyTarget::PullReview);
+
+    // Deliver a head SHA so feedback and merge previews can be prepared.
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::PullReviewDetails {
+            request_id: 1,
+            generation: state.active_review().unwrap().request_generation,
+            target: ReviewTarget {
+                session_id: "s1".to_string(),
+                account_id: "acct-1".to_string(),
+                pull: pull.clone(),
+            },
+            resolved_head_sha: Some("deadbeef".to_string()),
+            section: ReviewSection::Checks,
+            checks: None,
+            discussion: None,
+            failure: None,
+            message: None,
+            safe_url: Some(pull.canonical_url()),
+            fetched_at_unix: 1_700_000_010,
+        },
+    ));
+
+    // Select feedback and open feedback preview.
+    let source = FeedbackSourceId::IssueComment { comment_id: 9 };
+    state.toggle_feedback_source(source);
+    let preview_cmd = state.request_feedback_preview();
+    let Some(ClientCommand::PreviewReviewFeedback {
+        request_id: fb_req_id,
+        ..
+    }) = preview_cmd
+    else {
+        panic!("expected PreviewReviewFeedback command");
+    };
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::ReviewFeedbackPreview {
+            request_id: fb_req_id,
+            preview: Some(Box::new(FeedbackPreview {
+                preview_id: "fb-1".to_string(),
+                target: ReviewTarget {
+                    session_id: "s1".to_string(),
+                    account_id: "acct-1".to_string(),
+                    pull: pull.clone(),
+                },
+                head_sha: "deadbeef".to_string(),
+                destination_session_id: "s1".to_string(),
+                destination_backend: BackendKind::Native,
+                destination_model: None,
+                quoted_text: "> fix lint".to_string(),
+                source_labels: vec!["Issue comment #9".to_string()],
+                disclosure: "Will be sent to Native".to_string(),
+                truncated: false,
+                expires_at_unix: 1_700_000_100,
+            })),
+            error: None,
+        },
+    ));
+
+    // Prepare a mutation confirmation (Cancel must be focused by default).
+    let merge_cmd = state.prepare_merge_mutation();
+    let Some(ClientCommand::PreparePullMutation {
+        request_id: mut_req_id,
+        ..
+    }) = merge_cmd
+    else {
+        panic!("expected PreparePullMutation command");
+    };
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::PullMutationPrepared {
+            request_id: mut_req_id,
+            preview: Some(Box::new(PendingPullPreview {
+                preview_id: "mut-1".to_string(),
+                session_id: "s1".to_string(),
+                account_id: "acct-1".to_string(),
+                intent: PullIntent::Merge {
+                    pull: pull.clone(),
+                    base_branch: "main".to_string(),
+                    expected_head_sha: "deadbeef".to_string(),
+                    method: PullMergeMethod::Squash,
+                },
+                account_login: "octocat".to_string(),
+                summary: "Squash merge #42".to_string(),
+                expires_at_unix: 1_700_000_100,
+            })),
+            error: None,
+        },
+    ));
+    assert!(
+        state.active_review().unwrap().mutation.cancel_focused,
+        "Cancel must be focused by default in mutation confirmation"
+    );
+
+    // Toggle focus to Confirm and back to Cancel.
+    state.toggle_pull_mutation_focus();
+    assert!(!state.active_review().unwrap().mutation.cancel_focused);
+    state.toggle_pull_mutation_focus();
+    assert!(state.active_review().unwrap().mutation.cancel_focused);
+
+    // Escape #1: dismisses mutation confirmation first without sending feedback or confirming.
+    assert!(state.handle_pull_review_escape());
+    let review = state.active_review().unwrap();
+    assert!(review.mutation.preview.is_none());
+    assert!(
+        review.feedback.open,
+        "feedback preview stays open underneath"
+    );
+
+    // Escape #2: dismisses feedback preview while retaining selection & composer draft.
+    assert!(state.handle_pull_review_escape());
+    let review = state.active_review().unwrap();
+    assert!(!review.feedback.open);
+    assert_eq!(review.selected_feedback.len(), 1);
+    assert_eq!(state.composer_text, "keep this draft untouched");
+
+    // Enter edit-draft mode, modify title (dirty), and test discard confirmation Escape precedence.
+    let draft_cmd = state.open_edit_pull_draft();
+    let Some(ClientCommand::BuildPullDraft {
+        request_id: draft_req_id,
+        ..
+    }) = draft_cmd
+    else {
+        panic!("expected BuildPullDraft command");
+    };
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::PullDraftBuilt {
+            request_id: draft_req_id,
+            session_id: "s1".to_string(),
+            draft: Some(Box::new(PullDraftEvidence {
+                session_id: "s1".to_string(),
+                target_repo: Some(("acme".to_string(), "widget".to_string())),
+                available_remotes: Vec::new(),
+                base_branch: Some("main".to_string()),
+                head_owner: Some("acme".to_string()),
+                head_repo: Some("widget".to_string()),
+                head_branch: Some("feat/x".to_string()),
+                head_sha: Some("deadbeef".to_string()),
+                head_published: true,
+                is_fork: false,
+                changed_paths: vec!["src/lib.rs".to_string()],
+                omitted_protected_count: 0,
+                verification_summary: "Unverified".to_string(),
+                tests_verified: false,
+                suggested_title: "Original title".to_string(),
+                suggested_body: "Original body".to_string(),
+                original_title: Some("Original title".to_string()),
+                original_body: Some("Original body".to_string()),
+                existing_pull: Some(pull.clone()),
+            })),
+            error: None,
+        },
+    ));
+    state.focus_draft_field(PullDraftField::Title);
+    let _ = state.edit_draft_at_cursor(|cursor, buf| cursor.insert(buf, "Edited "));
+    assert!(state.active_review().unwrap().draft_dirty);
+
+    // Escape #3: dirty draft opens inline discard confirmation instead of closing silently.
+    assert!(state.handle_pull_review_escape());
+    assert!(state.active_review().unwrap().draft.discard_confirm);
+
+    // Escape #4: dismisses discard confirmation and keeps editing.
+    assert!(state.handle_pull_review_escape());
+    let review = state.active_review().unwrap();
+    assert!(!review.draft.discard_confirm);
+    assert!(review.draft_mode);
+    assert!(review.draft_dirty);
+
+    // Trigger discard confirmation again, then confirm discard -> returns to PR review with fetch command.
+    assert!(state.handle_pull_review_escape());
+    let return_cmds = state.confirm_discard_draft();
+    assert!(
+        return_cmds
+            .iter()
+            .any(|c| matches!(c, ClientCommand::GetPullReviewDetails { .. })),
+        "discarding edit-draft must return to PR review and emit fetch command"
+    );
+    let review = state.active_review().unwrap();
+    assert!(!review.draft_mode);
+    assert!(review.return_to_review.is_none());
+
+    // Escape #5: closes PR review and restores prior #24 right-pane tab/split/diff/focus.
+    assert!(state.handle_pull_review_escape());
+    assert!(state.active_review().is_none());
+    assert!(state.right_pane_open);
+    assert_eq!(state.right_pane.capture_view_snapshot(), prior_snapshot);
+    assert_eq!(
+        state
+            .right_pane
+            .diffs(diffs_tab_id)
+            .and_then(|d| d.worktree_id.as_deref()),
+        Some("wt-prior")
+    );
+    assert_eq!(state.input_focus, InputFocus::Composer);
+    assert_eq!(state.composer_text, "keep this draft untouched");
+
+    // 4. Pending permission approval modal takes keyboard precedence over Review view.
+    let _ = state.open_pull_review(pull);
+    assert_eq!(state.key_target(), KeyTarget::PullReview);
+    state.apply_event(env(
+        "s1",
+        10,
+        ServerEvent::PermissionRequested {
+            request_id: "perm-1".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "Bash".to_string(),
+            summary: "Run tests".to_string(),
+            detail: "{\"command\":\"cargo test\"}".to_string(),
+            details: None,
+        },
+    ));
+    state.open_permission_review();
+    assert_eq!(state.key_target(), KeyTarget::PermissionReview);
+    state.close_permission_review();
+    assert_eq!(state.key_target(), KeyTarget::PullReview);
+
+    // 5. Narrow layout sanity check: compact single-pane mode engages below FILES_SPLIT_MIN_WIDTH_PX.
+    assert!(!files_shows_tree_and_code(
+        FILES_SPLIT_MIN_WIDTH_PX - 1.0,
+        true
+    ));
+    assert!(files_shows_tree_and_code(FILES_SPLIT_MIN_WIDTH_PX, true));
+
+    // 6. Contrast check for color/text roles used in views/pull_review.rs in light and dark themes.
+    for theme in [
+        (ThemeMode::Light, SurfaceStyle::Solid),
+        (ThemeMode::Dark, SurfaceStyle::Solid),
+    ] {
+        let t = ThemeTokens::for_mode(theme.0, theme.1);
+        for (fg_name, fg, bg_name, bg) in [
+            (
+                "text_primary",
+                t.text_primary,
+                "surface_canvas",
+                t.surface_canvas,
+            ),
+            (
+                "text_primary",
+                t.text_primary,
+                "surface_raised",
+                t.surface_raised,
+            ),
+            (
+                "text_primary",
+                t.text_primary,
+                "status_warning_bg",
+                t.status_warning_bg,
+            ),
+            (
+                "text_primary",
+                t.text_primary,
+                "status_danger_bg",
+                t.status_danger_bg,
+            ),
+            (
+                "text_secondary",
+                t.text_secondary,
+                "surface_canvas",
+                t.surface_canvas,
+            ),
+            (
+                "text_secondary",
+                t.text_secondary,
+                "surface_raised",
+                t.surface_raised,
+            ),
+            (
+                "accent_text",
+                t.accent_text,
+                "surface_canvas",
+                t.surface_canvas,
+            ),
+            (
+                "accent_text",
+                t.accent_text,
+                "surface_raised",
+                t.surface_raised,
+            ),
+            (
+                "status_ready_text",
+                t.status_ready_text,
+                "surface_canvas",
+                t.surface_canvas,
+            ),
+            (
+                "status_ready_text",
+                t.status_ready_text,
+                "surface_raised",
+                t.surface_raised,
+            ),
+            (
+                "status_ready_text",
+                t.status_ready_text,
+                "status_ready_bg",
+                t.status_ready_bg,
+            ),
+            ("danger", t.danger, "surface_canvas", t.surface_canvas),
+            ("danger", t.danger, "surface_raised", t.surface_raised),
+        ] {
+            let ratio = contrast_ratio(fg, bg, t.surface_canvas);
+            assert!(
+                ratio >= 4.5,
+                "pull_review {fg_name} ({fg:08X}) on {bg_name} ({bg:08X}) in {theme:?}: {ratio:.2}"
+            );
+        }
+    }
+}
+
+#[test]
 fn hub_navigation() {
     use zeal_gui::actions::{InputFocus, KeyTarget, apply_palette_action};
     use zeal_gui::connections::{HubConfirmation, HubFocus, HubOrigin};

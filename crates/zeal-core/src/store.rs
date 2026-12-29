@@ -3249,6 +3249,15 @@ fn insert_event(
             | ServerEvent::SessionChanges { .. }
             | ServerEvent::SessionPulls { .. }
             | ServerEvent::SessionPullsUpdated { .. }
+            | ServerEvent::GitHubAccounts { .. }
+            | ServerEvent::PullReviewDetails { .. }
+            | ServerEvent::PullJobLogExcerpt { .. }
+            | ServerEvent::ReviewFeedbackPreview { .. }
+            | ServerEvent::ReviewFeedbackSent { .. }
+            | ServerEvent::PullDraftBuilt { .. }
+            | ServerEvent::PullMutationPrepared { .. }
+            | ServerEvent::PullMutationCancelled { .. }
+            | ServerEvent::PullMutationResult { .. }
             | ServerEvent::ToolCallOutputPage { .. }
             | ServerEvent::DaemonStopping { .. }
     ) {
@@ -4150,6 +4159,15 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::SessionChanges { .. } => "session_changes",
         ServerEvent::SessionPulls { .. } => "session_pulls",
         ServerEvent::SessionPullsUpdated { .. } => "session_pulls_updated",
+        ServerEvent::GitHubAccounts { .. } => "github_accounts",
+        ServerEvent::PullReviewDetails { .. } => "pull_review_details",
+        ServerEvent::PullJobLogExcerpt { .. } => "pull_job_log_excerpt",
+        ServerEvent::ReviewFeedbackPreview { .. } => "review_feedback_preview",
+        ServerEvent::ReviewFeedbackSent { .. } => "review_feedback_sent",
+        ServerEvent::PullDraftBuilt { .. } => "pull_draft_built",
+        ServerEvent::PullMutationPrepared { .. } => "pull_mutation_prepared",
+        ServerEvent::PullMutationCancelled { .. } => "pull_mutation_cancelled",
+        ServerEvent::PullMutationResult { .. } => "pull_mutation_result",
         ServerEvent::WorktreeMerged { .. } => "worktree_merged",
         ServerEvent::HandoffCreated { .. } => "handoff_created",
         ServerEvent::ProviderHealthUpdated { .. } => "provider_health_updated",

@@ -1358,15 +1358,268 @@ impl ActivityStatusKind {
 }
 
 /// Display projection for a pull request linked to the active session.
-///
-/// Serves as the clean hook wired to `session_pulls` once #95 merges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityPullOverview {
+    pub key: zeal_protocol::PullKey,
     pub key_label: String,
     pub number: u64,
     pub title: String,
     pub status_label: String,
     pub url: String,
+}
+
+/// Saved Right Pane and focus snapshot restored when closing GitHub PR Review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullReviewReturnSnapshot {
+    pub right_pane_open: bool,
+    pub saved_panes_before_focus: Option<(bool, bool)>,
+    pub right_pane: crate::right_pane::RightPaneViewSnapshot,
+    pub input_focus: InputFocus,
+}
+
+/// Independent page state for the Checks section of the GitHub PR Review view.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewChecksPageState {
+    pub page: Option<zeal_protocol::ChecksPage>,
+    pub page_number: u32,
+    pub loading: bool,
+    pub loading_more: bool,
+    pub failure: Option<zeal_protocol::ReviewFailureKind>,
+    pub message: Option<String>,
+    pub safe_url: Option<String>,
+    pub fetched_at_unix: Option<i64>,
+}
+
+/// Independent page state for the Discussion section of the GitHub PR Review view.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewDiscussionPageState {
+    pub page: Option<zeal_protocol::DiscussionPage>,
+    pub page_number: u32,
+    pub loading: bool,
+    pub loading_more: bool,
+    pub failure: Option<zeal_protocol::ReviewFailureKind>,
+    pub message: Option<String>,
+    pub safe_url: Option<String>,
+    pub fetched_at_unix: Option<i64>,
+}
+
+/// Cached bounded job log state scoped by `(head_sha, job_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewJobLogState {
+    pub head_sha: String,
+    pub run_id: u64,
+    pub run_attempt: u32,
+    pub job_id: u64,
+    pub loading: bool,
+    pub excerpt: Option<zeal_protocol::JobLogExcerpt>,
+    pub failure: Option<zeal_protocol::ReviewFailureKind>,
+    pub message: Option<String>,
+    pub safe_url: Option<String>,
+}
+
+/// Inline preview/send state for selected PR review feedback (never touches composer draft).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewFeedbackPanelState {
+    pub open: bool,
+    pub loading: bool,
+    pub sending: bool,
+    pub pending_request_id: Option<u64>,
+    pub preview: Option<zeal_protocol::FeedbackPreview>,
+    pub error: Option<String>,
+    pub sent_notice: Option<String>,
+}
+
+/// Editable field currently focused inside the PR draft view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PullDraftField {
+    #[default]
+    None,
+    Title,
+    Body,
+    BaseBranch,
+    HeadBranch,
+}
+
+/// Deferred navigation action held behind an inline discard-draft confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingDraftDiscard {
+    CloseReview,
+    OpenPull(zeal_protocol::PullKey),
+    RebuildDraft,
+    SelectRemote(String, String),
+    OpenPreparePr,
+}
+
+/// Editable in-memory PR draft state (works without write credentials; never touches composer).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PullDraftState {
+    pub loading: bool,
+    pub pending_request_id: Option<u64>,
+    pub error: Option<String>,
+    pub evidence: Option<zeal_protocol::PullDraftEvidence>,
+    pub existing_pull: Option<zeal_protocol::PullKey>,
+    pub selected_remote: Option<(String, String)>,
+    pub base_branch: String,
+    pub head_owner: String,
+    pub head_repo: String,
+    pub head_branch: String,
+    pub title: String,
+    pub body: String,
+    pub initial_title: String,
+    pub initial_body: String,
+    pub original_title: Option<String>,
+    pub original_body: Option<String>,
+    pub focused_field: PullDraftField,
+    pub cursor: crate::text_cursor::TextCursor,
+    pub discard_confirm: bool,
+    pub pending_discard_action: Option<PendingDraftDiscard>,
+}
+
+impl PullDraftState {
+    /// Returns `true` when title or body differs from the loaded draft baseline.
+    #[must_use]
+    pub fn has_unsaved_edits(&self) -> bool {
+        self.title != self.initial_title || self.body != self.initial_body
+    }
+
+    /// Returns `true` in update mode when the edited draft differs from remote PR text.
+    #[must_use]
+    pub fn has_remote_diff(&self) -> bool {
+        self.original_title
+            .as_deref()
+            .is_some_and(|orig| orig != self.title)
+            || self
+                .original_body
+                .as_deref()
+                .is_some_and(|orig| orig != self.body)
+    }
+
+    /// Returns a mutable reference to the currently focused text field, if any.
+    pub fn focused_text_mut(&mut self) -> Option<&mut String> {
+        match self.focused_field {
+            PullDraftField::None => None,
+            PullDraftField::Title => Some(&mut self.title),
+            PullDraftField::Body => Some(&mut self.body),
+            PullDraftField::BaseBranch => Some(&mut self.base_branch),
+            PullDraftField::HeadBranch => Some(&mut self.head_branch),
+        }
+    }
+
+    /// Returns an immutable reference to the specified draft text field.
+    #[must_use]
+    pub fn field_text(&self, field: PullDraftField) -> &str {
+        match field {
+            PullDraftField::None => "",
+            PullDraftField::Title => &self.title,
+            PullDraftField::Body => &self.body,
+            PullDraftField::BaseBranch => &self.base_branch,
+            PullDraftField::HeadBranch => &self.head_branch,
+        }
+    }
+}
+
+/// Ephemeral in-memory state for a single-use PR mutation preview and recovery banner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullMutationPanelState {
+    pub preparing: bool,
+    pub confirming: bool,
+    pub reconciling: bool,
+    pub pending_request_id: Option<u64>,
+    pub preview: Option<zeal_protocol::PendingPullPreview>,
+    pub cancel_focused: bool,
+    pub prepare_error: Option<String>,
+    pub last_outcome: Option<zeal_protocol::PullMutationOutcome>,
+    pub unresolved_unknown: bool,
+    pub unresolved_repo: Option<(String, String)>,
+    pub unresolved_pull: Option<zeal_protocol::PullKey>,
+    pub unresolved_base: Option<String>,
+    pub unresolved_head_owner: Option<String>,
+    pub unresolved_head_repo: Option<String>,
+    pub unresolved_head_branch: Option<String>,
+    pub merge_method: zeal_protocol::PullMergeMethod,
+}
+
+impl Default for PullMutationPanelState {
+    fn default() -> Self {
+        Self {
+            preparing: false,
+            confirming: false,
+            reconciling: false,
+            pending_request_id: None,
+            preview: None,
+            cancel_focused: true,
+            prepare_error: None,
+            last_outcome: None,
+            unresolved_unknown: false,
+            unresolved_repo: None,
+            unresolved_pull: None,
+            unresolved_base: None,
+            unresolved_head_owner: None,
+            unresolved_head_repo: None,
+            unresolved_head_branch: None,
+            merge_method: zeal_protocol::PullMergeMethod::Merge,
+        }
+    }
+}
+
+impl PullMutationPanelState {
+    /// Returns `true` when a confirmation preview or in-flight prepare is active.
+    #[must_use]
+    pub fn has_active_preview(&self) -> bool {
+        self.preview.is_some() || self.preparing
+    }
+
+    /// Clears transient preview/error state while preserving `unresolved_unknown` tracking.
+    pub fn clear_preview(&mut self) {
+        self.preparing = false;
+        self.confirming = false;
+        self.pending_request_id = None;
+        self.preview = None;
+        self.cancel_focused = true;
+        self.prepare_error = None;
+    }
+}
+
+/// Ephemeral in-memory state for the Right Pane GitHub PR Review view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullReviewState {
+    pub session_id: String,
+    pub account_id: Option<String>,
+    pub account_label: Option<String>,
+    pub target: Option<zeal_protocol::ReviewTarget>,
+    pub request_generation: u64,
+    pub active_section: zeal_protocol::ReviewSection,
+    pub checks: ReviewChecksPageState,
+    pub discussion: ReviewDiscussionPageState,
+    pub resolved_head_sha: Option<String>,
+    pub expanded_check_ids: std::collections::BTreeSet<u64>,
+    pub job_logs: std::collections::BTreeMap<(String, u64), ReviewJobLogState>,
+    pub selected_feedback: Vec<zeal_protocol::FeedbackSourceId>,
+    pub feedback: ReviewFeedbackPanelState,
+    pub mutation: PullMutationPanelState,
+    pub disconnected: bool,
+    pub unlinked: bool,
+    pub draft_mode: bool,
+    pub draft_dirty: bool,
+    pub draft_origin: Option<(String, String)>,
+    pub draft_branch: Option<String>,
+    pub draft: PullDraftState,
+    pub return_to_review: Option<zeal_protocol::PullKey>,
+    pub prior_return: PullReviewReturnSnapshot,
+}
+
+impl PullReviewState {
+    /// Clears all private review payloads while preserving durable metadata & return target.
+    pub fn clear_private_details(&mut self) {
+        self.checks = ReviewChecksPageState::default();
+        self.discussion = ReviewDiscussionPageState::default();
+        self.resolved_head_sha = None;
+        self.expanded_check_ids.clear();
+        self.job_logs.clear();
+        self.selected_feedback.clear();
+        self.feedback = ReviewFeedbackPanelState::default();
+        self.mutation.clear_preview();
+    }
 }
 
 /// Latest verification or hook outcome recorded in the active session.
@@ -1444,6 +1697,7 @@ pub enum ActivityRow {
 pub enum ActivityAction {
     OpenReview,
     OpenPull(String),
+    ReviewPull(zeal_protocol::PullKey),
     LinkPull,
     TogglePlan,
     FocusAgent(String),
@@ -1600,6 +1854,9 @@ pub struct GuiState {
     pub link_pr_error: Option<String>,
     pulls_generation: u64,
     pulls_expected: Option<(String, u64)>,
+    pull_review: Option<PullReviewState>,
+    review_request_id: u64,
+    review_generation: u64,
 }
 
 impl GuiState {
@@ -1720,6 +1977,9 @@ impl GuiState {
             link_pr_error: None,
             pulls_generation: 0,
             pulls_expected: None,
+            pull_review: None,
+            review_request_id: 0,
+            review_generation: 0,
         }
     }
 
@@ -2002,6 +2262,7 @@ impl GuiState {
         self.status_message = None;
         self.last_checkpoint_failure = None;
         self.invalidate_pulls();
+        self.clear_active_review_for_session_switch();
     }
 
     /// Switches the active session and records history for `←` / `→` buttons.
@@ -2162,6 +2423,7 @@ impl GuiState {
             InputFocus::LinkPrInput if self.link_pr_open => KeyTarget::LinkPrInput,
             InputFocus::ActivityPanel if self.activity.is_expanded() => KeyTarget::ActivityPanel,
             InputFocus::ActivityTrigger => KeyTarget::ActivityTrigger,
+            InputFocus::PullReview if self.pull_review.is_some() => KeyTarget::PullReview,
             _ => KeyTarget::Composer,
         }
     }
@@ -2613,6 +2875,7 @@ impl GuiState {
         self.update_check_pending = false;
         self.invalidate_changes();
         self.invalidate_pulls_generation();
+        self.clear_active_review_for_disconnect();
         self.settings.apply_disconnect();
         self.connections.apply_disconnect();
     }
@@ -2743,6 +3006,1500 @@ impl GuiState {
             session_id,
             enabled,
         })
+    }
+
+    /// Returns the currently open GitHub PR Review view state, if any.
+    #[must_use]
+    pub fn active_review(&self) -> Option<&PullReviewState> {
+        self.pull_review.as_ref()
+    }
+
+    fn next_review_request_id(&mut self) -> u64 {
+        self.review_request_id = self.review_request_id.wrapping_add(1);
+        self.review_request_id
+    }
+
+    fn next_review_generation(&mut self) -> u64 {
+        self.review_generation = self.review_generation.wrapping_add(1);
+        self.review_generation
+    }
+
+    fn capture_review_return(&self) -> PullReviewReturnSnapshot {
+        PullReviewReturnSnapshot {
+            right_pane_open: self.right_pane_open,
+            saved_panes_before_focus: self.saved_panes_before_focus,
+            right_pane: self.right_pane.capture_view_snapshot(),
+            input_focus: self.input_focus,
+        }
+    }
+
+    /// Selects the preferred configured GitHub account for reading PR review details.
+    /// Returns `(account_id, label, disconnected)`.
+    fn select_github_account_for_review(&self) -> Option<(String, String, bool)> {
+        if let Some(acc) = self
+            .settings
+            .github_accounts
+            .iter()
+            .find(|a| !a.disconnected && a.read_configured)
+        {
+            return Some((acc.account_id.clone(), acc.label.clone(), false));
+        }
+        self.settings
+            .github_accounts
+            .first()
+            .map(|a| (a.account_id.clone(), a.label.clone(), true))
+    }
+
+    fn build_review_details_command(
+        &mut self,
+        target: zeal_protocol::ReviewTarget,
+        generation: u64,
+        section: zeal_protocol::ReviewSection,
+        page: u32,
+    ) -> ClientCommand {
+        let request_id = self.next_review_request_id();
+        ClientCommand::GetPullReviewDetails {
+            request_id,
+            generation,
+            target,
+            section,
+            page: page.max(1),
+            per_page: zeal_protocol::MAX_REVIEW_PAGE_SIZE,
+        }
+    }
+
+    /// Opens the GitHub PR Review view for `key` inside the existing Right Pane,
+    /// preserving prior tab/split/diff/focus state for Back/Escape return.
+    pub fn open_pull_review(&mut self, key: zeal_protocol::PullKey) -> Vec<ClientCommand> {
+        let Some(session_id) = self.active_session_id.clone() else {
+            return Vec::new();
+        };
+        let Some(pull) = key.validated() else {
+            return Vec::new();
+        };
+        if let Some(review) = self.pull_review.as_mut()
+            && review.draft_mode
+            && review.draft_dirty
+        {
+            // Never discard an edited draft silently.
+            review.draft.discard_confirm = true;
+            review.draft.pending_discard_action = Some(PendingDraftDiscard::OpenPull(pull));
+            return Vec::new();
+        }
+        let prior_return = self
+            .pull_review
+            .as_ref()
+            .map(|r| r.prior_return.clone())
+            .unwrap_or_else(|| self.capture_review_return());
+        let selected_account = self.select_github_account_for_review();
+        let generation = self.next_review_generation();
+
+        let (account_id, account_label, disconnected) = match selected_account {
+            Some((id, label, disc)) => (Some(id), Some(label), disc),
+            None => (None, None, false),
+        };
+        let target = account_id
+            .clone()
+            .map(|acc_id| zeal_protocol::ReviewTarget {
+                session_id: session_id.clone(),
+                account_id: acc_id,
+                pull: pull.clone(),
+            });
+        let can_fetch = target.is_some() && !disconnected;
+        let checks = ReviewChecksPageState {
+            loading: can_fetch,
+            page_number: 1,
+            safe_url: Some(pull.canonical_url()),
+            ..ReviewChecksPageState::default()
+        };
+        let discussion = ReviewDiscussionPageState {
+            page_number: 1,
+            safe_url: Some(pull.canonical_url()),
+            ..ReviewDiscussionPageState::default()
+        };
+        self.pull_review = Some(PullReviewState {
+            session_id,
+            account_id,
+            account_label,
+            target: target.clone(),
+            request_generation: generation,
+            active_section: zeal_protocol::ReviewSection::Checks,
+            checks,
+            discussion,
+            resolved_head_sha: None,
+            expanded_check_ids: std::collections::BTreeSet::new(),
+            job_logs: std::collections::BTreeMap::new(),
+            selected_feedback: Vec::new(),
+            feedback: ReviewFeedbackPanelState::default(),
+            mutation: PullMutationPanelState::default(),
+            disconnected,
+            unlinked: false,
+            draft_mode: false,
+            draft_dirty: false,
+            draft_origin: None,
+            draft_branch: None,
+            draft: PullDraftState::default(),
+            return_to_review: None,
+            prior_return,
+        });
+        self.right_pane_open = true;
+        self.saved_panes_before_focus = None;
+        self.input_focus = InputFocus::PullReview;
+
+        if let Some(target) = target
+            && !disconnected
+        {
+            vec![self.build_review_details_command(
+                target,
+                generation,
+                zeal_protocol::ReviewSection::Checks,
+                1,
+            )]
+        } else if self.settings.github_accounts.is_empty() {
+            vec![ClientCommand::GetGitHubAccounts]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Opens the Review view in Prepare PR draft mode (works before a PR exists).
+    pub fn open_prepare_pr(&mut self) -> Vec<ClientCommand> {
+        let Some(session_id) = self.active_session_id.clone() else {
+            return Vec::new();
+        };
+        if let Some(review) = self.pull_review.as_mut()
+            && review.draft_mode
+            && review.draft_dirty
+        {
+            review.draft.discard_confirm = true;
+            review.draft.pending_discard_action = Some(PendingDraftDiscard::OpenPreparePr);
+            return Vec::new();
+        }
+        let prior_return = self
+            .pull_review
+            .as_ref()
+            .map(|r| r.prior_return.clone())
+            .unwrap_or_else(|| self.capture_review_return());
+        let selected_account = self.select_github_account_for_review();
+        let (account_id, account_label, disconnected) = match selected_account {
+            Some((id, label, disc)) => (Some(id), Some(label), disc),
+            None => (None, None, false),
+        };
+        let generation = self.next_review_generation();
+        let request_id = self.next_review_request_id();
+        let origin = self.pull_origin.clone();
+        let branch = self.pull_branch.clone();
+        self.pull_review = Some(PullReviewState {
+            session_id: session_id.clone(),
+            account_id,
+            account_label,
+            target: None,
+            request_generation: generation,
+            active_section: zeal_protocol::ReviewSection::Checks,
+            checks: ReviewChecksPageState::default(),
+            discussion: ReviewDiscussionPageState::default(),
+            resolved_head_sha: None,
+            expanded_check_ids: std::collections::BTreeSet::new(),
+            job_logs: std::collections::BTreeMap::new(),
+            selected_feedback: Vec::new(),
+            feedback: ReviewFeedbackPanelState::default(),
+            mutation: PullMutationPanelState::default(),
+            disconnected,
+            unlinked: false,
+            draft_mode: true,
+            draft_dirty: false,
+            draft_origin: origin.clone(),
+            draft_branch: branch.clone(),
+            draft: PullDraftState {
+                loading: true,
+                pending_request_id: Some(request_id),
+                head_branch: branch.clone().unwrap_or_default(),
+                ..PullDraftState::default()
+            },
+            return_to_review: None,
+            prior_return,
+        });
+        self.right_pane_open = true;
+        self.saved_panes_before_focus = None;
+        self.input_focus = InputFocus::PullReview;
+        vec![ClientCommand::BuildPullDraft {
+            request_id,
+            session_id,
+            target_repo: None,
+            base_branch: None,
+            head_owner: None,
+            head_repo: None,
+            head_branch: branch,
+            existing_pull: None,
+        }]
+    }
+
+    /// Opens the PR draft view in Edit/Update mode for the currently reviewed PR.
+    pub fn open_edit_pull_draft(&mut self) -> Option<ClientCommand> {
+        let (session_id, pull, prior_return) = {
+            let review = self.pull_review.as_ref()?;
+            if review.draft_mode {
+                return None;
+            }
+            let target = review.target.as_ref()?;
+            (
+                review.session_id.clone(),
+                target.pull.clone(),
+                review.prior_return.clone(),
+            )
+        };
+        let account_info = self
+            .pull_review
+            .as_ref()
+            .map(|r| {
+                (
+                    r.account_id.clone(),
+                    r.account_label.clone(),
+                    r.disconnected,
+                )
+            })
+            .unwrap_or((None, None, false));
+        let generation = self.next_review_generation();
+        let request_id = self.next_review_request_id();
+        let target_repo = (pull.owner.clone(), pull.repo.clone());
+        self.pull_review = Some(PullReviewState {
+            session_id: session_id.clone(),
+            account_id: account_info.0,
+            account_label: account_info.1,
+            target: None,
+            request_generation: generation,
+            active_section: zeal_protocol::ReviewSection::Checks,
+            checks: ReviewChecksPageState::default(),
+            discussion: ReviewDiscussionPageState::default(),
+            resolved_head_sha: None,
+            expanded_check_ids: std::collections::BTreeSet::new(),
+            job_logs: std::collections::BTreeMap::new(),
+            selected_feedback: Vec::new(),
+            feedback: ReviewFeedbackPanelState::default(),
+            mutation: PullMutationPanelState::default(),
+            disconnected: account_info.2,
+            unlinked: false,
+            draft_mode: true,
+            draft_dirty: false,
+            draft_origin: Some(target_repo.clone()),
+            draft_branch: self.pull_branch.clone(),
+            draft: PullDraftState {
+                loading: true,
+                pending_request_id: Some(request_id),
+                existing_pull: Some(pull.clone()),
+                selected_remote: Some(target_repo.clone()),
+                ..PullDraftState::default()
+            },
+            return_to_review: Some(pull.clone()),
+            prior_return,
+        });
+        self.input_focus = InputFocus::PullReview;
+        Some(ClientCommand::BuildPullDraft {
+            request_id,
+            session_id,
+            target_repo: Some(Box::new(target_repo)),
+            base_branch: None,
+            head_owner: None,
+            head_repo: None,
+            head_branch: None,
+            existing_pull: Some(Box::new(pull)),
+        })
+    }
+
+    /// Rebuilds the active PR draft from session evidence, prompting first if edits exist.
+    pub fn rebuild_pull_draft(&mut self) -> Option<ClientCommand> {
+        let should_confirm = self
+            .pull_review
+            .as_ref()
+            .is_some_and(|r| r.draft_mode && r.draft_dirty);
+        if should_confirm {
+            if let Some(review) = self.pull_review.as_mut() {
+                review.draft.discard_confirm = true;
+                review.draft.pending_discard_action = Some(PendingDraftDiscard::RebuildDraft);
+            }
+            return None;
+        }
+        self.build_draft_command_from_state()
+    }
+
+    /// Selects an explicit target GitHub remote `(owner, repo)` in the PR draft view.
+    pub fn select_draft_remote(&mut self, owner: String, repo: String) -> Option<ClientCommand> {
+        let should_confirm = self
+            .pull_review
+            .as_ref()
+            .is_some_and(|r| r.draft_mode && r.draft_dirty);
+        if should_confirm {
+            if let Some(review) = self.pull_review.as_mut() {
+                review.draft.discard_confirm = true;
+                review.draft.pending_discard_action =
+                    Some(PendingDraftDiscard::SelectRemote(owner, repo));
+            }
+            return None;
+        }
+        if let Some(review) = self.pull_review.as_mut()
+            && review.draft_mode
+        {
+            review.draft.selected_remote = Some((owner, repo));
+        }
+        self.build_draft_command_from_state()
+    }
+
+    fn build_draft_command_from_state(&mut self) -> Option<ClientCommand> {
+        let request_id = self.next_review_request_id();
+        let review = self.pull_review.as_mut()?;
+        if !review.draft_mode {
+            return None;
+        }
+        let non_empty = |s: &str| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        };
+        review.draft.loading = true;
+        review.draft.pending_request_id = Some(request_id);
+        review.draft.error = None;
+        review.draft.discard_confirm = false;
+        review.draft.pending_discard_action = None;
+        Some(ClientCommand::BuildPullDraft {
+            request_id,
+            session_id: review.session_id.clone(),
+            target_repo: review.draft.selected_remote.clone().map(Box::new),
+            base_branch: non_empty(&review.draft.base_branch),
+            head_owner: non_empty(&review.draft.head_owner),
+            head_repo: non_empty(&review.draft.head_repo),
+            head_branch: non_empty(&review.draft.head_branch),
+            existing_pull: review.draft.existing_pull.clone().map(Box::new),
+        })
+    }
+
+    /// Returns `true` when an editable field inside PR draft mode currently owns focus.
+    #[must_use]
+    pub fn is_draft_field_focused(&self) -> bool {
+        self.pull_review
+            .as_ref()
+            .is_some_and(|r| r.draft_mode && r.draft.focused_field != PullDraftField::None)
+    }
+
+    /// Focuses one editable field inside the PR draft view and places the cursor at its end.
+    pub fn focus_draft_field(&mut self, field: PullDraftField) {
+        let Some(review) = self.pull_review.as_mut() else {
+            return;
+        };
+        if !review.draft_mode {
+            return;
+        }
+        review.draft.focused_field = field;
+        let text = review.draft.field_text(field);
+        let last_line = text.split('\n').count().saturating_sub(1);
+        review.draft.cursor = crate::text_cursor::TextCursor::at_line_end(text, last_line);
+        self.input_focus = InputFocus::PullReview;
+    }
+
+    /// Cycles keyboard focus across editable PR draft fields (`Tab` / `Shift+Tab`).
+    pub fn cycle_draft_field(&mut self, backwards: bool) {
+        const ORDER: [PullDraftField; 4] = [
+            PullDraftField::BaseBranch,
+            PullDraftField::HeadBranch,
+            PullDraftField::Title,
+            PullDraftField::Body,
+        ];
+        let current = self
+            .pull_review
+            .as_ref()
+            .filter(|r| r.draft_mode)
+            .map(|r| r.draft.focused_field)
+            .unwrap_or(PullDraftField::None);
+        let idx = ORDER.iter().position(|f| *f == current);
+        let next = match (idx, backwards) {
+            (None, false) => ORDER[0],
+            (None, true) => ORDER[ORDER.len() - 1],
+            (Some(i), false) => ORDER[(i + 1) % ORDER.len()],
+            (Some(i), true) => ORDER[(i + ORDER.len() - 1) % ORDER.len()],
+        };
+        self.focus_draft_field(next);
+    }
+
+    /// Edits the currently focused PR draft field via `TextCursor` and updates `draft_dirty`.
+    pub fn edit_draft_at_cursor(
+        &mut self,
+        edit: impl FnOnce(&mut crate::text_cursor::TextCursor, &mut String),
+    ) -> bool {
+        let Some(review) = self.pull_review.as_mut() else {
+            return false;
+        };
+        if !review.draft_mode || review.draft.discard_confirm {
+            return false;
+        }
+        let field = review.draft.focused_field;
+        let mut cursor = review.draft.cursor;
+        let Some(buf) = review.draft.focused_text_mut() else {
+            return false;
+        };
+        edit(&mut cursor, buf);
+        review.draft.cursor = cursor;
+        if matches!(field, PullDraftField::Title | PullDraftField::Body) {
+            review.draft_dirty = review.draft.has_unsaved_edits();
+        }
+        if review.mutation.has_active_preview() {
+            review.mutation.clear_preview();
+        }
+        true
+    }
+
+    /// Dismisses the inline discard-draft confirmation and keeps editing.
+    pub fn keep_editing_draft(&mut self) -> bool {
+        let Some(review) = self.pull_review.as_mut() else {
+            return false;
+        };
+        if !review.draft.discard_confirm {
+            return false;
+        }
+        review.draft.discard_confirm = false;
+        review.draft.pending_discard_action = None;
+        true
+    }
+
+    /// Confirms discarding unsaved PR draft edits and executes the deferred action.
+    pub fn confirm_discard_draft(&mut self) -> Vec<ClientCommand> {
+        let pending = {
+            let Some(review) = self.pull_review.as_mut() else {
+                return Vec::new();
+            };
+            review.draft.discard_confirm = false;
+            review.draft_dirty = false;
+            review.draft.pending_discard_action.take()
+        };
+        match pending {
+            Some(PendingDraftDiscard::CloseReview) => {
+                if let Some(key) = self
+                    .pull_review
+                    .as_ref()
+                    .and_then(|r| r.return_to_review.clone())
+                {
+                    return self.open_pull_review(key);
+                }
+                let _ = self.close_pull_review();
+                Vec::new()
+            }
+            Some(PendingDraftDiscard::OpenPull(key)) => self.open_pull_review(key),
+            Some(PendingDraftDiscard::OpenPreparePr) => self.open_prepare_pr(),
+            Some(PendingDraftDiscard::RebuildDraft) => {
+                self.build_draft_command_from_state().into_iter().collect()
+            }
+            Some(PendingDraftDiscard::SelectRemote(owner, repo)) => {
+                if let Some(review) = self.pull_review.as_mut()
+                    && review.draft_mode
+                {
+                    review.draft.selected_remote = Some((owner, repo));
+                }
+                self.build_draft_command_from_state().into_iter().collect()
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Closes GitHub PR Review and restores the prior Right Pane tab/split/focus snapshot.
+    /// Returns `false` if Review is not open or holds an unsaved dirty draft.
+    pub fn close_pull_review(&mut self) -> bool {
+        if let Some(review) = self.pull_review.as_mut()
+            && review.draft_mode
+            && review.draft_dirty
+        {
+            review.draft.discard_confirm = true;
+            review.draft.pending_discard_action = Some(PendingDraftDiscard::CloseReview);
+            return false;
+        }
+        let return_to = self
+            .pull_review
+            .as_ref()
+            .and_then(|r| r.return_to_review.clone());
+        if let Some(key) = return_to {
+            let _ = self.open_pull_review(key);
+            return true;
+        }
+        let Some(review) = self.pull_review.take() else {
+            return false;
+        };
+        let _ = self.next_review_generation();
+        let prior = review.prior_return;
+        self.right_pane_open = prior.right_pane_open;
+        self.saved_panes_before_focus = prior.saved_panes_before_focus;
+        self.right_pane.restore_view_snapshot(prior.right_pane);
+        self.input_focus = prior.input_focus;
+        true
+    }
+
+    /// Handles `Escape` while GitHub PR Review is open, unwinding one level
+    /// (dismissing mutation confirmation, discard confirmation, then feedback preview,
+    /// before closing the view).
+    pub fn handle_pull_review_escape(&mut self) -> bool {
+        if self.pull_review.is_none() {
+            return false;
+        }
+        if self.cancel_pull_mutation().is_some() {
+            return true;
+        }
+        if self.keep_editing_draft() {
+            return true;
+        }
+        if self.cancel_feedback_preview() {
+            return true;
+        }
+        if !self.close_pull_review() {
+            // Dirty draft triggered inline discard confirmation — consume Escape.
+            return self
+                .pull_review
+                .as_ref()
+                .is_some_and(|r| r.draft.discard_confirm);
+        }
+        true
+    }
+
+    /// Selects the merge method (`merge` / `squash` / `rebase`) for a separate Merge PR preview.
+    pub fn set_pull_merge_method(&mut self, method: zeal_protocol::PullMergeMethod) {
+        if let Some(review) = self.pull_review.as_mut() {
+            if review.mutation.confirming {
+                return;
+            }
+            review.mutation.merge_method = method;
+            review.mutation.clear_preview();
+        }
+    }
+
+    /// Prepares a Create or Update PR mutation preview from the active draft.
+    pub fn prepare_draft_mutation(&mut self) -> Option<ClientCommand> {
+        let request_id = self.next_review_request_id();
+        let review = self.pull_review.as_mut()?;
+        if !review.draft_mode
+            || review.disconnected
+            || review.mutation.confirming
+            || review.mutation.unresolved_unknown
+        {
+            return None;
+        }
+        let account_id = review.account_id.clone()?;
+        let session_id = review.session_id.clone();
+        let intent = if let Some(ref pull) = review.draft.existing_pull {
+            if !review.draft.has_remote_diff() {
+                review.mutation.prepare_error =
+                    Some("Edit title or description before previewing an update.".to_string());
+                return None;
+            }
+            let head_sha = review
+                .draft
+                .evidence
+                .as_ref()
+                .and_then(|ev| ev.head_sha.clone())
+                .or_else(|| review.resolved_head_sha.clone())?;
+            let orig_title = review.draft.original_title.clone()?;
+            let orig_body = review.draft.original_body.clone()?;
+            review.mutation.unresolved_repo = Some((pull.owner.clone(), pull.repo.clone()));
+            review.mutation.unresolved_pull = Some(pull.clone());
+            zeal_protocol::PullIntent::Update {
+                pull: pull.clone(),
+                expected_head_sha: head_sha,
+                original_title: orig_title,
+                original_body: orig_body,
+                new_title: review.draft.title.clone(),
+                new_body: review.draft.body.clone(),
+            }
+        } else {
+            let ev = review.draft.evidence.as_ref()?;
+            if !ev.head_published {
+                review.mutation.prepare_error =
+                    Some("Publish the head branch before creating a pull request.".to_string());
+                return None;
+            }
+            let (repo_owner, repo_name) = review
+                .draft
+                .selected_remote
+                .clone()
+                .or_else(|| ev.target_repo.clone())?;
+            let head_sha = ev.head_sha.clone()?;
+            let base_branch = review.draft.base_branch.trim().to_string();
+            let head_branch = review.draft.head_branch.trim().to_string();
+            let head_owner = if review.draft.head_owner.trim().is_empty() {
+                repo_owner.clone()
+            } else {
+                review.draft.head_owner.trim().to_string()
+            };
+            let head_repo = if review.draft.head_repo.trim().is_empty() {
+                repo_name.clone()
+            } else {
+                review.draft.head_repo.trim().to_string()
+            };
+            if base_branch.is_empty()
+                || head_branch.is_empty()
+                || review.draft.title.trim().is_empty()
+            {
+                review.mutation.prepare_error = Some(
+                    "Repository, base branch, head branch, and title are required.".to_string(),
+                );
+                return None;
+            }
+            review.mutation.unresolved_repo = Some((repo_owner.clone(), repo_name.clone()));
+            review.mutation.unresolved_pull = None;
+            review.mutation.unresolved_base = Some(base_branch.clone());
+            review.mutation.unresolved_head_owner = Some(head_owner.clone());
+            review.mutation.unresolved_head_repo = Some(head_repo.clone());
+            review.mutation.unresolved_head_branch = Some(head_branch.clone());
+            zeal_protocol::PullIntent::Create {
+                repo_owner,
+                repo_name,
+                base_branch,
+                head_owner,
+                head_repo,
+                head_branch,
+                head_sha,
+                title: review.draft.title.clone(),
+                body: review.draft.body.clone(),
+            }
+        };
+        review.mutation.preparing = true;
+        review.mutation.pending_request_id = Some(request_id);
+        review.mutation.preview = None;
+        review.mutation.cancel_focused = true;
+        review.mutation.prepare_error = None;
+        Some(ClientCommand::PreparePullMutation {
+            request_id,
+            session_id,
+            account_id,
+            intent: Box::new(intent),
+        })
+    }
+
+    /// Prepares a separate Merge PR mutation preview for the currently open pull request.
+    pub fn prepare_merge_mutation(&mut self) -> Option<ClientCommand> {
+        let request_id = self.next_review_request_id();
+        let review = self.pull_review.as_mut()?;
+        if review.draft_mode
+            || review.disconnected
+            || review.unlinked
+            || review.mutation.confirming
+            || review.mutation.unresolved_unknown
+        {
+            return None;
+        }
+        let target = review.target.clone()?;
+        let head_sha = review.resolved_head_sha.clone()?;
+        let base_branch = self
+            .pulls
+            .iter()
+            .find(|r| r.link.key.identity_key() == target.pull.identity_key())
+            .and_then(|r| r.metadata.as_ref())
+            .map(|m| m.base_branch.clone())
+            .filter(|b| !b.trim().is_empty())
+            .unwrap_or_else(|| "main".to_string());
+        let method = review.mutation.merge_method;
+        review.mutation.unresolved_repo =
+            Some((target.pull.owner.clone(), target.pull.repo.clone()));
+        review.mutation.unresolved_pull = Some(target.pull.clone());
+        review.mutation.preparing = true;
+        review.mutation.pending_request_id = Some(request_id);
+        review.mutation.preview = None;
+        review.mutation.cancel_focused = true;
+        review.mutation.prepare_error = None;
+        Some(ClientCommand::PreparePullMutation {
+            request_id,
+            session_id: target.session_id,
+            account_id: target.account_id,
+            intent: Box::new(zeal_protocol::PullIntent::Merge {
+                pull: target.pull,
+                base_branch,
+                expected_head_sha: head_sha,
+                method,
+            }),
+        })
+    }
+
+    /// Cancels the active PR mutation confirmation and returns a server cancel command if needed.
+    /// Returns `Some(None)` if a local preparing/error state was dismissed without a preview ID.
+    pub fn cancel_pull_mutation(&mut self) -> Option<Option<ClientCommand>> {
+        let review = self.pull_review.as_mut()?;
+        if review.mutation.confirming {
+            return Some(None);
+        }
+        if !review.mutation.has_active_preview() && review.mutation.prepare_error.is_none() {
+            return None;
+        }
+        let preview_id = review.mutation.preview.take().map(|p| p.preview_id);
+        review.mutation.clear_preview();
+        Some(preview_id.map(|preview_id| ClientCommand::CancelPullMutation { preview_id }))
+    }
+
+    /// Confirms and dispatches the active single-use PR mutation preview.
+    pub fn confirm_pull_mutation(&mut self) -> Option<ClientCommand> {
+        let review = self.pull_review.as_mut()?;
+        if review.disconnected || review.mutation.confirming {
+            return None;
+        }
+        let preview = review.mutation.preview.as_ref()?;
+        let preview_id = preview.preview_id.clone();
+        review.mutation.confirming = true;
+        review.mutation.prepare_error = None;
+        Some(ClientCommand::ConfirmPullMutation { preview_id })
+    }
+
+    /// Requests read-only reconciliation after an `OutcomeUnknown` mutation.
+    pub fn reconcile_pull_mutation(&mut self) -> Option<ClientCommand> {
+        let request_id = self.next_review_request_id();
+        let review = self.pull_review.as_mut()?;
+        if review.disconnected || review.mutation.reconciling {
+            return None;
+        }
+        let account_id = review.account_id.clone()?;
+        let target_repo = review.mutation.unresolved_repo.clone()?;
+        review.mutation.reconciling = true;
+        review.mutation.pending_request_id = Some(request_id);
+        Some(ClientCommand::ReconcilePullMutation {
+            request_id,
+            session_id: review.session_id.clone(),
+            account_id,
+            target_repo: Box::new(target_repo),
+            pull: review.mutation.unresolved_pull.clone().map(Box::new),
+            base_branch: review.mutation.unresolved_base.clone(),
+            head_owner: review.mutation.unresolved_head_owner.clone(),
+            head_repo: review.mutation.unresolved_head_repo.clone(),
+            head_branch: review.mutation.unresolved_head_branch.clone(),
+        })
+    }
+
+    /// Links a created or discovered PR key to the active session via the #95 link path.
+    pub fn link_mutation_pull(
+        &mut self,
+        key: zeal_protocol::PullKey,
+        source: zeal_protocol::PullSource,
+    ) -> Option<ClientCommand> {
+        let session_id = self.pull_review.as_ref()?.session_id.clone();
+        Some(ClientCommand::SetSessionPull {
+            session_id,
+            key,
+            linked: true,
+            source: Some(source),
+        })
+    }
+
+    /// Toggles keyboard focus between Cancel (default) and Confirm inside the mutation dialog.
+    pub fn toggle_pull_mutation_focus(&mut self) {
+        if let Some(review) = self.pull_review.as_mut()
+            && review.mutation.preview.is_some()
+        {
+            review.mutation.cancel_focused = !review.mutation.cancel_focused;
+        }
+    }
+
+    fn apply_pull_mutation_prepared(
+        &mut self,
+        request_id: u64,
+        preview: Option<zeal_protocol::PendingPullPreview>,
+        error: Option<String>,
+    ) {
+        let Some(review) = self.pull_review.as_mut() else {
+            return;
+        };
+        if review.mutation.pending_request_id != Some(request_id) {
+            return;
+        }
+        review.mutation.preparing = false;
+        review.mutation.pending_request_id = None;
+        review.mutation.cancel_focused = true;
+        review.mutation.preview = preview;
+        review.mutation.prepare_error = error;
+    }
+
+    fn apply_pull_mutation_cancelled(&mut self, preview_id: String, _cancelled: bool) {
+        let Some(review) = self.pull_review.as_mut() else {
+            return;
+        };
+        if review
+            .mutation
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.preview_id == preview_id)
+        {
+            review.mutation.clear_preview();
+        }
+    }
+
+    fn apply_pull_mutation_result(
+        &mut self,
+        preview_id: Option<String>,
+        request_id: Option<u64>,
+        outcome: zeal_protocol::PullMutationOutcome,
+    ) {
+        let Some(review) = self.pull_review.as_mut() else {
+            return;
+        };
+        let matches_preview = preview_id.as_deref().is_some_and(|id| {
+            review
+                .mutation
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.preview_id == id)
+        });
+        let matches_req = request_id.is_some() && review.mutation.pending_request_id == request_id;
+        if !matches_preview
+            && !matches_req
+            && !review.mutation.confirming
+            && !review.mutation.reconciling
+        {
+            return;
+        }
+        review.mutation.confirming = false;
+        review.mutation.reconciling = false;
+        review.mutation.pending_request_id = None;
+        review.mutation.preview = None;
+        review.mutation.cancel_focused = true;
+        match &outcome {
+            zeal_protocol::PullMutationOutcome::OutcomeUnknown {
+                target_repo, pull, ..
+            } => {
+                review.mutation.unresolved_unknown = true;
+                review.mutation.unresolved_repo = Some(target_repo.clone());
+                review.mutation.unresolved_pull = pull.clone();
+            }
+            zeal_protocol::PullMutationOutcome::Succeeded {
+                head_sha,
+                link_error,
+                ..
+            } => {
+                review.mutation.unresolved_unknown = false;
+                if link_error.is_none() && review.draft_mode {
+                    review.draft_dirty = false;
+                    review.draft.initial_title = review.draft.title.clone();
+                    review.draft.initial_body = review.draft.body.clone();
+                    if review.draft.existing_pull.is_some() {
+                        review.draft.original_title = Some(review.draft.title.clone());
+                        review.draft.original_body = Some(review.draft.body.clone());
+                    }
+                }
+                if let Some(sha) = head_sha.as_ref() {
+                    review.resolved_head_sha = Some(sha.clone());
+                }
+            }
+            zeal_protocol::PullMutationOutcome::AlreadyExists { .. }
+            | zeal_protocol::PullMutationOutcome::PreconditionFailed { .. } => {
+                review.mutation.unresolved_unknown = false;
+            }
+            zeal_protocol::PullMutationOutcome::Rejected { .. } => {}
+        }
+        review.mutation.last_outcome = Some(outcome);
+    }
+
+    /// Toggles selection of one feedback source for explicit preview/send.
+    pub fn toggle_feedback_source(&mut self, source: zeal_protocol::FeedbackSourceId) {
+        let Some(review) = self.pull_review.as_mut() else {
+            return;
+        };
+        if review.draft_mode || review.disconnected || review.unlinked || review.feedback.sending {
+            return;
+        }
+        if let Some(pos) = review.selected_feedback.iter().position(|s| s == &source) {
+            review.selected_feedback.remove(pos);
+        } else {
+            review.selected_feedback.push(source);
+        }
+        review.feedback = ReviewFeedbackPanelState::default();
+    }
+
+    /// Clears selected feedback sources without touching the composer draft.
+    pub fn clear_feedback_selection(&mut self) {
+        let Some(review) = self.pull_review.as_mut() else {
+            return;
+        };
+        if review.feedback.sending {
+            return;
+        }
+        review.selected_feedback.clear();
+        review.feedback = ReviewFeedbackPanelState::default();
+    }
+
+    /// Requests a bounded preview of selected review feedback without sending a turn.
+    pub fn request_feedback_preview(&mut self) -> Option<ClientCommand> {
+        let (target, head_sha, sources) = {
+            let review = self.pull_review.as_ref()?;
+            if review.draft_mode
+                || review.disconnected
+                || review.unlinked
+                || review.feedback.sending
+                || review.selected_feedback.is_empty()
+            {
+                return None;
+            }
+            (
+                review.target.clone()?,
+                review.resolved_head_sha.clone()?,
+                review.selected_feedback.clone(),
+            )
+        };
+        let request_id = self.next_review_request_id();
+        if let Some(review) = self.pull_review.as_mut() {
+            review.feedback = ReviewFeedbackPanelState {
+                open: true,
+                loading: true,
+                sending: false,
+                pending_request_id: Some(request_id),
+                preview: None,
+                error: None,
+                sent_notice: None,
+            };
+        }
+        Some(ClientCommand::PreviewReviewFeedback {
+            request_id,
+            target,
+            head_sha,
+            sources,
+        })
+    }
+
+    /// Dismisses the feedback preview while retaining selection and composer draft.
+    pub fn cancel_feedback_preview(&mut self) -> bool {
+        let Some(review) = self.pull_review.as_mut() else {
+            return false;
+        };
+        if !review.feedback.open && !review.feedback.loading {
+            return false;
+        }
+        if review.feedback.sending {
+            return true;
+        }
+        review.feedback = ReviewFeedbackPanelState::default();
+        true
+    }
+
+    /// Explicitly sends the currently previewed feedback excerpt once.
+    pub fn send_feedback_preview(&mut self) -> Option<ClientCommand> {
+        let review = self.pull_review.as_mut()?;
+        if review.draft_mode || review.disconnected || review.unlinked || review.feedback.sending {
+            return None;
+        }
+        let preview_id = review.feedback.preview.as_ref()?.preview_id.clone();
+        review.feedback.sending = true;
+        review.feedback.error = None;
+        review.feedback.sent_notice = None;
+        Some(ClientCommand::SendReviewFeedback { preview_id })
+    }
+
+    /// Switches between Checks and Discussion inside the active PR Review view,
+    /// fetching the section's first page on demand if not loaded yet.
+    pub fn set_review_section(
+        &mut self,
+        section: zeal_protocol::ReviewSection,
+    ) -> Option<ClientCommand> {
+        let (target, generation, should_fetch) = {
+            let review = self.pull_review.as_mut()?;
+            if review.draft_mode {
+                return None;
+            }
+            review.active_section = section;
+            if review.disconnected || review.unlinked {
+                return None;
+            }
+            let target = review.target.clone()?;
+            let should_fetch = match section {
+                zeal_protocol::ReviewSection::Checks => {
+                    if review.checks.page.is_none() && !review.checks.loading {
+                        review.checks.loading = true;
+                        review.checks.failure = None;
+                        review.checks.message = None;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                zeal_protocol::ReviewSection::Discussion => {
+                    if review.discussion.page.is_none() && !review.discussion.loading {
+                        review.discussion.loading = true;
+                        review.discussion.failure = None;
+                        review.discussion.message = None;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            (target, review.request_generation, should_fetch)
+        };
+        if should_fetch {
+            Some(self.build_review_details_command(target, generation, section, 1))
+        } else {
+            None
+        }
+    }
+
+    /// Refreshes the active section of the open PR Review view on a new generation.
+    pub fn refresh_pull_review(&mut self) -> Option<ClientCommand> {
+        let generation = self.next_review_generation();
+        let (target, section) = {
+            let review = self.pull_review.as_mut()?;
+            if review.draft_mode || review.disconnected || review.unlinked {
+                return None;
+            }
+            let target = review.target.clone()?;
+            review.request_generation = generation;
+            let section = review.active_section;
+            match section {
+                zeal_protocol::ReviewSection::Checks => {
+                    review.checks.loading = true;
+                    review.checks.loading_more = false;
+                    review.checks.failure = None;
+                    review.checks.message = None;
+                }
+                zeal_protocol::ReviewSection::Discussion => {
+                    review.discussion.loading = true;
+                    review.discussion.loading_more = false;
+                    review.discussion.failure = None;
+                    review.discussion.message = None;
+                }
+            }
+            (target, section)
+        };
+        Some(self.build_review_details_command(target, generation, section, 1))
+    }
+
+    /// Retries loading the active section of the open PR Review view.
+    pub fn review_retry(&mut self) -> Option<ClientCommand> {
+        self.refresh_pull_review()
+    }
+
+    /// Requests the next page of the active section (`Load more`).
+    pub fn load_more_review_page(&mut self) -> Option<ClientCommand> {
+        let (target, generation, section, next_page) = {
+            let review = self.pull_review.as_mut()?;
+            if review.draft_mode || review.disconnected || review.unlinked {
+                return None;
+            }
+            let target = review.target.clone()?;
+            let section = review.active_section;
+            let next_page = match section {
+                zeal_protocol::ReviewSection::Checks => {
+                    let page = review.checks.page.as_ref()?;
+                    if !page.has_more || review.checks.loading_more {
+                        return None;
+                    }
+                    review.checks.loading_more = true;
+                    review.checks.failure = None;
+                    review.checks.message = None;
+                    page.page.saturating_add(1)
+                }
+                zeal_protocol::ReviewSection::Discussion => {
+                    let page = review.discussion.page.as_ref()?;
+                    if !page.has_more || review.discussion.loading_more {
+                        return None;
+                    }
+                    review.discussion.loading_more = true;
+                    review.discussion.failure = None;
+                    review.discussion.message = None;
+                    page.page.saturating_add(1)
+                }
+            };
+            (target, review.request_generation, section, next_page)
+        };
+        Some(self.build_review_details_command(target, generation, section, next_page))
+    }
+
+    /// Toggles expansion of a check run row inside the active PR Review view.
+    pub fn toggle_check_expanded(&mut self, check_id: u64) {
+        let Some(review) = self.pull_review.as_mut() else {
+            return;
+        };
+        if !review.expanded_check_ids.remove(&check_id) {
+            review.expanded_check_ids.insert(check_id);
+        }
+    }
+
+    /// Requests a bounded, redacted Actions job log excerpt for the resolved head SHA.
+    pub fn request_job_log_excerpt(
+        &mut self,
+        run_id: u64,
+        run_attempt: u32,
+        job_id: u64,
+    ) -> Option<ClientCommand> {
+        let (target, generation, head_sha) = {
+            let review = self.pull_review.as_mut()?;
+            if review.draft_mode || review.disconnected || review.unlinked {
+                return None;
+            }
+            let target = review.target.clone()?;
+            let head_sha = review.resolved_head_sha.clone()?;
+            let key = (head_sha.clone(), job_id);
+            review.job_logs.insert(
+                key,
+                ReviewJobLogState {
+                    head_sha: head_sha.clone(),
+                    run_id,
+                    run_attempt,
+                    job_id,
+                    loading: true,
+                    excerpt: None,
+                    failure: None,
+                    message: None,
+                    safe_url: None,
+                },
+            );
+            (target, review.request_generation, head_sha)
+        };
+        let request_id = self.next_review_request_id();
+        Some(ClientCommand::GetPullJobLogExcerpt {
+            request_id,
+            generation,
+            target,
+            head_sha,
+            run_id,
+            run_attempt,
+            job_id,
+        })
+    }
+
+    fn clear_active_review_for_session_switch(&mut self) {
+        if self.pull_review.take().is_some() {
+            let _ = self.next_review_generation();
+        }
+    }
+
+    fn clear_active_review_for_disconnect(&mut self) {
+        let generation = self.next_review_generation();
+        if let Some(review) = self.pull_review.as_mut() {
+            review.clear_private_details();
+            review.disconnected = true;
+            review.request_generation = generation;
+        }
+    }
+
+    fn sync_active_review_with_pulls(&mut self) {
+        let should_unlink = self.pull_review.as_ref().is_some_and(|review| {
+            !review.draft_mode
+                && review.target.as_ref().is_some_and(|target| {
+                    !self
+                        .pulls
+                        .iter()
+                        .any(|r| r.link.key.identity_key() == target.pull.identity_key())
+                })
+        });
+        if should_unlink {
+            let generation = self.next_review_generation();
+            if let Some(review) = self.pull_review.as_mut() {
+                review.clear_private_details();
+                review.unlinked = true;
+                review.request_generation = generation;
+            }
+        }
+    }
+
+    fn sync_active_review_with_accounts(&mut self) {
+        let Some(active_account_id) = self.pull_review.as_ref().and_then(|r| r.account_id.clone())
+        else {
+            return;
+        };
+        let matching = self
+            .settings
+            .github_accounts
+            .iter()
+            .find(|a| a.account_id == active_account_id)
+            .cloned();
+        match matching {
+            Some(acc) if !acc.disconnected && acc.read_configured => {
+                if let Some(review) = self.pull_review.as_mut() {
+                    review.account_label = Some(acc.label);
+                    review.disconnected = false;
+                }
+            }
+            Some(acc) => {
+                let generation = self.next_review_generation();
+                if let Some(review) = self.pull_review.as_mut() {
+                    review.account_label = Some(acc.label);
+                    review.clear_private_details();
+                    review.disconnected = true;
+                    review.request_generation = generation;
+                }
+            }
+            None => {
+                let generation = self.next_review_generation();
+                if let Some(review) = self.pull_review.as_mut() {
+                    review.clear_private_details();
+                    review.disconnected = true;
+                    review.request_generation = generation;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_pull_review_details(
+        &mut self,
+        generation: u64,
+        target: zeal_protocol::ReviewTarget,
+        resolved_head_sha: Option<String>,
+        section: zeal_protocol::ReviewSection,
+        checks: Option<zeal_protocol::ChecksPage>,
+        discussion: Option<zeal_protocol::DiscussionPage>,
+        failure: Option<zeal_protocol::ReviewFailureKind>,
+        message: Option<String>,
+        safe_url: Option<String>,
+        fetched_at_unix: i64,
+    ) {
+        let Some(review) = self.pull_review.as_mut() else {
+            return;
+        };
+        if review.draft_mode || review.disconnected || review.unlinked {
+            return;
+        }
+        if review.request_generation != generation {
+            return;
+        }
+        let Some(active_target) = review.target.as_ref() else {
+            return;
+        };
+        if active_target.session_id != target.session_id
+            || active_target.account_id != target.account_id
+            || active_target.pull.identity_key() != target.pull.identity_key()
+        {
+            return;
+        }
+        if let Some(new_sha) = resolved_head_sha.filter(|s| !s.is_empty()) {
+            if review.resolved_head_sha.as_deref() != Some(new_sha.as_str()) {
+                review.job_logs.retain(|(sha, _), _| sha == &new_sha);
+                if review.resolved_head_sha.is_some() {
+                    review.expanded_check_ids.clear();
+                    review.selected_feedback.clear();
+                    review.feedback = ReviewFeedbackPanelState::default();
+                }
+                review.resolved_head_sha = Some(new_sha);
+            }
+        }
+        match section {
+            zeal_protocol::ReviewSection::Checks => {
+                review.checks.loading = false;
+                review.checks.loading_more = false;
+                review.checks.failure = failure;
+                review.checks.message = message;
+                if safe_url.is_some() {
+                    review.checks.safe_url = safe_url;
+                }
+                if let Some(new_page) = checks {
+                    review.checks.fetched_at_unix = Some(fetched_at_unix);
+                    review.checks.page_number = new_page.page;
+                    if new_page.page > 1
+                        && let Some(existing) = review.checks.page.as_mut()
+                    {
+                        existing.page = new_page.page;
+                        existing.per_page = new_page.per_page;
+                        existing.has_more = new_page.has_more;
+                        existing.truncated |= new_page.truncated;
+                        for run in new_page.check_runs {
+                            if !existing.check_runs.iter().any(|r| r.id == run.id) {
+                                existing.check_runs.push(run);
+                            }
+                        }
+                        for st in new_page.legacy_statuses {
+                            if !existing.legacy_statuses.iter().any(|s| s.id == st.id) {
+                                existing.legacy_statuses.push(st);
+                            }
+                        }
+                        for job in new_page.unmatched_jobs {
+                            if !existing
+                                .unmatched_jobs
+                                .iter()
+                                .any(|j| j.job_id == job.job_id)
+                            {
+                                existing.unmatched_jobs.push(job);
+                            }
+                        }
+                    } else {
+                        review.checks.page = Some(new_page);
+                    }
+                }
+            }
+            zeal_protocol::ReviewSection::Discussion => {
+                review.discussion.loading = false;
+                review.discussion.loading_more = false;
+                review.discussion.failure = failure;
+                review.discussion.message = message;
+                if safe_url.is_some() {
+                    review.discussion.safe_url = safe_url;
+                }
+                if let Some(new_page) = discussion {
+                    review.discussion.fetched_at_unix = Some(fetched_at_unix);
+                    review.discussion.page_number = new_page.page;
+                    if new_page.page > 1
+                        && let Some(existing) = review.discussion.page.as_mut()
+                    {
+                        existing.page = new_page.page;
+                        existing.per_page = new_page.per_page;
+                        existing.has_more = new_page.has_more;
+                        existing.truncated |= new_page.truncated;
+                        for r in new_page.requested_reviewers {
+                            if !existing.requested_reviewers.contains(&r) {
+                                existing.requested_reviewers.push(r);
+                            }
+                        }
+                        for rev in new_page.reviews {
+                            if !existing.reviews.iter().any(|x| x.id == rev.id) {
+                                existing.reviews.push(rev);
+                            }
+                        }
+                        for c in new_page.issue_comments {
+                            if !existing.issue_comments.iter().any(|x| x.id == c.id) {
+                                existing.issue_comments.push(c);
+                            }
+                        }
+                        for t in new_page.threads {
+                            if !existing.threads.iter().any(|x| x.root.id == t.root.id) {
+                                existing.threads.push(t);
+                            }
+                        }
+                    } else {
+                        review.discussion.page = Some(new_page);
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_pull_job_log_excerpt(
+        &mut self,
+        generation: u64,
+        target: zeal_protocol::ReviewTarget,
+        head_sha: String,
+        job_id: u64,
+        excerpt: Option<zeal_protocol::JobLogExcerpt>,
+        failure: Option<zeal_protocol::ReviewFailureKind>,
+        message: Option<String>,
+        safe_url: Option<String>,
+    ) {
+        let Some(review) = self.pull_review.as_mut() else {
+            return;
+        };
+        if review.draft_mode || review.disconnected || review.unlinked {
+            return;
+        }
+        if review.request_generation != generation {
+            return;
+        }
+        let Some(active_target) = review.target.as_ref() else {
+            return;
+        };
+        if active_target.session_id != target.session_id
+            || active_target.account_id != target.account_id
+            || active_target.pull.identity_key() != target.pull.identity_key()
+        {
+            return;
+        }
+        if review.resolved_head_sha.as_deref() != Some(head_sha.as_str()) {
+            return;
+        }
+        let (run_id, run_attempt) = excerpt
+            .as_ref()
+            .map(|e| (e.run_id, e.run_attempt))
+            .or_else(|| {
+                review
+                    .job_logs
+                    .get(&(head_sha.clone(), job_id))
+                    .map(|l| (l.run_id, l.run_attempt))
+            })
+            .unwrap_or((0, 1));
+        review.job_logs.insert(
+            (head_sha.clone(), job_id),
+            ReviewJobLogState {
+                head_sha,
+                run_id,
+                run_attempt,
+                job_id,
+                loading: false,
+                excerpt,
+                failure,
+                message,
+                safe_url,
+            },
+        );
+    }
+
+    fn apply_review_feedback_preview(
+        &mut self,
+        request_id: u64,
+        preview: Option<zeal_protocol::FeedbackPreview>,
+        error: Option<String>,
+    ) {
+        let Some(review) = self.pull_review.as_mut() else {
+            return;
+        };
+        if review.draft_mode || review.disconnected || review.unlinked {
+            return;
+        }
+        if review.feedback.pending_request_id != Some(request_id) {
+            return;
+        }
+        review.feedback.loading = false;
+        review.feedback.pending_request_id = None;
+        review.feedback.preview = preview;
+        review.feedback.error = error;
+    }
+
+    fn apply_pull_draft_built(
+        &mut self,
+        request_id: u64,
+        session_id: String,
+        draft: Option<zeal_protocol::PullDraftEvidence>,
+        error: Option<String>,
+    ) {
+        let Some(review) = self.pull_review.as_mut() else {
+            return;
+        };
+        if !review.draft_mode || review.session_id != session_id {
+            return;
+        }
+        if review.draft.pending_request_id != Some(request_id) {
+            return;
+        }
+        review.draft.loading = false;
+        review.draft.pending_request_id = None;
+        review.draft.error = error;
+        if let Some(evidence) = draft {
+            review.draft.selected_remote = evidence.target_repo.clone();
+            review.draft.base_branch = evidence.base_branch.clone().unwrap_or_default();
+            review.draft.head_owner = evidence.head_owner.clone().unwrap_or_default();
+            review.draft.head_repo = evidence.head_repo.clone().unwrap_or_default();
+            review.draft.head_branch = evidence.head_branch.clone().unwrap_or_default();
+            review.draft.title = evidence.suggested_title.clone();
+            review.draft.body = evidence.suggested_body.clone();
+            review.draft.initial_title = evidence.suggested_title.clone();
+            review.draft.initial_body = evidence.suggested_body.clone();
+            review.draft.original_title = evidence.original_title.clone();
+            review.draft.original_body = evidence.original_body.clone();
+            review.draft.existing_pull = evidence.existing_pull.clone();
+            review.draft.evidence = Some(evidence);
+            review.draft_dirty = false;
+        }
+    }
+
+    fn apply_review_feedback_sent(
+        &mut self,
+        preview_id: String,
+        sent: bool,
+        error: Option<String>,
+    ) {
+        let Some(review) = self.pull_review.as_mut() else {
+            return;
+        };
+        let matches_active = review
+            .feedback
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.preview_id == preview_id);
+        if !matches_active {
+            return;
+        }
+        review.feedback.sending = false;
+        if sent {
+            review.selected_feedback.clear();
+            review.feedback = ReviewFeedbackPanelState {
+                sent_notice: Some("Sent feedback excerpt to conversation.".to_string()),
+                ..ReviewFeedbackPanelState::default()
+            };
+        } else {
+            // Retain selection and preview so the user can retry deliberately.
+            review.feedback.error = error.or_else(|| Some("Could not send feedback.".to_string()));
+        }
     }
 
     fn merge_pull_links(&mut self, links: Vec<zeal_protocol::PullLink>) {
@@ -2945,6 +4702,7 @@ impl GuiState {
                     None => (format!("Pull request #{number}"), "Unverified".to_string()),
                 };
                 ActivityPullOverview {
+                    key: rec.link.key.clone(),
                     key_label,
                     number,
                     title,
@@ -3356,6 +5114,13 @@ impl GuiState {
             ActivityAction::OpenPull(_url) => {
                 // External URL launch is executed by the GPUI shell in `dispatch_activity_action`.
                 None
+            }
+            ActivityAction::ReviewPull(key) => {
+                if !self.activity.pinned {
+                    self.activity.open = false;
+                    self.activity.collapsed = false;
+                }
+                self.open_pull_review(key).into_iter().next()
             }
             ActivityAction::LinkPull => {
                 if !self.activity.pinned {
@@ -4363,6 +6128,11 @@ impl GuiState {
                 | ServerEvent::SessionChanges { .. }
                 | ServerEvent::SessionPulls { .. }
                 | ServerEvent::SessionPullsUpdated { .. }
+                | ServerEvent::GitHubAccounts { .. }
+                | ServerEvent::PullReviewDetails { .. }
+                | ServerEvent::PullJobLogExcerpt { .. }
+                | ServerEvent::ReviewFeedbackPreview { .. }
+                | ServerEvent::ReviewFeedbackSent { .. }
                 | ServerEvent::CrossReviewCompleted { .. }
                 | ServerEvent::CheckpointList { .. }
                 | ServerEvent::WorkspaceFileList { .. }
@@ -5698,6 +7468,7 @@ impl GuiState {
                 if self.link_pr_open {
                     self.refresh_link_pr_preview();
                 }
+                self.sync_active_review_with_pulls();
             }
             ServerEvent::SessionPullsUpdated {
                 session_id,
@@ -5709,6 +7480,103 @@ impl GuiState {
                 }
                 self.pull_discovery_enabled = discovery_enabled;
                 self.merge_pull_links(links);
+                self.sync_active_review_with_pulls();
+            }
+            ServerEvent::GitHubAccounts { accounts, error } => {
+                self.settings.github_accounts = accounts;
+                self.settings.github_error = error;
+                self.settings.github_saving = false;
+                self.sync_active_review_with_accounts();
+            }
+            ServerEvent::PullReviewDetails {
+                request_id: _,
+                generation,
+                target,
+                resolved_head_sha,
+                section,
+                checks,
+                discussion,
+                failure,
+                message,
+                safe_url,
+                fetched_at_unix,
+            } => {
+                self.apply_pull_review_details(
+                    generation,
+                    target,
+                    resolved_head_sha,
+                    section,
+                    checks.map(|b| *b),
+                    discussion.map(|b| *b),
+                    failure,
+                    message,
+                    safe_url,
+                    fetched_at_unix,
+                );
+            }
+            ServerEvent::PullJobLogExcerpt {
+                request_id: _,
+                generation,
+                target,
+                head_sha,
+                job_id,
+                excerpt,
+                failure,
+                message,
+                safe_url,
+            } => {
+                self.apply_pull_job_log_excerpt(
+                    generation,
+                    target,
+                    head_sha,
+                    job_id,
+                    excerpt.map(|b| *b),
+                    failure,
+                    message,
+                    safe_url,
+                );
+            }
+            ServerEvent::ReviewFeedbackPreview {
+                request_id,
+                preview,
+                error,
+            } => {
+                self.apply_review_feedback_preview(request_id, preview.map(|b| *b), error);
+            }
+            ServerEvent::ReviewFeedbackSent {
+                preview_id,
+                sent,
+                error,
+            } => {
+                self.apply_review_feedback_sent(preview_id, sent, error);
+            }
+            ServerEvent::PullDraftBuilt {
+                request_id,
+                session_id,
+                draft,
+                error,
+            } => {
+                self.apply_pull_draft_built(request_id, session_id, draft.map(|b| *b), error);
+            }
+            ServerEvent::PullMutationPrepared {
+                request_id,
+                preview,
+                error,
+            } => {
+                self.apply_pull_mutation_prepared(request_id, preview.map(|b| *b), error);
+            }
+            ServerEvent::PullMutationCancelled {
+                preview_id,
+                cancelled,
+            } => {
+                self.apply_pull_mutation_cancelled(preview_id, cancelled);
+            }
+            ServerEvent::PullMutationResult {
+                preview_id,
+                request_id,
+                outcome,
+            } => {
+                self.apply_pull_mutation_result(preview_id, request_id, outcome);
             }
             ServerEvent::BrowserInfo { .. } | ServerEvent::DaemonStopping { .. } => {}
         }

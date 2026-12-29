@@ -23,6 +23,7 @@ use crate::checkpoints::{CheckpointService, TurnGuard};
 use crate::code_intel::{SymbolIndexes, is_excluded, workspace_servers};
 use crate::config::{AcpSettings, LiveConfig, SandboxSettings, ZealConfig};
 use crate::extensions::{Extensions, load_plugins, plugin_skill_dirs};
+use crate::github::{GitHubAccountManager, GitHubTransport, ReviewCache};
 use crate::handoff::{HandoffRecord, build_handoff_bundle};
 use crate::health::evaluate_provider_health;
 use crate::hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
@@ -72,7 +73,7 @@ use zeal_agents::{
 };
 use zeal_browser::host::ProcessCallbacks;
 use zeal_browser::manager::{Launcher, ProcessLauncher};
-use zeal_llm::{SecretStore, parse_provider_and_model};
+use zeal_llm::{InMemorySecretStore, SecretStore, parse_provider_and_model};
 use zeal_mcp::{Limits, ManagerHooks};
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckpointKind, ClientCommand, DiffHunk, DiffLine, DiffLineKind,
@@ -1275,6 +1276,44 @@ pub struct CoreEngine {
     browser_tx: broadcast::Sender<EventEnvelope>,
     browser_turns: BrowserTurns,
     live_questions: LiveQuestions,
+    github: Arc<GitHubAccountManager>,
+    review_cache: Arc<ReviewCache>,
+    feedback_previews: Arc<pull_requests::FeedbackPreviewStore>,
+    pull_mutations: Arc<pull_requests::PullMutationStore>,
+    next_caller_id: Arc<std::sync::atomic::AtomicU64>,
+    caller_revocation_hooks: Arc<std::sync::Mutex<Vec<CallerRevokeHook>>>,
+}
+
+/// Opaque identity assigned to one authenticated transport connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CallerId(pub u64);
+
+type CallerRevokeHook = Arc<dyn Fn(CallerId) + Send + Sync>;
+
+/// RAII guard tying a transport connection's lifetime to caller-bound previews.
+pub struct CallerGuard {
+    caller_id: CallerId,
+    hooks: Arc<std::sync::Mutex<Vec<CallerRevokeHook>>>,
+}
+
+impl CallerGuard {
+    /// Returns the opaque [`CallerId`] owned by this connection.
+    #[must_use]
+    pub fn id(&self) -> CallerId {
+        self.caller_id
+    }
+}
+
+impl Drop for CallerGuard {
+    fn drop(&mut self) {
+        let hooks: Vec<CallerRevokeHook> = match self.hooks.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        for hook in hooks {
+            hook(self.caller_id);
+        }
+    }
 }
 
 impl CoreEngine {
@@ -1383,6 +1422,37 @@ impl CoreEngine {
             },
             Arc::new(NoopNotifier),
         ));
+        let review_cache = Arc::new(ReviewCache::new());
+        let feedback_previews = Arc::new(pull_requests::FeedbackPreviewStore::new());
+        let pull_mutations = Arc::new(pull_requests::PullMutationStore::new());
+        let github = Arc::new(GitHubAccountManager::new(
+            &state_dir,
+            Arc::new(InMemorySecretStore::new()),
+        ));
+        {
+            let cache = Arc::clone(&review_cache);
+            let previews = Arc::clone(&feedback_previews);
+            let mutations = Arc::clone(&pull_mutations);
+            github.add_disconnect_hook(Arc::new(move |account_id| {
+                cache.clear_account(account_id);
+                previews.clear_account(account_id);
+                mutations.clear_account(account_id);
+            }));
+        }
+        let caller_revocation_hooks: Arc<std::sync::Mutex<Vec<CallerRevokeHook>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let previews = Arc::clone(&feedback_previews);
+            let mutations = Arc::clone(&pull_mutations);
+            let hook: CallerRevokeHook = Arc::new(move |caller_id| {
+                previews.clear_caller(caller_id);
+                mutations.clear_caller(caller_id);
+            });
+            match caller_revocation_hooks.lock() {
+                Ok(mut guard) => guard.push(hook),
+                Err(poisoned) => poisoned.into_inner().push(hook),
+            }
+        }
         Self {
             store,
             write_lock,
@@ -1424,6 +1494,33 @@ impl CoreEngine {
             browser_tx: broadcast::channel(browser::EVENT_CAPACITY).0,
             browser_turns: BrowserTurns::default(),
             live_questions,
+            github,
+            review_cache,
+            feedback_previews,
+            pull_mutations,
+            next_caller_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            caller_revocation_hooks,
+        }
+    }
+
+    /// Registers one authenticated transport connection and returns a guard that
+    /// revokes caller-bound previews when dropped.
+    #[must_use]
+    pub fn register_caller(&self) -> CallerGuard {
+        let id = self
+            .next_caller_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        CallerGuard {
+            caller_id: CallerId(id),
+            hooks: Arc::clone(&self.caller_revocation_hooks),
+        }
+    }
+
+    /// Installs a hook invoked when a [`CallerGuard`] drops (disconnect cleanup).
+    pub fn add_caller_revocation_hook(&self, hook: Arc<dyn Fn(CallerId) + Send + Sync>) {
+        match self.caller_revocation_hooks.lock() {
+            Ok(mut guard) => guard.push(hook),
+            Err(poisoned) => poisoned.into_inner().push(hook),
         }
     }
 
@@ -1616,9 +1713,56 @@ impl CoreEngine {
         )
         .with_sandbox_network(Arc::clone(&self.sandbox_network));
         self.extensions = Some(Arc::new(extensions));
+        self.github = Arc::new(GitHubAccountManager::new(
+            &self.state_dir,
+            Arc::clone(&secrets),
+        ));
+        {
+            let cache = Arc::clone(&self.review_cache);
+            let previews = Arc::clone(&self.feedback_previews);
+            let mutations = Arc::clone(&self.pull_mutations);
+            self.github.add_disconnect_hook(Arc::new(move |account_id| {
+                cache.clear_account(account_id);
+                previews.clear_account(account_id);
+                mutations.clear_account(account_id);
+            }));
+        }
         self.settings = Some(SettingsSource::new(config_dir.clone(), secrets, config));
         self.config_dir = Some(config_dir);
         self
+    }
+
+    /// Replaces the outbound GitHub REST transport (used by offline tests).
+    #[must_use]
+    pub fn with_github_transport(self, transport: Arc<dyn GitHubTransport>) -> Self {
+        self.github.set_transport(transport);
+        self
+    }
+
+    /// Replaces the outbound GitHub REST transport in place (used by offline tests).
+    pub fn set_github_transport(&self, transport: Arc<dyn GitHubTransport>) {
+        self.github.set_transport(transport);
+    }
+
+    /// Returns the engine's credential-isolated GitHub account manager.
+    #[must_use]
+    pub fn github(&self) -> &Arc<GitHubAccountManager> {
+        &self.github
+    }
+
+    /// Returns whether a revision-scoped review page is currently held in memory.
+    #[must_use]
+    pub fn has_cached_review_page(
+        &self,
+        session_id: &str,
+        account_id: &str,
+        pull: &zeal_protocol::PullKey,
+        head_sha: &str,
+        section: zeal_protocol::ReviewSection,
+        page: u32,
+    ) -> bool {
+        self.review_cache
+            .has_page(session_id, account_id, pull, head_sha, section, page)
     }
 
     /// Callbacks for long-lived child processes. They use the hooks installed at the time
@@ -1878,6 +2022,14 @@ impl CoreEngine {
         .map_err(|err| err.to_string())?
     }
 
+    pub(super) async fn is_session_busy(&self, session_id: &str) -> bool {
+        self.session_turns
+            .lock()
+            .await
+            .get(session_id)
+            .is_some_and(|state| Arc::strong_count(&state.busy) > 1)
+    }
+
     pub(super) async fn enqueue_user_turn(
         &self,
         session_id: String,
@@ -1885,6 +2037,26 @@ impl CoreEngine {
         resolve_mentions: bool,
         allow_privileged: bool,
         worktree: Option<(PathBuf, WorktreeUse)>,
+    ) -> Result<CommandOutcome, CoreError> {
+        self.enqueue_user_turn_checked(
+            session_id,
+            content,
+            resolve_mentions,
+            allow_privileged,
+            worktree,
+            false,
+        )
+        .await
+    }
+
+    pub(super) async fn enqueue_user_turn_checked(
+        &self,
+        session_id: String,
+        content: String,
+        resolve_mentions: bool,
+        allow_privileged: bool,
+        worktree: Option<(PathBuf, WorktreeUse)>,
+        reject_if_busy: bool,
     ) -> Result<CommandOutcome, CoreError> {
         let store = Arc::clone(&self.store);
         let sid_check = session_id.clone();
@@ -1950,6 +2122,13 @@ impl CoreEngine {
 
         // Hold enqueue_lock only while persisting the message and pushing onto the queue.
         let _enqueue_guard = self.enqueue_lock.lock().await;
+        if reject_if_busy && self.is_session_busy(&session_id).await {
+            return Ok(CommandOutcome::Rejected {
+                reason:
+                    "Session is busy with an active turn. Wait for it to finish and retry sending."
+                        .to_string(),
+            });
+        }
         // The backend was chosen before the lock was taken.
         let store = Arc::clone(&self.store);
         let sid = session_id.clone();
@@ -2008,6 +2187,17 @@ impl CoreEngine {
         &self,
         cmd: ClientCommand,
         allow_privileged: bool,
+    ) -> Result<CommandOutcome, CoreError> {
+        self.handle_command_from_caller(cmd, allow_privileged, CallerId(0))
+            .await
+    }
+
+    /// Handles a [`ClientCommand`] on behalf of an authenticated transport caller.
+    pub async fn handle_command_from_caller(
+        &self,
+        cmd: ClientCommand,
+        allow_privileged: bool,
+        caller_id: CallerId,
     ) -> Result<CommandOutcome, CoreError> {
         if cmd.is_privileged() && !allow_privileged {
             return Ok(CommandOutcome::Rejected {
@@ -2498,6 +2688,151 @@ impl CoreEngine {
                 session_id,
                 enabled,
             } => pull_requests::handle_set_pull_discovery(self, session_id, enabled).await,
+
+            ClientCommand::GetGitHubAccounts => {
+                pull_requests::handle_get_github_accounts(self).await
+            }
+
+            ClientCommand::ConfigureGitHubAccount {
+                account_id,
+                label,
+                role,
+                token,
+            } => {
+                pull_requests::handle_configure_github_account(self, account_id, label, role, token)
+                    .await
+            }
+
+            ClientCommand::SetGitHubWriteRepos { account_id, repos } => {
+                pull_requests::handle_set_github_write_repos(self, account_id, repos).await
+            }
+
+            ClientCommand::ForgetGitHubAccount { account_id, role } => {
+                pull_requests::handle_forget_github_account(self, account_id, role).await
+            }
+
+            ClientCommand::GetPullReviewDetails {
+                request_id,
+                generation,
+                target,
+                section,
+                page,
+                per_page,
+            } => {
+                pull_requests::handle_get_pull_review_details(
+                    self, request_id, generation, target, section, page, per_page,
+                )
+                .await
+            }
+
+            ClientCommand::GetPullJobLogExcerpt {
+                request_id,
+                generation,
+                target,
+                head_sha,
+                run_id,
+                run_attempt,
+                job_id,
+            } => {
+                pull_requests::handle_get_pull_job_log_excerpt(
+                    self,
+                    request_id,
+                    generation,
+                    target,
+                    head_sha,
+                    run_id,
+                    run_attempt,
+                    job_id,
+                )
+                .await
+            }
+
+            ClientCommand::PreviewReviewFeedback {
+                request_id,
+                target,
+                head_sha,
+                sources,
+            } => {
+                pull_requests::handle_preview_review_feedback(
+                    self, caller_id, request_id, target, head_sha, sources,
+                )
+                .await
+            }
+
+            ClientCommand::SendReviewFeedback { preview_id } => {
+                pull_requests::handle_send_review_feedback(self, caller_id, preview_id).await
+            }
+
+            ClientCommand::BuildPullDraft {
+                request_id,
+                session_id,
+                target_repo,
+                base_branch,
+                head_owner,
+                head_repo,
+                head_branch,
+                existing_pull,
+            } => {
+                pull_requests::handle_build_pull_draft(
+                    self,
+                    request_id,
+                    session_id,
+                    target_repo,
+                    base_branch,
+                    head_owner,
+                    head_repo,
+                    head_branch,
+                    existing_pull,
+                )
+                .await
+            }
+
+            ClientCommand::PreparePullMutation {
+                request_id,
+                session_id,
+                account_id,
+                intent,
+            } => {
+                pull_requests::handle_prepare_pull_mutation(
+                    self, caller_id, request_id, session_id, account_id, intent,
+                )
+                .await
+            }
+
+            ClientCommand::CancelPullMutation { preview_id } => {
+                pull_requests::handle_cancel_pull_mutation(self, caller_id, preview_id).await
+            }
+
+            ClientCommand::ConfirmPullMutation { preview_id } => {
+                pull_requests::handle_confirm_pull_mutation(self, caller_id, preview_id).await
+            }
+
+            ClientCommand::ReconcilePullMutation {
+                request_id,
+                session_id,
+                account_id,
+                target_repo,
+                pull,
+                base_branch,
+                head_owner,
+                head_repo,
+                head_branch,
+            } => {
+                pull_requests::handle_reconcile_pull_mutation(
+                    self,
+                    caller_id,
+                    request_id,
+                    session_id,
+                    account_id,
+                    target_repo,
+                    pull,
+                    base_branch,
+                    head_owner,
+                    head_repo,
+                    head_branch,
+                )
+                .await
+            }
 
             ClientCommand::GetToolCallOutput {
                 session_id,
@@ -3981,6 +4316,9 @@ impl CoreEngine {
         };
         self.session_turns.lock().await.remove(&session_id);
         self.checkout_states.lock().await.remove(&session_id);
+        self.review_cache.clear_session(&session_id);
+        self.feedback_previews.clear_session(&session_id);
+        self.pull_mutations.clear_session(&session_id);
 
         let store = Arc::clone(&self.store);
         let uses = Arc::clone(&self.worktree_uses);

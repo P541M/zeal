@@ -85,6 +85,7 @@ async fn run_transport_loop(
     let mut delivered_seq: HashMap<String, u64> = HashMap::new();
     let mut terminals = TerminalFollower::default();
     let mut watcher = engine.browser_watcher();
+    let caller = engine.register_caller();
 
     loop {
         tokio::select! {
@@ -162,7 +163,10 @@ async fn run_transport_loop(
                             matches!(other_cmd, ClientCommand::CreateSession { .. });
                         let is_get_settings = matches!(other_cmd, ClientCommand::GetSettings);
 
-                        match engine.handle_command(other_cmd, true).await {
+                        match engine
+                            .handle_command_from_caller(other_cmd, true, caller.id())
+                            .await
+                        {
                             Ok(CommandOutcome::Accepted { session_id }) => {
                                 if is_create_session
                                     && let Some(sid) = session_id

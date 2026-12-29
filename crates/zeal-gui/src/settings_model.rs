@@ -8,9 +8,9 @@ use std::fmt;
 use zeal_core::ZealConfig;
 use zeal_protocol::{
     ApiKeySource, AuditLogEntry, ClientCommand, DailyActivityBucket, DetectedBrowser,
-    DiskUsageReport, ExtensionScope, KeptWorktree, LlmProviderKind, McpServerInfo, MemoryEntry,
-    PluginInfo, ProfileStats, ProviderKeyStatus, SandboxSupport, SecretText, SkillInfo, SkillState,
-    UsageRow, redact_secrets,
+    DiskUsageReport, ExtensionScope, GitHubAccountSummary, KeptWorktree, LlmProviderKind,
+    McpServerInfo, MemoryEntry, PluginInfo, ProfileStats, ProviderKeyStatus, SandboxSupport,
+    SecretText, SkillInfo, SkillState, UsageRow, redact_secrets,
 };
 
 /// Longest time that the daemon reports usage for.
@@ -1313,6 +1313,14 @@ pub struct SettingsViewState {
     pub skills: Vec<SkillInfo>,
     pub plugins: Vec<PluginInfo>,
     pub mcp_servers: Vec<McpServerInfo>,
+    // GitHub Review & PR accounts (non-secret summaries + transient masked token drafts)
+    pub github_accounts: Vec<GitHubAccountSummary>,
+    pub github_error: Option<String>,
+    pub github_saving: bool,
+    pub github_account_id_draft: String,
+    pub github_read_token_draft: HiddenString,
+    pub github_write_token_draft: HiddenString,
+    pub github_repo_draft: String,
     pub selected_skill_name: Option<String>,
     pub selected_skill_scope: Option<ExtensionScope>,
     pub selected_skill_path: Option<String>,
@@ -1409,6 +1417,13 @@ impl Default for SettingsViewState {
             skills: Vec::new(),
             plugins: Vec::new(),
             mcp_servers: Vec::new(),
+            github_accounts: Vec::new(),
+            github_error: None,
+            github_saving: false,
+            github_account_id_draft: "primary".to_string(),
+            github_read_token_draft: HiddenString::default(),
+            github_write_token_draft: HiddenString::default(),
+            github_repo_draft: String::new(),
             selected_skill_name: None,
             selected_skill_scope: None,
             selected_skill_path: None,
@@ -1519,6 +1534,11 @@ impl SettingsViewState {
         self.host_input.clear();
         self.host_sent = None;
         self.clear_profile_armed = None;
+        self.github_read_token_draft.as_mut_string().clear();
+        self.github_write_token_draft.as_mut_string().clear();
+        self.github_repo_draft.clear();
+        self.github_saving = false;
+        self.github_error = None;
         self.feedback_message = None;
         self.feedback_is_error = false;
     }
@@ -1565,6 +1585,10 @@ impl SettingsViewState {
     ) -> Vec<ClientCommand> {
         self.section = section;
         self.api_key_entry = None;
+        self.github_read_token_draft.as_mut_string().clear();
+        self.github_write_token_draft.as_mut_string().clear();
+        self.github_repo_draft.clear();
+        self.github_error = None;
         if !self.feedback_is_error && !self.saving_config {
             self.feedback_message = None;
         }
@@ -1607,6 +1631,9 @@ impl SettingsViewState {
             }
             SettingsSection::SkillsHub | SettingsSection::Plugins | SettingsSection::McpServers => {
                 cmds.push(ClientCommand::GetSettings);
+                if self.section == SettingsSection::Plugins {
+                    cmds.push(ClientCommand::GetGitHubAccounts);
+                }
                 if let Some(sid) = session_id {
                     self.pending_extensions += 1;
                     cmds.push(ClientCommand::ListExtensions {
@@ -2399,6 +2426,10 @@ impl SettingsViewState {
         self.saving_skill = false;
         self.saving_api_key = false;
         self.cleaning_worktrees = false;
+        self.github_saving = false;
+        self.github_read_token_draft.as_mut_string().clear();
+        self.github_write_token_draft.as_mut_string().clear();
+        self.github_repo_draft.clear();
         self.api_key_entry = None;
         if matches!(self.focus, SettingsFocus::ApiKey(_)) {
             self.focus = SettingsFocus::None;

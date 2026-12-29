@@ -13,7 +13,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -869,6 +869,521 @@ pub struct PullRecord {
     pub url: String,
 }
 
+/// Maximum number of rows requested or returned per review detail page.
+pub const MAX_REVIEW_PAGE_SIZE: u32 = 50;
+
+/// Canonical target key for private GitHub review detail and feedback operations.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ReviewTarget {
+    pub session_id: String,
+    pub account_id: String,
+    pub pull: PullKey,
+}
+
+impl ReviewTarget {
+    /// Returns `Some(self)` when `session_id`, `account_id`, and `pull` are all valid.
+    #[must_use]
+    pub fn validated(&self) -> Option<Self> {
+        let session_id = self.session_id.trim();
+        let account_id = self.account_id.trim();
+        if session_id.is_empty()
+            || session_id.len() > 200
+            || account_id.is_empty()
+            || account_id.len() > 100
+            || session_id != self.session_id
+            || account_id != self.account_id
+            || account_id.contains(['/', '\\', '\0'])
+            || account_id.chars().any(char::is_control)
+            || session_id.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let pull = self.pull.validated()?;
+        Some(Self {
+            session_id: self.session_id.clone(),
+            account_id: self.account_id.clone(),
+            pull,
+        })
+    }
+}
+
+/// Separation role for a GitHub account credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitHubCredentialRole {
+    Read,
+    Write,
+}
+
+/// Sensitive GitHub token input that serializes as a JSON string while redacting
+/// its contents in [`std::fmt::Debug`] output.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct GitHubTokenInput(String);
+
+impl GitHubTokenInput {
+    /// Wraps a raw token string.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Explicitly exposes the raw secret for keychain storage or verification.
+    #[must_use]
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for GitHubTokenInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// Non-secret summary of a configured GitHub account and its capabilities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubAccountSummary {
+    pub account_id: String,
+    pub label: String,
+    pub read_configured: bool,
+    #[serde(default)]
+    pub read_login: Option<String>,
+    #[serde(default)]
+    pub read_verified_at_unix: Option<i64>,
+    pub write_configured: bool,
+    #[serde(default)]
+    pub write_login: Option<String>,
+    #[serde(default)]
+    pub write_verified_at_unix: Option<i64>,
+    #[serde(default)]
+    pub write_repos: Vec<String>,
+    pub identity_matched: bool,
+    pub disconnected: bool,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+/// Detail section requested in [`ClientCommand::GetPullReviewDetails`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewSection {
+    Checks,
+    Discussion,
+}
+
+/// Typed failure or degraded state for GitHub review detail and log requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ReviewFailureKind {
+    Empty,
+    Partial,
+    Stale,
+    RateLimited {
+        #[serde(default)]
+        retry_after_unix: Option<i64>,
+    },
+    Unavailable,
+    SignedOut,
+    PermissionDenied,
+    InvalidTarget,
+}
+
+/// One annotation attached to a GitHub check run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckAnnotation {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub start_line: Option<u32>,
+    #[serde(default)]
+    pub end_line: Option<u32>,
+    pub level: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub message: String,
+}
+
+/// Detailed check-run status for a pull request head commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRunDetail {
+    pub id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub conclusion: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub annotations: Vec<CheckAnnotation>,
+    #[serde(default)]
+    pub workflow_name: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<u64>,
+    #[serde(default)]
+    pub run_attempt: Option<u32>,
+    #[serde(default)]
+    pub job_id: Option<u64>,
+    #[serde(default)]
+    pub failed_step: Option<String>,
+    #[serde(default)]
+    pub log_available: bool,
+    #[serde(default)]
+    pub safe_url: Option<String>,
+}
+
+/// Legacy commit status entry kept separate from check runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyStatusDetail {
+    pub id: u64,
+    pub context: String,
+    pub state: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub safe_url: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+/// GitHub Actions workflow job that could not be matched to a check run by ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowJobDetail {
+    pub run_id: u64,
+    pub run_attempt: u32,
+    pub job_id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub workflow_name: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub conclusion: Option<String>,
+    #[serde(default)]
+    pub failed_step: Option<String>,
+    #[serde(default)]
+    pub log_available: bool,
+    #[serde(default)]
+    pub safe_url: Option<String>,
+}
+
+/// One page of checks, legacy statuses, and unmatched Actions jobs for a PR head.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChecksPage {
+    pub page: u32,
+    pub per_page: u32,
+    pub has_more: bool,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub check_runs: Vec<CheckRunDetail>,
+    #[serde(default)]
+    pub legacy_statuses: Vec<LegacyStatusDetail>,
+    #[serde(default)]
+    pub unmatched_jobs: Vec<WorkflowJobDetail>,
+}
+
+/// Outstanding requested reviewer (user or team) on a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RequestedReviewer {
+    User {
+        login: String,
+        #[serde(default)]
+        safe_url: Option<String>,
+    },
+    Team {
+        name: String,
+        slug: String,
+        #[serde(default)]
+        safe_url: Option<String>,
+    },
+}
+
+/// One submitted review on a pull request (preserving dismissed reviews).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmittedReview {
+    pub id: u64,
+    pub author: String,
+    pub state: String,
+    pub body: String,
+    #[serde(default)]
+    pub submitted_at: Option<String>,
+    #[serde(default)]
+    pub dismissed: bool,
+    #[serde(default)]
+    pub safe_url: Option<String>,
+}
+
+/// Top-level conversation comment on a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueComment {
+    pub id: u64,
+    pub author: String,
+    pub body: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub safe_url: Option<String>,
+}
+
+/// Inline file review comment on a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewComment {
+    pub id: u64,
+    #[serde(default)]
+    pub in_reply_to_id: Option<u64>,
+    pub author: String,
+    pub body: String,
+    pub path: String,
+    #[serde(default)]
+    pub line: Option<u32>,
+    #[serde(default)]
+    pub original_line: Option<u32>,
+    #[serde(default)]
+    pub outdated: bool,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub safe_url: Option<String>,
+}
+
+/// Inline review thread grouping a root comment and its replies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewThread {
+    pub root: ReviewComment,
+    #[serde(default)]
+    pub replies: Vec<ReviewComment>,
+}
+
+/// One page of pull request discussion state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscussionPage {
+    pub page: u32,
+    pub per_page: u32,
+    pub has_more: bool,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub requested_reviewers: Vec<RequestedReviewer>,
+    #[serde(default)]
+    pub reviews: Vec<SubmittedReview>,
+    #[serde(default)]
+    pub issue_comments: Vec<IssueComment>,
+    #[serde(default)]
+    pub threads: Vec<ReviewThread>,
+}
+
+/// Bounded, sanitized excerpt of a GitHub Actions job log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobLogExcerpt {
+    pub run_id: u64,
+    pub run_attempt: u32,
+    pub job_id: u64,
+    pub text: String,
+    pub line_count: u32,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub redacted: bool,
+}
+
+/// Typed source reference for explicitly selected review feedback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FeedbackSourceId {
+    CheckAnnotation {
+        check_run_id: u64,
+        annotation_index: usize,
+    },
+    JobLogSlice {
+        run_id: u64,
+        run_attempt: u32,
+        job_id: u64,
+        start_line: u32,
+        end_line: u32,
+    },
+    InlineComment {
+        comment_id: u64,
+    },
+    IssueComment {
+        comment_id: u64,
+    },
+    ReviewSummary {
+        review_id: u64,
+    },
+}
+
+/// Caller-bound preview of quoted review feedback ready for explicit submission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackPreview {
+    pub preview_id: String,
+    pub target: ReviewTarget,
+    pub head_sha: String,
+    pub destination_session_id: String,
+    pub destination_backend: BackendKind,
+    #[serde(default)]
+    pub destination_model: Option<String>,
+    pub quoted_text: String,
+    #[serde(default)]
+    pub source_labels: Vec<String>,
+    pub disclosure: String,
+    #[serde(default)]
+    pub truncated: bool,
+    pub expires_at_unix: i64,
+}
+
+/// Candidate GitHub remote detected for PR drafting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRemoteOption {
+    pub remote_name: String,
+    pub owner: String,
+    pub repo: String,
+}
+
+/// Request parameters for building a local PR draft from session evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullDraftRequest {
+    pub session_id: String,
+    #[serde(default)]
+    pub target_repo: Option<(String, String)>,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub head_owner: Option<String>,
+    #[serde(default)]
+    pub head_repo: Option<String>,
+    #[serde(default)]
+    pub head_branch: Option<String>,
+    #[serde(default)]
+    pub existing_pull: Option<PullKey>,
+}
+
+/// Sanitized local evidence assembled for an editable PR draft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullDraftEvidence {
+    pub session_id: String,
+    #[serde(default)]
+    pub target_repo: Option<(String, String)>,
+    #[serde(default)]
+    pub available_remotes: Vec<PullRemoteOption>,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub head_owner: Option<String>,
+    #[serde(default)]
+    pub head_repo: Option<String>,
+    #[serde(default)]
+    pub head_branch: Option<String>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    pub head_published: bool,
+    pub is_fork: bool,
+    #[serde(default)]
+    pub changed_paths: Vec<String>,
+    #[serde(default)]
+    pub omitted_protected_count: u32,
+    pub verification_summary: String,
+    pub tests_verified: bool,
+    pub suggested_title: String,
+    pub suggested_body: String,
+    #[serde(default)]
+    pub original_title: Option<String>,
+    #[serde(default)]
+    pub original_body: Option<String>,
+    #[serde(default)]
+    pub existing_pull: Option<PullKey>,
+}
+
+/// Merge method permitted for a pull request merge intent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullMergeMethod {
+    Merge,
+    Squash,
+    Rebase,
+}
+
+/// Typed, validated intent for one single-use GitHub PR mutation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PullIntent {
+    Create {
+        repo_owner: String,
+        repo_name: String,
+        base_branch: String,
+        head_owner: String,
+        head_repo: String,
+        head_branch: String,
+        head_sha: String,
+        title: String,
+        body: String,
+    },
+    Update {
+        pull: PullKey,
+        expected_head_sha: String,
+        original_title: String,
+        original_body: String,
+        new_title: String,
+        new_body: String,
+    },
+    Merge {
+        pull: PullKey,
+        base_branch: String,
+        expected_head_sha: String,
+        method: PullMergeMethod,
+    },
+}
+
+/// Short-lived opaque preview bound to the authenticated caller and exact PR intent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPullPreview {
+    pub preview_id: String,
+    pub session_id: String,
+    pub account_id: String,
+    pub intent: PullIntent,
+    pub account_login: String,
+    pub summary: String,
+    pub expires_at_unix: i64,
+}
+
+/// Verified outcome of a single-use PR mutation or reconciliation check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PullMutationOutcome {
+    Succeeded {
+        #[serde(default)]
+        pull: Option<PullKey>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        head_sha: Option<String>,
+        #[serde(default)]
+        link_error: Option<String>,
+        message: String,
+    },
+    AlreadyExists {
+        existing_pull: PullKey,
+        url: String,
+        message: String,
+    },
+    PreconditionFailed {
+        reason: String,
+    },
+    Rejected {
+        reason: String,
+    },
+    OutcomeUnknown {
+        reason: String,
+        target_repo: (String, String),
+        #[serde(default)]
+        pull: Option<PullKey>,
+    },
+}
+
 /// OS-level process sandboxing mode for shells and external CLIs (D20).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1579,6 +2094,106 @@ pub enum ClientCommand {
         session_id: String,
         enabled: bool,
     },
+    /// Lists non-secret summaries of configured GitHub accounts.
+    GetGitHubAccounts,
+    /// Configures and verifies a read or write credential for a GitHub account.
+    ConfigureGitHubAccount {
+        account_id: String,
+        #[serde(default)]
+        label: Option<String>,
+        role: GitHubCredentialRole,
+        token: GitHubTokenInput,
+    },
+    /// Updates the explicit repository allowlist authorized for writes by `account_id`.
+    SetGitHubWriteRepos {
+        account_id: String,
+        repos: Vec<String>,
+    },
+    /// Forgets one credential role or the entire GitHub account.
+    ForgetGitHubAccount {
+        account_id: String,
+        #[serde(default)]
+        role: Option<GitHubCredentialRole>,
+    },
+    /// Fetches a requester-only page of checks or discussion details for a PR head.
+    GetPullReviewDetails {
+        request_id: u64,
+        generation: u64,
+        target: ReviewTarget,
+        section: ReviewSection,
+        page: u32,
+        per_page: u32,
+    },
+    /// Fetches a bounded, redacted Actions job log excerpt on demand.
+    GetPullJobLogExcerpt {
+        request_id: u64,
+        generation: u64,
+        target: ReviewTarget,
+        head_sha: String,
+        run_id: u64,
+        run_attempt: u32,
+        job_id: u64,
+    },
+    /// Builds a caller-bound preview of explicitly selected review feedback.
+    PreviewReviewFeedback {
+        request_id: u64,
+        target: ReviewTarget,
+        head_sha: String,
+        sources: Vec<FeedbackSourceId>,
+    },
+    /// Submits a previously previewed review feedback excerpt to its destination session.
+    SendReviewFeedback {
+        preview_id: String,
+    },
+    /// Builds an editable local PR draft from recorded session evidence.
+    BuildPullDraft {
+        request_id: u64,
+        session_id: String,
+        #[serde(default)]
+        target_repo: Option<Box<(String, String)>>,
+        #[serde(default)]
+        base_branch: Option<String>,
+        #[serde(default)]
+        head_owner: Option<String>,
+        #[serde(default)]
+        head_repo: Option<String>,
+        #[serde(default)]
+        head_branch: Option<String>,
+        #[serde(default)]
+        existing_pull: Option<Box<PullKey>>,
+    },
+    /// Validates a typed PR mutation intent and issues a short-lived preview ID.
+    PreparePullMutation {
+        request_id: u64,
+        session_id: String,
+        account_id: String,
+        intent: Box<PullIntent>,
+    },
+    /// Cancels and invalidates a pending PR mutation preview.
+    CancelPullMutation {
+        preview_id: String,
+    },
+    /// Consumes and executes a single-use PR mutation preview.
+    ConfirmPullMutation {
+        preview_id: String,
+    },
+    /// Reconciles remote state after an ambiguous PR mutation outcome.
+    ReconcilePullMutation {
+        request_id: u64,
+        session_id: String,
+        account_id: String,
+        target_repo: Box<(String, String)>,
+        #[serde(default)]
+        pull: Option<Box<PullKey>>,
+        #[serde(default)]
+        base_branch: Option<String>,
+        #[serde(default)]
+        head_owner: Option<String>,
+        #[serde(default)]
+        head_repo: Option<String>,
+        #[serde(default)]
+        head_branch: Option<String>,
+    },
     /// Reads a bounded page of retained output for a recorded tool call.
     GetToolCallOutput {
         session_id: String,
@@ -1963,6 +2578,19 @@ impl ClientCommand {
                 | Self::SetSessionPull { .. }
                 | Self::GetSessionPulls { .. }
                 | Self::SetPullDiscovery { .. }
+                | Self::GetGitHubAccounts
+                | Self::ConfigureGitHubAccount { .. }
+                | Self::SetGitHubWriteRepos { .. }
+                | Self::ForgetGitHubAccount { .. }
+                | Self::GetPullReviewDetails { .. }
+                | Self::GetPullJobLogExcerpt { .. }
+                | Self::PreviewReviewFeedback { .. }
+                | Self::SendReviewFeedback { .. }
+                | Self::BuildPullDraft { .. }
+                | Self::PreparePullMutation { .. }
+                | Self::CancelPullMutation { .. }
+                | Self::ConfirmPullMutation { .. }
+                | Self::ReconcilePullMutation { .. }
                 | Self::GetToolCallOutput { .. }
                 | Self::GetSettings
                 | Self::UpdateSettings { .. }
@@ -2218,6 +2846,93 @@ pub enum ServerEvent {
         session_id: String,
         links: Vec<PullLink>,
         discovery_enabled: bool,
+    },
+    /// Requester-only non-secret summary of configured GitHub accounts (never persisted).
+    GitHubAccounts {
+        accounts: Vec<GitHubAccountSummary>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// Requester-only PR review checks or discussion page (never persisted).
+    PullReviewDetails {
+        request_id: u64,
+        generation: u64,
+        target: ReviewTarget,
+        #[serde(default)]
+        resolved_head_sha: Option<String>,
+        section: ReviewSection,
+        #[serde(default)]
+        checks: Option<Box<ChecksPage>>,
+        #[serde(default)]
+        discussion: Option<Box<DiscussionPage>>,
+        #[serde(default)]
+        failure: Option<ReviewFailureKind>,
+        #[serde(default)]
+        message: Option<String>,
+        #[serde(default)]
+        safe_url: Option<String>,
+        fetched_at_unix: i64,
+    },
+    /// Requester-only bounded Actions job log excerpt (never persisted).
+    PullJobLogExcerpt {
+        request_id: u64,
+        generation: u64,
+        target: ReviewTarget,
+        head_sha: String,
+        job_id: u64,
+        #[serde(default)]
+        excerpt: Option<Box<JobLogExcerpt>>,
+        #[serde(default)]
+        failure: Option<ReviewFailureKind>,
+        #[serde(default)]
+        message: Option<String>,
+        #[serde(default)]
+        safe_url: Option<String>,
+    },
+    /// Requester-only preview of explicitly selected review feedback (never persisted).
+    ReviewFeedbackPreview {
+        request_id: u64,
+        #[serde(default)]
+        preview: Option<Box<FeedbackPreview>>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// Requester-only outcome of submitting a feedback preview (never persisted).
+    ReviewFeedbackSent {
+        preview_id: String,
+        sent: bool,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// Requester-only local PR draft built from session evidence (never persisted).
+    PullDraftBuilt {
+        request_id: u64,
+        session_id: String,
+        #[serde(default)]
+        draft: Option<Box<PullDraftEvidence>>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// Requester-only single-use PR mutation preview (never persisted).
+    PullMutationPrepared {
+        request_id: u64,
+        #[serde(default)]
+        preview: Option<Box<PendingPullPreview>>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// Requester-only confirmation of PR mutation preview cancellation (never persisted).
+    PullMutationCancelled {
+        preview_id: String,
+        cancelled: bool,
+    },
+    /// Requester-only outcome of a PR mutation or reconciliation (never persisted).
+    PullMutationResult {
+        #[serde(default)]
+        preview_id: Option<String>,
+        #[serde(default)]
+        request_id: Option<u64>,
+        outcome: PullMutationOutcome,
     },
     WorktreeMerged {
         worktree_id: String,
@@ -2528,6 +3243,15 @@ impl ServerEvent {
             | Self::SessionChanges { .. }
             | Self::SessionPulls { .. }
             | Self::SessionPullsUpdated { .. }
+            | Self::GitHubAccounts { .. }
+            | Self::PullReviewDetails { .. }
+            | Self::PullJobLogExcerpt { .. }
+            | Self::ReviewFeedbackPreview { .. }
+            | Self::ReviewFeedbackSent { .. }
+            | Self::PullDraftBuilt { .. }
+            | Self::PullMutationPrepared { .. }
+            | Self::PullMutationCancelled { .. }
+            | Self::PullMutationResult { .. }
             | Self::ToolCallOutputPage { .. }
             | Self::SubagentList { .. }
             | Self::ConnectionsSnapshot { .. }

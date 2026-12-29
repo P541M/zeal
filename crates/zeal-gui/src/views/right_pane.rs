@@ -98,6 +98,20 @@ pub(crate) fn render_right_pane(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
+    if app.state.active_review().is_some() {
+        return div()
+            .id("right-pane")
+            .w(px(width))
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(crate::views::pull_review::render_pull_review(
+                app, width, tokens, cx,
+            ))
+            .into_any_element();
+    }
+
     let tab_entries = app.state.right_pane.tab_entries.clone();
     let active_tab_id = app.state.right_pane.active_tab_id;
     let visible_tab = app.state.right_pane.visible_tab();
@@ -739,6 +753,7 @@ pub(crate) fn render_right_pane(
                 .flex_col()
                 .child(body),
         )
+        .into_any_element()
 }
 
 fn render_tool_cell(

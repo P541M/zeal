@@ -9,6 +9,7 @@ pub mod config;
 pub mod context;
 pub mod engine;
 pub mod extensions;
+pub mod github;
 pub mod handoff;
 pub mod health;
 pub mod hooks;

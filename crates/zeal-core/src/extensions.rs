@@ -2123,7 +2123,7 @@ impl ExternalTools for TurnTools {
     }
 }
 
-fn sanitize_pull_text(raw: &str) -> String {
+pub(crate) fn sanitize_pull_text(raw: &str) -> String {
     let redacted = redact_secrets(raw);
     let cleaned: String = redacted
         .chars()
