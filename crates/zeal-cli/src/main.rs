@@ -2165,15 +2165,9 @@ async fn run_command(
             run_worktree_cmd(conn, cli.session, action).await
         }
         Some(Commands::Health { json }) => {
-            run_health(
-                &paths,
-                config,
-                backend.unwrap_or_default(),
-                cli.no_daemon,
-                json,
-                local,
-            )
-            .await
+            let default_backend =
+                backend.unwrap_or_else(|| config.routing.default_backend.unwrap_or_default());
+            run_health(&paths, config, default_backend, cli.no_daemon, json, local).await
         }
         Some(Commands::Usage { days }) => {
             let conn =
@@ -2221,6 +2215,7 @@ async fn run_command(
         }
         None => {
             let workspace_root = current_workspace_root()?;
+            let explicit_backend = backend.is_some() || cli.session.is_some();
             let conn =
                 connect_client(&paths, config, cli.no_daemon, ClientKind::Tui, local).await?;
             run_tui(
@@ -2232,6 +2227,7 @@ async fn run_command(
                     model: cli.model,
                     acp_agent: cli.acp_agent,
                     autonomy_mode,
+                    explicit_backend,
                 },
             )
             .await?;

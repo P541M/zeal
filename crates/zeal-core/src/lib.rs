@@ -80,6 +80,7 @@ pub use store::{
 pub use transport::InProcessClient;
 pub use trust::{ProjectLsp, ProjectPolicy, WorkspaceTrust, workspace_key};
 pub use updates::{ReleaseCheck, UpdateCheck, UpdateOutcome};
+pub use zeal_llm::parse_provider_and_model;
 pub use zeal_protocol::PROTOCOL_VERSION;
 
 /// Errors returned by `zeal-core` operations.

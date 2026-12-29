@@ -17,12 +17,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use std::cell::Cell;
 use std::path::Path;
-use zeal_core::config::ZealConfig;
+use zeal_core::config::{ZealConfig, set_default_backend_toml};
+use zeal_core::parse_provider_and_model;
 use zeal_protocol::{
-    AttachedItem, AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, ClientCommand,
-    EventEnvelope, ExtensionScope, McpServerInfo, McpServerState, MemoryChange, MemoryEntry,
-    MemoryProvenance, MemoryScope, PinSource, PinnedItem, PluginInfo, ProviderHealthEntry,
-    ProviderHealthStatus, SecretText, ServerEvent, SessionSummary, SkillInfo, SkillState, UsageRow,
+    ApiKeySource, AttachedItem, AutonomyMode, BackendAvailability, BackendKind, CheckpointKind,
+    CheckpointSummary, ClientCommand, EventEnvelope, ExtensionScope, LlmProviderKind,
+    McpServerInfo, McpServerState, MemoryChange, MemoryEntry, MemoryProvenance, MemoryScope,
+    PinSource, PinnedItem, PluginInfo, ProviderHealthEntry, ProviderHealthStatus,
+    ProviderKeyStatus, SecretText, ServerEvent, SessionSummary, SkillInfo, SkillState, UsageRow,
     WorkspaceRef, WorkspaceTrustState,
 };
 
@@ -175,6 +177,34 @@ pub const MODEL_MODE_OPTIONS: &[ModelModeOption] = &[
     ModelModeOption::SetBackend(BackendKind::Echo),
 ];
 
+/// Resolved entry displayed in the `Ctrl+P` Mode / Backend selector modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModelModeChoice {
+    pub option: ModelModeOption,
+    pub label: String,
+    pub model: Option<String>,
+    pub acp_agent: Option<String>,
+    pub available: Option<bool>,
+    pub is_active: bool,
+}
+
+/// Canonical model identifier used when selecting a specific native LLM provider.
+fn canonical_native_model(provider: LlmProviderKind) -> &'static str {
+    match provider {
+        LlmProviderKind::Anthropic => "anthropic/claude-sonnet-4-6",
+        LlmProviderKind::OpenAi => "openai/gpt-5.4",
+        LlmProviderKind::Gemini => "gemini/gemini-2.5-pro",
+    }
+}
+
+fn provider_display_name(provider: LlmProviderKind) -> &'static str {
+    match provider {
+        LlmProviderKind::Anthropic => "Anthropic",
+        LlmProviderKind::OpenAi => "OpenAI",
+        LlmProviderKind::Gemini => "Gemini",
+    }
+}
+
 /// Inline permission prompt currently awaiting user action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingApproval {
@@ -231,6 +261,16 @@ pub struct TuiApp {
     autonomy_mode: AutonomyMode,
     active_backend: BackendKind,
     model: Option<String>,
+    acp_agent: Option<String>,
+    explicit_backend: bool,
+    session_backend_known: bool,
+    settings_raw_toml: Option<SecretText>,
+    settings_sha256: Option<String>,
+    provider_keys: Vec<ProviderKeyStatus>,
+    available_backends: Vec<BackendAvailability>,
+    settings_loaded: bool,
+    startup_guidance_checked: bool,
+    startup_guidance_notice: Option<String>,
     input_tokens: u64,
     output_tokens: u64,
     rate_limit_notice: Option<String>,
@@ -304,6 +344,16 @@ impl TuiApp {
             autonomy_mode: AutonomyMode::Supervised,
             active_backend: BackendKind::Claude,
             model: None,
+            acp_agent: None,
+            explicit_backend: false,
+            session_backend_known: false,
+            settings_raw_toml: None,
+            settings_sha256: None,
+            provider_keys: Vec::new(),
+            available_backends: Vec::new(),
+            settings_loaded: false,
+            startup_guidance_checked: false,
+            startup_guidance_notice: None,
             input_tokens: 0,
             output_tokens: 0,
             rate_limit_notice: None,
@@ -369,6 +419,31 @@ impl TuiApp {
     #[must_use]
     pub fn active_backend(&self) -> BackendKind {
         self.active_backend
+    }
+
+    /// Configures whether the launch backend was explicitly chosen (or attached to an
+    /// existing session), suppressing first-launch default-backend guidance.
+    pub fn set_explicit_backend(&mut self, explicit: bool) {
+        self.explicit_backend = explicit;
+    }
+
+    /// Records the explicitly requested backend/model/agent for a newly created session.
+    pub fn set_initial_session_backend(
+        &mut self,
+        backend: Option<BackendKind>,
+        model: Option<String>,
+        acp_agent: Option<String>,
+    ) {
+        if let Some(backend) = backend {
+            self.active_backend = backend;
+            self.session_backend_known = true;
+        }
+        if model.is_some() {
+            self.model = model;
+        }
+        if acp_agent.is_some() {
+            self.acp_agent = acp_agent;
+        }
     }
 
     /// Returns the currently selected pending permission approval, if any.
@@ -503,6 +578,8 @@ impl TuiApp {
     /// Clears transcript entries and pending state before switching sessions.
     pub fn reset_for_session(&mut self, session_id: Option<String>) {
         self.session_id = session_id;
+        self.session_backend_known = false;
+        self.acp_agent = None;
         self.trust = None;
         self.checkpoints = None;
         if self.pending_extension_section.take().is_some() {
@@ -607,7 +684,415 @@ impl TuiApp {
 
     /// Opens the `Ctrl+P` Mode / Backend overlay modal.
     pub fn open_model_mode_modal(&mut self) {
+        self.startup_guidance_notice = None;
         self.active_modal = ActiveModal::ModelMode { selected: 0 };
+    }
+
+    /// Dismisses the `Ctrl+P` Mode / Backend modal and clears any guidance banner.
+    pub fn dismiss_model_mode_modal(&mut self) {
+        self.startup_guidance_notice = None;
+        self.close_modal();
+    }
+
+    /// Builds the ordered list of rows shown in `Ctrl+P`, expanding the Native entry
+    /// per configured provider key when key statuses are known.
+    pub(crate) fn model_mode_choices(&self) -> Vec<ModelModeChoice> {
+        let mut choices = Vec::new();
+        let default_model = self
+            .parsed_settings_config()
+            .map(|cfg| cfg.llm.default_model);
+        let active_native_provider = self
+            .model
+            .as_deref()
+            .or(default_model.as_deref())
+            .map(|m| parse_provider_and_model(m).0);
+        let configured_providers = self.configured_native_providers();
+        let mut seen_acp: Vec<&str> = Vec::new();
+
+        for opt in MODEL_MODE_OPTIONS {
+            match opt {
+                ModelModeOption::SetAutonomy(mode) => {
+                    choices.push(ModelModeChoice {
+                        option: opt.clone(),
+                        label: opt.label().to_string(),
+                        model: None,
+                        acp_agent: None,
+                        available: None,
+                        is_active: self.autonomy_mode == *mode,
+                    });
+                }
+                ModelModeOption::SetBackend(BackendKind::Native) => {
+                    if self.settings_loaded && !configured_providers.is_empty() {
+                        for provider in &configured_providers {
+                            let model = canonical_native_model(*provider);
+                            choices.push(ModelModeChoice {
+                                option: ModelModeOption::SetBackend(BackendKind::Native),
+                                label: format!(
+                                    "Backend: Native ({} — {model})",
+                                    provider_display_name(*provider)
+                                ),
+                                model: Some(model.to_string()),
+                                acp_agent: None,
+                                available: Some(true),
+                                is_active: self.active_backend == BackendKind::Native
+                                    && active_native_provider == Some(*provider),
+                            });
+                        }
+                    } else {
+                        choices.push(ModelModeChoice {
+                            option: opt.clone(),
+                            label: opt.label().to_string(),
+                            model: None,
+                            acp_agent: None,
+                            available: self.is_backend_available(BackendKind::Native, None, None),
+                            is_active: self.active_backend == BackendKind::Native,
+                        });
+                    }
+                }
+                ModelModeOption::SetBackend(backend) => {
+                    choices.push(ModelModeChoice {
+                        option: opt.clone(),
+                        label: opt.label().to_string(),
+                        model: None,
+                        acp_agent: None,
+                        available: self.is_backend_available(*backend, None, None),
+                        is_active: self.active_backend == *backend,
+                    });
+                }
+                ModelModeOption::SetAcpAgent(agent) => {
+                    seen_acp.push(agent);
+                    choices.push(ModelModeChoice {
+                        option: opt.clone(),
+                        label: opt.label().to_string(),
+                        model: None,
+                        acp_agent: Some((*agent).to_string()),
+                        available: self.is_backend_available(BackendKind::Acp, Some(agent), None),
+                        is_active: self.active_backend == BackendKind::Acp
+                            && self.acp_agent.as_deref() == Some(*agent),
+                    });
+                }
+            }
+        }
+
+        // Append any available custom ACP agents not in the built-in presets.
+        for entry in &self.available_backends {
+            if entry.backend == BackendKind::Acp
+                && entry.available
+                && let Some(agent) = entry.acp_agent.as_deref().filter(|s| !s.trim().is_empty())
+                && !seen_acp.contains(&agent)
+            {
+                choices.push(ModelModeChoice {
+                    option: ModelModeOption::SetAcpAgent("custom"),
+                    label: format!("ACP: {agent}"),
+                    model: None,
+                    acp_agent: Some(agent.to_string()),
+                    available: Some(true),
+                    is_active: self.active_backend == BackendKind::Acp
+                        && self.acp_agent.as_deref() == Some(agent),
+                });
+            }
+        }
+
+        choices
+    }
+
+    /// Applies the selected `Ctrl+P` item. When `remember_default` is `true`, only
+    /// backend/ACP items act and they also queue an `UpdateSettings` command.
+    pub(crate) fn apply_model_mode_choice(
+        &mut self,
+        selected: usize,
+        remember_default: bool,
+    ) -> Option<ClientCommand> {
+        let choice = self.model_mode_choices().into_iter().nth(selected)?;
+        match choice.option {
+            ModelModeOption::SetAutonomy(mode) => {
+                if remember_default {
+                    return None;
+                }
+                let sid = self.session_id.clone()?;
+                self.dismiss_model_mode_modal();
+                Some(ClientCommand::SetAutonomyMode {
+                    session_id: sid,
+                    mode,
+                })
+            }
+            ModelModeOption::SetBackend(backend) => {
+                self.dismiss_model_mode_modal();
+                self.switch_backend_command(backend, choice.model, None, remember_default)
+            }
+            ModelModeOption::SetAcpAgent(_) => {
+                self.dismiss_model_mode_modal();
+                self.switch_backend_command(
+                    BackendKind::Acp,
+                    None,
+                    choice.acp_agent,
+                    remember_default,
+                )
+            }
+        }
+    }
+
+    /// Builds a `SetSessionBackend` command for the current session and optionally
+    /// queues an `UpdateSettings` command persisting the selection as the default.
+    pub(crate) fn switch_backend_command(
+        &mut self,
+        backend: BackendKind,
+        model: Option<String>,
+        acp_agent: Option<String>,
+        remember_default: bool,
+    ) -> Option<ClientCommand> {
+        let sid = self.session_id.clone()?;
+        let resolved_model = if backend == BackendKind::Native && model.is_none() {
+            self.resolve_native_model_for_switch()
+        } else {
+            model
+        };
+        if remember_default {
+            self.queue_default_backend_update(
+                backend,
+                resolved_model.as_deref(),
+                acp_agent.as_deref(),
+            );
+        }
+        Some(ClientCommand::SetSessionBackend {
+            session_id: sid,
+            backend,
+            model: resolved_model,
+            acp_agent,
+            reasoning_effort: None,
+        })
+    }
+
+    fn queue_default_backend_update(
+        &mut self,
+        backend: BackendKind,
+        default_model: Option<&str>,
+        default_acp_agent: Option<&str>,
+    ) {
+        let base = self
+            .settings_raw_toml
+            .as_ref()
+            .map_or("", SecretText::expose);
+        match set_default_backend_toml(base, backend, default_model, default_acp_agent) {
+            Ok(updated) => {
+                self.outbox.push(ClientCommand::UpdateSettings {
+                    raw_toml: SecretText::new(updated),
+                    expected_sha256: self.settings_sha256.clone(),
+                });
+            }
+            Err(err) => {
+                self.push_system(format!(
+                    "switched backend for this session; could not save default in config.toml: {err}"
+                ));
+            }
+        }
+    }
+
+    fn parsed_settings_config(&self) -> Option<ZealConfig> {
+        let raw = self.settings_raw_toml.as_ref()?;
+        ZealConfig::parse(Path::new("config.toml"), raw.expose()).ok()
+    }
+
+    fn configured_native_providers(&self) -> Vec<LlmProviderKind> {
+        self.provider_keys
+            .iter()
+            .filter(|k| k.source != ApiKeySource::None)
+            .map(|k| k.provider)
+            .collect()
+    }
+
+    fn resolve_native_model_for_switch(&self) -> Option<String> {
+        let configured = self.configured_native_providers();
+        if configured.is_empty() {
+            return None;
+        }
+        let default_model = self
+            .parsed_settings_config()
+            .map(|cfg| cfg.llm.default_model)
+            .unwrap_or_else(|| ZealConfig::default().llm.default_model);
+        let default_provider = parse_provider_and_model(&default_model).0;
+        if configured.contains(&default_provider) {
+            None
+        } else {
+            Some(canonical_native_model(configured[0]).to_string())
+        }
+    }
+
+    fn is_backend_available(
+        &self,
+        backend: BackendKind,
+        acp_agent: Option<&str>,
+        model: Option<&str>,
+    ) -> Option<bool> {
+        if !self.settings_loaded {
+            return None;
+        }
+        match backend {
+            BackendKind::Echo => Some(true),
+            BackendKind::Claude | BackendKind::Codex => self
+                .available_backends
+                .iter()
+                .find(|entry| entry.backend == backend)
+                .map(|entry| entry.available),
+            BackendKind::Acp => {
+                if let Some(agent) = acp_agent {
+                    self.available_backends
+                        .iter()
+                        .find(|entry| {
+                            entry.backend == BackendKind::Acp
+                                && entry.acp_agent.as_deref() == Some(agent)
+                        })
+                        .map(|entry| entry.available)
+                } else {
+                    let configured = self.parsed_settings_config().map(|c| c.acp.default_agent);
+                    if let Some(agent) = configured.as_deref()
+                        && let Some(entry) = self.available_backends.iter().find(|entry| {
+                            entry.backend == BackendKind::Acp
+                                && entry.acp_agent.as_deref() == Some(agent)
+                        })
+                    {
+                        return Some(entry.available);
+                    }
+                    let acp_entries: Vec<&BackendAvailability> = self
+                        .available_backends
+                        .iter()
+                        .filter(|entry| entry.backend == BackendKind::Acp)
+                        .collect();
+                    if acp_entries.is_empty() {
+                        None
+                    } else {
+                        Some(acp_entries.iter().any(|entry| entry.available))
+                    }
+                }
+            }
+            BackendKind::Native => {
+                if self.provider_keys.is_empty() {
+                    return None;
+                }
+                let raw_model = model
+                    .map(str::to_string)
+                    .or_else(|| {
+                        self.parsed_settings_config()
+                            .map(|cfg| cfg.llm.default_model)
+                    })
+                    .unwrap_or_else(|| ZealConfig::default().llm.default_model);
+                let provider = parse_provider_and_model(&raw_model).0;
+                Some(
+                    self.provider_keys
+                        .iter()
+                        .any(|k| k.provider == provider && k.source != ApiKeySource::None),
+                )
+            }
+        }
+    }
+
+    fn apply_settings_state(
+        &mut self,
+        raw_toml: &SecretText,
+        sha256: &str,
+        provider_keys: &[ProviderKeyStatus],
+        available_backends: &[BackendAvailability],
+        problem: Option<&str>,
+    ) {
+        self.apply_preset(raw_toml, problem);
+        self.settings_raw_toml = Some(raw_toml.clone());
+        self.settings_sha256 = Some(sha256.to_string());
+        self.provider_keys = provider_keys.to_vec();
+        self.available_backends = available_backends.to_vec();
+        self.settings_loaded = true;
+
+        if problem.is_none()
+            && !self.explicit_backend
+            && !self.session_backend_known
+            && let Ok(config) = ZealConfig::parse(Path::new("config.toml"), raw_toml.expose())
+            && let Some(default_backend) = config.routing.default_backend
+        {
+            self.active_backend = default_backend;
+            if default_backend == BackendKind::Acp && self.acp_agent.is_none() {
+                self.acp_agent = Some(config.acp.default_agent);
+            }
+        }
+
+        self.maybe_run_startup_guidance();
+    }
+
+    fn maybe_run_startup_guidance(&mut self) {
+        if self.explicit_backend || self.startup_guidance_checked || !self.settings_loaded {
+            return;
+        }
+        if self.session_id.is_none() {
+            return;
+        }
+        let available = self.is_backend_available(
+            self.active_backend,
+            self.acp_agent.as_deref(),
+            self.model.as_deref(),
+        );
+        let Some(false) = available else {
+            if available == Some(true) {
+                self.startup_guidance_checked = true;
+            }
+            return;
+        };
+
+        self.startup_guidance_checked = true;
+        let unavailable_label = if self.active_backend == BackendKind::Acp {
+            match self.acp_agent.as_deref() {
+                Some(agent) => format!("acp:{agent}"),
+                None => "acp".to_string(),
+            }
+        } else {
+            self.active_backend.as_str().to_string()
+        };
+
+        let choices = self.model_mode_choices();
+        let usable: Vec<(usize, &ModelModeChoice)> = choices
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                c.available == Some(true)
+                    && !matches!(
+                        c.option,
+                        ModelModeOption::SetAutonomy(_)
+                            | ModelModeOption::SetBackend(BackendKind::Echo)
+                    )
+            })
+            .collect();
+
+        if let Some((first_idx, _)) = usable.first() {
+            let names: Vec<String> = usable
+                .iter()
+                .map(|(_, c)| {
+                    c.label
+                        .strip_prefix("Backend: ")
+                        .unwrap_or(&c.label)
+                        .to_string()
+                })
+                .collect();
+            self.push_system(format!(
+                "default backend '{unavailable_label}' is not available on this machine.\n\
+                 Available backends: {}.\n\
+                 Pick one below (Enter: use for this session, d: use & remember as default, Esc: dismiss), or use Ctrl+P / `/backend <name> [--default]`.",
+                names.join(", ")
+            ));
+            if self.active_modal == ActiveModal::None {
+                self.startup_guidance_notice = Some(format!(
+                    "'{unavailable_label}' is not available — choose a backend"
+                ));
+                self.active_modal = ActiveModal::ModelMode {
+                    selected: *first_idx,
+                };
+            }
+        } else {
+            self.push_system(format!(
+                "default backend '{unavailable_label}' is not available, and no alternative backend or API key is configured.\n\
+                 Configure a provider to start:\n\
+                   - API key: `zeal auth set-key anthropic|openai|gemini`, or set ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY, or press Ctrl+, -> Config\n\
+                   - External CLI: install Claude Code (`claude`) or Codex CLI (`codex`)\n\
+                   - Check readiness: `zeal health`\n\
+                   - Launch directly: `zeal --backend <claude|codex|native|acp|echo>`"
+            ));
+        }
     }
 
     /// Opens the `Ctrl+H` Backend Handoff overlay modal.
@@ -823,15 +1308,18 @@ impl TuiApp {
 
     /// Moves modal selection downward by one row, clamped to the active list length.
     pub fn modal_move_down(&mut self) {
+        if let ActiveModal::ModelMode { selected } = self.active_modal {
+            let max_idx = self.model_mode_choices().len().saturating_sub(1);
+            self.active_modal = ActiveModal::ModelMode {
+                selected: (selected + 1).min(max_idx),
+            };
+            return;
+        }
         match &mut self.active_modal {
-            ActiveModal::None => {}
+            ActiveModal::None | ActiveModal::ModelMode { .. } => {}
             ActiveModal::Sessions { selected } => {
                 // Sessions list includes a trailing "+ New session" entry.
                 let max_idx = self.sessions.len();
-                *selected = (*selected + 1).min(max_idx);
-            }
-            ActiveModal::ModelMode { selected } => {
-                let max_idx = MODEL_MODE_OPTIONS.len().saturating_sub(1);
                 *selected = (*selected + 1).min(max_idx);
             }
             ActiveModal::Handoff { selected } => {
@@ -890,18 +1378,30 @@ impl TuiApp {
                     self.clear_transcript();
                 }
                 self.session_id = Some(session_id);
+                if !self.explicit_backend
+                    && !self.session_backend_known
+                    && let Some(default_backend) = self
+                        .parsed_settings_config()
+                        .and_then(|c| c.routing.default_backend)
+                {
+                    self.active_backend = default_backend;
+                }
+                self.maybe_run_startup_guidance();
             }
             ServerEvent::SessionUpdated {
                 session_id,
                 autonomy_mode,
                 active_backend,
                 model,
+                acp_agent,
                 ..
             } => {
                 self.session_id = Some(session_id);
                 self.autonomy_mode = autonomy_mode;
                 self.active_backend = active_backend;
                 self.model = model;
+                self.acp_agent = acp_agent;
+                self.session_backend_known = true;
                 self.streaming_assistant = false;
                 self.streaming_thinking = false;
                 self.items.push(TranscriptItem::System(format!(
@@ -1244,6 +1744,7 @@ impl TuiApp {
                 ..
             } => {
                 self.active_backend = to_backend;
+                self.session_backend_known = true;
                 self.push_system(format!(
                     "── Handoff: {} -> {} ({}) ──",
                     from_backend.as_str(),
@@ -1350,12 +1851,18 @@ impl TuiApp {
                 raw_toml,
                 sha256,
                 provider_keys,
-                available_backends: _,
+                available_backends,
                 restart_required,
                 problem,
                 ..
             } => {
-                self.apply_preset(&raw_toml, problem.as_deref());
+                self.apply_settings_state(
+                    &raw_toml,
+                    &sha256,
+                    &provider_keys,
+                    &available_backends,
+                    problem.as_deref(),
+                );
                 self.settings.set_config(
                     raw_toml,
                     sha256,
@@ -1369,12 +1876,18 @@ impl TuiApp {
                 raw_toml,
                 sha256,
                 provider_keys,
-                available_backends: _,
+                available_backends,
                 restart_required,
                 problem,
                 ..
             } => {
-                self.apply_preset(&raw_toml, problem.as_deref());
+                self.apply_settings_state(
+                    &raw_toml,
+                    &sha256,
+                    &provider_keys,
+                    &available_backends,
+                    problem.as_deref(),
+                );
                 self.settings.set_config(
                     raw_toml,
                     sha256,
@@ -2383,31 +2896,57 @@ impl TuiApp {
     }
 
     fn render_model_mode_modal(&self, frame: &mut Frame, bounds: Rect, selected: usize) {
-        let area = modal_rect(65, 50, bounds);
+        let choices = self.model_mode_choices();
+        let area = modal_rect(72, 58, bounds);
         frame.render_widget(Clear, area);
 
         let width = area.width.saturating_sub(2);
         let height = usize::from(area.height.saturating_sub(2)).max(1);
-        let selected = selected.min(MODEL_MODE_OPTIONS.len().saturating_sub(1));
-        let lines: Vec<Line<'_>> = visible_window(MODEL_MODE_OPTIONS.len(), selected, height)
-            .map(|idx| {
-                let opt = &MODEL_MODE_OPTIONS[idx];
-                let marker = if idx == selected { "▶ " } else { "  " };
-                let style = if idx == selected {
-                    self.theme.selected()
-                } else {
-                    self.theme.text()
-                };
-                let text = format!("{marker}{}", opt.label());
-                Line::from(Span::styled(truncate_single_line(&text, width), style))
-            })
-            .collect();
+        let selected = selected.min(choices.len().saturating_sub(1));
+
+        let mut lines = Vec::new();
+        let mut choice_budget = height;
+        if let Some(notice) = &self.startup_guidance_notice
+            && height > 2
+        {
+            lines.push(Line::from(Span::styled(
+                truncate_single_line(&format!("[WARN] {notice}"), width),
+                self.theme.warning_bold(),
+            )));
+            lines.push(Line::from(""));
+            choice_budget = height.saturating_sub(2);
+        }
+        for idx in visible_window(choices.len(), selected, choice_budget) {
+            let choice = &choices[idx];
+            let marker = if idx == selected { "▶ " } else { "  " };
+            let status = if choice.is_active {
+                " [active]"
+            } else {
+                match choice.available {
+                    Some(true) => " [available]",
+                    Some(false) => " [unavailable]",
+                    None => "",
+                }
+            };
+            let style = if idx == selected {
+                self.theme.selected()
+            } else if choice.available == Some(false) {
+                self.theme.muted()
+            } else {
+                self.theme.text()
+            };
+            let text = format!("{marker}{}{status}", choice.label);
+            lines.push(Line::from(Span::styled(
+                truncate_single_line(&text, width),
+                style,
+            )));
+        }
 
         let modal = Paragraph::new(lines).block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(self.theme.border_focus())
-                .title("Mode / Backend (Enter: apply | Esc: close)"),
+                .title("Mode / Backend (Enter: use | d: use & default | Esc: close)"),
         );
         frame.render_widget(modal, area);
     }
@@ -5900,5 +6439,250 @@ mod tests {
         assert!(restored.contains("line4_END"), "{restored}");
         assert!(restored_cursor.x >= 1 && restored_cursor.x < 99);
         assert!(restored_cursor.y >= 1 && restored_cursor.y < 28);
+    }
+
+    fn settings_event(
+        raw_toml: &str,
+        sha256: &str,
+        provider_keys: Vec<ProviderKeyStatus>,
+        available_backends: Vec<BackendAvailability>,
+    ) -> EventEnvelope {
+        direct(ServerEvent::SettingsReloaded {
+            raw_toml: SecretText::new(raw_toml.to_string()),
+            sha256: sha256.to_string(),
+            provider_keys,
+            available_backends,
+            restart_required: Vec::new(),
+            problem: None,
+            sandbox_support: None,
+        })
+    }
+
+    #[test]
+    fn first_launch_offers_codex_without_switching_and_remembers_default_on_d() {
+        use crate::{UiAction, handle_terminal_event};
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        let available = vec![
+            BackendAvailability {
+                backend: BackendKind::Claude,
+                acp_agent: None,
+                available: false,
+            },
+            BackendAvailability {
+                backend: BackendKind::Codex,
+                acp_agent: None,
+                available: true,
+            },
+        ];
+        let keys = vec![
+            ProviderKeyStatus {
+                provider: LlmProviderKind::Anthropic,
+                source: ApiKeySource::None,
+            },
+            ProviderKeyStatus {
+                provider: LlmProviderKind::OpenAi,
+                source: ApiKeySource::None,
+            },
+            ProviderKeyStatus {
+                provider: LlmProviderKind::Gemini,
+                source: ApiKeySource::None,
+            },
+        ];
+        app.apply_event(settings_event("", "sha-empty", keys, available));
+
+        // Never silently switch to another backend.
+        assert_eq!(app.active_backend(), BackendKind::Claude);
+        let ActiveModal::ModelMode { selected } = *app.active_modal() else {
+            panic!(
+                "expected ModelMode guidance modal, got {:?}",
+                app.active_modal()
+            );
+        };
+        assert_eq!(
+            app.model_mode_choices()[selected].option,
+            ModelModeOption::SetBackend(BackendKind::Codex)
+        );
+        let rendered = render_to_string(&app, 100, 30);
+        assert!(rendered.contains("Codex CLI"), "{rendered}");
+        assert!(rendered.contains("[available]"), "{rendered}");
+        assert!(rendered.contains("[unavailable]"), "{rendered}");
+
+        // Pressing `d` switches this session AND persists `[routing] default_backend = "codex"`.
+        let action = handle_terminal_event(
+            &mut app,
+            crossterm::event::Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char('d'),
+                KeyModifiers::NONE,
+                KeyEventKind::Press,
+            )),
+        );
+        assert_eq!(
+            action,
+            UiAction::SendCommand(ClientCommand::SetSessionBackend {
+                session_id: "s1".to_string(),
+                backend: BackendKind::Codex,
+                model: None,
+                acp_agent: None,
+                reasoning_effort: None,
+            })
+        );
+        let outbox = app.take_commands();
+        assert_eq!(outbox.len(), 1);
+        match &outbox[0] {
+            ClientCommand::UpdateSettings {
+                raw_toml,
+                expected_sha256,
+            } => {
+                assert_eq!(expected_sha256.as_deref(), Some("sha-empty"));
+                let parsed = ZealConfig::parse(Path::new("config.toml"), raw_toml.expose())
+                    .expect("valid updated config");
+                assert_eq!(parsed.routing.default_backend, Some(BackendKind::Codex));
+            }
+            other => panic!("expected UpdateSettings, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn first_launch_offers_native_openai_model_when_only_openai_key_exists() {
+        use crate::{UiAction, handle_terminal_event};
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        let available = vec![
+            BackendAvailability {
+                backend: BackendKind::Claude,
+                acp_agent: None,
+                available: false,
+            },
+            BackendAvailability {
+                backend: BackendKind::Codex,
+                acp_agent: None,
+                available: false,
+            },
+        ];
+        let keys = vec![
+            ProviderKeyStatus {
+                provider: LlmProviderKind::Anthropic,
+                source: ApiKeySource::None,
+            },
+            ProviderKeyStatus {
+                provider: LlmProviderKind::OpenAi,
+                source: ApiKeySource::Keychain,
+            },
+            ProviderKeyStatus {
+                provider: LlmProviderKind::Gemini,
+                source: ApiKeySource::None,
+            },
+        ];
+        app.apply_event(settings_event("", "sha-oai", keys, available));
+
+        assert_eq!(app.active_backend(), BackendKind::Claude);
+        let ActiveModal::ModelMode { selected } = *app.active_modal() else {
+            panic!(
+                "expected ModelMode guidance modal, got {:?}",
+                app.active_modal()
+            );
+        };
+        assert_eq!(
+            app.model_mode_choices()[selected].model.as_deref(),
+            Some("openai/gpt-5.4")
+        );
+
+        let action = handle_terminal_event(
+            &mut app,
+            crossterm::event::Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                KeyEventKind::Press,
+            )),
+        );
+        assert_eq!(
+            action,
+            UiAction::SendCommand(ClientCommand::SetSessionBackend {
+                session_id: "s1".to_string(),
+                backend: BackendKind::Native,
+                model: Some("openai/gpt-5.4".to_string()),
+                acp_agent: None,
+                reasoning_effort: None,
+            })
+        );
+        assert!(app.take_commands().is_empty());
+    }
+
+    #[test]
+    fn first_launch_with_no_providers_shows_setup_guidance_without_modal() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        let available = vec![
+            BackendAvailability {
+                backend: BackendKind::Claude,
+                acp_agent: None,
+                available: false,
+            },
+            BackendAvailability {
+                backend: BackendKind::Codex,
+                acp_agent: None,
+                available: false,
+            },
+        ];
+        let keys = vec![
+            ProviderKeyStatus {
+                provider: LlmProviderKind::Anthropic,
+                source: ApiKeySource::None,
+            },
+            ProviderKeyStatus {
+                provider: LlmProviderKind::OpenAi,
+                source: ApiKeySource::None,
+            },
+            ProviderKeyStatus {
+                provider: LlmProviderKind::Gemini,
+                source: ApiKeySource::None,
+            },
+        ];
+        app.apply_event(settings_event("", "sha-none", keys, available));
+
+        assert_eq!(app.active_modal(), &ActiveModal::None);
+        assert_eq!(app.active_backend(), BackendKind::Claude);
+        let rendered = render_to_string(&app, 120, 30);
+        assert!(rendered.contains("zeal auth set-key"), "{rendered}");
+        assert!(rendered.contains("ANTHROPIC_API_KEY"), "{rendered}");
+        assert!(rendered.contains("zeal health"), "{rendered}");
+        assert!(rendered.contains("zeal --backend"), "{rendered}");
+    }
+
+    #[test]
+    fn explicit_backend_or_saved_default_skips_claude_unavailable_guidance() {
+        let available = vec![
+            BackendAvailability {
+                backend: BackendKind::Claude,
+                acp_agent: None,
+                available: false,
+            },
+            BackendAvailability {
+                backend: BackendKind::Codex,
+                acp_agent: None,
+                available: true,
+            },
+        ];
+
+        // Explicit --backend skips guidance.
+        let mut explicit_app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        explicit_app.set_explicit_backend(true);
+        explicit_app.set_initial_session_backend(Some(BackendKind::Codex), None, None);
+        explicit_app.apply_event(settings_event("", "sha-1", Vec::new(), available.clone()));
+        assert_eq!(explicit_app.active_modal(), &ActiveModal::None);
+        assert_eq!(explicit_app.active_backend(), BackendKind::Codex);
+
+        // Saved [routing] default_backend = "codex" skips guidance without nagging.
+        let mut saved_app = TuiApp::new(ConnectionMode::Daemon, Some("s2".to_string()));
+        saved_app.apply_event(settings_event(
+            "[routing]\ndefault_backend = \"codex\"\n",
+            "sha-2",
+            Vec::new(),
+            available,
+        ));
+        assert_eq!(saved_app.active_modal(), &ActiveModal::None);
+        assert_eq!(saved_app.active_backend(), BackendKind::Codex);
     }
 }
