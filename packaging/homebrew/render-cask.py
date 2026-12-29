@@ -39,15 +39,21 @@ def validate_sha256(raw: str) -> str:
     return digest.lower()
 
 
+URL_ASSET_RE = re.compile(r"^[A-Za-z0-9._~-]+\.dmg$")
+
+
 def validate_url(url: str, version: str) -> str:
     cleaned = url.strip()
+    if any(ch in cleaned for ch in ('"', "\\", "#")) or any(ord(ch) < 33 or ord(ch) == 127 for ch in cleaned):
+        raise CaskRenderError(f"release URL contains disallowed characters: {cleaned!r}")
     expected_prefix = f"{ALLOWED_URL_PREFIX}v{version}/"
     if not cleaned.startswith(expected_prefix):
         raise CaskRenderError(
             f"release URL must start with {expected_prefix!r}: {cleaned!r}"
         )
-    if not cleaned.endswith(".dmg"):
-        raise CaskRenderError(f"release URL must point to a .dmg asset: {cleaned!r}")
+    asset = cleaned[len(expected_prefix):]
+    if not URL_ASSET_RE.match(asset) or ".." in asset:
+        raise CaskRenderError(f"release URL asset name is invalid: {asset!r}")
     return cleaned
 
 
@@ -67,7 +73,7 @@ def render_cask(
         clean_url = validate_url(url, clean_version)
         rendered = re.sub(
             r'url "https://github\.com/P541M/zeal/releases/download/v#\{version\}/Zeal-#\{version\}-aarch64-apple-darwin\.dmg"',
-            f'url "{clean_url}"',
+            lambda _: f'url "{clean_url}"',
             rendered,
             count=1,
         )

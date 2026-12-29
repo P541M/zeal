@@ -17,15 +17,17 @@ cask "zeal" do
   depends_on macos: ">= :ventura"
 
   app "Zeal.app"
-  binary "#{appdir}/Zeal.app/Contents/MacOS/zeal-bin", target: "zeal"
+  binary "#{appdir}/Zeal.app/Contents/MacOS/zeal", target: "zeal"
 
   postflight do
+    require "fileutils"
     state_dir = File.join(Dir.home, ".local", "state", "zeal")
     FileUtils.mkdir_p(state_dir, mode: 0o700) unless Dir.exist?(state_dir)
     File.write(File.join(state_dir, ".install-source"), "homebrew\n")
   end
 
-  uninstall quit: "io.github.p541m.zeal"
+  uninstall quit:   "io.github.p541m.zeal",
+            delete: "~/.local/state/zeal/.install-source"
 
   zap trash: [
     "~/.config/zeal",

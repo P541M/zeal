@@ -5,7 +5,7 @@
 #   ./packaging/macos/install-cli.sh [options]
 #
 # Options:
-#   --source <path>       Path to the zeal binary (default: /Applications/Zeal.app/Contents/MacOS/zeal-bin)
+#   --source <path>       Path to the zeal binary (default: /Applications/Zeal.app/Contents/MacOS/zeal)
 #   --install-dir <dir>   Target bin directory (default: /opt/homebrew/bin, /usr/local/bin, or ~/.local/bin)
 #   --force               Replace an existing zeal symlink or file at the destination
 #   --uninstall           Remove the zeal symlink from --install-dir
@@ -42,14 +42,12 @@ pick_default_install_dir() {
 }
 
 pick_default_source() {
-  if [[ -x /Applications/Zeal.app/Contents/MacOS/zeal-bin ]]; then
-    printf '/Applications/Zeal.app/Contents/MacOS/zeal-bin'
-  elif [[ -x /Applications/Zeal.app/Contents/MacOS/zeal ]]; then
+  if [[ -x /Applications/Zeal.app/Contents/MacOS/zeal ]]; then
     printf '/Applications/Zeal.app/Contents/MacOS/zeal'
-  elif [[ -x "$HOME/Applications/Zeal.app/Contents/MacOS/zeal-bin" ]]; then
-    printf '%s/Applications/Zeal.app/Contents/MacOS/zeal-bin' "$HOME"
+  elif [[ -x "$HOME/Applications/Zeal.app/Contents/MacOS/zeal" ]]; then
+    printf '%s/Applications/Zeal.app/Contents/MacOS/zeal' "$HOME"
   else
-    printf '/Applications/Zeal.app/Contents/MacOS/zeal-bin'
+    printf '/Applications/Zeal.app/Contents/MacOS/zeal'
   fi
 }
 

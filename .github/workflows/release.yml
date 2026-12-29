@@ -554,6 +554,12 @@ jobs:
         with:
           toolchain: stable
 
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-macos-nightly
+          save-if: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.event == 'push' }}
+
       - name: Build unsigned nightly macOS files
         shell: bash
         env:
@@ -595,7 +601,7 @@ jobs:
 
   publish-nightly:
     name: Publish nightly prerelease
-    needs: [plan, build-windows-nightly, build-linux-nightly]
+    needs: [plan, build-windows-nightly, build-linux-nightly, build-macos-nightly]
     if: needs.plan.outputs.build_nightly == 'true' && needs.plan.outputs.dry_run != 'true' && needs.plan.outputs.paused != 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -620,6 +626,12 @@ jobs:
           name: linux-nightly-files
           path: target/release-files-linux
 
+      - name: Download macOS nightly files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-nightly-files
+          path: target/release-files-macos
+
       - name: Verify checksums and publish rolling nightly prerelease
         shell: bash
         env:
@@ -634,18 +646,27 @@ jobs:
           set -euo pipefail
           files=target/release-files
           linux_files=target/release-files-linux
+          macos_files=target/release-files-macos
           exe="zeal-$VERSION-x86_64-pc-windows-msvc.exe"
           setup="zeal-$VERSION-setup.exe"
           linux_bin="zeal-$VERSION-x86_64-unknown-linux-gnu"
           linux_tar="zeal-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
           linux_cli_tar="zeal-$VERSION-x86_64-unknown-linux-gnu-cli.tar.gz"
           linux_deb="zeal_${VERSION}_amd64.deb"
+          macos_bin="zeal-$VERSION-aarch64-apple-darwin"
+          macos_dmg="Zeal-$VERSION-aarch64-apple-darwin.dmg"
+          macos_app_zip="Zeal-$VERSION-aarch64-apple-darwin.app.zip"
+          macos_cli_tar="zeal-$VERSION-aarch64-apple-darwin-cli.tar.gz"
 
-          # Merge Linux artifacts and checksums into the unified release directory.
+          # Merge Linux and macOS artifacts and checksums into the unified release directory.
           for f in "$linux_bin" "$linux_tar" "$linux_cli_tar" "$linux_deb"; do
             cp "$linux_files/$f" "$files/$f"
           done
           cat "$linux_files/SHA256SUMS.linux" >> "$files/SHA256SUMS"
+          for f in "$macos_bin" "$macos_dmg" "$macos_app_zip" "$macos_cli_tar"; do
+            cp "$macos_files/$f" "$files/$f"
+          done
+          cat "$macos_files/SHA256SUMS.macos" >> "$files/SHA256SUMS"
 
           # Re-check recency immediately before mutating the rolling nightly tag.
           current_nightly_sha=""
@@ -699,7 +720,11 @@ jobs:
             --require "$linux_bin" \
             --require "$linux_tar" \
             --require "$linux_cli_tar" \
-            --require "$linux_deb"
+            --require "$linux_deb" \
+            --require "$macos_bin" \
+            --require "$macos_dmg" \
+            --require "$macos_app_zip" \
+            --require "$macos_cli_tar"
 
           notes_args=(
             --channel nightly
@@ -734,6 +759,10 @@ jobs:
             "$linux_tar"
             "$linux_cli_tar"
             "$linux_deb"
+            "$macos_bin"
+            "$macos_dmg"
+            "$macos_app_zip"
+            "$macos_cli_tar"
             "SHA256SUMS"
             "defender-scan-report.json"
             "defender-scan-report.txt"
@@ -998,6 +1027,12 @@ jobs:
         with:
           toolchain: stable
 
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-macos-stable
+          save-if: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.event == 'push' }}
+
       - name: Build stable macOS files
         shell: bash
         env:
@@ -1073,6 +1108,16 @@ jobs:
             --sign-only \
             --clean-app-dir
 
+      - name: Re-verify macOS bundle, CLI tarball, IPC, and checksums after signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./packaging/macos/build.sh \
+            --version "$VERSION" \
+            --channel stable \
+            --target aarch64-apple-darwin \
+            --verify-only
+
       - name: Upload signed macOS release files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1082,7 +1127,7 @@ jobs:
 
   sign:
     name: Sign and draft
-    needs: [plan, build, build-linux-stable]
+    needs: [plan, build, build-linux-stable, sign-macos]
     # Only verified non-dry-run stable releases enter the protected `release` environment.
     if: needs.plan.outputs.build_stable == 'true' && needs.plan.outputs.dry_run != 'true' && needs.plan.outputs.paused != 'true'
     runs-on: windows-latest
@@ -1117,6 +1162,12 @@ jobs:
         with:
           name: linux-release-files
           path: target/release-files-linux
+
+      - name: Download signed macOS release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-signed-release-files
+          path: target/release-files-macos
 
       - name: Download the signing tool
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1209,7 +1260,7 @@ jobs:
           ./packaging/windows/defender-scan.ps1 -Files @($exe, $setup) -ReportDir 'target/release-files' -CommitSha $env:TARGET_SHA -Version $env:VERSION -Channel stable -AllowSignatureUpdateWarning
           if ($LASTEXITCODE -ne 0) { throw 'Microsoft Defender scan failed for signed executables' }
 
-      - name: Merge Linux release files and verify final checksums
+      - name: Merge Linux and macOS release files and verify final checksums
         shell: bash
         run: |
           set -euo pipefail
@@ -1217,10 +1268,18 @@ jobs:
           linux_tar="zeal-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
           linux_cli_tar="zeal-$VERSION-x86_64-unknown-linux-gnu-cli.tar.gz"
           linux_deb="zeal_${VERSION}_amd64.deb"
+          macos_bin="zeal-$VERSION-aarch64-apple-darwin"
+          macos_dmg="Zeal-$VERSION-aarch64-apple-darwin.dmg"
+          macos_app_zip="Zeal-$VERSION-aarch64-apple-darwin.app.zip"
+          macos_cli_tar="zeal-$VERSION-aarch64-apple-darwin-cli.tar.gz"
           for f in "$linux_bin" "$linux_tar" "$linux_cli_tar" "$linux_deb"; do
             cp "target/release-files-linux/$f" "target/release-files/$f"
           done
           cat "target/release-files-linux/SHA256SUMS.linux" >> target/release-files/SHA256SUMS
+          for f in "$macos_bin" "$macos_dmg" "$macos_app_zip" "$macos_cli_tar" macos-signing-status.txt; do
+            cp "target/release-files-macos/$f" "target/release-files/$f"
+          done
+          cat "target/release-files-macos/SHA256SUMS.macos" >> target/release-files/SHA256SUMS
           python3 packaging/scripts/check-release.py verify-sums \
             --dir target/release-files \
             --require "zeal-$VERSION-x86_64-pc-windows-msvc.exe" \
@@ -1228,7 +1287,11 @@ jobs:
             --require "$linux_bin" \
             --require "$linux_tar" \
             --require "$linux_cli_tar" \
-            --require "$linux_deb"
+            --require "$linux_deb" \
+            --require "$macos_bin" \
+            --require "$macos_dmg" \
+            --require "$macos_app_zip" \
+            --require "$macos_cli_tar"
 
       - name: Write and sign the manifest
         shell: bash
@@ -1241,7 +1304,8 @@ jobs:
           tool=../release-tool/release_tool.exe
           "$tool" manifest "$VERSION" "$(date -u +%F)" \
             "zeal-$VERSION-x86_64-pc-windows-msvc.exe" \
-            "zeal-$VERSION-x86_64-unknown-linux-gnu" > release.json
+            "zeal-$VERSION-x86_64-unknown-linux-gnu" \
+            "zeal-$VERSION-aarch64-apple-darwin" > release.json
           "$tool" sign release.json > release.json.sig
           "$tool" verify release.json release.json.sig "$PUBLIC_KEY"
 
@@ -1249,12 +1313,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          macos_signed="false"
+          if grep -qx 'signed=true' target/release-files/macos-signing-status.txt; then
+            macos_signed="true"
+          fi
           notes_args=(
             --channel stable
             --version "$VERSION"
             --commit "$TARGET_SHA"
             --build-date "$BUILD_DATE"
             --signed "$HAS_CERTIFICATE"
+            --macos-signed "$macos_signed"
             --defender-report target/release-files/defender-scan-report.json
             --output target/release-files/release-notes.md
           )
@@ -1308,6 +1377,11 @@ jobs:
             "$files/zeal-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
             "$files/zeal-$VERSION-x86_64-unknown-linux-gnu-cli.tar.gz"
             "$files/zeal_${VERSION}_amd64.deb"
+            "$files/zeal-$VERSION-aarch64-apple-darwin"
+            "$files/Zeal-$VERSION-aarch64-apple-darwin.dmg"
+            "$files/Zeal-$VERSION-aarch64-apple-darwin.app.zip"
+            "$files/zeal-$VERSION-aarch64-apple-darwin-cli.tar.gz"
+            "$files/macos-signing-status.txt"
             "$files/SHA256SUMS"
             "$files/release.json"
             "$files/release.json.sig"
@@ -1402,14 +1476,20 @@ jobs:
           linux_tar="zeal-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
           linux_cli_tar="zeal-$VERSION-x86_64-unknown-linux-gnu-cli.tar.gz"
           linux_deb="zeal_${VERSION}_amd64.deb"
-          # Exact asset allowlist (Wave 2 #113/#112: extend with macOS artifacts here).
+          macos_bin="zeal-$VERSION-aarch64-apple-darwin"
+          macos_dmg="Zeal-$VERSION-aarch64-apple-darwin.dmg"
+          macos_app_zip="Zeal-$VERSION-aarch64-apple-darwin.app.zip"
+          macos_cli_tar="zeal-$VERSION-aarch64-apple-darwin-cli.tar.gz"
+          # Exact asset allowlist matching `sign` draft uploads.
           python3 -c '
           import pathlib, sys
           actual = sorted(p.name for p in pathlib.Path("draft-files").iterdir())
           expected = sorted(sys.argv[1:])
           if actual != expected:
               sys.exit(f"draft asset mismatch: actual={actual}, expected={expected}")
-          ' "$exe" "$setup" "$linux_bin" "$linux_tar" "$linux_cli_tar" "$linux_deb" SHA256SUMS release.json release.json.sig defender-scan-report.json defender-scan-report.txt
+          ' "$exe" "$setup" "$linux_bin" "$linux_tar" "$linux_cli_tar" "$linux_deb" \
+            "$macos_bin" "$macos_dmg" "$macos_app_zip" "$macos_cli_tar" macos-signing-status.txt \
+            SHA256SUMS release.json release.json.sig defender-scan-report.json defender-scan-report.txt
 
           python3 packaging/scripts/check-release.py verify-sums \
             --dir draft-files \
@@ -1418,9 +1498,13 @@ jobs:
             --require "$linux_bin" \
             --require "$linux_tar" \
             --require "$linux_cli_tar" \
-            --require "$linux_deb"
+            --require "$linux_deb" \
+            --require "$macos_bin" \
+            --require "$macos_dmg" \
+            --require "$macos_app_zip" \
+            --require "$macos_cli_tar"
 
-          for f in SHA256SUMS release.json release.json.sig defender-scan-report.json; do
+          for f in SHA256SUMS release.json release.json.sig defender-scan-report.json macos-signing-status.txt; do
             cmp -s "expected-files/$f" "draft-files/$f" || {
               echo "::error::Draft asset $f does not match signed-release-files artifact."
               exit 1

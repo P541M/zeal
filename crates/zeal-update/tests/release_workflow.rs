@@ -68,9 +68,11 @@ fn build_and_nightly_jobs_have_no_secrets() {
         "  plan:",
         "  build-windows-nightly:",
         "  build-linux-nightly:",
+        "  build-macos-nightly:",
         "  publish-nightly:",
         "  build:",
         "  build-linux-stable:",
+        "  build-macos-stable:",
     ] {
         let body = block(&text, job);
         assert!(!body.contains("secrets."), "{job} must not access secrets");
@@ -84,6 +86,8 @@ fn build_and_nightly_jobs_have_no_secrets() {
         "  build-windows-nightly:",
         "  build-linux-nightly:",
         "  build-linux-stable:",
+        "  build-macos-nightly:",
+        "  build-macos-stable:",
     ] {
         let body = block(&text, build_job);
         assert!(
@@ -101,8 +105,20 @@ fn build_and_nightly_jobs_have_no_secrets() {
 #[test]
 fn stable_release_is_draft_until_auto_publish_is_enabled() {
     let text = workflow();
+    let sign_macos = block(&text, "  sign-macos:");
+    assert!(sign_macos.contains("environment: release"), "{sign_macos}");
+    assert!(sign_macos.contains("contents: read"), "{sign_macos}");
+    assert!(!sign_macos.contains("contents: write"), "{sign_macos}");
+    let sign_macos_job_env = block(&sign_macos, "    env:");
+    assert!(
+        !sign_macos_job_env.contains("APPLE_"),
+        "APPLE_* secrets must be step-scoped, not job-scoped:\n{sign_macos_job_env}"
+    );
+
     let sign = block(&text, "  sign:");
     assert!(sign.contains("environment: release"), "{sign}");
+    assert!(sign.contains("sign-macos"), "{sign}");
+    assert!(sign.contains("--macos-signed"), "{sign}");
     assert!(sign.contains("--draft"), "{sign}");
     assert!(sign.contains("--verify-tag"), "{sign}");
     assert!(sign.contains("defender-scan.ps1"), "{sign}");

@@ -33,7 +33,9 @@ class RenderCaskTests(unittest.TestCase):
         self.assertIn("depends_on arch: :arm64", rendered)
         self.assertIn('depends_on macos: ">= :ventura"', rendered)
         self.assertIn('app "Zeal.app"', rendered)
-        self.assertIn('binary "#{appdir}/Zeal.app/Contents/MacOS/zeal-bin", target: "zeal"', rendered)
+        self.assertIn('binary "#{appdir}/Zeal.app/Contents/MacOS/zeal", target: "zeal"', rendered)
+        self.assertIn('require "fileutils"', rendered)
+        self.assertIn('delete: "~/.local/state/zeal/.install-source"', rendered)
         self.assertIn(".install-source", rendered)
         self.assertIn('"homebrew\\n"', rendered)
         self.assertIn('"~/.config/zeal"', rendered)
@@ -80,6 +82,12 @@ class RenderCaskTests(unittest.TestCase):
             "https://github.com/P541M/zeal/releases/download/v0.1.9/Zeal-0.1.9-aarch64-apple-darwin.dmg",
             "https://github.com/P541M/zeal/releases/download/v0.2.0/zeal-0.2.0-aarch64-apple-darwin.zip",
             "http://github.com/P541M/zeal/releases/download/v0.2.0/Zeal-0.2.0-aarch64-apple-darwin.dmg",
+            "https://github.com/P541M/zeal/releases/download/v0.2.0/Zeal-0.2.0-#{`id`}.dmg",
+            'https://github.com/P541M/zeal/releases/download/v0.2.0/Zeal-0.2.0-".dmg',
+            "https://github.com/P541M/zeal/releases/download/v0.2.0/Zeal-0.2.0-\\n.dmg",
+            "https://github.com/P541M/zeal/releases/download/v0.2.0/Zeal 0.2.0.dmg",
+            "https://github.com/P541M/zeal/releases/download/v0.2.0/Zeal-0.2.0\x00.dmg",
+            "https://github.com/P541M/zeal/releases/download/v0.2.0/../v0.1.9/Zeal-0.1.9.dmg",
         ]:
             with self.subTest(url=bad_url):
                 with self.assertRaises(render_cask_mod.CaskRenderError):

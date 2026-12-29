@@ -52,17 +52,15 @@ Never clear quarantine on a file whose checksum you have not verified.
 | `zeal-<version>-aarch64-apple-darwin` | Standalone full desktop+CLI Mach-O binary (`zeal-update` target naming; no `.exe` suffix) |
 | `Zeal-<version>-aarch64-apple-darwin.dmg` | Drag-and-drop disk image containing `Zeal.app` and an `/Applications` symlink |
 | `Zeal-<version>-aarch64-apple-darwin.app.zip` | Lossless `ditto` archive of `Zeal.app` preserving executable bits and symlinks |
-| `zeal-<version>-aarch64-apple-darwin-cli.tar.gz` | Optional lightweight `--no-default-features` CLI/TUI binary (no `zeal-gui` / `gpui`) |
+| `zeal-<version>-aarch64-apple-darwin-cli.tar.gz` | Optional lightweight `--no-default-features` CLI/TUI archive (`zeal`, `install-cli.sh`, `LICENSE-APACHE`, `LICENSE-MIT`; no `zeal-gui` / `gpui` / AppKit / Metal) |
+| `macos-signing-status.txt` | Machine-readable macOS signing & notarization status (`signed=true\|false`, `notarized=true\|false`) |
 | `SHA256SUMS.macos` | Standard `<64-hex>  <filename>` SHA-256 checksums for all emitted artifacts |
 
 ### `Zeal.app` Bundle Layout
 
-- `Contents/Info.plist`: `CFBundleIdentifier = io.github.p541m.zeal`, `CFBundleName = Zeal`, `CFBundleExecutable = zeal`, `LSMinimumSystemVersion = 13.0`, `NSHighResolutionCapable = true`, `CFBundlePackageType = APPL`.
-- `Contents/MacOS/zeal`: POSIX LaunchServices entry point. Opens `zeal-bin gui --launcher` when launched from Finder, Spotlight, or the Dock (so `/` is never treated as a workspace) and forwards arguments verbatim for CLI invocations.
-- `Contents/MacOS/zeal-bin`: Compiled Rust Mach-O executable.
+- `Contents/Info.plist`: `CFBundleIdentifier = io.github.p541m.zeal`, `CFBundleName = Zeal`, `CFBundleExecutable = zeal`, `LSMinimumSystemVersion = 13.0`, `NSHighResolutionCapable = true`, `CFBundlePackageType = APPL`, and 3-segment `CFBundleVersion`.
+- `Contents/MacOS/zeal`: Compiled Rust Mach-O executable. On macOS, `zeal-cli` strips LaunchServices `-psn_*` flags and launches `gui --launcher` automatically when `XPC_SERVICE_NAME` starts with `application.` and no CLI arguments are provided (so Finder/Spotlight/Dock never treat `/` as a workspace).
 - `Contents/Resources/README.txt`: Package metadata and CLI symlink hint.
-
-*Follow-up:* Moving Finder/`-psn_*` detection directly into `zeal-cli` would let `Contents/MacOS/zeal` be the Mach-O binary itself without a shell entry point.
 
 ### Entitlements
 
@@ -111,16 +109,16 @@ brew uninstall --cask zeal
 
 The cask:
 - requires `arch: :arm64` and `macos: ">= :ventura"`,
-- installs `Zeal.app` into `/Applications` and links `zeal-bin` as `zeal`,
+- installs `Zeal.app` into `/Applications` and links `Contents/MacOS/zeal` as `zeal`,
 - writes `homebrew` to `~/.local/state/zeal/.install-source` during `postflight`,
-- preserves `~/.config/zeal`, `~/.local/state/zeal`, and macOS Keychain entries on normal upgrade/uninstall,
+- removes `~/.local/state/zeal/.install-source` on normal uninstall while preserving `~/.config/zeal`, `~/.local/state/zeal`, and macOS Keychain entries,
 - removes `~/.config/zeal` and `~/.local/state/zeal` only on `brew uninstall --zap --cask zeal`.
 
 ## Upgrading & Uninstalling
 
-- **Homebrew:** Stop any active daemon (`zeal daemon stop`), then run `brew upgrade --cask zeal`. Do not run `zeal update` against a signed `Zeal.app` bundle, as mutating `Contents/MacOS/zeal-bin` in place invalidates the app signature.
+- **Homebrew:** Stop any active daemon (`zeal daemon stop`), then run `brew upgrade --cask zeal`. Do not run `zeal update` against a signed `Zeal.app` bundle, as mutating `Contents/MacOS/zeal` in place invalidates the app signature.
 - **DMG / `Zeal.app`:** Stop the daemon (`zeal daemon stop`), download the newer `.dmg`, and replace `/Applications/Zeal.app`.
-- **Standalone CLI binary:** Once multi-platform release manifests (`#112`) are live, standalone `zeal-<version>-aarch64-apple-darwin` installs can self-update with `zeal update` (verified via Ed25519 signature and SHA-256).
+- **Standalone CLI binary:** Standalone `zeal-<version>-aarch64-apple-darwin` installs can self-update with `zeal update` (verified via Ed25519 signature and SHA-256).
 - **Uninstall (DMG):** Run `zeal daemon stop`, remove `/Applications/Zeal.app`, and run `./packaging/macos/install-cli.sh --uninstall`. Your config (`~/.config/zeal`), sessions (`~/.local/state/zeal`), and macOS Keychain entries (`service: zeal`) are kept unless you explicitly delete them.
 
 ## Building & Verifying Locally on macOS

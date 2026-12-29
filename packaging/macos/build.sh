@@ -17,8 +17,8 @@
 #   --skip-dmg            Do not create Zeal-<version>-<target>.dmg
 #   --skip-cli-archive    Do not build the lightweight --no-default-features CLI tarball
 #   --clean-app-dir       Remove unpacked Zeal.app after producing .dmg and .app.zip
-#   --sign-only           Sign/notarize prebuilt artifacts in --out-dir (no Cargo build)
-#   --verify-only         Verify bundle metadata, --version, health, IPC perms, and sums
+#   --sign-only           Verify checksums, sign/notarize prebuilt artifacts (no Cargo build)
+#   --verify-only         Verify bundle metadata, --version, CLI tarball, health, IPC perms, and sums
 #   -h, --help            Show this help message
 #
 # Signing / notarization environment variables (all 6 required together when signing):
@@ -36,6 +36,7 @@ REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 PLIST_TEMPLATE="$SCRIPT_DIR/Info.plist.template"
 ENTITLEMENTS="$SCRIPT_DIR/entitlements.plist"
 SUMS_FILE="SHA256SUMS.macos"
+SIGNING_STATUS_FILE="macos-signing-status.txt"
 
 VERSION=""
 CHANNEL="stable"
@@ -100,6 +101,14 @@ sha256_file() {
   else
     die "neither shasum nor sha256sum is available"
   fi
+}
+
+write_signing_status() {
+  local dir="$1"
+  local signed="$2"
+  local notarized="$3"
+  printf 'signed=%s\nnotarized=%s\n' "$signed" "$notarized" > "$dir/$SIGNING_STATUS_FILE"
+  log "Wrote $SIGNING_STATUS_FILE (signed=$signed, notarized=$notarized)"
 }
 
 write_checksums() {
@@ -232,15 +241,14 @@ for pkg in meta["packages"]:
 
 render_info_plist() {
   local dest="$1"
-  local display_version bundle_version
+  local display_version
   if [[ "$CHANNEL" == "nightly" ]]; then
     display_version="Zeal $VERSION (nightly $COMMIT_SHA $BUILD_DATE)"
-    bundle_version="${VERSION}.$(printf '%s' "$BUILD_DATE" | tr -d '-')"
   else
     display_version="Zeal $VERSION"
-    bundle_version="$VERSION"
   fi
-  python3 - "$PLIST_TEMPLATE" "$dest" "$VERSION" "$bundle_version" "$display_version" <<'PY'
+  # Keep CFBundleVersion strictly 3-segment semver for Apple/LaunchServices compatibility.
+  python3 - "$PLIST_TEMPLATE" "$dest" "$VERSION" "$VERSION" "$display_version" <<'PY'
 import pathlib, plistlib, sys
 from xml.sax.saxutils import escape
 
@@ -256,34 +264,23 @@ pathlib.Path(dest_path).write_text(text, encoding="utf-8", newline="\n")
 PY
 }
 
-write_launcher_wrapper() {
-  local dest="$1"
-  cat > "$dest" <<'SH'
-#!/bin/sh
-# LaunchServices / Finder entry point for Zeal.app.
-# Opens the desktop GUI without treating "/" as a workspace when launched from
-# Finder, Spotlight, or the Dock; passes arguments straight through for CLI use.
-DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-if [ "$#" -gt 0 ]; then
-  case "$1" in
-    -psn_*)
-      shift
-      exec "$DIR/zeal-bin" gui --launcher "$@"
-      ;;
-  esac
-  exec "$DIR/zeal-bin" "$@"
-fi
-case "${XPC_SERVICE_NAME:-}" in
-  application.*)
-    exec "$DIR/zeal-bin" gui --launcher
-    ;;
-esac
-if [ ! -t 0 ] && [ ! -t 1 ] && [ "$(pwd)" = "/" ]; then
-  exec "$DIR/zeal-bin" gui --launcher
-fi
-exec "$DIR/zeal-bin"
-SH
-  chmod 755 "$dest"
+pack_cli_tarball() {
+  local cli_bin="$1"
+  local cli_tar="$2"
+  ensure_tmp_dir
+  local cli_stage="$TMP_DIR/cli-pack"
+  rm -rf "$cli_stage"
+  mkdir -p "$cli_stage"
+  cp "$cli_bin" "$cli_stage/zeal"
+  chmod 755 "$cli_stage/zeal"
+  cp "$REPO_ROOT/LICENSE-APACHE" "$cli_stage/LICENSE-APACHE"
+  cp "$REPO_ROOT/LICENSE-MIT" "$cli_stage/LICENSE-MIT"
+  cp "$SCRIPT_DIR/install-cli.sh" "$cli_stage/install-cli.sh"
+  chmod 755 "$cli_stage/install-cli.sh"
+  COPYFILE_DISABLE=1 tar -czf "$cli_tar" -C "$cli_stage" \
+    zeal install-cli.sh LICENSE-APACHE LICENSE-MIT
+  rm -rf "$cli_stage"
+  log "Created $cli_tar"
 }
 
 create_app_bundle() {
@@ -291,9 +288,8 @@ create_app_bundle() {
   local app_dir="$2"
   rm -rf "$app_dir"
   mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
-  cp "$standalone_bin" "$app_dir/Contents/MacOS/zeal-bin"
-  chmod 755 "$app_dir/Contents/MacOS/zeal-bin"
-  write_launcher_wrapper "$app_dir/Contents/MacOS/zeal"
+  cp "$standalone_bin" "$app_dir/Contents/MacOS/zeal"
+  chmod 755 "$app_dir/Contents/MacOS/zeal"
   render_info_plist "$app_dir/Contents/Info.plist"
   printf 'APPL????' > "$app_dir/Contents/PkgInfo"
   cat > "$app_dir/Contents/Resources/README.txt" <<TXT
@@ -301,7 +297,7 @@ Zeal $VERSION ($TARGET, $CHANNEL)
 https://github.com/P541M/zeal
 
 CLI symlink helper:
-  Use packaging/macos/install-cli.sh or link Contents/MacOS/zeal-bin onto PATH.
+  Use install-cli.sh or symlink Contents/MacOS/zeal onto PATH.
 TXT
   log "Assembled $app_dir"
 }
@@ -377,6 +373,32 @@ write_notary_key() {
   chmod 600 "$NOTARY_KEY_PATH"
 }
 
+submit_notary() {
+  local artifact="$1"
+  local label="$2"
+  log "Submitting $label for notarization"
+  local json_out
+  json_out="$(xcrun notarytool submit "$artifact" \
+    --key "$NOTARY_KEY_PATH" \
+    --key-id "$APPLE_NOTARY_KEY_ID" \
+    --issuer "$APPLE_NOTARY_ISSUER_ID" \
+    --output-format json \
+    --wait)"
+  printf '%s\n' "$json_out"
+  python3 - "$label" "$json_out" <<'PY'
+import json, sys
+label, raw = sys.argv[1], sys.argv[2]
+try:
+    data = json.loads(raw)
+except json.JSONDecodeError as exc:
+    sys.exit(f"notarytool returned non-JSON output for {label}: {exc}")
+status = data.get("status")
+if status != "Accepted":
+    sys.exit(f"notarization failed for {label}: status={status!r}, message={data.get('message')!r}")
+PY
+  log "Notarization accepted for $label"
+}
+
 codesign_and_notarize() {
   local standalone_bin="$1"
   local app_dir="$2"
@@ -398,16 +420,17 @@ codesign_and_notarize() {
   codesign --force --options runtime --timestamp \
     --entitlements "$ENTITLEMENTS" \
     --sign "$APPLE_SIGNING_IDENTITY" \
-    "$app_dir/Contents/MacOS/zeal-bin"
+    "$app_dir/Contents/MacOS/zeal"
   codesign --force --options runtime --timestamp \
     --entitlements "$ENTITLEMENTS" \
     --sign "$APPLE_SIGNING_IDENTITY" \
     "$app_dir"
   codesign --verify --deep --strict --verbose=2 "$app_dir"
 
-  # Re-sign and repack lightweight CLI tarball if present.
+  # Re-sign and repack lightweight CLI tarball (preserving licenses and install-cli.sh).
   if [[ -f "$cli_tar" ]]; then
-    local cli_stage="$TMP_DIR/cli-stage"
+    local cli_stage="$TMP_DIR/cli-resign"
+    rm -rf "$cli_stage"
     mkdir -p "$cli_stage"
     tar -xzf "$cli_tar" -C "$cli_stage"
     if [[ -f "$cli_stage/zeal" ]]; then
@@ -416,15 +439,10 @@ codesign_and_notarize() {
         --sign "$APPLE_SIGNING_IDENTITY" \
         "$cli_stage/zeal"
       codesign --verify --strict --verbose=2 "$cli_stage/zeal"
-      tar -czf "$cli_tar" -C "$cli_stage" zeal
+      pack_cli_tarball "$cli_stage/zeal" "$cli_tar"
       local cli_zip="$TMP_DIR/zeal-cli-notarize.zip"
       ditto -c -k "$cli_stage/zeal" "$cli_zip"
-      log "Submitting lightweight CLI binary for notarization"
-      xcrun notarytool submit "$cli_zip" \
-        --key "$NOTARY_KEY_PATH" \
-        --key-id "$APPLE_NOTARY_KEY_ID" \
-        --issuer "$APPLE_NOTARY_ISSUER_ID" \
-        --wait
+      submit_notary "$cli_zip" "lightweight CLI binary"
       rm -f "$cli_zip"
     fi
     rm -rf "$cli_stage"
@@ -433,22 +451,12 @@ codesign_and_notarize() {
   # Notarize standalone binary (standalone Mach-O binaries cannot be stapled).
   local bin_zip="$TMP_DIR/zeal-bin-notarize.zip"
   ditto -c -k "$standalone_bin" "$bin_zip"
-  log "Submitting standalone binary for notarization"
-  xcrun notarytool submit "$bin_zip" \
-    --key "$NOTARY_KEY_PATH" \
-    --key-id "$APPLE_NOTARY_KEY_ID" \
-    --issuer "$APPLE_NOTARY_ISSUER_ID" \
-    --wait
+  submit_notary "$bin_zip" "standalone binary"
   rm -f "$bin_zip"
 
   # Notarize and staple Zeal.app, then recreate app.zip from the stapled bundle.
   pack_app_zip "$app_dir" "$app_zip"
-  log "Submitting Zeal.app for notarization"
-  xcrun notarytool submit "$app_zip" \
-    --key "$NOTARY_KEY_PATH" \
-    --key-id "$APPLE_NOTARY_KEY_ID" \
-    --issuer "$APPLE_NOTARY_ISSUER_ID" \
-    --wait
+  submit_notary "$app_zip" "Zeal.app"
   xcrun stapler staple "$app_dir"
   xcrun stapler validate "$app_dir"
   spctl --assess --type exec --verbose=4 "$app_dir"
@@ -460,12 +468,7 @@ codesign_and_notarize() {
     codesign --force --timestamp \
       --sign "$APPLE_SIGNING_IDENTITY" \
       "$dmg_path"
-    log "Submitting DMG for notarization"
-    xcrun notarytool submit "$dmg_path" \
-      --key "$NOTARY_KEY_PATH" \
-      --key-id "$APPLE_NOTARY_KEY_ID" \
-      --issuer "$APPLE_NOTARY_ISSUER_ID" \
-      --wait
+    submit_notary "$dmg_path" "DMG"
     xcrun stapler staple "$dmg_path"
     xcrun stapler validate "$dmg_path"
     spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg_path"
@@ -479,11 +482,48 @@ adhoc_sign_unsigned() {
   log "WARNING: Gatekeeper will warn on downloaded unsigned builds."
   if command -v codesign >/dev/null 2>&1; then
     codesign --force -s - "$standalone_bin"
-    codesign --force -s - "$app_dir/Contents/MacOS/zeal-bin"
+    codesign --force -s - "$app_dir/Contents/MacOS/zeal"
     codesign --force --deep -s - "$app_dir"
     codesign --verify --deep --strict "$app_dir"
     log "Applied ad-hoc signature for local Apple Silicon execution"
   fi
+}
+
+verify_cli_tarball() {
+  local cli_tar="$1"
+  [[ -f "$cli_tar" ]] || return 0
+  ensure_tmp_dir
+  local cli_dir="$TMP_DIR/verify-cli"
+  rm -rf "$cli_dir"
+  mkdir -p "$cli_dir"
+  tar -xzf "$cli_tar" -C "$cli_dir"
+
+  for required in zeal install-cli.sh LICENSE-APACHE LICENSE-MIT; do
+    [[ -f "$cli_dir/$required" ]] || die "CLI tarball missing required file: $required"
+  done
+  [[ -x "$cli_dir/zeal" ]] || die "CLI tarball binary zeal is not executable"
+  assert_reported_version "$cli_dir/zeal"
+
+  local gui_out="$cli_dir/gui.out"
+  local gui_rc=0
+  "$cli_dir/zeal" gui >"$gui_out" 2>/dev/null || gui_rc=$?
+  if [[ "$gui_rc" -eq 0 ]]; then
+    die "lightweight CLI binary unexpectedly succeeded on 'zeal gui'"
+  fi
+  if [[ -s "$gui_out" ]]; then
+    die "lightweight CLI binary wrote to stdout on 'zeal gui'"
+  fi
+
+  if command -v otool >/dev/null 2>&1; then
+    local libs
+    libs="$(otool -L "$cli_dir/zeal")"
+    if printf '%s\n' "$libs" | grep -Eq 'AppKit\.framework|Metal\.framework'; then
+      die "lightweight CLI binary unexpectedly links AppKit or Metal framework"
+    fi
+    log "Verified lightweight CLI binary has no AppKit/Metal linkage"
+  fi
+  rm -rf "$cli_dir"
+  log "Verified CLI tarball: $cli_tar"
 }
 
 verify_artifacts() {
@@ -491,6 +531,7 @@ verify_artifacts() {
   local app_dir="$2"
   local dmg_path="$3"
   local app_zip="$4"
+  local cli_tar="$5"
   local extracted_app=false
 
   [[ -f "$standalone_bin" ]] || die "missing standalone binary: $standalone_bin"
@@ -509,7 +550,14 @@ verify_artifacts() {
   fi
 
   [[ -x "$app_dir/Contents/MacOS/zeal" ]] || die "missing executable Contents/MacOS/zeal"
-  [[ -x "$app_dir/Contents/MacOS/zeal-bin" ]] || die "missing executable Contents/MacOS/zeal-bin"
+  if command -v file >/dev/null 2>&1; then
+    local bin_type
+    bin_type="$(file -b "$app_dir/Contents/MacOS/zeal")"
+    case "$bin_type" in
+      *Mach-O*) ;;
+      *) die "Contents/MacOS/zeal must be a Mach-O executable, got: $bin_type" ;;
+    esac
+  fi
   [[ -f "$app_dir/Contents/Info.plist" ]] || die "missing Contents/Info.plist"
   if command -v plutil >/dev/null 2>&1; then
     plutil -lint "$app_dir/Contents/Info.plist"
@@ -521,6 +569,8 @@ verify_artifacts() {
   if command -v codesign >/dev/null 2>&1; then
     codesign --verify --deep --strict "$app_dir"
   fi
+
+  verify_cli_tarball "$cli_tar"
 
   # Health check in isolated config/state directories (no daemon needed).
   ensure_tmp_dir
@@ -686,7 +736,7 @@ if [[ "$CHANNEL" == "nightly" ]]; then
 fi
 
 if [[ "$VERIFY_ONLY" == "true" ]]; then
-  verify_artifacts "$STANDALONE_BIN" "$APP_DIR" "$DMG_PATH" "$APP_ZIP"
+  verify_artifacts "$STANDALONE_BIN" "$APP_DIR" "$DMG_PATH" "$APP_ZIP" "$CLI_TAR"
   exit 0
 fi
 
@@ -695,6 +745,7 @@ check_signing_config
 
 if [[ "$SIGN_ONLY" == "true" ]]; then
   [[ "$(uname -s)" == "Darwin" ]] || die "--sign-only must run on macOS"
+  verify_checksums "$OUT_DIR"
   [[ -f "$STANDALONE_BIN" ]] || die "missing standalone binary: $STANDALONE_BIN"
   chmod 755 "$STANDALONE_BIN"
   if [[ ! -d "$APP_DIR" ]]; then
@@ -703,8 +754,10 @@ if [[ "$SIGN_ONLY" == "true" ]]; then
   fi
   if [[ "$SIGNING_MODE" == "developer_id" ]]; then
     codesign_and_notarize "$STANDALONE_BIN" "$APP_DIR" "$DMG_PATH" "$APP_ZIP" "$CLI_TAR"
+    write_signing_status "$OUT_DIR" true true
   else
     log "WARNING: --sign-only invoked with no Apple credentials; keeping unsigned artifacts."
+    write_signing_status "$OUT_DIR" false false
   fi
   if [[ "$CLEAN_APP_DIR" == "true" ]]; then
     rm -rf "$APP_DIR"
@@ -717,7 +770,7 @@ fi
 assert_workspace_version
 
 mkdir -p "$OUT_DIR"
-rm -f "$STANDALONE_BIN" "$DMG_PATH" "$APP_ZIP" "$CLI_TAR" "$OUT_DIR/$SUMS_FILE"
+rm -f "$STANDALONE_BIN" "$DMG_PATH" "$APP_ZIP" "$CLI_TAR" "$OUT_DIR/$SUMS_FILE" "$OUT_DIR/$SIGNING_STATUS_FILE"
 rm -rf "$APP_DIR"
 
 export ZEAL_BUILD_CHANNEL="$CHANNEL"
@@ -739,29 +792,23 @@ assert_reported_version "$STANDALONE_BIN"
 
 if [[ "$SKIP_CLI_ARCHIVE" != "true" ]]; then
   log "Building lightweight CLI/TUI zeal-cli (--no-default-features) for $TARGET ($CHANNEL)"
-  ensure_tmp_dir
-  cli_target_dir="$TMP_DIR/cli-target"
-  CARGO_TARGET_DIR="$cli_target_dir" cargo build --release --locked \
-    -p zeal-cli --no-default-features --target "$TARGET"
-  cli_stage="$TMP_DIR/cli-pack"
-  mkdir -p "$cli_stage"
-  cp "$cli_target_dir/$TARGET/release/zeal" "$cli_stage/zeal"
-  chmod 755 "$cli_stage/zeal"
-  tar -czf "$CLI_TAR" -C "$cli_stage" zeal
-  rm -rf "$cli_stage" "$cli_target_dir"
-  log "Created $CLI_TAR"
+  # Reuse $TARGET_DIR after copying out the full desktop binary above.
+  cargo build --release --locked -p zeal-cli --no-default-features --target "$TARGET"
+  pack_cli_tarball "$TARGET_DIR/$TARGET/release/zeal" "$CLI_TAR"
 fi
 
 create_app_bundle "$STANDALONE_BIN" "$APP_DIR"
 
 if [[ "$SIGNING_MODE" == "developer_id" ]]; then
   codesign_and_notarize "$STANDALONE_BIN" "$APP_DIR" "$DMG_PATH" "$APP_ZIP" "$CLI_TAR"
+  write_signing_status "$OUT_DIR" true true
 else
   adhoc_sign_unsigned "$STANDALONE_BIN" "$APP_DIR"
   pack_app_zip "$APP_DIR" "$APP_ZIP"
   if [[ "$SKIP_DMG" != "true" ]]; then
     create_dmg "$APP_DIR" "$DMG_PATH"
   fi
+  write_signing_status "$OUT_DIR" false false
 fi
 
 if [[ "$CLEAN_APP_DIR" == "true" ]]; then
