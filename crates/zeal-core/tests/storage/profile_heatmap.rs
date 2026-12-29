@@ -550,7 +550,7 @@ fn v6_database_migrates_to_v7_and_keeps_all_data() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("user_version");
-    assert_eq!(ver, 11);
+    assert_eq!(ver, 12);
 
     for table in ["activity_events", "skills_state"] {
         let exists: i64 = conn

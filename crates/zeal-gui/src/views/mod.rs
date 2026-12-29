@@ -499,7 +499,7 @@ impl ZealGuiApp {
             changed = true;
             match event {
                 BridgeEvent::Disconnected(reason) => self.state.disconnect(reason),
-                BridgeEvent::Envelope(envelope) => self.apply_envelope(envelope),
+                BridgeEvent::Envelope(envelope) => self.apply_envelope(*envelope),
             }
         };
         if changed || self.state.thinking_started_at.is_some() {
@@ -512,6 +512,14 @@ impl ZealGuiApp {
         let seq = envelope.seq;
         let previous = self.state.active_session_id.clone();
         let merged = matches!(envelope.event, ServerEvent::WorktreeMerged { .. });
+        let is_session_changes = matches!(envelope.event, ServerEvent::SessionChanges { .. });
+        let refresh_changes = matches!(
+            envelope.event,
+            ServerEvent::TurnCompleted
+                | ServerEvent::WorktreeStatusChanged { .. }
+                | ServerEvent::WorktreeList { .. }
+                | ServerEvent::WorktreeMerged { .. }
+        );
         let activated_worktree_session = match &envelope.event {
             ServerEvent::WorktreeStatusChanged { worktree }
                 if worktree.status == WorktreeStatus::Active =>
@@ -585,6 +593,14 @@ impl ZealGuiApp {
         }
         if merged && let Some(session_id) = active {
             self.send(ClientCommand::ListWorktrees { session_id });
+        }
+        if is_session_changes && let Some(cmd) = self.state.take_trailing_changes_refresh() {
+            self.send(cmd);
+        } else if refresh_changes
+            && self.state.active_session_id.is_some()
+            && let Some(cmd) = self.state.request_summary_refresh()
+        {
+            self.send(cmd);
         }
         if let Some(wt_session_id) = activated_worktree_session
             && self.state.active_session_id.as_deref() == Some(wt_session_id.as_str())

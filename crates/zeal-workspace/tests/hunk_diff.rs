@@ -2,9 +2,10 @@ use std::collections::HashSet;
 use std::path::Path;
 use tempfile::TempDir;
 use zeal_workspace::{
-    WorkspaceDiffHunk, WorkspaceDiffLine, WorkspaceDiffLineKind, WorkspaceError, WorkspaceFileDiff,
-    WorkspaceFileDiffStatus, WorktreeManager, apply_selected_hunks, compute_worktree_diff,
-    find_git,
+    ReviewFileKind, ReviewUnavailableReason, WorkspaceDiffHunk, WorkspaceDiffLine,
+    WorkspaceDiffLineKind, WorkspaceError, WorkspaceFileDiff, WorkspaceFileDiffStatus,
+    WorktreeManager, apply_selected_hunks, compute_worktree_diff, find_git, review_changes,
+    review_changes_summary, review_detail,
 };
 
 #[path = "support/git.rs"]
@@ -300,4 +301,240 @@ fn the_same_change_at_another_place_is_another_hunk() {
     assert_ne!(ids[0], ids[1]);
     // A change above it does not make a hunk look like a new one.
     assert_eq!(ids[2], [ids[0].clone(), ids[1].clone()].concat());
+}
+
+#[test]
+fn local_review_boundaries() {
+    let dir = TempDir::new().expect("tempdir");
+    init_repo(
+        dir.path(),
+        &[
+            ("a.rs", "fn a() { 1 }\n"),
+            ("old.rs", "fn moved() {}\n"),
+            ("secret_src.rs", "let x = 1;\n"),
+            ("blob.bin", "placeholder\n"),
+        ],
+    );
+
+    // Stage a change to a.rs, then restore working tree content back to HEAD (index-only).
+    std::fs::write(dir.path().join("a.rs"), "fn a() { 2 }\n").expect("write a staged");
+    run_git(dir.path(), &["add", "a.rs"]);
+    std::fs::write(dir.path().join("a.rs"), "fn a() { 1 }\n").expect("restore a working");
+
+    // Untracked file.
+    std::fs::write(dir.path().join("new.rs"), "fn brand_new() {}\n").expect("write new");
+
+    // Ordinary tracked rename.
+    run_git(dir.path(), &["mv", "old.rs", "moved.rs"]);
+
+    // Rename involving a protected path.
+    run_git(dir.path(), &["mv", "secret_src.rs", ".env.renamed"]);
+
+    // Binary file containing NUL bytes (tracked and modified so untracked stays exact).
+    std::fs::write(dir.path().join("blob.bin"), [0u8, 1, 2, 3, 0, 4]).expect("write bin");
+
+    // Best-effort symlink (may require privileges on Windows).
+    let link_target = dir.path().join("new.rs");
+    let link_path = dir.path().join("link.rs");
+    #[cfg(unix)]
+    let _ = std::os::unix::fs::symlink(&link_target, &link_path);
+    #[cfg(windows)]
+    let _ = std::os::windows::fs::symlink_file(&link_target, &link_path);
+
+    let index_before = run_git(dir.path(), &["ls-files", "--stage"]);
+
+    let git = find_git(None, dir.path()).expect("find git");
+    let files = review_changes(&git, dir.path(), None, &[]).expect("review_changes");
+
+    let index_after = run_git(dir.path(), &["ls-files", "--stage"]);
+
+    assert_eq!(
+        index_after, index_before,
+        "review_changes must not mutate the index"
+    );
+
+    let index_only: Vec<&str> = files
+        .iter()
+        .filter(|f| f.index_only)
+        .map(|f| f.path.as_str())
+        .collect();
+    let untracked: Vec<&str> = files
+        .iter()
+        .filter(|f| f.untracked)
+        .map(|f| f.path.as_str())
+        .collect();
+
+    assert_eq!(index_only, ["a.rs"]);
+    assert_eq!(untracked, ["new.rs"]);
+    assert!(
+        !files.iter().any(|f| f.path == "secret_src.rs"
+            || f.old_path.as_deref() == Some("secret_src.rs")
+            || f.path == ".env.renamed"
+            || f.old_path.as_deref() == Some(".env.renamed")),
+        "both endpoints of protected rename must be absent: {files:?}"
+    );
+
+    let renamed = files
+        .iter()
+        .find(|f| f.path == "moved.rs")
+        .expect("moved.rs");
+    assert_eq!(renamed.kind, ReviewFileKind::Renamed);
+    assert_eq!(renamed.old_path.as_deref(), Some("old.rs"));
+    assert!(!files.iter().any(|f| f.path == "old.rs"));
+
+    let bin = files
+        .iter()
+        .find(|f| f.path == "blob.bin")
+        .expect("blob.bin");
+    assert_eq!(bin.unavailable, Some(ReviewUnavailableReason::Binary));
+    assert_eq!(bin.added_lines, None);
+    assert_eq!(bin.removed_lines, None);
+
+    // Rename detail works and diffs old base blob against new working content.
+    let detail = review_detail(&git, dir.path(), None, &[], "moved.rs").expect("moved detail");
+    assert_eq!(detail.path, "moved.rs");
+    // Index-only detail returns the staged diff.
+    let a_detail = review_detail(&git, dir.path(), None, &[], "a.rs").expect("a detail");
+    assert_eq!(a_detail.path, "a.rs");
+    assert!(
+        a_detail.hunks[0]
+            .lines
+            .iter()
+            .any(|l| l.content.contains("{ 2 }"))
+    );
+    // Excluded/protected rename endpoint cannot be fetched via review_detail.
+    assert!(review_detail(&git, dir.path(), None, &[], ".env.renamed").is_err());
+    assert!(review_detail(&git, dir.path(), None, &[], "secret_src.rs").is_err());
+}
+
+#[test]
+fn local_review_edge_cases() {
+    // 1. Unborn HEAD
+    let unborn_dir = TempDir::new().expect("unborn dir");
+    run_git(unborn_dir.path(), &["init"]);
+    std::fs::write(unborn_dir.path().join("first.rs"), "fn first() {}\n").expect("write");
+    run_git(unborn_dir.path(), &["add", "first.rs"]);
+    std::fs::write(unborn_dir.path().join("second.rs"), "fn second() {}\n").expect("write");
+    let git = find_git(None, unborn_dir.path()).expect("find git");
+    let summary = review_changes_summary(&git, unborn_dir.path(), None, &[]).expect("unborn");
+    assert!(summary.unborn);
+    assert_eq!(summary.base_oid, None);
+    assert!(
+        summary
+            .files
+            .iter()
+            .any(|f| f.path == "first.rs" && f.kind == ReviewFileKind::Added)
+    );
+    assert!(
+        summary
+            .files
+            .iter()
+            .any(|f| f.path == "second.rs" && f.untracked)
+    );
+
+    // 2. Staged + unstaged edits, deleted files, invalid UTF-8, protected globs, subdirectory root
+    let dir = TempDir::new().expect("repo dir");
+    init_repo(
+        dir.path(),
+        &[
+            ("sub/edit.rs", "line 1\n"),
+            ("sub/del.rs", "bye\n"),
+            ("sub/bad.txt", "ok\n"),
+            ("sub/secret.custom", "top-secret\n"),
+            ("outside.rs", "nope\n"),
+        ],
+    );
+    std::fs::write(dir.path().join("sub/edit.rs"), "line 2\n").expect("stage");
+    run_git(dir.path(), &["add", "sub/edit.rs"]);
+    std::fs::write(dir.path().join("sub/edit.rs"), "line 3\n").expect("worktree");
+    std::fs::remove_file(dir.path().join("sub/del.rs")).expect("delete");
+    std::fs::write(dir.path().join("sub/bad.txt"), [0xffu8, 0xfe, 0xfd]).expect("bad utf8");
+    std::fs::write(dir.path().join("sub/secret.custom"), "changed\n").expect("secret");
+    std::fs::write(dir.path().join("outside.rs"), "changed outside\n").expect("outside");
+
+    let protected = vec!["*.custom".to_string()];
+    let sub_root = dir.path().join("sub");
+    let sub_git = find_git(None, &sub_root).expect("find git");
+    let files = review_changes(&sub_git, &sub_root, None, &protected).expect("sub review");
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    assert!(
+        !paths.contains(&"outside.rs"),
+        "must stay inside subdir: {paths:?}"
+    );
+    assert!(
+        !paths.contains(&"secret.custom"),
+        "must honor protected glob: {paths:?}"
+    );
+
+    let edit = files.iter().find(|f| f.path == "edit.rs").expect("edit.rs");
+    assert_eq!(edit.kind, ReviewFileKind::Modified);
+    assert!(!edit.index_only);
+    assert_eq!((edit.added_lines, edit.removed_lines), (Some(1), Some(1)));
+
+    let del = files.iter().find(|f| f.path == "del.rs").expect("del.rs");
+    assert_eq!(del.kind, ReviewFileKind::Deleted);
+    assert_eq!((del.added_lines, del.removed_lines), (Some(0), Some(1)));
+
+    let bad = files.iter().find(|f| f.path == "bad.txt").expect("bad.txt");
+    assert_eq!(
+        bad.unavailable,
+        Some(ReviewUnavailableReason::UnsupportedText)
+    );
+    assert_eq!((bad.added_lines, bad.removed_lines), (None, None));
+
+    // 3. Merge conflict
+    let conflict_dir = TempDir::new().expect("conflict dir");
+    init_repo(conflict_dir.path(), &[("c.txt", "base\n")]);
+    let base_branch = run_git(conflict_dir.path(), &["branch", "--show-current"])
+        .trim()
+        .to_string();
+    run_git(conflict_dir.path(), &["checkout", "-b", "side"]);
+    std::fs::write(conflict_dir.path().join("c.txt"), "side\n").expect("write side");
+    run_git(conflict_dir.path(), &["add", "c.txt"]);
+    run_git(conflict_dir.path(), &["commit", "-m", "side"]);
+    run_git(conflict_dir.path(), &["checkout", &base_branch]);
+    std::fs::write(conflict_dir.path().join("c.txt"), "main\n").expect("write main");
+    run_git(conflict_dir.path(), &["add", "c.txt"]);
+    run_git(conflict_dir.path(), &["commit", "-m", "main"]);
+    let merge_out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "gc.auto=0",
+            "merge",
+            "side",
+        ])
+        .current_dir(conflict_dir.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@localhost")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@localhost")
+        .output()
+        .expect("merge side");
+    assert!(!merge_out.status.success(), "expected merge conflict");
+    let merge_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&merge_out.stdout),
+        String::from_utf8_lossy(&merge_out.stderr)
+    );
+    assert!(
+        merge_text.contains("CONFLICT"),
+        "expected CONFLICT output, got: {merge_text}"
+    );
+    let c_git = find_git(None, conflict_dir.path()).expect("find git");
+    let c_files = review_changes(&c_git, conflict_dir.path(), None, &[]).expect("conflict review");
+    let conflicted = c_files.iter().find(|f| f.path == "c.txt").expect("c.txt");
+    assert_eq!(conflicted.kind, ReviewFileKind::Conflicted);
+    assert_eq!(
+        conflicted.unavailable,
+        Some(ReviewUnavailableReason::Conflicted)
+    );
+    assert_eq!(
+        (conflicted.added_lines, conflicted.removed_lines),
+        (None, None)
+    );
 }

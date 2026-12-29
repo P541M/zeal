@@ -8,8 +8,10 @@ mod shadow;
 mod worktree;
 
 pub use diff::{
-    ApplyReport, WorkspaceDiffHunk, WorkspaceDiffLine, WorkspaceDiffLineKind, WorkspaceFileDiff,
-    WorkspaceFileDiffStatus, apply_selected_hunks, compute_worktree_diff,
+    ApplyReport, ReviewChanges, ReviewFile, ReviewFileKind, ReviewUnavailableReason,
+    WorkspaceDiffHunk, WorkspaceDiffLine, WorkspaceDiffLineKind, WorkspaceFileDiff,
+    WorkspaceFileDiffStatus, apply_selected_hunks, compute_worktree_diff, review_changes,
+    review_changes_summary, review_detail,
 };
 pub use filter::{is_builtin_secret, matches_protected_glob};
 #[doc(hidden)]

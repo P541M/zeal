@@ -598,6 +598,10 @@ pub struct GuiState {
     announced_update: Option<String>,
     /// Last `(session_id, reason)` shown for `CheckpointFailed` to avoid repeating identical notices.
     last_checkpoint_failure: Option<(String, String)>,
+    changes_generation: u64,
+    changes_expected_summary: Option<(String, u64)>,
+    changes_expected_detail: Option<(String, u64, String)>,
+    changes_trailing_refresh: bool,
 }
 
 impl GuiState {
@@ -677,6 +681,10 @@ impl GuiState {
             update_check_pending: false,
             announced_update: None,
             last_checkpoint_failure: None,
+            changes_generation: 0,
+            changes_expected_summary: None,
+            changes_expected_detail: None,
+            changes_trailing_refresh: false,
         }
     }
 
@@ -1015,7 +1023,57 @@ impl GuiState {
         }
         self.mention_query_in_flight = None;
         self.update_check_pending = false;
+        self.invalidate_changes();
         self.settings.apply_disconnect();
+    }
+
+    fn invalidate_changes(&mut self) {
+        self.changes_generation = self.changes_generation.wrapping_add(1);
+        self.changes_expected_summary = None;
+        self.changes_expected_detail = None;
+        self.changes_trailing_refresh = false;
+    }
+
+    /// Requests a checkout change summary (`path: None`) or inline detail (`path: Some(p)`),
+    /// advancing the client generation so late replies from earlier views are dropped.
+    pub fn request_changes(&mut self, path: Option<String>) -> ClientCommand {
+        let session_id = self.active_session_id.clone().unwrap_or_default();
+        self.changes_generation = self.changes_generation.wrapping_add(1);
+        let generation = self.changes_generation;
+        if let Some(ref p) = path {
+            self.changes_expected_detail = Some((session_id.clone(), generation, p.clone()));
+        } else {
+            self.changes_expected_summary = Some((session_id.clone(), generation));
+            self.changes_trailing_refresh = false;
+        }
+        ClientCommand::GetSessionChanges {
+            session_id,
+            generation,
+            path,
+        }
+    }
+
+    /// Coalesced summary refresh: keeps at most one summary in flight and one trailing refresh.
+    pub fn request_summary_refresh(&mut self) -> Option<ClientCommand> {
+        let active = self.active_session_id.as_deref()?;
+        if self
+            .changes_expected_summary
+            .as_ref()
+            .is_some_and(|(sid, _)| sid == active)
+        {
+            self.changes_trailing_refresh = true;
+            return None;
+        }
+        Some(self.request_changes(None))
+    }
+
+    /// Pops a queued trailing summary refresh once the in-flight summary completes.
+    pub fn take_trailing_changes_refresh(&mut self) -> Option<ClientCommand> {
+        if self.changes_trailing_refresh && self.changes_expected_summary.is_none() {
+            self.changes_trailing_refresh = false;
+            return Some(self.request_changes(None));
+        }
+        None
     }
 
     fn reset_for_session(&mut self, session_id: String) {
@@ -1064,6 +1122,7 @@ impl GuiState {
         self.replaying = true;
         self.status_message = None;
         self.last_checkpoint_failure = None;
+        self.invalidate_changes();
     }
 
     /// Toggles the disclosure state of the tool activity group at `block_index`.
@@ -1608,6 +1667,7 @@ impl GuiState {
                 | ServerEvent::TaskQueueUpdated { .. }
                 | ServerEvent::SubagentUpdated { .. }
                 | ServerEvent::DiffUpdated { .. }
+                | ServerEvent::SessionChanges { .. }
                 | ServerEvent::CrossReviewCompleted { .. }
                 | ServerEvent::CheckpointList { .. }
                 | ServerEvent::WorkspaceFileList { .. }
@@ -2416,9 +2476,68 @@ impl GuiState {
             | ServerEvent::ContextAttached { .. }
             | ServerEvent::BrowserStatus { .. }
             | ServerEvent::BrowserFrame { .. }
-            | ServerEvent::BrowserConsoleEvent { .. }
-            | ServerEvent::BrowserInfo { .. }
-            | ServerEvent::DaemonStopping { .. } => {}
+            | ServerEvent::BrowserConsoleEvent { .. } => {}
+            ServerEvent::SessionChanges {
+                session_id,
+                generation,
+                checkout,
+                status,
+            } => {
+                if self.active_session_id.as_deref() != Some(session_id.as_str()) {
+                    return;
+                }
+                match &status {
+                    zeal_protocol::SessionChangesStatus::Detail { file, .. } => {
+                        let matches = self.changes_expected_detail.as_ref().is_some_and(
+                            |(sid, expected_gen, path)| {
+                                sid == &session_id
+                                    && *expected_gen == generation
+                                    && path == &file.path
+                            },
+                        );
+                        if !matches {
+                            return;
+                        }
+                        self.changes_expected_detail = None;
+                        self.right_pane
+                            .diffs
+                            .apply_session_changes(checkout, status);
+                    }
+                    zeal_protocol::SessionChangesStatus::Unavailable { reason } => {
+                        let matches_detail = self.changes_expected_detail.as_ref().is_some_and(
+                            |(sid, expected_gen, _)| {
+                                sid == &session_id && *expected_gen == generation
+                            },
+                        );
+                        let matches_summary = self.changes_expected_summary.as_ref().is_some_and(
+                            |(sid, expected_gen)| sid == &session_id && *expected_gen == generation,
+                        );
+                        if matches_detail {
+                            self.changes_expected_detail = None;
+                            self.right_pane.diffs.detail_error = Some(reason.clone());
+                        } else if matches_summary {
+                            self.changes_expected_summary = None;
+                            self.right_pane
+                                .diffs
+                                .apply_session_changes(checkout, status);
+                        }
+                    }
+                    zeal_protocol::SessionChangesStatus::Pending { .. }
+                    | zeal_protocol::SessionChangesStatus::Summary { .. } => {
+                        let matches = self.changes_expected_summary.as_ref().is_some_and(
+                            |(sid, expected_gen)| sid == &session_id && *expected_gen == generation,
+                        );
+                        if !matches {
+                            return;
+                        }
+                        self.changes_expected_summary = None;
+                        self.right_pane
+                            .diffs
+                            .apply_session_changes(checkout, status);
+                    }
+                }
+            }
+            ServerEvent::BrowserInfo { .. } | ServerEvent::DaemonStopping { .. } => {}
         }
     }
 

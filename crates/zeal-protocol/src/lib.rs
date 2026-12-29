@@ -9,7 +9,7 @@ pub use redact::{StreamRedactor, redact_secrets};
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// Kind of client connecting to `zeal-daemon`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -442,6 +442,101 @@ pub struct FileDiff {
     pub path: String,
     pub status: FileDiffStatus,
     pub hunks: Vec<DiffHunk>,
+}
+
+/// Change classification for one entry in a checkout review summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeFileKind {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Conflicted,
+}
+
+/// Reason a checkout review entry cannot show line counts or inline hunks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeUnavailableReason {
+    Binary,
+    Oversized,
+    UnsupportedText,
+    Conflicted,
+    MissingOrUnreadable,
+}
+
+/// Attribution of a changed path relative to the session's pre-execution baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeAttribution {
+    AlreadyChanged,
+    ChangedDuringSession,
+    OriginUnknown,
+}
+
+/// Confirmed checkout identity echoed on [`ServerEvent::SessionChanges`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCheckoutIdentity {
+    pub mode: CheckoutMode,
+    #[serde(default)]
+    pub worktree_id: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub base_oid: Option<String>,
+    #[serde(default)]
+    pub unborn: bool,
+    #[serde(default)]
+    pub baseline_known: bool,
+}
+
+/// One summary row returned in [`SessionChangesStatus::Summary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionChangeEntry {
+    pub path: String,
+    #[serde(default)]
+    pub old_path: Option<String>,
+    pub kind: ChangeFileKind,
+    #[serde(default)]
+    pub untracked: bool,
+    #[serde(default)]
+    pub index_only: bool,
+    #[serde(default)]
+    pub added_lines: Option<u32>,
+    #[serde(default)]
+    pub removed_lines: Option<u32>,
+    #[serde(default)]
+    pub unavailable: Option<ChangeUnavailableReason>,
+    pub attribution: ChangeAttribution,
+}
+
+/// Payload state returned by [`ServerEvent::SessionChanges`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionChangesStatus {
+    Pending {
+        #[serde(default)]
+        message: Option<String>,
+    },
+    Unavailable {
+        reason: String,
+    },
+    Summary {
+        files: Vec<SessionChangeEntry>,
+        #[serde(default)]
+        partial: bool,
+    },
+    Detail {
+        file: FileDiff,
+        #[serde(default)]
+        old_path: Option<String>,
+        #[serde(default)]
+        index_only: bool,
+        attribution: ChangeAttribution,
+    },
 }
 
 /// OS-level process sandboxing mode for shells and external CLIs (D20).
@@ -999,6 +1094,13 @@ pub enum ClientCommand {
     GetWorktreeDiff {
         worktree_id: String,
     },
+    /// Queries read-only Git changes for `session_id`'s confirmed checkout.
+    GetSessionChanges {
+        session_id: String,
+        generation: u64,
+        #[serde(default)]
+        path: Option<String>,
+    },
     ApplyWorktreeHunks {
         worktree_id: String,
         selected_hunk_ids: Vec<String>,
@@ -1330,6 +1432,7 @@ impl ClientCommand {
                 | Self::RestoreCheckpoint { .. }
                 | Self::ApplyWorktreeHunks { .. }
                 | Self::RemoveWorktree { .. }
+                | Self::GetSessionChanges { .. }
                 | Self::GetSettings
                 | Self::UpdateSettings { .. }
                 | Self::ToggleSkill { .. }
@@ -1515,6 +1618,13 @@ pub enum ServerEvent {
     DiffUpdated {
         worktree_id: String,
         files: Vec<FileDiff>,
+    },
+    /// Direct reply to [`ClientCommand::GetSessionChanges`] (never persisted).
+    SessionChanges {
+        session_id: String,
+        generation: u64,
+        checkout: SessionCheckoutIdentity,
+        status: SessionChangesStatus,
     },
     WorktreeMerged {
         worktree_id: String,
@@ -1761,7 +1871,8 @@ impl ServerEvent {
             | Self::BrowserFrame { .. }
             | Self::BrowserConsoleEvent { .. }
             | Self::BrowserInfo { .. }
-            | Self::UpdateStatus { .. } => true,
+            | Self::UpdateStatus { .. }
+            | Self::SessionChanges { .. } => true,
 
             Self::SessionCreated { .. }
             | Self::SessionUpdated { .. }

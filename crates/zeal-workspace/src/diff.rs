@@ -1,14 +1,62 @@
 //! `similar`-based hunk diff engine with atomic, CRLF-preserving selective apply.
 
 use crate::WorkspaceError;
-use crate::filter::is_builtin_secret;
+use crate::filter::{is_builtin_secret, matches_protected_glob};
 use crate::git::GitBinary;
+use crate::git_view::{try_rev_parse_commit, work_tree_of};
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 const CONTEXT_RADIUS: usize = 3;
+const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const MAX_REVIEW_FILE_BYTES: usize = 1024 * 1024;
+const MAX_REVIEW_FILES: usize = 500;
+const MAX_REVIEW_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
+/// Change classification for one entry in a read-only checkout review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewFileKind {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Conflicted,
+}
+
+/// Reason a review file cannot display line counts or inline diff hunks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewUnavailableReason {
+    Binary,
+    Oversized,
+    UnsupportedText,
+    Conflicted,
+    MissingOrUnreadable,
+}
+
+/// Summary row for one eligible changed file in a local or worktree checkout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewFile {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub kind: ReviewFileKind,
+    pub untracked: bool,
+    pub index_only: bool,
+    pub added_lines: Option<u32>,
+    pub removed_lines: Option<u32>,
+    pub unavailable: Option<ReviewUnavailableReason>,
+}
+
+/// Full result of [`review_changes_summary`], including truncation and base metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewChanges {
+    pub files: Vec<ReviewFile>,
+    pub partial: bool,
+    pub base_oid: Option<String>,
+    pub unborn: bool,
+}
 
 /// Kind of line inside a [`WorkspaceDiffHunk`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +254,783 @@ pub fn compute_worktree_diff(
     }
 
     Ok(file_diffs)
+}
+
+/// Computes a non-mutating summary of eligible changed files in `root`.
+///
+/// When `base` is `Some`, compares against that commit OID (managed worktree).
+/// When `base` is `None`, compares against `HEAD`, or the empty tree when the
+/// repository has an unborn branch.
+pub fn review_changes(
+    git: &GitBinary,
+    root: &Path,
+    base: Option<&str>,
+    protected: &[String],
+) -> Result<Vec<ReviewFile>, WorkspaceError> {
+    review_changes_summary(git, root, base, protected).map(|summary| summary.files)
+}
+
+/// Computes a non-mutating summary of eligible changed files in `root` along with
+/// partial-budget status, resolved `base_oid`, and `unborn` state.
+pub fn review_changes_summary(
+    git: &GitBinary,
+    root: &Path,
+    base: Option<&str>,
+    protected: &[String],
+) -> Result<ReviewChanges, WorkspaceError> {
+    let work_tree = work_tree_of(root)?;
+    let git = git.with_work_tree(work_tree.clone());
+    let prefix = repo_rel_prefix(&work_tree, root)?;
+    let (base_oid, diff_base, unborn) = resolve_review_base(&git, &work_tree, base)?;
+
+    let (candidates, mut partial) =
+        collect_review_candidates(&git, &work_tree, root, &prefix, &diff_base, protected)?;
+
+    let mut files = Vec::with_capacity(candidates.len());
+    let mut total_bytes_read = 0usize;
+
+    for cand in candidates {
+        if cand.kind == ReviewFileKind::Conflicted {
+            files.push(ReviewFile {
+                path: cand.path,
+                old_path: cand.old_path,
+                kind: ReviewFileKind::Conflicted,
+                untracked: false,
+                index_only: false,
+                added_lines: None,
+                removed_lines: None,
+                unavailable: Some(ReviewUnavailableReason::Conflicted),
+            });
+            continue;
+        }
+
+        if total_bytes_read >= MAX_REVIEW_TOTAL_BYTES {
+            partial = true;
+            break;
+        }
+
+        let base_repo_rel = cand
+            .old_repo_rel
+            .as_deref()
+            .unwrap_or(cand.repo_rel.as_str());
+        let base_read = if cand.untracked || unborn {
+            BlobRead::Missing
+        } else {
+            read_base_blob_checked(&git, &work_tree, &diff_base, base_repo_rel)?
+        };
+        let target_read = if cand.index_only {
+            read_index_blob_checked(&git, &work_tree, &cand.repo_rel)?
+        } else {
+            read_working_file_checked(root, &cand.path)?
+        };
+
+        if matches!(base_read, BlobRead::Symlink) || matches!(target_read, BlobRead::Symlink) {
+            continue;
+        }
+
+        let mut file_bytes = 0usize;
+        if let BlobRead::Bytes(ref b) = base_read {
+            file_bytes = file_bytes.saturating_add(b.len());
+        }
+        if let BlobRead::Bytes(ref b) = target_read {
+            file_bytes = file_bytes.saturating_add(b.len());
+        }
+        total_bytes_read = total_bytes_read.saturating_add(file_bytes);
+
+        let (added_lines, removed_lines, unavailable) =
+            match classify_pair(&cand.path, cand.kind, base_read, target_read, false) {
+                ClassifiedPair::Text { added, removed, .. } => (Some(added), Some(removed), None),
+                ClassifiedPair::Unavailable(reason) => (None, None, Some(reason)),
+            };
+
+        files.push(ReviewFile {
+            path: cand.path,
+            old_path: cand.old_path,
+            kind: cand.kind,
+            untracked: cand.untracked,
+            index_only: cand.index_only,
+            added_lines,
+            removed_lines,
+            unavailable,
+        });
+    }
+
+    Ok(ReviewChanges {
+        files,
+        partial,
+        base_oid,
+        unborn,
+    })
+}
+
+/// Computes inline diff hunks for a single `path` validated against a fresh
+/// [`review_changes_summary`] pass.
+pub fn review_detail(
+    git: &GitBinary,
+    root: &Path,
+    base: Option<&str>,
+    protected: &[String],
+    path: &str,
+) -> Result<WorkspaceFileDiff, WorkspaceError> {
+    if !is_eligible_rel(path, protected) {
+        return Err(WorkspaceError::Unsupported(format!(
+            "refusing to read protected or unsafe path '{path}'"
+        )));
+    }
+    check_no_symlink_inside(root, path)?;
+
+    let work_tree = work_tree_of(root)?;
+    let git = git.with_work_tree(work_tree.clone());
+    let prefix = repo_rel_prefix(&work_tree, root)?;
+    let (_base_oid, diff_base, unborn) = resolve_review_base(&git, &work_tree, base)?;
+
+    let (candidates, _partial) =
+        collect_review_candidates(&git, &work_tree, root, &prefix, &diff_base, protected)?;
+    let Some(cand) = candidates.into_iter().find(|c| c.path == path) else {
+        return Err(WorkspaceError::Unsupported(format!(
+            "path '{path}' is not in the current eligible review changes"
+        )));
+    };
+    if cand.kind == ReviewFileKind::Conflicted {
+        return Err(WorkspaceError::Conflict(format!(
+            "path '{path}' has merge conflicts"
+        )));
+    }
+
+    let base_repo_rel = cand
+        .old_repo_rel
+        .as_deref()
+        .unwrap_or(cand.repo_rel.as_str());
+    let base_read = if cand.untracked || unborn {
+        BlobRead::Missing
+    } else {
+        read_base_blob_checked(&git, &work_tree, &diff_base, base_repo_rel)?
+    };
+    let target_read = if cand.index_only {
+        read_index_blob_checked(&git, &work_tree, &cand.repo_rel)?
+    } else {
+        read_working_file_checked(root, &cand.path)?
+    };
+
+    if matches!(base_read, BlobRead::Symlink) || matches!(target_read, BlobRead::Symlink) {
+        return Err(WorkspaceError::Unsupported(format!(
+            "refusing symlink or junction in path '{path}'"
+        )));
+    }
+
+    match classify_pair(&cand.path, cand.kind, base_read, target_read, true) {
+        ClassifiedPair::Text { status, hunks, .. } => Ok(WorkspaceFileDiff {
+            path: cand.path,
+            status,
+            hunks,
+        }),
+        ClassifiedPair::Unavailable(reason) => Err(WorkspaceError::Unsupported(format!(
+            "diff unavailable for '{path}': {reason:?}"
+        ))),
+    }
+}
+
+struct ReviewCandidate {
+    path: String,
+    repo_rel: String,
+    old_path: Option<String>,
+    old_repo_rel: Option<String>,
+    kind: ReviewFileKind,
+    untracked: bool,
+    index_only: bool,
+}
+
+#[derive(Debug, Clone)]
+enum NameStatusKind {
+    Added,
+    Modified,
+    Deleted,
+    Renamed { old_repo_rel: String },
+    Conflicted,
+}
+
+enum BlobRead {
+    Missing,
+    Symlink,
+    Oversized,
+    Unreadable,
+    Bytes(Vec<u8>),
+}
+
+enum ClassifiedPair {
+    Text {
+        status: WorkspaceFileDiffStatus,
+        added: u32,
+        removed: u32,
+        hunks: Vec<WorkspaceDiffHunk>,
+    },
+    Unavailable(ReviewUnavailableReason),
+}
+
+fn classify_pair(
+    rel: &str,
+    kind: ReviewFileKind,
+    base_read: BlobRead,
+    target_read: BlobRead,
+    keep_hunks: bool,
+) -> ClassifiedPair {
+    match (&base_read, &target_read) {
+        (BlobRead::Oversized, _) | (_, BlobRead::Oversized) => {
+            return ClassifiedPair::Unavailable(ReviewUnavailableReason::Oversized);
+        }
+        (BlobRead::Unreadable, _) | (_, BlobRead::Unreadable) => {
+            return ClassifiedPair::Unavailable(ReviewUnavailableReason::MissingOrUnreadable);
+        }
+        _ => {}
+    }
+
+    let (status, base_bytes, target_bytes) = match (base_read, target_read) {
+        (BlobRead::Missing, BlobRead::Bytes(wt)) => {
+            (WorkspaceFileDiffStatus::Added, None, Some(wt))
+        }
+        (BlobRead::Bytes(base), BlobRead::Missing) => {
+            (WorkspaceFileDiffStatus::Deleted, Some(base), None)
+        }
+        (BlobRead::Bytes(base), BlobRead::Bytes(wt)) => {
+            let status = match kind {
+                ReviewFileKind::Added => WorkspaceFileDiffStatus::Added,
+                ReviewFileKind::Deleted => WorkspaceFileDiffStatus::Deleted,
+                ReviewFileKind::Modified | ReviewFileKind::Renamed | ReviewFileKind::Conflicted => {
+                    WorkspaceFileDiffStatus::Modified
+                }
+            };
+            (status, Some(base), Some(wt))
+        }
+        _ => {
+            return ClassifiedPair::Unavailable(ReviewUnavailableReason::MissingOrUnreadable);
+        }
+    };
+
+    if base_bytes.as_deref().is_some_and(|b| b.contains(&0))
+        || target_bytes.as_deref().is_some_and(|b| b.contains(&0))
+    {
+        return ClassifiedPair::Unavailable(ReviewUnavailableReason::Binary);
+    }
+
+    let base_str = match base_bytes {
+        Some(b) => match String::from_utf8(b) {
+            Ok(s) => s,
+            Err(_) => {
+                return ClassifiedPair::Unavailable(ReviewUnavailableReason::UnsupportedText);
+            }
+        },
+        None => String::new(),
+    };
+    let target_str = match target_bytes {
+        Some(b) => match String::from_utf8(b) {
+            Ok(s) => s,
+            Err(_) => {
+                return ClassifiedPair::Unavailable(ReviewUnavailableReason::UnsupportedText);
+            }
+        },
+        None => String::new(),
+    };
+
+    let base_norm = base_str.replace("\r\n", "\n");
+    let target_norm = target_str.replace("\r\n", "\n");
+    let hunks = build_hunks(rel, status, &base_norm, &target_norm);
+
+    let mut added = 0u32;
+    let mut removed = 0u32;
+    for h in &hunks {
+        for l in &h.lines {
+            match l.kind {
+                WorkspaceDiffLineKind::Add => added = added.saturating_add(1),
+                WorkspaceDiffLineKind::Remove => removed = removed.saturating_add(1),
+                WorkspaceDiffLineKind::Context => {}
+            }
+        }
+    }
+
+    ClassifiedPair::Text {
+        status,
+        added,
+        removed,
+        hunks: if keep_hunks { hunks } else { Vec::new() },
+    }
+}
+
+fn resolve_review_base(
+    git: &GitBinary,
+    work_tree: &Path,
+    base: Option<&str>,
+) -> Result<(Option<String>, String, bool), WorkspaceError> {
+    if let Some(requested) = base {
+        let oid = try_rev_parse_commit(git, work_tree, requested)?.ok_or_else(|| {
+            WorkspaceError::Git {
+                command: "rev-parse".to_string(),
+                detail: format!("commit '{requested}' not found"),
+            }
+        })?;
+        return Ok((Some(oid.clone()), oid, false));
+    }
+    match try_rev_parse_commit(git, work_tree, "HEAD")? {
+        Some(oid) => Ok((Some(oid.clone()), oid, false)),
+        None => Ok((None, EMPTY_TREE_OID.to_string(), true)),
+    }
+}
+
+fn repo_rel_prefix(work_tree: &Path, root: &Path) -> Result<String, WorkspaceError> {
+    let real_wt =
+        std::fs::canonicalize(work_tree).map_err(|err| WorkspaceError::io(work_tree, err))?;
+    let real_root = std::fs::canonicalize(root).map_err(|err| WorkspaceError::io(root, err))?;
+    let rel = real_root.strip_prefix(&real_wt).map_err(|_| {
+        WorkspaceError::Unsupported("workspace root is outside repository work tree".to_string())
+    })?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        if let Component::Normal(part) = comp {
+            parts.push(part.to_string_lossy().into_owned());
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+fn to_root_rel(repo_rel: &str, prefix: &str) -> Option<String> {
+    if prefix.is_empty() {
+        return Some(repo_rel.to_string());
+    }
+    let with_slash = format!("{prefix}/");
+    repo_rel.strip_prefix(&with_slash).map(str::to_string)
+}
+
+fn is_eligible_rel(rel: &str, protected: &[String]) -> bool {
+    is_safe_rel_path(rel)
+        && !is_excluded_diff_path(rel)
+        && !protected.iter().any(|g| matches_protected_glob(g, rel))
+}
+
+fn collect_review_candidates(
+    git: &GitBinary,
+    work_tree: &Path,
+    root: &Path,
+    prefix: &str,
+    diff_base: &str,
+    protected: &[String],
+) -> Result<(Vec<ReviewCandidate>, bool), WorkspaceError> {
+    let conflicts_out = git.run_in_repo(
+        work_tree,
+        [
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "-uall",
+            "--ignore-submodules=all",
+        ],
+    )?;
+    let conflicts = parse_porcelain_conflicts_z(&conflicts_out);
+
+    let net_out = git.run_in_repo(
+        work_tree,
+        [
+            "diff",
+            "--name-status",
+            "-z",
+            "-M",
+            "--ignore-submodules=all",
+            diff_base,
+        ],
+    )?;
+    let net_entries = parse_name_status_z(&net_out);
+
+    let staged_out = git.run_in_repo(
+        work_tree,
+        [
+            "diff",
+            "--cached",
+            "--name-status",
+            "-z",
+            "-M",
+            "--ignore-submodules=all",
+            diff_base,
+        ],
+    )?;
+    let staged_entries = parse_name_status_z(&staged_out);
+
+    let untracked_out = git.run_in_repo(
+        work_tree,
+        ["ls-files", "--others", "--exclude-standard", "-z"],
+    )?;
+    let untracked_paths: Vec<String> = untracked_out
+        .split(|b| *b == 0)
+        .filter(|b| !b.is_empty())
+        .map(|b| String::from_utf8_lossy(b).replace('\\', "/"))
+        .filter(|p| !p.is_empty() && !p.ends_with('/'))
+        .collect();
+
+    // Keyed by root-relative path so each file appears at most once.
+    let mut by_path: BTreeMap<String, ReviewCandidate> = BTreeMap::new();
+    let mut net_repo_paths: BTreeSet<String> = BTreeSet::new();
+
+    // 1. Conflicts take precedence over net/staged status.
+    for repo_rel in &conflicts {
+        let Some(root_rel) = to_root_rel(repo_rel, prefix) else {
+            continue;
+        };
+        if !is_eligible_rel(&root_rel, protected)
+            || check_no_symlink_inside(root, &root_rel).is_err()
+        {
+            continue;
+        }
+        net_repo_paths.insert(repo_rel.clone());
+        by_path.insert(
+            root_rel.clone(),
+            ReviewCandidate {
+                path: root_rel,
+                repo_rel: repo_rel.clone(),
+                old_path: None,
+                old_repo_rel: None,
+                kind: ReviewFileKind::Conflicted,
+                untracked: false,
+                index_only: false,
+            },
+        );
+    }
+
+    // 2. Net diff (base -> working tree).
+    for (repo_rel, status_kind) in net_entries {
+        net_repo_paths.insert(repo_rel.clone());
+        if let NameStatusKind::Renamed { ref old_repo_rel } = status_kind {
+            net_repo_paths.insert(old_repo_rel.clone());
+        }
+        if conflicts.contains(&repo_rel) {
+            continue;
+        }
+        if let Some(cand) =
+            build_review_candidate(root, prefix, repo_rel, status_kind, false, false, protected)
+        {
+            by_path.entry(cand.path.clone()).or_insert(cand);
+        }
+    }
+
+    // 3. Staged diff (base -> index) for paths not already present in net diff.
+    for (repo_rel, status_kind) in staged_entries {
+        if net_repo_paths.contains(&repo_rel) {
+            continue;
+        }
+        if let NameStatusKind::Renamed { ref old_repo_rel } = status_kind
+            && net_repo_paths.contains(old_repo_rel)
+        {
+            continue;
+        }
+        if let Some(cand) =
+            build_review_candidate(root, prefix, repo_rel, status_kind, false, true, protected)
+        {
+            by_path.entry(cand.path.clone()).or_insert(cand);
+        }
+    }
+
+    // 4. Untracked non-ignored files.
+    for repo_rel in untracked_paths {
+        if net_repo_paths.contains(&repo_rel) {
+            continue;
+        }
+        if let Some(cand) = build_review_candidate(
+            root,
+            prefix,
+            repo_rel,
+            NameStatusKind::Added,
+            true,
+            false,
+            protected,
+        ) {
+            by_path.entry(cand.path.clone()).or_insert(cand);
+        }
+    }
+
+    let mut partial = false;
+    let mut out: Vec<ReviewCandidate> = by_path.into_values().collect();
+    if out.len() > MAX_REVIEW_FILES {
+        out.truncate(MAX_REVIEW_FILES);
+        partial = true;
+    }
+
+    Ok((out, partial))
+}
+
+fn build_review_candidate(
+    root: &Path,
+    prefix: &str,
+    repo_rel: String,
+    status_kind: NameStatusKind,
+    untracked: bool,
+    index_only: bool,
+    protected: &[String],
+) -> Option<ReviewCandidate> {
+    let root_rel = to_root_rel(&repo_rel, prefix)?;
+    if !is_eligible_rel(&root_rel, protected) || check_no_symlink_inside(root, &root_rel).is_err() {
+        return None;
+    }
+
+    match status_kind {
+        NameStatusKind::Added => Some(ReviewCandidate {
+            path: root_rel,
+            repo_rel,
+            old_path: None,
+            old_repo_rel: None,
+            kind: ReviewFileKind::Added,
+            untracked,
+            index_only,
+        }),
+        NameStatusKind::Modified => Some(ReviewCandidate {
+            path: root_rel,
+            repo_rel,
+            old_path: None,
+            old_repo_rel: None,
+            kind: ReviewFileKind::Modified,
+            untracked,
+            index_only,
+        }),
+        NameStatusKind::Deleted => Some(ReviewCandidate {
+            path: root_rel,
+            repo_rel,
+            old_path: None,
+            old_repo_rel: None,
+            kind: ReviewFileKind::Deleted,
+            untracked,
+            index_only,
+        }),
+        NameStatusKind::Conflicted => Some(ReviewCandidate {
+            path: root_rel,
+            repo_rel,
+            old_path: None,
+            old_repo_rel: None,
+            kind: ReviewFileKind::Conflicted,
+            untracked: false,
+            index_only: false,
+        }),
+        NameStatusKind::Renamed { old_repo_rel } => {
+            // Check BOTH rename endpoints before exposing or reading either one.
+            if let Some(old_root_rel) = to_root_rel(&old_repo_rel, prefix) {
+                if !is_eligible_rel(&old_root_rel, protected)
+                    || check_no_symlink_inside(root, &old_root_rel).is_err()
+                {
+                    return None;
+                }
+                Some(ReviewCandidate {
+                    path: root_rel,
+                    repo_rel,
+                    old_path: Some(old_root_rel),
+                    old_repo_rel: Some(old_repo_rel),
+                    kind: ReviewFileKind::Renamed,
+                    untracked,
+                    index_only,
+                })
+            } else {
+                // Old path lives outside this subdirectory root. Exclude if protected.
+                if !is_eligible_rel(&old_repo_rel, protected) {
+                    return None;
+                }
+                Some(ReviewCandidate {
+                    path: root_rel,
+                    repo_rel,
+                    old_path: None,
+                    old_repo_rel: None,
+                    kind: ReviewFileKind::Added,
+                    untracked,
+                    index_only,
+                })
+            }
+        }
+    }
+}
+
+fn parse_porcelain_conflicts_z(bytes: &[u8]) -> BTreeSet<String> {
+    let mut conflicts = BTreeSet::new();
+    let mut entries = bytes.split(|b| *b == 0);
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry[0];
+        let y = entry[1];
+        let is_rename_or_copy = matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C');
+        let is_conflict =
+            x == b'U' || y == b'U' || (x == b'A' && y == b'A') || (x == b'D' && y == b'D');
+        let rel = String::from_utf8_lossy(&entry[3..]).replace('\\', "/");
+        if is_conflict && !rel.is_empty() && !rel.ends_with('/') {
+            conflicts.insert(rel);
+        }
+        if is_rename_or_copy {
+            let _ = entries.next();
+        }
+    }
+    conflicts
+}
+
+fn parse_name_status_z(bytes: &[u8]) -> Vec<(String, NameStatusKind)> {
+    let mut out = Vec::new();
+    let mut parts = bytes.split(|b| *b == 0);
+    while let Some(status_bytes) = parts.next() {
+        if status_bytes.is_empty() {
+            continue;
+        }
+        let code = status_bytes[0];
+        match code {
+            b'R' => {
+                let (Some(old_b), Some(new_b)) = (parts.next(), parts.next()) else {
+                    break;
+                };
+                let old_repo_rel = String::from_utf8_lossy(old_b).replace('\\', "/");
+                let new_repo_rel = String::from_utf8_lossy(new_b).replace('\\', "/");
+                if !new_repo_rel.is_empty() && !new_repo_rel.ends_with('/') {
+                    out.push((new_repo_rel, NameStatusKind::Renamed { old_repo_rel }));
+                }
+            }
+            b'C' => {
+                let (Some(_old_b), Some(new_b)) = (parts.next(), parts.next()) else {
+                    break;
+                };
+                let new_repo_rel = String::from_utf8_lossy(new_b).replace('\\', "/");
+                if !new_repo_rel.is_empty() && !new_repo_rel.ends_with('/') {
+                    out.push((new_repo_rel, NameStatusKind::Added));
+                }
+            }
+            b'A' => {
+                if let Some(p) = parts.next() {
+                    let rel = String::from_utf8_lossy(p).replace('\\', "/");
+                    if !rel.is_empty() && !rel.ends_with('/') {
+                        out.push((rel, NameStatusKind::Added));
+                    }
+                }
+            }
+            b'D' => {
+                if let Some(p) = parts.next() {
+                    let rel = String::from_utf8_lossy(p).replace('\\', "/");
+                    if !rel.is_empty() && !rel.ends_with('/') {
+                        out.push((rel, NameStatusKind::Deleted));
+                    }
+                }
+            }
+            b'U' => {
+                if let Some(p) = parts.next() {
+                    let rel = String::from_utf8_lossy(p).replace('\\', "/");
+                    if !rel.is_empty() && !rel.ends_with('/') {
+                        out.push((rel, NameStatusKind::Conflicted));
+                    }
+                }
+            }
+            _ => {
+                if let Some(p) = parts.next() {
+                    let rel = String::from_utf8_lossy(p).replace('\\', "/");
+                    if !rel.is_empty() && !rel.ends_with('/') {
+                        out.push((rel, NameStatusKind::Modified));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn read_base_blob_checked(
+    git: &GitBinary,
+    work_tree: &Path,
+    base_oid: &str,
+    repo_rel: &str,
+) -> Result<BlobRead, WorkspaceError> {
+    let entry = git.run_in_repo(
+        work_tree,
+        ["ls-tree", "-z", "--full-tree", base_oid, "--", repo_rel],
+    )?;
+    let entry = String::from_utf8_lossy(&entry);
+    let mut fields = entry.split([' ', '\t']);
+    let (Some(mode), Some(obj_type), Some(oid)) = (fields.next(), fields.next(), fields.next())
+    else {
+        return Ok(BlobRead::Missing);
+    };
+    if mode == "120000" {
+        return Ok(BlobRead::Symlink);
+    }
+    if obj_type != "blob" {
+        return Ok(BlobRead::Missing);
+    }
+    read_git_blob_limited(git, work_tree, oid)
+}
+
+fn read_index_blob_checked(
+    git: &GitBinary,
+    work_tree: &Path,
+    repo_rel: &str,
+) -> Result<BlobRead, WorkspaceError> {
+    let entry = git.run_in_repo(work_tree, ["ls-files", "--stage", "-z", "--", repo_rel])?;
+    let entry = String::from_utf8_lossy(&entry);
+    for rec in entry.split('\0') {
+        if rec.is_empty() {
+            continue;
+        }
+        let Some((meta, _path)) = rec.split_once('\t') else {
+            continue;
+        };
+        let mut fields = meta.split_whitespace();
+        let (Some(mode), Some(oid), Some(stage)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if stage != "0" {
+            continue;
+        }
+        if mode == "120000" {
+            return Ok(BlobRead::Symlink);
+        }
+        if mode == "160000" {
+            return Ok(BlobRead::Missing);
+        }
+        return read_git_blob_limited(git, work_tree, oid);
+    }
+    Ok(BlobRead::Missing)
+}
+
+fn read_git_blob_limited(
+    git: &GitBinary,
+    work_tree: &Path,
+    oid: &str,
+) -> Result<BlobRead, WorkspaceError> {
+    let args = [
+        OsString::from("cat-file"),
+        OsString::from("blob"),
+        OsString::from(oid),
+    ];
+    let (bytes, cut) = git.run_in_repo_limited(work_tree, &args, MAX_REVIEW_FILE_BYTES)?;
+    if cut {
+        Ok(BlobRead::Oversized)
+    } else {
+        Ok(BlobRead::Bytes(bytes))
+    }
+}
+
+fn read_working_file_checked(root: &Path, rel: &str) -> Result<BlobRead, WorkspaceError> {
+    let full = root.join(Path::new(rel));
+    let meta = match std::fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(err) if is_absent(&err) => return Ok(BlobRead::Missing),
+        Err(_) => return Ok(BlobRead::Unreadable),
+    };
+    if is_link(&meta) {
+        return Ok(BlobRead::Symlink);
+    }
+    if meta.is_dir() {
+        return Ok(BlobRead::Missing);
+    }
+    if meta.len() > MAX_REVIEW_FILE_BYTES as u64 {
+        return Ok(BlobRead::Oversized);
+    }
+    match std::fs::read(&full) {
+        Ok(bytes) => {
+            if bytes.len() > MAX_REVIEW_FILE_BYTES {
+                Ok(BlobRead::Oversized)
+            } else {
+                Ok(BlobRead::Bytes(bytes))
+            }
+        }
+        Err(err) if is_absent(&err) => Ok(BlobRead::Missing),
+        Err(_) => Ok(BlobRead::Unreadable),
+    }
 }
 
 /// Applies only the hunks whose IDs appear in `selected_hunk_ids` from `diffs`

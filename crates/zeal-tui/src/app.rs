@@ -1934,6 +1934,7 @@ impl TuiApp {
             | ServerEvent::BrowserFrame { .. }
             | ServerEvent::BrowserConsoleEvent { .. }
             | ServerEvent::BrowserInfo { .. }
+            | ServerEvent::SessionChanges { .. }
             | ServerEvent::DaemonStopping { .. } => {}
         }
     }

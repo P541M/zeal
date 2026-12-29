@@ -18,7 +18,7 @@ const EVENT_CAPACITY: usize = 2048;
 /// Event delivered by [`GuiBridge`] to the GPUI foreground thread.
 #[derive(Debug, Clone)]
 pub enum BridgeEvent {
-    Envelope(EventEnvelope),
+    Envelope(Box<EventEnvelope>),
     Disconnected(String),
 }
 
@@ -148,7 +148,7 @@ impl GuiBridge {
                             recv_res = transport.recv_event() => {
                                 match recv_res {
                                     Ok(Some(envelope)) => {
-                                        if event_tx.send(BridgeEvent::Envelope(envelope)).await.is_err() {
+                                        if event_tx.send(BridgeEvent::Envelope(Box::new(envelope))).await.is_err() {
                                             debug!("zeal-gui bridge event receiver dropped");
                                             break;
                                         }
@@ -220,7 +220,7 @@ impl GuiBridge {
     #[must_use]
     pub fn try_recv_event(&self) -> Option<EventEnvelope> {
         match self.try_recv_bridge_event()? {
-            BridgeEvent::Envelope(env) => Some(env),
+            BridgeEvent::Envelope(env) => Some(*env),
             BridgeEvent::Disconnected(_) => None,
         }
     }
@@ -232,7 +232,7 @@ impl GuiBridge {
         loop {
             if let Some(ev) = self.try_recv_bridge_event() {
                 match ev {
-                    BridgeEvent::Envelope(env) => return Some(env),
+                    BridgeEvent::Envelope(env) => return Some(*env),
                     BridgeEvent::Disconnected(_) => return None,
                 }
             }

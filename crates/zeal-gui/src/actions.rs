@@ -595,6 +595,9 @@ pub fn commands_for_right_tab(
         RightPaneTab::SideChat | RightPaneTab::Browser => Vec::new(),
         RightPaneTab::Diffs => {
             let mut cmds = vec![ClientCommand::ListWorktrees { session_id }];
+            if let Some(cmd) = state.request_summary_refresh() {
+                cmds.push(cmd);
+            }
             if let Some(wt) = state.active_worktree_id.clone() {
                 state.right_pane.diffs.expect_worktree(Some(wt.clone()));
                 cmds.push(ClientCommand::GetWorktreeDiff { worktree_id: wt });
@@ -657,6 +660,9 @@ pub fn commands_for_session(
         commands.push(ClientCommand::GetWorkspaceInfo {
             workspace_root: state.workspace_root.clone(),
         });
+    }
+    if let Some(cmd) = state.request_summary_refresh() {
+        commands.push(cmd);
     }
     // The diff follows once the worktrees are known.
     if state.right_pane_open

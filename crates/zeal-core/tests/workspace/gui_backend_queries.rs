@@ -348,7 +348,7 @@ fn migration_from_v5_backfills_session_messages_fts() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("version");
-    assert_eq!(ver, 11);
+    assert_eq!(ver, 12);
 
     assert_eq!(
         store.search_sessions("orbital", 10).expect("search user")[0].session_id,
@@ -776,4 +776,321 @@ async fn set_session_backend_rejected_while_turn_running() {
     );
 
     release.notify_one();
+}
+
+#[tokio::test]
+async fn pending_checkout_never_falls_back() {
+    use tokio::sync::oneshot;
+    use zeal_protocol::{ChangeAttribution, CheckoutMode, SessionChangesStatus};
+
+    let state_dir = TempDir::new().expect("state dir");
+    let repo_dir = TempDir::new().expect("repo dir");
+    git::run_git(repo_dir.path(), &["init"]);
+    git::run_git(repo_dir.path(), &["config", "core.autocrlf", "false"]);
+    std::fs::write(repo_dir.path().join("README.md"), "init\n").expect("write readme");
+    git::run_git(repo_dir.path(), &["add", "-A"]);
+    git::run_git(repo_dir.path(), &["commit", "-m", "initial"]);
+
+    // Put a unique uncommitted file in the original local checkout.
+    let local_only = "local_only_marker.rs";
+    std::fs::write(repo_dir.path().join(local_only), "fn local() {}\n").expect("write local");
+    std::fs::write(repo_dir.path().join(".env.local"), "SECRET=1\n").expect("write secret");
+
+    let (engine, store) = echo_engine(&state_dir);
+    let session = store
+        .create_session(&repo_dir.path().to_string_lossy(), Some("Checkout test"))
+        .expect("create session");
+
+    // 1. Unprivileged caller must be rejected.
+    let denied = engine
+        .handle_command(
+            ClientCommand::GetSessionChanges {
+                session_id: session.id.clone(),
+                generation: 1,
+                path: None,
+            },
+            false,
+        )
+        .await
+        .expect("unprivileged call");
+    assert!(
+        matches!(denied, CommandOutcome::Rejected { .. }),
+        "expected Rejected for unprivileged caller, got {denied:?}"
+    );
+
+    // 2. Delay worktree confirmation using channels, then fail it.
+    let (entered_tx, entered_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<Result<(), String>>();
+    let entered = Arc::new(tokio::sync::Mutex::new(Some(entered_tx)));
+    let release = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+    engine.set_create_worktree_hook(Arc::new(move |_sid| {
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        Box::pin(async move {
+            if let Some(tx) = entered.lock().await.take() {
+                let _ = tx.send(());
+            }
+            match release.lock().await.take() {
+                Some(rx) => rx.await.unwrap_or_else(|_| Err("dropped".to_string())),
+                None => Err("already consumed".to_string()),
+            }
+        })
+    }));
+
+    let eng_wt = Arc::clone(&engine);
+    let sid_wt = session.id.clone();
+    let create_task = tokio::spawn(async move {
+        eng_wt
+            .handle_command(
+                ClientCommand::CreateWorktree {
+                    session_id: sid_wt,
+                    label: Some("delayed".to_string()),
+                },
+                true,
+            )
+            .await
+    });
+
+    entered_rx.await.expect("create worktree entered hook");
+
+    // While pending, query must return Pending with no local files.
+    let pending = engine
+        .handle_command(
+            ClientCommand::GetSessionChanges {
+                session_id: session.id.clone(),
+                generation: 2,
+                path: None,
+            },
+            true,
+        )
+        .await
+        .expect("pending query");
+    let CommandOutcome::Direct(ServerEvent::SessionChanges { status, .. }) = pending else {
+        panic!("expected SessionChanges, got {pending:?}");
+    };
+    assert!(
+        matches!(status, SessionChangesStatus::Pending { .. }),
+        "expected Pending, got {status:?}"
+    );
+    let paths: Vec<String> = match status {
+        SessionChangesStatus::Summary { files, .. } => files.into_iter().map(|f| f.path).collect(),
+        _ => Vec::new(),
+    };
+    assert!(!paths.contains(&local_only.to_string()));
+
+    // Now fail worktree creation.
+    release_tx
+        .send(Err("simulated worktree failure".to_string()))
+        .expect("send fail");
+    let create_out = create_task.await.expect("join").expect("create result");
+    assert!(matches!(create_out, CommandOutcome::Rejected { .. }));
+
+    // While failed, query must return Unavailable with zero local files.
+    let failed = engine
+        .handle_command(
+            ClientCommand::GetSessionChanges {
+                session_id: session.id.clone(),
+                generation: 3,
+                path: None,
+            },
+            true,
+        )
+        .await
+        .expect("failed query");
+    let CommandOutcome::Direct(ServerEvent::SessionChanges { status, .. }) = failed else {
+        panic!("expected SessionChanges, got {failed:?}");
+    };
+    assert!(
+        matches!(status, SessionChangesStatus::Unavailable { .. }),
+        "expected Unavailable, got {status:?}"
+    );
+    let paths: Vec<String> = match status {
+        SessionChangesStatus::Summary { files, .. } => files.into_iter().map(|f| f.path).collect(),
+        _ => Vec::new(),
+    };
+    assert!(!paths.contains(&local_only.to_string()));
+
+    // 3. A fresh confirmed local session returns its real branch, path, and local file.
+    let local_session = store
+        .create_session(&repo_dir.path().to_string_lossy(), Some("Local confirmed"))
+        .expect("create local session");
+
+    // Before first execution, origin is unknown (no baseline yet).
+    let before = engine
+        .handle_command(
+            ClientCommand::GetSessionChanges {
+                session_id: local_session.id.clone(),
+                generation: 4,
+                path: None,
+            },
+            true,
+        )
+        .await
+        .expect("before turn");
+    let CommandOutcome::Direct(ServerEvent::SessionChanges {
+        checkout, status, ..
+    }) = before
+    else {
+        panic!("expected SessionChanges, got {before:?}");
+    };
+    assert_eq!(checkout.mode, CheckoutMode::Local);
+    assert!(checkout.branch.is_some());
+    assert!(checkout.path.is_some());
+    assert!(!checkout.baseline_known);
+    let SessionChangesStatus::Summary { files, .. } = status else {
+        panic!("expected Summary, got {status:?}");
+    };
+    assert!(!files.iter().any(|f| f.path.contains(".env")));
+    let marker = files
+        .iter()
+        .find(|f| f.path == local_only)
+        .expect("local marker");
+    assert_eq!(marker.attribution, ChangeAttribution::OriginUnknown);
+
+    // Run a turn so the baseline is captured before execution.
+    let mut rx = engine.subscribe_broadcast();
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: local_session.id.clone(),
+                content: "hello".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send message");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Ok(env) = rx.recv().await
+                && env.session_id == local_session.id
+                && matches!(env.event, ServerEvent::TurnCompleted)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("turn completed");
+
+    // Reopen SQLite store: pre-existing dirty file stays AlreadyChanged, secret absent from DB.
+    let reopened = EventStore::open(&state_dir.path().join("zeal.db")).expect("reopen store");
+    let reopened_engine = CoreEngine::with_shared_store(
+        Arc::new(reopened),
+        ZealConfig::default(),
+        state_dir.path().to_path_buf(),
+        BackendRegistry::echo_only(),
+        BackendKind::Echo,
+    );
+    let after = reopened_engine
+        .handle_command(
+            ClientCommand::GetSessionChanges {
+                session_id: local_session.id.clone(),
+                generation: 5,
+                path: None,
+            },
+            true,
+        )
+        .await
+        .expect("after reopen");
+    let CommandOutcome::Direct(ServerEvent::SessionChanges {
+        checkout, status, ..
+    }) = after
+    else {
+        panic!("expected SessionChanges, got {after:?}");
+    };
+    assert!(checkout.baseline_known);
+    let SessionChangesStatus::Summary { files, .. } = status else {
+        panic!("expected Summary, got {status:?}");
+    };
+    let marker = files
+        .iter()
+        .find(|f| f.path == local_only)
+        .expect("local marker");
+    assert_eq!(marker.attribution, ChangeAttribution::AlreadyChanged);
+
+    // Add a new file after baseline -> ChangedDuringSession.
+    std::fs::write(repo_dir.path().join("after_turn.rs"), "fn after() {}\n").expect("write after");
+    let added = reopened_engine
+        .handle_command(
+            ClientCommand::GetSessionChanges {
+                session_id: local_session.id.clone(),
+                generation: 6,
+                path: None,
+            },
+            true,
+        )
+        .await
+        .expect("after new file");
+    let CommandOutcome::Direct(ServerEvent::SessionChanges { status, .. }) = added else {
+        panic!("expected SessionChanges, got {added:?}");
+    };
+    let SessionChangesStatus::Summary { files, .. } = status else {
+        panic!("expected Summary, got {status:?}");
+    };
+    let new_file = files
+        .iter()
+        .find(|f| f.path == "after_turn.rs")
+        .expect("after_turn.rs");
+    assert_eq!(
+        new_file.attribution,
+        ChangeAttribution::ChangedDuringSession
+    );
+
+    // Check raw SQLite baseline never stored .env.local.
+    let conn = Connection::open(state_dir.path().join("zeal.db")).expect("raw sqlite");
+    let json: String = conn
+        .query_row(
+            "SELECT dirty_paths_json FROM session_checkout_baselines WHERE session_id = ?1",
+            rusqlite::params![local_session.id],
+            |row| row.get(0),
+        )
+        .expect("baseline row");
+    assert!(json.contains(local_only), "baseline missing marker: {json}");
+    assert!(
+        !json.contains(".env"),
+        "baseline leaked secret path: {json}"
+    );
+
+    // Changing branch/HEAD invalidates attribution -> OriginUnknown.
+    git::run_git(repo_dir.path(), &["checkout", "-b", "other-branch"]);
+    let switched = reopened_engine
+        .handle_command(
+            ClientCommand::GetSessionChanges {
+                session_id: local_session.id.clone(),
+                generation: 7,
+                path: None,
+            },
+            true,
+        )
+        .await
+        .expect("after branch switch");
+    let CommandOutcome::Direct(ServerEvent::SessionChanges {
+        checkout, status, ..
+    }) = switched
+    else {
+        panic!("expected SessionChanges, got {switched:?}");
+    };
+    assert!(!checkout.baseline_known);
+    let SessionChangesStatus::Summary { files, .. } = status else {
+        panic!("expected Summary, got {status:?}");
+    };
+    let marker = files
+        .iter()
+        .find(|f| f.path == local_only)
+        .expect("local marker");
+    assert_eq!(marker.attribution, ChangeAttribution::OriginUnknown);
+
+    // Deleting the session clears its checkout baseline rows.
+    let reopen_store = EventStore::open(&state_dir.path().join("zeal.db")).expect("reopen store");
+    reopen_store
+        .delete_session(&local_session.id)
+        .expect("delete session");
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM session_checkout_baselines WHERE session_id = ?1",
+            rusqlite::params![local_session.id],
+            |row| row.get(0),
+        )
+        .expect("count baseline");
+    assert_eq!(count, 0);
 }

@@ -9,11 +9,13 @@ use zeal_gui::right_pane::{
 };
 use zeal_gui::state::{AttachedFile, ChatBlock, GuiState, PendingWorktreePrompt};
 use zeal_protocol::{
-    AutonomyMode, BackendKind, CheckoutMode, CheckpointKind, CheckpointSummary, ClientCommand,
-    CrossReviewSummary, DiffHunk, DiffLine, DiffLineKind, EventEnvelope, FileDiff, FileDiffStatus,
-    MentionSuggestion, MentionSuggestionKind, ProviderHealthEntry, ProviderHealthStatus,
-    ReviewFinding, ReviewSeverity, ServerEvent, SessionSummary, SubagentSummary, TaskIsolation,
-    TaskStatus, TaskSummary, WorkspaceFileEntry, WorktreeStatus, WorktreeSummary,
+    AutonomyMode, BackendKind, ChangeAttribution, ChangeFileKind, CheckoutMode, CheckpointKind,
+    CheckpointSummary, ClientCommand, CrossReviewSummary, DiffHunk, DiffLine, DiffLineKind,
+    EventEnvelope, FileDiff, FileDiffStatus, MentionSuggestion, MentionSuggestionKind,
+    ProviderHealthEntry, ProviderHealthStatus, ReviewFinding, ReviewSeverity, ServerEvent,
+    SessionChangeEntry, SessionChangesStatus, SessionCheckoutIdentity, SessionSummary,
+    SubagentSummary, TaskIsolation, TaskStatus, TaskSummary, WorkspaceFileEntry, WorktreeStatus,
+    WorktreeSummary,
 };
 
 fn env(session_id: &str, seq: u64, event: ServerEvent) -> EventEnvelope {
@@ -200,6 +202,147 @@ fn diff_panel_maps_inline_review_findings_and_builds_selective_apply() {
         files,
     }));
     assert_ne!(state.right_pane.diffs.worktree_id.as_deref(), Some("wt-1"));
+}
+
+#[test]
+fn late_checkout_reply() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("A".to_string());
+    let first_cmd = state.request_changes(None);
+    let ClientCommand::GetSessionChanges {
+        session_id: sid1,
+        generation: gen1,
+        ..
+    } = first_cmd
+    else {
+        panic!("expected GetSessionChanges, got {first_cmd:?}");
+    };
+    assert_eq!(sid1, "A");
+
+    // Switch A -> B -> A.
+    state.select_session("B".to_string());
+    state.select_session("A".to_string());
+    let fresh_cmd = state.request_changes(None);
+    let ClientCommand::GetSessionChanges {
+        session_id: sid2,
+        generation: gen2,
+        ..
+    } = fresh_cmd
+    else {
+        panic!("expected GetSessionChanges, got {fresh_cmd:?}");
+    };
+    assert_eq!(sid2, "A");
+    assert_ne!(gen1, gen2);
+
+    let entry = SessionChangeEntry {
+        path: "src/main.rs".to_string(),
+        old_path: None,
+        kind: ChangeFileKind::Modified,
+        untracked: false,
+        index_only: false,
+        added_lines: Some(3),
+        removed_lines: Some(1),
+        unavailable: None,
+        attribution: ChangeAttribution::ChangedDuringSession,
+    };
+
+    // Deliver fresh reply first, then the late reply from the first A visit.
+    state.apply_event(global_env(ServerEvent::SessionChanges {
+        session_id: "A".to_string(),
+        generation: gen2,
+        checkout: SessionCheckoutIdentity {
+            mode: CheckoutMode::Local,
+            worktree_id: None,
+            path: Some("E:\\repo".to_string()),
+            branch: Some("fresh".to_string()),
+            base_oid: Some("1111111".to_string()),
+            unborn: false,
+            baseline_known: true,
+        },
+        status: SessionChangesStatus::Summary {
+            files: vec![entry.clone()],
+            partial: false,
+        },
+    }));
+    state.apply_event(global_env(ServerEvent::SessionChanges {
+        session_id: "A".to_string(),
+        generation: gen1,
+        checkout: SessionCheckoutIdentity {
+            mode: CheckoutMode::Local,
+            worktree_id: None,
+            path: Some("E:\\repo".to_string()),
+            branch: Some("stale".to_string()),
+            base_oid: Some("0000000".to_string()),
+            unborn: false,
+            baseline_known: false,
+        },
+        status: SessionChangesStatus::Summary {
+            files: vec![entry],
+            partial: false,
+        },
+    }));
+
+    let visible_branch = state
+        .right_pane
+        .diffs
+        .visible_branch()
+        .expect("visible branch");
+    let apply_command = state.right_pane.diffs.build_apply_command();
+    assert_eq!(visible_branch, "fresh");
+    assert!(
+        apply_command.is_none(),
+        "Local mode must never build apply command"
+    );
+
+    // Verify net_change_totals excludes index_only entries and index_only_count counts them.
+    let index_only_entry = SessionChangeEntry {
+        path: "src/staged.rs".to_string(),
+        old_path: None,
+        kind: ChangeFileKind::Modified,
+        untracked: false,
+        index_only: true,
+        added_lines: Some(10),
+        removed_lines: Some(5),
+        unavailable: None,
+        attribution: ChangeAttribution::OriginUnknown,
+    };
+    let net_entry = SessionChangeEntry {
+        path: "src/main.rs".to_string(),
+        old_path: None,
+        kind: ChangeFileKind::Modified,
+        untracked: false,
+        index_only: false,
+        added_lines: Some(3),
+        removed_lines: Some(1),
+        unavailable: None,
+        attribution: ChangeAttribution::ChangedDuringSession,
+    };
+    let totals_cmd = state.request_changes(None);
+    let ClientCommand::GetSessionChanges {
+        generation: gen3, ..
+    } = totals_cmd
+    else {
+        panic!("expected GetSessionChanges");
+    };
+    state.apply_event(global_env(ServerEvent::SessionChanges {
+        session_id: "A".to_string(),
+        generation: gen3,
+        checkout: SessionCheckoutIdentity {
+            mode: CheckoutMode::Local,
+            worktree_id: None,
+            path: Some("E:\\repo".to_string()),
+            branch: Some("fresh".to_string()),
+            base_oid: Some("1111111".to_string()),
+            unborn: false,
+            baseline_known: true,
+        },
+        status: SessionChangesStatus::Summary {
+            files: vec![net_entry, index_only_entry],
+            partial: false,
+        },
+    }));
+    assert_eq!(state.right_pane.diffs.net_change_totals(), Some((1, 3, 1)));
+    assert_eq!(state.right_pane.diffs.index_only_count(), 1);
 }
 
 #[test]
