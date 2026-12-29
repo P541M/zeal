@@ -2,6 +2,7 @@ pub(crate) mod background;
 mod bridge_dispatch;
 mod browser;
 mod changes;
+mod pull_requests;
 mod review_dispatch;
 mod settings;
 mod side;
@@ -2071,9 +2072,12 @@ impl CoreEngine {
             } => {
                 self.checkout_states.lock().await.remove(&session_id);
                 let store = Arc::clone(&self.store);
-                let summaries = tokio::task::spawn_blocking(move || {
+                let sid_moved = session_id.clone();
+                let (summaries, links) = tokio::task::spawn_blocking(move || {
                     store.move_session_workspace(&session_id, &workspace_root)?;
-                    store.list_session_summaries()
+                    let links = store.list_session_pull_links(&session_id)?;
+                    let summaries = store.list_session_summaries()?;
+                    Ok::<_, CoreError>((summaries, links))
                 })
                 .await
                 .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))??;
@@ -2084,6 +2088,7 @@ impl CoreEngine {
                         sessions: summaries.clone(),
                     },
                 });
+                pull_requests::broadcast_pulls_updated(self, sid_moved, links, false);
                 Ok(CommandOutcome::Sessions(summaries))
             }
 
@@ -2405,6 +2410,26 @@ impl CoreEngine {
                 generation,
                 path,
             } => changes::handle_get_session_changes(self, session_id, generation, path).await,
+
+            ClientCommand::SetSessionPull {
+                session_id,
+                key,
+                linked,
+                source,
+            } => {
+                pull_requests::handle_set_session_pull(self, session_id, key, linked, source).await
+            }
+
+            ClientCommand::GetSessionPulls {
+                session_id,
+                generation,
+                refresh,
+            } => pull_requests::handle_get_session_pulls(self, session_id, generation, refresh).await,
+
+            ClientCommand::SetPullDiscovery {
+                session_id,
+                enabled,
+            } => pull_requests::handle_set_pull_discovery(self, session_id, enabled).await,
 
             ClientCommand::ListWorktrees { session_id } => {
                 let store = Arc::clone(&self.store);

@@ -1668,6 +1668,8 @@ impl GuiState {
                 | ServerEvent::SubagentUpdated { .. }
                 | ServerEvent::DiffUpdated { .. }
                 | ServerEvent::SessionChanges { .. }
+                | ServerEvent::SessionPulls { .. }
+                | ServerEvent::SessionPullsUpdated { .. }
                 | ServerEvent::CrossReviewCompleted { .. }
                 | ServerEvent::CheckpointList { .. }
                 | ServerEvent::WorkspaceFileList { .. }
