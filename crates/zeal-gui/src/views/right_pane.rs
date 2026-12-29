@@ -764,7 +764,7 @@ fn render_tool_cell(
             render_files_tab(app, tab_id, cell_width, tokens, cx).into_any_element()
         }
         RightPaneTab::Checkpoints => render_checkpoints_tab(app, tokens, cx).into_any_element(),
-        RightPaneTab::Terminal => render_terminal_tab(app, tokens, cx).into_any_element(),
+        RightPaneTab::Terminal => render_terminal_tab(app, tab_id, tokens, cx).into_any_element(),
         RightPaneTab::Browser => render_browser_tab(app, tokens, cx).into_any_element(),
     }
 }
@@ -3163,17 +3163,28 @@ fn render_checkpoints_tab(
 
 fn render_terminal_tab(
     app: &ZealGuiApp,
+    tab_id: u64,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let screen_opt = app.state.active_terminal();
+    let focused_cell = app.state.right_pane.active_tab_id == Some(tab_id)
+        && app.state.input_focus == InputFocus::Terminal;
+    let term_key = app
+        .state
+        .active_session_id
+        .as_deref()
+        .and_then(|sid| app.state.right_pane.terminal_key_for_tab(sid, tab_id));
+    let screen_opt = term_key
+        .as_deref()
+        .and_then(|k| app.state.right_pane.terminal_for_session(k));
     let scroll_offset = screen_opt.map_or(0, |s| s.scroll_offset());
     let is_exited = screen_opt.is_some_and(|s| s.is_exited());
     let exit_code = screen_opt.and_then(|s| s.exited());
 
     let mono_family = app.state.appearance.mono_font_family();
+    let scroll_key = term_key.clone();
     let mut grid_el = div()
-        .id("terminal-viewport")
+        .id(("terminal-viewport", tab_id))
         .relative()
         .cursor_text()
         .flex_1()
@@ -3184,16 +3195,19 @@ fn render_terminal_tab(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .on_click(cx.listener(|app, _ev, _w, cx| {
+        .on_click(cx.listener(move |app, _ev, _w, cx| {
+            app.state.right_pane.activate_tab_id(tab_id);
             app.state.input_focus = InputFocus::Terminal;
             cx.notify();
         }))
-        .on_scroll_wheel(cx.listener(|app, ev: &gpui::ScrollWheelEvent, _w, cx| {
+        .on_scroll_wheel(cx.listener(move |app, ev: &gpui::ScrollWheelEvent, _w, cx| {
             let delta_lines = match ev.delta {
                 ScrollDelta::Lines(pt) => pt.y.round() as i32,
                 ScrollDelta::Pixels(pt) => (f32::from(pt.y) / 16.0).round() as i32,
             };
-            if let Some(screen) = app.state.active_terminal_mut() {
+            if let Some(key) = scroll_key.as_deref()
+                && let Some(screen) = app.state.right_pane.terminal_for_session_mut(key)
+            {
                 if delta_lines > 0 {
                     screen.scroll_up(delta_lines as usize);
                 } else if delta_lines < 0 {
@@ -3208,10 +3222,10 @@ fn render_terminal_tab(
         canvas(
             move |bounds, _window, cx| {
                 let area = bounds.size;
-                if entity.read(cx).terminal_needs_resize(area) {
+                if entity.read(cx).terminal_needs_resize(tab_id, area) {
                     let entity = entity.clone();
                     cx.defer(move |cx| {
-                        entity.update(cx, |app, cx| app.resize_terminal(area, cx));
+                        entity.update(cx, |app, cx| app.resize_terminal(tab_id, area, cx));
                     });
                 }
             },
@@ -3228,7 +3242,7 @@ fn render_terminal_tab(
     if let Some(screen) = screen_opt {
         let grid = screen.cells();
         let cursor = screen.cursor_position();
-        let show_cursor = !screen.cursor_hidden() && scroll_offset == 0;
+        let show_cursor = focused_cell && !screen.cursor_hidden() && scroll_offset == 0;
 
         for (r_idx, row_cells) in grid.iter().enumerate() {
             let row_u16 = r_idx as u16;

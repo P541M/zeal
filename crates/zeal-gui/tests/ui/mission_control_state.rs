@@ -2565,3 +2565,73 @@ fn split_thresholds() {
     right.close_tab_id(term);
     assert_eq!(right.visible_pair(1200.0), (Some(review), None));
 }
+
+#[test]
+fn terminal_cells_are_independent() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+    state.right_pane_open = true;
+
+    let t1 = state.right_pane.open_new_tab(RightPaneTab::Terminal);
+    let t2 = state.right_pane.open_new_tab(RightPaneTab::Terminal);
+    let k1 = state.right_pane.terminal_key_for_tab("s1", t1).expect("k1");
+    let k2 = state.right_pane.terminal_key_for_tab("s1", t2).expect("k2");
+    assert_ne!(k1, k2);
+
+    state.right_pane.open_terminal(&k1, 24, 80);
+    state.right_pane.open_terminal(&k2, 24, 80);
+
+    // Distinct cell sizes resize independently, and unchanged sizes emit no resize.
+    assert!(matches!(
+        state.right_pane.resize_terminal_cell("s1", t1, 20, 60),
+        Some(ClientCommand::ResizeTerminal { session_id, cols: 60, rows: 20 }) if session_id == k1
+    ));
+    assert_eq!(state.right_pane.resize_terminal_cell("s1", t1, 20, 60), None);
+    assert!(matches!(
+        state.right_pane.resize_terminal_cell("s1", t2, 30, 90),
+        Some(ClientCommand::ResizeTerminal { session_id, cols: 90, rows: 30 }) if session_id == k2
+    ));
+    let left_grid = state.right_pane.terminal_for_session(&k1).unwrap().size();
+    let right_grid = state.right_pane.terminal_for_session(&k2).unwrap().size();
+    assert_ne!(left_grid, right_grid);
+
+    // Output streams stay isolated.
+    state.right_pane.apply_terminal_output(&k1, 1, 1, "LEFT_OUT");
+    state.right_pane.apply_terminal_output(&k2, 1, 1, "RIGHT_OUT");
+    let text1 = state
+        .right_pane
+        .terminal_for_session(&k1)
+        .unwrap()
+        .visible_lines()
+        .join("\n");
+    let text2 = state
+        .right_pane
+        .terminal_for_session(&k2)
+        .unwrap()
+        .visible_lines()
+        .join("\n");
+    assert!(text1.contains("LEFT_OUT"));
+    assert!(!text1.contains("RIGHT_OUT"));
+    assert!(text2.contains("RIGHT_OUT"));
+
+    // Input targets only the focused terminal tab.
+    state.right_pane.activate_tab_id(t1);
+    assert_eq!(state.active_terminal_session_key().as_deref(), Some(k1.as_str()));
+    state.right_pane.activate_tab_id(t2);
+    assert_eq!(state.active_terminal_session_key().as_deref(), Some(k2.as_str()));
+
+    // Closing t2 leaves t1 intact.
+    state.right_pane.close_tab_id(t2);
+    assert!(state.right_pane.terminal_for_session(&k1).is_some());
+
+    // Browser stays visible & watched when paired on the unfocused side of a split.
+    let browser = state.right_pane.open_new_tab(RightPaneTab::Browser);
+    let (l, r) = state.right_pane.visible_pair(800.0);
+    assert!(l == Some(browser) || r == Some(browser));
+    // Focus t1 while Browser remains visible as the partner.
+    state.right_pane.activate_tab_id(t1);
+    assert_eq!(state.visible_browser_session(), Some("s1"));
+    // Collapsing below split threshold hides Browser and stops watching it.
+    let _ = state.right_pane.visible_pair(400.0);
+    assert_eq!(state.visible_browser_session(), None);
+}

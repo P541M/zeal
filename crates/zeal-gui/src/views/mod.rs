@@ -183,7 +183,7 @@ pub struct ZealGuiApp {
     initial_list_requested: bool,
     pending_file_query: Option<(String, Instant)>,
     /// Space for the terminal, once it was laid out.
-    terminal_area: Option<Size<Pixels>>,
+    terminal_areas: HashMap<u64, Size<Pixels>>,
     /// Width of one column of code.
     pub(crate) code_cell_width: f32,
     /// Scroll position of the text editor in Settings.
@@ -345,7 +345,7 @@ impl ZealGuiApp {
             pending_search_query: None,
             initial_list_requested,
             pending_file_query: None,
-            terminal_area: None,
+            terminal_areas: HashMap::new(),
             code_cell_width: 7.0,
             editor_scroll: ScrollHandle::new(),
             chat_scroll: ScrollHandle::new(),
@@ -1795,11 +1795,8 @@ impl ZealGuiApp {
         cx.notify();
     }
 
-    /// Rows and columns that fit into the terminal tab.
-    fn terminal_grid(&self) -> (u16, u16) {
-        let Some(area) = self.terminal_area else {
-            return DEFAULT_TERMINAL_GRID;
-        };
+    /// Rows and columns that fit into a terminal cell of `area`.
+    fn terminal_grid_for_area(&self, area: Size<Pixels>) -> (u16, u16) {
         compute_terminal_grid(
             f32::from(area.width) - 2.0 * TERM_PADDING_PX,
             f32::from(area.height) - 2.0 * TERM_PADDING_PX,
@@ -1808,37 +1805,58 @@ impl ZealGuiApp {
         )
     }
 
-    /// Whether the terminal has another size than `area` has space for.
-    pub(crate) fn terminal_needs_resize(&self, area: Size<Pixels>) -> bool {
-        self.terminal_area != Some(area)
-            || self
-                .state
-                .active_terminal()
-                .is_some_and(|screen| screen.size() != self.terminal_grid())
+    /// Rows and columns that fit into the focused terminal tab.
+    fn terminal_grid(&self) -> (u16, u16) {
+        let Some(area) = self
+            .state
+            .right_pane
+            .active_tab_id
+            .and_then(|id| self.terminal_areas.get(&id).copied())
+            .or_else(|| self.terminal_areas.values().next().copied())
+        else {
+            return DEFAULT_TERMINAL_GRID;
+        };
+        self.terminal_grid_for_area(area)
     }
 
-    /// Fits the terminal into `area`.
-    pub(crate) fn resize_terminal(&mut self, area: Size<Pixels>, cx: &mut Context<Self>) {
-        self.terminal_area = Some(area);
-        let (rows, cols) = self.terminal_grid();
-        let Some(session_id) = self.state.active_terminal_session_key() else {
+    /// Whether terminal tab `tab_id` has another size than `area` has space for.
+    pub(crate) fn terminal_needs_resize(&self, tab_id: u64, area: Size<Pixels>) -> bool {
+        if self.terminal_areas.get(&tab_id).copied() != Some(area) {
+            return true;
+        }
+        let Some(base_sid) = self.state.active_session_id.as_deref() else {
+            return false;
+        };
+        let Some(term_key) = self.state.right_pane.terminal_key_for_tab(base_sid, tab_id) else {
+            return false;
+        };
+        let target = self.terminal_grid_for_area(area);
+        self.state
+            .right_pane
+            .terminal_for_session(&term_key)
+            .is_some_and(|screen| screen.size() != target)
+    }
+
+    /// Fits terminal tab `tab_id` into `area`, emitting `ResizeTerminal` only when changed.
+    pub(crate) fn resize_terminal(
+        &mut self,
+        tab_id: u64,
+        area: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal_areas.insert(tab_id, area);
+        let (rows, cols) = self.terminal_grid_for_area(area);
+        let Some(base_sid) = self.state.active_session_id.clone() else {
             return;
         };
-        let Some(screen) = self.state.active_terminal_mut() else {
-            return;
-        };
-        if screen.size() == (rows, cols) {
-            return;
+        if let Some(cmd) = self
+            .state
+            .right_pane
+            .resize_terminal_cell(&base_sid, tab_id, rows, cols)
+        {
+            let _ = self.bridge.send(cmd);
+            cx.notify();
         }
-        screen.resize(rows, cols);
-        if !screen.is_exited() {
-            let _ = self.bridge.send(ClientCommand::ResizeTerminal {
-                session_id,
-                cols,
-                rows,
-            });
-        }
-        cx.notify();
     }
 
     pub(crate) fn toggle_left_pane(&mut self, cx: &mut Context<Self>) {
@@ -1972,15 +1990,18 @@ impl ZealGuiApp {
         }
         if let Some(removed) = self.state.right_pane.close_tab_id(id)
             && removed.kind == RightPaneTab::Terminal
-            && removed.instance > 1
-            && let Some(base_sid) = self.state.active_session_id.as_deref()
         {
-            let term_key =
-                crate::right_pane::RightPaneState::terminal_key_for_entry(base_sid, removed);
-            self.state.right_pane.terminals.remove(&term_key);
-            self.send(ClientCommand::CloseTerminal {
-                session_id: term_key,
-            });
+            self.terminal_areas.remove(&id);
+            if removed.instance > 1
+                && let Some(base_sid) = self.state.active_session_id.as_deref()
+            {
+                let term_key =
+                    crate::right_pane::RightPaneState::terminal_key_for_entry(base_sid, removed);
+                self.state.right_pane.terminals.remove(&term_key);
+                self.send(ClientCommand::CloseTerminal {
+                    session_id: term_key,
+                });
+            }
         }
         match self.state.right_pane.visible_tab() {
             Some(RightPaneTab::Terminal) => {

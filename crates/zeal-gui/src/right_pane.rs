@@ -2674,11 +2674,52 @@ impl RightPaneState {
             .and_then(|f| f.open_path.as_deref())
     }
 
-    /// Returns `true` when `tab` is currently active and visible (not hidden
-    /// behind the launcher list).
+    /// Returns the daemon/screen terminal key for a specific tab ID.
+    #[must_use]
+    pub fn terminal_key_for_tab(&self, session_id: &str, tab_id: u64) -> Option<String> {
+        let entry = self
+            .tab_entries
+            .iter()
+            .copied()
+            .find(|e| e.id == tab_id && e.kind == RightPaneTab::Terminal)?;
+        Some(Self::terminal_key_for_entry(session_id, entry))
+    }
+
+    /// Resizes the terminal screen owned by `tab_id` and returns a `ResizeTerminal`
+    /// command only when its `(rows, cols)` grid actually changes.
+    pub fn resize_terminal_cell(
+        &mut self,
+        session_id: &str,
+        tab_id: u64,
+        rows: u16,
+        cols: u16,
+    ) -> Option<ClientCommand> {
+        let term_key = self.terminal_key_for_tab(session_id, tab_id)?;
+        let screen = self.terminals.get_mut(&term_key)?;
+        if screen.size() == (rows, cols) {
+            return None;
+        }
+        screen.resize(rows, cols);
+        if screen.is_exited() {
+            return None;
+        }
+        Some(ClientCommand::ResizeTerminal {
+            session_id: term_key,
+            cols,
+            rows,
+        })
+    }
+
+    /// Returns `true` when `tab` is currently visible in single or split view.
     #[must_use]
     pub fn is_showing_tab(&self, tab: RightPaneTab) -> bool {
-        !self.launcher_open && self.active_tab == tab && self.open_tabs.contains(&tab)
+        if self.launcher_open || self.tab_entries.is_empty() {
+            return false;
+        }
+        let (l, r) = self.current_visible_ids();
+        self.tab_entries
+            .iter()
+            .any(|e| e.kind == tab && (l == Some(e.id) || r == Some(e.id)))
     }
 
     /// Returns the currently visible tab, or `None` when the launcher is shown.
