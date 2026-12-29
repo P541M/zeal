@@ -1204,6 +1204,7 @@ where
             last_seen_seq: 0,
         })
         .await?;
+        conn.send_command(ClientCommand::ListSessions).await?;
         subscribed_session = Some(sid);
     } else {
         conn.send_command(create_session_command(&opts)).await?;
@@ -1331,6 +1332,7 @@ where
                 }
                 app.connection_restored();
                 subscribed_session = app.session_id().map(str::to_string);
+                let resuming = subscribed_session.is_some();
                 let open_session = match subscribed_session.clone() {
                     // The new connection has received nothing, so the history comes again.
                     Some(session_id) => ClientCommand::SubscribeSession {
@@ -1339,11 +1341,15 @@ where
                     },
                     None => create_session_command(&opts),
                 };
-                for command in [
+                let mut commands = vec![
                     open_session,
                     ClientCommand::CheckProviderHealth,
                     ClientCommand::GetSettings,
-                ] {
+                ];
+                if resuming {
+                    commands.insert(1, ClientCommand::ListSessions);
+                }
+                for command in commands {
                     if !app.is_disconnected() {
                         send_or_disconnect(conn, &mut app, command).await?;
                     }
@@ -3622,8 +3628,8 @@ mod tests {
             move || (None, input_rx),
         );
         let drive = async {
-            // Subscribe, health and settings of the first connection.
-            for _ in 0..3 {
+            // Subscribe, list sessions, health and settings of the first connection.
+            for _ in 0..4 {
                 sent_rx.recv().await.expect("startup command");
             }
             // The loop reads the closed connection before the key, or connects on a later one.
