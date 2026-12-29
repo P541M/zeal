@@ -5114,6 +5114,7 @@ async fn run_single_turn(
                             pre_shell_checkpoint_ids: Vec::new(),
                             checkpoint_failed: None,
                             pull_requests: Vec::new(),
+                            models: Vec::new(),
                         }),
                     },
                 )
@@ -5179,6 +5180,7 @@ async fn run_single_turn(
                             pre_shell_checkpoint_ids: Vec::new(),
                             checkpoint_failed: None,
                             pull_requests: Vec::new(),
+                            models: Vec::new(),
                         }),
                     },
                 )

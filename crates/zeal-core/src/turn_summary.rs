@@ -390,6 +390,7 @@ impl TurnRecorder {
             pre_shell_checkpoint_ids: self.pre_shell_checkpoint_ids,
             checkpoint_failed: self.checkpoint_failed,
             pull_requests,
+            models: Vec::new(),
         }
     }
 }
@@ -764,6 +765,7 @@ pub fn reconcile_interrupted_summary(events: &[EventEnvelope]) -> Option<TurnSum
         pre_shell_checkpoint_ids,
         checkpoint_failed,
         pull_requests: Vec::new(),
+        models: Vec::new(),
     })
 }
 

@@ -8578,6 +8578,7 @@ mod tests {
                     pre_shell_checkpoint_ids: Vec::new(),
                     checkpoint_failed: None,
                     pull_requests: Vec::new(),
+                    models: Vec::new(),
                 }),
             },
         });
@@ -8650,6 +8651,7 @@ mod tests {
                         state: None,
                         source: TurnPullRequestSource::Linked,
                     }],
+                    models: Vec::new(),
                 }),
             },
         });
