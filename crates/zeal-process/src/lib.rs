@@ -106,7 +106,9 @@ fn apply_tool_env(cmd: &mut Command, vars: Vec<(OsString, OsString)>) {
     set_windows_batch_cwd_guard(cmd);
 }
 
-fn set_windows_batch_cwd_guard(cmd: &mut Command) {
+/// Prevents `cmd.exe` from resolving relative executables (like `node`) in the
+/// current working directory when running `.cmd` or `.bat` shims on Windows.
+pub fn set_windows_batch_cwd_guard(cmd: &mut Command) {
     let is_batch_file = std::path::Path::new(cmd.as_std().get_program())
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
@@ -412,6 +414,28 @@ impl ManagedChild {
         }
     }
 
+    /// Ends the login CLI but leaves programs it opened, such as a browser, running.
+    pub fn stop_cli_only(mut self, cli_names: &[&str]) {
+        #[cfg(windows)]
+        {
+            let job = self.job.take();
+            if let Some(root_pid) = self.child.id() {
+                terminate_cli_descendants(root_pid, cli_names);
+            }
+            let _ = self.child.start_kill();
+            if let Some(job) = job {
+                clear_kill_on_close_job(&job);
+                drop(job);
+            }
+        }
+        #[cfg(unix)]
+        {
+            let _ = cli_names;
+            self.pgid = None;
+            let _ = self.child.start_kill();
+        }
+    }
+
     /// Waits for the root child process to exit.
     pub async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
         self.child.wait().await
@@ -505,6 +529,156 @@ fn attach_kill_on_close_job(child: &Child) -> io::Result<JobObjectGuard> {
     }
 
     Ok(guard)
+}
+
+#[cfg(windows)]
+fn clear_kill_on_close_job(guard: &JobObjectGuard) {
+    use std::mem::size_of;
+    use windows_sys::Win32::System::JobObjects::{
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    let info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        // SAFETY: plain C data structure zero-initialized with LimitFlags = 0.
+        BasicLimitInformation: unsafe { std::mem::zeroed() },
+        // SAFETY: plain C data structure zero-initialized.
+        IoInfo: unsafe { std::mem::zeroed() },
+        ProcessMemoryLimit: 0,
+        JobMemoryLimit: 0,
+        PeakProcessMemoryUsed: 0,
+        PeakJobMemoryUsed: 0,
+    };
+    let Ok(info_len) = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()) else {
+        return;
+    };
+    // SAFETY: `guard.0` is a live job handle and `info` is validly initialized.
+    unsafe {
+        let _ = SetInformationJobObject(
+            guard.0,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            info_len,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn process_creation_time(pid: u32) -> Option<u64> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    // SAFETY: takes no pointers.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: owned handle returned by `OpenProcess`.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = creation;
+    let mut kernel = creation;
+    let mut user = creation;
+    // SAFETY: `handle` is open and all out-pointers are valid.
+    let ok = unsafe {
+        GetProcessTimes(
+            handle.as_raw_handle().cast(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+}
+
+#[cfg(windows)]
+fn terminate_cli_descendants(root_pid: u32, cli_names: &[&str]) {
+    use std::collections::{HashSet, VecDeque};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+
+    // SAFETY: takes no pointers.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return;
+    }
+    // SAFETY: owned snapshot handle.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot.cast()) };
+    // SAFETY: plain C struct; `dwSize` is set immediately below.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+    let mut processes = Vec::new();
+    // SAFETY: valid snapshot handle and sized entry.
+    let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle().cast(), &mut entry) } != 0;
+    while more {
+        let end = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+        processes.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
+        // SAFETY: valid snapshot handle and sized entry.
+        more = unsafe { Process32NextW(snapshot.as_raw_handle().cast(), &mut entry) } != 0;
+    }
+
+    let mut visited = HashSet::new();
+    visited.insert(root_pid);
+    let mut queue = VecDeque::new();
+    queue.push_back((root_pid, process_creation_time(root_pid)));
+    let mut to_kill = vec![root_pid];
+
+    while let Some((parent_pid, parent_ctime)) = queue.pop_front() {
+        for (pid, ppid, exe_name) in &processes {
+            if *ppid != parent_pid || visited.contains(pid) {
+                continue;
+            }
+            if !cli_names
+                .iter()
+                .any(|allowed| exe_name.eq_ignore_ascii_case(allowed))
+            {
+                continue;
+            }
+            let child_ctime = process_creation_time(*pid);
+            if let (Some(p_ct), Some(c_ct)) = (parent_ctime, child_ctime)
+                && c_ct < p_ct
+            {
+                continue;
+            }
+            visited.insert(*pid);
+            to_kill.push(*pid);
+            queue.push_back((*pid, child_ctime));
+        }
+    }
+
+    for pid in to_kill.into_iter().rev() {
+        // SAFETY: takes no pointers.
+        let raw = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if !raw.is_null() {
+            // SAFETY: owned process handle.
+            let handle = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
+            // SAFETY: open handle with `PROCESS_TERMINATE`.
+            unsafe {
+                let _ = TerminateProcess(handle.as_raw_handle().cast(), 1);
+            }
+        }
+    }
 }
 
 /// Lets the suspended process `pid` run. The standard library does not give out the handle of
@@ -856,5 +1030,148 @@ mod resolve_tests {
                 .starts_with("ZEAL_")
         }));
         assert!(allowed_env.contains(&(bad_key, bad_val)));
+    }
+}
+
+#[cfg(test)]
+mod stop_cli_only_tests {
+    use super::ManagedChild;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    #[cfg(windows)]
+    fn is_pid_alive(pid: u32) -> bool {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        const STILL_ACTIVE: u32 = 259;
+
+        // SAFETY: takes no pointers.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            return false;
+        }
+        // SAFETY: owned handle.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
+        let mut code = 0u32;
+        // SAFETY: valid handle and out-pointer.
+        let ok = unsafe { GetExitCodeProcess(handle.as_raw_handle().cast(), &mut code) };
+        ok != 0 && code == STILL_ACTIVE
+    }
+
+    #[cfg(unix)]
+    fn is_pid_alive(pid: u32) -> bool {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: signal 0 checks existence without sending a signal.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        pred()
+    }
+
+    #[test]
+    fn helper_browser() {
+        let Ok(pid_file) = std::env::var("ZEAL_TEST_BROWSER_PID_FILE") else {
+            return;
+        };
+        let Ok(stop_file) = std::env::var("ZEAL_TEST_STOP_FILE") else {
+            return;
+        };
+        let _ = std::fs::write(&pid_file, std::process::id().to_string());
+        let stop_path = Path::new(&stop_file);
+        let _ = wait_until(Duration::from_secs(15), || stop_path.exists());
+    }
+
+    #[test]
+    fn helper_cli() {
+        let Ok(browser_bin) = std::env::var("ZEAL_TEST_BROWSER_BIN") else {
+            return;
+        };
+        let Ok(pid_file) = std::env::var("ZEAL_TEST_BROWSER_PID_FILE") else {
+            return;
+        };
+        let Ok(stop_file) = std::env::var("ZEAL_TEST_STOP_FILE") else {
+            return;
+        };
+        let mut child = std::process::Command::new(browser_bin)
+            .args([
+                "--exact",
+                "stop_cli_only_tests::helper_browser",
+                "--nocapture",
+            ])
+            .env("ZEAL_TEST_BROWSER_PID_FILE", &pid_file)
+            .env("ZEAL_TEST_STOP_FILE", &stop_file)
+            .spawn()
+            .expect("spawn helper browser");
+        // Stay alive until stopped by `stop_cli_only`.
+        let stop_path = Path::new(&stop_file);
+        let _ = wait_until(Duration::from_secs(15), || stop_path.exists());
+        let _ = child.wait();
+    }
+
+    #[tokio::test]
+    async fn stop_cli_only_ends_cli_and_leaves_other_image_running() {
+        let base = std::env::temp_dir().join(format!("zeal-stop-cli-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create temp dir");
+
+        let current = std::env::current_exe().expect("current exe");
+        #[cfg(windows)]
+        let helper_name = "zeal_browser_helper.exe";
+        #[cfg(not(windows))]
+        let helper_name = "zeal_browser_helper";
+        let browser_bin = base.join(helper_name);
+        std::fs::copy(&current, &browser_bin).expect("copy test exe");
+
+        let pid_file = base.join("browser.pid");
+        let stop_file = base.join("stop.gate");
+
+        let mut cmd = tokio::process::Command::new(&current);
+        cmd.args(["--exact", "stop_cli_only_tests::helper_cli", "--nocapture"])
+            .env("ZEAL_TEST_BROWSER_BIN", &browser_bin)
+            .env("ZEAL_TEST_BROWSER_PID_FILE", &pid_file)
+            .env("ZEAL_TEST_STOP_FILE", &stop_file)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+
+        let managed = ManagedChild::spawn(&mut cmd).expect("spawn managed cli");
+        let cli_pid = managed.id().expect("cli pid");
+
+        assert!(
+            wait_until(Duration::from_secs(10), || pid_file.exists()),
+            "helper browser did not start in time"
+        );
+        let browser_pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("read browser pid")
+            .trim()
+            .parse()
+            .expect("parse browser pid");
+        assert!(is_pid_alive(browser_pid), "browser helper should be alive");
+
+        managed.stop_cli_only(&["cmd.exe", "claude.exe", "node.exe"]);
+
+        assert!(
+            wait_until(Duration::from_secs(5), || !is_pid_alive(cli_pid)),
+            "CLI root process should have been terminated"
+        );
+        assert!(
+            is_pid_alive(browser_pid),
+            "non-CLI helper process should remain running after stop_cli_only"
+        );
+
+        let _ = std::fs::write(&stop_file, "done");
+        let _ = wait_until(Duration::from_secs(5), || !is_pid_alive(browser_pid));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
