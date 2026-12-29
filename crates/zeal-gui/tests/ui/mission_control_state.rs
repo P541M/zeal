@@ -2934,7 +2934,7 @@ fn side_chat_back_to_source_uses_seq_and_handles_missing_source() {
     // Missing source in same session: does not steal focus from Side Chat or jump/unpin.
     state.clear_source_reveal();
     state.chat_scroll_state.pin_to_bottom();
-    state.input_focus = zeal_gui::state::InputFocus::SideChatInput;
+    state.input_focus = zeal_gui::actions::InputFocus::SideChatInput;
     state.right_pane.side_mut(tab_id).unwrap().source_seq = Some(999);
     assert_eq!(state.return_side_tab_to_source(tab_id), None);
     assert_eq!(state.key_target(), KeyTarget::SideChat);

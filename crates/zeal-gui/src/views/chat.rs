@@ -1,7 +1,7 @@
 //! Centered ~720px streaming chat canvas with styled Markdown, auto-folding
 //! tool activity groups, inline permission queue, and Workspace Trust banner.
 
-use crate::actions::{sanitize_single_line, sanitize_untrusted_text};
+use crate::actions::{KeyTarget, sanitize_single_line, sanitize_untrusted_text};
 use crate::activity_model::{
     backend_display_label, first_line_preview, plan_status_label, subagent_status_label,
     task_status_label,
@@ -9,7 +9,6 @@ use crate::activity_model::{
 use crate::icons::{Icon, lucide_icon};
 use crate::markdown::{InlineSpan, MarkdownBlock, parse_streaming_markdown};
 use crate::settings_model::SettingsSection;
-use crate::shortcuts::KeyTarget;
 use crate::state::{
     ChatBlock, MessageActionKind, ToolActivityGroup, WorkspaceTrustBanner, wrapped_permission_lines,
 };
