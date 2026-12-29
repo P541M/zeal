@@ -3755,3 +3755,151 @@ fn composer_separates_default_requested_and_reported_model() {
     state.select_session("s2".to_string());
     assert_eq!(state.model_report, None);
 }
+
+#[test]
+fn activity_distinguishes_interrupted_turn_from_cancellation() {
+    use zeal_gui::state::ActivityStatusKind;
+    use zeal_protocol::{
+        TurnChangesSummary, TurnFailureKind, TurnOutcome, TurnSummary, TurnUsageSummary,
+    };
+
+    let make_summary = |turn_seq, outcome, reason: Option<&str>| TurnSummary {
+        turn_seq,
+        outcome,
+        reason: reason.map(str::to_string),
+        elapsed_ms: None,
+        usage: TurnUsageSummary::default(),
+        mutating_tool_calls: 0,
+        changes: TurnChangesSummary::empty_turn_delta(),
+        checks: Vec::new(),
+        checkpoint_id: None,
+        pre_shell_checkpoint_ids: Vec::new(),
+        checkpoint_failed: None,
+        pull_requests: Vec::new(),
+        models: Vec::new(),
+    };
+    let interrupted = |turn_seq, kind, reason: &str| ServerEvent::TurnInterrupted {
+        turn_seq,
+        kind,
+        reason: reason.to_string(),
+        hint: None,
+        reset_at_unix: None,
+        has_partial_output: false,
+        had_side_effects: false,
+        ambiguous_tools: false,
+        affected_tools: Vec::new(),
+    };
+
+    let mut state = GuiState::new("C:/repo".to_string());
+    state.select_session("s1".to_string());
+
+    // 1. Replayed/live TurnSummary::Interrupted maps to Interrupted (not Cancelled).
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::TurnSummary {
+            summary: Box::new(make_summary(
+                1,
+                TurnOutcome::Interrupted,
+                Some("daemon restarted"),
+            )),
+        },
+    ));
+    assert_eq!(
+        state.activity_status(),
+        (ActivityStatusKind::Interrupted, "Interrupted".to_string())
+    );
+    assert_eq!(ActivityStatusKind::Interrupted.label(), "Interrupted");
+
+    // 2. AgentStateChanged("idle") preserves the interrupted outcome.
+    state.apply_event(env(
+        "s1",
+        2,
+        ServerEvent::AgentStateChanged {
+            state: "idle".to_string(),
+        },
+    ));
+    assert_eq!(state.activity_status().0, ActivityStatusKind::Interrupted);
+
+    // 3. Subsequent turn start -> Working, TurnCompleted -> Idle clears stale Interrupted.
+    state.apply_event(env(
+        "s1",
+        3,
+        ServerEvent::UserMessage {
+            content: "try again".to_string(),
+        },
+    ));
+    assert_eq!(state.activity_status().0, ActivityStatusKind::Working);
+    state.apply_event(env("s1", 4, ServerEvent::TurnCompleted));
+    assert_eq!(state.activity_status().0, ActivityStatusKind::Idle);
+
+    // 4. TurnInterrupted without trailing TurnSummary preserves Interrupted for
+    // Interrupted and DaemonRestarted, and clears streaming.
+    for (seq, kind) in [
+        (5, TurnFailureKind::Interrupted),
+        (7, TurnFailureKind::DaemonRestarted),
+    ] {
+        state.apply_event(env(
+            "s1",
+            seq,
+            ServerEvent::AgentStateChanged {
+                state: "streaming".to_string(),
+            },
+        ));
+        assert!(state.streaming);
+        state.apply_event(env("s1", seq + 1, interrupted(seq, kind, "cut short")));
+        assert!(!state.streaming);
+        assert_eq!(
+            state.activity_status(),
+            (ActivityStatusKind::Interrupted, "Interrupted".to_string())
+        );
+    }
+
+    // 5. TurnSummary::Completed also clears stale Interrupted to Idle.
+    state.apply_event(env(
+        "s1",
+        9,
+        ServerEvent::TurnSummary {
+            summary: Box::new(make_summary(9, TurnOutcome::Completed, None)),
+        },
+    ));
+    assert_eq!(state.activity_status().0, ActivityStatusKind::Idle);
+
+    // 6. TurnInterrupted with Auth / RateLimit / Other maps to Failed.
+    for (seq, kind) in [
+        (10, TurnFailureKind::Auth),
+        (11, TurnFailureKind::RateLimit),
+        (12, TurnFailureKind::Other),
+    ] {
+        state.apply_event(env("s1", seq, interrupted(seq, kind, "provider error")));
+        assert_eq!(state.activity_status().0, ActivityStatusKind::Failed);
+    }
+
+    // 7. TurnSummary::Failed maps to Failed.
+    state.apply_event(env(
+        "s1",
+        13,
+        ServerEvent::TurnSummary {
+            summary: Box::new(make_summary(13, TurnOutcome::Failed, Some("boom"))),
+        },
+    ));
+    assert_eq!(state.activity_status().0, ActivityStatusKind::Failed);
+
+    // 8. Deliberate cancellation stays Cancelled (both TurnCancelled and TurnSummary::Cancelled).
+    state.apply_event(env("s1", 14, ServerEvent::TurnCancelled));
+    assert_eq!(
+        state.activity_status(),
+        (ActivityStatusKind::Cancelled, "Cancelled".to_string())
+    );
+    state.apply_event(env(
+        "s1",
+        15,
+        ServerEvent::TurnSummary {
+            summary: Box::new(make_summary(15, TurnOutcome::Cancelled, None)),
+        },
+    ));
+    assert_eq!(
+        state.activity_status(),
+        (ActivityStatusKind::Cancelled, "Cancelled".to_string())
+    );
+}

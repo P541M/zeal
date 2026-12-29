@@ -1402,8 +1402,9 @@ impl ActivityState {
 pub enum ActivityStatusKind {
     WaitingApproval,
     Failed,
-    Cancelled,
     Working,
+    Interrupted,
+    Cancelled,
     Idle,
 }
 
@@ -1414,8 +1415,9 @@ impl ActivityStatusKind {
         match self {
             Self::WaitingApproval => "Waiting for approval",
             Self::Failed => "Failed",
-            Self::Cancelled => "Cancelled",
             Self::Working => "Working",
+            Self::Interrupted => "Interrupted",
+            Self::Cancelled => "Cancelled",
             Self::Idle => "Idle",
         }
     }
@@ -5172,7 +5174,7 @@ impl GuiState {
     }
 
     /// Computes the highest-priority session status for the Activity trigger
-    /// and header: approvals and failures always outrank cancelled, running, and idle states.
+    /// and header: approvals and failures always outrank running, interrupted, cancelled, and idle states.
     #[must_use]
     pub fn activity_status(&self) -> (ActivityStatusKind, String) {
         if !self.pending_approvals.is_empty() {
@@ -5238,6 +5240,9 @@ impl GuiState {
             .is_some_and(|t| t.status == TaskStatus::Running);
         if self.streaming || any_running_agent || running_task {
             return (ActivityStatusKind::Working, "Working".to_string());
+        }
+        if matches!(self.turn_outcome, SessionTurnOutcome::Interrupted) {
+            return (ActivityStatusKind::Interrupted, "Interrupted".to_string());
         }
         if matches!(self.turn_outcome, SessionTurnOutcome::Cancelled)
             || self
@@ -7283,8 +7288,8 @@ impl GuiState {
                     zeal_protocol::TurnOutcome::Failed => SessionTurnOutcome::Failed {
                         message: summary.reason.clone().unwrap_or_default(),
                     },
-                    zeal_protocol::TurnOutcome::Cancelled
-                    | zeal_protocol::TurnOutcome::Interrupted => SessionTurnOutcome::Cancelled,
+                    zeal_protocol::TurnOutcome::Interrupted => SessionTurnOutcome::Interrupted,
+                    zeal_protocol::TurnOutcome::Cancelled => SessionTurnOutcome::Cancelled,
                 };
                 let expanded = summary.should_auto_expand();
                 self.blocks
@@ -7305,8 +7310,22 @@ impl GuiState {
                 ambiguous_tools,
                 affected_tools,
             } => {
+                self.streaming = false;
+                self.turn_started_at = None;
+                self.thinking_started_at = None;
                 self.cancelling = false;
                 self.recovery_sent = false;
+                self.turn_outcome = match kind {
+                    zeal_protocol::TurnFailureKind::Interrupted
+                    | zeal_protocol::TurnFailureKind::DaemonRestarted => {
+                        SessionTurnOutcome::Interrupted
+                    }
+                    zeal_protocol::TurnFailureKind::Auth
+                    | zeal_protocol::TurnFailureKind::RateLimit
+                    | zeal_protocol::TurnFailureKind::Other => SessionTurnOutcome::Failed {
+                        message: reason.clone(),
+                    },
+                };
                 // The card says the same as the error before it.
                 if let Some(idx) = self.last_turn_error.take()
                     && matches!(self.blocks.get(idx), Some(ChatBlock::SystemNotice(_)))
