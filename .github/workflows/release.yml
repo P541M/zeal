@@ -1,13 +1,49 @@
-# Builds the release files and, for a pushed version tag, prepares a draft release.
-# Nothing here publishes: the repository owner checks the draft and publishes it.
-# Setup and steps: docs/RELEASING.md
+# Automates rolling nightly prereleases and gated stable releases for Zeal.
+#
+# Channels:
+# - Nightly: runs after CI succeeds on a push to `main`. Publishes rolling prerelease
+#   tag `nightly` (--prerelease, --latest=false) with NO production secrets and NO
+#   release.json / release.json.sig.
+# - Stable: detects intentional `[workspace.package].version` bumps on `main` (or
+#   verified `v*` tag pushes). Builds without secrets, scans final executables with
+#   Microsoft Defender, signs in the protected `release` environment, and holds the
+#   release as a DRAFT until `vars.ZEAL_AUTO_PUBLISH_STABLE == 'true'`.
+# - Manual (`workflow_dispatch`): dry-run builds only (never publishes or uses secrets).
+#
+# Wave 2 integration points:
+# - #114 (Linux): add `build-linux-nightly` and `build-linux-stable` (ubuntu-latest)
+#   uploading `linux-nightly-files` / `linux-release-files`.
+# - #113 (macOS): add `build-macos-nightly` and `build-macos-stable` (macos-latest)
+#   uploading `macos-nightly-files` / `macos-release-files`.
+# - #112 (Multi-platform manifest): update `publish-nightly`, `sign`, and
+#   `promote-stable` to download those artifacts and pass all platform binaries to
+#   `release_tool.exe manifest`.
+#
+# Setup, activation, rollback, and immutable-release fallback: docs/RELEASING.md
 
 name: Release
 
 on:
+  workflow_run:
+    workflows: ['CI']
+    types: [completed]
+    branches: [main]
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Dry-run build channel (never publishes)'
+        required: false
+        default: 'stable'
+        type: choice
+        options:
+          - stable
+          - nightly
+
+concurrency:
+  group: release-pipeline
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -17,44 +53,574 @@ env:
   INNO_SETUP_VERSION: 6.7.1
 
 jobs:
-  build:
-    name: Build
-    runs-on: windows-latest
+  plan:
+    name: Plan release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      target_sha: ${{ steps.decide.outputs.target_sha || steps.guard.outputs.target_sha }}
+      short_sha: ${{ steps.decide.outputs.short_sha || steps.guard.outputs.short_sha }}
+      build_date: ${{ steps.decide.outputs.build_date || steps.guard.outputs.build_date }}
+      version: ${{ steps.decide.outputs.version || '' }}
+      tag: ${{ steps.decide.outputs.tag || '' }}
+      build_nightly: ${{ steps.decide.outputs.build_nightly || 'false' }}
+      build_stable: ${{ steps.decide.outputs.build_stable || 'false' }}
+      resume_draft: ${{ steps.decide.outputs.resume_draft || 'false' }}
+      dry_run: ${{ steps.decide.outputs.dry_run || 'false' }}
+      dry_run_channel: ${{ steps.decide.outputs.dry_run_channel || '' }}
+      prev_stable_tag: ${{ steps.decide.outputs.prev_stable_tag || '' }}
+      nightly_prev_sha: ${{ steps.decide.outputs.nightly_prev_sha || '' }}
+      paused: ${{ steps.decide.outputs.paused || steps.guard.outputs.paused }}
     steps:
-      - name: Checkout repository
+      - name: Check trigger guard before checkout
+        id: guard
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          WR_CONCLUSION: ${{ github.event.workflow_run.conclusion || '' }}
+          WR_EVENT: ${{ github.event.workflow_run.event || '' }}
+          WR_BRANCH: ${{ github.event.workflow_run.head_branch || '' }}
+          WR_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name || '' }}
+          RELEASE_PAUSED: ${{ vars.ZEAL_RELEASE_PAUSED || 'false' }}
+        run: |
+          set -euo pipefail
+          write_out() {
+            printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"
+          }
+          short_sha="${TARGET_SHA:0:7}"
+          build_date="$(date -u +%F)"
+          paused="false"
+          if [[ "$RELEASE_PAUSED" == "true" ]]; then
+            paused="true"
+          fi
+          write_out target_sha "$TARGET_SHA"
+          write_out short_sha "$short_sha"
+          write_out build_date "$build_date"
+          write_out paused "$paused"
+          # Strict guards so PRs, forks, and failed CI runs never even check out code.
+          if [[ "$EVENT_NAME" == "workflow_run" ]]; then
+            if [[ "$WR_EVENT" != "push" || "$WR_BRANCH" != "main" || "$WR_HEAD_REPO" != "$GH_REPO" || "$WR_CONCLUSION" != "success" ]]; then
+              echo "::notice::Skipping release workflow (event=$WR_EVENT, branch=$WR_BRANCH, repo=$WR_HEAD_REPO, conclusion=$WR_CONCLUSION)."
+              write_out proceed "false"
+              exit 0
+            fi
+          fi
+          write_out proceed "true"
+
+      - name: Checkout target commit
+        if: steps.guard.outputs.proceed == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
+
+      - name: Determine release plan
+        id: decide
+        if: steps.guard.outputs.proceed == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+          DISPATCH_CHANNEL: ${{ inputs.channel || 'stable' }}
+          WR_CONCLUSION: ${{ github.event.workflow_run.conclusion || '' }}
+          WR_EVENT: ${{ github.event.workflow_run.event || '' }}
+          WR_BRANCH: ${{ github.event.workflow_run.head_branch || '' }}
+          WR_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name || '' }}
+          RELEASE_PAUSED: ${{ vars.ZEAL_RELEASE_PAUSED || 'false' }}
+        run: |
+          set -euo pipefail
+
+          write_out() {
+            printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"
+          }
+
+          short_sha="${TARGET_SHA:0:7}"
+          build_date="$(date -u +%F)"
+          paused="false"
+          if [[ "$RELEASE_PAUSED" == "true" ]]; then
+            paused="true"
+          fi
+
+          emit_skip() {
+            write_out target_sha "$TARGET_SHA"
+            write_out short_sha "$short_sha"
+            write_out build_date "$build_date"
+            write_out version ""
+            write_out tag ""
+            write_out build_nightly "false"
+            write_out build_stable "false"
+            write_out resume_draft "false"
+            write_out dry_run "false"
+            write_out dry_run_channel ""
+            write_out prev_stable_tag ""
+            write_out nightly_prev_sha ""
+            write_out paused "$paused"
+          }
+
+          # Strict guards so PRs, forks, and failed CI runs never trigger releases.
+          if [[ "$EVENT_NAME" == "workflow_run" ]]; then
+            if [[ "$WR_EVENT" != "push" || "$WR_BRANCH" != "main" || "$WR_HEAD_REPO" != "$GH_REPO" || "$WR_CONCLUSION" != "success" ]]; then
+              echo "::notice::Skipping release workflow (event=$WR_EVENT, branch=$WR_BRANCH, repo=$WR_HEAD_REPO, conclusion=$WR_CONCLUSION)."
+              emit_skip
+              exit 0
+            fi
+            event_mode="ci_main"
+            expected_tag=""
+          elif [[ "$EVENT_NAME" == "push" ]]; then
+            # Tag pushes cannot bypass CI verification on main.
+            ci_ok="$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?head_sha=$TARGET_SHA&event=push&branch=main&status=completed" \
+              --jq '[.workflow_runs[] | select(.conclusion == "success")] | length')"
+            if [[ "$ci_ok" -lt 1 ]]; then
+              echo "::error::Tag $REF_NAME commit $TARGET_SHA does not have a successful push CI run on main."
+              exit 1
+            fi
+            event_mode="tag_push"
+            expected_tag="$REF_NAME"
+          else
+            event_mode="manual"
+            expected_tag=""
+          fi
+
+          if [[ "$event_mode" == "manual" ]]; then
+            inspect_json="$(python3 packaging/scripts/check-release.py inspect \
+              --event-mode manual \
+              --current-sha "$TARGET_SHA")"
+            version="$(jq -r '.version' <<<"$inspect_json")"
+            tag="$(jq -r '.tag' <<<"$inspect_json")"
+            write_out target_sha "$TARGET_SHA"
+            write_out short_sha "$short_sha"
+            write_out build_date "$build_date"
+            write_out version "$version"
+            write_out tag "$tag"
+            if [[ "$DISPATCH_CHANNEL" == "nightly" ]]; then
+              write_out build_nightly "true"
+              write_out build_stable "false"
+            else
+              write_out build_nightly "false"
+              write_out build_stable "false"
+            fi
+            write_out resume_draft "false"
+            write_out dry_run "true"
+            write_out dry_run_channel "$DISPATCH_CHANNEL"
+            write_out prev_stable_tag ""
+            write_out nightly_prev_sha ""
+            write_out paused "$paused"
+            exit 0
+          fi
+
+          # Lookup latest published stable release (ignore 404 before first release).
+          latest_stable_tag=""
+          if latest_json="$(gh api "repos/$GH_REPO/releases/latest" 2>/tmp/gh_latest.err)"; then
+            latest_stable_tag="$(jq -r '.tag_name // ""' <<<"$latest_json")"
+          elif grep -q 'HTTP 404' /tmp/gh_latest.err; then
+            latest_stable_tag=""
+          else
+            cat /tmp/gh_latest.err >&2
+            exit 1
+          fi
+
+          # Read workspace version via Cargo.toml before querying tag/draft state.
+          workspace_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
+          candidate_tag="v$workspace_version"
+
+          # Lookup existing tag commit SHA (dereferencing annotated tags).
+          existing_tag_sha=""
+          if ref_json="$(gh api "repos/$GH_REPO/git/ref/tags/$candidate_tag" 2>/tmp/gh_tag.err)"; then
+            obj_type="$(jq -r '.object.type' <<<"$ref_json")"
+            obj_sha="$(jq -r '.object.sha' <<<"$ref_json")"
+            if [[ "$obj_type" == "tag" ]]; then
+              existing_tag_sha="$(gh api "repos/$GH_REPO/git/tags/$obj_sha" --jq '.object.sha')"
+            else
+              existing_tag_sha="$obj_sha"
+            fi
+          elif grep -q 'HTTP 404' /tmp/gh_tag.err; then
+            existing_tag_sha=""
+          else
+            cat /tmp/gh_tag.err >&2
+            exit 1
+          fi
+
+          # Lookup existing release for candidate tag (including drafts).
+          existing_release_draft="false"
+          existing_release_published="false"
+          existing_rel="$(gh api --paginate "repos/$GH_REPO/releases" \
+            | jq -s -r --arg tag "$candidate_tag" '[.[][] | select(.tag_name == $tag)][0] // empty')"
+          if [[ -n "$existing_rel" ]]; then
+            is_draft="$(jq -r '.draft' <<<"$existing_rel")"
+            if [[ "$is_draft" == "true" ]]; then
+              existing_release_draft="true"
+            else
+              existing_release_published="true"
+            fi
+          fi
+
+          inspect_args=(
+            --event-mode "$event_mode"
+            --current-sha "$TARGET_SHA"
+            --latest-stable-tag "$latest_stable_tag"
+            --existing-tag-sha "$existing_tag_sha"
+            --existing-release-draft "$existing_release_draft"
+            --existing-release-published "$existing_release_published"
+          )
+          if [[ -n "$expected_tag" ]]; then
+            inspect_args+=(--expected-tag "$expected_tag")
+          fi
+          inspect_json="$(python3 packaging/scripts/check-release.py inspect "${inspect_args[@]}")"
+          echo "$inspect_json"
+
+          version="$(jq -r '.version' <<<"$inspect_json")"
+          tag="$(jq -r '.tag' <<<"$inspect_json")"
+          build_nightly="$(jq -r '.build_nightly' <<<"$inspect_json")"
+          build_stable="$(jq -r '.build_stable' <<<"$inspect_json")"
+          resume_draft="$(jq -r '.resume_draft' <<<"$inspect_json")"
+
+          # Guard rolling nightly against older commits overwriting newer builds.
+          nightly_prev_sha=""
+          if [[ "$build_nightly" == "true" ]]; then
+            if nref_json="$(gh api "repos/$GH_REPO/git/ref/tags/nightly" 2>/tmp/gh_nref.err)"; then
+              nobj_type="$(jq -r '.object.type' <<<"$nref_json")"
+              nobj_sha="$(jq -r '.object.sha' <<<"$nref_json")"
+              if [[ "$nobj_type" == "tag" ]]; then
+                nightly_prev_sha="$(gh api "repos/$GH_REPO/git/tags/$nobj_sha" --jq '.object.sha')"
+              else
+                nightly_prev_sha="$nobj_sha"
+              fi
+            elif ! grep -q 'HTTP 404' /tmp/gh_nref.err; then
+              cat /tmp/gh_nref.err >&2
+              exit 1
+            fi
+
+            if [[ -z "$nightly_prev_sha" ]]; then
+              if nrel_json="$(gh api "repos/$GH_REPO/releases/tags/nightly" 2>/tmp/gh_nrel.err)"; then
+                nbody="$(jq -r '.body // ""' <<<"$nrel_json")"
+                if [[ "$nbody" =~ zeal-nightly-sha:\ ([0-9a-fA-F]{40})([^0-9a-fA-F]|$) ]]; then
+                  nightly_prev_sha="${BASH_REMATCH[1]}"
+                fi
+              elif ! grep -q 'HTTP 404' /tmp/gh_nrel.err; then
+                cat /tmp/gh_nrel.err >&2
+                exit 1
+              fi
+            fi
+
+            compare_status=""
+            if [[ -n "$nightly_prev_sha" ]]; then
+              if cmp_json="$(gh api "repos/$GH_REPO/compare/${nightly_prev_sha}...${TARGET_SHA}" 2>/tmp/gh_cmp.err)"; then
+                compare_status="$(jq -r '.status // ""' <<<"$cmp_json")"
+              else
+                cat /tmp/gh_cmp.err >&2
+                compare_status="unknown"
+              fi
+            fi
+
+            recency_json="$(python3 packaging/scripts/check-release.py check-nightly-recency \
+              --current-sha "$TARGET_SHA" \
+              --existing-sha "$nightly_prev_sha" \
+              --compare-status "$compare_status")"
+            echo "$recency_json"
+            if [[ "$(jq -r '.should_publish' <<<"$recency_json")" != "true" ]]; then
+              build_nightly="false"
+            fi
+          fi
+
+          if [[ "$paused" == "true" ]]; then
+            echo "::warning::ZEAL_RELEASE_PAUSED is true; release publishing is paused."
+          fi
+
+          write_out target_sha "$TARGET_SHA"
+          write_out short_sha "$short_sha"
+          write_out build_date "$build_date"
+          write_out version "$version"
+          write_out tag "$tag"
+          write_out build_nightly "$build_nightly"
+          write_out build_stable "$build_stable"
+          write_out resume_draft "$resume_draft"
+          write_out dry_run "false"
+          write_out dry_run_channel ""
+          write_out prev_stable_tag "$latest_stable_tag"
+          write_out nightly_prev_sha "$nightly_prev_sha"
+          write_out paused "$paused"
+
+  build-windows-nightly:
+    name: Build Windows (nightly)
+    needs: plan
+    if: needs.plan.outputs.build_nightly == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.target_sha }}
+          persist-credentials: false
+
+      - name: Use the fast disk for tools and temporary files
+        shell: bash
+        run: |
+          for name in CARGO_HOME RUSTUP_HOME TEMP TMP; do
+            folder="$RUNNER_TEMP\\${name,,}"
+            mkdir -p "$folder"
+            echo "$name=$folder" >> "$GITHUB_ENV"
+          done
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-          components: rustfmt, clippy
 
-      - name: Read the version
-        id: version
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-windows-nightly
+          save-if: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.event == 'push' }}
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue) -and
+              -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --version $env:INNO_SETUP_VERSION -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup could not be installed' }
+          }
+
+      - name: Build nightly Windows files
         shell: pwsh
         env:
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
+          BUILD_DATE: ${{ needs.plan.outputs.build_date }}
         run: |
-          $metadata = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
-          $version = ($metadata.packages | Where-Object name -eq 'zeal-cli').version
-          if ($env:REF_TYPE -eq 'tag' -and $env:REF_NAME -cne "v$version") {
-            throw "the tag is not v$version, the version of the workspace"
-          }
-          "version=$version" >> $env:GITHUB_OUTPUT
+          ./packaging/windows/build.ps1 -Version $env:VERSION -Channel nightly -CommitSha $env:SHORT_SHA -BuildDate $env:BUILD_DATE
+          if ($LASTEXITCODE -ne 0) { throw 'build.ps1 failed for nightly build' }
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Verify nightly binary and checksums
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
+          BUILD_DATE: ${{ needs.plan.outputs.build_date }}
+        run: |
+          ./packaging/windows/build.ps1 -Version $env:VERSION -Channel nightly -CommitSha $env:SHORT_SHA -BuildDate $env:BUILD_DATE -VerifyOnly
+          if ($LASTEXITCODE -ne 0) { throw 'build.ps1 -VerifyOnly failed for nightly build' }
 
-      - name: Run clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Scan nightly executables with Microsoft Defender
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
+        run: |
+          $exe = "target/release-files/zeal-$env:VERSION-x86_64-pc-windows-msvc.exe"
+          $setup = "target/release-files/zeal-$env:VERSION-setup.exe"
+          ./packaging/windows/defender-scan.ps1 -Files @($exe, $setup) -ReportDir 'target/release-files' -CommitSha $env:TARGET_SHA -Version $env:VERSION -Channel nightly -AllowSignatureUpdateWarning
+          if ($LASTEXITCODE -ne 0) { throw 'Microsoft Defender scan failed for nightly build' }
 
-      - name: Run tests
-        run: cargo test --workspace --locked
+      - name: Upload Windows nightly files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-nightly-files
+          path: target/release-files/
+          if-no-files-found: error
+
+  # Wave 2 (#114): add `build-linux-nightly` (ubuntu-latest) uploading `linux-nightly-files`.
+  # Wave 2 (#113): add `build-macos-nightly` (macos-latest) uploading `macos-nightly-files`.
+
+  publish-nightly:
+    name: Publish nightly prerelease
+    needs: [plan, build-windows-nightly]
+    if: needs.plan.outputs.build_nightly == 'true' && needs.plan.outputs.dry_run != 'true' && needs.plan.outputs.paused != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.target_sha }}
+          fetch-depth: 50
+          persist-credentials: false
+
+      - name: Download Windows nightly files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-nightly-files
+          path: target/release-files
+
+      - name: Verify checksums and publish rolling nightly prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
+          SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
+          BUILD_DATE: ${{ needs.plan.outputs.build_date }}
+          PREV_SHA: ${{ needs.plan.outputs.nightly_prev_sha }}
+        run: |
+          set -euo pipefail
+          files=target/release-files
+          exe="zeal-$VERSION-x86_64-pc-windows-msvc.exe"
+          setup="zeal-$VERSION-setup.exe"
+
+          # Re-check recency immediately before mutating the rolling nightly tag.
+          current_nightly_sha=""
+          nightly_release_exists="false"
+          if nref_json="$(gh api "repos/$GH_REPO/git/ref/tags/nightly" 2>/tmp/gh_nref.err)"; then
+            obj_type="$(jq -r '.object.type' <<<"$nref_json")"
+            obj_sha="$(jq -r '.object.sha' <<<"$nref_json")"
+            if [[ "$obj_type" == "tag" ]]; then
+              current_nightly_sha="$(gh api "repos/$GH_REPO/git/tags/$obj_sha" --jq '.object.sha')"
+            else
+              current_nightly_sha="$obj_sha"
+            fi
+          elif ! grep -q 'HTTP 404' /tmp/gh_nref.err; then
+            cat /tmp/gh_nref.err >&2
+            exit 1
+          fi
+
+          if nrel_json="$(gh api "repos/$GH_REPO/releases/tags/nightly" 2>/tmp/gh_nrel.err)"; then
+            nightly_release_exists="true"
+            if [[ -z "$current_nightly_sha" ]]; then
+              nbody="$(jq -r '.body // ""' <<<"$nrel_json")"
+              if [[ "$nbody" =~ zeal-nightly-sha:\ ([0-9a-fA-F]{40})([^0-9a-fA-F]|$) ]]; then
+                current_nightly_sha="${BASH_REMATCH[1]}"
+              else
+                echo "::error::Nightly release exists without refs/tags/nightly or a valid 40-hex zeal-nightly-sha marker; refusing to overwrite."
+                exit 1
+              fi
+            fi
+          elif ! grep -q 'HTTP 404' /tmp/gh_nrel.err; then
+            cat /tmp/gh_nrel.err >&2
+            exit 1
+          fi
+
+          if [[ -n "$current_nightly_sha" ]]; then
+            cmp_status="$(gh api "repos/$GH_REPO/compare/${current_nightly_sha}...${TARGET_SHA}" --jq '.status // "unknown"')"
+            recency="$(python3 packaging/scripts/check-release.py check-nightly-recency \
+              --current-sha "$TARGET_SHA" \
+              --existing-sha "$current_nightly_sha" \
+              --compare-status "$cmp_status")"
+            echo "$recency"
+            if [[ "$(jq -r '.should_publish' <<<"$recency")" != "true" ]]; then
+              echo "::notice::Skipping nightly publish because a newer nightly already exists."
+              exit 0
+            fi
+          fi
+
+          python3 packaging/scripts/check-release.py verify-sums \
+            --dir "$files" \
+            --require "$exe" \
+            --require "$setup"
+
+          notes_args=(
+            --channel nightly
+            --version "$VERSION"
+            --commit "$TARGET_SHA"
+            --build-date "$BUILD_DATE"
+            --signed false
+            --defender-report "$files/defender-scan-report.json"
+            --output "$files/release-notes.md"
+          )
+          if [[ -n "$PREV_SHA" ]]; then
+            notes_args+=(--since-ref "$PREV_SHA")
+          fi
+          python3 packaging/scripts/check-release.py release-notes "${notes_args[@]}"
+
+          # Update rolling nightly tag ref ONLY after checksums verify (see docs/RELEASING.md for immutable-release fallback).
+          if gh api "repos/$GH_REPO/git/ref/tags/nightly" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" \
+              -f sha="$TARGET_SHA" \
+              -F force=true >/dev/null
+          else
+            gh api -X POST "repos/$GH_REPO/git/refs" \
+              -f ref="refs/tags/nightly" \
+              -f sha="$TARGET_SHA" >/dev/null
+          fi
+
+          title="Zeal Nightly ($SHORT_SHA)"
+          asset_names=(
+            "$exe"
+            "$setup"
+            "SHA256SUMS"
+            "defender-scan-report.json"
+            "defender-scan-report.txt"
+          )
+          assets=()
+          for name in "${asset_names[@]}"; do
+            assets+=("$files/$name")
+          done
+
+          if [[ "$nightly_release_exists" == "true" ]]; then
+            gh release upload nightly --clobber "${assets[@]}"
+            gh release edit nightly \
+              --prerelease \
+              --latest=false \
+              --title "$title" \
+              --notes-file "$files/release-notes.md"
+            # Remove stale assets from earlier versions (e.g. zeal-0.1.0-* after bumping to 0.2.0).
+            while IFS= read -r existing_asset; do
+              [[ -z "$existing_asset" ]] && continue
+              keep="false"
+              for name in "${asset_names[@]}"; do
+                if [[ "$existing_asset" == "$name" ]]; then
+                  keep="true"
+                  break
+                fi
+              done
+              if [[ "$keep" != "true" ]]; then
+                gh release delete-asset nightly "$existing_asset" --yes
+              fi
+            done < <(gh release view nightly --json assets --jq '.assets[].name')
+          else
+            gh release create nightly \
+              --prerelease \
+              --latest=false \
+              --verify-tag \
+              --title "$title" \
+              --notes-file "$files/release-notes.md" \
+              "${assets[@]}"
+          fi
+
+  build:
+    name: Build Windows (stable)
+    needs: plan
+    if: needs.plan.outputs.build_stable == 'true' || (needs.plan.outputs.dry_run == 'true' && needs.plan.outputs.dry_run_channel == 'stable')
+    runs-on: windows-latest
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.target_sha }}
+          persist-credentials: false
+
+      - name: Use the fast disk for tools and temporary files
+        shell: bash
+        run: |
+          for name in CARGO_HOME RUSTUP_HOME TEMP TMP; do
+            folder="$RUNNER_TEMP\\${name,,}"
+            mkdir -p "$folder"
+            echo "$name=$folder" >> "$GITHUB_ENV"
+          done
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-windows-stable
+          save-if: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.event == 'push' }}
+
+      - name: Warn if update public key is missing
+        if: vars.ZEAL_UPDATE_PUBLIC_KEY == ''
+        shell: pwsh
+        run: Write-Output '::warning::ZEAL_UPDATE_PUBLIC_KEY is not set; this binary will not embed an update verification key.'
 
       - name: Install Inno Setup
         shell: pwsh
@@ -69,10 +635,31 @@ jobs:
         shell: pwsh
         env:
           ZEAL_UPDATE_PUBLIC_KEY: ${{ vars.ZEAL_UPDATE_PUBLIC_KEY }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: ./packaging/windows/build.ps1 -Version $env:VERSION
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          ./packaging/windows/build.ps1 -Version $env:VERSION -Channel stable
+          if ($LASTEXITCODE -ne 0) { throw 'build.ps1 failed for stable build' }
 
-      # Built here, so that the job with the secrets runs no build.
+      - name: Verify the release files
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          ./packaging/windows/build.ps1 -Version $env:VERSION -Channel stable -VerifyOnly
+          if ($LASTEXITCODE -ne 0) { throw 'build.ps1 -VerifyOnly failed for stable build' }
+
+      - name: Scan release executables with Microsoft Defender
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
+        run: |
+          $exe = "target/release-files/zeal-$env:VERSION-x86_64-pc-windows-msvc.exe"
+          $setup = "target/release-files/zeal-$env:VERSION-setup.exe"
+          ./packaging/windows/defender-scan.ps1 -Files @($exe, $setup) -ReportDir 'target/release-files' -CommitSha $env:TARGET_SHA -Version $env:VERSION -Channel stable -AllowSignatureUpdateWarning
+          if ($LASTEXITCODE -ne 0) { throw 'Microsoft Defender scan failed for stable build' }
+
+      # Built here, so that the job with the secrets runs no Cargo build.
       - name: Build the signing tool
         run: cargo build --release --locked -p zeal-update --example release_tool
 
@@ -90,26 +677,35 @@ jobs:
           path: target/release/examples/release_tool.exe
           if-no-files-found: error
 
-    outputs:
-      version: ${{ steps.version.outputs.version }}
+  # Wave 2 (#114): add `build-linux-stable` (ubuntu-latest) uploading `linux-release-files`.
+  # Wave 2 (#113): add `build-macos-stable` (macos-latest) uploading `macos-release-files`.
+  # Wave 2 (#112): update `sign` to download `linux-release-files` and `macos-release-files`
+  # and include them in `release.json` and the draft release assets.
 
   sign:
     name: Sign and draft
-    needs: build
-    # Only a pushed tag: a run by hand never creates a release.
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [plan, build]
+    # Only verified non-dry-run stable releases enter the protected `release` environment.
+    if: needs.plan.outputs.build_stable == 'true' && needs.plan.outputs.dry_run != 'true' && needs.plan.outputs.paused != 'true'
     runs-on: windows-latest
     environment: release
     permissions:
       contents: write
     env:
-      VERSION: ${{ needs.build.outputs.version }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
+      BUILD_DATE: ${{ needs.plan.outputs.build_date }}
+      PREV_STABLE_TAG: ${{ needs.plan.outputs.prev_stable_tag }}
       HAS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE != '' }}
+      HAS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
       HAS_UPDATE_KEY: ${{ secrets.ZEAL_UPDATE_SIGNING_KEY != '' && vars.ZEAL_UPDATE_PUBLIC_KEY != '' }}
     steps:
-      - name: Checkout repository
+      - name: Checkout target commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.plan.outputs.target_sha }}
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Download the release files
@@ -124,10 +720,27 @@ jobs:
           name: release-tool
           path: target/release-tool
 
-      - name: Warn that the files are not code signed
-        if: env.HAS_CERTIFICATE != 'true'
+      - name: Verify downloaded checksums before signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 packaging/scripts/check-release.py verify-sums \
+            --dir target/release-files \
+            --require "zeal-$VERSION-x86_64-pc-windows-msvc.exe" \
+            --require "zeal-$VERSION-setup.exe"
+
+      - name: Validate signing configuration
         shell: pwsh
-        run: Write-Output '::warning::No code signing certificate, so Windows SmartScreen warns about the installer.'
+        run: |
+          if ($env:HAS_UPDATE_KEY -ne 'true') {
+            throw 'Stable release signing requires both secret ZEAL_UPDATE_SIGNING_KEY and variable ZEAL_UPDATE_PUBLIC_KEY.'
+          }
+          if ($env:HAS_CERTIFICATE -ne $env:HAS_CERTIFICATE_PASSWORD) {
+            throw 'Both WINDOWS_CERTIFICATE and WINDOWS_CERTIFICATE_PASSWORD must be configured together, or neither.'
+          }
+          if ($env:HAS_CERTIFICATE -ne 'true') {
+            Write-Output '::warning::No code signing certificate configured; executables will be published unsigned (SmartScreen may warn).'
+          }
 
       - name: Install Inno Setup
         if: env.HAS_CERTIFICATE == 'true'
@@ -139,7 +752,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Inno Setup could not be installed' }
           }
 
-      # Signing changes the files, so the installer and the hashes are made afterwards.
+      # Signing changes the files, so the installer, hashes, and Defender scan run afterwards.
       - name: Sign the program and the installer
         if: env.HAS_CERTIFICATE == 'true'
         shell: pwsh
@@ -149,39 +762,59 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
-            Sort-Object FullName | Select-Object -Last 1
+            ForEach-Object {
+              $verDir = Split-Path -Leaf (Split-Path -Parent (Split-Path -Parent $_.FullName))
+              $parsed = $null
+              if ([version]::TryParse($verDir, [ref]$parsed)) {
+                [pscustomobject]@{ Version = $parsed; FullName = $_.FullName }
+              }
+            } |
+            Sort-Object Version |
+            Select-Object -Last 1
           if (-not $signtool) { throw 'signtool was not found' }
           $pfx = Join-Path $env:RUNNER_TEMP 'certificate.pfx'
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
-          $password = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
           $certificate = $null
           try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+            $password = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
             $certificate = Import-PfxCertificate -FilePath $pfx -Password $password `
               -CertStoreLocation Cert:\CurrentUser\My
             function Invoke-Signing($file) {
               & $signtool.FullName sign /sha1 $certificate.Thumbprint /fd sha256 `
-                /tr http://timestamp.digicert.com /td sha256 $file
+                /tr https://timestamp.digicert.com /td sha256 $file
               if ($LASTEXITCODE -ne 0) { throw "signing $file failed" }
             }
             $files = 'target/release-files'
             Invoke-Signing "$files/zeal-$env:VERSION-x86_64-pc-windows-msvc.exe"
-            ./packaging/windows/build.ps1 -Version $env:VERSION -PackageOnly
+            ./packaging/windows/build.ps1 -Version $env:VERSION -Channel stable -PackageOnly
             if ($LASTEXITCODE -ne 0) { throw 'build.ps1 failed' }
             Invoke-Signing "$files/zeal-$env:VERSION-setup.exe"
-            ./packaging/windows/build.ps1 -Version $env:VERSION -SumsOnly
+            ./packaging/windows/build.ps1 -Version $env:VERSION -Channel stable -SumsOnly
             if ($LASTEXITCODE -ne 0) { throw 'build.ps1 failed' }
           } finally {
-            Remove-Item $pfx -Force
-            if ($certificate) { Remove-Item "Cert:\CurrentUser\My\$($certificate.Thumbprint)" }
+            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+            if ($certificate) { Remove-Item "Cert:\CurrentUser\My\$($certificate.Thumbprint)" -ErrorAction SilentlyContinue }
           }
 
-      - name: Say why there is no draft
-        if: env.HAS_UPDATE_KEY != 'true'
+      - name: Re-scan signed executables with Microsoft Defender
+        if: env.HAS_CERTIFICATE == 'true'
         shell: pwsh
-        run: Write-Output '::notice::No draft release. It needs the secret ZEAL_UPDATE_SIGNING_KEY and the variable ZEAL_UPDATE_PUBLIC_KEY.'
+        run: |
+          $exe = "target/release-files/zeal-$env:VERSION-x86_64-pc-windows-msvc.exe"
+          $setup = "target/release-files/zeal-$env:VERSION-setup.exe"
+          ./packaging/windows/defender-scan.ps1 -Files @($exe, $setup) -ReportDir 'target/release-files' -CommitSha $env:TARGET_SHA -Version $env:VERSION -Channel stable -AllowSignatureUpdateWarning
+          if ($LASTEXITCODE -ne 0) { throw 'Microsoft Defender scan failed for signed executables' }
+
+      - name: Verify final checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 packaging/scripts/check-release.py verify-sums \
+            --dir target/release-files \
+            --require "zeal-$VERSION-x86_64-pc-windows-msvc.exe" \
+            --require "zeal-$VERSION-setup.exe"
 
       - name: Write and sign the manifest
-        if: env.HAS_UPDATE_KEY == 'true'
         shell: bash
         working-directory: target/release-files
         env:
@@ -194,6 +827,24 @@ jobs:
           "$tool" sign release.json > release.json.sig
           "$tool" verify release.json release.json.sig "$PUBLIC_KEY"
 
+      - name: Generate stable release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          notes_args=(
+            --channel stable
+            --version "$VERSION"
+            --commit "$TARGET_SHA"
+            --build-date "$BUILD_DATE"
+            --signed "$HAS_CERTIFICATE"
+            --defender-report target/release-files/defender-scan-report.json
+            --output target/release-files/release-notes.md
+          )
+          if [[ -n "$PREV_STABLE_TAG" ]]; then
+            notes_args+=(--since-ref "$PREV_STABLE_TAG")
+          fi
+          python3 packaging/scripts/check-release.py release-notes "${notes_args[@]}"
+
       - name: Upload the finished files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -201,14 +852,168 @@ jobs:
           path: target/release-files/
           if-no-files-found: error
 
-      - name: Create the draft release
-        if: env.HAS_UPDATE_KEY == 'true'
+      - name: Ensure version tag and create or update draft release
         shell: bash
-        working-directory: target/release-files
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          gh release create "$TAG" --draft --verify-tag --title "Zeal $VERSION" --notes "Draft. Scan both final executables with Microsoft Defender and record the results per docs/RELEASING.md before publishing." "zeal-$VERSION-x86_64-pc-windows-msvc.exe" "zeal-$VERSION-setup.exe" SHA256SUMS release.json release.json.sig
+          files=target/release-files
+
+          # Ensure permanent tag points to the exact verified commit SHA.
+          if ref_json="$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" 2>/tmp/gh_tag.err)"; then
+            obj_type="$(jq -r '.object.type' <<<"$ref_json")"
+            obj_sha="$(jq -r '.object.sha' <<<"$ref_json")"
+            if [[ "$obj_type" == "tag" ]]; then
+              tag_commit="$(gh api "repos/$GH_REPO/git/tags/$obj_sha" --jq '.object.sha')"
+            else
+              tag_commit="$obj_sha"
+            fi
+            if [[ "$tag_commit" != "$TARGET_SHA" ]]; then
+              echo "::error::Tag $TAG points to $tag_commit, expected $TARGET_SHA. Refusing to overwrite."
+              exit 1
+            fi
+          elif grep -q 'HTTP 404' /tmp/gh_tag.err; then
+            gh api -X POST "repos/$GH_REPO/git/refs" \
+              -f ref="refs/tags/$TAG" \
+              -f sha="$TARGET_SHA" >/dev/null
+          else
+            cat /tmp/gh_tag.err >&2
+            exit 1
+          fi
+
+          assets=(
+            "$files/zeal-$VERSION-x86_64-pc-windows-msvc.exe"
+            "$files/zeal-$VERSION-setup.exe"
+            "$files/SHA256SUMS"
+            "$files/release.json"
+            "$files/release.json.sig"
+            "$files/defender-scan-report.json"
+            "$files/defender-scan-report.txt"
+          )
+
+          existing_rel="$(gh api --paginate "repos/$GH_REPO/releases" \
+            | jq -s -r --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)][0] // empty')"
+          if [[ -n "$existing_rel" ]]; then
+            is_draft="$(jq -r '.draft' <<<"$existing_rel")"
+            if [[ "$is_draft" != "true" ]]; then
+              echo "::error::Release $TAG is already published; refusing to modify."
+              exit 1
+            fi
+            gh release upload "$TAG" --clobber "${assets[@]}"
+            gh release edit "$TAG" \
+              --draft \
+              --title "Zeal $VERSION" \
+              --notes-file "$files/release-notes.md"
+          else
+            gh release create "$TAG" \
+              --draft \
+              --verify-tag \
+              --title "Zeal $VERSION" \
+              --notes-file "$files/release-notes.md" \
+              "${assets[@]}"
+          fi
+
+  promote-stable:
+    name: Promote verified draft release
+    needs: [plan, sign]
+    # Remains skipped (draft held for owner review) until ZEAL_AUTO_PUBLISH_STABLE == 'true'.
+    if: needs.plan.outputs.build_stable == 'true' && needs.plan.outputs.dry_run != 'true' && needs.plan.outputs.paused != 'true' && vars.ZEAL_AUTO_PUBLISH_STABLE == 'true'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.target_sha }}
+          persist-credentials: false
+
+      - name: Download signed release artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-release-files
+          path: expected-files
+
+      - name: Verify draft assets and promote release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # Verify tag commit SHA matches the verified commit.
+          ref_json="$(gh api "repos/$GH_REPO/git/ref/tags/$TAG")"
+          obj_type="$(jq -r '.object.type' <<<"$ref_json")"
+          obj_sha="$(jq -r '.object.sha' <<<"$ref_json")"
+          if [[ "$obj_type" == "tag" ]]; then
+            tag_commit="$(gh api "repos/$GH_REPO/git/tags/$obj_sha" --jq '.object.sha')"
+          else
+            tag_commit="$obj_sha"
+          fi
+          if [[ "$tag_commit" != "$TARGET_SHA" ]]; then
+            echo "::error::Tag $TAG commit $tag_commit does not match $TARGET_SHA."
+            exit 1
+          fi
+
+          # Confirm release is currently a draft.
+          existing_rel="$(gh api --paginate "repos/$GH_REPO/releases" \
+            | jq -s -r --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)][0] // empty')"
+          if [[ -z "$existing_rel" || "$(jq -r '.draft' <<<"$existing_rel")" != "true" ]]; then
+            echo "::error::Draft release $TAG was not found."
+            exit 1
+          fi
+
+          mkdir -p draft-files
+          gh release download "$TAG" --dir draft-files --clobber
+
+          exe="zeal-$VERSION-x86_64-pc-windows-msvc.exe"
+          setup="zeal-$VERSION-setup.exe"
+          # Exact asset allowlist (Wave 2 #114/#113/#112: extend with Linux/macOS artifacts here).
+          python3 -c '
+          import pathlib, sys
+          actual = sorted(p.name for p in pathlib.Path("draft-files").iterdir())
+          expected = sorted(sys.argv[1:])
+          if actual != expected:
+              sys.exit(f"draft asset mismatch: actual={actual}, expected={expected}")
+          ' "$exe" "$setup" SHA256SUMS release.json release.json.sig defender-scan-report.json defender-scan-report.txt
+
+          python3 packaging/scripts/check-release.py verify-sums \
+            --dir draft-files \
+            --require "$exe" \
+            --require "$setup"
+
+          for f in SHA256SUMS release.json release.json.sig defender-scan-report.json; do
+            cmp -s "expected-files/$f" "draft-files/$f" || {
+              echo "::error::Draft asset $f does not match signed-release-files artifact."
+              exit 1
+            }
+          done
+
+          python3 -c '
+          import json, pathlib, sys
+          report = json.loads(pathlib.Path("draft-files/defender-scan-report.json").read_text(encoding="utf-8"))
+          if not report.get("all_passed"):
+              sys.exit("defender-scan-report.json does not report all_passed=true")
+          sig_ver = str(report.get("signature_version", "")).strip()
+          if not sig_ver or sig_ver.lower() == "unavailable":
+              sys.exit(f"defender-scan-report.json has invalid signature_version: {sig_ver!r}")
+          sums = {}
+          for line in pathlib.Path("draft-files/SHA256SUMS").read_text(encoding="utf-8").splitlines():
+              if line.strip():
+                  h, name = line.split("  ", 1)
+                  sums[name] = h.lower()
+          scanned = {e["file"]: e["sha256"].lower() for e in report.get("files", []) if e.get("passed")}
+          for req in sys.argv[1:]:
+              if req not in scanned or scanned[req] != sums.get(req):
+                  sys.exit(f"missing or mismatched Defender scan hash for {req}")
+          ' "$exe" "$setup"
+
+          gh release edit "$TAG" --draft=false --latest

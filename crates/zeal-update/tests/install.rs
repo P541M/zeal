@@ -183,6 +183,33 @@ async fn a_program_with_another_version_is_refused() {
         .await
         .unwrap_err();
     assert!(matches!(err, UpdateError::Install(_)), "got {err:?}");
+
+    // Nightly metadata suffix still matches the base semver version.
+    #[cfg(windows)]
+    let nightly_script = {
+        let p = dir.path().join("fake-zeal-nightly.cmd");
+        std::fs::write(&p, "@echo zeal 0.2.0 (nightly abc1234 2026-12-29)\r\n").unwrap();
+        p
+    };
+    #[cfg(not(windows))]
+    let nightly_script = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.path().join("fake-zeal-nightly.sh");
+        std::fs::write(
+            &p,
+            "#!/bin/sh\necho 'zeal 0.2.0 (nightly abc1234 2026-12-29)'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    verify_program(&nightly_script, &Version::new(0, 2, 0))
+        .await
+        .expect("nightly version string accepted");
+    let err = verify_program(&nightly_script, &Version::new(0, 1, 0))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, UpdateError::Install(_)), "got {err:?}");
 }
 
 #[test]

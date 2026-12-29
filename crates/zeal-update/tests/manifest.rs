@@ -85,7 +85,13 @@ fn equal_older_and_prerelease_versions_are_not_updates() {
     let hash = sha256_hex(b"zeal-binary");
     let current = Version::new(0, 2, 0);
 
-    for ver in ["0.2.0", "0.1.9", "0.3.0-rc.1"] {
+    for ver in [
+        "0.2.0",
+        "0.1.9",
+        "0.3.0-rc.1",
+        "0.3.0-nightly.1",
+        "0.3.0-nightly.20261229.abc1234",
+    ] {
         let file = format!("zeal-{ver}-{TARGET}{EXE_SUFFIX}");
         let bytes = sample_manifest_bytes(ver, TARGET, &file, 11, &hash);
         let sig = kp.sign_base64(&bytes);

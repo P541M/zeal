@@ -112,7 +112,11 @@ impl From<IsolationArg> for TaskIsolation {
 
 /// Zeal local-first AI coding workspace CLI.
 #[derive(Debug, Parser)]
-#[command(name = "zeal", version, about = "Zeal local-first AI coding workspace")]
+#[command(
+    name = "zeal",
+    version = env!("ZEAL_VERSION_STRING"),
+    about = "Zeal local-first AI coding workspace"
+)]
 struct Cli {
     /// Run in-process without connecting to or spawning zeal-daemon.
     #[arg(long, global = true)]
