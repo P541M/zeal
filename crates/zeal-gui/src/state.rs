@@ -570,6 +570,29 @@ impl RecoveryBlock {
     }
 }
 
+/// In-memory unsent composer state scoped to a single session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComposerDraft {
+    pub text: String,
+    pub cursor: usize,
+    pub selection: Option<(usize, usize)>,
+    pub attached_files: Vec<AttachedFile>,
+    pub mention_suggestions: Vec<MentionSuggestion>,
+    pub mention_selected: usize,
+    pub slash_open: bool,
+}
+
+impl ComposerDraft {
+    /// Returns `true` when the draft holds no unsent text, attachments, mentions, or slash menu.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+            && self.attached_files.is_empty()
+            && self.mention_suggestions.is_empty()
+            && !self.slash_open
+    }
+}
+
 /// A prompt that was sent, until the session shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingSubmission {
@@ -1837,11 +1860,15 @@ pub struct GuiState {
     pub trust_banner: Option<WorkspaceTrustBanner>,
     pub context_gauge: ContextGauge,
     pub composer_text: String,
+    pub composer_cursor: usize,
+    pub composer_selection: Option<(usize, usize)>,
     pub attached_files: Vec<AttachedFile>,
     pub mention_suggestions: Vec<MentionSuggestion>,
     pub mention_selected: usize,
     pub mention_query_in_flight: Option<String>,
+    mention_query_session_id: Option<String>,
     pub slash_open: bool,
+    session_drafts: HashMap<String, ComposerDraft>,
     pub autonomy_menu_open: bool,
     pub model_menu_open: bool,
     pub model_search_query: String,
@@ -1882,6 +1909,8 @@ pub struct GuiState {
     pub shortcuts: Shortcuts,
     pub last_seq: u64,
     pub replaying: bool,
+    /// True when the latest session switch or creation failed before confirming a destination.
+    pub session_switch_failed: bool,
     pub disconnected: Option<String>,
     /// Whether to offer the user to connect again.
     pub can_reconnect: bool,
@@ -1978,11 +2007,15 @@ impl GuiState {
             trust_banner: None,
             context_gauge: ContextGauge::default(),
             composer_text: String::new(),
+            composer_cursor: 0,
+            composer_selection: None,
             attached_files: Vec::new(),
             mention_suggestions: Vec::new(),
             mention_selected: 0,
             mention_query_in_flight: None,
+            mention_query_session_id: None,
             slash_open: false,
+            session_drafts: HashMap::new(),
             autonomy_menu_open: false,
             model_menu_open: false,
             model_search_query: String::new(),
@@ -2023,6 +2056,7 @@ impl GuiState {
             shortcuts: Shortcuts::default(),
             last_seq: 0,
             replaying: false,
+            session_switch_failed: false,
             disconnected: None,
             can_reconnect: true,
             reconnecting: false,
@@ -2295,12 +2329,14 @@ impl GuiState {
 
     /// Prepares UI state for a newly requested session (`+` button).
     pub fn begin_new_session(&mut self) {
+        self.save_active_composer_draft();
         if let Some(current) = self.active_session_id.take() {
             self.back_stack.push(current);
         }
         self.forward_stack.clear();
         self.leave_session();
         self.awaiting_session_create = true;
+        self.session_switch_failed = false;
         self.session_title = "New chat".to_string();
         self.blocks.clear();
         self.block_seqs.clear();
@@ -2323,13 +2359,8 @@ impl GuiState {
         self.pending_worktree_prompt = None;
         self.context_gauge = ContextGauge::default();
         self.sync_context_window_for_active_model();
-        self.composer_text.clear();
-        self.attached_files.clear();
+        self.clear_composer();
         self.pending_file_requests.clear();
-        self.mention_suggestions.clear();
-        self.mention_selected = 0;
-        self.mention_query_in_flight = None;
-        self.slash_open = false;
         self.autonomy_menu_open = false;
         self.model_menu_open = false;
         self.model_search_query.clear();
@@ -2351,6 +2382,7 @@ impl GuiState {
         if self.active_session_id.as_deref() == Some(session_id.as_str()) {
             return;
         }
+        self.save_active_composer_draft();
         if let Some(current) = self.active_session_id.take() {
             self.back_stack.push(current);
         }
@@ -2361,6 +2393,7 @@ impl GuiState {
     /// Navigates to the previous session in `back_stack`, returning its ID.
     pub fn navigate_back(&mut self) -> Option<String> {
         let prev = self.back_stack.pop()?;
+        self.save_active_composer_draft();
         if let Some(current) = self.active_session_id.take() {
             self.forward_stack.push(current);
         }
@@ -2371,6 +2404,7 @@ impl GuiState {
     /// Navigates to the next session in `forward_stack`, returning its ID.
     pub fn navigate_forward(&mut self) -> Option<String> {
         let next = self.forward_stack.pop()?;
+        self.save_active_composer_draft();
         if let Some(current) = self.active_session_id.take() {
             self.back_stack.push(current);
         }
@@ -2821,6 +2855,8 @@ impl GuiState {
     pub fn apply_starter_prompt_suggestion(&mut self) -> bool {
         if self.composer_text.trim().is_empty() {
             self.composer_text = ONBOARDING_STARTER_PROMPT.to_string();
+            self.composer_cursor = self.composer_text.len();
+            self.composer_selection = None;
             self.setup.show_starter_suggestion = false;
             self.input_focus = InputFocus::Composer;
             true
@@ -2965,6 +3001,8 @@ impl GuiState {
         } else if !pending.raw_input.is_empty() {
             self.composer_text = format!("{}\n\n{}", pending.raw_input, self.composer_text);
         }
+        self.composer_cursor = self.composer_text.len();
+        self.composer_selection = None;
         for file in &pending.attached_files {
             if !self.attached_files.contains(file) {
                 self.attached_files.push(file.clone());
@@ -2986,6 +3024,8 @@ impl GuiState {
             && self.attached_files == pending.attached_files
         {
             self.composer_text.clear();
+            self.composer_cursor = 0;
+            self.composer_selection = None;
             self.attached_files.clear();
         }
     }
@@ -3111,6 +3151,7 @@ impl GuiState {
             self.pending_worktree_prompt = None;
         }
         self.mention_query_in_flight = None;
+        self.mention_query_session_id = None;
         self.update_check_pending = false;
         self.invalidate_changes();
         self.invalidate_pulls_generation();
@@ -4831,6 +4872,7 @@ impl GuiState {
     }
 
     fn reset_for_session(&mut self, session_id: String) {
+        self.save_active_composer_draft();
         self.leave_session();
         let prev_workspace = self.workspace_root.clone();
         if let Some(summary) = self
@@ -4855,8 +4897,10 @@ impl GuiState {
             self.workspace_info = None;
             self.trust_banner = None;
         }
+        self.load_session_composer_draft(&session_id);
         self.active_session_id = Some(session_id);
         self.awaiting_session_create = false;
+        self.session_switch_failed = false;
         self.awaiting_initial_workspace = false;
         self.checkout_mode = CheckoutMode::Local;
         self.active_worktree_id = None;
@@ -5883,6 +5927,310 @@ impl GuiState {
         }
     }
 
+    /// Appends local file paths to the draft owned by `target_session_id`, even if the
+    /// user switched sessions while the file picker was open.
+    pub fn attach_files_for_session(
+        &mut self,
+        target_session_id: Option<&str>,
+        paths: Vec<std::path::PathBuf>,
+    ) {
+        if self.active_session_id.as_deref() == target_session_id {
+            self.attach_files(paths);
+            return;
+        }
+        if let Some(sid) = target_session_id {
+            let draft = self.session_drafts.entry(sid.to_string()).or_default();
+            for path in paths {
+                if !draft.attached_files.iter().any(|f| f.path == path) {
+                    draft.attached_files.push(AttachedFile::from_path(path));
+                }
+            }
+        }
+    }
+
+    /// Clamps `self.composer_cursor` to a valid UTF-8 byte offset in `self.composer_text`.
+    #[must_use]
+    pub fn composer_cursor_clamped(&self) -> usize {
+        clamp_utf8_boundary(&self.composer_text, self.composer_cursor)
+    }
+
+    /// Returns the normalized non-empty selected byte range in `composer_text`.
+    #[must_use]
+    pub fn composer_selected_range(&self) -> Option<std::ops::Range<usize>> {
+        let (a, b) = self.composer_selection?;
+        let a = clamp_utf8_boundary(&self.composer_text, a);
+        let b = clamp_utf8_boundary(&self.composer_text, b);
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        (start < end).then_some(start..end)
+    }
+
+    /// Sets the composer insertion point to `offset` (clamped to a char boundary) and clears selection.
+    pub fn set_composer_cursor(&mut self, offset: usize) {
+        self.composer_cursor = clamp_utf8_boundary(&self.composer_text, offset);
+        self.composer_selection = None;
+    }
+
+    /// Sets the composer selection range `(anchor, head)` and updates the insertion point to `head`.
+    pub fn set_composer_selection(&mut self, anchor: usize, head: usize) {
+        let a = clamp_utf8_boundary(&self.composer_text, anchor);
+        let h = clamp_utf8_boundary(&self.composer_text, head);
+        self.composer_selection = Some((a, h));
+        self.composer_cursor = h;
+    }
+
+    /// Replaces any non-empty selection in `composer_text` with `replacement`.
+    /// Returns `true` if a non-empty selection was replaced.
+    pub fn replace_composer_selection(&mut self, replacement: &str) -> bool {
+        let Some(range) = self.composer_selected_range() else {
+            return false;
+        };
+        let start = range.start;
+        self.composer_text.replace_range(range, replacement);
+        self.composer_cursor = start + replacement.len();
+        self.composer_selection = None;
+        true
+    }
+
+    /// Inserts `text` at the current composer insertion point (replacing any active selection).
+    pub fn insert_composer_text(&mut self, text: &str) {
+        if self.replace_composer_selection(text) {
+            return;
+        }
+        let at = self.composer_cursor_clamped();
+        self.composer_text.insert_str(at, text);
+        self.composer_cursor = at + text.len();
+        self.composer_selection = None;
+    }
+
+    /// Deletes the active selection or the character immediately before `composer_cursor`.
+    pub fn backspace_composer(&mut self) {
+        if self.replace_composer_selection("") {
+            return;
+        }
+        let at = self.composer_cursor_clamped();
+        if at == 0 {
+            self.composer_cursor = 0;
+            self.composer_selection = None;
+            return;
+        }
+        let prev_len = self.composer_text[..at]
+            .chars()
+            .next_back()
+            .map_or(0, char::len_utf8);
+        let start = at - prev_len;
+        self.composer_text.replace_range(start..at, "");
+        self.composer_cursor = start;
+        self.composer_selection = None;
+    }
+
+    /// Deletes the active selection or the character immediately after `composer_cursor`.
+    pub fn delete_composer(&mut self) {
+        if self.replace_composer_selection("") {
+            return;
+        }
+        let at = self.composer_cursor_clamped();
+        if at >= self.composer_text.len() {
+            self.composer_cursor = self.composer_text.len();
+            self.composer_selection = None;
+            return;
+        }
+        let next_len = self.composer_text[at..]
+            .chars()
+            .next()
+            .map_or(0, char::len_utf8);
+        self.composer_text.replace_range(at..at + next_len, "");
+        self.composer_cursor = at;
+        self.composer_selection = None;
+    }
+
+    /// Moves `composer_cursor` by one [`crate::text_cursor::CursorStep`] and clears selection.
+    pub fn move_composer_cursor(&mut self, step: crate::text_cursor::CursorStep) {
+        let mut at = self.composer_cursor_clamped();
+        match step {
+            crate::text_cursor::CursorStep::Left => {
+                if let Some(range) = self.composer_selected_range() {
+                    at = range.start;
+                } else if at > 0 {
+                    at -= self.composer_text[..at]
+                        .chars()
+                        .next_back()
+                        .map_or(0, char::len_utf8);
+                }
+            }
+            crate::text_cursor::CursorStep::Right => {
+                if let Some(range) = self.composer_selected_range() {
+                    at = range.end;
+                } else if at < self.composer_text.len() {
+                    at += self.composer_text[at..]
+                        .chars()
+                        .next()
+                        .map_or(0, char::len_utf8);
+                }
+            }
+            crate::text_cursor::CursorStep::LineStart => {
+                at = self.composer_text[..at].rfind('\n').map_or(0, |i| i + 1);
+            }
+            crate::text_cursor::CursorStep::LineEnd => {
+                at = self.composer_text[at..]
+                    .find('\n')
+                    .map_or(self.composer_text.len(), |rel| at + rel);
+            }
+            crate::text_cursor::CursorStep::Up | crate::text_cursor::CursorStep::Down => {}
+        }
+        self.composer_cursor = at;
+        self.composer_selection = None;
+    }
+
+    /// Clears the active composer text, cursor, selection, attachments, mentions, and slash state.
+    pub fn clear_composer(&mut self) {
+        self.composer_text.clear();
+        self.composer_cursor = 0;
+        self.composer_selection = None;
+        self.attached_files.clear();
+        self.mention_suggestions.clear();
+        self.mention_selected = 0;
+        self.mention_query_in_flight = None;
+        self.mention_query_session_id = None;
+        self.slash_open = false;
+    }
+
+    /// Takes the active composer draft out of the composer, leaving it empty.
+    #[must_use]
+    pub fn take_composer_draft(&mut self) -> ComposerDraft {
+        let draft = self.snapshot_composer_draft();
+        self.clear_composer();
+        draft
+    }
+
+    /// Restores a previously taken [`ComposerDraft`] into the active composer.
+    pub fn restore_composer_draft(&mut self, draft: ComposerDraft) {
+        self.apply_composer_draft(draft);
+    }
+
+    /// Drops any saved in-memory draft for `session_id` (and clears the active composer if it matches).
+    pub fn discard_session_draft(&mut self, session_id: &str) {
+        self.session_drafts.remove(session_id);
+        if self.active_session_id.as_deref() == Some(session_id) {
+            self.clear_composer();
+        }
+    }
+
+    /// Records an outgoing mention query so late replies from another session are ignored.
+    pub fn mark_mention_query_in_flight(&mut self, session_id: &str, query: &str) {
+        self.mention_query_session_id = Some(session_id.to_string());
+        self.mention_query_in_flight = Some(query.to_string());
+    }
+
+    /// Clears any tracked in-flight mention query.
+    pub fn clear_mention_query_in_flight(&mut self) {
+        self.mention_query_session_id = None;
+        self.mention_query_in_flight = None;
+    }
+
+    /// Marks the pending session switch as failed so sends stay blocked until a valid switch succeeds.
+    pub fn mark_session_switch_failed(&mut self) {
+        self.replaying = false;
+        self.session_switch_failed = true;
+    }
+
+    /// Returns `true` when the active composer has content and a confirmed destination session.
+    #[must_use]
+    pub fn can_submit_composer(&self) -> bool {
+        self.has_workspace()
+            && self.active_session_id.is_some()
+            && !self.awaiting_session_create
+            && !self.replaying
+            && !self.session_switch_failed
+            && (!self.composer_text.trim().is_empty() || !self.attached_files.is_empty())
+    }
+
+    /// Builds `ClientCommand::SendPrompt` for the active session when submission is allowed.
+    #[must_use]
+    pub fn composer_send_command(&self) -> Option<ClientCommand> {
+        if !self.can_submit_composer() {
+            return None;
+        }
+        let session_id = self.active_session_id.clone()?;
+        let raw_content = self.composer_text.trim();
+        let content =
+            format_prompt_with_attachments(raw_content, &self.attached_files, &self.workspace_root);
+        Some(ClientCommand::SendPrompt {
+            session_id,
+            content,
+        })
+    }
+
+    fn snapshot_composer_draft(&self) -> ComposerDraft {
+        let cursor = self.composer_cursor_clamped();
+        let selection = self.composer_selection.map(|(a, b)| {
+            (
+                clamp_utf8_boundary(&self.composer_text, a),
+                clamp_utf8_boundary(&self.composer_text, b),
+            )
+        });
+        let mention_selected = if self.mention_suggestions.is_empty() {
+            0
+        } else {
+            self.mention_selected
+                .min(self.mention_suggestions.len() - 1)
+        };
+        ComposerDraft {
+            text: self.composer_text.clone(),
+            cursor,
+            selection,
+            attached_files: self.attached_files.clone(),
+            mention_suggestions: self.mention_suggestions.clone(),
+            mention_selected,
+            slash_open: self.slash_open,
+        }
+    }
+
+    fn apply_composer_draft(&mut self, draft: ComposerDraft) {
+        let cursor = clamp_utf8_boundary(&draft.text, draft.cursor);
+        let selection = draft.selection.map(|(a, b)| {
+            (
+                clamp_utf8_boundary(&draft.text, a),
+                clamp_utf8_boundary(&draft.text, b),
+            )
+        });
+        let mention_selected = if draft.mention_suggestions.is_empty() {
+            0
+        } else {
+            draft
+                .mention_selected
+                .min(draft.mention_suggestions.len() - 1)
+        };
+        self.composer_text = draft.text;
+        self.composer_cursor = cursor;
+        self.composer_selection = selection;
+        self.attached_files = draft.attached_files;
+        self.mention_suggestions = draft.mention_suggestions;
+        self.mention_selected = mention_selected;
+        self.mention_query_in_flight = None;
+        self.mention_query_session_id = None;
+        self.slash_open = draft.slash_open;
+    }
+
+    fn save_active_composer_draft(&mut self) {
+        let Some(sid) = self.active_session_id.clone() else {
+            return;
+        };
+        let draft = self.snapshot_composer_draft();
+        if draft.is_empty() {
+            self.session_drafts.remove(&sid);
+        } else {
+            self.session_drafts.insert(sid, draft);
+        }
+    }
+
+    fn load_session_composer_draft(&mut self, session_id: &str) {
+        if let Some(draft) = self.session_drafts.remove(session_id) {
+            self.apply_composer_draft(draft);
+        } else {
+            self.clear_composer();
+        }
+    }
+
     /// Closes the message actions menu if open.
     pub fn close_message_menu(&mut self) -> bool {
         self.message_menu.take().is_some()
@@ -6300,8 +6648,13 @@ impl GuiState {
         pending: PendingWorktreePrompt,
         notice: String,
     ) {
-        if self.composer_text.is_empty() && self.attached_files.is_empty() {
+        if self.active_session_id.as_deref() == Some(pending.session_id.as_str())
+            && self.composer_text.is_empty()
+            && self.attached_files.is_empty()
+        {
             self.composer_text = pending.raw_input;
+            self.composer_cursor = self.composer_text.len();
+            self.composer_selection = None;
             self.attached_files = pending.attached_files;
         }
         self.blocks.push(ChatBlock::SystemNotice(notice));
@@ -6326,9 +6679,12 @@ impl GuiState {
         updated.push_str(insert_text);
         updated.push(' ');
         self.composer_text = updated;
+        self.composer_cursor = self.composer_text.len();
+        self.composer_selection = None;
         self.mention_suggestions.clear();
         self.mention_selected = 0;
         self.mention_query_in_flight = None;
+        self.mention_query_session_id = None;
         true
     }
 
@@ -6435,6 +6791,7 @@ impl GuiState {
                 if matches_active || should_adopt {
                     self.active_session_id = Some(session_id);
                     self.awaiting_session_create = false;
+                    self.session_switch_failed = false;
                     self.blocks.clear();
                     self.streaming = false;
                     self.reset_turn_progress();
@@ -6509,6 +6866,7 @@ impl GuiState {
             }
             ServerEvent::ReplayComplete { last_seq, .. } => {
                 self.replaying = false;
+                self.session_switch_failed = false;
                 if last_seq > self.last_seq {
                     self.last_seq = last_seq;
                 }
@@ -6960,6 +7318,11 @@ impl GuiState {
                 self.in_flight = None;
                 self.cancelling = false;
                 self.recovery_sent = false;
+                if self.replaying || self.awaiting_session_create {
+                    self.replaying = false;
+                    self.awaiting_session_create = false;
+                    self.session_switch_failed = true;
+                }
                 self.restore_submission();
                 if let Some(before) = self.backend_before_change.take() {
                     self.active_backend = before.backend;
@@ -7120,7 +7483,9 @@ impl GuiState {
                 }
             }
             ServerEvent::MentionSuggestions { query, items } => {
-                if self.palette.is_open() && self.palette.query() == query {
+                let session_matches = envelope.session_id.is_empty()
+                    || self.active_session_id.as_deref() == Some(envelope.session_id.as_str());
+                if session_matches && self.palette.is_open() && self.palette.query() == query {
                     self.palette.set_files(
                         items
                             .iter()
@@ -7128,10 +7493,27 @@ impl GuiState {
                             .map(|item| item.label.clone()),
                     );
                 }
-                if self.active_mention_prefix() == Some(query.as_str()) {
+                let query_matches_in_flight = match (
+                    self.mention_query_session_id.as_deref(),
+                    self.mention_query_in_flight.as_deref(),
+                ) {
+                    (Some(sid), Some(in_flight)) => {
+                        self.active_session_id.as_deref() == Some(sid)
+                            && in_flight == query.as_str()
+                    }
+                    (None, Some(in_flight)) => in_flight == query.as_str(),
+                    _ => false,
+                };
+                if session_matches
+                    && !self.replaying
+                    && !self.session_switch_failed
+                    && query_matches_in_flight
+                    && self.active_mention_prefix() == Some(query.as_str())
+                {
                     self.mention_suggestions = items;
                     self.mention_selected = 0;
                     self.mention_query_in_flight = None;
+                    self.mention_query_session_id = None;
                 }
             }
             ServerEvent::WorkspaceInfo {
@@ -8007,6 +8389,14 @@ fn same_workspace(a: &str, b: &str) -> bool {
     } else {
         na == nb
     }
+}
+
+fn clamp_utf8_boundary(s: &str, index: usize) -> usize {
+    let mut i = index.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
 }
 
 /// Finds a trailing `@query` token at the end of `input`, rejecting email-like

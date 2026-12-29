@@ -2836,3 +2836,266 @@ fn a_message_during_a_turn_leaves_running_tools_alone_and_stop_is_sent_once() {
     ));
     assert_eq!(state.stop_turn(), None);
 }
+
+#[test]
+fn session_drafts_isolate_text_cursor_selection_attachments_and_mentions() {
+    let mut state = GuiState::new("/repo".to_string());
+    let replay_done = |state: &mut GuiState, sid: &str| {
+        state.apply_event(env(
+            sid,
+            0,
+            ServerEvent::ReplayComplete {
+                session_id: sid.to_string(),
+                last_seq: 1,
+            },
+        ));
+    };
+
+    state.select_session("A".to_string());
+    replay_done(&mut state, "A");
+
+    let file_a = zeal_gui::state::AttachedFile::from_path("a.txt".into());
+    let file_a_late = zeal_gui::state::AttachedFile::from_path("late_a.txt".into());
+    let file_b = zeal_gui::state::AttachedFile::from_path("b.txt".into());
+
+    state.insert_composer_text("Check the blue button in the sidebar @side");
+    state.set_composer_selection(6, 14);
+    state.set_composer_cursor(10);
+    state.composer_selection = Some((6, 14));
+    state.attach_files(vec![file_a.path.clone()]);
+    state.mark_mention_query_in_flight("A", "side");
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::MentionSuggestions {
+            query: "side".to_string(),
+            items: vec![
+                zeal_protocol::MentionSuggestion {
+                    kind: zeal_protocol::MentionSuggestionKind::File,
+                    label: "src/sidebar.rs".to_string(),
+                    detail: String::new(),
+                    insert_text: "@src/sidebar.rs".to_string(),
+                },
+                zeal_protocol::MentionSuggestion {
+                    kind: zeal_protocol::MentionSuggestionKind::File,
+                    label: "src/side_chat.rs".to_string(),
+                    detail: String::new(),
+                    insert_text: "@src/side_chat.rs".to_string(),
+                },
+            ],
+        },
+    ));
+    state.mention_selected = 1;
+    assert_eq!(state.mention_suggestions.len(), 2);
+
+    // Switch from A to B: composer must be isolated and clean for B.
+    state.select_session("B".to_string());
+    replay_done(&mut state, "B");
+    assert!(state.composer_text.is_empty());
+    assert_eq!(state.composer_cursor, 0);
+    assert_eq!(state.composer_selection, None);
+    assert!(state.attached_files.is_empty());
+    assert!(state.mention_suggestions.is_empty());
+    assert_eq!(state.mention_selected, 0);
+    assert_eq!(state.mention_query_in_flight, None);
+    assert!(!state.slash_open);
+
+    // Late mention response from A must not leak into B even if B types the same @query.
+    state.insert_composer_text("Draft for B @side");
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::MentionSuggestions {
+            query: "side".to_string(),
+            items: vec![zeal_protocol::MentionSuggestion {
+                kind: zeal_protocol::MentionSuggestionKind::File,
+                label: "src/from_a.rs".to_string(),
+                detail: String::new(),
+                insert_text: "@src/from_a.rs".to_string(),
+            }],
+        },
+    ));
+    assert!(
+        state.mention_suggestions.is_empty(),
+        "stale mention reply from A must not populate B"
+    );
+
+    // Late attachment picker initiated in A must attach to A's draft, not B.
+    state.attach_files_for_session(Some("A"), vec![file_a_late.path.clone()]);
+    assert!(state.attached_files.is_empty());
+
+    // Give B its own cursor, selection, and attachment.
+    state.set_composer_selection(0, 5);
+    state.set_composer_cursor(5);
+    state.composer_selection = Some((0, 5));
+    state.attach_files(vec![file_b.path.clone()]);
+
+    // Navigate back to A: A's full draft (including cursor, selection, attachments, mentions) returns.
+    assert_eq!(state.navigate_back().as_deref(), Some("A"));
+    replay_done(&mut state, "A");
+    assert_eq!(
+        state.composer_text,
+        "Check the blue button in the sidebar @side"
+    );
+    assert_eq!(state.composer_cursor, 10);
+    assert_eq!(state.composer_selection, Some((6, 14)));
+    assert_eq!(state.attached_files, vec![file_a, file_a_late]);
+    assert_eq!(state.mention_suggestions.len(), 2);
+    assert_eq!(state.mention_selected, 1);
+
+    // Navigate forward to B: B's full draft returns without A's state.
+    assert_eq!(state.navigate_forward().as_deref(), Some("B"));
+    replay_done(&mut state, "B");
+    assert_eq!(state.composer_text, "Draft for B @side");
+    assert_eq!(state.composer_cursor, 5);
+    assert_eq!(state.composer_selection, Some((0, 5)));
+    assert_eq!(state.attached_files, vec![file_b]);
+    assert!(state.mention_suggestions.is_empty());
+}
+
+#[test]
+fn pending_and_failed_session_switch_blocks_send_and_preserves_old_draft() {
+    let mut state = GuiState::new("/repo".to_string());
+    let replay_done = |state: &mut GuiState, sid: &str| {
+        state.apply_event(env(
+            sid,
+            0,
+            ServerEvent::ReplayComplete {
+                session_id: sid.to_string(),
+                last_seq: 1,
+            },
+        ));
+    };
+
+    // Seed B with its own saved draft first.
+    state.select_session("B".to_string());
+    replay_done(&mut state, "B");
+    state.insert_composer_text("Draft for B");
+    state.attach_files(vec!["b.txt".into()]);
+
+    // Switch to A and compose a private draft.
+    state.select_session("A".to_string());
+    replay_done(&mut state, "A");
+    state.insert_composer_text("Secret for A");
+    state.attach_files(vec!["secret.txt".into()]);
+    assert!(state.can_submit_composer());
+
+    // Begin switching to B, but delay ReplayComplete (pending switch).
+    state.select_session("B".to_string());
+    assert!(state.replaying);
+    assert_eq!(state.composer_text, "Draft for B");
+    assert!(!state.can_submit_composer());
+    assert_eq!(state.composer_send_command(), None);
+
+    // Simulate failed switch (CommandRejected while replaying).
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::CommandRejected {
+            reason: "session not found".to_string(),
+        },
+    ));
+    assert!(!state.replaying);
+    assert!(state.session_switch_failed);
+    assert!(!state.can_submit_composer());
+    assert_eq!(state.composer_send_command(), None);
+
+    // Return to A and finish replay: A's draft is intact and sendable to A.
+    state.select_session("A".to_string());
+    replay_done(&mut state, "A");
+    assert!(!state.session_switch_failed);
+    assert!(state.can_submit_composer());
+    let Some(ClientCommand::SendPrompt {
+        session_id,
+        content,
+    }) = state.composer_send_command()
+    else {
+        panic!("expected SendPrompt for A");
+    };
+    assert_eq!(session_id, "A");
+    assert!(content.contains("Secret for A"));
+    assert!(content.contains("secret.txt"));
+    assert!(!content.contains("Draft for B"));
+
+    // Switch to B and finish replay: send targets B with only B's draft and attachment.
+    state.select_session("B".to_string());
+    replay_done(&mut state, "B");
+    assert!(state.can_submit_composer());
+    let Some(ClientCommand::SendPrompt {
+        session_id,
+        content,
+    }) = state.composer_send_command()
+    else {
+        panic!("expected SendPrompt for B");
+    };
+    assert_eq!(session_id, "B");
+    assert!(content.contains("Draft for B"));
+    assert!(content.contains("b.txt"));
+    assert!(!content.contains("Secret for A"));
+    assert!(!content.contains("secret.txt"));
+}
+
+#[test]
+fn new_chat_and_side_chat_preserve_session_draft_isolation() {
+    let mut state = GuiState::new("/repo".to_string());
+    let replay_done = |state: &mut GuiState, sid: &str| {
+        state.apply_event(env(
+            sid,
+            0,
+            ServerEvent::ReplayComplete {
+                session_id: sid.to_string(),
+                last_seq: 1,
+            },
+        ));
+    };
+
+    state.select_session("A".to_string());
+    replay_done(&mut state, "A");
+    state.insert_composer_text("Keep A draft");
+    state.set_composer_cursor(4);
+    state.attach_files(vec!["a.txt".into()]);
+
+    // Opening side chat and drafting there must not affect A's main draft.
+    let side_tab = state.open_side_from_message(1, Some("quoted".to_string()));
+    state.right_pane.side_mut(side_tab).unwrap().draft = "Side question".to_string();
+    assert_eq!(state.composer_text, "Keep A draft");
+    assert_eq!(state.composer_cursor, 4);
+    assert_eq!(state.attached_files.len(), 1);
+
+    // Starting a new chat saves A's draft, clears the composer, and blocks send until SessionCreated.
+    state.begin_new_session();
+    assert!(state.awaiting_session_create);
+    assert!(state.composer_text.is_empty());
+    assert_eq!(state.composer_cursor, 0);
+    assert!(state.attached_files.is_empty());
+
+    // Typing while SessionCreated is still in flight belongs to the new chat, but cannot send yet.
+    state.insert_composer_text("New chat prompt");
+    assert!(!state.can_submit_composer());
+    assert_eq!(state.composer_send_command(), None);
+
+    // Once SessionCreated arrives, the new chat adopts the in-progress draft and can send.
+    state.apply_event(env(
+        "C",
+        1,
+        ServerEvent::SessionCreated {
+            session_id: "C".to_string(),
+            title: "New chat".to_string(),
+        },
+    ));
+    assert_eq!(state.active_session_id.as_deref(), Some("C"));
+    assert_eq!(state.composer_text, "New chat prompt");
+    assert!(state.can_submit_composer());
+
+    // Switching back to A restores A's draft and cursor, and returning to C restores C's draft.
+    state.select_session("A".to_string());
+    replay_done(&mut state, "A");
+    assert_eq!(state.composer_text, "Keep A draft");
+    assert_eq!(state.composer_cursor, 4);
+    assert_eq!(state.attached_files.len(), 1);
+
+    state.select_session("C".to_string());
+    replay_done(&mut state, "C");
+    assert_eq!(state.composer_text, "New chat prompt");
+    assert!(state.attached_files.is_empty());
+}

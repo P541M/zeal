@@ -2918,6 +2918,8 @@ fn render_files_tab(
                                 }
                                 app.state.composer_text.push_str(&m_main);
                                 app.state.composer_text.push(' ');
+                                app.state.composer_cursor = app.state.composer_text.len();
+                                app.state.composer_selection = None;
                                 app.state.focus_composer();
                                 cx.notify();
                             })),
