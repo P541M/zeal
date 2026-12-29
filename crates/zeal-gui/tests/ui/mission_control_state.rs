@@ -1662,3 +1662,205 @@ fn select_session_and_new_session_sync_reasoning_effort_and_context_window() {
     state.begin_new_session();
     assert_eq!(state.context_gauge.window_tokens, 1_000_000);
 }
+
+#[test]
+fn one_card_per_pull() {
+    use zeal_protocol::{
+        PullChecksState, PullKey, PullLink, PullLookupOutcome, PullMetadata, PullRecord,
+        PullSource, PullState, PullSuggestion,
+    };
+
+    let mut state = session_state();
+    // Request pulls on session attach.
+    let attach_cmds = commands_for_session(&mut state, "s1", 24, 80);
+    assert!(attach_cmds.iter().any(|c| matches!(
+        c,
+        ClientCommand::GetSessionPulls {
+            session_id,
+            refresh: false,
+            ..
+        } if session_id == "s1"
+    )));
+
+    let ClientCommand::GetSessionPulls {
+        generation: gen_a1, ..
+    } = state.request_pulls(false)
+    else {
+        panic!("expected GetSessionPulls");
+    };
+
+    let key_upper = PullKey {
+        owner: "Acme".to_string(),
+        repo: "Zeal".to_string(),
+        number: 42,
+    };
+    let key_lower = PullKey {
+        owner: "acme".to_string(),
+        repo: "zeal".to_string(),
+        number: 42,
+    };
+    let link_first = PullLink {
+        key: key_upper.clone(),
+        first_seq: 3,
+        source: PullSource::Manual,
+    };
+    let link_dup = PullLink {
+        key: key_lower,
+        first_seq: 99,
+        source: PullSource::BranchConfirmed,
+    };
+
+    // Apply broadcast replay twice with different casing.
+    state.apply_event(global_env(ServerEvent::SessionPullsUpdated {
+        session_id: "s1".to_string(),
+        links: vec![link_first.clone(), link_dup],
+        discovery_enabled: false,
+    }));
+    assert_eq!(state.pulls.len(), 1);
+    assert_eq!(state.pulls[0].link.first_seq, 3);
+    assert_eq!(state.pulls[0].link.key.owner, "Acme");
+
+    // Apply metadata refresh matching gen_a1.
+    state.apply_event(global_env(ServerEvent::SessionPulls {
+        session_id: "s1".to_string(),
+        generation: gen_a1,
+        discovery_enabled: true,
+        origin: Some(("Acme".to_string(), "Zeal".to_string())),
+        branch: Some("feat/prs".to_string()),
+        pulls: vec![PullRecord {
+            link: PullLink {
+                key: key_upper.clone(),
+                first_seq: 3,
+                source: PullSource::Manual,
+            },
+            metadata: Some(PullMetadata {
+                title: "Add PR cards".to_string(),
+                head_branch: "feat/prs".to_string(),
+                base_branch: "main".to_string(),
+                state: PullState::Open,
+                checks: PullChecksState::Passed,
+                checked_at_unix: 1_700_000_100,
+                stale: false,
+            }),
+            outcome: Some(PullLookupOutcome::Ok),
+            url: key_upper.canonical_url(),
+        }],
+        suggestions: vec![PullSuggestion {
+            key: PullKey {
+                owner: "Acme".to_string(),
+                repo: "Zeal".to_string(),
+                number: 43,
+            },
+            title: "Suggested PR".to_string(),
+            head_branch: "feat/prs".to_string(),
+            base_branch: "main".to_string(),
+            state: PullState::Draft,
+        }],
+        discovery_outcome: Some(PullLookupOutcome::Ok),
+    }));
+    assert_eq!(state.pulls.len(), 1);
+    assert_eq!(state.pulls[0].link.first_seq, 3);
+    assert_eq!(
+        state.pulls[0].metadata.as_ref().map(|m| m.title.as_str()),
+        Some("Add PR cards")
+    );
+    assert_eq!(state.pull_suggestions.len(), 1);
+
+    // Assistant markdown blocks are untouched by PR card state.
+    assert!(state.blocks.is_empty());
+
+    // Offline refresh keeps stale metadata usable.
+    let ClientCommand::GetSessionPulls {
+        generation: gen_a2, ..
+    } = state.request_pulls(true)
+    else {
+        panic!("expected GetSessionPulls");
+    };
+    state.apply_event(global_env(ServerEvent::SessionPulls {
+        session_id: "s1".to_string(),
+        generation: gen_a2,
+        discovery_enabled: true,
+        origin: Some(("Acme".to_string(), "Zeal".to_string())),
+        branch: Some("feat/prs".to_string()),
+        pulls: vec![PullRecord {
+            link: link_first.clone(),
+            metadata: Some(PullMetadata {
+                title: "Add PR cards".to_string(),
+                head_branch: "feat/prs".to_string(),
+                base_branch: "main".to_string(),
+                state: PullState::Open,
+                checks: PullChecksState::Unavailable,
+                checked_at_unix: 1_700_000_100,
+                stale: true,
+            }),
+            outcome: Some(PullLookupOutcome::Offline),
+            url: key_upper.canonical_url(),
+        }],
+        suggestions: Vec::new(),
+        discovery_outcome: Some(PullLookupOutcome::Offline),
+    }));
+    assert_eq!(state.pulls.len(), 1);
+    assert_eq!(state.pulls[0].outcome, Some(PullLookupOutcome::Offline));
+    assert!(state.pulls[0].metadata.as_ref().is_some_and(|m| m.stale));
+
+    // Switch chats (s1 -> s2 -> s1) and inject stale gen_a1 reply: must be dropped!
+    state.select_session("s2".to_string());
+    assert!(state.pulls.is_empty());
+    state.select_session("s1".to_string());
+    state.apply_event(global_env(ServerEvent::SessionPulls {
+        session_id: "s1".to_string(),
+        generation: gen_a1,
+        discovery_enabled: false,
+        origin: None,
+        branch: None,
+        pulls: vec![PullRecord {
+            link: PullLink {
+                key: PullKey {
+                    owner: "Stale".to_string(),
+                    repo: "Repo".to_string(),
+                    number: 999,
+                },
+                first_seq: 1,
+                source: PullSource::Manual,
+            },
+            metadata: None,
+            outcome: None,
+            url: "https://github.com/Stale/Repo/pull/999".to_string(),
+        }],
+        suggestions: Vec::new(),
+        discovery_outcome: None,
+    }));
+    assert!(state.pulls.is_empty());
+
+    // Link PR preview & confirm UX.
+    state.open_link_pr();
+    state.set_link_pr_input("https://evil.example/a/b/pull/1".to_string());
+    assert!(state.link_pr_preview.is_none());
+    assert!(state.link_pr_error.is_some());
+    assert!(state.confirm_link_pr().is_none());
+
+    state.set_link_pr_input("https://github.com/Acme/Zeal/pull/55".to_string());
+    assert_eq!(
+        state.link_pr_preview,
+        Some(PullKey {
+            owner: "Acme".to_string(),
+            repo: "Zeal".to_string(),
+            number: 55,
+        })
+    );
+    assert!(state.link_pr_error.is_none());
+    assert_eq!(
+        state.confirm_link_pr(),
+        Some(ClientCommand::SetSessionPull {
+            session_id: "s1".to_string(),
+            key: PullKey {
+                owner: "Acme".to_string(),
+                repo: "Zeal".to_string(),
+                number: 55,
+            },
+            linked: true,
+            source: Some(PullSource::Manual),
+        })
+    );
+    assert!(!state.link_pr_open);
+}

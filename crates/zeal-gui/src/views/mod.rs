@@ -513,6 +513,8 @@ impl ZealGuiApp {
         let previous = self.state.active_session_id.clone();
         let merged = matches!(envelope.event, ServerEvent::WorktreeMerged { .. });
         let is_session_changes = matches!(envelope.event, ServerEvent::SessionChanges { .. });
+        let is_pulls_updated = matches!(envelope.event, ServerEvent::SessionPullsUpdated { .. });
+        let is_turn_completed = matches!(envelope.event, ServerEvent::TurnCompleted);
         let refresh_changes = matches!(
             envelope.event,
             ServerEvent::TurnCompleted
@@ -600,6 +602,14 @@ impl ZealGuiApp {
             && self.state.active_session_id.is_some()
             && let Some(cmd) = self.state.request_summary_refresh()
         {
+            self.send(cmd);
+        }
+        if self.state.active_session_id.is_some()
+            && (is_pulls_updated
+                || (is_turn_completed
+                    && (!self.state.pulls.is_empty() || self.state.pull_discovery_enabled)))
+        {
+            let cmd = self.state.request_pulls(false);
             self.send(cmd);
         }
         if let Some(wt_session_id) = activated_worktree_session
@@ -2097,6 +2107,10 @@ impl ZealGuiApp {
             KeyTarget::ThreadFilter => edit(&mut self.state.left_pane.thread_filter),
             KeyTarget::ThreadRename => edit(&mut self.state.left_pane.rename_draft),
             KeyTarget::ProjectRename => edit(&mut self.state.left_pane.project_rename_draft),
+            KeyTarget::LinkPrInput => {
+                edit(&mut self.state.link_pr_input);
+                self.state.refresh_link_pr_preview();
+            }
             KeyTarget::ModelSearch => edit(&mut self.state.model_search_query),
             KeyTarget::Composer => {
                 edit(&mut self.state.composer_text);
@@ -2643,6 +2657,14 @@ impl ZealGuiApp {
             (KeyTarget::ProjectRename, "enter") => {
                 self.state.left_pane.commit_project_rename();
                 self.state.focus_composer();
+            }
+            (KeyTarget::LinkPrInput, "escape") => {
+                self.state.close_link_pr();
+            }
+            (KeyTarget::LinkPrInput, "enter") => {
+                if let Some(cmd) = self.state.confirm_link_pr() {
+                    self.send(cmd);
+                }
             }
             (KeyTarget::SideChat, "enter") if !shift => self.submit_side_chat(cx),
             (KeyTarget::SideChat | KeyTarget::Composer, "enter") if shift => {

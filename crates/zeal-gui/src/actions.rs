@@ -37,6 +37,7 @@ pub enum InputFocus {
     ThreadFilter,
     ThreadRename,
     ProjectRename,
+    LinkPrInput,
     BrowserAddress,
     BrowserPage,
 }
@@ -66,6 +67,7 @@ pub enum KeyTarget {
     ThreadFilter,
     ThreadRename,
     ProjectRename,
+    LinkPrInput,
     BrowserAddress,
     /// The user has control of the page, and the page gets the keys.
     BrowserPage,
@@ -664,6 +666,7 @@ pub fn commands_for_session(
     if let Some(cmd) = state.request_summary_refresh() {
         commands.push(cmd);
     }
+    commands.push(state.request_pulls(false));
     // The diff follows once the worktrees are known.
     if state.right_pane_open
         && let Some(tab) = state.right_pane.visible_tab()
