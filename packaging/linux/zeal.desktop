@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Zeal
+GenericName=AI Coding Workspace
+Comment=Local-first AI coding assistant workspace
+Exec=zeal gui --launcher
+TryExec=zeal
+Terminal=false
+Categories=Development;IDE;
+StartupWMClass=zeal
