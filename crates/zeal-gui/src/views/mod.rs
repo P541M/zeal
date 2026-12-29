@@ -4,6 +4,7 @@ mod activity;
 mod browser;
 mod chat;
 mod composer;
+mod connections;
 mod launchpad;
 mod left_pane;
 mod onboarding;
@@ -28,6 +29,7 @@ use crate::anim::{
     nearest_stop_index, slider_fraction_from_x, stop_fraction,
 };
 use crate::bridge::{BridgeEvent, GuiBridge};
+use crate::connections::{HubConfirmation, HubFocus, HubOrigin};
 use crate::icons::{Icon, lucide_icon};
 use crate::models::{ModelSpec, ProviderBrand, ReasoningLevel, clamp_reasoning_for_switch};
 use crate::palette::{PaletteAction, build_palette_items};
@@ -55,8 +57,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use zeal_core::ZealPaths;
 use zeal_protocol::{
-    AutonomyMode, BackendKind, CheckoutMode, ClientCommand, EventEnvelope, MemoryChange,
-    ServerEvent, SetupStatus, WorkspaceRef, WorktreeStatus,
+    AutonomyMode, BackendKind, CheckoutMode, ClientCommand, ConnectionKey, ConnectionMutation,
+    EventEnvelope, MemoryChange, ServerEvent, SetupStatus, WorkspaceRef, WorktreeStatus,
 };
 
 const MENTION_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -558,6 +560,9 @@ impl ZealGuiApp {
         let previous_root = is_session_list.then(|| self.state.workspace_root.clone());
         let was_awaiting_initial = self.state.awaiting_initial_workspace;
         self.state.apply_event(envelope);
+        for cmd in self.state.take_connection_commands() {
+            self.send(cmd);
+        }
         if self.state.setup.deferred_launch_ready {
             self.state.setup.deferred_launch_ready = false;
             if let Some(ws) = self.state.setup.pending_launch_workspace.take() {
@@ -2016,6 +2021,194 @@ impl ZealGuiApp {
         commands.into_iter().all(|command| self.send(command))
     }
 
+    pub(crate) fn open_connections_hub(&mut self, origin: HubOrigin, cx: &mut Context<Self>) {
+        let cmds = self.state.open_connections_hub(origin);
+        self.send_commands(cmds);
+        cx.notify();
+    }
+
+    pub(crate) fn open_connections_confirmation(
+        &mut self,
+        origin: HubOrigin,
+        key: ConnectionKey,
+        confirmation: HubConfirmation,
+        cx: &mut Context<Self>,
+    ) {
+        let cmds = self
+            .state
+            .open_connections_confirmation(origin, key, confirmation);
+        self.send_commands(cmds);
+        cx.notify();
+    }
+
+    pub(crate) fn close_connections_hub(&mut self, cx: &mut Context<Self>) {
+        self.state.close_connections_hub();
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_connections_hub(&mut self, cx: &mut Context<Self>) {
+        let cmd = self
+            .state
+            .connections
+            .request_refresh(self.state.active_session_id.clone());
+        self.send(cmd);
+        cx.notify();
+    }
+
+    pub(crate) fn retry_connections_refresh(&mut self, cx: &mut Context<Self>) {
+        let cmd = self
+            .state
+            .connections
+            .retry_refresh(self.state.active_session_id.clone());
+        self.send(cmd);
+        cx.notify();
+    }
+
+    pub(crate) fn recheck_connection_setup(&mut self, key: ConnectionKey, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.connections.request_setup_check(key) {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn submit_connection_mutation(
+        &mut self,
+        key: ConnectionKey,
+        action: ConnectionMutation,
+        cx: &mut Context<Self>,
+    ) {
+        let dirty = self.state.settings.raw_editor_dirty;
+        if let Some(cmd) = self.state.connections.request_mutation(key, action, dirty) {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn discard_settings_and_run_connection_mutation(
+        &mut self,
+        key: ConnectionKey,
+        action: ConnectionMutation,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.settings.reload_raw_editor();
+        if let Some(cmd) = self.state.connections.request_mutation(key, action, false) {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn go_to_raw_config_from_hub(&mut self, cx: &mut Context<Self>) {
+        self.state.connections.close();
+        let section = self.state.settings.section;
+        let cmds = self.state.open_settings(section);
+        self.state.settings.open_raw_editor();
+        self.send_commands(cmds);
+        cx.notify();
+    }
+
+    pub(crate) fn inspect_workspace_trust_from_hub(&mut self, cx: &mut Context<Self>) {
+        self.state.connections.close();
+        let cmds = self.state.open_settings(SettingsSection::Permissions);
+        self.send_commands(cmds);
+        cx.notify();
+    }
+
+    fn handle_connections_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+        let shift = ks.modifiers.shift;
+        let primary_mod = ks.modifiers.control || ks.modifiers.platform;
+
+        if key == "escape" {
+            self.state.handle_connections_escape();
+            cx.notify();
+            return;
+        }
+        if self.state.connections.confirmation.is_some() {
+            // Keep confirmation focus trapped; require explicit click or Escape so
+            // stray Enter keys cannot trigger destructive removals.
+            return;
+        }
+        if key == "tab" {
+            if !self.state.connections.detail_open {
+                self.state.connections.focus = match (self.state.connections.focus, shift) {
+                    (HubFocus::Search, _) => HubFocus::List,
+                    (HubFocus::List, _) => HubFocus::Search,
+                    _ => HubFocus::Search,
+                };
+                if self.state.connections.focus == HubFocus::List
+                    && self.state.connections.selected_key.is_none()
+                {
+                    self.state.connections.select_next();
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if self.state.connections.detail_open {
+            return;
+        }
+        match key {
+            "down" => {
+                self.state.connections.focus = HubFocus::List;
+                self.state.connections.select_next();
+                cx.notify();
+            }
+            "up" => {
+                self.state.connections.focus = HubFocus::List;
+                self.state.connections.select_prev();
+                cx.notify();
+            }
+            "enter" if !event.is_held => {
+                let target_key = self
+                    .state
+                    .connections
+                    .selected_key
+                    .clone()
+                    .filter(|k| self.state.connections.visible_keys().contains(k))
+                    .or_else(|| self.state.connections.visible_keys().into_iter().next());
+                if let Some(target_key) = target_key {
+                    self.state.connections.open_detail(target_key);
+                    cx.notify();
+                }
+            }
+            "backspace" if self.state.connections.focus == HubFocus::Search => {
+                let mut q = self.state.connections.query.clone();
+                q.pop();
+                self.state.connections.set_query(q);
+                cx.notify();
+            }
+            _ if key.eq_ignore_ascii_case("v")
+                && primary_mod
+                && self.state.connections.focus == HubFocus::Search =>
+            {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    let clean: String =
+                        text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+                    let mut q = self.state.connections.query.clone();
+                    q.push_str(&clean);
+                    self.state.connections.set_query(q);
+                    cx.notify();
+                }
+            }
+            _ if !primary_mod
+                && !ks.modifiers.alt
+                && self.state.connections.focus == HubFocus::Search =>
+            {
+                if let Some(ch) = ks.key_char.as_deref()
+                    && !ch.is_empty()
+                    && !ch.chars().all(char::is_control)
+                {
+                    let mut q = self.state.connections.query.clone();
+                    q.push_str(ch);
+                    self.state.connections.set_query(q);
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn open_settings(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         let cmds = self.state.open_settings(section);
         self.send_commands(cmds);
@@ -2615,6 +2808,7 @@ impl ZealGuiApp {
             KeyTarget::Confirmation
             | KeyTarget::Onboarding
             | KeyTarget::NewProjectModal
+            | KeyTarget::Connections
             | KeyTarget::PermissionReview
             | KeyTarget::Terminal
             | KeyTarget::BrowserAddress
@@ -2877,12 +3071,7 @@ impl ZealGuiApp {
             }
             return;
         }
-        // Keys typed in Settings never reach the terminal, side chat, or composer.
-        if target == KeyTarget::Settings {
-            self.handle_settings_key(event, cx);
-            return;
-        }
-        // Keys inside the Permission Review modal never reach the composer or other panes.
+        // Keys inside the Permission Review modal never reach the hub, settings, or composer.
         if target == KeyTarget::PermissionReview {
             if key == "escape" {
                 self.close_permission_review(cx);
@@ -2939,6 +3128,16 @@ impl ZealGuiApp {
                 scroll_by(&self.permission_scroll, movement);
                 cx.notify();
             }
+            return;
+        }
+        // Keys inside the Plugins & Connections hub never reach Settings or the composer.
+        if target == KeyTarget::Connections {
+            self.handle_connections_key(event, cx);
+            return;
+        }
+        // Keys typed in Settings never reach the terminal, side chat, or composer.
+        if target == KeyTarget::Settings {
+            self.handle_settings_key(event, cx);
             return;
         }
         // A page under the user's control gets every key but the one that hides it.
@@ -4165,6 +4364,10 @@ impl Render for ZealGuiApp {
             })
             .when_some(
                 palette_modal::render_new_project_modal(self, &tokens, cx),
+                |el, modal| el.child(modal),
+            )
+            .when_some(
+                connections::render_connections_modal(self, &tokens, cx),
                 |el, modal| el.child(modal),
             )
             .when_some(

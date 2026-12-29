@@ -61,6 +61,7 @@ pub enum KeyTarget {
     Onboarding,
     NewProjectModal,
     Settings,
+    Connections,
     PermissionReview,
     Palette,
     ModelSearch,
@@ -907,6 +908,9 @@ pub fn apply_palette_action(
         PaletteAction::OpenSkillsHub => {
             state.settings.raw_editor_open = false;
             dispatch.commands = state.open_settings(SettingsSection::SkillsHub);
+        }
+        PaletteAction::OpenConnections => {
+            dispatch.commands = state.open_connections_hub(crate::connections::HubOrigin::Palette);
         }
         PaletteAction::OpenFile(path) => {
             state.right_pane_open = true;

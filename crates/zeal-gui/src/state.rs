@@ -5,7 +5,7 @@ use crate::activity_model::{
     SessionPlanState, SessionTurnOutcome, backend_display_label, first_line_preview,
 };
 use crate::browser_model::{complete_url, key_to_input};
-use crate::connections::ConnectionsHubState;
+use crate::connections::{ConnectionsHubState, HubConfirmation, HubFocus, HubOrigin};
 use crate::models::{
     ModelSpec, ProviderGroup, ReasoningLevel, effective_reasoning_level, resolve_active_model,
     visible_provider_groups,
@@ -25,8 +25,8 @@ use zeal_core::AppearanceConfig;
 use zeal_core::config::{set_default_backend_toml, set_setup_status_toml};
 use zeal_protocol::{
     ApiKeySource, AutonomyMode, BackendAvailability, BackendKind, BrowserInput, CheckoutMode,
-    CheckpointKind, ClientCommand, EventEnvelope, HookStage, LlmProviderKind, MemoryChange,
-    MentionSuggestion, MentionSuggestionKind, PermissionDecision, ProjectConfigFile,
+    CheckpointKind, ClientCommand, ConnectionKey, EventEnvelope, HookStage, LlmProviderKind,
+    MemoryChange, MentionSuggestion, MentionSuggestionKind, PermissionDecision, ProjectConfigFile,
     ProviderHealthEntry, ProviderHealthStatus, ServerEvent, SessionSearchMatch, SessionSummary,
     SetupStatus, TaskStatus, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
 };
@@ -2121,11 +2121,14 @@ impl GuiState {
         if self.new_project_modal.open {
             return KeyTarget::NewProjectModal;
         }
-        if self.settings.open {
-            return KeyTarget::Settings;
-        }
         if self.permission_review_open && self.active_pending_approval().is_some() {
             return KeyTarget::PermissionReview;
+        }
+        if self.connections.open {
+            return KeyTarget::Connections;
+        }
+        if self.settings.open {
+            return KeyTarget::Settings;
         }
         if self.palette.is_open() {
             return KeyTarget::Palette;
@@ -4082,6 +4085,88 @@ impl GuiState {
         )
     }
 
+    /// Opens the Plugins & Connections hub popup from `origin` and emits a
+    /// read-only catalog refresh. Defers silently while onboarding is blocking
+    /// or any permission approval is pending.
+    #[must_use]
+    pub fn open_connections_hub(&mut self, origin: HubOrigin) -> Vec<ClientCommand> {
+        if self.setup.open || self.setup.resolving || !self.pending_approvals.is_empty() {
+            return Vec::new();
+        }
+        if !self.connections.open {
+            self.connections.return_focus = self.input_focus;
+        }
+        self.palette.close();
+        self.search_open = false;
+        self.autonomy_menu_open = false;
+        self.model_menu_open = false;
+        self.model_search_query.clear();
+        self.titlebar_renaming = false;
+        self.left_pane.close_thread_menu();
+        self.left_pane.cancel_rename();
+        self.connections.open = true;
+        self.connections.opened_from = origin;
+        self.connections.focus = HubFocus::Search;
+        vec![
+            self.connections
+                .request_refresh(self.active_session_id.clone()),
+        ]
+    }
+
+    /// Opens the Plugins & Connections hub directly on a confirmation step for `key`.
+    #[must_use]
+    pub fn open_connections_confirmation(
+        &mut self,
+        origin: HubOrigin,
+        key: ConnectionKey,
+        confirmation: HubConfirmation,
+    ) -> Vec<ClientCommand> {
+        let cmds = self.open_connections_hub(origin);
+        if self.connections.open {
+            self.connections.selected_key = Some(key);
+            self.connections.begin_confirmation(confirmation);
+        }
+        cmds
+    }
+
+    /// Closes the Plugins & Connections hub and restores focus when not returning
+    /// to an underlying Settings overlay.
+    pub fn close_connections_hub(&mut self) {
+        let return_focus = self.connections.return_focus;
+        let opened_from = self.connections.opened_from;
+        self.connections.close();
+        if opened_from != HubOrigin::Settings && !self.settings.open {
+            self.input_focus = return_focus;
+        }
+    }
+
+    /// Handles nested Escape inside the Plugins & Connections hub:
+    /// confirmation -> detail view -> close popup. Returns `false` if the hub is
+    /// closed or an approval modal currently takes priority.
+    pub fn handle_connections_escape(&mut self) -> bool {
+        if !self.connections.open {
+            return false;
+        }
+        if self.permission_review_open && self.active_pending_approval().is_some() {
+            return false;
+        }
+        if self.connections.confirmation.is_some() {
+            self.connections.confirmation = None;
+            self.connections.focus = if self.connections.detail_open {
+                HubFocus::Detail
+            } else {
+                HubFocus::List
+            };
+            return true;
+        }
+        if self.connections.detail_open {
+            self.connections.back_from_detail();
+            return true;
+        }
+        self.close_connections_hub();
+        true
+    }
+
     /// Opens the Settings overlay on `section` and returns commands to load its data.
     #[must_use]
     pub fn open_settings(&mut self, section: SettingsSection) -> Vec<ClientCommand> {
@@ -4645,6 +4730,9 @@ impl GuiState {
                     if was_empty {
                         self.selected_approval = 0;
                     }
+                }
+                if self.connections.open {
+                    self.permission_review_open = true;
                 }
                 self.turn_outcome = SessionTurnOutcome::WaitingApproval {
                     count: self.pending_approvals.len(),

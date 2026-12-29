@@ -3101,47 +3101,56 @@ fn render_plugins_section(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let plugins = &app.state.settings.plugins;
+    let linked = app.state.connections.settings_linked_entries();
     let mut card = grouped_card(tokens);
-    if plugins.is_empty() {
+    if linked.is_empty() {
         card = card.child(
             div()
                 .px_4()
-                .py_3()
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .child("No plugins reported for this session."),
+                .py_5()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2p5()
+                .child(
+                    div()
+                        .text_size(px(font_size::BASE))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child("No connections yet"),
+                )
+                .child(
+                    div()
+                        .id("settings-plugins-browse-empty")
+                        .cursor_pointer()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(radius::CONTROL))
+                        .bg(ThemeTokens::color(tokens.accent))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_size(px(font_size::TRIGGER))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.bg_canvas))
+                        .child(lucide_icon(Icon::Puzzle, 13.0, tokens.bg_canvas))
+                        .child("Browse plugins")
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.open_connections_hub(crate::connections::HubOrigin::Settings, cx);
+                        })),
+                ),
         );
     } else {
-        for (idx, plugin) in plugins.iter().enumerate() {
+        for (idx, entry) in linked.iter().enumerate() {
             if idx > 0 {
                 card = card.child(row_divider(tokens));
             }
-            let pid = plugin.id.clone();
-            let enabled = plugin.enabled;
-            let mut mention_chips = div().flex().flex_wrap().items_center().gap_1().pt_0p5();
-            if plugin.mentions.is_empty() {
-                mention_chips = mention_chips.child(
-                    div()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child("No mention triggers"),
-                );
-            } else {
-                for mention in &plugin.mentions {
-                    mention_chips = mention_chips.child(
-                        div()
-                            .px_1p5()
-                            .py(px(1.0))
-                            .rounded(px(radius::KEYCAP))
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .text_size(px(11.0))
-                            .font_family(MONO_FONT)
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child(sanitize_single_line(mention)),
-                    );
-                }
-            }
+            let key = entry.key.clone();
+            let is_global_mcp = entry.source == zeal_protocol::ConnectionSourceKind::GlobalMcp;
+            let meta = format!(
+                "{} · {}",
+                crate::views::connections::source_label(entry.source),
+                crate::views::connections::scope_label(entry.scope)
+            );
             card = card.child(
                 div()
                     .px(px(14.0))
@@ -3149,6 +3158,7 @@ fn render_plugins_section(
                     .rounded(px(radius::ROW))
                     .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_4()
@@ -3161,29 +3171,62 @@ fn render_plugins_section(
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(font_size::BASE))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(ThemeTokens::color(tokens.text_primary))
-                                    .child(sanitize_single_line(&plugin.name)),
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(font_size::BASE))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(ThemeTokens::color(tokens.text_primary))
+                                            .child(sanitize_single_line(&entry.name)),
+                                    )
+                                    .child(crate::views::connections::health_badge(
+                                        entry.health,
+                                        tokens,
+                                    )),
                             )
-                            .child(mention_chips)
-                            .when_some(plugin.error.as_deref(), |col, err| {
-                                col.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(ThemeTokens::color(tokens.danger))
-                                        .child(sanitize_single_line(err)),
-                                )
-                            }),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(meta),
+                            ),
                     )
                     .child(
-                        toggle_switch(("plugin-toggle", idx), enabled, tokens).on_click(
-                            cx.listener(move |app, _ev, _w, cx| {
-                                let table = format!("plugins.{pid}");
-                                let next = if enabled { "false" } else { "true" };
-                                app.set_config_value(&table, "enabled", next, cx);
-                            }),
-                        ),
+                        div()
+                            .id(("settings-plugin-disconnect", idx))
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(px(radius::CONTROL))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_hairline))
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.status_danger_bg)))
+                            .text_size(px(font_size::TRIGGER))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.danger))
+                            .child("Disconnect")
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                let confirmation = if is_global_mcp {
+                                    crate::connections::HubConfirmation::RemoveGlobalServer {
+                                        key: key.clone(),
+                                    }
+                                } else {
+                                    crate::connections::HubConfirmation::DisconnectPlugin {
+                                        key: key.clone(),
+                                    }
+                                };
+                                app.open_connections_confirmation(
+                                    crate::connections::HubOrigin::Settings,
+                                    key.clone(),
+                                    confirmation,
+                                    cx,
+                                );
+                            })),
                     ),
             );
         }
@@ -3193,12 +3236,44 @@ fn render_plugins_section(
         .flex()
         .flex_col()
         .gap_3()
-        .child(section_heading(
-            "Plugins & Connections",
-            "Toggle installed plugin bundles; configure URLs and bearer refs in Raw config.toml.",
-            tokens,
-        ))
-        .child(group_label("Installed plugins", tokens))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_start()
+                .justify_between()
+                .gap_3()
+                .child(div().flex_1().min_w(px(200.0)).child(section_heading(
+                    "Plugins & Connections",
+                    "Linked plugins and global MCP servers. Browse to discover or connect more.",
+                    tokens,
+                )))
+                .child(
+                    div()
+                        .id("settings-plugins-browse-btn")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(radius::CONTROL))
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border_hairline))
+                        .bg(ThemeTokens::color(tokens.surface_subtle))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_size(px(font_size::TRIGGER))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child(lucide_icon(Icon::Puzzle, 13.0, tokens.text_secondary))
+                        .child("Browse plugins")
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.open_connections_hub(crate::connections::HubOrigin::Settings, cx);
+                        })),
+                ),
+        )
+        .child(group_label("Linked connections", tokens))
         .child(card)
 }
 
