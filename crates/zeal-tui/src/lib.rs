@@ -1531,6 +1531,7 @@ mod tests {
                 content: "what does foo do?".to_string(),
                 fresh: false,
                 thread_id: None,
+                quote: None,
             })
         );
         assert_eq!(
@@ -1540,6 +1541,7 @@ mod tests {
                 content: "start fresh".to_string(),
                 fresh: true,
                 thread_id: None,
+                quote: None,
             })
         );
         assert!(matches!(
@@ -1623,6 +1625,7 @@ mod tests {
                     content: "why?".to_string(),
                     fresh: false,
                     thread_id: None,
+                    quote: None,
                 },
             ),
             (

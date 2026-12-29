@@ -3155,8 +3155,9 @@ impl CoreEngine {
                 content,
                 fresh,
                 thread_id,
+                quote,
             } => {
-                self.ask_side_question(session_id, content, fresh, thread_id)
+                self.ask_side_question(session_id, content, fresh, thread_id, quote)
                     .await
             }
 

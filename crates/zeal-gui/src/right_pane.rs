@@ -82,6 +82,12 @@ pub fn new_side_thread_id() -> String {
     format!("side-{pid}-{seq}-{:016x}{:016x}", h1.finish(), h2.finish())
 }
 
+/// Maximum allowed character length for a quoted message excerpt in Side Chat.
+pub const MAX_SIDE_QUOTE_CHARS: usize = 8_000;
+
+/// Maximum combined character length for a Side Chat question plus its quote.
+pub const MAX_SIDE_COMBINED_CHARS: usize = 24_000;
+
 /// Pure state for the Side Chat tab (mirrors `zeal-tui`'s `SideChatView`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SideChatPanelState {
@@ -234,6 +240,7 @@ impl SideChatPanelState {
             content,
             fresh,
             thread_id: self.thread_id.clone(),
+            quote: self.quote.clone(),
         }
     }
 

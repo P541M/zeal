@@ -1803,6 +1803,7 @@ impl TuiApp {
                 content,
                 fresh,
                 thread_id,
+                ..
             } => {
                 if thread_id.is_none() {
                     self.side_chat
@@ -4557,6 +4558,7 @@ mod tests {
                 content: "quick side question".to_string(),
                 fresh: false,
                 thread_id: None,
+                quote: None,
             },
         });
         assert!(app.is_side_panel_open());
@@ -4608,6 +4610,7 @@ mod tests {
                 content: content.to_string(),
                 fresh: false,
                 thread_id: None,
+                quote: None,
             },
         };
         // The first one never got an answer, for example after a crash.
@@ -4657,6 +4660,7 @@ mod tests {
                 content: "SIDE_Q".to_string(),
                 fresh: false,
                 thread_id: None,
+                quote: None,
             },
         });
         app.apply_event(EventEnvelope {
@@ -4908,6 +4912,7 @@ mod tests {
                 content: "q".to_string(),
                 fresh: false,
                 thread_id: None,
+                quote: None,
             },
         });
         app.apply_event(EventEnvelope {

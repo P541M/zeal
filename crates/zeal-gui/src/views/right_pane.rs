@@ -10,9 +10,9 @@ use crate::icons::{Icon, lucide_icon, provider_logo};
 use crate::models::ReasoningLevel;
 use crate::right_pane::{
     ChangesViewState, DiffRow, FILES_DIVIDER_PX, FILES_MIN_TREE_PX, FILES_MIN_VIEWER_PX, FileRow,
-    FileTreeRow, MAX_LISTED_ENTRIES, RightPaneTab, RightPaneTabEntry, SPLIT_GUTTER_PX,
-    can_show_split, files_shows_tree_and_code, split_cell_widths, tab_strip_viewport_width,
-    tool_min_width,
+    FileTreeRow, MAX_LISTED_ENTRIES, MAX_SIDE_COMBINED_CHARS, MAX_SIDE_QUOTE_CHARS, RightPaneTab,
+    RightPaneTabEntry, SPLIT_GUTTER_PX, can_show_split, files_shows_tree_and_code,
+    split_cell_widths, tab_strip_viewport_width, tool_min_width,
 };
 use crate::syntax::{SyntaxLang, highlight_code_line};
 use crate::terminal_model::TerminalCell;
@@ -906,7 +906,12 @@ fn render_side_chat_tab(
         state.key_target() == KeyTarget::SideChat && state.right_pane.active_tab_id == Some(tab_id);
     let is_empty_chat = side.entries.is_empty();
     let has_side_input = !side.draft.trim().is_empty() || !side.attachments.is_empty();
-    let can_send = has_side_input && !other_busy && !streaming;
+    let quote_chars = side.quote.as_deref().map_or(0, |q| q.chars().count());
+    let quote_oversize = quote_chars > MAX_SIDE_QUOTE_CHARS
+        || quote_chars.saturating_add(side.draft.chars().count()) > MAX_SIDE_COMBINED_CHARS;
+    let can_send = has_side_input && !other_busy && !streaming && !quote_oversize;
+    let quote_preview = side.quote.clone();
+    let source_seq = side.source_seq;
     let input_display = if side.draft.is_empty() {
         "Ask a side question…".to_string()
     } else {
@@ -1003,6 +1008,107 @@ fn render_side_chat_tab(
                         );
                     }
                     box_el.child(chips)
+                })
+                .when_some(quote_preview, |box_el, quote| {
+                    let short = sanitize_single_line(&quote);
+                    box_el.child(
+                        div()
+                            .id(("side-quote-preview", tab_id))
+                            .w_full()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(radius::ROW))
+                            .border_l_2()
+                            .border_color(ThemeTokens::color(if quote_oversize {
+                                tokens.danger
+                            } else {
+                                tokens.accent
+                            }))
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_size(px(font_size::CAPTION))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_secondary,
+                                                    ))
+                                                    .child("Quoted context (data only)"),
+                                            )
+                                            .when_some(source_seq, |row, seq| {
+                                                row.child(
+                                                    div()
+                                                        .id(("side-back-to-source", tab_id))
+                                                        .cursor_pointer()
+                                                        .text_size(px(font_size::CAPTION))
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.accent_text,
+                                                        ))
+                                                        .child("Back to source")
+                                                        .on_click(cx.listener(
+                                                            move |app, _ev, _w, cx| {
+                                                                cx.stop_propagation();
+                                                                let _ = app
+                                                                    .state
+                                                                    .return_to_source_message(seq);
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("remove-side-quote", tab_id))
+                                            .cursor_pointer()
+                                            .p_0p5()
+                                            .rounded_full()
+                                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                            .tooltip(text_tooltip("Remove quoted excerpt", tokens))
+                                            .child(lucide_icon(Icon::X, 10.5, tokens.text_muted))
+                                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(side) =
+                                                    app.state.right_pane.side_mut(tab_id)
+                                                {
+                                                    side.quote = None;
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .max_w_full()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(short),
+                            )
+                            .when(quote_oversize, |card| {
+                                card.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(ThemeTokens::color(tokens.danger))
+                                        .child(format!(
+                                            "Quoted excerpt is too long ({quote_chars} chars). Remove or shorten it to {MAX_SIDE_QUOTE_CHARS} chars or fewer."
+                                        )),
+                                )
+                            }),
+                    )
                 })
                 .when(other_busy, |box_el| {
                     box_el.child(

@@ -819,6 +819,8 @@ pub struct GuiState {
     pub right_pane_open: bool,
     pub saved_panes_before_focus: Option<(bool, bool)>,
     pub input_focus: InputFocus,
+    /// Open keyboard-accessible message actions menu target `(seq, display_text)`.
+    pub message_menu: Option<(u64, String)>,
     next_file_request_id: u64,
     pending_file_requests: HashMap<u64, PendingFileRequest>,
     pub pending_confirmation: Option<PendingConfirmation>,
@@ -923,6 +925,7 @@ impl GuiState {
             right_pane_open: false,
             saved_panes_before_focus: None,
             input_focus: InputFocus::Composer,
+            message_menu: None,
             next_file_request_id: 1,
             pending_file_requests: HashMap::new(),
             pending_confirmation: None,
@@ -2256,6 +2259,48 @@ impl GuiState {
         }
     }
 
+    /// Closes the message actions menu if open.
+    pub fn close_message_menu(&mut self) -> bool {
+        self.message_menu.take().is_some()
+    }
+
+    /// Opens a fresh focused Side Chat tab quoting `excerpt` (or the message
+    /// text at `source_seq`). Never modifies main draft, scroll, or active turn,
+    /// and never auto-sends.
+    pub fn open_side_from_message(&mut self, source_seq: u64, excerpt: Option<String>) -> u64 {
+        let fallback_text = excerpt.or_else(|| {
+            let idx = self.block_seqs.iter().position(|&s| s == source_seq)?;
+            match self.blocks.get(idx)? {
+                ChatBlock::User(text) => Some(text.clone()),
+                ChatBlock::Assistant { markdown, .. } => Some(markdown.clone()),
+                _ => None,
+            }
+        });
+        let quote = fallback_text
+            .map(|q| q.trim().to_string())
+            .filter(|q| !q.is_empty());
+        self.message_menu = None;
+        self.right_pane_open = true;
+        self.saved_panes_before_focus = None;
+        let tab_id = self.right_pane.open_new_tab(RightPaneTab::SideChat);
+        if let Some(side) = self.right_pane.side_mut(tab_id) {
+            side.quote = quote;
+            side.source_seq = Some(source_seq);
+        }
+        self.input_focus = InputFocus::SideChatInput;
+        tab_id
+    }
+
+    /// Returns focus to the main transcript at `source_seq` if still present.
+    pub fn return_to_source_message(&mut self, source_seq: u64) -> Option<usize> {
+        if self.can_focus_conversation() {
+            self.focus_conversation();
+        } else {
+            self.focus_composer();
+        }
+        self.block_seqs.iter().position(|&s| s == source_seq)
+    }
+
     /// Removes the attached file at `index` if present.
     pub fn remove_attached_file(&mut self, index: usize) {
         if index < self.attached_files.len() {
@@ -3186,6 +3231,7 @@ impl GuiState {
                 content,
                 fresh,
                 thread_id,
+                ..
             } => {
                 self.right_pane
                     .route_side_question(envelope.seq, content, fresh, thread_id);

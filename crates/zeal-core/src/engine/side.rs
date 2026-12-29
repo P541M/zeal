@@ -34,6 +34,12 @@ pub(super) type SideChats = Arc<Mutex<HashMap<String, RunningSideChat>>>;
 /// Maximum allowed length for a client-supplied side chat thread id.
 const MAX_THREAD_ID_LEN: usize = 128;
 
+/// Maximum allowed character length for a quoted message excerpt.
+pub const MAX_SIDE_QUOTE_CHARS: usize = 8_000;
+
+/// Maximum combined character length for a side question plus its quote.
+pub const MAX_SIDE_COMBINED_CHARS: usize = 24_000;
+
 /// Longest wait for cancelled side questions to store their end.
 const END_WAIT: Duration = Duration::from_secs(2);
 
@@ -99,9 +105,27 @@ impl CoreEngine {
         content: String,
         fresh: bool,
         thread_id: Option<String>,
+        quote: Option<String>,
     ) -> Result<CommandOutcome, CoreError> {
         if content.trim().is_empty() {
             return Ok(rejected("a side question must not be empty"));
+        }
+        let quote = quote
+            .map(|q| q.trim().to_string())
+            .filter(|q| !q.is_empty());
+        if let Some(q) = quote.as_deref() {
+            let q_chars = q.chars().count();
+            if q_chars > MAX_SIDE_QUOTE_CHARS {
+                return Ok(rejected(format!(
+                    "quoted excerpt is too long ({q_chars} chars); shorten it to {MAX_SIDE_QUOTE_CHARS} chars or fewer"
+                )));
+            }
+            let combined = q_chars.saturating_add(content.chars().count());
+            if combined > MAX_SIDE_COMBINED_CHARS {
+                return Ok(rejected(format!(
+                    "question and quoted excerpt exceed {MAX_SIDE_COMBINED_CHARS} chars; shorten the quote and try again"
+                )));
+            }
         }
         let thread_id = thread_id
             .map(|id| id.trim().to_string())
@@ -113,6 +137,7 @@ impl CoreEngine {
             return Ok(rejected("side chat thread id is too long"));
         }
         let content = redact_secrets(&content);
+        let quote = quote.map(|q| redact_secrets(&q));
         let Some(backend) = self.backends.get(BackendKind::Native) else {
             return Ok(rejected("side chat needs the native agent"));
         };
@@ -134,6 +159,7 @@ impl CoreEngine {
             content: content.clone(),
             fresh,
             thread_id,
+            quote,
         };
         let sid = session_id.clone();
         let question_seq = shared

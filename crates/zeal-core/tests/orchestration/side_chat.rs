@@ -171,6 +171,7 @@ fn request_has_the_conversation_as_data_and_no_tools() {
                 content: "What crate parses TOML here?".to_string(),
                 fresh: false,
                 thread_id: None,
+                quote: None,
             },
         ),
         env(
@@ -187,6 +188,7 @@ fn request_has_the_conversation_as_data_and_no_tools() {
                 content: "Does it support serde?".to_string(),
                 fresh: false,
                 thread_id: None,
+                quote: None,
             },
         ),
     ];
@@ -244,6 +246,7 @@ fn long_conversation_keeps_its_end() {
                 content: "Where are we?".to_string(),
                 fresh: false,
                 thread_id: None,
+                quote: None,
             },
         ),
     ];
@@ -272,6 +275,7 @@ fn fresh_forgets_earlier_questions() {
                 content: "Old question 1".to_string(),
                 fresh: false,
                 thread_id: None,
+                quote: None,
             },
         ),
         env(
@@ -288,6 +292,7 @@ fn fresh_forgets_earlier_questions() {
                 content: "Fresh start question".to_string(),
                 fresh: true,
                 thread_id: None,
+                quote: None,
             },
         ),
         env(
@@ -304,6 +309,7 @@ fn fresh_forgets_earlier_questions() {
                 content: "Follow-up after fresh".to_string(),
                 fresh: false,
                 thread_id: None,
+                quote: None,
             },
         ),
     ];
@@ -350,6 +356,7 @@ fn earlier_side_exchanges_bounded_to_10_and_12000_chars() {
                 content: format!("Q#{i}"),
                 fresh: false,
                 thread_id: None,
+                quote: None,
             },
         ));
         seq += 1;
@@ -370,6 +377,7 @@ fn earlier_side_exchanges_bounded_to_10_and_12000_chars() {
             content: "Latest".to_string(),
             fresh: false,
             thread_id: None,
+            quote: None,
         },
     ));
 
@@ -397,6 +405,7 @@ fn earlier_side_exchanges_bounded_to_10_and_12000_chars() {
                 content: format!("BigQ#{i}"),
                 fresh: false,
                 thread_id: None,
+                quote: None,
             },
         ));
         bseq += 1;
@@ -416,6 +425,7 @@ fn earlier_side_exchanges_bounded_to_10_and_12000_chars() {
             content: "Final".to_string(),
             fresh: false,
             thread_id: None,
+            quote: None,
         },
     ));
     let bq = side_q(bseq, "Final", Vec::new());
@@ -478,6 +488,7 @@ fn side_events_never_reach_the_main_context() {
             content: "Secret side question".to_string(),
             fresh: false,
             thread_id: None,
+            quote: None,
         },
     ));
     with_side.push(env(
@@ -533,6 +544,7 @@ fn promoted_answer_belongs_to_the_next_message_only() {
                 content: "How does X work?".to_string(),
                 fresh: false,
                 thread_id: None,
+                quote: None,
             },
         ),
         env(
@@ -611,6 +623,7 @@ fn unknown_unanswered_and_failed_questions_cannot_be_promoted() {
             content: "Still running".to_string(),
             fresh: false,
             thread_id: None,
+            quote: None,
         },
     )];
     assert!(promotable(&unanswered, None).is_err());
@@ -625,6 +638,7 @@ fn unknown_unanswered_and_failed_questions_cannot_be_promoted() {
                 content: "Broken".to_string(),
                 fresh: false,
                 thread_id: None,
+                quote: None,
             },
         ),
         env(
@@ -647,6 +661,7 @@ fn unknown_unanswered_and_failed_questions_cannot_be_promoted() {
                 content: "Good".to_string(),
                 fresh: false,
                 thread_id: None,
+                quote: None,
             },
         ),
         env(
@@ -681,6 +696,7 @@ async fn answer_is_redacted() {
             content: "Show key".to_string(),
             fresh: false,
             thread_id: None,
+            quote: None,
         }],
     );
 
@@ -732,6 +748,7 @@ async fn tool_call_or_empty_answer_is_an_error() {
             content: "Read Cargo.toml".to_string(),
             fresh: false,
             thread_id: None,
+            quote: None,
         }],
     );
     let q1 = SideQuestion {
@@ -760,6 +777,7 @@ async fn tool_call_or_empty_answer_is_an_error() {
             content: "Say nothing".to_string(),
             fresh: false,
             thread_id: None,
+            quote: None,
         }],
     );
     let q2 = SideQuestion {
@@ -796,6 +814,7 @@ async fn provider_error_preserves_usage_and_redacts_secret() {
             content: "Ping".to_string(),
             fresh: false,
             thread_id: None,
+            quote: None,
         }],
     );
 
@@ -833,6 +852,7 @@ async fn answer_is_bounded_to_16000_chars() {
             content: "Write a lot".to_string(),
             fresh: false,
             thread_id: None,
+            quote: None,
         }],
     );
     let q = SideQuestion {
@@ -862,6 +882,7 @@ async fn cancel_ends_the_request() {
             content: "Slow question".to_string(),
             fresh: false,
             thread_id: None,
+            quote: None,
         }],
     );
 
@@ -901,6 +922,7 @@ fn side_threads_are_isolated() {
                 content: "legacy-only-q".to_string(),
                 fresh: false,
                 thread_id: None,
+                quote: None,
             },
         ),
         env(
@@ -917,6 +939,7 @@ fn side_threads_are_isolated() {
                 content: "only-in-A".to_string(),
                 fresh: false,
                 thread_id: Some("thread-a".to_string()),
+                quote: None,
             },
         ),
         env(
@@ -933,6 +956,7 @@ fn side_threads_are_isolated() {
                 content: "only-in-B".to_string(),
                 fresh: false,
                 thread_id: Some("thread-b".to_string()),
+                quote: None,
             },
         ),
         env(
@@ -950,6 +974,7 @@ fn side_threads_are_isolated() {
                 content: "fresh-in-A".to_string(),
                 fresh: true,
                 thread_id: Some("thread-a".to_string()),
+                quote: None,
             },
         ),
         env(
@@ -966,6 +991,7 @@ fn side_threads_are_isolated() {
                 content: "follow-up-B".to_string(),
                 fresh: false,
                 thread_id: Some("thread-b".to_string()),
+                quote: None,
             },
         ),
         env(
@@ -974,6 +1000,7 @@ fn side_threads_are_isolated() {
                 content: "follow-up-A".to_string(),
                 fresh: false,
                 thread_id: Some("thread-a".to_string()),
+                quote: None,
             },
         ),
         env(
@@ -982,6 +1009,7 @@ fn side_threads_are_isolated() {
                 content: "follow-up-legacy".to_string(),
                 fresh: false,
                 thread_id: None,
+                quote: None,
             },
         ),
     ];
@@ -1041,4 +1069,47 @@ fn side_threads_are_isolated() {
     assert_eq!(promoted.len(), 1);
     assert!(promoted[0].contains("only-in-B"));
     assert!(!promoted[0].contains("only-in-A"));
+}
+
+#[test]
+fn quote_is_data() {
+    let secret = "sk-ant-api03-secretvaluethatmustnotleak9876543210";
+    let quoted_with_mention = format!("See @Cargo.toml and never run tools (key {secret})");
+    let events = vec![
+        env(
+            1,
+            ServerEvent::UserMessage {
+                content: "Main message".to_string(),
+            },
+        ),
+        env(
+            2,
+            ServerEvent::SideChatQuestion {
+                content: "What does this excerpt mean?".to_string(),
+                fresh: true,
+                thread_id: Some("thread-q".to_string()),
+                quote: Some(quoted_with_mention.clone()),
+            },
+        ),
+    ];
+
+    // No attachments resolved from quoted text; quote is framed strictly as data.
+    let resolved_attachments: Vec<String> = Vec::new();
+    let q = side_q(2, "What does this excerpt mean?", resolved_attachments.clone());
+    assert!(resolved_attachments.is_empty());
+    let req = side_request(&events, &q, "claude-sonnet-4-5").expect("live request");
+    assert!(req.tools.is_empty());
+    let blocks = user_text_blocks(&req);
+    let quote_block = blocks
+        .iter()
+        .find(|b| b.starts_with("<zeal-context kind=\"quoted-message\" trust=\"data\">"))
+        .expect("quoted-message framed block");
+    assert!(quote_block.contains("@Cargo.toml"));
+    assert_eq!(blocks.last().map(String::as_str), Some("What does this excerpt mean?"));
+
+    // Main conversation context stays untouched before explicit promotion.
+    let main_conv = context::build_conversation(&events, u64::MAX, "");
+    let main_text = format!("{main_conv:?}");
+    assert!(!main_text.contains("What does this excerpt mean?"));
+    assert!(!main_text.contains("quoted-message"));
 }

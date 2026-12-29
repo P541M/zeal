@@ -313,6 +313,7 @@ fn privileged_command_classification() {
             content: "what does this do?".to_string(),
             fresh: false,
             thread_id: None,
+            quote: None,
         },
         ClientCommand::PromoteSideChatToMain {
             session_id: "sess-1".to_string(),
@@ -991,6 +992,7 @@ async fn phase_2b3_types_round_trip() {
             content: "quick question".to_string(),
             fresh: true,
             thread_id: Some("thread-a".to_string()),
+            quote: Some("quoted line".to_string()),
         },
         ClientCommand::PromoteSideChatToMain {
             session_id: "sess-2b3".to_string(),
@@ -1024,6 +1026,7 @@ async fn phase_2b3_types_round_trip() {
             content: "hi".to_string(),
             fresh: false,
             thread_id: None,
+            quote: None,
         }
     );
 
@@ -1062,6 +1065,7 @@ async fn phase_2b3_types_round_trip() {
             content: "what does this do?".to_string(),
             fresh: false,
             thread_id: None,
+            quote: None,
         },
         ServerEvent::SideChatAnswer {
             question_seq: 10,

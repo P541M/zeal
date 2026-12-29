@@ -393,6 +393,7 @@ impl Harness {
             content: content.to_string(),
             fresh: false,
             thread_id: None,
+            quote: None,
         }
     }
 
@@ -1135,6 +1136,7 @@ async fn second_side_question_is_refused() {
         content: "thread A".to_string(),
         fresh: false,
         thread_id: Some("thread-a".to_string()),
+        quote: None,
     })
     .await;
     h.request_arrives().await;

@@ -461,6 +461,7 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
             content: "What does apply_event do?".to_string(),
             fresh: false,
             thread_id: None,
+            quote: None,
         },
     ));
     assert!(state.right_pane.active_side().is_streaming());
@@ -786,6 +787,7 @@ fn other_session_events_and_session_switch_never_leak_stale_pane_data() {
             content: "s1 question".to_string(),
             fresh: false,
             thread_id: None,
+            quote: None,
         },
     ));
     state.apply_event(global_env(ServerEvent::WorkspaceFileList {
@@ -807,6 +809,7 @@ fn other_session_events_and_session_switch_never_leak_stale_pane_data() {
             content: "s2 question".to_string(),
             fresh: false,
             thread_id: None,
+            quote: None,
         },
     ));
     state.apply_event(global_env(ServerEvent::WorkspaceFileList {
@@ -2369,6 +2372,7 @@ fn drafts_follow_tab_ids() {
             content: "Question for A".to_string(),
             fresh: false,
             thread_id: Some(thread_a.clone()),
+            quote: None,
         },
     ));
     assert!(state.right_pane.is_any_side_chat_busy());
@@ -2405,6 +2409,7 @@ fn drafts_follow_tab_ids() {
             content: "In-flight in A".to_string(),
             fresh: false,
             thread_id: Some(thread_a),
+            quote: None,
         },
     ));
     assert_eq!(
@@ -2677,4 +2682,65 @@ fn files_follow_cell_width() {
     assert!(files.expanded_dirs.contains("crates"));
     assert_eq!(files.tree_scroll_offset, 180);
     assert_eq!(files.selected_lines, Some((2, 3)));
+}
+
+#[test]
+fn open_side_chat_preserves_main() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+    state.composer_text = "Unsent main draft".to_string();
+    state.streaming = true;
+    state.apply_event(env(
+        "s1",
+        5,
+        ServerEvent::UserMessage {
+            content: "Original main message with @Cargo.toml".to_string(),
+        },
+    ));
+    let main_before = (
+        state.composer_text.clone(),
+        state.attached_files.clone(),
+        state.streaming,
+        state.blocks.len(),
+    );
+
+    let tab_id = state.open_side_from_message(5, None);
+    let main_after = (
+        state.composer_text.clone(),
+        state.attached_files.clone(),
+        state.streaming,
+        state.blocks.len(),
+    );
+    assert_eq!(main_after, main_before);
+    assert_eq!(state.right_pane.active_tab_id, Some(tab_id));
+    assert_eq!(state.key_target(), KeyTarget::SideChat);
+
+    let side = state.right_pane.side(tab_id).expect("new Side Chat tab");
+    assert_eq!(
+        side.quote.as_deref(),
+        Some("Original main message with @Cargo.toml")
+    );
+    assert_eq!(side.source_seq, Some(5));
+    // Nothing was sent automatically.
+    assert!(side.entries.is_empty());
+    assert!(!side.pending_send);
+
+    // Excerpt can be removed cleanly without affecting main chat.
+    state.right_pane.side_mut(tab_id).unwrap().quote = None;
+    assert_eq!(state.right_pane.side(tab_id).unwrap().quote, None);
+    assert_eq!(state.composer_text, "Unsent main draft");
+
+    // Back to source returns focus to the main pane (Composer in Standard,
+    // Conversation in Vim) and finds the exact block index.
+    assert_eq!(state.return_to_source_message(5), Some(0));
+    assert_eq!(state.key_target(), KeyTarget::Composer);
+    state.shortcuts = zeal_gui::shortcuts::Shortcuts::from_config(
+        zeal_gui::shortcuts::Preset::Vim,
+        &std::collections::BTreeMap::new(),
+    );
+    assert_eq!(state.return_to_source_message(5), Some(0));
+    assert_eq!(state.key_target(), KeyTarget::Conversation);
+    // Missing source falls back to transcript focus gracefully.
+    assert_eq!(state.return_to_source_message(999), None);
+    assert_eq!(state.key_target(), KeyTarget::Conversation);
 }

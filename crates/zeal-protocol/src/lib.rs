@@ -1440,6 +1440,8 @@ pub enum ClientCommand {
         fresh: bool,
         #[serde(default)]
         thread_id: Option<String>,
+        #[serde(default)]
+        quote: Option<String>,
     },
     /// Promotes a side chat exchange into the next main turn as data.
     PromoteSideChatToMain {
@@ -1953,6 +1955,8 @@ pub enum ServerEvent {
         fresh: bool,
         #[serde(default)]
         thread_id: Option<String>,
+        #[serde(default)]
+        quote: Option<String>,
     },
     SideChatAnswer {
         question_seq: u64,

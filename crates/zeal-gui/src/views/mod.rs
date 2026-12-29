@@ -2175,11 +2175,11 @@ impl ZealGuiApp {
             cx.notify();
             return;
         }
-        let Some((raw, attachments)) = self
+        let Some((raw, attachments, quote)) = self
             .state
             .right_pane
             .side(tab_id)
-            .map(|s| (s.draft.trim().to_string(), s.attachments.clone()))
+            .map(|s| (s.draft.trim().to_string(), s.attachments.clone(), s.quote.clone()))
         else {
             return;
         };
@@ -2188,6 +2188,20 @@ impl ZealGuiApp {
         }
         let content =
             format_prompt_with_attachments(&raw, &attachments, &self.state.workspace_root);
+        if let Some(q) = quote.as_deref() {
+            let q_chars = q.chars().count();
+            if q_chars > crate::right_pane::MAX_SIDE_QUOTE_CHARS
+                || q_chars.saturating_add(content.chars().count())
+                    > crate::right_pane::MAX_SIDE_COMBINED_CHARS
+            {
+                self.state.status_message = Some(format!(
+                    "Rejected: quoted excerpt is too long ({q_chars} chars); shorten it to {} chars or fewer.",
+                    crate::right_pane::MAX_SIDE_QUOTE_CHARS
+                ));
+                cx.notify();
+                return;
+            }
+        }
         let Some(sid) = self.state.active_session_id.clone() else {
             return;
         };
@@ -2534,6 +2548,10 @@ impl ZealGuiApp {
             return;
         }
         if target == KeyTarget::Terminal {
+            return;
+        }
+        if key == "escape" && self.state.close_message_menu() {
+            cx.notify();
             return;
         }
         if self.state.right_pane.split_menu_open && key == "escape" {
@@ -3134,6 +3152,9 @@ impl Render for ZealGuiApp {
                         app.reasoning_dragging = false;
                         app.reasoning_drag_fraction = None;
                         app.reasoning_drag_preview_level = None;
+                        changed = true;
+                    }
+                    if app.state.close_message_menu() {
                         changed = true;
                     }
                     if app.state.right_pane.close_split_menu() {

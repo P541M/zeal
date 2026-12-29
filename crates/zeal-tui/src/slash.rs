@@ -198,6 +198,7 @@ pub(crate) fn parse(input: &str, session_id: &str, backend: BackendKind) -> Slas
                             content: tail.to_string(),
                             fresh: true,
                             thread_id: None,
+                            quote: None,
                         })
                     }
                 }
@@ -232,6 +233,7 @@ pub(crate) fn parse(input: &str, session_id: &str, backend: BackendKind) -> Slas
                     content: rest.to_string(),
                     fresh: false,
                     thread_id: None,
+                    quote: None,
                 }),
             }
         }
