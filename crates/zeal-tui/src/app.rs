@@ -1865,36 +1865,34 @@ impl TuiApp {
         let area = centered_rect(70, 60, frame.area());
         frame.render_widget(Clear, area);
 
-        let mut lines = Vec::new();
-        for (idx, sess) in self.sessions.iter().enumerate() {
-            let marker = if idx == selected { "▶ " } else { "  " };
-            let style = if idx == selected {
-                self.theme.selected()
-            } else {
-                self.theme.text()
-            };
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "{marker}{} ({}, {:?})",
-                    sess.title,
-                    sess.active_backend.as_str(),
-                    sess.autonomy_mode
-                ),
-                style,
-            )));
-        }
-
+        let width = area.width.saturating_sub(2);
+        let height = usize::from(area.height.saturating_sub(2)).max(1);
         let new_idx = self.sessions.len();
-        let new_marker = if selected == new_idx { "▶ " } else { "  " };
-        let new_style = if selected == new_idx {
-            self.theme.selected()
-        } else {
-            self.theme.success()
-        };
-        lines.push(Line::from(Span::styled(
-            format!("{new_marker}+ New session"),
-            new_style,
-        )));
+        let total = new_idx + 1;
+        let selected = selected.min(new_idx);
+
+        let lines: Vec<Line<'_>> = visible_window(total, selected, height)
+            .map(|idx| {
+                if let Some(sess) = self.sessions.get(idx) {
+                    let marker = if idx == selected { "▶ " } else { "  " };
+                    let style = if idx == selected {
+                        self.theme.selected()
+                    } else {
+                        self.theme.text()
+                    };
+                    Line::from(Span::styled(format_session_row(marker, sess, width), style))
+                } else {
+                    let new_marker = if selected == new_idx { "▶ " } else { "  " };
+                    let new_style = if selected == new_idx {
+                        self.theme.selected()
+                    } else {
+                        self.theme.success()
+                    };
+                    let text = format!("{new_marker}+ New session");
+                    Line::from(Span::styled(truncate_single_line(&text, width), new_style))
+                }
+            })
+            .collect();
 
         let modal = Paragraph::new(lines).block(
             Block::default()
@@ -1914,25 +1912,25 @@ impl TuiApp {
         let lines: Vec<Line<'_>> = match self.checkpoints.as_deref() {
             None => vec![Line::from("loading checkpoints…")],
             Some([]) => vec![Line::from("this session has no checkpoints yet")],
-            Some(list) => list
-                .iter()
-                .enumerate()
-                .skip(selected.saturating_sub(height - 1))
-                .take(height)
-                .map(|(idx, checkpoint)| {
-                    let (marker, style) = if idx == selected {
-                        if confirm {
-                            ("▶ [CONFIRM] ", self.theme.selected_warning())
+            Some(list) => {
+                let selected = selected.min(list.len().saturating_sub(1));
+                visible_window(list.len(), selected, height)
+                    .map(|idx| {
+                        let checkpoint = &list[idx];
+                        let (marker, style) = if idx == selected {
+                            if confirm {
+                                ("▶ [CONFIRM] ", self.theme.selected_warning())
+                            } else {
+                                ("▶ ", self.theme.selected())
+                            }
                         } else {
-                            ("▶ ", self.theme.selected())
-                        }
-                    } else {
-                        ("  ", self.theme.text())
-                    };
-                    let text = format!("{marker}{}", checkpoint_label(checkpoint));
-                    Line::from(Span::styled(truncate_single_line(&text, width), style))
-                })
-                .collect(),
+                            ("  ", self.theme.text())
+                        };
+                        let text = format!("{marker}{}", checkpoint_label(checkpoint));
+                        Line::from(Span::styled(truncate_single_line(&text, width), style))
+                    })
+                    .collect()
+            }
         };
         let (title, border_style) = if confirm {
             (
@@ -1989,19 +1987,22 @@ impl TuiApp {
         let area = centered_rect(65, 50, frame.area());
         frame.render_widget(Clear, area);
 
-        let mut lines = Vec::new();
-        for (idx, opt) in MODEL_MODE_OPTIONS.iter().enumerate() {
-            let marker = if idx == selected { "▶ " } else { "  " };
-            let style = if idx == selected {
-                self.theme.selected()
-            } else {
-                self.theme.text()
-            };
-            lines.push(Line::from(Span::styled(
-                format!("{marker}{}", opt.label()),
-                style,
-            )));
-        }
+        let width = area.width.saturating_sub(2);
+        let height = usize::from(area.height.saturating_sub(2)).max(1);
+        let selected = selected.min(MODEL_MODE_OPTIONS.len().saturating_sub(1));
+        let lines: Vec<Line<'_>> = visible_window(MODEL_MODE_OPTIONS.len(), selected, height)
+            .map(|idx| {
+                let opt = &MODEL_MODE_OPTIONS[idx];
+                let marker = if idx == selected { "▶ " } else { "  " };
+                let style = if idx == selected {
+                    self.theme.selected()
+                } else {
+                    self.theme.text()
+                };
+                let text = format!("{marker}{}", opt.label());
+                Line::from(Span::styled(truncate_single_line(&text, width), style))
+            })
+            .collect();
 
         let modal = Paragraph::new(lines).block(
             Block::default()
@@ -2016,19 +2017,22 @@ impl TuiApp {
         let area = centered_rect(60, 45, frame.area());
         frame.render_widget(Clear, area);
 
-        let mut lines = Vec::new();
-        for (idx, opt) in HANDOFF_OPTIONS.iter().enumerate() {
-            let marker = if idx == selected { "▶ " } else { "  " };
-            let style = if idx == selected {
-                self.theme.selected()
-            } else {
-                self.theme.text()
-            };
-            lines.push(Line::from(Span::styled(
-                format!("{marker}{}", opt.label),
-                style,
-            )));
-        }
+        let width = area.width.saturating_sub(2);
+        let height = usize::from(area.height.saturating_sub(2)).max(1);
+        let selected = selected.min(HANDOFF_OPTIONS.len().saturating_sub(1));
+        let lines: Vec<Line<'_>> = visible_window(HANDOFF_OPTIONS.len(), selected, height)
+            .map(|idx| {
+                let opt = &HANDOFF_OPTIONS[idx];
+                let marker = if idx == selected { "▶ " } else { "  " };
+                let style = if idx == selected {
+                    self.theme.selected()
+                } else {
+                    self.theme.text()
+                };
+                let text = format!("{marker}{}", opt.label);
+                Line::from(Span::styled(truncate_single_line(&text, width), style))
+            })
+            .collect();
 
         let modal = Paragraph::new(lines).block(
             Block::default()
@@ -2174,18 +2178,60 @@ pub(crate) fn wrapped_line_count(lines: &[Line<'_>], max_width: u16) -> u16 {
     u16::try_from(total).unwrap_or(u16::MAX)
 }
 
+fn visible_window(total: usize, selected: usize, height: usize) -> std::ops::Range<usize> {
+    let height = height.max(1);
+    let clamped = selected.min(total.saturating_sub(1));
+    let start = clamped.saturating_sub(height - 1);
+    let end = start.saturating_add(height).min(total);
+    start..end
+}
+
+fn format_session_row(marker: &str, sess: &SessionSummary, max_width: u16) -> String {
+    let title = escape_untrusted(&sess.title);
+    let suffix = format!(
+        " ({}, {:?})",
+        sess.active_backend.as_str(),
+        sess.autonomy_mode
+    );
+    let full = format!("{marker}{title}{suffix}");
+    let limit = usize::from(max_width.max(1));
+    if Span::raw(full.as_str()).width() <= limit {
+        return full;
+    }
+    let fixed_width = Span::raw(marker)
+        .width()
+        .saturating_add(Span::raw(suffix.as_str()).width());
+    let title_budget = limit.saturating_sub(fixed_width);
+    if title_budget >= 8 {
+        let trimmed_title =
+            truncate_single_line(&title, u16::try_from(title_budget).unwrap_or(u16::MAX));
+        return format!("{marker}{trimmed_title}{suffix}");
+    }
+    truncate_single_line(&full, max_width)
+}
+
 fn truncate_single_line(s: &str, max_width: u16) -> String {
     let limit = usize::from(max_width.max(1));
     let first = s.lines().next().unwrap_or("");
-    let mut iter = first.chars();
-    let head: String = iter.by_ref().take(limit).collect();
-    if iter.next().is_some() && limit > 3 {
-        let mut trimmed: String = head.chars().take(limit - 3).collect();
-        trimmed.push_str("...");
-        trimmed
-    } else {
-        head
+    if Span::raw(first).width() <= limit {
+        return first.to_string();
     }
+    let ellipsis = if limit > 3 { "..." } else { "" };
+    let target = limit.saturating_sub(ellipsis.len());
+    let mut out = String::new();
+    let mut used = 0usize;
+    let mut buf = [0u8; 4];
+    for ch in first.chars() {
+        let ch_str: &str = ch.encode_utf8(&mut buf);
+        let w = Span::raw(ch_str).width();
+        if used.saturating_add(w) > target {
+            break;
+        }
+        out.push(ch);
+        used = used.saturating_add(w);
+    }
+    out.push_str(ellipsis);
+    out
 }
 
 fn format_approx_tokens(tokens: u64) -> String {
@@ -4383,5 +4429,206 @@ mod tests {
         app.open_settings_modal(SettingsTab::Config);
         let settings_buf = render_buffer(&app, 100, 30);
         assert_buffer_readable_palette(&settings_buf, "settings modal");
+    }
+
+    fn make_session(id: &str, title: &str) -> zeal_protocol::SessionSummary {
+        zeal_protocol::SessionSummary {
+            session_id: id.to_string(),
+            title: title.to_string(),
+            workspace_root: ".".to_string(),
+            autonomy_mode: zeal_protocol::AutonomyMode::Supervised,
+            active_backend: zeal_protocol::BackendKind::Claude,
+            model: None,
+            acp_agent: None,
+            reasoning_effort: None,
+            pinned: false,
+            archived: false,
+            last_message_at: 1,
+            created_at: 1,
+        }
+    }
+
+    #[test]
+    fn sessions_modal_scrolls_100_sessions_at_80x24_and_keeps_new_session_visible() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s-000".to_string()));
+        let sessions: Vec<_> = (0..105)
+            .map(|i| make_session(&format!("s-{i:03}"), &format!("session-{i:03}")))
+            .collect();
+        app.apply_event(direct(ServerEvent::SessionList { sessions }));
+        app.open_sessions_modal();
+
+        let top = render_to_string(&app, 80, 24);
+        assert!(top.contains("▶ session-000"), "{top}");
+        assert!(!top.contains("session-099"), "{top}");
+
+        for _ in 0..50 {
+            app.modal_move_down();
+        }
+        assert_eq!(app.active_modal(), &ActiveModal::Sessions { selected: 50 });
+        let mid = render_to_string(&app, 80, 24);
+        assert!(mid.contains("▶ session-050"), "{mid}");
+        assert!(!mid.contains("session-000"), "{mid}");
+
+        // Selection is preserved and stays visible across resizes.
+        let small = render_to_string(&app, 60, 10);
+        assert_eq!(app.active_modal(), &ActiveModal::Sessions { selected: 50 });
+        assert!(small.contains("▶ session-050"), "{small}");
+
+        let large = render_to_string(&app, 120, 35);
+        assert_eq!(app.active_modal(), &ActiveModal::Sessions { selected: 50 });
+        assert!(large.contains("▶ session-050"), "{large}");
+
+        // Navigate all the way to trailing "+ New session" entry (index 105).
+        for _ in 0..55 {
+            app.modal_move_down();
+        }
+        assert_eq!(app.active_modal(), &ActiveModal::Sessions { selected: 105 });
+        let bottom = render_to_string(&app, 80, 24);
+        assert!(bottom.contains("▶ + New session"), "{bottom}");
+        assert!(bottom.contains("session-104"), "{bottom}");
+
+        // Navigate back to the top.
+        for _ in 0..105 {
+            app.modal_move_up();
+        }
+        assert_eq!(app.active_modal(), &ActiveModal::Sessions { selected: 0 });
+        let back_top = render_to_string(&app, 80, 24);
+        assert!(back_top.contains("▶ session-000"), "{back_top}");
+    }
+
+    #[test]
+    fn overflowing_selectors_scroll_and_preserve_selection_on_resize() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+
+        // ModelMode selector overflowing a short terminal.
+        app.open_model_mode_modal();
+        let last_mode = MODEL_MODE_OPTIONS.len() - 1;
+        for _ in 0..last_mode {
+            app.modal_move_down();
+        }
+        assert_eq!(
+            app.active_modal(),
+            &ActiveModal::ModelMode {
+                selected: last_mode
+            }
+        );
+        let short_mode = render_to_string(&app, 80, 10);
+        assert!(short_mode.contains("▶ Backend: Echo"), "{short_mode}");
+        let tiny_mode = render_to_string(&app, 50, 8);
+        assert_eq!(
+            app.active_modal(),
+            &ActiveModal::ModelMode {
+                selected: last_mode
+            }
+        );
+        assert!(tiny_mode.contains("▶ Backend: Echo"), "{tiny_mode}");
+        let wide_mode = render_to_string(&app, 80, 24);
+        assert!(wide_mode.contains("▶ Backend: Echo"), "{wide_mode}");
+
+        // Handoff selector overflowing a short terminal.
+        app.open_handoff_modal();
+        let last_handoff = HANDOFF_OPTIONS.len() - 1;
+        for _ in 0..last_handoff {
+            app.modal_move_down();
+        }
+        assert_eq!(
+            app.active_modal(),
+            &ActiveModal::Handoff {
+                selected: last_handoff
+            }
+        );
+        let short_handoff = render_to_string(&app, 80, 10);
+        assert!(
+            short_handoff.contains("▶ Handoff to Echo"),
+            "{short_handoff}"
+        );
+        let tiny_handoff = render_to_string(&app, 50, 8);
+        assert_eq!(
+            app.active_modal(),
+            &ActiveModal::Handoff {
+                selected: last_handoff
+            }
+        );
+        assert!(tiny_handoff.contains("▶ Handoff to Echo"), "{tiny_handoff}");
+
+        // Rewind selector overflowing and resizing.
+        app.open_rewind_modal();
+        let checkpoints: Vec<_> = (0..25)
+            .map(|i| {
+                checkpoint(
+                    &format!("cp-{i:02}"),
+                    CheckpointKind::Turn,
+                    &format!("turn-{i:02}"),
+                )
+            })
+            .collect();
+        app.apply_event(direct(ServerEvent::CheckpointList {
+            session_id: "s1".to_string(),
+            checkpoints,
+        }));
+        for _ in 0..20 {
+            app.modal_move_down();
+        }
+        assert_eq!(
+            app.active_modal(),
+            &ActiveModal::Rewind {
+                selected: 20,
+                confirm: false
+            }
+        );
+        let rewind_small = render_to_string(&app, 60, 8);
+        assert!(rewind_small.contains("turn-20"), "{rewind_small}");
+        let rewind_large = render_to_string(&app, 100, 24);
+        assert_eq!(
+            app.active_modal(),
+            &ActiveModal::Rewind {
+                selected: 20,
+                confirm: false
+            }
+        );
+        assert!(rewind_large.contains("turn-20"), "{rewind_large}");
+    }
+
+    #[test]
+    fn sessions_modal_truncates_long_and_multibyte_names_readably() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        let long_ascii = "Investigate-very-long-session-name-".repeat(4);
+        let long_utf8 = "日本語セッション名🚀café-résumé-".repeat(4);
+        app.apply_event(direct(ServerEvent::SessionList {
+            sessions: vec![
+                make_session("s1", &long_ascii),
+                make_session("s2", &long_utf8),
+            ],
+        }));
+        app.open_sessions_modal();
+
+        let view = render_to_string(&app, 80, 24);
+        assert!(view.contains("▶ Investigate-"), "{view}");
+        assert!(
+            view.contains("..."),
+            "expected ellipsis truncation:\n{view}"
+        );
+        assert!(view.contains("(claude, Supervised)"), "{view}");
+
+        app.modal_move_down();
+        let utf8_view = render_to_string(&app, 80, 24);
+        assert!(utf8_view.contains("▶ 日"), "{utf8_view}");
+        assert!(
+            utf8_view.contains("... (claude, Supervised)"),
+            "{utf8_view}"
+        );
+
+        // Narrow viewport does not panic on multibyte characters and still shows marker.
+        let narrow = render_to_string(&app, 36, 12);
+        assert!(narrow.contains("▶ 日"), "{narrow}");
+        assert!(narrow.contains("..."), "{narrow}");
+
+        // Display-width truncation stays within column budget for wide UTF-8 chars.
+        let truncated = truncate_single_line("▶ 日本語テストセッション🚀", 12);
+        assert!(
+            Span::raw(truncated.as_str()).width() <= 12,
+            "width exceeded budget: {truncated:?}"
+        );
+        assert!(truncated.ends_with("..."), "{truncated:?}");
     }
 }
