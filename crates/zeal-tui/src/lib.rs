@@ -5,7 +5,9 @@ mod approval_view;
 mod composer;
 pub mod diff_view;
 mod keys;
+mod login_view;
 pub mod markdown;
+mod open_url;
 pub mod queue_view;
 pub mod settings_view;
 pub mod side_view;
@@ -797,6 +799,32 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                     };
                     return command.map_or(UiAction::None, UiAction::SendCommand);
                 }
+                ActiveModal::ProviderLogin => {
+                    if app.is_confirming_provider_logout() {
+                        let command = match key.code {
+                            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                                app.confirm_provider_logout()
+                            }
+                            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                                app.cancel_provider_logout_confirm();
+                                None
+                            }
+                            _ => None,
+                        };
+                        return command.map_or(UiAction::None, UiAction::SendCommand);
+                    }
+                    let command = match key.code {
+                        KeyCode::Esc => {
+                            app.close_modal();
+                            None
+                        }
+                        KeyCode::Char('o') => app.request_provider_login_open(),
+                        KeyCode::Char('c') => app.cancel_provider_login(),
+                        KeyCode::Char('r') => app.retry_provider_login(),
+                        _ => None,
+                    };
+                    return command.map_or(UiAction::None, UiAction::SendCommand);
+                }
                 ActiveModal::None | ActiveModal::Settings => {}
             }
 
@@ -979,6 +1007,25 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                                 ) {
                                     return UiAction::SendCommand(cmd);
                                 }
+                                return UiAction::None;
+                            }
+                            slash::SlashInput::ProviderLogin { backend, method } => {
+                                app.take_input();
+                                return UiAction::SendCommand(
+                                    app.start_provider_login(backend, method),
+                                );
+                            }
+                            slash::SlashInput::ProviderLoginCancel => {
+                                app.take_input();
+                                if let Some(cmd) = app.cancel_provider_login() {
+                                    return UiAction::SendCommand(cmd);
+                                }
+                                app.show_notice("No provider sign-in is active.");
+                                return UiAction::None;
+                            }
+                            slash::SlashInput::ProviderLogout { backend } => {
+                                app.take_input();
+                                app.open_provider_logout_confirm(backend);
                                 return UiAction::None;
                             }
                             slash::SlashInput::Usage(usage) => {
@@ -1221,6 +1268,11 @@ where
             if !app.is_disconnected() {
                 send_or_disconnect(conn, &mut app, command).await?;
             }
+        }
+        if let Some(url) = app.take_pending_open_url()
+            && open_url::open_url(url.expose()).is_err()
+        {
+            app.note_provider_login_open_failed();
         }
         draw(&mut terminal, &app)?;
 
@@ -4063,6 +4115,116 @@ mod tests {
 
         // Esc closes the inspector.
         handle_terminal_event(&mut app, press(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.active_modal(), &ActiveModal::None);
+    }
+
+    #[test]
+    fn provider_login_slash_commands_modal_render_and_no_transcript_leak() {
+        use crate::slash::{SlashInput, parse};
+        use zeal_protocol::{
+            ProviderLoginAction, ProviderLoginMethod, ProviderLoginPhase, ProviderLoginStatus,
+            SecretText,
+        };
+
+        // Slash parser intercepts /login and /logout instead of forwarding as messages.
+        assert_eq!(
+            parse("/login claude", "s1", BackendKind::Claude),
+            SlashInput::ProviderLogin {
+                backend: BackendKind::Claude,
+                method: ProviderLoginMethod::Browser,
+            }
+        );
+        assert_eq!(
+            parse("/login codex device", "s1", BackendKind::Codex),
+            SlashInput::ProviderLogin {
+                backend: BackendKind::Codex,
+                method: ProviderLoginMethod::DeviceCode,
+            }
+        );
+        assert_eq!(
+            parse("/login cancel", "s1", BackendKind::Codex),
+            SlashInput::ProviderLoginCancel
+        );
+        assert_eq!(
+            parse("/logout codex", "s1", BackendKind::Codex),
+            SlashInput::ProviderLogout {
+                backend: BackendKind::Codex,
+            }
+        );
+
+        let mut app = TuiApp::with_theme(
+            ConnectionMode::Daemon,
+            Some("s1".to_string()),
+            Theme::monochrome(),
+        );
+        let cmd = app.start_provider_login(BackendKind::Codex, ProviderLoginMethod::DeviceCode);
+        assert!(matches!(
+            cmd,
+            ClientCommand::StartProviderLogin {
+                backend: BackendKind::Codex,
+                method: ProviderLoginMethod::DeviceCode,
+                ..
+            }
+        ));
+        assert_eq!(app.active_modal(), &ActiveModal::ProviderLogin);
+
+        app.apply_event(EventEnvelope {
+            session_id: String::new(),
+            seq: 0,
+            event: ServerEvent::ProviderLoginUpdated {
+                status: ProviderLoginStatus {
+                    login_id: "lid-1".to_string(),
+                    backend: BackendKind::Codex,
+                    action: ProviderLoginAction::SignIn,
+                    method: ProviderLoginMethod::DeviceCode,
+                    phase: ProviderLoginPhase::WaitingForDeviceCode,
+                    terminal_command: "codex login --device-auth".to_string(),
+                },
+            },
+        });
+        assert!(
+            app.take_commands()
+                .contains(&ClientCommand::GetProviderLoginPrompt {
+                    login_id: "lid-1".to_string(),
+                })
+        );
+        app.apply_event(EventEnvelope {
+            session_id: String::new(),
+            seq: 0,
+            event: ServerEvent::ProviderLoginPrompt {
+                login_id: "lid-1".to_string(),
+                url: SecretText::from("https://auth.example.test/device?secret=never-show"),
+                user_code: Some(SecretText::from("FAKE-9182")),
+            },
+        });
+
+        // Device code login does not auto-open browser.
+        assert!(app.take_pending_open_url().is_none());
+
+        // Renders cleanly at 80x24 and small size without color, showing host + code only.
+        let normal = draw_app(&app, 80, 24);
+        assert!(normal.contains("auth.example.test"), "{normal}");
+        assert!(normal.contains("FAKE-9182"), "{normal}");
+        assert!(!normal.contains("never-show"), "{normal}");
+
+        let small = draw_app(&app, 48, 14);
+        assert!(small.contains("FAKE-9182"), "{small}");
+
+        // Closing the modal with Esc leaves the transcript free of the device code and URL.
+        handle_terminal_event(&mut app, press(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.active_modal(), &ActiveModal::None);
+        let after_close = draw_app(&app, 80, 24);
+        assert!(!after_close.contains("FAKE-9182"), "{after_close}");
+        assert!(!after_close.contains("never-show"), "{after_close}");
+        assert!(!after_close.contains("auth.example.test"), "{after_close}");
+
+        // /logout opens confirmation defaulting to cancel on Esc / 'n'.
+        app.open_provider_logout_confirm(BackendKind::Claude);
+        let confirm = draw_app(&app, 80, 24);
+        assert!(confirm.contains("Sign out of Claude Code"), "{confirm}");
+        assert!(confirm.contains("Your Zeal chats stay"), "{confirm}");
+        let action = handle_terminal_event(&mut app, press(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert_eq!(action, UiAction::None);
         assert_eq!(app.active_modal(), &ActiveModal::None);
     }
 }
