@@ -25,6 +25,12 @@ use zeal_protocol::{
     WorkspaceRef, WorkspaceTrustState,
 };
 
+/// Minimum supported terminal width (columns) for the full TUI layout.
+pub const MIN_TERMINAL_WIDTH: u16 = 40;
+
+/// Minimum supported terminal height (rows) for the full TUI layout.
+pub const MIN_TERMINAL_HEIGHT: u16 = 10;
+
 /// Transport mode displayed in the TUI status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionMode {
@@ -69,6 +75,10 @@ pub enum ActiveModal {
     Queue,
     /// Profile, skills, configuration, and storage.
     Settings,
+    /// Keyboard shortcuts and slash-command reference.
+    Help {
+        scroll: usize,
+    },
 }
 
 /// Target option shown in the `Ctrl+H` backend handoff modal.
@@ -255,6 +265,8 @@ pub struct TuiApp {
     trust_fully_shown: Cell<bool>,
     /// Largest useful scroll offset of the review. Set while rendering.
     trust_max_scroll: Cell<usize>,
+    /// Largest useful scroll offset of the help overlay. Set while rendering.
+    help_max_scroll: Cell<usize>,
     /// All text of the active `save_memory` approval card fit on screen. Set while rendering.
     approval_fully_shown: Cell<bool>,
     side_chat: SideChatView,
@@ -312,6 +324,7 @@ impl TuiApp {
             trust_requested: false,
             trust_fully_shown: Cell::new(false),
             trust_max_scroll: Cell::new(0),
+            help_max_scroll: Cell::new(0),
             approval_fully_shown: Cell::new(false),
             side_chat: SideChatView::default(),
             pending_extension_section: None,
@@ -588,6 +601,11 @@ impl TuiApp {
         self.active_modal = ActiveModal::Handoff { selected: 0 };
     }
 
+    /// Opens the `F1` / `/help` keyboard and command help overlay modal.
+    pub fn open_help_modal(&mut self) {
+        self.active_modal = ActiveModal::Help { scroll: 0 };
+    }
+
     /// Opens the `Ctrl+R` Rewind overlay modal and asks for the checkpoint list.
     pub fn open_rewind_modal(&mut self) {
         let Some(session_id) = self.session_id.clone() else {
@@ -776,7 +794,9 @@ impl TuiApp {
             | ActiveModal::Handoff { selected } => {
                 *selected = selected.saturating_sub(1);
             }
-            ActiveModal::Trust { scroll } => *scroll = scroll.saturating_sub(1),
+            ActiveModal::Trust { scroll } | ActiveModal::Help { scroll } => {
+                *scroll = scroll.saturating_sub(1);
+            }
             ActiveModal::Rewind { selected, confirm } => {
                 *selected = selected.saturating_sub(1);
                 *confirm = false;
@@ -806,6 +826,9 @@ impl TuiApp {
             }
             ActiveModal::Trust { scroll } => {
                 *scroll = (*scroll + 1).min(self.trust_max_scroll.get());
+            }
+            ActiveModal::Help { scroll } => {
+                *scroll = (*scroll + 1).min(self.help_max_scroll.get());
             }
             ActiveModal::Rewind { selected, confirm } => {
                 let count = self.checkpoints.as_ref().map_or(0, Vec::len);
@@ -1451,6 +1474,13 @@ impl TuiApp {
 
     /// Renders the Option A single-column TUI layout into `frame`.
     pub fn render(&self, frame: &mut Frame) {
+        let area = frame.area();
+        if area.width < MIN_TERMINAL_WIDTH || area.height < MIN_TERMINAL_HEIGHT {
+            self.render_small_terminal_fallback(frame, area);
+            return;
+        }
+
+        let footer_height: u16 = 1;
         let input_lines = self.input.split('\n').count().clamp(1, 4);
         let composer_height = u16::try_from(input_lines.saturating_add(2))
             .unwrap_or(6)
@@ -1458,35 +1488,39 @@ impl TuiApp {
         let approval_height = match self.pending_approval() {
             None => 0,
             Some(pending) if pending.is_memory_save() => {
-                let inner_width = usize::from(frame.area().width.saturating_sub(2));
+                let inner_width = usize::from(area.width.saturating_sub(2));
                 let detail_lines = wrap_words(&escape_untrusted(&pending.detail), inner_width);
                 let desired =
                     u16::try_from(detail_lines.len().saturating_add(4)).unwrap_or(u16::MAX);
-                let max_with_transcript = frame
-                    .area()
-                    .height
-                    .saturating_sub(composer_height.saturating_add(4));
-                let max_without_transcript = frame
-                    .area()
-                    .height
-                    .saturating_sub(composer_height.saturating_add(1));
+                let max_with_transcript = area.height.saturating_sub(
+                    composer_height
+                        .saturating_add(footer_height)
+                        .saturating_add(4),
+                );
+                let max_without_transcript = area.height.saturating_sub(
+                    composer_height
+                        .saturating_add(footer_height)
+                        .saturating_add(1),
+                );
                 desired
                     .min(max_with_transcript.max(3))
                     .min(max_without_transcript)
             }
             Some(pending) if pending.mcp_server().is_some() => {
-                let inner_width = usize::from(frame.area().width.saturating_sub(2));
+                let inner_width = usize::from(area.width.saturating_sub(2));
                 let detail_lines = wrap_words(&escape_untrusted(&pending.detail), inner_width);
                 let desired =
                     u16::try_from(detail_lines.len().clamp(1, 6).saturating_add(4)).unwrap_or(10);
-                let max_with_transcript = frame
-                    .area()
-                    .height
-                    .saturating_sub(composer_height.saturating_add(4));
-                let max_without_transcript = frame
-                    .area()
-                    .height
-                    .saturating_sub(composer_height.saturating_add(1));
+                let max_with_transcript = area.height.saturating_sub(
+                    composer_height
+                        .saturating_add(footer_height)
+                        .saturating_add(4),
+                );
+                let max_without_transcript = area.height.saturating_sub(
+                    composer_height
+                        .saturating_add(footer_height)
+                        .saturating_add(1),
+                );
                 desired
                     .min(max_with_transcript.max(5))
                     .min(max_without_transcript)
@@ -1494,9 +1528,10 @@ impl TuiApp {
             Some(_) => 5,
         };
         let transcript_min = if !self.pending_approvals.is_empty()
-            && frame.area().height
+            && area.height
                 < composer_height
                     .saturating_add(approval_height)
+                    .saturating_add(footer_height)
                     .saturating_add(4)
         {
             0
@@ -1511,8 +1546,9 @@ impl TuiApp {
                 Constraint::Min(transcript_min),
                 Constraint::Length(approval_height),
                 Constraint::Length(composer_height),
+                Constraint::Length(footer_height),
             ])
-            .split(frame.area());
+            .split(area);
 
         // 1. Top status bar (1 line)
         let session_label = self.session_id.as_deref().unwrap_or("<creating>");
@@ -1787,11 +1823,12 @@ impl TuiApp {
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(composer_border)
-                .title(
-                    "Prompt (Enter: send | Alt+Enter: newline | /: commands | Ctrl+O: tools | Ctrl+B: sessions | Ctrl+P: mode | Ctrl+H: handoff | Ctrl+R: rewind | Ctrl+T: trust | Ctrl+,: settings | Ctrl+C: detach)",
-                ),
+                .title("Prompt"),
         );
         frame.render_widget(input_widget, chunks[3]);
+
+        // 5. Context-sensitive bottom controls bar (1 line)
+        self.render_controls_bar(frame, chunks[4]);
 
         // Place cursor at the end of the last composer line when no modal is open.
         if self.active_modal == ActiveModal::None {
@@ -1820,37 +1857,40 @@ impl TuiApp {
             frame.set_cursor_position((cursor_x, cursor_y));
         }
 
-        // 5. Centered modal overlay
+        // 6. Centered modal overlay (rendered above the bottom controls bar)
+        let modal_bounds = Rect {
+            height: area.height.saturating_sub(footer_height),
+            ..area
+        };
         match self.active_modal {
             ActiveModal::None => {}
             ActiveModal::Sessions { selected } => {
-                self.render_sessions_modal(frame, selected);
+                self.render_sessions_modal(frame, modal_bounds, selected);
             }
             ActiveModal::ModelMode { selected } => {
-                self.render_model_mode_modal(frame, selected);
+                self.render_model_mode_modal(frame, modal_bounds, selected);
             }
-            ActiveModal::Trust { scroll } => self.render_trust_modal(frame, scroll),
+            ActiveModal::Trust { scroll } => self.render_trust_modal(frame, modal_bounds, scroll),
             ActiveModal::Rewind { selected, confirm } => {
-                self.render_rewind_modal(frame, selected, confirm);
+                self.render_rewind_modal(frame, modal_bounds, selected, confirm);
             }
             ActiveModal::DiffReview => {
-                let area = centered_rect(90, 80, frame.area());
+                let area = modal_rect(90, 80, modal_bounds);
                 self.diff_review.render_with_theme(frame, area, self.theme);
             }
             ActiveModal::Handoff { selected } => {
-                self.render_handoff_modal(frame, selected);
+                self.render_handoff_modal(frame, modal_bounds, selected);
             }
             ActiveModal::Queue => {
-                let area = centered_rect(90, 80, frame.area());
+                let area = modal_rect(90, 80, modal_bounds);
                 self.queue_drawer.render_with_theme(frame, area, self.theme);
             }
             ActiveModal::Settings => {
-                let full = frame.area();
                 // A small terminal has no room for a margin.
-                let area = if full.width < 100 || full.height < 30 {
-                    full
+                let area = if modal_bounds.width < 100 || modal_bounds.height < 29 {
+                    modal_bounds
                 } else {
-                    centered_rect(90, 90, full)
+                    centered_rect(90, 90, modal_bounds)
                 };
                 let context = settings_context(&self.session_id, &self.trust);
                 self.settings.render(
@@ -1861,7 +1901,184 @@ impl TuiApp {
                     self.theme,
                 );
             }
+            ActiveModal::Help { scroll } => {
+                self.render_help_modal(frame, modal_bounds, scroll);
+            }
         }
+    }
+
+    fn render_small_terminal_fallback(&self, frame: &mut Frame, area: Rect) {
+        // Never allow approving hidden memory content while the fallback is shown.
+        self.approval_fully_shown.set(false);
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+
+        let mut lines = vec![
+            Line::from(Span::styled(
+                format!("Terminal too small ({}x{})", area.width, area.height),
+                self.theme.warning_bold(),
+            )),
+            Line::from(Span::styled(
+                format!("Min size: {MIN_TERMINAL_WIDTH}x{MIN_TERMINAL_HEIGHT}"),
+                self.theme.detail(),
+            )),
+        ];
+
+        if !self.pending_approvals.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "enlarge the window to approve",
+                self.theme.warning_bold(),
+            )));
+            lines.push(Line::from(Span::styled(
+                "[n] Deny | Ctrl+C: detach",
+                self.theme.success_bold(),
+            )));
+        } else if area.width >= 32 {
+            lines.push(Line::from(Span::styled(
+                "Resize or press Ctrl+C to detach",
+                self.theme.muted(),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "Ctrl+C: detach",
+                self.theme.muted(),
+            )));
+        }
+
+        if !self.input.is_empty() || self.active_modal != ActiveModal::None {
+            lines.push(Line::from(Span::styled(
+                "Draft & session state preserved",
+                self.theme.muted(),
+            )));
+        }
+
+        let paragraph = Paragraph::new(lines).wrap(Wrap { trim: true });
+        if area.width >= 16 && area.height >= 5 {
+            let title = if area.width >= 20 {
+                "Zeal — Resize"
+            } else {
+                "Zeal"
+            };
+            let widget = paragraph.block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(self.theme.border_warning())
+                    .title(title),
+            );
+            frame.render_widget(widget, area);
+        } else {
+            frame.render_widget(paragraph, area);
+        }
+    }
+
+    fn render_controls_bar(&self, frame: &mut Frame, area: Rect) {
+        let width = area.width;
+        let text = match self.active_modal {
+            ActiveModal::None => match self.pending_approval() {
+                Some(pending) if pending.is_memory_save() => {
+                    if width >= 54 {
+                        "y: allow once | n: deny | F1 /help | Ctrl+C: detach"
+                    } else {
+                        "y:allow n:deny | /help | ^C:detach"
+                    }
+                }
+                Some(_) => {
+                    if width >= 72 {
+                        "y: allow once | a: allow session | n: deny | F1 /help | Ctrl+C: detach"
+                    } else if width >= 58 {
+                        "y: allow | a: session | n: deny | /help | Ctrl+C: detach"
+                    } else {
+                        "y/a/n: decide | /help | ^C:detach"
+                    }
+                }
+                None => {
+                    if width >= 110 {
+                        "Enter: send | Alt+Enter: newline | Esc: cancel | /: commands | F1 /help | Ctrl+B: sessions | Ctrl+C: detach"
+                    } else if width >= 74 {
+                        "Enter: send | Esc: cancel | F1 /help | Ctrl+B: sessions | Ctrl+C: detach"
+                    } else if width >= 54 {
+                        "Enter: send | Esc: cancel | F1 /help | Ctrl+C: detach"
+                    } else {
+                        "Enter:send Esc:cancel /help ^C:detach"
+                    }
+                }
+            },
+            ActiveModal::Help { .. } => {
+                if width >= 60 {
+                    "Up/Down/PgUp/PgDn: scroll | Esc/F1/q: close | Ctrl+C: detach"
+                } else {
+                    "Up/Dn:scroll | Esc:close | ^C:detach"
+                }
+            }
+            ActiveModal::Sessions { .. } => {
+                if width >= 62 {
+                    "Up/Down: select | Enter: switch | Esc: close | Ctrl+C: detach"
+                } else {
+                    "Enter:switch | Esc:close | ^C:detach"
+                }
+            }
+            ActiveModal::ModelMode { .. } => {
+                if width >= 60 {
+                    "Up/Down: select | Enter: apply | Esc: close | Ctrl+C: detach"
+                } else {
+                    "Enter:apply | Esc:close | ^C:detach"
+                }
+            }
+            ActiveModal::Handoff { .. } => {
+                if width >= 62 {
+                    "Up/Down: select | Enter: switch | Esc: close | Ctrl+C: detach"
+                } else {
+                    "Enter:switch | Esc:close | ^C:detach"
+                }
+            }
+            ActiveModal::Rewind { confirm: true, .. } => {
+                if width >= 54 {
+                    "Enter: confirm rewind | Esc: back | Ctrl+C: detach"
+                } else {
+                    "Enter:rewind | Esc:back | ^C:detach"
+                }
+            }
+            ActiveModal::Rewind { confirm: false, .. } => {
+                if width >= 62 {
+                    "Up/Down: select | Enter: choose | Esc: close | Ctrl+C: detach"
+                } else {
+                    "Enter:choose | Esc:close | ^C:detach"
+                }
+            }
+            ActiveModal::Trust { .. } => {
+                if width >= 62 {
+                    "Up/Down: scroll | Ctrl+Y: trust | Esc: close | Ctrl+C: detach"
+                } else {
+                    "Ctrl+Y:trust | Esc:close | ^C:detach"
+                }
+            }
+            ActiveModal::DiffReview => {
+                if width >= 78 {
+                    "Space: toggle | m: apply | x: remove | r: review | Esc: close | Ctrl+C: detach"
+                } else if width >= 54 {
+                    "Space/m/x/r | Esc: close | Ctrl+C: detach"
+                } else {
+                    "Space/m/x | Esc:close | ^C:detach"
+                }
+            }
+            ActiveModal::Queue => {
+                if width >= 60 {
+                    "Enter: open | c: cancel task | Esc: close | Ctrl+C: detach"
+                } else {
+                    "Enter/c | Esc:close | ^C:detach"
+                }
+            }
+            ActiveModal::Settings => {
+                if width >= 60 {
+                    "Tab: switch | Esc: close | Ctrl+,: toggle | Ctrl+C: detach"
+                } else {
+                    "Tab | Esc:close | ^C:detach"
+                }
+            }
+        };
+        let bar = Paragraph::new(truncate_single_line(text, width)).style(self.theme.detail());
+        frame.render_widget(bar, area);
     }
 
     fn build_transcript_lines(&self) -> Vec<Line<'static>> {
@@ -1961,8 +2178,8 @@ impl TuiApp {
         lines
     }
 
-    fn render_sessions_modal(&self, frame: &mut Frame, selected: usize) {
-        let area = centered_rect(70, 60, frame.area());
+    fn render_sessions_modal(&self, frame: &mut Frame, bounds: Rect, selected: usize) {
+        let area = modal_rect(70, 60, bounds);
         frame.render_widget(Clear, area);
 
         let width = area.width.saturating_sub(2);
@@ -2003,8 +2220,8 @@ impl TuiApp {
         frame.render_widget(modal, area);
     }
 
-    fn render_rewind_modal(&self, frame: &mut Frame, selected: usize, confirm: bool) {
-        let area = centered_rect(80, 60, frame.area());
+    fn render_rewind_modal(&self, frame: &mut Frame, bounds: Rect, selected: usize, confirm: bool) {
+        let area = modal_rect(80, 60, bounds);
         frame.render_widget(Clear, area);
 
         let width = area.width.saturating_sub(2);
@@ -2052,9 +2269,9 @@ impl TuiApp {
         frame.render_widget(modal, area);
     }
 
-    fn render_trust_modal(&self, frame: &mut Frame, scroll: usize) {
+    fn render_trust_modal(&self, frame: &mut Frame, bounds: Rect, scroll: usize) {
         let Some(review) = &self.trust else { return };
-        let area = centered_rect(90, 80, frame.area());
+        let area = modal_rect(90, 80, bounds);
         frame.render_widget(Clear, area);
 
         let width = usize::from(area.width.saturating_sub(2));
@@ -2083,8 +2300,8 @@ impl TuiApp {
         frame.render_widget(modal, area);
     }
 
-    fn render_model_mode_modal(&self, frame: &mut Frame, selected: usize) {
-        let area = centered_rect(65, 50, frame.area());
+    fn render_model_mode_modal(&self, frame: &mut Frame, bounds: Rect, selected: usize) {
+        let area = modal_rect(65, 50, bounds);
         frame.render_widget(Clear, area);
 
         let width = area.width.saturating_sub(2);
@@ -2113,8 +2330,8 @@ impl TuiApp {
         frame.render_widget(modal, area);
     }
 
-    fn render_handoff_modal(&self, frame: &mut Frame, selected: usize) {
-        let area = centered_rect(60, 45, frame.area());
+    fn render_handoff_modal(&self, frame: &mut Frame, bounds: Rect, selected: usize) {
+        let area = modal_rect(60, 45, bounds);
         frame.render_widget(Clear, area);
 
         let width = area.width.saturating_sub(2);
@@ -2141,6 +2358,89 @@ impl TuiApp {
                 .title("Handoff Session (Enter: switch | Esc: close)"),
         );
         frame.render_widget(modal, area);
+    }
+
+    fn render_help_modal(&self, frame: &mut Frame, bounds: Rect, scroll: usize) {
+        let area = modal_rect(80, 80, bounds);
+        frame.render_widget(Clear, area);
+
+        let inner_width = usize::from(area.width.saturating_sub(2));
+        let lines = self.help_lines(inner_width);
+        let inner_height = usize::from(area.height.saturating_sub(2));
+        let max_scroll = lines.len().saturating_sub(inner_height);
+        self.help_max_scroll.set(max_scroll);
+        let scroll = scroll.min(max_scroll);
+        let visible: Vec<Line<'static>> =
+            lines.into_iter().skip(scroll).take(inner_height).collect();
+
+        let title = if area.width >= 48 {
+            "Help — Shortcuts & Commands (Esc: close)"
+        } else {
+            "Help (Esc: close)"
+        };
+        let modal = Paragraph::new(visible)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(self.theme.border_focus())
+                    .title(title),
+            )
+            .wrap(Wrap { trim: false });
+        frame.render_widget(modal, area);
+    }
+
+    fn help_lines(&self, inner_width: usize) -> Vec<Line<'static>> {
+        let compact = inner_width < 46;
+        let heading =
+            |title: &'static str| Line::from(Span::styled(title, self.theme.accent_bold()));
+        let entry = |key: &'static str, desc: &'static str| {
+            if compact {
+                Line::from(vec![
+                    Span::styled(format!(" {key}: "), self.theme.bold()),
+                    Span::styled(desc, self.theme.detail()),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled(format!("  {key:<16}"), self.theme.bold()),
+                    Span::styled(desc, self.theme.detail()),
+                ])
+            }
+        };
+
+        vec![
+            heading("Core Controls"),
+            entry("Enter", "Send prompt / command"),
+            entry("Alt+Enter", "Insert newline"),
+            entry("Esc", "Cancel turn / close"),
+            entry("Ctrl+C", "Detach TUI"),
+            entry("F1 or /help", "Toggle help overlay"),
+            Line::from(""),
+            heading("Navigation & Overlays"),
+            entry("Up/Down/PgUp/Dn", "Scroll or move in lists"),
+            entry("Ctrl+B", "Sessions picker"),
+            entry("Ctrl+P", "Mode & backend picker"),
+            entry("Ctrl+H", "Handoff to another backend"),
+            entry("Ctrl+O", "Expand/collapse tool tree"),
+            entry("Ctrl+R", "Rewind to checkpoint"),
+            entry("Ctrl+D", "Diff review for worktrees"),
+            entry("Ctrl+Q", "Task queue & subagents"),
+            entry("Ctrl+T", "Workspace trust review"),
+            entry("Ctrl+,", "Settings & profile"),
+            Line::from(""),
+            heading("Permission Prompts"),
+            entry("y / a / n", "Allow once / session / deny"),
+            Line::from(""),
+            heading("Slash Commands"),
+            entry("/help", "Open this help overlay"),
+            entry("/settings", "Open settings (or /profile)"),
+            entry("/side [msg]", "Toggle or ask in side chat"),
+            entry("/compact", "Compact native context"),
+            entry("/pin <path>", "Pin file (/pins, /unpin)"),
+            entry("/remember <txt>", "Save memory (/memory)"),
+            entry("/mcp", "List MCP servers (/plugins)"),
+            entry("/skills", "List skills"),
+            entry("/usage [days]", "Show token & cost usage"),
+        ]
     }
 }
 
@@ -2214,6 +2514,14 @@ fn settings_context<'a>(
         session_id: session_id.as_deref(),
         // The daemon reports the trust state after each replay.
         workspace_root: trust.as_ref().map(|review| review.workspace_root.as_str()),
+    }
+}
+
+fn modal_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    if area.width < 60 || area.height < 16 {
+        area
+    } else {
+        centered_rect(percent_x, percent_y, area)
     }
 }
 
@@ -4630,7 +4938,7 @@ mod tests {
         );
         let short_mode = render_to_string(&app, 80, 10);
         assert!(short_mode.contains("▶ Backend: Echo"), "{short_mode}");
-        let tiny_mode = render_to_string(&app, 50, 8);
+        let tiny_mode = render_to_string(&app, 50, 10);
         assert_eq!(
             app.active_modal(),
             &ActiveModal::ModelMode {
@@ -4658,7 +4966,7 @@ mod tests {
             short_handoff.contains("▶ Handoff to Echo"),
             "{short_handoff}"
         );
-        let tiny_handoff = render_to_string(&app, 50, 8);
+        let tiny_handoff = render_to_string(&app, 50, 10);
         assert_eq!(
             app.active_modal(),
             &ActiveModal::Handoff {
@@ -4692,7 +5000,7 @@ mod tests {
                 confirm: false
             }
         );
-        let rewind_small = render_to_string(&app, 60, 8);
+        let rewind_small = render_to_string(&app, 60, 10);
         assert!(rewind_small.contains("turn-20"), "{rewind_small}");
         let rewind_large = render_to_string(&app, 100, 24);
         assert_eq!(
@@ -4735,7 +5043,7 @@ mod tests {
         );
 
         // Narrow viewport does not panic on multibyte characters and still shows marker.
-        let narrow = render_to_string(&app, 36, 12);
+        let narrow = render_to_string(&app, 40, 12);
         assert!(narrow.contains("▶ 日"), "{narrow}");
         assert!(narrow.contains("..."), "{narrow}");
 
@@ -5155,5 +5463,190 @@ mod tests {
             .collect();
         assert_eq!(ids_after, vec!["req-3"]);
         assert_eq!(app.selected_approval_index(), Some(0));
+    }
+
+    #[test]
+    fn controls_bar_keeps_send_cancel_help_and_detach_discoverable_across_widths() {
+        for theme in [Theme::color(), Theme::monochrome()] {
+            let mut app = TuiApp::with_theme(ConnectionMode::Daemon, Some("s1".to_string()), theme);
+
+            for (w, h) in [(120, 30), (80, 24)] {
+                let buf = render_buffer(&app, w, h);
+                if theme.is_monochrome() {
+                    assert_buffer_monochrome(&buf, "controls bar");
+                }
+                let text = buffer_text(&buf);
+                assert!(text.contains("Prompt"), "{w}x{h}:\n{text}");
+                assert!(text.contains("Enter: send"), "{w}x{h}:\n{text}");
+                assert!(text.contains("Esc: cancel"), "{w}x{h}:\n{text}");
+                assert!(text.contains("F1 /help"), "{w}x{h}:\n{text}");
+                assert!(text.contains("Ctrl+C: detach"), "{w}x{h}:\n{text}");
+            }
+
+            let compact = render_to_string(&app, 40, 10);
+            assert!(compact.contains("send"), "40x10:\n{compact}");
+            assert!(compact.contains("cancel"), "40x10:\n{compact}");
+            assert!(compact.contains("/help"), "40x10:\n{compact}");
+            assert!(compact.contains("detach"), "40x10:\n{compact}");
+
+            // Context-sensitive controls when an approval card is active.
+            app.apply_event(EventEnvelope {
+                session_id: "s1".to_string(),
+                seq: 1,
+                event: ServerEvent::PermissionRequested {
+                    request_id: "r1".to_string(),
+                    session_id: "s1".to_string(),
+                    tool_name: "Bash".to_string(),
+                    summary: "run test".to_string(),
+                    detail: "cargo test".to_string(),
+                },
+            });
+            let approval_screen = render_to_string(&app, 80, 24);
+            assert!(
+                approval_screen.contains("y: allow once"),
+                "{approval_screen}"
+            );
+            assert!(
+                approval_screen.contains("Ctrl+C: detach"),
+                "{approval_screen}"
+            );
+
+            // Context-sensitive controls when a modal is open.
+            app.open_sessions_modal();
+            let modal_screen = render_to_string(&app, 80, 24);
+            assert!(modal_screen.contains("Esc: close"), "{modal_screen}");
+            assert!(modal_screen.contains("Ctrl+C: detach"), "{modal_screen}");
+        }
+    }
+
+    #[test]
+    fn small_terminal_fallback_renders_readably_without_panicking_and_respects_monochrome() {
+        let mut app = TuiApp::with_theme(
+            ConnectionMode::Daemon,
+            Some("s1".to_string()),
+            Theme::monochrome(),
+        );
+        app.handle_input_char('h');
+        app.handle_input_char('i');
+
+        for (w, h) in [(39, 10), (40, 9), (30, 8), (20, 6), (12, 4), (5, 2), (0, 0)] {
+            let buf = render_buffer(&app, w, h);
+            assert_buffer_monochrome(&buf, &format!("fallback {w}x{h}"));
+            let text = buffer_text(&buf);
+            if w >= 24 && h >= 6 {
+                assert!(
+                    text.contains(&format!("{w}x{h}")),
+                    "expected current size at {w}x{h}:\n{text}"
+                );
+                assert!(
+                    text.contains(&format!("{MIN_TERMINAL_WIDTH}x{MIN_TERMINAL_HEIGHT}")),
+                    "expected minimum size at {w}x{h}:\n{text}"
+                );
+                assert!(
+                    text.contains("Ctrl+C"),
+                    "expected detach hint at {w}x{h}:\n{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn help_modal_renders_and_scrolls_cleanly_across_sizes_and_monochrome() {
+        let mut app = TuiApp::with_theme(
+            ConnectionMode::Daemon,
+            Some("s1".to_string()),
+            Theme::monochrome(),
+        );
+        app.open_help_modal();
+
+        for (w, h) in [(120, 30), (80, 24), (40, 10)] {
+            let buf = render_buffer(&app, w, h);
+            assert_buffer_monochrome(&buf, &format!("help {w}x{h}"));
+            let text = buffer_text(&buf);
+            assert!(text.contains("Help"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Core Controls"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Ctrl+C"), "{w}x{h}:\n{text}");
+        }
+
+        // Scrolling down at 40x10 reveals lower sections (Slash Commands).
+        let _ = render_buffer(&app, 40, 10);
+        for _ in 0..30 {
+            app.modal_move_down();
+        }
+        let scrolled = render_to_string(&app, 40, 10);
+        assert!(scrolled.contains("/compact"), "{scrolled}");
+        assert!(scrolled.contains("/mcp"), "{scrolled}");
+    }
+
+    #[test]
+    fn resizing_preserves_draft_pending_approval_and_modal_selection() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        for c in "draft with q and ?".chars() {
+            app.handle_input_char(c);
+        }
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::PermissionRequested {
+                request_id: "req-resize".to_string(),
+                session_id: "s1".to_string(),
+                tool_name: "Bash".to_string(),
+                summary: "run build".to_string(),
+                detail: "cargo check".to_string(),
+            },
+        });
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 2,
+            event: ServerEvent::SessionList {
+                sessions: (0..4)
+                    .map(|i| SessionSummary {
+                        session_id: format!("s{i}"),
+                        title: format!("Session {i}"),
+                        workspace_root: "/repo".to_string(),
+                        autonomy_mode: AutonomyMode::Supervised,
+                        active_backend: BackendKind::Claude,
+                        model: None,
+                        acp_agent: None,
+                        reasoning_effort: None,
+                        pinned: false,
+                        archived: false,
+                        last_message_at: 0,
+                        created_at: 0,
+                    })
+                    .collect(),
+            },
+        });
+        app.open_sessions_modal();
+        app.modal_move_down();
+        app.modal_move_down();
+        assert_eq!(app.active_modal(), &ActiveModal::Sessions { selected: 2 });
+
+        let sizes = [
+            (120, 30),
+            (80, 24),
+            (40, 10),
+            (30, 8),
+            (15, 4),
+            (40, 10),
+            (120, 30),
+            (20, 5),
+            (80, 24),
+            (120, 30),
+        ];
+        for (w, h) in sizes {
+            let _ = render_buffer(&app, w, h);
+            assert_eq!(app.input(), "draft with q and ?", "draft lost at {w}x{h}");
+            assert_eq!(
+                app.pending_approval().map(|p| p.request_id.as_str()),
+                Some("req-resize"),
+                "approval lost at {w}x{h}"
+            );
+            assert_eq!(
+                app.active_modal(),
+                &ActiveModal::Sessions { selected: 2 },
+                "selected session lost at {w}x{h}"
+            );
+        }
     }
 }
