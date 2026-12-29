@@ -17,6 +17,7 @@ pub(crate) enum SlashInput {
     Command(ClientCommand),
     ToggleSidePanel,
     OpenSettings(SettingsTab),
+    OpenHelp,
     Usage(&'static str),
     NotACommand,
 }
@@ -223,6 +224,13 @@ pub(crate) fn parse(input: &str, session_id: &str, backend: BackendKind) -> Slas
                     content: rest.to_string(),
                     fresh: false,
                 }),
+            }
+        }
+        "/help" => {
+            if rest.is_empty() {
+                SlashInput::OpenHelp
+            } else {
+                SlashInput::Usage("usage: /help")
             }
         }
         "/settings" => {

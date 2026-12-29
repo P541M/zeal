@@ -12,8 +12,8 @@ pub mod theme;
 pub mod trust_view;
 
 pub use app::{
-    ActiveModal, ConnectionMode, HANDOFF_OPTIONS, HandoffOption, MODEL_MODE_OPTIONS,
-    ModelModeOption, TuiApp,
+    ActiveModal, ConnectionMode, HANDOFF_OPTIONS, HandoffOption, MIN_TERMINAL_HEIGHT,
+    MIN_TERMINAL_WIDTH, MODEL_MODE_OPTIONS, ModelModeOption, TuiApp,
 };
 pub use diff_view::DiffReviewState;
 pub use queue_view::QueueDrawerState;
@@ -239,6 +239,14 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
             }
 
             // Global modal toggles and tool tree toggle.
+            if key.code == KeyCode::F(1) {
+                if matches!(app.active_modal(), ActiveModal::Help { .. }) {
+                    app.close_modal();
+                } else {
+                    app.open_help_modal();
+                }
+                return UiAction::None;
+            }
             if matches!(key.code, KeyCode::Char('o'))
                 && key.modifiers.contains(KeyModifiers::CONTROL)
             {
@@ -540,6 +548,21 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                     }
                     _ => return UiAction::None,
                 },
+                ActiveModal::Help { .. } => {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char('q') => app.close_modal(),
+                        KeyCode::Up => app.modal_move_up(),
+                        KeyCode::Down => app.modal_move_down(),
+                        KeyCode::PageUp => {
+                            (0..PAGE_SCROLL_LINES).for_each(|_| app.modal_move_up());
+                        }
+                        KeyCode::PageDown => {
+                            (0..PAGE_SCROLL_LINES).for_each(|_| app.modal_move_down());
+                        }
+                        _ => {}
+                    }
+                    return UiAction::None;
+                }
                 ActiveModal::None | ActiveModal::Settings => {}
             }
 
@@ -624,6 +647,11 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                             slash::SlashInput::OpenSettings(tab) => {
                                 app.take_input();
                                 app.open_settings_modal(tab);
+                                return UiAction::None;
+                            }
+                            slash::SlashInput::OpenHelp => {
+                                app.take_input();
+                                app.open_help_modal();
                                 return UiAction::None;
                             }
                             slash::SlashInput::Usage(usage) => {
@@ -2183,5 +2211,227 @@ mod tests {
         drop(client2);
         shutdown.cancel();
         let _ = server_task.await;
+    }
+
+    #[test]
+    fn help_command_and_f1_toggle_overlay_without_hijacking_q_or_question_mark() {
+        use crate::slash::{SlashInput, parse};
+
+        assert_eq!(
+            parse("/help", "s1", BackendKind::Native),
+            SlashInput::OpenHelp
+        );
+        assert!(matches!(
+            parse("/help extra", "s1", BackendKind::Native),
+            SlashInput::Usage(_)
+        ));
+
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+
+        // Typing `q` and `?` in the composer must insert characters normally.
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('q'), KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('?'), KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(app.input(), "q?");
+        assert_eq!(app.active_modal(), &ActiveModal::None);
+        app.take_input();
+
+        // `/help` opens the dedicated help overlay and clears the composer.
+        assert_eq!(type_and_enter(&mut app, "/help"), UiAction::None);
+        assert_eq!(app.active_modal(), &ActiveModal::Help { scroll: 0 });
+        assert_eq!(app.input(), "");
+
+        // Render at 40x10 so help_max_scroll is populated, then scroll and close with Esc.
+        let _ = draw_app(&app, 40, 10);
+        handle_terminal_event(&mut app, press(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.active_modal(), &ActiveModal::Help { scroll: 1 });
+        handle_terminal_event(&mut app, press(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.active_modal(), &ActiveModal::None);
+
+        // `F1` toggles help open and closed, and `q` closes the read-only help overlay.
+        handle_terminal_event(&mut app, press(KeyCode::F(1), KeyModifiers::NONE));
+        assert_eq!(app.active_modal(), &ActiveModal::Help { scroll: 0 });
+        handle_terminal_event(&mut app, press(KeyCode::F(1), KeyModifiers::NONE));
+        assert_eq!(app.active_modal(), &ActiveModal::None);
+        handle_terminal_event(&mut app, press(KeyCode::F(1), KeyModifiers::NONE));
+        assert_eq!(app.active_modal(), &ActiveModal::Help { scroll: 0 });
+        handle_terminal_event(&mut app, press(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert_eq!(app.active_modal(), &ActiveModal::None);
+
+        // Composer still accepts `q` and `?` after closing help.
+        handle_terminal_event(&mut app, press(KeyCode::Char('q'), KeyModifiers::NONE));
+        handle_terminal_event(&mut app, press(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert_eq!(app.input(), "q?");
+
+        // Settings key entry also accepts `q` and `?` without hijacking.
+        app.open_settings_modal(SettingsTab::Config);
+        app.take_commands();
+        handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::NONE));
+        handle_terminal_event(&mut app, press(KeyCode::Char('q'), KeyModifiers::NONE));
+        handle_terminal_event(&mut app, press(KeyCode::Char('?'), KeyModifiers::NONE));
+        handle_terminal_event(&mut app, press(KeyCode::Enter, KeyModifiers::NONE));
+        let commands = app.take_commands();
+        assert!(
+            matches!(
+                commands.first(),
+                Some(ClientCommand::SetProviderApiKey { api_key, .. }) if api_key.expose() == "q?"
+            ),
+            "expected q? in settings key entry, got {commands:?}"
+        );
+    }
+
+    #[test]
+    fn no_focus_traps_and_ctrl_c_detaches_across_all_modal_states() {
+        use zeal_protocol::{
+            CheckpointKind, CheckpointSummary, ProjectConfigFile, WorkspaceTrustState,
+        };
+
+        let setup_app = || {
+            let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+            app.apply_event(EventEnvelope {
+                session_id: "s1".to_string(),
+                seq: 1,
+                event: ServerEvent::ReplayComplete {
+                    session_id: "s1".to_string(),
+                    last_seq: 1,
+                },
+            });
+            app.apply_event(EventEnvelope {
+                session_id: "s1".to_string(),
+                seq: 2,
+                event: ServerEvent::CheckpointList {
+                    session_id: "s1".to_string(),
+                    checkpoints: vec![CheckpointSummary {
+                        checkpoint_id: "cp-1".to_string(),
+                        kind: CheckpointKind::Turn,
+                        summary: "initial".to_string(),
+                        created_at: 0,
+                        skipped_files: 0,
+                    }],
+                },
+            });
+            app.take_commands();
+            app
+        };
+
+        type ModalSetup = (&'static str, fn(&mut TuiApp));
+        let modal_setups: [ModalSetup; 12] = [
+            ("none", |_| {}),
+            ("help", |app| app.open_help_modal()),
+            ("sessions", |app| app.open_sessions_modal()),
+            ("model_mode", |app| app.open_model_mode_modal()),
+            ("handoff", |app| app.open_handoff_modal()),
+            ("rewind", |app| {
+                app.open_rewind_modal();
+                app.apply_event(EventEnvelope {
+                    session_id: "s1".to_string(),
+                    seq: 3,
+                    event: ServerEvent::CheckpointList {
+                        session_id: "s1".to_string(),
+                        checkpoints: vec![CheckpointSummary {
+                            checkpoint_id: "cp-1".to_string(),
+                            kind: CheckpointKind::Turn,
+                            summary: "step".to_string(),
+                            created_at: 0,
+                            skipped_files: 0,
+                        }],
+                    },
+                });
+            }),
+            ("rewind_confirm", |app| {
+                app.open_rewind_modal();
+                app.apply_event(EventEnvelope {
+                    session_id: "s1".to_string(),
+                    seq: 3,
+                    event: ServerEvent::CheckpointList {
+                        session_id: "s1".to_string(),
+                        checkpoints: vec![CheckpointSummary {
+                            checkpoint_id: "cp-1".to_string(),
+                            kind: CheckpointKind::Turn,
+                            summary: "step".to_string(),
+                            created_at: 0,
+                            skipped_files: 0,
+                        }],
+                    },
+                });
+                let _ = app.accept_rewind();
+            }),
+            ("trust", |app| {
+                app.request_trust_review();
+                app.apply_event(EventEnvelope {
+                    session_id: String::new(),
+                    seq: 0,
+                    event: ServerEvent::WorkspaceTrustStatus {
+                        workspace_root: "/repo".to_string(),
+                        state: WorkspaceTrustState::Untrusted,
+                        bundle_sha256: Some("ab".repeat(32)),
+                        files: vec![ProjectConfigFile {
+                            path: ".zeal/hooks.toml".to_string(),
+                            content: "hook = true\n".to_string(),
+                        }],
+                        notices: Vec::new(),
+                    },
+                });
+            }),
+            ("diff_review", |app| app.open_diff_review_modal()),
+            ("queue", |app| app.open_queue_modal()),
+            ("settings", |app| {
+                app.open_settings_modal(SettingsTab::Config)
+            }),
+            ("settings_key_entry", |app| {
+                app.open_settings_modal(SettingsTab::Config);
+                handle_terminal_event(app, press(KeyCode::Char('a'), KeyModifiers::NONE));
+            }),
+        ];
+
+        for (name, open) in modal_setups {
+            let mut app = setup_app();
+            open(&mut app);
+
+            // Resize event never traps focus or breaks state.
+            assert_eq!(
+                handle_terminal_event(&mut app, Event::Resize(40, 10)),
+                UiAction::None,
+                "resize failed in {name}"
+            );
+            assert_eq!(
+                handle_terminal_event(&mut app, Event::Resize(20, 5)),
+                UiAction::None,
+                "tiny resize failed in {name}"
+            );
+            assert_eq!(
+                handle_terminal_event(&mut app, Event::Resize(120, 30)),
+                UiAction::None,
+                "large resize failed in {name}"
+            );
+
+            // Ctrl+C always detaches cleanly in every modal state.
+            assert_eq!(
+                handle_terminal_event(&mut app, press(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+                UiAction::Quit,
+                "Ctrl+C must detach in modal state `{name}`"
+            );
+
+            // Repeated Esc (at most 2 presses) always returns focus to the composer.
+            for _ in 0..2 {
+                if app.active_modal() != &ActiveModal::None {
+                    handle_terminal_event(&mut app, press(KeyCode::Esc, KeyModifiers::NONE));
+                }
+            }
+            assert_eq!(
+                app.active_modal(),
+                &ActiveModal::None,
+                "focus trap detected in modal state `{name}`"
+            );
+
+            // Typing into composer works immediately after exiting the modal.
+            handle_terminal_event(&mut app, press(KeyCode::Char('x'), KeyModifiers::NONE));
+            assert_eq!(app.input(), "x", "composer unreachable after `{name}`");
+        }
     }
 }
