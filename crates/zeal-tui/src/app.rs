@@ -228,7 +228,8 @@ pub struct TuiApp {
     streaming_assistant: bool,
     streaming_thinking: bool,
     tool_tree_expanded: bool,
-    pending_approval: Option<PendingApproval>,
+    pending_approvals: Vec<PendingApproval>,
+    selected_approval: usize,
     sessions: Vec<SessionSummary>,
     /// Checkpoints of the session, newest first. `None` until the list has arrived.
     checkpoints: Option<Vec<CheckpointSummary>>,
@@ -293,7 +294,8 @@ impl TuiApp {
             streaming_assistant: false,
             streaming_thinking: false,
             tool_tree_expanded: true,
-            pending_approval: None,
+            pending_approvals: Vec::new(),
+            selected_approval: 0,
             sessions: Vec::new(),
             checkpoints: None,
             diff_review: DiffReviewState::default(),
@@ -348,10 +350,45 @@ impl TuiApp {
         self.active_backend
     }
 
-    /// Returns the active pending permission approval, if any.
+    /// Returns the currently selected pending permission approval, if any.
     #[must_use]
     pub fn pending_approval(&self) -> Option<&PendingApproval> {
-        self.pending_approval.as_ref()
+        self.pending_approvals.get(self.selected_approval)
+    }
+
+    /// Returns all pending permission approvals in arrival order.
+    #[must_use]
+    pub fn pending_approvals(&self) -> &[PendingApproval] {
+        &self.pending_approvals
+    }
+
+    /// Returns the number of pending permission approvals.
+    #[must_use]
+    pub fn pending_approval_count(&self) -> usize {
+        self.pending_approvals.len()
+    }
+
+    /// Returns the 0-based index of the currently selected pending approval, if any.
+    #[must_use]
+    pub fn selected_approval_index(&self) -> Option<usize> {
+        (!self.pending_approvals.is_empty()).then_some(self.selected_approval)
+    }
+
+    /// Advances selection to the next pending permission approval, wrapping around.
+    pub fn select_next_approval(&mut self) {
+        if self.pending_approvals.len() > 1 {
+            self.selected_approval = (self.selected_approval + 1) % self.pending_approvals.len();
+            self.approval_fully_shown.set(false);
+        }
+    }
+
+    /// Moves selection to the previous pending permission approval, wrapping around.
+    pub fn select_prev_approval(&mut self) {
+        if self.pending_approvals.len() > 1 {
+            self.selected_approval = (self.selected_approval + self.pending_approvals.len() - 1)
+                % self.pending_approvals.len();
+            self.approval_fully_shown.set(false);
+        }
     }
 
     /// Returns `true` when the active pending approval may be accepted.
@@ -360,7 +397,7 @@ impl TuiApp {
     /// on screen in the latest frame.
     #[must_use]
     pub fn can_approve_pending(&self) -> bool {
-        match &self.pending_approval {
+        match self.pending_approval() {
             Some(pending) if pending.is_memory_save() => self.approval_fully_shown.get(),
             Some(_) => true,
             None => false,
@@ -459,7 +496,8 @@ impl TuiApp {
         self.streaming_assistant = false;
         self.streaming_thinking = false;
         self.tool_tree_expanded = true;
-        self.pending_approval = None;
+        self.pending_approvals.clear();
+        self.selected_approval = 0;
         self.approval_fully_shown.set(false);
         self.input_tokens = 0;
         self.output_tokens = 0;
@@ -634,7 +672,7 @@ impl TuiApp {
         /// More rows than any list has.
         const ALL_ROWS: usize = 10_000;
 
-        if self.active_modal == ActiveModal::None || self.pending_approval.is_some() {
+        if self.active_modal == ActiveModal::None || !self.pending_approvals.is_empty() {
             return false;
         }
         let Some(movement) = movement_for(self.preset, &key) else {
@@ -939,22 +977,50 @@ impl TuiApp {
                 detail,
                 ..
             } => {
-                self.approval_fully_shown.set(false);
-                self.pending_approval = Some(PendingApproval {
-                    request_id,
-                    tool_name,
-                    summary,
-                    detail,
-                });
+                if let Some(idx) = self
+                    .pending_approvals
+                    .iter()
+                    .position(|p| p.request_id == request_id)
+                {
+                    let existing = &mut self.pending_approvals[idx];
+                    let changed = existing.tool_name != tool_name
+                        || existing.summary != summary
+                        || existing.detail != detail;
+                    existing.tool_name = tool_name;
+                    existing.summary = summary;
+                    existing.detail = detail;
+                    if idx == self.selected_approval && changed {
+                        self.approval_fully_shown.set(false);
+                    }
+                } else {
+                    let was_empty = self.pending_approvals.is_empty();
+                    self.pending_approvals.push(PendingApproval {
+                        request_id,
+                        tool_name,
+                        summary,
+                        detail,
+                    });
+                    if was_empty {
+                        self.selected_approval = 0;
+                        self.approval_fully_shown.set(false);
+                    }
+                }
             }
             ServerEvent::PermissionResolved { request_id, .. } => {
-                if self
-                    .pending_approval
-                    .as_ref()
-                    .is_some_and(|p| p.request_id == request_id)
+                if let Some(pos) = self
+                    .pending_approvals
+                    .iter()
+                    .position(|p| p.request_id == request_id)
                 {
-                    self.pending_approval = None;
-                    self.approval_fully_shown.set(false);
+                    self.pending_approvals.remove(pos);
+                    if pos < self.selected_approval {
+                        self.selected_approval -= 1;
+                    } else if pos == self.selected_approval {
+                        self.approval_fully_shown.set(false);
+                        self.selected_approval = self
+                            .selected_approval
+                            .min(self.pending_approvals.len().saturating_sub(1));
+                    }
                 }
             }
             ServerEvent::UsageUpdated {
@@ -1389,7 +1455,7 @@ impl TuiApp {
         let composer_height = u16::try_from(input_lines.saturating_add(2))
             .unwrap_or(6)
             .clamp(3, 6);
-        let approval_height = match &self.pending_approval {
+        let approval_height = match self.pending_approval() {
             None => 0,
             Some(pending) if pending.is_memory_save() => {
                 let inner_width = usize::from(frame.area().width.saturating_sub(2));
@@ -1427,7 +1493,7 @@ impl TuiApp {
             }
             Some(_) => 5,
         };
-        let transcript_min = if self.pending_approval.is_some()
+        let transcript_min = if !self.pending_approvals.is_empty()
             && frame.area().height
                 < composer_height
                     .saturating_add(approval_height)
@@ -1524,7 +1590,8 @@ impl TuiApp {
         }
 
         // 3. Conditional inline permission approval card
-        if let Some(pending) = &self.pending_approval {
+        if let Some(pending) = self.pending_approval() {
+            let approval_count = self.pending_approvals.len();
             let inner_width = usize::from(chunks[2].width.saturating_sub(2));
             let inner_height = usize::from(chunks[2].height.saturating_sub(2));
             let approval_lines = if pending.is_memory_save() {
@@ -1553,7 +1620,11 @@ impl TuiApp {
                         card_lines.push(Line::from(Span::styled(line, self.theme.detail())));
                     }
                     card_lines.push(Line::from(Span::styled(
-                        "[y] Allow once  [n] Deny",
+                        approval_action_line(
+                            "[y] Allow once  [n] Deny",
+                            approval_count,
+                            inner_width,
+                        ),
                         self.theme.success_bold(),
                     )));
                 } else if inner_height >= 2 {
@@ -1573,12 +1644,20 @@ impl TuiApp {
                         card_lines.push(Line::from(Span::styled(line, self.theme.detail())));
                     }
                     card_lines.push(Line::from(Span::styled(
-                        "! enlarge the window to approve  [n] Deny",
+                        approval_action_line(
+                            "! enlarge the window to approve  [n] Deny",
+                            approval_count,
+                            inner_width,
+                        ),
                         self.theme.warning_bold(),
                     )));
                 } else if inner_height == 1 {
                     card_lines.push(Line::from(Span::styled(
-                        "! enlarge the window to approve  [n] Deny",
+                        approval_action_line(
+                            "! enlarge the window to approve  [n] Deny",
+                            approval_count,
+                            inner_width,
+                        ),
                         self.theme.warning_bold(),
                     )));
                 }
@@ -1632,7 +1711,11 @@ impl TuiApp {
                 }
 
                 card_lines.push(Line::from(Span::styled(
-                    "[y] Allow once  [a] Allow session  [n] Deny",
+                    approval_action_line(
+                        "[y] Allow once  [a] Allow session  [n] Deny",
+                        approval_count,
+                        inner_width,
+                    ),
                     self.theme.success_bold(),
                 )));
                 card_lines
@@ -1653,16 +1736,29 @@ impl TuiApp {
                         self.theme.detail(),
                     )),
                     Line::from(Span::styled(
-                        "[y] Allow once  [a] Allow session  [n] Deny",
+                        approval_action_line(
+                            "[y] Allow once  [a] Allow session  [n] Deny",
+                            approval_count,
+                            inner_width,
+                        ),
                         self.theme.success_bold(),
                     )),
                 ]
+            };
+            let title = if approval_count > 1 {
+                format!(
+                    "[APPROVAL] Permission Required ({} of {})",
+                    self.selected_approval + 1,
+                    approval_count
+                )
+            } else {
+                "[APPROVAL] Permission Required".to_string()
             };
             let card = Paragraph::new(approval_lines).block(
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(self.theme.border_warning())
-                    .title("[APPROVAL] Permission Required"),
+                    .title(title),
             );
             frame.render_widget(card, chunks[2]);
         } else {
@@ -1757,9 +1853,13 @@ impl TuiApp {
                     centered_rect(90, 90, full)
                 };
                 let context = settings_context(&self.session_id, &self.trust);
-                let approval_waits = self.pending_approval.is_some();
-                self.settings
-                    .render(frame, area, context, approval_waits, self.theme);
+                self.settings.render(
+                    frame,
+                    area,
+                    context,
+                    self.pending_approvals.len(),
+                    self.theme,
+                );
             }
         }
     }
@@ -2041,6 +2141,15 @@ impl TuiApp {
                 .title("Handoff Session (Enter: switch | Esc: close)"),
         );
         frame.render_widget(modal, area);
+    }
+}
+
+fn approval_action_line(base: &str, count: usize, inner_width: usize) -> String {
+    const NEXT_HINT: &str = "  [Tab] Next";
+    if count > 1 && base.len().saturating_add(NEXT_HINT.len()) <= inner_width {
+        format!("{base}{NEXT_HINT}")
+    } else {
+        base.to_string()
     }
 }
 
@@ -3768,6 +3877,13 @@ mod tests {
             "expected hidden character count in:\n{rendered}"
         );
 
+        // Resolve req-mcp-1 before testing the non-project MCP server card.
+        app.apply_event(live(ServerEvent::PermissionResolved {
+            request_id: "req-mcp-1".to_string(),
+            decision: zeal_protocol::PermissionDecision::AllowOnce,
+            decided_by: "user".to_string(),
+        }));
+
         // Non-project MCP server names the server without saying "project server".
         app.apply_event(live(ServerEvent::PermissionRequested {
             request_id: "req-mcp-2".to_string(),
@@ -4630,5 +4746,414 @@ mod tests {
             "width exceeded budget: {truncated:?}"
         );
         assert!(truncated.ends_with("..."), "{truncated:?}");
+    }
+
+    #[test]
+    fn overlapping_permissions_preserve_earlier_show_count_and_restore_next() {
+        let mut app = attached_app();
+        app.apply_event(live(ServerEvent::PermissionRequested {
+            request_id: "req-1".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "Bash".to_string(),
+            summary: "Run cargo test".to_string(),
+            detail: "cargo test --workspace".to_string(),
+        }));
+        app.apply_event(live(ServerEvent::PermissionRequested {
+            request_id: "req-2".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "Write".to_string(),
+            summary: "Write src/lib.rs".to_string(),
+            detail: "src/lib.rs".to_string(),
+        }));
+
+        assert_eq!(app.pending_approval_count(), 2);
+        assert_eq!(app.selected_approval_index(), Some(0));
+        assert_eq!(
+            app.pending_approval().map(|p| p.request_id.as_str()),
+            Some("req-1")
+        );
+        assert_eq!(app.pending_approvals().len(), 2);
+
+        let wide = render_to_string(&app, 80, 24);
+        assert!(wide.contains("Permission Required (1 of 2)"), "{wide}");
+        assert!(wide.contains("Run cargo test"), "{wide}");
+        assert!(wide.contains("[Tab] Next"), "{wide}");
+
+        // Narrow viewport drops the [Tab] Next hint rather than truncating decisions.
+        let narrow = render_to_string(&app, 44, 24);
+        assert!(narrow.contains("Permission Required (1 of 2)"), "{narrow}");
+        assert!(narrow.contains("[y] Allow once"), "{narrow}");
+        assert!(!narrow.contains("[Tab] Next"), "{narrow}");
+
+        // Duplicate request_id updates in place without duplicating the entry.
+        app.apply_event(live(ServerEvent::PermissionRequested {
+            request_id: "req-1".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "Bash".to_string(),
+            summary: "Run cargo test (updated)".to_string(),
+            detail: "cargo test -p zeal-tui".to_string(),
+        }));
+        assert_eq!(app.pending_approval_count(), 2);
+        assert_eq!(app.selected_approval_index(), Some(0));
+        assert_eq!(
+            app.pending_approval().map(|p| p.summary.as_str()),
+            Some("Run cargo test (updated)")
+        );
+
+        // Settings modal shows the plural waiting count when 2 approvals are pending.
+        app.open_settings_modal(SettingsTab::Config);
+        let settings_two = render_to_string(&app, 100, 30);
+        assert!(
+            settings_two.contains("2 approvals waiting | Esc: close"),
+            "{settings_two}"
+        );
+        app.close_modal();
+
+        // Resolving req-1 restores req-2 as the single active approval.
+        app.apply_event(live(ServerEvent::PermissionResolved {
+            request_id: "req-1".to_string(),
+            decision: zeal_protocol::PermissionDecision::AllowOnce,
+            decided_by: "user".to_string(),
+        }));
+        assert_eq!(app.pending_approval_count(), 1);
+        assert_eq!(app.selected_approval_index(), Some(0));
+        assert_eq!(
+            app.pending_approval().map(|p| p.request_id.as_str()),
+            Some("req-2")
+        );
+
+        let single = render_to_string(&app, 80, 24);
+        assert!(single.contains("Permission Required"), "{single}");
+        assert!(!single.contains("(1 of 1)"), "{single}");
+        assert!(!single.contains("[Tab] Next"), "{single}");
+        assert!(single.contains("Write src/lib.rs"), "{single}");
+
+        app.open_settings_modal(SettingsTab::Config);
+        let settings_one = render_to_string(&app, 100, 30);
+        assert!(
+            settings_one.contains("an approval is waiting | Esc: close"),
+            "{settings_one}"
+        );
+        app.close_modal();
+
+        // Resolving the last approval clears the queue.
+        app.apply_event(live(ServerEvent::PermissionResolved {
+            request_id: "req-2".to_string(),
+            decision: zeal_protocol::PermissionDecision::AllowOnce,
+            decided_by: "user".to_string(),
+        }));
+        assert_eq!(app.pending_approval_count(), 0);
+        assert_eq!(app.selected_approval_index(), None);
+        assert!(app.pending_approval().is_none());
+
+        app.open_settings_modal(SettingsTab::Config);
+        let settings_none = render_to_string(&app, 100, 30);
+        assert!(
+            settings_none.contains("Tab: next | Esc: close"),
+            "{settings_none}"
+        );
+    }
+
+    #[test]
+    fn out_of_order_resolutions_and_cancellations_keep_selected_request_stable() {
+        let mut app = attached_app();
+        for (id, summary) in [("req-1", "First"), ("req-2", "Second"), ("req-3", "Third")] {
+            app.apply_event(live(ServerEvent::PermissionRequested {
+                request_id: id.to_string(),
+                session_id: "s1".to_string(),
+                tool_name: "Bash".to_string(),
+                summary: summary.to_string(),
+                detail: id.to_string(),
+            }));
+        }
+
+        // Focus req-2 (index 1).
+        app.select_next_approval();
+        assert_eq!(app.selected_approval_index(), Some(1));
+        assert_eq!(
+            app.pending_approval().map(|p| p.request_id.as_str()),
+            Some("req-2")
+        );
+
+        // Resolving an unknown ID is a no-op.
+        app.apply_event(live(ServerEvent::PermissionResolved {
+            request_id: "req-unknown".to_string(),
+            decision: zeal_protocol::PermissionDecision::Deny,
+            decided_by: "user".to_string(),
+        }));
+        assert_eq!(app.pending_approval_count(), 3);
+        assert_eq!(app.selected_approval_index(), Some(1));
+        assert_eq!(
+            app.pending_approval().map(|p| p.request_id.as_str()),
+            Some("req-2")
+        );
+
+        // Resolving before selected shifts the index down so req-2 stays focused.
+        app.apply_event(live(ServerEvent::PermissionResolved {
+            request_id: "req-1".to_string(),
+            decision: zeal_protocol::PermissionDecision::AllowOnce,
+            decided_by: "user".to_string(),
+        }));
+        assert_eq!(app.pending_approval_count(), 2);
+        assert_eq!(app.selected_approval_index(), Some(0));
+        assert_eq!(
+            app.pending_approval().map(|p| p.request_id.as_str()),
+            Some("req-2")
+        );
+
+        // Add req-4, move to req-3 (index 1), then resolve req-4 (after selected).
+        app.apply_event(live(ServerEvent::PermissionRequested {
+            request_id: "req-4".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "Bash".to_string(),
+            summary: "Fourth".to_string(),
+            detail: "req-4".to_string(),
+        }));
+        app.select_next_approval();
+        assert_eq!(app.selected_approval_index(), Some(1));
+        assert_eq!(
+            app.pending_approval().map(|p| p.request_id.as_str()),
+            Some("req-3")
+        );
+
+        app.apply_event(live(ServerEvent::PermissionResolved {
+            request_id: "req-4".to_string(),
+            decision: zeal_protocol::PermissionDecision::Deny,
+            decided_by: "user".to_string(),
+        }));
+        assert_eq!(app.pending_approval_count(), 2);
+        assert_eq!(app.selected_approval_index(), Some(1));
+        assert_eq!(
+            app.pending_approval().map(|p| p.request_id.as_str()),
+            Some("req-3")
+        );
+
+        // Resolving the selected tail entry clamps to the remaining item (req-2).
+        app.apply_event(live(ServerEvent::PermissionResolved {
+            request_id: "req-3".to_string(),
+            decision: zeal_protocol::PermissionDecision::Deny,
+            decided_by: "user".to_string(),
+        }));
+        assert_eq!(app.pending_approval_count(), 1);
+        assert_eq!(app.selected_approval_index(), Some(0));
+        assert_eq!(
+            app.pending_approval().map(|p| p.request_id.as_str()),
+            Some("req-2")
+        );
+
+        // Cancelling/denying the last item empties the queue cleanly.
+        app.apply_event(live(ServerEvent::PermissionResolved {
+            request_id: "req-2".to_string(),
+            decision: zeal_protocol::PermissionDecision::Deny,
+            decided_by: "cancelled".to_string(),
+        }));
+        assert_eq!(app.pending_approval_count(), 0);
+        assert_eq!(app.selected_approval_index(), None);
+        assert!(app.pending_approval().is_none());
+    }
+
+    #[test]
+    fn switching_or_restoring_to_save_memory_requires_fresh_full_render() {
+        let mut app = attached_app();
+        app.apply_event(live(ServerEvent::PermissionRequested {
+            request_id: "req-mem".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "save_memory".to_string(),
+            summary: "Save memory".to_string(),
+            detail: "remember project convention".to_string(),
+        }));
+        app.apply_event(live(ServerEvent::PermissionRequested {
+            request_id: "req-bash".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "Bash".to_string(),
+            summary: "Run command".to_string(),
+            detail: "echo hi".to_string(),
+        }));
+
+        assert!(!app.can_approve_pending());
+        let _ = render_to_string(&app, 80, 24);
+        assert!(app.can_approve_pending());
+
+        // Switching away and back must require a fresh full render.
+        app.select_next_approval();
+        assert_eq!(
+            app.pending_approval().map(|p| p.request_id.as_str()),
+            Some("req-bash")
+        );
+        assert!(app.can_approve_pending());
+
+        app.select_prev_approval();
+        assert_eq!(
+            app.pending_approval().map(|p| p.request_id.as_str()),
+            Some("req-mem")
+        );
+        assert!(
+            !app.can_approve_pending(),
+            "returning to save_memory must reset approval_fully_shown"
+        );
+        let _ = render_to_string(&app, 80, 24);
+        assert!(app.can_approve_pending());
+
+        // Identical duplicate event keeps approval_fully_shown; changed detail resets it.
+        app.apply_event(live(ServerEvent::PermissionRequested {
+            request_id: "req-mem".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "save_memory".to_string(),
+            summary: "Save memory".to_string(),
+            detail: "remember project convention".to_string(),
+        }));
+        assert!(app.can_approve_pending());
+
+        app.apply_event(live(ServerEvent::PermissionRequested {
+            request_id: "req-mem".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "save_memory".to_string(),
+            summary: "Save memory".to_string(),
+            detail: "updated memory content".to_string(),
+        }));
+        assert!(!app.can_approve_pending());
+        let _ = render_to_string(&app, 80, 24);
+        assert!(app.can_approve_pending());
+
+        // Resolving an earlier non-memory request that exposes save_memory must also require
+        // a fresh full render before save_memory can be approved.
+        let mut app2 = attached_app();
+        app2.apply_event(live(ServerEvent::PermissionRequested {
+            request_id: "req-bash".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "Bash".to_string(),
+            summary: "Run command".to_string(),
+            detail: "echo hi".to_string(),
+        }));
+        app2.apply_event(live(ServerEvent::PermissionRequested {
+            request_id: "req-mem".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "save_memory".to_string(),
+            summary: "Save memory".to_string(),
+            detail: "remember project convention".to_string(),
+        }));
+        let _ = render_to_string(&app2, 80, 24);
+        app2.apply_event(live(ServerEvent::PermissionResolved {
+            request_id: "req-bash".to_string(),
+            decision: zeal_protocol::PermissionDecision::AllowOnce,
+            decided_by: "user".to_string(),
+        }));
+        assert_eq!(
+            app2.pending_approval().map(|p| p.request_id.as_str()),
+            Some("req-mem")
+        );
+        assert!(
+            !app2.can_approve_pending(),
+            "restoring to save_memory after resolving earlier request must require fresh render"
+        );
+        let _ = render_to_string(&app2, 80, 24);
+        assert!(app2.can_approve_pending());
+    }
+
+    #[test]
+    fn replay_and_resync_reconstruct_outstanding_approvals_after_out_of_order_resolution() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        let seq_event = |seq: u64, event: ServerEvent| EventEnvelope {
+            session_id: "s1".to_string(),
+            seq,
+            event,
+        };
+
+        // Initial replay with three requests and an out-of-order resolution of the middle one.
+        app.apply_event(seq_event(
+            1,
+            ServerEvent::SessionCreated {
+                session_id: "s1".to_string(),
+                title: "t".to_string(),
+            },
+        ));
+        for (seq, id) in [(2, "req-1"), (3, "req-2"), (4, "req-3")] {
+            app.apply_event(seq_event(
+                seq,
+                ServerEvent::PermissionRequested {
+                    request_id: id.to_string(),
+                    session_id: "s1".to_string(),
+                    tool_name: "Bash".to_string(),
+                    summary: format!("Run {id}"),
+                    detail: id.to_string(),
+                },
+            ));
+        }
+        app.apply_event(seq_event(
+            5,
+            ServerEvent::PermissionResolved {
+                request_id: "req-2".to_string(),
+                decision: zeal_protocol::PermissionDecision::Deny,
+                decided_by: "user".to_string(),
+            },
+        ));
+        app.apply_event(seq_event(
+            6,
+            ServerEvent::ReplayComplete {
+                session_id: "s1".to_string(),
+                last_seq: 6,
+            },
+        ));
+
+        let ids: Vec<&str> = app
+            .pending_approvals()
+            .iter()
+            .map(|p| p.request_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["req-1", "req-3"]);
+        assert_eq!(app.selected_approval_index(), Some(0));
+
+        // Full resync resets and rebuilds only the still-unresolved request.
+        app.apply_event(seq_event(
+            1,
+            ServerEvent::SessionCreated {
+                session_id: "s1".to_string(),
+                title: "t".to_string(),
+            },
+        ));
+        assert_eq!(app.pending_approval_count(), 0);
+        for (seq, id) in [(2, "req-1"), (3, "req-2"), (4, "req-3")] {
+            app.apply_event(seq_event(
+                seq,
+                ServerEvent::PermissionRequested {
+                    request_id: id.to_string(),
+                    session_id: "s1".to_string(),
+                    tool_name: "Bash".to_string(),
+                    summary: format!("Run {id}"),
+                    detail: id.to_string(),
+                },
+            ));
+        }
+        app.apply_event(seq_event(
+            5,
+            ServerEvent::PermissionResolved {
+                request_id: "req-2".to_string(),
+                decision: zeal_protocol::PermissionDecision::Deny,
+                decided_by: "user".to_string(),
+            },
+        ));
+        app.apply_event(seq_event(
+            6,
+            ServerEvent::PermissionResolved {
+                request_id: "req-1".to_string(),
+                decision: zeal_protocol::PermissionDecision::AllowOnce,
+                decided_by: "user".to_string(),
+            },
+        ));
+        app.apply_event(seq_event(
+            7,
+            ServerEvent::ReplayComplete {
+                session_id: "s1".to_string(),
+                last_seq: 7,
+            },
+        ));
+
+        let ids_after: Vec<&str> = app
+            .pending_approvals()
+            .iter()
+            .map(|p| p.request_id.as_str())
+            .collect();
+        assert_eq!(ids_after, vec!["req-3"]);
+        assert_eq!(app.selected_approval_index(), Some(0));
     }
 }
